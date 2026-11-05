@@ -495,6 +495,120 @@ test("the checkout branch opens the current project's worktree step", async ({ p
   await expect(view.editor).toHaveText("Keep this draft on the main checkout")
 })
 
+test("the workspace selector recovers after inventory removal and submits to Local", async ({ page }) => {
+  const root = "C:/OpenCode/InventoryRecovery"
+  const removed = `${root}/.worktrees/removed`
+  const added = `${root}/.worktrees/added`
+  const inventory: WorktreeDirectory[] = [{ directory: root }, { directory: removed, strategy: "git" }]
+  const locations: unknown[] = []
+  const prompts: unknown[] = []
+
+  const view = await openDraft(page, {
+    name: "InventoryRecovery",
+    worktrees: () => inventory,
+    vcs: (directory) => ({
+      current: directory === root ? "main" : `branch-${directory.split("/").at(-1)}`,
+      default: "main",
+    }),
+    seed: { settings: { workspaces: { defaultDestination: "local" } } },
+    onSessionCreate: (body) => {
+      locations.push(body.location)
+    },
+    onPrompt: (input) => {
+      prompts.push(input.body.text)
+    },
+  })
+
+  const screen = page.locator('[data-component="new-session"]')
+  const path = screen.locator('[data-slot="new-session-location-path"]')
+
+  await newSessionWorktree(page).click()
+  await page.getByRole("option", { name: /^removed / }).click()
+  await expect(path).toHaveText(removed)
+  await expect(screen.getByText("branch-removed", { exact: true })).toBeVisible()
+
+  inventory.splice(1, 1, { directory: added, strategy: "git" })
+  const refresh = await holdRoute(page, /\/api\/worktree\?/, { method: "GET" })
+
+  try {
+    await view.push([
+      { id: "evt_inventory_recovery", created: T0 + 1, type: "worktree.updated", data: { projectID: view.projectID } },
+    ])
+    await refresh.arrived
+    await expect(path).toHaveText(removed)
+    await expect(view.editor).toBeEditable()
+  } finally {
+    refresh.release()
+  }
+
+  await expect(newSessionWorktree(page)).toHaveText("main")
+  await expect(path).toHaveText(root)
+  await expect(screen.getByText("main", { exact: true })).toBeVisible()
+
+  await newSessionWorktree(page).click()
+  await expect(page.getByRole("option", { name: /^removed / })).toHaveCount(0)
+  await page.getByRole("option", { name: /^added / }).click()
+  await expect(path).toHaveText(added)
+  await expect(screen.getByText("branch-added", { exact: true })).toBeVisible()
+  await newSessionWorktree(page).click()
+  await page.getByRole("option", { name: /InventoryRecovery main C:/ }).click()
+  await expect(newSessionWorktree(page)).toHaveText("main")
+  await expect(view.editor).toBeEditable()
+  await view.editor.fill("Use Local after inventory recovery")
+  await submit(page).click()
+  await expect.poll(() => locations).toEqual([{ directory: root }])
+  await expect.poll(() => prompts).toEqual(["Use Local after inventory recovery"])
+})
+
+test("the workspace selector remembers destination kind across new drafts and reload", async ({ page }) => {
+  const root = "C:/OpenCode/RememberedWorkspace"
+  const existing = `${root}/.worktrees/remembered`
+
+  const view = await openDraft(page, {
+    name: "RememberedWorkspace",
+    vcs: { current: "main", default: "main" },
+    worktrees: () => [{ directory: root }, { directory: existing, strategy: "git" }],
+    seed: { settings: { workspaces: { defaultDestination: "last-used" } } },
+  })
+
+  await newSessionWorktree(page).click()
+  await page.getByRole("option", { name: /^remembered / }).click()
+  await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(existing)
+  await page.reload()
+  await expect(view.editor).toBeEditable()
+  await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(existing)
+
+  const existingDraft = new URL(page.url()).searchParams.get("draftId")
+
+  await view.editor.fill("Keep the existing-worktree draft")
+  await page.getByRole("button", { name: "New session", exact: true }).click()
+  await expect(page).toHaveURL((url) => {
+    const next = url.searchParams.get("draftId")
+
+    return !!next && next !== existingDraft
+  })
+  await expect(view.editor).toBeEditable()
+  await expect(view.editor).toBeEmpty()
+  await expect(newSessionBaseBranch(page)).toHaveText("from main")
+  const modifier = await page.evaluate(() => (/Mac/i.test(navigator.platform) ? "Meta" : "Control"))
+  await view.editor.press(`${modifier}+Alt+KeyO`)
+  await page.getByRole("option", { name: /RememberedWorkspace main C:/ }).click()
+  await expect(newSessionWorktree(page)).toHaveText("main")
+
+  const workspaceDraft = new URL(page.url()).searchParams.get("draftId")
+
+  await view.editor.fill("Keep the Local draft")
+  await page.getByRole("button", { name: "New session", exact: true }).click()
+  await expect(page).toHaveURL((url) => {
+    const next = url.searchParams.get("draftId")
+
+    return !!next && next !== workspaceDraft
+  })
+  await expect(view.editor).toBeEditable()
+  await expect(view.editor).toBeEmpty()
+  await expect(newSessionWorktree(page)).toHaveText("main")
+})
+
 test("the branch shortcut chooses a base branch and stays inactive on the main checkout", async ({ page }) => {
   const view = await openWorktreeDraft(page, {
     name: "BranchShortcut",
