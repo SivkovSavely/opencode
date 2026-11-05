@@ -502,7 +502,15 @@ export const Plugin = {
                         if (timeoutBackgrounds) invocation.timeout = 0
                       }),
                   )
-                  yield* context.progress({ shellID: info.id })
+                  // A completed publication hands the command to its job even if a stop arrived during spawn.
+                  // Only the wait for a still-pending publication is interruptible.
+                  const publishing = yield* Effect.suspend(() => context.progress({ shellID: info.id })).pipe(
+                    Effect.interruptible,
+                    Effect.forkChild({ startImmediately: true }),
+                  )
+                  yield* (publishing.pollUnsafe() ?? restore(Fiber.join(publishing))).pipe(
+                    Effect.onError(() => Fiber.interrupt(publishing).pipe(Effect.andThen(shell.remove(info.id)), Effect.ignore)),
+                  )
 
                   if (context.automation) {
                     const output = yield* restore(finished(shell, info)).pipe(
