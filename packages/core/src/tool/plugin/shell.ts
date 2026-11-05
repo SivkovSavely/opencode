@@ -602,7 +602,11 @@ export const Plugin = {
             )
             // Until start returns its data nothing else can release the shell, so a failure here stops it.
             const started = yield* Effect.gen(function* () {
-              yield* context.progress({ shellID: info.id })
+              const publishing = yield* Effect.suspend(() => context.progress({ shellID: info.id })).pipe(
+                Effect.interruptible,
+                Effect.forkChild({ startImmediately: true }),
+              )
+              yield* (publishing.pollUnsafe() ?? restore(Fiber.join(publishing)))
               return context.automation === undefined
                 ? yield* startJob(jobs, shell, {
                     sessionID: context.sessionID,
