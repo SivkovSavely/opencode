@@ -95,6 +95,14 @@ import { LinkedText } from "../components/linked-text"
 import { GroupMcpApps, ToolMcpApp } from "./mcp-app-view"
 import { ToolResultImages, type ToolImage } from "./tool-result-images"
 import { isCancelledSecretError, SecretRequestTool } from "./secret"
+import { formatTimestamp } from "../message/timestamp"
+import { RawToolDetails } from "../components/raw-tool-details"
+
+export function toolTimestamp(tool: SessionMessageAssistantTool, locale: string) {
+  if (tool.state.status === "streaming") return ""
+
+  return formatTimestamp(tool.time.ran ?? tool.time.created, locale)
+}
 
 export function ShellSubmessage(props: { text: string; animate?: boolean }) {
   let widthRef: HTMLSpanElement | undefined
@@ -254,7 +262,7 @@ export function displayFolder(path: string | undefined) {
 
 import { resolveFileDiff } from "../components/session-diff"
 import { factsOf, sameFileFact, summarize, type FileFact } from "../timeline/facts"
-import { contextGroupLabel, webSearchProviderLabel } from "./context-group-label"
+import { contextGroupLabel, toolTitle, webSearchProviderLabel } from "./context-group-label"
 import type { FileRun } from "./file-runs"
 
 export function taskAgentName(raw: string | undefined, list?: readonly { name: string }[]) {
@@ -657,6 +665,12 @@ export function CurrentContextToolGroup(props: {
                     const tool = createMemo(() => group()[0]!)
                     const trigger = createMemo(() => currentContextToolTrigger(tool(), i18n))
 
+                    const timestamp = createMemo(() =>
+                      ["glob", "grep", "list"].includes(tool().name) && tool().state.status !== "error"
+                        ? toolTimestamp(tool(), i18n.locale())
+                        : "",
+                    )
+
                     const skills = createMemo(() =>
                       group().flatMap((item) => {
                         const name = currentSkillName(item)
@@ -672,11 +686,12 @@ export function CurrentContextToolGroup(props: {
                     )
 
                     return (
-                      <div data-slot="context-tool-group-item">
+                      <div data-slot="context-tool-group-item" data-timestamped={timestamp() ? "true" : undefined}>
                         <Show
                           when={!currentToolGroupedRead(tool())}
                           fallback={
                             <CurrentReadToolGroup
+                              inspect
                               tools={group()}
                               open={props.toolOpen?.(tool().id)}
                               onOpenChange={(open) => props.onToolOpenChange?.(tool().id, open)}
@@ -698,11 +713,13 @@ export function CurrentContextToolGroup(props: {
                                       <ToolDisplay
                                         id={tool().id}
                                         tool={tool().name}
+                                        rawTool={tool()}
                                         input={currentToolInput(tool())}
                                         metadata={currentToolMetadata(tool())}
                                         output={currentToolOutput(tool())}
                                         error={currentToolError(tool())}
                                         status={tool().state.status}
+                                        timestamp={toolTimestamp(tool(), i18n.locale())}
                                         defaultOpen={props.toolDefaultOpen?.(tool()) ?? false}
                                         open={props.toolOpen?.(tool().id) ?? props.toolDefaultOpen?.(tool())}
                                         onOpenChange={(open) => props.onToolOpenChange?.(tool().id, open)}
@@ -746,11 +763,16 @@ export function CurrentContextToolGroup(props: {
                                       {(name, index) => (
                                         <>
                                           <Show when={index() > 0}>, </Show>
-                                          <TextShimmer
-                                            as="span"
-                                            text={name}
-                                            active={["streaming", "running"].includes(group()[index()]!.state.status)}
-                                          />
+                                          <span data-slot="tool-inline-owner">
+                                            <TextShimmer
+                                              as="span"
+                                              text={name}
+                                              active={["streaming", "running"].includes(group()[index()]!.state.status)}
+                                            />
+                                            <Show when={toolTimestamp(group()[index()]!, i18n.locale())}>
+                                              {(value) => <span data-slot="tool-inline-timestamp">{value()}</span>}
+                                            </Show>
+                                          </span>
                                         </>
                                       )}
                                     </For>
@@ -763,6 +785,7 @@ export function CurrentContextToolGroup(props: {
                                     )}
                                   </Show>
                                 </div>
+                                <RawToolList tools={group()} />
                               </Show>
                             }
                           >
@@ -798,8 +821,10 @@ export function CurrentContextToolGroup(props: {
                                 </div>
                               </div>
                             </div>
+                            <RawToolList tools={group()} />
                           </Show>
                         </Show>
+                        <Show when={timestamp()}>{(value) => <span data-slot="tool-timestamp">{value()}</span>}</Show>
                       </div>
                     )
                   }}
@@ -820,6 +845,7 @@ export function CurrentReadToolGroup(props: {
   open?: boolean
   onOpenChange?: (open: boolean) => void
   onSizeChange?: () => void
+  inspect?: boolean
   /** Names each file once, and up to this many while closed; past that the closed row says how many files. */
   names?: number
 }) {
@@ -837,7 +863,10 @@ export function CurrentReadToolGroup(props: {
       const input = toolInput(currentToolInput(tool))
       const name = getFilename(input.path ?? "")
 
-      return name ? [{ id: tool.id, path: input.path ?? "", name, args: readArgs(input) }] : []
+      return name ? [{
+        id: tool.id, path: input.path ?? "", name, args: readArgs(input),
+        timestamp: props.inspect ? toolTimestamp(tool, i18n.locale()) : "",
+      }] : []
     })
 
     if (props.names === undefined) return reads
@@ -862,12 +891,12 @@ export function CurrentReadToolGroup(props: {
       : undefined
   })
 
-  const expandable = () => open() || state.truncated || !!summary()
+  const expandable = () => (props.inspect && props.tools.length > 0) || open() || state.truncated || !!summary()
 
   let list: HTMLSpanElement | undefined
 
   const measure = () => {
-    if (!list || open()) return
+    if (props.inspect || !list || open()) return
     setState("truncated", list.scrollWidth > list.clientWidth)
   }
 
@@ -880,22 +909,27 @@ export function CurrentReadToolGroup(props: {
     props.onSizeChange?.()
   }
 
+  const controls = () => expandable() ? {
+    role: "button" as const,
+    tabIndex: 0,
+    "aria-expanded": open(),
+    onClick: toggle,
+    onKeyDown: (event: KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return
+      event.preventDefault()
+      toggle()
+    },
+  } : {}
+
   return (
     <div
       data-component="read-tool-group"
       data-timeline-part-ids={props.tools.map((tool) => tool.id).join(",")}
       data-expanded={open() ? "true" : undefined}
-      role={expandable() ? "button" : undefined}
-      tabIndex={expandable() ? 0 : undefined}
-      aria-expanded={expandable() ? open() : undefined}
-      onClick={toggle}
-      onKeyDown={(event) => {
-        if (event.key !== "Enter" && event.key !== " ") return
-        event.preventDefault()
-        toggle()
-      }}
+      data-inspect={props.inspect ? "true" : undefined}
+      {...(props.inspect ? {} : controls())}
     >
-      <div data-component="tool-trigger">
+      <div data-component="tool-trigger" {...(props.inspect ? controls() : {})}>
         <div data-slot="basic-tool-tool-trigger-content">
           <div data-slot="basic-tool-tool-info">
             <div data-slot="basic-tool-tool-info-structured">
@@ -917,6 +951,9 @@ export function CurrentReadToolGroup(props: {
                                 {(arg) => <span data-slot="basic-tool-tool-arg">{` ${arg}`}</span>}
                               </For>
                               <Show when={index < files().length - 1}>,</Show>
+                              <Show when={file().timestamp}>
+                                {(value) => <span data-slot="tool-inline-timestamp">{value()}</span>}
+                              </Show>
                             </span>
                           </>
                         )}
@@ -936,6 +973,14 @@ export function CurrentReadToolGroup(props: {
           </span>
         </Show>
       </div>
+      <Show when={props.inspect && open()}>
+        <RawToolList
+          tools={props.tools}
+          timestamp={(tool) =>
+            files().some((file) => file.id === tool.id) ? "" : toolTimestamp(tool, i18n.locale())
+          }
+        />
+      </Show>
     </div>
   )
 }
@@ -946,6 +991,8 @@ export function CurrentFileToolGroup(props: {
   onFileOpenChange?: (path: string, open: boolean) => void
   onSizeChange?: () => void
 }) {
+  const i18n = useI18n()
+
   const files = createMemo((previous: { key: string; toolID: string; value: FileDiffInfo }[]) => {
     const next = props.tools.flatMap((tool) => {
       const files = toolMetadata(currentToolMetadata(tool)).files ?? []
@@ -1058,8 +1105,53 @@ export function CurrentFileToolGroup(props: {
         deferContent
         virtualizeDiff={false}
         onContentRendered={props.onSizeChange}
+        fileTimestamps={(path) => {
+          const owners = new Set(files().filter((file) => file.value.file === path).map((file) => file.toolID))
+          return props.tools
+            .filter((tool) => owners.has(tool.id))
+            .map((tool) => toolTimestamp(tool, i18n.locale()))
+            .filter(Boolean)
+        }}
+      />
+      <RawToolList
+        tools={props.tools}
+        timestamp={(tool) =>
+          files().some((file) => file.toolID === tool.id) ? "" : toolTimestamp(tool, i18n.locale())
+        }
       />
     </div>
+  )
+}
+
+function RawToolList(props: {
+  tools: SessionMessageAssistantTool[]
+  timestamp?: (tool: SessionMessageAssistantTool) => string
+}) {
+  const i18n = useI18n()
+  const calls = createMemo(() => new Map(props.tools.map((tool) => [tool.id, tool] as const)))
+  return (
+    <For each={[...calls().keys()]}>
+      {(id) => {
+        const tool = () => calls().get(id)!
+        const input = () => toolInput(currentToolInput(tool()))
+        const stamp = () => props.timestamp?.(tool())
+        return (
+          <div data-component="raw-tool-entry" data-timestamped={stamp() ? "true" : undefined}>
+            <BasicTool
+              icon="mcp"
+              status={tool().state.status}
+              defer
+              trigger={{
+                title: toolTitle({ tool: tool().name, provider: toolMetadata(currentToolMetadata(tool())).provider }, i18n),
+                subtitle: input().path ?? (tool().name === "skill" ? currentSkillName(tool()) : input().name) ?? input().pattern,
+              }}
+              rawDetails={() => <RawToolDetails tool={tool()} />}
+            />
+            <Show when={stamp()}>{(value) => <span data-slot="tool-timestamp">{value()}</span>}</Show>
+          </div>
+        )
+      }}
+    </For>
   )
 }
 
@@ -1396,6 +1488,7 @@ function currentContextToolTrigger(tool: SessionMessageAssistantTool, i18n: Retu
 export interface ToolProps {
   /** The call's part id, where the timeline passes it. */
   id?: string
+  rawDetails?: () => JSX.Element
   // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- see SAFETY above
   input: Record<string, unknown>
   error?: string
@@ -1420,6 +1513,7 @@ export interface ToolProps {
   locked?: boolean
   /** Rendered beside the trigger rather than inside it, so it can be its own button. Shown on hover or focus. */
   action?: JSX.Element
+  fileTimestamps?: (path: string) => string[]
 }
 
 type ToolComponent = Component<ToolProps>
@@ -1611,12 +1705,17 @@ export function ToolDisplay(
     images?: readonly ToolImage[]
     /** Drawn inside a group, which shows the call's MCP App itself. */
     grouped?: boolean
+    timestamp?: string
+    rawTool?: SessionMessageAssistantTool
   },
 ) {
   const data = useData()
   const i18n = useI18n()
 
-  if (props.tool === "todowrite") return null
+  const raw = () => <RawToolDetails tool={props.rawTool!} />
+  const details = () =>
+    props.hideDetails || props.tool === "request_secret" ? undefined : props.rawTool ? raw : props.rawDetails
+  const fileOwner = () => !props.hideDetails && ["edit", "write", "patch"].includes(props.tool) && props.rawTool
   const hideQuestion = () => props.tool === "question" && (props.status === "streaming" || props.status === "running")
 
   const taskId = createMemo(() => {
@@ -1639,72 +1738,81 @@ export function ToolDisplay(
   const render = createMemo(() => ToolRegistry.render(props.tool) ?? GenericTool)
 
   return (
-    <Show when={!hideQuestion()}>
-      <div data-component="tool-part-wrapper" data-timeline-part-id={props.id}>
-        <Switch>
-          <Match when={stopped()}>
-            {(stopped) => (
-              <>
-                <Dynamic component={render()} {...props} output={stopped().output} />
-                <ToolErrorCard tool={props.tool} error={stopped().notice} subtitle={errorSubtitle()} />
-              </>
-            )}
-          </Match>
-          <Match when={error()}>
-            {(error) => {
-              const cleaned = error().replace("Error: ", "")
+    <Show when={props.tool !== "todowrite" && !hideQuestion() && props.id} keyed>
+      {(id) => (
+        <div
+          data-component="tool-part-wrapper"
+          data-timeline-part-id={id}
+          data-timestamped={props.timestamp ? "true" : undefined}
+        >
+          <Switch>
+            <Match when={stopped()}>
+              {(stopped) => (
+                <>
+                  <Dynamic component={render()} {...props} rawDetails={details()} output={stopped().output} />
+                  <ToolErrorCard tool={props.tool} error={stopped().notice} subtitle={errorSubtitle()} />
+                </>
+              )}
+            </Match>
+            <Match when={error()}>
+              {(error) => {
+                const cleaned = error().replace("Error: ", "")
 
-              if (props.tool === "request_secret" && isCancelledSecretError(props.metadata, cleaned)) {
-                return <SecretRequestTool {...props} />
-              }
+                if (props.tool === "question" && cleaned.includes("dismissed this question")) {
+                  return (
+                    <div style="width: 100%; display: flex; justify-content: flex-end;">
+                      <span class="text-13-regular text-v2-text-text-faint cursor-default">
+                        {i18n.t("ui.messagePart.questions.dismissed")}
+                      </span>
+                    </div>
+                  )
+                }
 
-              if (props.tool === "question" && cleaned.includes("dismissed this question")) {
+                if (props.tool === "request_secret" && isCancelledSecretError(props.metadata, cleaned)) {
+                  return <SecretRequestTool {...props} />
+                }
+
                 return (
-                  <div style="width: 100%; display: flex; justify-content: flex-end;">
-                    <span class="text-13-regular text-v2-text-text-faint cursor-default">
-                      {i18n.t("ui.messagePart.questions.dismissed")}
-                    </span>
-                  </div>
+                  <ToolErrorCard
+                    tool={props.tool}
+                    error={error()}
+                    title={
+                      props.tool === "websearch"
+                        ? webSearchProviderLabel(toolMetadata(props.metadata).provider, i18n)
+                        : undefined
+                    }
+                    defaultOpen={props.defaultOpen}
+                    open={props.open}
+                    onOpenChange={props.onOpenChange}
+                    subtitle={taskSubtitle() ?? errorSubtitle()}
+                    href={taskHref()}
+                    rawDetails={details()}
+                    onSubtitleClick={(event) => {
+                      if (!data.navigateToSession) return
+
+                      if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+                      const id = taskId()
+
+                      if (!id) return
+                      event.preventDefault()
+                      data.navigateToSession(id)
+                    }}
+                  />
                 )
-              }
-
-              return (
-                <ToolErrorCard
-                  tool={props.tool}
-                  error={error()}
-                  title={
-                    props.tool === "websearch"
-                      ? webSearchProviderLabel(toolMetadata(props.metadata).provider, i18n)
-                      : undefined
-                  }
-                  defaultOpen={props.defaultOpen}
-                  open={props.open}
-                  onOpenChange={props.onOpenChange}
-                  subtitle={taskSubtitle() ?? errorSubtitle()}
-                  href={taskHref()}
-                  onSubtitleClick={(event) => {
-                    if (!data.navigateToSession) return
-
-                    if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-                    const id = taskId()
-
-                    if (!id) return
-                    event.preventDefault()
-                    data.navigateToSession(id)
-                  }}
-                />
-              )
-            }}
-          </Match>
-          <Match when={true}>
-            <Dynamic component={render()} {...props} />
-          </Match>
-        </Switch>
-        <Show when={!props.grouped}>
-          <ToolMcpApp {...props} />
-        </Show>
-        <ToolResultImages images={props.images ?? []} onContentRendered={props.onContentRendered} />
-      </div>
+              }}
+            </Match>
+            <Match when={true}>
+              <Dynamic component={render()} {...props} rawDetails={fileOwner() ? undefined : details()} />
+              <Show when={fileOwner()}>{(tool) => <RawToolList tools={[tool()]} />}</Show>
+            </Match>
+          </Switch>
+          <Show when={!props.grouped}>
+            <ToolMcpApp {...props} />
+          </Show>
+          <ToolResultImages images={props.images ?? []} onContentRendered={props.onContentRendered} />
+          <Show when={props.timestamp}>{(value) => <span data-slot="tool-timestamp">{value()}</span>}</Show>
+        </div>
+      )}
     </Show>
   )
 }
@@ -1953,6 +2061,29 @@ ToolRegistry.register({
   },
 })
 
+function createRawAction(props: ToolProps, i18n: UiI18n) {
+  const [open, setOpen] = createSignal(false)
+  const id = createUniqueId()
+  return {
+    button: () => props.rawDetails && (
+      <IconButton
+        icon={<Icon name="code-lines" size="small" />}
+        size="small"
+        variant="ghost"
+        aria-label={i18n.t("ui.tool.rawDetails.details")}
+        aria-expanded={open()}
+        aria-controls={open() ? id : undefined}
+        onClick={() => setOpen((value) => !value)}
+      />
+    ),
+    panel: () => (
+      <Show when={open() && props.rawDetails}>
+        {(details) => <div id={id}>{details()()}</div>}
+      </Show>
+    ),
+  }
+}
+
 ToolRegistry.register({
   name: "webfetch",
   render(props) {
@@ -1961,34 +2092,40 @@ ToolRegistry.register({
 
     const url = createMemo(() => toolInput(props.input).url ?? "")
 
+    const inspection = createRawAction(props, i18n)
     return (
-      <BasicTool
-        {...props}
-        hideDetails
-        icon="select-element"
-        trigger={
-          <div data-slot="basic-tool-tool-info-structured">
-            <div data-slot="basic-tool-tool-info-main">
-              <span data-slot="basic-tool-tool-title">
-                <TextShimmer text={i18n.t("ui.tool.webfetch")} active={pending()} />
-              </span>
-              <Show when={props.status !== "streaming" && url()}>
-                <a
-                  data-slot="basic-tool-tool-subtitle"
-                  class="webfetch-link"
-                  href={url()}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(event) => event.stopPropagation()}
-                >
-                  <span data-slot="webfetch-link-text">{url()}</span>
-                  <Icon name="outline-square-arrow" class="webfetch-link-icon" />
-                </a>
-              </Show>
+      <>
+        <BasicTool
+          {...props}
+          hideDetails
+          locked={!!props.rawDetails || props.locked}
+          action={inspection.button()}
+          icon="select-element"
+          trigger={
+            <div data-slot="basic-tool-tool-info-structured">
+              <div data-slot="basic-tool-tool-info-main">
+                <span data-slot="basic-tool-tool-title">
+                  <TextShimmer text={i18n.t("ui.tool.webfetch")} active={pending()} />
+                </span>
+                <Show when={props.status !== "streaming" && url()}>
+                  <a
+                    data-slot="basic-tool-tool-subtitle"
+                    class="webfetch-link"
+                    href={url()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(event) => event.stopPropagation()}
+                  >
+                    <span data-slot="webfetch-link-text">{url()}</span>
+                    <Icon name="outline-square-arrow" class="webfetch-link-icon" />
+                  </a>
+                </Show>
+              </div>
             </div>
-          </div>
-        }
-      />
+          }
+        />
+        {inspection.panel()}
+      </>
     )
   },
 })
@@ -2023,6 +2160,7 @@ ToolRegistry.register({
   render(props) {
     const data = useData()
     const i18n = useI18n()
+    const inspection = createRawAction(props, i18n)
 
     const input = createMemo(() => toolInput(props.input))
     const metadata = createMemo(() => toolMetadata(props.metadata))
@@ -2097,30 +2235,37 @@ ToolRegistry.register({
     )
 
     return (
-      <Show
-        when={view().delegating}
-        fallback={
-          <BasicTool
-            icon="task"
-            status={view().basicStatus}
-            trigger={trigger()}
-            hideDetails
-            triggerAsLink
-            triggerHref={href()}
-            clickable={clickable()}
-            onTriggerClick={navigate}
-            onTriggerKeyDown={navigateKey}
-          />
-        }
-      >
-        <div
-          data-component="task-tool-delegating"
-          class="flex h-9 w-fit max-w-full items-center gap-2 rounded-[8px] bg-v2-background-bg-layer-02 px-3 text-[13px] font-[530] leading-text-compact tracking-[-0.04px] text-v2-text-text-base"
+      <>
+        <Show
+          when={view().delegating}
+          fallback={
+            <BasicTool
+              icon="task"
+              status={view().basicStatus}
+              trigger={trigger()}
+              hideDetails
+              triggerAsLink
+              locked={!!props.rawDetails && !clickable()}
+              open={props.rawDetails ? false : undefined}
+              action={inspection.button()}
+              triggerHref={href()}
+              clickable={clickable()}
+              onTriggerClick={navigate}
+              onTriggerKeyDown={navigateKey}
+            />
+          }
         >
-          <SessionProgressIndicatorV2 />
-          <span class="min-w-0 truncate">{i18n.t("ui.tool.agent.delegating")}</span>
-        </div>
-      </Show>
+          <div
+            data-component="task-tool-delegating"
+            class="flex h-9 w-fit max-w-full items-center gap-2 rounded-[8px] bg-v2-background-bg-layer-02 px-3 text-[13px] font-[530] leading-text-compact tracking-[-0.04px] text-v2-text-text-base"
+          >
+            <SessionProgressIndicatorV2 />
+            <span class="min-w-0 truncate">{i18n.t("ui.tool.agent.delegating")}</span>
+            {inspection.button()}
+          </div>
+        </Show>
+        {inspection.panel()}
+      </>
     )
   },
 })
@@ -2690,7 +2835,11 @@ export function SessionShellMessage(props: {
   })
 
   return (
-    <div data-component="session-shell-message" data-timeline-part-id={props.message.id}>
+    <div
+      data-component="session-shell-message"
+      data-timeline-part-id={props.message.id}
+      data-timestamped={formatTimestamp(props.message.time.created, i18n.locale()) ? "true" : undefined}
+    >
       <Dynamic
         component={render}
         tool="shell"
@@ -2709,6 +2858,9 @@ export function SessionShellMessage(props: {
       />
       <Show when={error()}>
         {(error) => <ToolErrorCard tool="shell" error={error()} subtitle={props.message.command} />}
+      </Show>
+      <Show when={formatTimestamp(props.message.time.created, i18n.locale())}>
+        {(value) => <span data-slot="tool-timestamp">{value()}</span>}
       </Show>
     </div>
   )
@@ -2895,6 +3047,9 @@ ToolRegistry.register({
                           </div>
                         </div>
                         <div data-slot="apply-patch-trigger-actions">
+                          <For each={props.fileTimestamps?.(file().path)}>
+                            {(value) => <span data-slot="tool-inline-timestamp">{value}</span>}
+                          </For>
                           <Switch>
                             <Match when={file().type === "add"}>
                               <span data-slot="apply-patch-change" data-type="added">
@@ -3010,7 +3165,7 @@ ToolRegistry.register({
     const marker = "__OPENCODE_LOADED_SKILL__"
     const parts = createMemo(() => i18n.t("ui.tool.loadedSkill", { name: marker }).split(marker))
 
-    return (
+    const trigger = () => (
       <Show when={name()} fallback={<TextShimmer text={i18n.t("ui.tool.skill")} active={running()} />}>
         {(name) => (
           <div data-component="tool-loaded-item" aria-label={i18n.t("ui.tool.loadedSkill", { name: name() })}>
@@ -3029,6 +3184,11 @@ ToolRegistry.register({
             </Show>
           </div>
         )}
+      </Show>
+    )
+    return (
+      <Show when={props.rawDetails} fallback={trigger()}>
+        <BasicTool {...props} icon="mcp" defer={props.deferContent} trigger={trigger()} />
       </Show>
     )
   },

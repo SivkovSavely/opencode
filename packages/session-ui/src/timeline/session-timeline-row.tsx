@@ -498,6 +498,7 @@ export function createSessionTimelineRowRenderer(input: {
 
       return (
         <SessionReadToolGroup
+          inspect
           tools={tools()}
           open={input.disclosure.value(row().group.key)}
           onOpenChange={(open) => input.disclosure.set(row().group.key, open)}

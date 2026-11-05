@@ -1,7 +1,14 @@
 import { castDraft, produce, type WritableDraft } from "immer"
-import { absurd, DateTime, Effect, Schema } from "effect"
+import { absurd, DateTime, Effect, Option, Schema } from "effect"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
+import { isRecord } from "@opencode/util/record"
+
+function originalToolInput(state: SessionMessage.AssistantTool["state"]) {
+  if (state.status !== "streaming") return state.metadata?.__opencode_raw_tool_details
+  const value = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Json))(state.input))
+  return value === undefined || isRecord(value) ? undefined : { input: value }
+}
 
 export interface Adapter {
   readonly getAgent: () => Effect.Effect<SessionMessage.AgentSelected["agent"] | undefined>
@@ -96,6 +103,8 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
     })
 
   switch (event.type) {
+    case "session.experimental.history.message.imported":
+      return adapter.appendMessage(Schema.decodeUnknownSync(SessionMessage.Info)(event.data.message))
     case "session.message.content.updated":
       return adapter.replaceAssistantParts(event.data.messageID, decodeAssistantContent(event.data.content))
     case "session.agent.selected":
@@ -346,6 +355,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
         event.data.assistantMessageID,
         { type: "tool", callID: event.data.id },
         (match) => {
+          const raw = originalToolInput(match.state)
           match.executed = event.data.executed
           match.native = event.data.native
           match.time.ran = created
@@ -353,7 +363,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
             SessionMessage.ToolStateRunning.make({
               status: "running",
               input: event.data.input,
-              metadata: {},
+              metadata: raw === undefined ? {} : { __opencode_raw_tool_details: raw },
             }),
           )
         },
@@ -394,7 +404,21 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
               error: event.data.error,
               input: typeof match.state.input === "string" ? {} : match.state.input,
               ...(event.data.content === undefined ? {} : { content: event.data.content }),
-              ...(event.data.metadata === undefined ? {} : { metadata: event.data.metadata }),
+              ...(typeof match.state.input === "string"
+                ? {
+                    metadata: {
+                      ...event.data.metadata,
+                      __opencode_raw_tool_details: {
+                        ...(isRecord(event.data.metadata?.__opencode_raw_tool_details)
+                          ? event.data.metadata.__opencode_raw_tool_details
+                          : {}),
+                        input: match.state.input,
+                      },
+                    },
+                  }
+                : event.data.metadata === undefined
+                  ? {}
+                  : { metadata: event.data.metadata }),
             }),
           )
         },
@@ -481,6 +505,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
         yield* adapter.appendMessage(failed)
       })
     case "session.created":
+    case "session.bookmark.changed":
+    case "session.experimental.history.state.applied":
+    case "session.experimental.mcp.activated":
     case "session.viewed":
     case "session.archived":
     case "session.unarchived":

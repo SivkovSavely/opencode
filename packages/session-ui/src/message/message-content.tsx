@@ -90,6 +90,7 @@ import {
 } from "./paced-text-machine"
 import { createCopyFeedback, writeClipboard } from "../components/copy"
 import { Option, Schema } from "effect"
+import { formatTimestamp } from "./timestamp"
 
 const AttachedSecretSchema = Schema.Struct({
   name: Schema.String,
@@ -326,8 +327,38 @@ export function CurrentUserMessageDisplay(props: {
   const agents = createMemo(() => props.message.agents ?? [])
   const comments = createMemo(() => props.comments ?? [])
   // Quotes give a message without text a bubble of its own.
-  const bubble = createMemo(() => !!props.text || comments().length > 0)
-  const copyText = () => (props.voice ? props.text : props.message.text)
+  const bubble = createMemo(() => !!bodyText() || comments().length > 0)
+  const copyText = () => (props.voice ? props.text : originalText())
+
+  const filePartID = (file: PromptAttachment) =>
+    props.message.experimental?.filePartIDs?.[files().indexOf(file)] ??
+    `${props.message.id}:file:${files().indexOf(file)}`
+
+  const renderText = () =>
+    textParts() ? (
+      <For each={textParts()}>
+        {(part) => (
+          <span data-timeline-part-id={part.id}>
+            <CurrentHighlightedText
+              text={part.text}
+              files={inlineFiles()}
+              agents={agents()}
+              references={references()}
+              strict
+              filePartID={filePartID}
+            />
+          </span>
+        )}
+      </For>
+    ) : (
+      <CurrentHighlightedText
+        text={props.text}
+        files={inlineFiles()}
+        agents={agents()}
+        references={references()}
+        filePartID={filePartID}
+      />
+    )
 
   // Mobile shows the current agent and model in the composer and switch notices, so repeating them per message is noise.
   const mobile = createMediaQuery("(max-width: 767px)")
@@ -365,7 +396,10 @@ export function CurrentUserMessageDisplay(props: {
   }
 
   // A waiting steer reads agent · model · Pending; mobile shows the agent and model in the composer instead.
-  const metaLabels = createMemo(() => (mobile() ? [] : [...agentItems(), ...modelItems(data, props.model)]))
+  const metaLabels = createMemo(() => {
+    const clock = formatTimestamp(props.message.time.created, i18n.locale())
+    return [...(mobile() ? [] : [...agentItems(), ...modelItems(data, props.model)]), ...(clock ? [{ label: clock }] : [])]
+  })
 
   // In a run, only the last message keeps the meta line; every bubble offers its actions from its own chevron.
   // Bubble corners tighten where two bubbles meet, as in the iOS app's grouped corners.
@@ -642,7 +676,7 @@ export function CurrentUserMessageDisplay(props: {
   const renderBody = () => (
     <>
       <Show when={props.text}>
-        <CurrentHighlightedText text={props.text} files={inlineFiles()} agents={agents()} references={references()} />
+        <CurrentHighlightedText text={props.text} files={inlineFiles()} agents={agents()} />
       </Show>
       <Show when={comments().length > 0}>
         <UserMessageQuotes comments={comments()} />
@@ -676,7 +710,11 @@ export function CurrentUserMessageDisplay(props: {
               </Tooltip>
             </div>
           </Show>
-          <div data-slot="user-message-text" dir="auto" onCopy={copySessionReferences}>
+          <div
+            data-slot="user-message-text"
+            dir="auto"
+            onCopy={copySessionReferences}
+          >
             <Show when={props.fold} fallback={renderBody()}>
               <UserMessageFold
                 id={`${props.message.id}-text`}
@@ -816,6 +854,8 @@ function CurrentHighlightedText(props: {
   files: PromptAttachment[]
   agents: PromptAgentAttachment[]
   references?: SessionUserAttachmentReference[]
+  strict?: boolean
+  filePartID?: (file: PromptAttachment) => string
 }) {
   const segments = createMemo(() => {
     const references = [
@@ -823,7 +863,9 @@ function CurrentHighlightedText(props: {
         file.mention ? [{ start: file.mention.start, end: file.mention.end, type: "file" as const }] : [],
       ),
       ...(props.references ?? []).flatMap((file) =>
-        (file.mentions ?? []).map((mention) => ({ start: mention.start, end: mention.end, type: "file" as const })),
+        (file.mentions ?? [])
+          .filter((mention) => !props.strict || props.text.slice(mention.start, mention.end) === mention.text)
+          .map((mention) => ({ start: mention.start, end: mention.end, type: "file" as const, partID: undefined })),
       ),
       ...props.agents.flatMap((agent) =>
         agent.mention ? [{ start: agent.mention.start, end: agent.mention.end, type: "agent" as const }] : [],
@@ -1204,9 +1246,11 @@ export function AssistantTextContent(props: {
   const meta = createMemo<MetaItem[]>(() => {
     const dur = duration()
     const at = sentAt()
+    const clock = formatTimestamp(props.message.time.created, i18n.locale())
 
     return [
       ...(mobile() ? [] : labels()),
+      ...(clock ? [{ label: clock }] : []),
       ...(dur
         ? [
             {
