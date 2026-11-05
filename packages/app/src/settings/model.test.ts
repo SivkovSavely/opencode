@@ -40,6 +40,12 @@ describe("settings timeline detail migration", () => {
 })
 
 describe("settings schema", () => {
+  test.each([false, true])("retains the stored Enter/newline preference: %s", (enterNewline) => {
+    const settings = decode({ general: { enterNewline } })
+    expect(settings.general).toMatchObject({ enterNewline })
+    expect(decode(encode(settings))).toEqual(settings)
+  })
+
   test("keeps the values plugins copy out once and discards retired preferences", () => {
     const settings = decode({
       general: {
@@ -106,6 +112,7 @@ describe("settings schema", () => {
         mobileTitlebarPosition: "top",
         followUpBehavior: "steer",
         questionSubmitKey: "enter",
+        enterNewline: false,
       },
       appearance: {
         fontSize: 14,
@@ -159,6 +166,7 @@ describe("settings schema", () => {
         reasoningMode: 3,
         followUpBehavior: "invalid",
         questionSubmitKey: "invalid",
+        enterNewline: "invalid",
         backgroundActivity: "invalid",
         timelineWidth: "invalid",
         questionComposer: "invalid",
@@ -178,6 +186,7 @@ describe("settings schema", () => {
       timelineDetail: timelinePresets[2].value,
       followUpBehavior: "steer",
       questionSubmitKey: "enter",
+      enterNewline: false,
       backgroundActivity: "left",
       timelineWidth: "comfortable",
       sidebarOrganize: "list",

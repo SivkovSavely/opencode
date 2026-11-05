@@ -88,6 +88,7 @@ export type ComposerEditorProps = {
   controller: ComposerEditorModel
   disabled?: boolean
   readOnly?: boolean
+  enterNewline?: boolean
   borderUnderlay?: boolean
   class?: string
   modelControl?: JSX.Element
@@ -386,7 +387,19 @@ export function ComposerEditor(props: ComposerEditorProps) {
 
                 // Safari delivers the Enter that confirms an IME candidate after compositionend, so only its
                 // keyCode 229 shows it belongs to the composition.
-                if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+                if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+                  const submit = mod || event.altKey ? !event.shiftKey : event.shiftKey === !!props.enterNewline
+
+                  if (!submit) {
+                    if (props.enterNewline && !mod && !event.altKey) {
+                      event.preventDefault()
+                      // Keep Enter undoable without splitting the contenteditable into blocks.
+                      document.execCommand("insertLineBreak")
+                    }
+
+                    return
+                  }
+
                   event.preventDefault()
 
                   if (event.repeat) return
