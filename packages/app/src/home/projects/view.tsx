@@ -63,6 +63,7 @@ export type HomeProjectsViewProps = {
   onWheel: (event: WheelEvent) => void
   onChooseProject: (server: ServerConnection.Any) => void
   onFocusServer: (server: ServerConnection.Any) => void
+  onSelectBookmarks?: (server: ServerConnection.Any) => void
   onAuthenticateServer?: (server: ServerConnection.Any) => void
   onToggleCollapsed: (server: ServerConnection.Any) => void
   onEditServer: (server: ServerConnection.Http) => void
@@ -102,10 +103,17 @@ export function HomeProjectsView(props: HomeProjectsViewProps) {
     props.servers.find((server) => ServerConnection.key(server) === props.selection.server),
   )
 
-  const scopedServer = () => (props.serverScope && props.servers.length > 1 && !selected() ? server() : undefined)
+  const scopedServer = () => (props.serverScope && props.servers.length > 1 && !selected() && !props.selection.bookmarks ? server() : undefined)
 
   const label = () => {
     const project = selected()
+
+    if (props.selection.bookmarks) {
+      const conn = server()
+      const name = props.language.t("home.bookmarks")
+
+      return props.scope && props.servers.length > 1 && conn ? `${name} · ${props.serverLabel(conn)}` : name
+    }
 
     if (project) return displayName(project)
     const item = scopedServer()
@@ -134,7 +142,7 @@ export function HomeProjectsView(props: HomeProjectsViewProps) {
               aria-label={props.language.t("home.projects")}
               class="flex h-10 w-full min-w-0 items-center gap-2 rounded-[6px] bg-v2-background-bg-base px-1.5 text-start text-v2-text-text-base hover:bg-v2-background-bg-layer-01 focus-visible:-outline-offset-2"
             >
-              <Show when={selected()} fallback={<Icon name={scopedServer() ? "server" : "folder"} />}>
+              <Show when={selected()} fallback={<Icon name={props.selection.bookmarks ? "bookmark" : scopedServer() ? "server" : "folder"} />}>
                 {(project) => <HomeProjectAvatar project={project()} />}
               </Show>
               <span class="flex min-w-0 flex-1 flex-col leading-[var(--line-height-compact)]">
@@ -159,8 +167,8 @@ export function HomeProjectsView(props: HomeProjectsViewProps) {
             <Show
               when={selected()}
               fallback={
-                <Show when={scopedServer()}>
-                  <Icon name="server" class="shrink-0 text-v2-icon-icon-muted" />
+                <Show when={props.selection.bookmarks || scopedServer()}>
+                  <Icon name={props.selection.bookmarks ? "bookmark" : "server"} class="shrink-0 text-v2-icon-icon-muted" />
                 </Show>
               }
             >
@@ -180,6 +188,10 @@ export function HomeProjectsView(props: HomeProjectsViewProps) {
           >
             <HomeProjectsPanel
               {...props}
+              onSelectBookmarks={props.onSelectBookmarks && ((server) => {
+                props.onSelectBookmarks?.(server)
+                setState("open", false)
+              })}
               onSelectProject={(server, directory) => {
                 props.onSelectProject(server, directory)
                 setState("open", false)
@@ -283,11 +295,28 @@ function HomeProjectsPanel(props: HomeProjectsViewProps) {
           }}
           onScroll={(event) => updateFades(event.currentTarget)}
         >
-          <Show when={props.dropdown && props.servers.length === 1}>
+          <For each={props.onSelectBookmarks ? props.servers : []}>
+            {(server) => (
+              <HomeProjectNavButton
+                type="button"
+                data-selected={
+                  props.selection.bookmarks && props.selection.server === ServerConnection.key(server) ? "" : undefined
+                }
+                onClick={() => props.onSelectBookmarks?.(server)}
+              >
+                <Icon name="bookmark" size="small" />
+                <span class={HOME_PROJECT_NAV_LABEL}>
+                  {props.language.t("home.bookmarks")}
+                  {props.servers.length > 1 ? ` · ${props.serverLabel(server)}` : ""}
+                </span>
+              </HomeProjectNavButton>
+            )}
+          </For>
+          <Show when={(props.dropdown || props.selection.bookmarks) && props.servers.length === 1}>
             <HomeProjectNavButton
               type="button"
               class="mb-1"
-              data-selected={!props.selection.directory ? "" : undefined}
+              data-selected={!props.selection.directory && !props.selection.bookmarks ? "" : undefined}
               onClick={() => props.onFocusServer(props.servers[0])}
             >
               <Icon name="folder" />
@@ -338,7 +367,9 @@ function HomeProjectsPanel(props: HomeProjectsViewProps) {
                         server={item}
                         {...props}
                         {...contextMenuProps}
-                        selected={props.selection.server === ServerConnection.key(item) && !props.selection.directory}
+                        selected={
+                          props.selection.server === ServerConnection.key(item) && !props.selection.directory && !props.selection.bookmarks
+                        }
                         collapsed={collapsed()}
                         health={props.serverHealth(item)}
                       />

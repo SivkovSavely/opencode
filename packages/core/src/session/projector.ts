@@ -993,6 +993,15 @@ const layer = Layer.effectDiscard(
     yield* bus.project(SessionEvent.Renamed, (event) =>
       setSession(db, event.data.sessionID, { title: event.data.title, time_updated: event.created }),
     )
+    yield* bus.project(SessionEvent.BookmarkChanged, (event) =>
+      db
+        .update(SessionTable)
+        // Organization is not activity; explicitly bypass the column's onUpdate clock.
+        .set({ bookmarked: event.data.bookmarked, time_updated: sql`${SessionTable.time_updated}` })
+        .where(eq(SessionTable.id, event.data.sessionID))
+        .run()
+        .pipe(Effect.orDie),
+    )
     yield* bus.project(SessionEvent.MetadataUpdated, (event) =>
       Effect.gen(function* () {
         const existing = yield* SessionCwdStore.read(db, event.data.sessionID)

@@ -27,7 +27,7 @@ export function createHomeController() {
   const env = createMemo(
     (): HomeEnvSnapshot => ({
       hydrated: layout.ready() && servers.hydrated() && pluginServers.ready(),
-      stored: { server: layout.home.selection().server, directory: layout.home.selection().directory },
+      stored: { ...layout.home.selection() },
       servers: servers.visible.map((conn) => {
         const key = ServerConnection.key(conn)
         const ctx = global.serverCtx(key)
@@ -126,6 +126,8 @@ export function createHomeController() {
   return {
     selection: {
       value: selection,
+      selectBookmarks: (conn: ServerConnection.Any) =>
+        send({ type: "bookmarks.selected", server: ServerConnection.key(conn) }),
       focusServer: (conn: ServerConnection.Any) => send({ type: "server.focused", server: ServerConnection.key(conn) }),
     },
     server: {

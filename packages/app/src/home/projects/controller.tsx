@@ -66,6 +66,10 @@ export function createHomeProjectsController(home: HomeController, options?: { a
       value: home.selection.value,
     },
     server: {
+      bookmarks: (conn: ServerConnection.Any) => {
+        if (actions.authenticate(conn, home.selection.selectBookmarks)) return
+        home.selection.selectBookmarks(conn)
+      },
       list: home.server.list,
       health: home.server.health,
       label: home.server.label,

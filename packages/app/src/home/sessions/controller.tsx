@@ -3,7 +3,7 @@ import { useDialog } from "@opencode/ui/context/dialog"
 import { Button } from "@opencode/ui/button"
 import { DialogFooter, DialogHeader, DialogTitleGroup, Dialog } from "@opencode/ui/dialog"
 import { prefersReducedMotion } from "@opencode/ui/motion"
-import { hashKey, onlineManager, useQuery, useQueryClient } from "@tanstack/solid-query"
+import { hashKey, isCancelledError, onlineManager, useQuery, useQueryClient } from "@tanstack/solid-query"
 import {
   type Accessor,
   createEffect,
@@ -16,9 +16,10 @@ import {
 } from "solid-js"
 import { notifySessionTabsRemoved } from "@/shell/titlebar/session-events"
 import { useCommand } from "@/shell/commands/command"
-import { HOME_SESSION_LIMIT, mergeHomeSessionIndex, retainHomeSessions } from "@/home/sessions/index"
+import { HOME_SESSION_LIMIT, retainHomeSessions } from "@/home/sessions/index"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection } from "@/runtime/server/registry"
+import { mergeRootSessionIndex } from "@/runtime/server/session-index"
 import { useGlobal } from "@/runtime/server/runtime"
 import { sessionHasOpenTab, useTabs } from "@/shell/tabs/tabs"
 import { errorMessage } from "@/shell/layout/helpers"
@@ -38,7 +39,13 @@ import { usePlatform } from "@/runtime/platform/platform"
 import { sessionLabel, sessionTitle } from "@/session/title"
 import { showToast } from "@/shell/notifications/toast"
 import { archiveHomeSession } from "./archive"
-import { homeSessionsQuery, lookupHomeSession, projectSessionDirectories, projectSessionsQuery } from "./queries"
+import {
+  homeSessionsQuery,
+  homeSessionsQueryKey,
+  lookupHomeSession,
+  projectSessionDirectories,
+  projectSessionsQuery,
+} from "./queries"
 import {
   HOME_SESSIONS_STALE_MS,
   INITIAL_HOME_SESSIONS_LOAD_STATE,
@@ -71,9 +78,10 @@ export function createHomeSessionsController(home: HomeController) {
   const platform = usePlatform()
   const queryClient = useQueryClient()
   const global = useGlobal()
+  const bookmarks = () => !!home.selection.value().bookmarks
 
   const projectDirectories = createMemo(() => {
-    const selected = home.selection.value().directory
+    const selected = bookmarks() ? undefined : home.selection.value().directory
 
     if (!selected) return
     const project = home.project.selected()
@@ -86,7 +94,7 @@ export function createHomeSessionsController(home: HomeController) {
   const [cacheVersion, setCacheVersion] = createSignal(0)
   const loadTimers: Partial<Record<HomeSessionsTimer, ReturnType<typeof setTimeout>>> = {}
 
-  // Only a change of server or of its connection retargets the list. The cache is keyed by the connection itself.
+  // Each server owns separate Recent and Bookmarks caches; picking a project only filters Recent.
   const focus = createMemo(
     () => {
       const conn = home.server.focused()
@@ -94,10 +102,18 @@ export function createHomeSessionsController(home: HomeController) {
       if (!conn) return
       const key = ServerConnection.key(conn)
 
-      return { conn, key, connection: homeSessionsConnection(conn, key) }
+      const marked = bookmarks()
+
+      return {
+        conn,
+        key,
+        marked,
+        queryKey: homeSessionsQueryKey(conn, marked),
+        connection: homeSessionsConnection(conn, key),
+      }
     },
     undefined,
-    { equals: (a, b) => a?.conn === b?.conn && a?.connection === b?.connection },
+    { equals: (a, b) => a?.conn === b?.conn && a?.marked === b?.marked && a?.connection === b?.connection },
   )
 
   function homeSessionsConnection(
@@ -118,7 +134,7 @@ export function createHomeSessionsController(home: HomeController) {
 
   function homeSessionsTarget(current = focus()): HomeSessionsTarget | undefined {
     if (!current) return
-    const cache = queryClient.getQueryState<SessionInfo[]>(["home-sessions", current.conn])
+    const cache = queryClient.getQueryState<SessionInfo[]>(current.queryKey)
     const cached = cache?.data !== undefined
 
     return {
@@ -161,51 +177,78 @@ export function createHomeSessionsController(home: HomeController) {
       return
     }
 
-    const conn = home.server.list().find((item) => ServerConnection.key(item) === effect.server)
+    const current = focus()
+
+    if (!current || current.key !== effect.server) return
+    const conn = current.conn
 
     if (effect.type === "fetch.cancel") {
-      if (conn) void queryClient.cancelQueries({ queryKey: ["home-sessions", conn], exact: true })
+      void queryClient.cancelQueries({ queryKey: current.queryKey, exact: true })
 
       return
     }
 
     const attempt = effect.attempt
-    const ctx = conn ? home.server.context(conn) : undefined
+    const ctx = home.server.context(conn)
 
-    if (!conn || !ctx) {
+    if (!ctx) {
       dispatchLoad({ type: "fetch.failed", attempt, message: language.t("common.requestFailed") })
 
       return
     }
 
     // Through the shared query, so a fetch the sidebar already started is joined and the result lands in its cache.
-    void queryClient.fetchQuery({ ...homeSessionsQuery(conn, ctx), staleTime: 0 }).then(
-      () => dispatchLoad({ type: "fetch.succeeded", attempt, reducedMotion: prefersReducedMotion() }),
-      (cause) =>
-        dispatchLoad({
-          type: "fetch.failed",
-          attempt,
-          message: errorMessage(cause, language.t("common.requestFailed")),
-        }),
+    void queryClient.fetchQuery({ ...homeSessionsQuery(conn, ctx, current.marked), staleTime: 0 }).then(
+      () => {
+        // Cancelling a refresh can resolve with its previous (already invalidated) snapshot.
+        if (current.marked && queryClient.getQueryState(current.queryKey)?.isInvalidated) refreshCancelled()
+        dispatchLoad({ type: "fetch.succeeded", attempt, reducedMotion: prefersReducedMotion() })
+      },
+      (cause) => {
+        if (current.marked && isCancelledError(cause) && refreshCancelled()) return
+        dispatchLoad({ type: "fetch.failed", attempt, message: errorMessage(cause, language.t("common.requestFailed")) })
+      },
     )
+
+    function refreshCancelled() {
+      const state = load()
+      const target = focus()
+
+      // The origin invalidates after cancelling an obsolete snapshot. A second cancel can revert to an
+      // already-invalidated cache with no new invalidate notification. Only restart the live attempt.
+      if (state.status !== "loading" && state.status !== "refreshing") return false
+      if (state.attempt !== attempt || target?.conn !== conn || !target.marked) return false
+      const next = homeSessionsTarget(target)
+
+      if (next?.connection !== "connected") return false
+      dispatchLoad({ type: "context.changed", target: undefined })
+      dispatchLoad({ type: "context.changed", target: { ...next, stale: true } })
+      return true
+    }
   }
 
-  createEffect(() => {
+  createEffect((previous: ReturnType<typeof focus>) => {
     const current = focus()
+    // Reset the phase, not the cache or attempt counter, when switching lists on the same server.
+    if (previous && (previous.conn !== current?.conn || previous.marked !== current?.marked))
+      dispatchLoad({ type: "context.changed", target: undefined })
     untrack(() => dispatchLoad({ type: "context.changed", target: homeSessionsTarget(current) }))
+    return current
   })
 
   // The query refetched on invalidation and on reconnect while stale; the machine keeps both.
   onCleanup(
     queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== "updated" || event.query.queryKey[0] !== "home-sessions") return
-      setCacheVersion((version) => version + 1)
+      if (event.type !== "updated") return
+      const family = event.query.queryKey[0]
 
-      if (event.action.type !== "invalidate") return
+      if (family !== "home-sessions" && family !== "home-bookmarks") return
       const current = untrack(focus)
 
-      if (current?.connection !== "connected" || event.query.queryHash !== hashKey(["home-sessions", current.conn]))
-        return
+      if (!current || event.query.queryHash !== hashKey(current.queryKey)) return
+      setCacheVersion((version) => version + 1)
+
+      if (event.action.type !== "invalidate" || current.connection !== "connected") return
       dispatchLoad({ type: "refresh", server: current.key })
     }),
   )
@@ -223,9 +266,9 @@ export function createHomeSessionsController(home: HomeController) {
     // The machine settles after the cache write it reports, so a new phase always reads the new list.
     cacheVersion()
     load()
-    const conn = home.server.focused()
+    const current = focus()
 
-    return (conn && queryClient.getQueryData<SessionInfo[]>(["home-sessions", conn])) || []
+    return (current && queryClient.getQueryData<SessionInfo[]>(current.queryKey)) || []
   })
 
   const scoped = useQuery(() =>
@@ -238,16 +281,16 @@ export function createHomeSessionsController(home: HomeController) {
 
     if (!ctx || !conn) return []
 
-    return retainHomeSessions(
-      ctx.data.session.apply(
-        mergeHomeSessionIndex(
-          [...fetchedSessions(), ...(scoped.isPending ? [] : (scoped.data?.().sessions ?? []))],
-          ctx.data.session.known(),
-        ),
-      ),
-      HOME_SESSION_LIMIT,
-      Date.now(),
-    )
+    const fetched = bookmarks()
+      ? fetchedSessions()
+      : [...fetchedSessions(), ...(scoped.isPending ? [] : (scoped.data?.().sessions ?? []))]
+    const sessions = ctx.data.session
+      .apply(mergeRootSessionIndex(fetched, ctx.data.session.known()))
+      .filter((session) => session.time.archived === undefined)
+
+    return bookmarks()
+      ? sessions.filter((session) => session.experimental?.bookmarked)
+      : retainHomeSessions(sessions, HOME_SESSION_LIMIT, Date.now())
   })
 
   const allRecords = createMemo(() =>
@@ -259,7 +302,7 @@ export function createHomeSessionsController(home: HomeController) {
     }),
   )
 
-  const records = createMemo(() => allRecords().slice(0, HOME_SESSION_LIMIT))
+  const records = createMemo(() => (bookmarks() ? allRecords() : allRecords().slice(0, HOME_SESSION_LIMIT)))
   const groups = createMemo(() => groupSessions(records(), language))
   const prefetched = new Set<string>()
 
@@ -355,9 +398,11 @@ export function createHomeSessionsController(home: HomeController) {
       .then(() => {
         ctx.data.session.remember({ ...(ctx.data.session.get(session.id) ?? session), title: next })
         // Rename advances time.updated server-side; like the iOS app, the session moves when the list next reloads.
-        queryClient.setQueryData<SessionInfo[]>(["home-sessions", conn], (current) =>
-          current?.map((item) => (item.id === session.id ? { ...item, title: next } : item)),
-        )
+        for (const marked of [false, true]) {
+          queryClient.setQueryData<SessionInfo[]>(homeSessionsQueryKey(conn, marked), (current) =>
+            current?.map((item) => (item.id === session.id ? { ...item, title: next } : item)),
+          )
+        }
 
         return true
       })
@@ -425,10 +470,13 @@ export function createHomeSessionsController(home: HomeController) {
       if (effect.type === "session.removed") {
         const conn = serverContext(props.server)?.conn
 
-        if (conn)
-          queryClient.setQueryData<SessionInfo[]>(["home-sessions", conn], (current) =>
-            current?.filter((item) => !effect.target.removedIDs.includes(item.id)),
-          )
+        if (conn) {
+          for (const marked of [false, true]) {
+            queryClient.setQueryData<SessionInfo[]>(homeSessionsQueryKey(conn, marked), (current) =>
+              current?.filter((item) => !effect.target.removedIDs.includes(item.id)),
+            )
+          }
+        }
         notifySessionTabsRemoved({
           server: props.server,
           directory: props.session.location.directory,
@@ -484,6 +532,15 @@ export function createHomeSessionsController(home: HomeController) {
     )
   }
 
+  function eligible(session: SessionInfo) {
+    const current = home.server.focusedContext()?.data.session.apply([session])[0]
+    return (
+      !!current &&
+      current.time.archived === undefined &&
+      (!bookmarks() || (!current.parentID && !!current.experimental?.bookmarked))
+    )
+  }
+
   return {
     copy: {
       language,
@@ -491,6 +548,7 @@ export function createHomeSessionsController(home: HomeController) {
     data: {
       records,
       groups,
+      bookmarks,
       listView: createMemo(() => selectHomeSessionsListView(load(), groups().length > 0)),
       loading: () => selectHomeSessionsSearchLoading(load()),
       retry: () => dispatchLoad({ type: "retry" }),
@@ -504,16 +562,17 @@ export function createHomeSessionsController(home: HomeController) {
       sync: syncLocations,
     },
     session: {
+      eligible,
       showProjectName: () => !home.project.selected(),
       server: () => home.selection.value().server,
-      canCreate: () => !!home.project.newSession(),
+      canCreate: () => !bookmarks() && !!home.project.newSession(),
       lookup: async (sessionID: string, signal?: AbortSignal) => {
         const ctx = home.server.focusedContext()
 
         if (!ctx) return
         const result = await lookupHomeSession(ctx, sessionID, signal)
 
-        if (!result) return
+        if (!result || ctx !== home.server.focusedContext() || !eligible(result)) return
 
         return buildHomeSessionRecords({
           sessions: () => [result],

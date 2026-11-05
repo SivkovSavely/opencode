@@ -315,6 +315,21 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     if (sessionID) exporter.export({ server: server.key, sessionID })
   }
 
+  const toggleBookmark = async () => {
+    const info = actions.session.data.info()
+
+    if (!info || info.parentID) return
+    try {
+      await data.session.bookmark.toggle(info)
+    } catch (error) {
+      showToast({
+        variant: "error",
+        title: language.t("common.requestFailed"),
+        description: formatServerError(error, language.t),
+      })
+    }
+  }
+
   const copySessionID = async () => {
     const sessionID = actions.session.identity.params.id
 
@@ -598,6 +613,19 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
         !actions.session.identity.params.id ||
         exporter.exporting({ server: server.key, sessionID: actions.session.identity.params.id }),
       onSelect: exportSession,
+    }),
+    sessionCommand({
+      id: "session.bookmark",
+      title: language.t(
+        actions.session.data.info()?.experimental?.bookmarked
+          ? "command.session.bookmark.remove"
+          : "command.session.bookmark.add",
+      ),
+      disabled:
+        !actions.session.data.info() ||
+        !!actions.session.data.info()?.parentID ||
+        data.session.bookmark.pending(actions.session.identity.params.id ?? ""),
+      onSelect: toggleBookmark,
     }),
     sessionCommand({
       id: "session.copyID",

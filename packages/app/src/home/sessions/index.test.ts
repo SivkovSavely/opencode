@@ -7,6 +7,7 @@ import {
   HOME_SESSION_LIMIT,
   HOME_SESSION_PAGE_LIMIT,
   loadHomeSessionIndex,
+  loadHomeBookmarks,
   mergeHomeSessionIndex,
   parseHomeSessionIndex,
   retainHomeSessions,
@@ -41,6 +42,26 @@ const history = (directory: string, count: number) =>
 const ids = (sessions: SessionInfo[]) => sessions.map((item) => item.id)
 
 describe("Home session index", () => {
+  test("loads complete filtered bookmark pages without recent or project cutoffs", async () => {
+    const all = history("/closed-project", HOME_SESSION_PAGE_LIMIT + 2).map((item) => ({
+      ...item,
+      experimental: { bookmarked: true },
+      time: { created: 1, updated: 1 },
+    }))
+    const calls: string[] = []
+    const result = await loadHomeBookmarks(async (input) => {
+      expect(input["experimental.bookmarked"]).toBe(true)
+      expect(input.parentID).toBeNull()
+      expect(input.archived).toBe(false)
+      calls.push(input.cursor ?? "first")
+      return input.cursor
+        ? { data: all.slice(HOME_SESSION_PAGE_LIMIT), cursor: {} }
+        : { data: all.slice(0, HOME_SESSION_PAGE_LIMIT), cursor: { next: "second" } }
+    })
+    expect(calls).toEqual(["first", "second"])
+    expect(ids(result)).toEqual(ids(all))
+  })
+
   test("loads one bounded page of the newest sessions", async () => {
     const all = history("/repo", HOME_SESSION_PAGE_LIMIT + 1)
     const calls: Array<{ limit: number; order: "desc"; cursor?: string; parentID: null }> = []

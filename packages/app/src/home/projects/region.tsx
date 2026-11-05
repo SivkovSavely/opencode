@@ -37,6 +37,10 @@ export function HomeProjects(props: {
         props.projects.server.focus(server)
         props.onPick?.()
       }}
+      onSelectBookmarks={(server) => {
+        props.projects.server.bookmarks(server)
+        props.onPick?.()
+      }}
       onAuthenticateServer={props.projects.server.authenticate}
       onToggleCollapsed={props.projects.server.toggleCollapsed}
       onEditServer={props.projects.server.edit}
