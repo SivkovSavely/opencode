@@ -228,6 +228,54 @@ const signIns: ReadonlyArray<{
   readonly run: (server: Server) => Effect.Effect<void, unknown, Scope.Scope>
 }> = [
   {
+    name: "unrelated callbacks cannot consume a pending sign-in",
+    run: (server) =>
+      Effect.gen(function* () {
+        const previous = credential({ url: server.url })
+        const store = memoryCredentials([previous])
+        const first = yield* signIn(server.url, { client_id: "client" }, store)
+        const second = yield* signIn(server.url, { client_id: "client" }, store)
+        const callback = second.redirect()
+        expect(callback.origin).not.toBe(first.redirect().origin)
+        for (const query of [
+          "code=untrusted",
+          "state=&code=untrusted",
+          first.redirect("wrong-listener").search,
+          "error=access_denied",
+          "state=unrelated&error=access_denied",
+        ]) {
+          callback.search = query
+          expect((yield* Effect.promise(() => fetch(callback))).status).toBe(400)
+        }
+        expect(server.state.tokens).toHaveLength(0)
+        expect((yield* Effect.promise(() => fetch(first.redirect("first")))).status).toBe(200)
+        expect((yield* Effect.promise(() => fetch(first.redirect("first")))).status).toBe(409)
+        expect((yield* first.authorization.callback).access).toBe("a2")
+        expect((yield* Effect.promise(() => fetch(second.redirect("second")))).status).toBe(200)
+        expect((yield* second.authorization.callback).access).toBe("a2")
+        expect(server.state.tokens.map((request) => request.get("code"))).toEqual(["first", "second"])
+        expect(yield* store.get(id)).toEqual(previous)
+      }),
+  },
+  {
+    name: "authorization errors and missing codes fail only the matching sign-in",
+    run: (server) =>
+      Effect.gen(function* () {
+        const waiting = yield* signIn(server.url, { client_id: "client" })
+        for (const error of ["Synthetic authorization rejected", undefined]) {
+          const rejected = yield* signIn(server.url, { client_id: "client" })
+          const callback = rejected.redirect()
+          callback.searchParams.delete("code")
+          if (error) callback.searchParams.set("error_description", error)
+          expect((yield* Effect.promise(() => fetch(callback))).status).toBe(400)
+          expect((yield* Effect.flip(rejected.authorization.callback)).message).toBe(error ?? "Missing authorization code")
+        }
+        expect((yield* Effect.promise(() => fetch(waiting.redirect()))).status).toBe(200)
+        expect((yield* waiting.authorization.callback).access).toBe("a2")
+        expect(server.state.tokens.map((request) => request.get("code"))).toEqual(["accepted"])
+      }),
+  },
+  {
     // Browsers reach the callback without OAuth parameters for preflights, prefetches and reloads.
     name: "completes through the loopback callback once, ignoring requests without OAuth parameters",
     run: (server) =>
