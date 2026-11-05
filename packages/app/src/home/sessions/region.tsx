@@ -17,6 +17,7 @@ export function HomeSessions(props: {
         <HomeSessionsView
           language={props.sessions.copy.language}
           groups={props.search.result.groups()}
+          bookmarks={props.sessions.data.bookmarks()}
           listView={props.sessions.data.listView()}
           onRetry={props.sessions.data.retry}
           desktop={props.sessions.platform.desktop}

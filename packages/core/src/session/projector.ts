@@ -1,7 +1,7 @@
 export * as SessionProjector from "./projector.js"
 
 import { castDraft, produce, type WritableDraft } from "immer"
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, notExists, or, sql, type SQL } from "drizzle-orm"
 import { DateTime, Effect, Layer, Option, Schema, Stream } from "effect"
 import path from "path"
 import { Config } from "../config.js"
@@ -976,6 +976,8 @@ const layer = Layer.effectDiscard(
       }),
       Effect.forkScoped({ startImmediately: true }),
     )
+    registered.set(bus, db)
+    yield* Effect.addFinalizer(() => Effect.sync(() => registered.delete(bus)))
   }),
 )
 
@@ -1012,6 +1014,153 @@ function projectSession(
           .pipe(Effect.orDie)
         if (!stored) return yield* Effect.die(new SessionAlreadyProjected())
       })
+    case SessionEvent.HistoricalMessageImported.type:
+      return Effect.gen(function* () {
+        const message = Schema.decodeUnknownSync(SessionMessage.Info)(event.data.message)
+        if (
+          message.type === "assistant" &&
+          (message.time.completed === undefined ||
+            message.content.some(
+              (item) => item.type === "tool" && (item.state.status === "running" || item.state.status === "streaming"),
+            ))
+        )
+          return yield* Effect.die(new Error("Historical admission requires settled assistant/tool state"))
+        if ((message.type === "shell" || message.type === "compaction") && message.status === "running")
+          return yield* Effect.die(new Error("Historical admission cannot restore executable pending work"))
+        yield* run(db, event)
+        yield* touch(db, event)
+        if (
+          (message.type === "assistant" || message.type === "compaction") &&
+          message.cost !== undefined &&
+          message.tokens !== undefined
+        )
+          yield* applyUsage(db, event.data.sessionID, { cost: message.cost, tokens: message.tokens }, event.created)
+      })
+    case SessionEvent.HistoricalStateApplied.type:
+      return Effect.gen(function* () {
+        if (event.data.deleted) {
+          // Deleted source aggregates are admitted without ever constructing their Session projection.
+          const existing = yield* db
+            .select({ id: SessionTable.id })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, event.data.sessionID))
+            .get()
+            .pipe(Effect.orDie)
+          if (existing)
+            return yield* Effect.die(new Error("Historical deleted aggregate must not have a live projection"))
+          return
+        }
+        if (event.data.keep !== undefined) {
+          const boundary = yield* db
+            .select({ seq: SessionMessageTable.seq })
+            .from(SessionMessageTable)
+            .where(
+              and(
+                eq(SessionMessageTable.session_id, event.data.sessionID),
+                eq(SessionMessageTable.id, event.data.keep),
+              ),
+            )
+            .get()
+            .pipe(Effect.orDie)
+          if (!boundary) return yield* Effect.die(new Error("Historical retained boundary message not found"))
+          yield* SessionBlob.releaseFrom(db, event.data.sessionID, boundary.seq + 1)
+          yield* db
+            .delete(SessionMessageTable)
+            .where(
+              and(eq(SessionMessageTable.session_id, event.data.sessionID), gt(SessionMessageTable.seq, boundary.seq)),
+            )
+            .run()
+            .pipe(Effect.orDie)
+          yield* db
+            .update(SessionTable)
+            .set({ revert: null, time_updated: event.created })
+            .where(eq(SessionTable.id, event.data.sessionID))
+            .run()
+            .pipe(Effect.orDie)
+        }
+        if (event.data.revert !== undefined)
+          yield* db
+            .update(SessionTable)
+            .set({ revert: event.data.revert, time_updated: event.created })
+            .where(eq(SessionTable.id, event.data.sessionID))
+            .run()
+            .pipe(Effect.orDie)
+        const state = event.data.state
+        if (!state) {
+          if (event.data.keep !== undefined || event.data.revert !== undefined) return
+          return yield* Effect.die(new Error("Historical Session state is required"))
+        }
+        for (const [messageID, metadata] of Object.entries(state.messageMetadata ?? {})) {
+          const stored = yield* db
+            .select()
+            .from(SessionMessageTable)
+            .where(
+              and(
+                eq(SessionMessageTable.session_id, event.data.sessionID),
+                eq(SessionMessageTable.id, SessionMessage.ID.make(messageID)),
+              ),
+            )
+            .get()
+            .pipe(Effect.orDie)
+          if (!stored) return yield* Effect.die(new Error(`Historical metadata message missing: ${messageID}`))
+          const [row] = yield* SessionHistory.withParts(db, [stored])
+          if (!row) return yield* Effect.die(new Error(`Historical metadata row missing: ${messageID}`))
+          const message = SessionHistory.decodeMessageRowSync(row)
+          yield* db
+            .update(SessionMessageTable)
+            .set({
+              data: {
+                ...stored.data,
+                metadata: { ...message.metadata, historicalWitnessMetadata: metadata },
+              },
+            })
+            .where(eq(SessionMessageTable.id, stored.id))
+            .run()
+            .pipe(Effect.orDie)
+        }
+        yield* db
+          .update(SessionTable)
+          .set({
+            ...(state.placement === undefined
+              ? {}
+              : {
+                  project_id: state.placement.projectID,
+                  directory: state.placement.location.directory,
+                  workspace_id: state.placement.location.workspaceID ?? null,
+                  parent_id: state.placement.parentID,
+                  path: state.placement.subpath ?? null,
+                }),
+            title: state.title,
+            slug: state.slug,
+            version: state.version,
+            bookmarked: state.bookmarked,
+            agent: state.agent ?? null,
+            model: state.model ?? null,
+            metadata: McpActivation.strip(state.metadata),
+            ...(state.cost === undefined ? {} : { cost: state.cost }),
+            ...(state.tokens === undefined
+              ? {}
+              : {
+                  tokens_input: state.tokens.input,
+                  tokens_output: state.tokens.output,
+                  tokens_reasoning: state.tokens.reasoning,
+                  tokens_cache_read: state.tokens.cache.read,
+                  tokens_cache_write: state.tokens.cache.write,
+                }),
+            share_url: state.shareURL ?? null,
+            summary_additions: state.summary?.additions ?? null,
+            summary_deletions: state.summary?.deletions ?? null,
+            summary_files: state.summary?.files ?? null,
+            summary_diffs: state.summaryDiffs ? [...state.summaryDiffs] : null,
+            revert: state.revert ?? null,
+            time_created: state.time.created,
+            time_updated: state.time.updated,
+            time_archived: state.time.archived ?? null,
+          })
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .run()
+          .pipe(Effect.orDie)
+      })
     case SessionEvent.Moved.type:
       return Effect.gen(function* () {
         yield* run(db, event)
@@ -1041,9 +1190,36 @@ function projectSession(
       })
     case SessionEvent.Renamed.type:
       return setSession(db, event.data.sessionID, { title: event.data.title, time_updated: event.created })
+    case SessionEvent.BookmarkChanged.type:
+      return setSession(db, event.data.sessionID, {
+        bookmarked: event.data.bookmarked,
+        time_updated: sql`${SessionTable.time_updated}`,
+      })
     case SessionEvent.MetadataUpdated.type:
       return Effect.gen(function* () {
-        const existing = yield* SessionCwdStore.read(db, event.data.sessionID)
+        const current = yield* db
+          .select({ metadata: SessionTable.metadata })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        yield* setSession(db, event.data.sessionID, {
+          metadata: SessionCwdStore.writeStored(
+            McpActivation.retain(event.data.metadata, current?.metadata),
+            SessionCwdStore.readStored(current?.metadata).cwd,
+          ),
+          time_updated: event.created,
+        })
+      })
+    case SessionEvent.McpActivated.type:
+      return Effect.gen(function* () {
+        const current = yield* db
+          .select({ metadata: SessionTable.metadata })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        if (!current) return yield* Effect.die(new Error(`Session not found: ${event.data.sessionID}`))
         yield* setSession(db, event.data.sessionID, {
           metadata: SessionCwdStore.writeStored(event.data.metadata, existing),
           time_updated: event.created,
@@ -1200,9 +1376,9 @@ function projectSession(
           revert: null,
           time_updated: event.created,
         })
-        yield* InstructionState.rewind(db, event.data.sessionID, boundary.seq)
-        yield* SessionBlob.releaseFrom(db, event.data.sessionID, boundary.seq)
-        yield* repl.releaseFrom(db, event.data.sessionID, boundary.seq)
+        yield* InstructionState.rewind(db, event.data.sessionID, cutoff)
+        yield* SessionBlob.releaseFrom(db, event.data.sessionID, cutoff)
+        yield* repl.releaseFrom(db, event.data.sessionID, cutoff)
       })
     case SessionEvent.MessageContentUpdated.type:
     case SessionEvent.Synthetic.type:

@@ -2,7 +2,9 @@ export * as Session from "./session.js"
 export * from "./session/schema.js"
 
 import { AI } from "@opencode/ai/effect"
-import { DateTime, Effect, Layer, Context, Option, Stream } from "effect"
+import { DateTime, Deferred, Effect, Layer, Context, Option, Scope, Stream } from "effect"
+import { RuntimeDrainingError, SessionRetirement } from "./session/retirement.js"
+import { RetirementCoverage } from "./session/retirement-coverage.js"
 import { ListAnchor, ListCursor, ListFilter } from "@opencode/schema/session"
 import { and, desc, eq } from "drizzle-orm"
 import { Project } from "./project.js"
@@ -30,6 +32,7 @@ import { SessionRunner } from "./session/runner/index.js"
 import { SessionStore } from "./session/store.js"
 import { SessionExecution } from "./session/execution.js"
 import {
+  BookmarkChildError,
   AttachmentError,
   BusyError,
   ClosedError,
@@ -207,6 +210,10 @@ export interface Interface {
   readonly switchAgent: (input: { sessionID: SessionSchema.ID; agent: Agent.ID }) => Effect.Effect<void, NotFoundError>
   readonly switchModel: (input: { sessionID: SessionSchema.ID; model: Model.Ref }) => Effect.Effect<void, NotFoundError>
   readonly rename: (input: { sessionID: SessionSchema.ID; title: string }) => Effect.Effect<void, NotFoundError>
+  readonly setBookmarked: (input: {
+    sessionID: SessionSchema.ID
+    bookmarked: boolean
+  }) => Effect.Effect<void, NotFoundError | BookmarkChildError>
   readonly archive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly unarchive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly setMetadata: (input: {
@@ -254,10 +261,10 @@ export interface Interface {
   ) => ReturnType<Session.Handle["skill"]>
   readonly compact: (
     input: CompactInput,
-  ) => Effect.Effect<SessionInbox.Compaction, NotFoundError | ClosedError | CompactionConflictError>
+  ) => Effect.Effect<SessionInbox.Compaction, NotFoundError | ClosedError | CompactionConflictError | RuntimeDrainingError>
   readonly wait: (id: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
-  readonly background: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
+  readonly background: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError | RuntimeDrainingError>
   readonly resume: (
     sessionID: SessionSchema.ID,
   ) => Effect.Effect<void, NotFoundError | ClosedError | SessionRunner.RunError>
@@ -299,6 +306,10 @@ const layer = Layer.effect(
     const moves = yield* SessionMove.Service
     const jobs = yield* Job.Service
     const repl = yield* CodeModeRepl.Service
+    const childLinks = yield* SessionChild.make(db, store, bus)
+    const scope = yield* Scope.Scope
+    const stoppingDeletes = new Map<SessionSchema.ID, Deferred.Deferred<SessionChild.DeletedReport[]>>()
+    const observingDeletes = new Set<SessionMessage.ID>()
     const environments = yield* SessionEnvironment.Service
     const locations = yield* LocationServiceMap.Service
     const sessions = yield* Session.make()
@@ -537,6 +548,7 @@ const layer = Layer.effect(
       switchAgent: (input) => sessions.operations.switchAgent(input.sessionID, input),
       switchModel: (input) => sessions.operations.switchModel(input.sessionID, input),
       rename: (input) => sessions.operations.rename(input.sessionID, input),
+      setBookmarked: (input) => sessions.operations.setBookmarked(input.sessionID, input),
       archive: sessions.operations.archive,
       unarchive: sessions.operations.unarchive,
       setMetadata: (input) => sessions.operations.setMetadata(input.sessionID, input),
@@ -554,6 +566,8 @@ const layer = Layer.effect(
       wait: sessions.operations.wait,
       active: execution.active,
       background: Effect.fn("Session.background")(function* (sessionID) {
+        yield* ManagedTask.reject(db, sessionID)
+        yield* SessionRetirement.assertOpen(db, sessionID)
         yield* result.get(sessionID)
         const backgrounded = yield* jobs.backgroundAll({ sessionID })
         if (backgrounded.length === 0) return

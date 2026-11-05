@@ -117,7 +117,10 @@ export const SessionsQuery = Schema.Struct({
   limit: Schema.NumberFromString.pipe(Schema.decodeTo(PositiveInt), Schema.optional).annotate({
     description: "Maximum number of sessions to return. Defaults to the newest 50 sessions.",
   }),
-  ...Session.ListFilter.fields,
+  ...Struct.omit(Session.ListFilter.fields, ["experimental"]),
+  "experimental.bookmarked": BooleanFromString.pipe(Schema.optional).annotateKey({
+    description: "Experimental: may change without compatibility guarantees. Filter by bookmark state.",
+  }),
   search: Session.ListFilter.fields.search.annotateKey({
     description: "Only sessions whose title contains this text, ignoring case. % and _ act as wildcards.",
   }),
@@ -348,6 +351,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         params: { sessionID: Session.ID },
         payload: Schema.Struct({
           title: Schema.String.pipe(Schema.optional),
+          experimental: Schema.Struct({ bookmarked: Schema.Boolean.pipe(Schema.optional) }).pipe(Schema.optional),
           metadata: Session.Metadata.pipe(Schema.optional),
           permissions: Permission.Ruleset.pipe(Schema.optional),
           archived: Schema.Boolean.pipe(Schema.optional).annotate({
@@ -356,7 +360,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           }),
         }),
         success: HttpApiSchema.NoContent,
-        error: [SessionNotFoundError, LocationNotFoundError],
+        error: [SessionNotFoundError, LocationNotFoundError, InvalidRequestError],
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "session.update",

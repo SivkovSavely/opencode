@@ -55,6 +55,7 @@ function HomeLab(props: HomeArgs) {
   const language = useLanguage()
 
   const [state, setState] = createStore<{
+    bookmarks?: boolean
     directory?: string
     scenario: HomeArgs["scenario"]
     activity: string
@@ -71,7 +72,7 @@ function HomeLab(props: HomeArgs) {
 
   const directory = () => state.directory
 
-  const setDirectory = (value?: string) => setState("directory", value)
+  const setDirectory = (value?: string) => setState({ directory: value, bookmarks: false })
 
   const setActivity = (value: string) => setState("activity", value)
 
@@ -94,7 +95,8 @@ function HomeLab(props: HomeArgs) {
 
   const home: HomeController = {
     selection: {
-      value: () => ({ server: server.key, directory: directory() }),
+      value: () => ({ server: server.key, directory: directory(), bookmarks: state.bookmarks }),
+      selectBookmarks: () => setState({ bookmarks: true, directory: undefined }),
       focusServer: () => setDirectory(undefined),
     },
     server: {
@@ -128,9 +130,12 @@ function HomeLab(props: HomeArgs) {
 
   const navigation = createHomeProjectsController(home)
 
+  const eligible = (session: SessionInfo) =>
+    session.time.archived === undefined && (!state.bookmarks || (!session.parentID && !!session.experimental?.bookmarked))
+
   const records = createMemo(() =>
     buildHomeSessionRecords({
-      sessions: () => (state.scenario === "populated" ? state.sessions : []),
+      sessions: () => (state.scenario === "populated" ? state.sessions.filter(eligible) : []),
       projectDirectories: () => {
         const project = selected()
 
@@ -154,6 +159,7 @@ function HomeLab(props: HomeArgs) {
     tab: { isOpen: () => false },
     location: { value: (record) => homeSessionLocation(record.session.location.directory, "main"), sync() {} },
     data: {
+      bookmarks: () => !!state.bookmarks,
       listView,
       records,
       groups: createMemo(() => groupSessions(records(), language)),
@@ -164,7 +170,8 @@ function HomeLab(props: HomeArgs) {
     },
     session: {
       server: () => server.key,
-      canCreate: () => visible().length > 0 && state.scenario !== "offline",
+      eligible,
+      canCreate: () => !state.bookmarks && visible().length > 0 && state.scenario !== "offline",
       showProjectName: () => !selected(),
       lookup: async (id) => records().find((record) => record.session.id === id),
       create: home.project.openNewSession,

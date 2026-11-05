@@ -13,6 +13,7 @@ Parameters:
 - `directory?: string` Only sessions whose directory is exactly this absolute path.
 - `project?: string`
 - `subpath?: string` With project, only sessions at this path relative to the project directory.
+- `experimental.bookmarked?: "true" | "false"` Experimental: may change without compatibility guarantees. Filter by bookmark state.
 - `cursor?: string` Opaque cursor from a previous page's cursor.next or cursor.previous. It carries that page's filters and order, so other filters are ignored.
 
 Returns: `SessionsResponse`
@@ -45,6 +46,7 @@ Update mutable session properties.
 
 Body:
 - `title?: string`
+- `experimental?: { bookmarked?: boolean }`
 - `metadata?: Record<string, unknown>`
 - `permissions?: Permission.Ruleset`
 - `archived?: boolean` Archive the session with true or restore it with false. Repeating the current state is a no-op.
@@ -57,5 +59,5 @@ Returns: nothing
 - `Model.Ref`: `{ id: string; providerID: string; variant?: string }`
 - `Permission.Rule`: `{ action: string; resource: string; effect: "allow" | "deny" | "ask" }`
 - `Permission.Ruleset`: `Permission.Rule[]`
-- `Session.Info`: `{ id, parentID, fork, projectID, agent, model, cost, tokens, outcome, time, title, subpath, metadata, permissions, revert, location }`
+- `Session.Info`: `{ id, parentID, experimental, fork, projectID, agent, model, cost, tokens, outcome, time, title, subpath, metadata, permissions, revert, location }`
 - `SessionsResponse`: `{ data: Session.Info[]; cursor: { previous, next } }`

@@ -97,7 +97,9 @@ export function createHomeSessionSearchController(
     )
   }
 
-  const archived = createMemo(() => settings.general.newNavigation() && settings.navigation.get().archived)
+  const archived = createMemo(
+    () => !sessions.data.bookmarks() && settings.general.newNavigation() && settings.navigation.get().archived,
+  )
 
   const remote = useQuery(() =>
     homeSessionSearchQuery(home.server.focused(), home.server.focusedContext(), {
@@ -109,6 +111,11 @@ export function createHomeSessionSearchController(
 
   const remotePending = () => selectSearchRemotePending(searchState()) || remote.isFetching
 
+  const scope = () => {
+    const selection = home.selection.value()
+    return JSON.stringify([selection.server, selection.directory, !!selection.bookmarks])
+  }
+
   const results = createMemo(() => {
     const value = query().toLowerCase()
 
@@ -119,9 +126,11 @@ export function createHomeSessionSearchController(
       .searchRecords(remote.isPending ? [] : (remote.data?.() ?? []), archived())
       .filter((record) => `${sessionLabel(record.session)} ${record.projectName}`.toLowerCase().includes(value))
 
-    const exact = selectSearchExact(searchState())
+    const state = searchState()
+    const exact = state.status !== "disposed" && state.scope === scope() ? selectSearchExact(state) : undefined
 
-    if (!exact || records.some((record) => record.session.id === exact.session.id)) return records
+    if (!exact || !sessions.session.eligible(exact.session)) return records
+    if (records.some((record) => record.session.id === exact.session.id)) return records
 
     return [exact, ...records]
   })
@@ -141,6 +150,9 @@ export function createHomeSessionSearchController(
   const placeholder = createMemo(() => {
     const project = home.project.selected()
 
+    if (home.selection.value().bookmarks)
+      return language.t("home.sessions.search.placeholder.scoped", { scope: language.t("home.bookmarks") })
+
     if (project) return language.t("home.sessions.search.placeholder.scoped", { scope: displayName(project) })
 
     if (home.server.list().length > 1) {
@@ -154,10 +166,8 @@ export function createHomeSessionSearchController(
 
   // An exact match belongs to the server and project it was looked up in.
   createEffect(() => {
-    const selection = home.selection.value()
-    const scope = `${selection.server ?? ""}\0${selection.directory ?? ""}`
     const connected = home.server.focusedContext()?.sdk.connection.status() === "connected"
-    dispatch({ type: "scope.changed", scope, connected })
+    dispatch({ type: "scope.changed", scope: scope(), connected })
   })
 
   onCleanup(

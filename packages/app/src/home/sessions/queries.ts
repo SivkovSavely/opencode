@@ -6,7 +6,7 @@ import type { LocalProject } from "@/shell/state/layout"
 import { workspaceSelectionDirectories } from "@/workspaces/paths"
 import { isSessionNotFoundError } from "@/runtime/server/errors"
 import { looksLikeSessionID } from "@/session/search"
-import { HOME_SESSION_INDEX_LIMIT, loadHomeSessionIndex } from "./index"
+import { HOME_SESSION_INDEX_LIMIT, loadHomeBookmarks, loadHomeSessionIndex } from "./index"
 import { HOME_SESSIONS_FETCH_TIMEOUT_MS } from "./load-machine"
 
 export const HOME_SESSION_SEARCH_LIMIT = 50
@@ -79,11 +79,25 @@ export function homeSessionSearchQuery(
   })
 }
 
-export function homeSessionsQuery(conn: ServerConnection.Any | undefined, ctx: ServerCtx | undefined) {
+export const homeSessionsQueryKey = (conn: ServerConnection.Any | undefined, bookmarks = false) =>
+  [bookmarks ? "home-bookmarks" : "home-sessions", conn] as const
+
+export function homeSessionsQuery(
+  conn: ServerConnection.Any | undefined,
+  ctx: ServerCtx | undefined,
+  bookmarks = false,
+) {
   return queryOptions({
-    queryKey: ["home-sessions", conn] as const,
+    queryKey: homeSessionsQueryKey(conn, bookmarks),
     queryFn: ctx
-      ? ({ signal }) => loadHomeSessionIndex((input, options) => ctx.sdk.api.session.list(input, options), signal)
+      ? ({ signal }) =>
+          bookmarks
+            ? ctx.data.session.loadBookmarks(() =>
+                loadHomeBookmarks((input, options) => ctx.sdk.api.session.list(input, options), signal),
+              )
+            : ctx.data.session.load(() =>
+                loadHomeSessionIndex((input, options) => ctx.sdk.api.session.list(input, options), signal),
+              )
       : skipToken,
     retry: false,
     staleTime: 30_000,
@@ -104,7 +118,7 @@ export async function lookupHomeSession(ctx: ServerCtx, sessionID: string, signa
     if (!isSessionNotFoundError(cause, sessionID)) throw cause
   })
 
-  return session && !session.time.archived ? session : undefined
+  return session && session.time.archived === undefined ? session : undefined
 }
 
 /** Quiet projects can be missing entirely from the bounded server-wide index. Search each checkout directly. */

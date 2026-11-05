@@ -471,6 +471,7 @@ export function createData(config: CreateDataInput) {
     typeof config.omitToolFileData === "function" ? config.omitToolFileData() : config.omitToolFileData === true
   const stored = (message: SessionMessageInfo) => (omitFiles() ? omitMessageFileData(message) : message)
   const sync = createSync()
+  const sessionReads = new Set<() => (sessions: readonly SessionInfo[]) => void>()
   let activeUpdates: Map<string, DataSessionStatus | undefined> | undefined
   // Job events that arrive while a tree's list is in flight, applied over its response: the latest info, or undefined
   // once settled.
@@ -1035,6 +1036,13 @@ export function createData(config: CreateDataInput) {
       case "session.permissions":
         if (store.session.info[event.data.sessionID])
           setStore("session", "info", event.data.sessionID, "permissions", event.data.permissions)
+        return
+      case "session.bookmark.changed":
+        if (store.session.info[event.data.sessionID])
+          setStore("session", "info", event.data.sessionID, "experimental", (current) => ({
+            ...current,
+            bookmarked: event.data.bookmarked,
+          }))
         return
       case "session.metadata.updated":
         // The event carries the whole record, so keys it drops must go too.
@@ -1832,6 +1840,13 @@ export function createData(config: CreateDataInput) {
     on: config.event.on,
     listen: config.event.listen,
     session: {
+      // Observe actual server reads, not local remember() calls or deduplicated sync requests.
+      onRead(start: () => (sessions: readonly SessionInfo[]) => void) {
+        sessionReads.add(start)
+        return () => {
+          sessionReads.delete(start)
+        }
+      },
       list() {
         return sessions()
       },
@@ -2150,6 +2165,7 @@ export function createData(config: CreateDataInput) {
       sync(sessionID: string, options?: { children?: boolean }) {
         return sync.run(options?.children ? `session.family:${sessionID}` : `session:${sessionID}`, async () => {
           const started = deletionEpoch
+          const complete = [...sessionReads].map((start) => start())
           const [info, children] = await Promise.all([
             api().session.get({ sessionID }).catch(evictMissing),
             options?.children ? listChildren({ parentID: sessionID, order: "desc", limit: CHILD_PAGE }) : [],
@@ -2168,6 +2184,7 @@ export function createData(config: CreateDataInput) {
               sync.complete(`session:${session.id}`)
               registerSession(session.id)
             }
+            complete.forEach((commit) => commit(sessions))
           })
         })
       },

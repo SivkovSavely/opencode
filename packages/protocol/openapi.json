@@ -982,6 +982,16 @@
             "description": "With project, only sessions at this path relative to the project directory."
           },
           {
+            "name": "experimental.bookmarked",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["true", "false"]
+            },
+            "required": false,
+            "description": "Experimental: may change without compatibility guarantees. Filter by bookmark state."
+          },
+          {
             "name": "cursor",
             "in": "query",
             "schema": {
@@ -1714,6 +1724,29 @@
                     "anyOf": [
                       {
                         "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "experimental": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "bookmarked": {
+                            "anyOf": [
+                              {
+                                "type": "boolean"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "additionalProperties": false
                       },
                       {
                         "type": "null"
@@ -11091,6 +11124,7 @@
                     "session.model.selected",
                     "session.moved",
                     "session.renamed",
+                    "session.bookmark.changed",
                     "session.metadata.updated",
                     "session.permissions",
                     "session.viewed",
@@ -11206,6 +11240,7 @@
                           "session.model.selected",
                           "session.moved",
                           "session.renamed",
+                          "session.bookmark.changed",
                           "session.metadata.updated",
                           "session.permissions",
                           "session.viewed",
@@ -28185,6 +28220,9 @@
             "$ref": "#/components/schemas/session.renamed"
           },
           {
+            "$ref": "#/components/schemas/session.bookmark.changed"
+          },
+          {
             "$ref": "#/components/schemas/session.metadata.updated"
           },
           {
@@ -28671,6 +28709,15 @@
           },
           "parentID": {
             "$ref": "#/components/schemas/Session.ID"
+          },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "bookmarked": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
           },
           "fork": {
             "type": "object",
@@ -31392,6 +31439,9 @@
             "$ref": "#/components/schemas/session.renamed"
           },
           {
+            "$ref": "#/components/schemas/session.bookmark.changed"
+          },
+          {
             "$ref": "#/components/schemas/session.metadata.updated"
           },
           {
@@ -33666,6 +33716,58 @@
               }
             },
             "required": ["sessionID"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "created", "type", "durable", "data"],
+        "additionalProperties": false
+      },
+      "session.bookmark.changed": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.bookmark.changed"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "$ref": "#/components/schemas/Event.Seq"
+              },
+              "version": {
+                "$ref": "#/components/schemas/Event.VersionEncoded_c77c5abcb68d"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "bookmarked": {
+                "type": "boolean"
+              }
+            },
+            "required": ["sessionID", "bookmarked"],
             "additionalProperties": false
           }
         },

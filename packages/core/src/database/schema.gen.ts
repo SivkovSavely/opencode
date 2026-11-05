@@ -340,6 +340,7 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
           \`directory\` text NOT NULL,
           \`path\` text,
           \`title\` text,
+          \`bookmarked\` integer DEFAULT false NOT NULL,
           \`version\` text NOT NULL,
           \`share_url\` text,
           \`summary_additions\` integer,
@@ -445,6 +446,9 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
       yield* tx.run(`CREATE INDEX \`session_v2_workspace_idx\` ON \`session_v2\` (\`workspace_id\`);`)
       yield* tx.run(
         `CREATE INDEX \`session_v2_parent_time_updated_idx\` ON \`session_v2\` (\`parent_id\`,\`time_updated\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`session_v2_bookmarked_idx\` ON \`session_v2\` (\`bookmarked\`,\`time_archived\`,\`parent_id\`,\`time_updated\`,\`id\`);`,
       )
       yield* tx.run(
         `CREATE INDEX \`session_v2_time_suspended_idx\` ON \`session_v2\` (\`time_suspended\`) WHERE "session_v2"."time_suspended" is not null;`,
