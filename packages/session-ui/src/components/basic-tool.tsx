@@ -23,6 +23,7 @@ export interface BasicToolProps {
   icon: IconProps["name"]
   trigger: TriggerTitle | JSX.Element | ((open: Accessor<boolean>) => JSX.Element)
   children?: JSX.Element
+  rawDetails?: () => JSX.Element
   /** Declare known content without constructing lazy JSX to test its presence. */
   hasContent?: boolean
   status?: string
@@ -48,7 +49,8 @@ export interface BasicToolProps {
 
 export function BasicTool(props: BasicToolProps) {
   const pending = () => props.status === "streaming" || props.status === "running"
-  const hasChildren = () => props.hasContent ?? (props.defer ? "children" in props : props.children)
+  const hasChildren = () =>
+    !!props.rawDetails || (props.hasContent ?? (props.defer ? "children" in props : props.children))
 
   const disclosure = createDisclosure({
     open: () => props.open,
@@ -58,7 +60,7 @@ export function BasicTool(props: BasicToolProps) {
     queue: "deferred",
     locked: () => props.locked ?? false,
     pending,
-    allowOpenWhilePending: () => props.allowOpenWhilePending ?? false,
+    allowOpenWhilePending: () => !!props.rawDetails || !!props.allowOpenWhilePending,
     onOpenChange: (open) => props.onOpenChange?.(open),
   })
 
@@ -204,12 +206,16 @@ export function BasicTool(props: BasicToolProps) {
           when={props.locked && open() && !props.defer}
           fallback={
             <Collapsible.Content>
-              <Show when={!props.defer || disclosure.mounted()}>{props.children}</Show>
+              <Show when={!props.defer || disclosure.mounted()}>
+                {props.children}
+                <Show when={open()}>{props.rawDetails?.()}</Show>
+              </Show>
             </Collapsible.Content>
           }
         >
           <div data-slot="collapsible-content" data-expanded="">
             {props.children}
+            {props.rawDetails?.()}
           </div>
         </Show>
       </Show>
@@ -240,7 +246,15 @@ function args(input: GenericToolInput | undefined) {
     .slice(0, 3)
 }
 
-export function GenericTool(props: { tool: string; status?: string; hideDetails?: boolean; input?: GenericToolInput }) {
+export function GenericTool(props: {
+  tool: string
+  status?: string
+  hideDetails?: boolean
+  input?: GenericToolInput
+  rawDetails?: () => JSX.Element
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+}) {
   const i18n = useI18n()
 
   return (
@@ -253,6 +267,10 @@ export function GenericTool(props: { tool: string; status?: string; hideDetails?
         args: args(props.input),
       }}
       hideDetails={props.hideDetails}
+      rawDetails={props.rawDetails}
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      defer
     />
   )
 }

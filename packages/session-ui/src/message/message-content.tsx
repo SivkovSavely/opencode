@@ -86,6 +86,7 @@ import {
   type PacedTextEvent,
 } from "./paced-text-machine"
 import { createCopyFeedback, writeClipboard } from "../components/copy"
+import { formatTimestamp } from "./timestamp"
 
 type MetaItem = { label: string; variant?: boolean }
 
@@ -306,7 +307,10 @@ export function CurrentUserMessageDisplay(props: {
   }
 
   // A waiting steer reads agent · model · Pending; mobile shows the agent and model in the composer instead.
-  const metaLabels = createMemo(() => (mobile() ? [] : [...agentItems(), ...modelItems(data, props.model)]))
+  const metaLabels = createMemo(() => {
+    const clock = formatTimestamp(props.message.time.created, i18n.locale())
+    return [...(mobile() ? [] : [...agentItems(), ...modelItems(data, props.model)]), ...(clock ? [{ label: clock }] : [])]
+  })
 
   // In a run, only the last message keeps the meta line; every bubble offers its actions from its own chevron.
   // Bubble corners tighten where two bubbles meet, as in the iOS app's grouped corners.
@@ -1118,9 +1122,11 @@ export function AssistantTextContent(props: {
 
   const meta = createMemo<MetaItem[]>(() => [
     ...(mobile() ? [] : labels()),
-    ...[duration(), interrupted() ? i18n.t("ui.message.interrupted") : ""].flatMap((label) =>
-      label ? [{ label }] : [],
-    ),
+    ...[
+      formatTimestamp(props.message.time.created, i18n.locale()),
+      duration(),
+      interrupted() ? i18n.t("ui.message.interrupted") : "",
+    ].flatMap((label) => (label ? [{ label }] : [])),
   ])
 
   const speed = createMemo(() => {

@@ -15,7 +15,7 @@ export function webSearchProviderLabel(provider: string | undefined, i18n: UiI18
 }
 
 // Context group labels name each tool once; detailed subtitles belong to the tool rows.
-function toolTitle(tool: Summary["toolNames"][number], i18n: UiI18n) {
+export function toolTitle(tool: Summary["toolNames"][number], i18n: UiI18n) {
   switch (tool.tool) {
     case "read":
       return i18n.t("ui.tool.read")
