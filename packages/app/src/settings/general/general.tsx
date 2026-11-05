@@ -339,6 +339,18 @@ export const SettingsGeneral: Component = () => {
         <Show when={!settings.general.questionComposer()}>
           <QuestionSubmitKeySetting />
         </Show>
+        <SettingsRow
+          title={language.t("settings.general.row.enterNewline.title")}
+          description={language.t("settings.general.row.enterNewline.description")}
+        >
+          <Switch
+            hideLabel
+            checked={settings.general.enterNewline()}
+            onChange={(checked) => settings.general.setEnterNewline(checked)}
+          >
+            {language.t("settings.general.row.enterNewline.title")}
+          </Switch>
+        </SettingsRow>
 
         <Show when={desktop()}>
           <SettingsRow

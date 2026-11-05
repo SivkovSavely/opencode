@@ -90,6 +90,7 @@ export function Composer(props: {
     <div class="flex flex-col gap-3">
       <ComposerEditor
         controller={props.model}
+        enterNewline={settings.general.enterNewline()}
         borderUnderlay={props.borderUnderlay}
         readOnly={props.readOnly}
         class={props.class}
