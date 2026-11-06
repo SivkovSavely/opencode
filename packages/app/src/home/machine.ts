@@ -4,7 +4,7 @@ import type { HomeProjectSelection } from "@/shell/state/layout"
 import { pathKey } from "@/workspaces/path-key"
 
 export type HomeProjectItem = {
-  readonly id: string
+  readonly id?: string
   readonly worktree: string
 }
 
@@ -12,7 +12,7 @@ export type HomeServerSnapshot = {
   readonly key: ServerConnection.Key
   readonly failed: boolean
   readonly connected: boolean
-  /** The server's project list loaded, and the directories an older build listed for it are migrated. */
+  /** Shared membership has loaded or settled on the local cache. */
   readonly projectsReady: boolean
   readonly usedProjects: readonly HomeProjectItem[]
 }
@@ -288,7 +288,7 @@ function worktreeTarget(state: LiveState) {
   if (!entry?.connected || !current.directory) return
   const project = findProject(entry, current.directory)
 
-  if (!project) return
+  if (!project?.id) return
 
   return { server: entry.key, projectID: project.id }
 }

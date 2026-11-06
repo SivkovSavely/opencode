@@ -271,6 +271,10 @@ const Group = HttpApiGroup.make("mock")
       error: [MockNotFound],
     }),
   )
+  .add(HttpApiEndpoint.get("explicitProjects", "/api/experimental/projects", { success: Json }))
+  .add(
+    HttpApiEndpoint.patch("projectListUpdate", "/api/experimental/projects", { payload: JsonPayload, success: Json }),
+  )
   .add(
     HttpApiEndpoint.post("transcriptSearch", "/api/experimental/transcript/search", {
       payload: TranscriptSearch.Request,

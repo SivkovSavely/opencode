@@ -31,6 +31,7 @@ import {
   createPriorityTaskQueue,
   createDirectorySearch,
   displayInputDirectory,
+  projectSearchRoots,
   displayPickerPath,
   shortenPickerRecentPath,
   pickerBreadcrumbs,
@@ -161,7 +162,13 @@ export function DirectoryPickerDialog(props: DirectoryPickerDialogProps) {
       .slice(0, 10)
   })
 
-  const search = createDirectorySearch({ sdk, home, location, base: () => treeView().root || start() })
+  const search = createDirectorySearch({
+    sdk,
+    home,
+    location,
+    base: () => treeView().root || start(),
+    extraRoots: policy.includeFiles ? undefined : () => projectSearchRoots(serverCtx.projects.directories()),
+  })
 
   const breadcrumbs = createMemo(() => {
     const root = treeView().root

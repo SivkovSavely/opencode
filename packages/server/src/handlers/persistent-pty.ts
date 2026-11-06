@@ -1,5 +1,6 @@
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { PtyTicket } from "@opencode/core/pty/ticket"
+import { ProjectList } from "@opencode/core/project-list"
 import { TranscriptSearch } from "@opencode/core/session/transcript-search"
 import {
   ForbiddenError,
@@ -45,8 +46,17 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const browserTunnel = yield* makeBrowserTunnel
     const push = yield* makePush
     const transcript = yield* TranscriptSearch.make
+    const projectList = yield* ProjectList.Service
 
     return handlers
+      .handle("projects.list", () =>
+        projectList.list().pipe(Effect.mapError((error) => new ServiceUnavailableError({ message: error.message }))),
+      )
+      .handle("projects.update", (ctx) =>
+        projectList
+          .apply(ctx.payload.operation)
+          .pipe(Effect.mapError((error) => new ServiceUnavailableError({ message: error.message }))),
+      )
       .handle("transcript.search", (ctx) =>
         transcript.search(ctx.payload).pipe(
           Effect.map((data) => ({ data })),

@@ -36,7 +36,7 @@ export function createHomeController() {
           key,
           failed: isServerFailed(global.servers.health[key]),
           connected: ctx?.sdk.connection.status() === "connected",
-          projectsReady: !!ctx?.sync.project.ready() && servers.projects.forServer(key).legacy() === undefined,
+          projectsReady: ctx?.projects.ready() ?? false,
           usedProjects: (ctx?.projects.used() ?? []).map((project) => ({ id: project.id, worktree: project.worktree })),
         }
       }),
@@ -112,7 +112,7 @@ export function createHomeController() {
 
   const focusedServerCtx = useServerCtx(focusedServer)
   const focusedSync = () => focusedServerCtx()?.sync
-  // Home lists the server's projects this client has used.
+  // Home lists the focused server's explicit directories in shared order.
   const projects = createMemo(() => focusedServerCtx()?.projects.used() ?? [])
 
   const selectedProject = createMemo(() => {

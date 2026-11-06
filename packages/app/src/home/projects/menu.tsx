@@ -21,10 +21,14 @@ export function ProjectMenuItems(props: {
   onRevealProject: (server: ServerConnection.Any, project: LocalProject) => void
   onClearNotifications: (server: ServerConnection.Any, project: LocalProject) => void
   onHideProject: (server: ServerConnection.Any, project: LocalProject) => void
+  projectsForServer?: (server: ServerConnection.Any) => LocalProject[]
+  onMoveProject?: (server: ServerConnection.Any, project: LocalProject, offset: -1 | 1) => void
 }) {
   const language = useLanguage()
 
   const platform = usePlatform()
+  const projects = () => props.projectsForServer?.(props.server) ?? []
+  const index = () => projects().findIndex((project) => project.worktree === props.project.worktree)
 
   return (
     <>
@@ -62,6 +66,21 @@ export function ProjectMenuItems(props: {
         {language.t("sidebar.project.clearNotifications")}
       </Menu.Item>
       <Menu.Separator />
+      <Show when={props.onMoveProject} keyed>
+        {(move) => (
+          <>
+            <Menu.Item disabled={index() < 1} onSelect={() => move(props.server, props.project, -1)}>
+              {language.t("sidebar.project.moveUp")}
+            </Menu.Item>
+            <Menu.Item
+              disabled={index() < 0 || index() >= projects().length - 1}
+              onSelect={() => move(props.server, props.project, 1)}
+            >
+              {language.t("sidebar.project.moveDown")}
+            </Menu.Item>
+          </>
+        )}
+      </Show>
       <Menu.Item onSelect={() => props.onHideProject(props.server, props.project)}>
         {language.t("common.close")}
       </Menu.Item>
