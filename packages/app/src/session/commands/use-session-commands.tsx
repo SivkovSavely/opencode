@@ -3,6 +3,7 @@ import { createEventListener } from "@solid-primitives/event-listener"
 import { useCommand, type CommandOption } from "@/shell/commands/command"
 import { adjacentTabKey } from "@/shell/titlebar/tab-order"
 import { useDialog } from "@opencode/ui/context/dialog"
+import { useLocation } from "@solidjs/router"
 import { previewSelectedLines } from "@opencode/session-ui/pierre/selection-bridge"
 import { useFile, selectionFromLines, type FileSelection } from "@/workspaces/files/model"
 import { useLanguage } from "@/runtime/i18n/language"
@@ -57,6 +58,8 @@ export type SessionCommandContext = {
   }
   navigateMessageByOffset: (offset: number) => void
   jumpToMessage: (id: string) => void
+  pauseForMessageJump: () => () => void
+  protectMessageJump: (controller: AbortController) => () => void
   revert: Pick<SessionRevert, "undo" | "redo" | "canUndo" | "canRedo">
   focusInput: () => void
   // The composer's model, which a compaction runs with.
@@ -75,7 +78,9 @@ async function loadDialog(kind: SessionDialogKind, context: SessionCommandContex
   if (kind === "jump") {
     const { DialogJumpToMessage } = await import("./dialog-jump-to-message")
 
-    return () => <DialogJumpToMessage session={context.session} onJump={context.jumpToMessage} />
+    return () => (
+      <DialogJumpToMessage session={context.session} onJump={context.jumpToMessage} protect={context.protectMessageJump} />
+    )
   }
 
   if (kind === "fork") {
@@ -238,6 +243,14 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
 
   const [commandsState, setCommandsState] = createSignal(createSessionCommandsState())
   const jumpDialog = createUniqueId()
+  const route = useLocation()
+  createEffect(
+    on(
+      [() => actions.session.identity.sessionKey(), () => route.pathname, () => route.hash],
+      () => dialog.close(jumpDialog),
+      { defer: true },
+    ),
+  )
   onCleanup(() => dialog.close(jumpDialog))
   // Renders each dialog once its chunk has loaded.
   const dialogs: Partial<Record<SessionDialogKind, () => JSX.Element>> = {}
@@ -289,7 +302,24 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     if (effect.type === "dialog.show") {
       const render = dialogs[effect.kind]
 
-      if (render) dialog.show(render, undefined, effect.kind === "jump" ? jumpDialog : undefined)
+      if (!render) return
+
+      if (effect.kind === "jump") {
+        let resume: (() => void) | undefined
+        void dialog.show(
+          () => {
+            resume = actions.pauseForMessageJump()
+
+            return render()
+          },
+          () => resume?.(),
+          jumpDialog,
+        )
+
+        return
+      }
+
+      void dialog.show(render)
 
       return
     }

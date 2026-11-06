@@ -24,6 +24,8 @@ export type FollowState =
   | { readonly type: "following"; readonly gesture?: FollowGesture }
   /** Follows, with a scroll to the end queued for the next frame. */
   | { readonly type: "returning"; readonly attempt: number; readonly gesture?: FollowGesture }
+  /** Holds the viewport while Jump to message is browsing, until it dismisses or navigation takes over. */
+  | { readonly type: "picker"; readonly attempt: number; readonly gesture?: FollowGesture }
   /** Stays where the reader is. `endPending`: a scroll landed within the zoom slack of the end and may have reached it. */
   | { readonly type: "detached"; readonly gesture?: FollowGesture; readonly endPending: boolean }
   /** Holds a revealed tool call in place. */
@@ -36,6 +38,8 @@ export type FollowEvent =
   | { readonly type: "return.start"; readonly attempt: number }
   /** The queued frame runs; the scroll to the end goes ahead only if this attempt is still current. */
   | { readonly type: "return.run"; readonly attempt: number }
+  | { readonly type: "picker.open"; readonly attempt: number }
+  | { readonly type: "picker.dismissed"; readonly attempt: number }
   /** Navigation or selection that must keep the view where it is, whether or not the content overflows yet. */
   | { readonly type: "detach" }
   | { readonly type: "anchor"; readonly anchor: FollowAnchor }
@@ -79,6 +83,14 @@ export function createFollowState(): FollowState {
 
 // Returns the same state when nothing changes, so a steady scroll writes no signal.
 export function transitionFollow(state: FollowState, event: FollowEvent): FollowState {
+  if (event.type === "picker.open")
+    return state.type === "picker" || state.type === "returning" || state.type === "following"
+      ? { type: "picker", attempt: event.attempt }
+      : state
+
+  if (event.type === "picker.dismissed")
+    return state.type === "picker" && state.attempt === event.attempt ? following(state.gesture) : state
+
   if (event.type === "anchor") return { type: "anchored", anchor: event.anchor }
 
   if (event.type === "return.start")
@@ -94,7 +106,7 @@ export function transitionFollow(state: FollowState, event: FollowEvent): Follow
   if (event.type === "follow") {
     if (state.type === "anchored") return FOLLOWING
 
-    if (state.type === "detached") return following(contact(state.gesture))
+    if (state.type === "detached" || state.type === "picker") return following(contact(state.gesture))
 
     return state.type === "following" ? withGesture(state, contact(state.gesture)) : state
   }

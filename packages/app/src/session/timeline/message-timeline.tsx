@@ -88,7 +88,7 @@ type MessageTimelineProps = {
   setScrollRef: (el: HTMLDivElement | undefined) => void
   onScheduleScrollState: (el: HTMLDivElement) => void
   follow: TimelineFollow
-  onUserScroll: (target?: EventTarget | null) => void
+  onUserScroll: (target?: EventTarget | null, pointer?: boolean) => void
   onHistoryScroll: () => void
   centered: boolean
   reserveReviewToggle: boolean
@@ -809,6 +809,9 @@ function MessageTimelineView(
                         </Menu.Item>
                         <Menu.Item disabled={props.action.exporting(id)} onSelect={() => props.action.export(id)}>
                           {language.t("common.export")}…
+                        </Menu.Item>
+                        <Menu.Item onSelect={() => command.trigger("session.jumpToMessage")}>
+                          {language.t("session.jump.menu")}
                         </Menu.Item>
                         <Menu.Item onSelect={() => command.trigger("session.bookmark")}>
                           {language.t(

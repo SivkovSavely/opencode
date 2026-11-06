@@ -55,7 +55,12 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
 
   // The single source of truth for "follow the newest content". The virtualizer feeds it scroll geometry and the
   // reader's input; everything else only expresses explicit intent.
-  const follow = createTimelineFollow(session.identity.sessionKey)
+  const hasCursor = () => {
+    const current = untrack(cursor.state)
+
+    return current.status === "pending" || hasFreshCursorOrSeek(current)
+  }
+  const follow = createTimelineFollow(session.identity.sessionKey, hasCursor)
   const detach = () => follow.dispatch({ type: "detach" })
 
   let scroller: HTMLDivElement | undefined
@@ -71,6 +76,10 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
   let scrollToEnd = (_behavior?: ScrollBehavior) => {}
 
   let page = (_direction: 1 | -1) => {}
+
+  // Only selection of an unloaded prompt waits for the transcript. A newer navigation or scroll wins.
+  let pickerSelection: AbortController | undefined
+  const cancelPickerSelection = () => pickerSelection?.abort()
 
   let scrollStateFrame: (() => void) | undefined
   let scrollStateTarget: HTMLDivElement | undefined
@@ -117,8 +126,10 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     return list.filter((item) => item.top <= line).at(-1)?.id ?? list[0]?.id ?? cursorMessageID(untrack(cursor.state))
   }
 
-  const setActiveMessage = (messageID: string | undefined) =>
+  const setActiveMessage = (messageID: string | undefined) => {
+    cancelPickerSelection()
     cursor.dispatch({ type: "message.select", messageID, following: untrack(follow.following) })
+  }
 
   const jumpThreshold = (element: HTMLDivElement) => Math.max(400, element.clientHeight)
 
@@ -181,6 +192,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
   let resumeFrame: (() => void) | undefined
 
   const resume = (behavior?: ScrollBehavior) => {
+    cancelPickerSelection()
     cursor.clear()
     const attempt = follow.beginReturn()
     // Scrolls on the next frame, before it paints. A submit resumes from its key handler right after changing the
@@ -209,6 +221,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     const target = (base === -1 ? messages.length : base) + offset
 
     if (target < 0 || target > messages.length) return
+    cancelPickerSelection()
 
     if (target === messages.length) {
       resume()
@@ -220,12 +233,17 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
   }
 
   // A gesture inside a nested scrollable region scrolls that region, not the timeline.
-  const markUserScroll = (target?: EventTarget | null) => {
-    if (!scroller || !hasFreshCursorOrSeek(untrack(cursor.state))) return
+  const markUserScroll = (target?: EventTarget | null, pointer = false) => {
+    const awaitingPick = !!pickerSelection
+    const paused = follow.peek().type === "picker"
+
+    if (!scroller || (!paused && !awaitingPick && !hasCursor())) return
     const element = target instanceof Element ? target : undefined
     const nested = element?.closest("[data-scrollable]")
 
     if (nested && nested !== scroller) return
+    if (paused && (!pointer || !element?.closest("button, a, input, textarea, [contenteditable]"))) detach()
+    cancelPickerSelection()
     cursor.dispatch(SCROLL_MOVED_EVENT)
   }
 
@@ -243,7 +261,8 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
       !scroller ||
       scroller.scrollTop >= HISTORY_SCROLL_THRESHOLD ||
       !canRequestScrollPage(untrack(historyState)) ||
-      untrack(follow.following)
+      untrack(follow.following) ||
+      follow.peek().type === "picker"
     )
       return
     dispatchHistory(SCROLL_TOP_EVENT)
@@ -400,13 +419,14 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
 
       setState("inset", next)
 
-      if (stick) scrollToEnd()
+      if (stick && follow.peek().type !== "picker" && !hasCursor()) scrollToEnd()
 
       if (scroller) scheduleScrollState(scroller)
       requestFill()
     },
   )
   onCleanup(() => {
+    cancelPickerSelection()
     dispatchHistory(DISPOSED_HISTORY_EVENT)
 
     resumeFrame?.()
@@ -414,13 +434,48 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     scrollStateFrame?.()
   })
 
+  let pickerAttempt = 0
+
   return {
     actions: {
       navigateMessage,
       jumpToMessage: (id: string) => cursor.jump(id, "auto"),
+      pauseForMessageJump: () => {
+        const key = session.identity.sessionKey()
+        const attempt = ++pickerAttempt
+        follow.dispatch({ type: "picker.open", attempt })
+
+        return () => {
+          const current = follow.peek()
+
+          if (current.type !== "picker" || current.attempt !== attempt) return
+          resumeFrame?.()
+          resumeFrame = frameLoop.add(() => {
+            resumeFrame = undefined
+
+            if (session.identity.sessionKey() !== key) return false
+            const before = follow.peek()
+            follow.dispatch({ type: "picker.dismissed", attempt })
+
+            if (follow.peek() !== before) scrollToEnd()
+
+            return false
+          })
+        }
+      },
+      protectMessageJump: (controller: AbortController) => {
+        cancelPickerSelection()
+        pickerSelection = controller
+
+        return () => {
+          if (pickerSelection === controller) pickerSelection = undefined
+        }
+      },
       page: (direction: 1 | -1) => page(direction),
       // Find and tool reveals move the view like a scroll, so the chosen prompt is no longer where navigation starts.
       revealMessage: (id: string, partID?: string) => {
+        cancelPickerSelection()
+        if (follow.peek().type === "picker") detach()
         cursor.dispatch(SCROLL_MOVED_EVENT)
         revealMessage(id, partID)
       },

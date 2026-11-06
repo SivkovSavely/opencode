@@ -321,6 +321,8 @@ export function createActiveSessionRegion(input: {
     },
     navigateMessageByOffset: input.timeline.actions.navigateMessage,
     jumpToMessage: input.timeline.actions.jumpToMessage,
+    pauseForMessageJump: input.timeline.actions.pauseForMessageJump,
+    protectMessageJump: input.timeline.actions.protectMessageJump,
     revert,
     focusInput: () => {
       if (promptRef && !input.session.data.isChild()) promptRef.focus()
