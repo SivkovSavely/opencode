@@ -2,12 +2,18 @@ import type { JumpPrompt } from "./jump-to-message"
 
 /**
  * The jump dialog browses the loaded timeline's prompts at once while older ones load, and opens an unloaded prompt by
- * paging the timeline back to it. `failed` is a history that did not load; `retry` loads it again. A failed open
- * returns to `ready` with `failed` set, and selecting the prompt again tries again.
+ * paging the timeline back to it. A history failure keeps the rows already discovered. A failed open lets the reader
+ * pick again or retry discovery if history was still incomplete.
  */
 export type JumpToMessageState =
-  | { readonly status: "loading"; readonly attempt: number }
-  | { readonly status: "failed"; readonly attempt: number }
+  | { readonly status: "loading"; readonly attempt: number; readonly history?: readonly JumpPrompt[] }
+  | {
+      readonly status: "failed"
+      readonly attempt: number
+      readonly history?: readonly JumpPrompt[]
+      readonly stalled?: boolean
+      readonly openFailed?: boolean
+    }
   | {
       readonly status: "ready"
       readonly attempt: number
@@ -19,16 +25,17 @@ export type JumpToMessageState =
       readonly attempt: number
       readonly history: readonly JumpPrompt[]
       readonly target: string
+      readonly complete: boolean
     }
   | { readonly status: "closed" }
 
 export type JumpToMessageEvent =
   | {
-      readonly type: "history.loaded"
+      readonly type: "history.page" | "history.loaded"
       readonly attempt: number
       readonly history: readonly JumpPrompt[]
     }
-  | { readonly type: "history.failed"; readonly attempt: number }
+  | { readonly type: "history.failed"; readonly attempt: number; readonly stalled?: boolean }
   | { readonly type: "retry" }
   | { readonly type: "selected"; readonly id: string; readonly loaded: boolean }
   | { readonly type: "opened"; readonly attempt: number }
@@ -52,6 +59,8 @@ export type JumpToMessageTransition = {
 
 const NO_EFFECTS: readonly never[] = Object.freeze([])
 
+const EMPTY_HISTORY: readonly JumpPrompt[] = Object.freeze([])
+
 export function startJumpToMessage(): JumpToMessageTransition {
   return {
     state: { status: "loading", attempt: 1 },
@@ -67,21 +76,22 @@ export function transitionJumpToMessage(state: JumpToMessageState, event: JumpTo
   if (event.type === "selected") {
     if (state.status === "opening") return { state, effects: NO_EFFECTS }
 
-    // Rows beyond the loaded timeline only exist once the older history has loaded.
     if (event.loaded)
       return {
         state: { status: "closed" },
         effects: [{ type: "cancel" }, { type: "jump", id: event.id }],
       }
 
-    if (state.status !== "ready") return { state, effects: NO_EFFECTS }
+    if (state.status !== "ready" && !state.history?.some((prompt) => prompt.id === event.id))
+      return { state, effects: NO_EFFECTS }
 
     return {
       state: {
         status: "opening",
         attempt: state.attempt + 1,
-        history: state.history,
+        history: selectJumpHistory(state),
         target: event.id,
+        complete: state.status === "ready",
       },
       effects: [{ type: "open.load", attempt: state.attempt + 1, target: event.id }],
     }
@@ -91,7 +101,7 @@ export function transitionJumpToMessage(state: JumpToMessageState, event: JumpTo
     if (state.status !== "failed") return { state, effects: NO_EFFECTS }
 
     return {
-      state: { status: "loading", attempt: state.attempt + 1 },
+      state: { status: "loading", attempt: state.attempt + 1, history: state.history },
       effects: [{ type: "history.load", attempt: state.attempt + 1 }],
     }
   }
@@ -99,6 +109,8 @@ export function transitionJumpToMessage(state: JumpToMessageState, event: JumpTo
   if (event.attempt !== state.attempt) return { state, effects: NO_EFFECTS }
 
   if (state.status === "loading") {
+    if (event.type === "history.page") return { state: { ...state, history: event.history }, effects: NO_EFFECTS }
+
     if (event.type === "history.loaded")
       return {
         state: {
@@ -112,7 +124,7 @@ export function transitionJumpToMessage(state: JumpToMessageState, event: JumpTo
 
     if (event.type === "history.failed")
       return {
-        state: { status: "failed", attempt: state.attempt },
+        state: { status: "failed", attempt: state.attempt, history: state.history, stalled: event.stalled },
         effects: NO_EFFECTS,
       }
 
@@ -129,12 +141,9 @@ export function transitionJumpToMessage(state: JumpToMessageState, event: JumpTo
 
   if (event.type === "open.failed")
     return {
-      state: {
-        status: "ready",
-        attempt: state.attempt,
-        history: state.history,
-        failed: true,
-      },
+      state: state.complete
+        ? { status: "ready", attempt: state.attempt, history: state.history, failed: true }
+        : { status: "failed", attempt: state.attempt, history: state.history, openFailed: true },
       effects: NO_EFFECTS,
     }
 
@@ -142,7 +151,7 @@ export function transitionJumpToMessage(state: JumpToMessageState, event: JumpTo
 }
 
 export function selectJumpHistory(state: JumpToMessageState) {
-  return state.status === "ready" || state.status === "opening" ? state.history : []
+  return state.status === "closed" ? EMPTY_HISTORY : (state.history ?? EMPTY_HISTORY)
 }
 
 export function selectJumpOpening(state: JumpToMessageState) {
@@ -153,7 +162,7 @@ export function selectJumpOpening(state: JumpToMessageState) {
 export function selectJumpStatus(state: JumpToMessageState) {
   if (state.status === "opening") return "opening"
 
-  if (state.status === "failed") return "failed"
+  if (state.status === "failed") return state.openFailed ? "openFailed" : state.stalled ? "stalled" : "failed"
 
   if (state.status === "ready" && state.failed) return "openFailed"
 

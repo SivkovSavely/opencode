@@ -67,7 +67,7 @@ const older = turns.slice(0, 4)
 function snapshot(scene: Args["scene"], history: typeof turns): JumpToMessageState {
   if (scene === "loading" || scene === "failed") return { status: scene, attempt: 1 }
 
-  if (scene === "opening") return { status: "opening", history, target: older[0]!.id, attempt: 2 }
+  if (scene === "opening") return { status: "opening", history, target: older[0]!.id, attempt: 2, complete: true }
 
   return { status: "ready", history, failed: scene === "openFailed", attempt: 1 }
 }
@@ -129,7 +129,6 @@ function SessionStory(props: Args) {
           status={status()}
           opening={selectJumpOpening(state())}
           onRetry={state().status === "failed" ? () => dispatch({ type: "retry" }) : undefined}
-          onClose={() => dialog.close()}
           onJump={(row) =>
             dispatch({ type: "selected", id: row.id, loaded: prompts().some((turn) => turn.id === row.id) })
           }

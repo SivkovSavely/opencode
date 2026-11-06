@@ -3,7 +3,7 @@ import { createFollowState, followAnchor, isFollowing, transitionFollow, type Fo
 
 // Each session gets a fresh machine. Reading the state recomputes it for a changed key, so a view that mounts for the
 // new session starts out following, whatever order the flush runs its computations in.
-export function createTimelineFollow(sessionKey: Accessor<string>) {
+export function createTimelineFollow(sessionKey: Accessor<string>, hasCursor?: () => boolean) {
   const machine = createMemo(() => {
     sessionKey()
 
@@ -18,6 +18,8 @@ export function createTimelineFollow(sessionKey: Accessor<string>) {
 
   // The signal skips an unchanged state, which the transition returns as the same object.
   const dispatch = (event: FollowEvent) => {
+    // Prepending a page at the old end can land on the new end before the cursor's reveal frame.
+    if ((event.type === "scroll" || event.type === "scroll.settled") && hasCursor?.()) return
     untrack(machine)[1](transitionFollow(peek(), event))
   }
 

@@ -121,7 +121,7 @@ type Input = {
   tailExtra?: Accessor<number>
   setVisibleRef?: (element: HTMLDivElement | undefined) => void
   onScheduleScrollState: (element: HTMLDivElement) => void
-  onUserScroll: (target?: EventTarget | null) => void
+  onUserScroll: (target?: EventTarget | null, pointer?: boolean) => void
   onHistoryScroll: () => void
   canRenderImmediately?: (
     row: TimelineRow.TimelineRow,
@@ -1035,7 +1035,7 @@ export function createTimelineVirtualizer(input: Input) {
   // drag autoscrolls on Windows and Linux.
   const handleListPointerDown = (event: PointerEvent) => {
     if (!active() || event.button === 2) return
-    input.onUserScroll(event.target)
+    input.onUserScroll(event.target, true)
     input.follow.dispatch(pointerDownEvent)
   }
 
@@ -1214,7 +1214,9 @@ export function createTimelineVirtualizer(input: Input) {
         </div>
         <Show when={input.showHeader()}>
           {/* The scroll viewport's fade masks anything outside the chat, including the review toggle when open. */}
-          <div class="pointer-events-none absolute inset-x-0 top-0 z-30">{props.header}</div>
+          <div class="pointer-events-none absolute inset-x-0 top-0 z-30" onWheel={handleListWheel}>
+            {props.header}
+          </div>
         </Show>
         <ScrollView
           data-slot="session-timeline-scroll"

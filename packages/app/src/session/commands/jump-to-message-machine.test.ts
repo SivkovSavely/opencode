@@ -47,6 +47,24 @@ test("a loaded prompt jumps at once and cancels the history still loading", () =
   expect(selected?.effects).toEqual([{ type: "cancel" }, { type: "jump", id: "msg_2" }])
 })
 
+test("partial results survive history failure and can be opened while discovery is still in flight", () => {
+  const [page, failed, retried, stale, selected, opened] = replay([
+    { type: "history.page", attempt: 1, history },
+    { type: "history.failed", attempt: 1 },
+    { type: "retry" },
+    { type: "history.page", attempt: 1, history: [] },
+    { type: "selected", id: "msg_1", loaded: false },
+    { type: "opened", attempt: 3 },
+  ])
+
+  expect(selectJumpHistory(page!.state)).toEqual(history)
+  expect(selectJumpHistory(failed!.state)).toEqual(history)
+  expect(selectJumpHistory(retried!.state)).toEqual(history)
+  expect(stale!.state).toBe(retried!.state)
+  expect(selected?.effects).toEqual([{ type: "open.load", attempt: 3, target: "msg_1" }])
+  expect(opened?.effects).toEqual([{ type: "jump", id: "msg_1" }])
+})
+
 test("an unloaded prompt cannot be selected before the history loads, or while another opens", () => {
   const [early, loaded, first, second] = replay([
     { type: "selected", id: "msg_1", loaded: false },

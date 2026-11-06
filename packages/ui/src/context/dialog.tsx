@@ -44,6 +44,7 @@ type Layer = {
   onClose?: () => void
   dispose: () => void
   ref: () => HTMLDivElement | undefined
+  escape: (event: KeyboardEvent) => boolean
 }
 
 const Context = createContext<ReturnType<typeof init>>()
@@ -58,6 +59,7 @@ const LayerContext = createContext<{
   readonly closing: Accessor<boolean>
   setBackdropDismiss: (value: boolean) => void
   setExitDuration: (ms: number) => void
+  setEscapeHandler: (handler: (event: KeyboardEvent) => boolean) => void
   container?: HTMLElement
 }>()
 
@@ -152,9 +154,19 @@ function init(container: () => HTMLElement | undefined) {
 
     if (within && event.target instanceof Node && !within.contains(event.target)) return
 
+    if (event.isComposing || event.keyCode === 229) {
+      // Suppress Kobalte's later dismiss listener without cancelling the IME's default action.
+      event.stopPropagation()
+
+      return
+    }
+
     // A control that cancels its own edit on Escape, such as an inline rename, keeps the dialog open.
     if (event.target instanceof Element && event.target.closest("[data-owns-escape]")) return
-    dispatch({ type: "dismiss" })
+    const top = selectTopDialog(machine())
+    const layer = layers().find((item) => item.attempt === top?.attempt)
+
+    if (!layer?.escape(event)) dispatch({ type: "dismiss" })
     event.preventDefault()
     event.stopPropagation()
   }
@@ -173,6 +185,8 @@ function init(container: () => HTMLElement | undefined) {
     const modal = () => selectLayerModal(machine(), attempt, !!container())
     let ref: HTMLDivElement | undefined
     let dispose = () => {}
+
+    let escape: ((event: KeyboardEvent) => boolean) | undefined
 
     // Kobalte's scroll lock stays on touch devices, where it also stops a touch from scrolling the page behind the
     // dialog. With a mouse or trackpad the shell's own lock is enough (its body does not scroll), and Kobalte's reads
@@ -221,6 +235,7 @@ function init(container: () => HTMLElement | undefined) {
                     closing,
                     setBackdropDismiss: (enabled) => dispatch({ type: "layer.backdrop-dismiss", attempt, enabled }),
                     setExitDuration: (exitMs) => dispatch({ type: "layer.exit-duration", attempt, exitMs }),
+                    setEscapeHandler: (handler) => (escape = handler),
                     container: container(),
                   }}
                 >
@@ -242,6 +257,7 @@ function init(container: () => HTMLElement | undefined) {
         onClose: effect.request.onClose,
         dispose,
         ref: () => ref,
+        escape: (event) => escape?.(event) ?? false,
       },
     ])
   }

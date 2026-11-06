@@ -253,6 +253,8 @@ export function transitionTimelineCursor(
   }
 
   if (event.type === "scroll.moved") {
+    if (state.status === "pending") return changed({ status: "none", attempt: state.attempt + 1 })
+
     if (state.status !== "selected" || !hasFreshCursorOrSeek(state)) return unchanged(state)
 
     return changed(
