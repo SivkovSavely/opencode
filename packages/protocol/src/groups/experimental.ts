@@ -10,6 +10,7 @@ import { MediaGetEndpoint } from "./media.js"
 import { PersistentPtyGroup } from "./persistent-pty.js"
 import { PushEndpoints } from "./push.js"
 import { TranscriptEndpoints } from "./transcript-search.js"
+import { ProjectListEndpoints } from "./project-list.js"
 
 /** `server.experimental`: routes under /api/experimental, without compatibility guarantees. */
 export const ExperimentalGroup = PersistentPtyGroup.add(
@@ -24,4 +25,5 @@ export const ExperimentalGroup = PersistentPtyGroup.add(
   ...PushEndpoints,
   ...SpaceEndpoints,
   ...TranscriptEndpoints,
+  ...ProjectListEndpoints,
 )

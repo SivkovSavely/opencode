@@ -10,6 +10,8 @@ import { Persist, persisted } from "@/runtime/persistence/storage"
 import { createResource } from "solid-js"
 import { Schema } from "effect"
 import { Persistence } from "@/runtime/persistence/schema"
+import type { LocalProject } from "@/shell/state/layout"
+import { pathKey } from "@/workspaces/path-key"
 import type { HomeController } from "../model"
 import { createProjectActions } from "./actions"
 import type { HomeAutomationsEntry } from "./view"
@@ -111,6 +113,17 @@ export function createHomeProjectsController(home: HomeController, options?: { a
         choose(conn)
       },
       hide: actions.hide,
+      move: (conn: ServerConnection.Any, project: LocalProject, offset: -1 | 1) => {
+        const ctx = home.server.context(conn)
+
+        if (!ctx) return
+        const directories = ctx.projects.directories()
+        const from = directories.findIndex((directory) => pathKey(directory) === pathKey(project.worktree))
+        const to = from + offset
+
+        if (from < 0 || to < 0 || to >= directories.length) return
+        ctx.projects.move(project.worktree, to)
+      },
       canReveal: actions.canReveal,
       reveal: actions.reveal,
     },

@@ -23,7 +23,7 @@ export type PromptProject = {
   worktrees?: { directory: string; strategy?: string }[]
   icon?: { color?: string; url?: string; override?: string }
   time?: { active: number }
-  /** This client has used the project on its server. */
+  /** This directory is explicitly added on its server. */
   used?: boolean
   server?: PromptServer
 }
@@ -49,19 +49,19 @@ export function createPromptProjectController(input: { controls: Accessor<Prompt
     const projects = controls.available.filter((project) => !project.server || project.server.key === controls.server)
 
     return (
-      projects.find(
-        (project) =>
-          pathKey(project.worktree) === key || project.sandboxes?.some((sandbox) => pathKey(sandbox) === key),
-      ) ?? projects.find((project) => controls.projectID && project.id === controls.projectID)
+      projects.find((project) => pathKey(project.worktree) === key) ??
+      projects.find((project) => project.sandboxes?.some((sandbox) => pathKey(sandbox) === key)) ??
+      projects.find((project) => controls.projectID && project.id === controls.projectID)
     )
   }
 
-  // One list across servers: used projects first, then the rest, each by recent activity.
+  // Keep the shared order for added directories; only discoverable projects are sorted by activity.
   const projects = createMemo(() =>
     input
       .controls()
       .available.toSorted(
-        (a, b) => Number(!!b.used) - Number(!!a.used) || (b.time?.active ?? 0) - (a.time?.active ?? 0),
+        (a, b) =>
+          Number(!!b.used) - Number(!!a.used) || (a.used && b.used ? 0 : (b.time?.active ?? 0) - (a.time?.active ?? 0)),
       ),
   )
 

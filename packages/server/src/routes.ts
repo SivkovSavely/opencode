@@ -21,6 +21,7 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { Project } from "@opencode/core/project"
 import { BlobStore } from "@opencode/core/blob-store"
 import { VideoGeneration } from "@opencode/core/video-generation"
+import { ProjectList } from "@opencode/core/project-list"
 import { Worktree } from "@opencode/core/worktree"
 import { Session } from "@opencode/core/session"
 import { Instance } from "@opencode/core/instance/service"
@@ -95,6 +96,7 @@ const applicationServiceNodes = [
   httpClient,
   Job.node,
   Project.node,
+  ProjectList.node,
   Project.sweepNode,
   Worktree.node,
   Session.node,

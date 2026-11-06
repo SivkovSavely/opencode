@@ -7,6 +7,7 @@ import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { isServerFailed } from "@/runtime/server/health-machine"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { workspaceSelectionDestination } from "@/workspaces/paths"
+import { pathKey } from "@/workspaces/path-key"
 import { useTabs } from "@/shell/tabs/tabs"
 import type { PromptProjectControls, PromptServer } from "./selector"
 
@@ -20,16 +21,16 @@ export function createComposerProjectControls(props: { draftId: string; worktree
   const projectServer = () => serverSDK.server
   const projectServerCtx = useServer().ctx
 
-  // Every server project, one per directory, marked as used by this client or not; the selector orders them.
+  // Every server project, one per directory, marked by explicit shared membership; the selector orders them.
   const listed = (ctx: ServerCtx, server?: PromptServer) => {
     const used = ctx.projects.used()
-    const ids = new Set(used.map((project) => project.id))
+    const paths = new Set(used.map((project) => pathKey(project.worktree)))
 
     return [
       ...used.map((project) => ({ ...project, used: true, server })),
       ...ctx.projects
         .unique()
-        .filter((project) => !ids.has(project.id))
+        .filter((project) => !paths.has(pathKey(project.worktree)))
         .map((project) => ({ ...project, used: false, server })),
     ]
   }
@@ -62,26 +63,30 @@ export function createComposerProjectControls(props: { draftId: string; worktree
     })
   })
 
-  const selectProject = (directory: string, serverKey?: string, workspace?: string) => {
-    const connection = serverKey
+  const connectionFor = (serverKey?: string) =>
+    serverKey
       ? servers.list.find((connection) => ServerConnection.key(connection) === serverKey)
       : projectServer()
 
-    if (!connection) return
-
-    global.serverCtx(ServerConnection.key(connection))?.projects.touch(directory)
+  const updateDestination = (server: ServerConnection.Key, directory: string, workspace?: string) =>
     tabs.updateDraft(props.draftId, {
-      server: ServerConnection.key(connection),
+      server,
       directory,
       worktree: workspace ?? workspaceSelectionDestination(props.worktree(), location().directory),
       branch: undefined,
     })
+
+  const selectProject = (directory: string, serverKey?: string, workspace?: string) => {
+    const connection = connectionFor(serverKey)
+
+    if (!connection) return
+    const key = ServerConnection.key(connection)
+    global.serverCtx(key)?.projects.touch(directory)
+    updateDestination(key, directory, workspace)
   }
 
   const addProject = (title: string, serverKey?: string) => {
-    const connection = serverKey
-      ? servers.list.find((connection) => ServerConnection.key(connection) === serverKey)
-      : projectServer()
+    const connection = connectionFor(serverKey)
 
     if (!connection) return
     pickDirectory({
@@ -91,9 +96,12 @@ export function createComposerProjectControls(props: { draftId: string; worktree
       onSelect: (result) => {
         const directory = Array.isArray(result) ? result[0] : result
 
-        if (!directory) return
-        void global.serverCtx(ServerConnection.key(connection))?.projects.add(directory)
-        selectProject(directory, serverKey)
+        const selected = connectionFor(serverKey)
+
+        if (!directory || !selected) return
+        const key = ServerConnection.key(selected)
+        void global.serverCtx(key)?.projects.add(directory)
+        updateDestination(key, directory)
       },
     })
   }

@@ -439,6 +439,7 @@ export function createDirectorySearch(args: {
   location: () => { directory: string; workspace?: string } | undefined
   base: () => string | undefined
   home: () => string
+  extraRoots?: () => readonly string[]
 }) {
   type Item = { name: string; absolute: string }
 
@@ -527,27 +528,34 @@ export function createDirectorySearch(args: {
     return fuzzysort.go(query, items, { key: "name", limit }).map((item) => item.obj.absolute)
   }
 
-  const search = async (filter: string, options?: { signal?: AbortSignal }): Promise<string[]> => {
-    const active = () => !options?.signal?.aborted
-    const value = cleanPickerInput(filter)
-    const input = scoped(value)
+  const search = async (
+    raw: string,
+    input: { directory: string; path: string },
+    discover: boolean,
+    signal?: AbortSignal,
+  ): Promise<string[]> => {
+    const active = () => !lifetime.signal.aborted && !signal?.aborted
     const location = args.location()
 
-    if (!input || !location) return []
-    const raw = normalizePickerDrive(value)
+    if (!location || !active()) return []
     const pathInput = raw.startsWith("~") || !!pickerRoot(raw) || raw.includes("/")
-    const query = normalizePickerDrive(input.path)
+    const query = input.path
 
-    if (!pathInput) {
+    if (!pathInput || discover) {
       const relative = pickerRelativePath(location.directory, input.directory)
 
       const results =
-        relative === undefined
+        relative === undefined && !discover
           ? []
           : await args.sdk.api.file
               .find(
-                { location, query: joinPickerPath(relative, query), type: "directory", limit: 50 },
-                { signal: options?.signal },
+                {
+                  location: relative === undefined ? { directory: input.directory } : location,
+                  query: joinPickerPath(relative ?? "", query),
+                  type: "directory",
+                  limit: 50,
+                },
+                { signal },
               )
               .then((result) =>
                 result.data
@@ -562,13 +570,11 @@ export function createDirectorySearch(args: {
         return results.slice(0, 50)
       }
 
-      const fallback = query
-        ? await match(input.directory, query, 50)
-        : (await directories(input.directory)).map((item) => item.absolute)
+      if (!pathInput) {
+        const fallback = await match(input.directory, query, 50)
 
-      if (!active()) return []
-
-      return fallback
+        return active() ? fallback : []
+      }
     }
 
     const segments = query.replace(/^\/+/, "").split("/")
@@ -605,5 +611,55 @@ export function createDirectorySearch(args: {
     return Array.from(new Set([base, ...matches, ...children].filter(Boolean))).slice(0, 50)
   }
 
-  return Object.assign(search, { dispose: () => dispatch({ type: "disposed" }) })
+  const suggest = async (filter: string, options?: { signal?: AbortSignal }) => {
+    const raw = normalizePickerDrive(cleanPickerInput(filter))
+    const input = scoped(raw)
+    const signal = options?.signal
+
+    if (!input || lifetime.signal.aborted || signal?.aborted) return []
+    // Only ordinary relative input can search outside the picker root. Explicit paths stay scoped as typed.
+    const discover =
+      !!args.extraRoots &&
+      !!raw &&
+      !raw.startsWith("~") &&
+      !pickerRoot(raw) &&
+      !/^[A-Za-z]:/.test(raw) &&
+      raw !== "." &&
+      raw !== ".." &&
+      !/^\.\.?\//.test(raw)
+    const seen = new Set([pickerPathIdentity(input.directory)])
+    const roots = discover ? distinctPickerPaths(args.extraRoots?.() ?? [], seen).slice(0, 6) : []
+    const results = await Promise.all([
+      search(raw, input, discover, signal),
+      ...roots.map((directory) => search(raw, { directory, path: raw }, true, signal)),
+    ])
+
+    if (lifetime.signal.aborted || signal?.aborted) return []
+
+    return distinctPickerPaths(results.flat()).slice(0, 50)
+  }
+
+  return Object.assign(suggest, { dispose: () => dispatch({ type: "disposed" }) })
+}
+
+function pickerPathIdentity(path: string) {
+  const value = canonicalPickerPath(path)
+
+  return /^[A-Za-z]:\//.test(value) || value.startsWith("//") ? value.toLowerCase() : value
+}
+
+export function projectSearchRoots(directories: readonly string[]) {
+  return distinctPickerPaths(directories.map(pickerParent)).slice(0, 6)
+}
+
+function distinctPickerPaths(paths: readonly string[], seen = new Set<string>()) {
+  return paths.filter((path) => {
+    if (!path) return false
+    const key = pickerPathIdentity(path)
+
+    if (seen.has(key)) return false
+    seen.add(key)
+
+    return true
+  })
 }

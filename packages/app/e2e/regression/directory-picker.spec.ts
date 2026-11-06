@@ -1,11 +1,16 @@
 import { expect, test, type Page } from "@playwright/test"
 import { holdRoute } from "../utils/app"
 import type { MockServerConfig } from "../utils/mock-server"
-import { fileNode, openSettings } from "../utils/workspace"
+import { fileNode, mockWorkspace, openSettings } from "../utils/workspace"
 
 test.use({ viewport: { width: 1440, height: 900 } })
 
 const directory = "C:/OpenCode/Picker"
+
+const findPickerFolders: NonNullable<MockServerConfig["findFiles"]> = (input) =>
+  input.directory === directory && input.query.length >= 3
+    ? ["alpha", "beta"].filter((name) => name.startsWith(input.query))
+    : []
 
 // Opens the folder picker from Settings > Projects once its root has listed.
 async function openPicker(page: Page, input: Pick<MockServerConfig, "fileList" | "findFiles">) {
@@ -22,7 +27,7 @@ test("Tab and Enter while suggestions load act on the typed folder, not the prev
   const picker = await openPicker(page, {
     fileList: (path) =>
       path === directory ? ["alpha", "beta"].map((name) => fileNode(directory, name, "directory")) : [],
-    findFiles: (input) => ["alpha", "beta"].filter((name) => input.query.length >= 3 && name.startsWith(input.query)),
+    findFiles: findPickerFolders,
   })
 
   const input = picker.getByRole("combobox")
@@ -70,6 +75,54 @@ test("a folder that cannot be listed leaves the root readable and retries when e
   await expect(picker.getByRole("button", { name: "Select folder", exact: true })).toBeEnabled()
 })
 
+test("F017 sibling discovery searches explicit parents without adding until selection and bypasses explicit paths", async ({
+  page,
+}) => {
+  const queries: Array<{ directory?: string; query: string }> = []
+  await mockWorkspace(page, {
+    name: "Main",
+    directory: "/work/spaces/main",
+    sessions: [],
+    seed: { tabs: [] },
+    findFiles: ({ directory, query }) => {
+      queries.push({ directory, query })
+
+      return directory === "/work/spaces" && query === "sibling" ? ["/work/spaces/sibling"] : []
+    },
+    fileList: (path) => {
+      const name = path === "/" ? "absolute" : path === "/absolute" ? "unrelated" : undefined
+      if (!name) return []
+      const node = fileNode(path === "/" ? "" : path, name, "directory")
+
+      return [{ ...node, path: node.absolute }]
+    },
+  })
+  await page.goto("/")
+  const rows = page.locator('[data-component="home-project-row"] [data-slot="home-row-label"]')
+  await expect(rows).toHaveText(["Main"])
+  await page.getByRole("button", { name: "Add project", exact: true }).click()
+  const picker = page.getByRole("dialog", { name: "Open project", exact: true })
+  const select = picker.getByRole("button", { name: "Select folder", exact: true })
+  await expect(select).toBeEnabled()
+  const search = picker.getByRole("combobox")
+  await search.fill("sibling")
+  const options = picker.getByRole("option")
+  const sibling = options.and(picker.locator('[data-directory-path="/work/spaces/sibling"]'))
+  await expect(options).toHaveAttribute("data-directory-path", "/work/spaces/sibling")
+  expect(queries.filter((query) => query.directory === "/work/spaces" && query.query === "sibling")).toHaveLength(1)
+  await expect(rows).toHaveText(["Main"])
+  queries.splice(0)
+  await search.fill("/absolute/unrelated")
+  // Wait for the absolute query's own result, not just for the previous suggestion to disappear.
+  await expect(options).toHaveAttribute("data-directory-path", "/absolute/unrelated")
+  expect(queries.filter((query) => query.directory === "/work/spaces")).toEqual([])
+  await search.fill("sibling")
+  await sibling.click()
+  await expect(rows).toHaveText(["Main"])
+  await select.click()
+  await expect(rows).toHaveText(["sibling", "Main"])
+})
+
 test("the folder picker's tree scrolls with the mouse wheel inside the modal", async ({ page }) => {
   const directory = "/projects/big"
   let listing = false
@@ -109,7 +162,7 @@ test("Escape closes suggestions, then drops a typed path, before it closes the p
   const picker = await openPicker(page, {
     fileList: (path) =>
       path === directory ? ["alpha", "beta"].map((name) => fileNode(directory, name, "directory")) : [],
-    findFiles: (input) => ["alpha", "beta"].filter((name) => input.query.length >= 3 && name.startsWith(input.query)),
+    findFiles: findPickerFolders,
   })
 
   const input = picker.getByRole("combobox")

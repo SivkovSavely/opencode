@@ -16,6 +16,7 @@ import {
   pickerParent,
   pickerRoot,
   pickerAbsoluteInput,
+  projectSearchRoots,
 } from "./domain"
 
 type Sdk = Parameters<typeof listPickerDirectory>[0]
@@ -28,6 +29,70 @@ type FileApi = {
 // SAFETY: the picker only reads `api.file.find` and `api.file.list`, which every fake here provides.
 // oxlint-disable-next-line anti-slop/no-chained-type-assertions -- a partial fake stands in for the generated SDK client
 const sdk = (file: FileApi) => ({ api: { file } }) as unknown as Sdk
+
+test("sibling roots use immediate parents, Windows and UNC identity, distinct POSIX case and at most six roots", () => {
+  expect(
+    projectSearchRoots(["C:\\Code\\One", "c:/code/Two", "\\\\Host\\Share\\A", "//host/share/B", "/Case/A", "/case/B"]),
+  ).toEqual(["C:/Code", "//Host/Share", "/Case", "/case"])
+  expect(projectSearchRoots(Array.from({ length: 20 }, (_, i) => `/root${i}/project`))).toHaveLength(6)
+})
+
+test("ordinary sibling queries use native find before soft listing fallback and explicit input never fans out", async () => {
+  const calls: string[] = []
+  const signals: Array<AbortSignal | undefined> = []
+
+  const api = sdk({
+    find: async (input: { location: { directory: string }; query: string }, options: { signal?: AbortSignal }) => {
+      calls.push(`find:${input.location.directory}:${input.query}`)
+      signals.push(options.signal)
+
+      if (input.query.endsWith("shared")) {
+        return { location: input.location, data: [{ path: "/base/nested/shared" }] }
+      }
+
+      return { location: input.location, data: [] }
+    },
+    list: async (input: { location: { directory: string }; path: string }) => {
+      calls.push(`list:${input.path}`)
+
+      if (input.path === "/broken") throw new Error("unavailable root")
+
+      const paths: Record<string, string[]> = {
+        "/base": ["space"],
+        "/siblings": ["space"],
+        "/base/space": ["src"],
+        "/siblings/space": ["src"],
+      }
+
+      return {
+        location: { directory: input.path },
+        data: (paths[input.path] ?? []).map((path) => ({ path, type: "directory" })),
+      }
+    },
+  })
+
+  const search = createDirectorySearch({
+    sdk: api,
+    location: () => ({ directory: "/base" }),
+    base: () => "/base",
+    home: () => "/home",
+    extraRoots: () => ["/siblings", "/broken", "/base", "/base/nested"],
+  })
+  const controller = new AbortController()
+  const suggest = (query: string) => search(query, { signal: controller.signal })
+
+  expect(await suggest("space")).toEqual(["/base/space", "/siblings/space"])
+  expect(calls.indexOf("find:/siblings:space")).toBeLessThan(calls.indexOf("list:/siblings"))
+  expect(signals).toEqual(Array(4).fill(controller.signal))
+  expect(await suggest("space/src")).toEqual(["/base/space/src", "/siblings/space/src"])
+  expect(await suggest("shared")).toEqual(["/base/nested/shared"])
+
+  for (const query of ["/space", "~/space", "C:/space", "//host/share/space", "./space", "../space", "", ".", ".."]) {
+    calls.splice(0)
+    await suggest(query)
+    expect(calls.some((call) => call.includes("siblings") || call.includes("broken"))).toBe(false)
+  }
+})
 
 test("maps server directory entries into Pierre paths", () => {
   expect(
@@ -382,7 +447,7 @@ const fallbacks: {
     query: "",
     find: () => Promise.resolve({ data: [] }),
     list: () => Promise.resolve({ location: home, data: [...projects, { path: "README.md", type: "file" }] }),
-    expected: projects.map((item) => `/home/luke/${item.path.slice(0, -1)}`),
+    expected: projects.slice(0, 50).map((item) => `/home/luke/${item.path.slice(0, -1)}`),
     listed: ["/home/luke"],
   },
   {

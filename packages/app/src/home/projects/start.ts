@@ -1,10 +1,9 @@
 import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { useGlobal } from "@/runtime/server/runtime"
-import type { Project } from "@/runtime/server/types"
 import { canUseServer } from "@/runtime/server/health-machine"
 import { useSettingsSurface } from "@/settings/surface"
-import { useLayout } from "@/shell/state/layout"
+import { useLayout, type LocalProject } from "@/shell/state/layout"
 import { tabKey, useTabs } from "@/shell/tabs/tabs"
 import { tabProjectDirectory } from "@/shell/tabs/project-sessions"
 import { pathKey } from "@/workspaces/path-key"
@@ -14,7 +13,7 @@ import { createProjectActions } from "./actions"
 type StartTarget =
   | { type: "loading"; connection?: ServerConnection.Any; project?: undefined }
   | { type: "reconnect" | "add"; connection: ServerConnection.Any; project?: undefined }
-  | { type: "new"; connection: ServerConnection.Any; project: Project }
+  | { type: "new"; connection: ServerConnection.Any; project: LocalProject }
 
 export function useProjectStart() {
   const layout = useLayout()
@@ -59,15 +58,17 @@ export function useProjectStart() {
 
     const worktree = preferred && (ctx.projects.forDirectory(preferred)?.worktree ?? preferred)
 
-    const selected = worktree && used.find((project) => pathKey(project.worktree) === pathKey(worktree))
+    const selected =
+      (preferred && used.find((project) => pathKey(project.worktree) === pathKey(preferred))) ||
+      (worktree && used.find((project) => pathKey(project.worktree) === pathKey(worktree)))
 
     const lastID = ctx.projects.last()?.id
 
-    const project = selected || used.find((project) => project.id === lastID) || used[0]
+    const project = selected || (lastID && used.find((project) => project.id === lastID)) || used[0]
 
     if (project) return { type: "new", project, connection }
 
-    return { type: ctx.sync.project.ready() ? "add" : "loading", connection }
+    return { type: ctx.projects.ready() ? "add" : "loading", connection }
   }
 
   const start = (draftID: string) => {
