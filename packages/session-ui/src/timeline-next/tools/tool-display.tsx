@@ -70,7 +70,11 @@ export function ToolDisplay(
 
   return (
     <Show when={!hideQuestion()}>
-      <div data-component="tool-part-wrapper" data-timeline-part-id={props.id}>
+      <div
+        data-component="tool-part-wrapper"
+        data-timeline-part-id={props.id}
+        data-transcript-message-id={props.ownerMessageID}
+      >
         <Switch>
           <Match when={stopped()}>
             {(stopped) => <Dynamic component={render()} {...props} output={stopped().output} />}

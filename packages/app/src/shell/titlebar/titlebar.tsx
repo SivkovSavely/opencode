@@ -470,8 +470,8 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                     placement="bottom"
                     value={
                       <>
-                        {language.t("command.session.search")}
-                        <Keybind keys={command.keybindParts("sessions.search")} variant="neutral" />
+                        {language.t("transcript.title")}
+                        <Keybind keys={command.keybindParts("transcripts.search")} variant="neutral" />
                       </>
                     }
                     class="shrink-0"
@@ -482,8 +482,8 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                       size="large"
                       class="!w-9 shrink-0"
                       icon={<Icon name="magnifying-glass" />}
-                      onClick={() => command.trigger("sessions.search")}
-                      aria-label={language.t("command.session.search")}
+                      onClick={() => command.trigger("transcripts.search")}
+                      aria-label={language.t("transcript.title")}
                     />
                   </Tooltip>
                 }
@@ -491,9 +491,9 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                 <SidebarAction
                   action="vertical-tabs-search"
                   icon="magnifying-glass"
-                  label={language.t("command.session.search")}
-                  keybind={command.keybindParts("sessions.search")}
-                  onClick={() => command.trigger("sessions.search")}
+                  label={language.t("transcript.title")}
+                  keybind={command.keybindParts("transcripts.search")}
+                  onClick={() => command.trigger("transcripts.search")}
                 />
               </Show>
             )
@@ -578,7 +578,6 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                 id: "sessions.search",
                 title: language.t("command.session.search"),
                 category: language.t("command.category.session"),
-                keybind: "mod+shift+f",
                 onSelect: async () => {
                   // The navigation prototype searches on Home, whose search field takes focus when it opens.
                   if (settings.appearance.navigationPrototype()) {
@@ -589,6 +588,16 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
 
                   const { DialogSessionSearch } = await import("@/shell/commands/session-search")
                   void dialog.show(() => <DialogSessionSearch />)
+                },
+              },
+              {
+                id: "transcripts.search",
+                title: language.t("transcript.title"),
+                category: language.t("command.category.session"),
+                keybind: "mod+shift+f",
+                onSelect: async () => {
+                  const { DialogTranscriptSearch } = await import("@/shell/commands/dialog-transcript-search")
+                  void dialog.show(() => <DialogTranscriptSearch />)
                 },
               },
             ])
@@ -834,11 +843,12 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                           {/* Pulls the first tab's avatar 10px from Search, past the row gap plus the tab's own inset. */}
                           <div class="-me-0.5 flex shrink-0 items-center gap-0.5">
                             {homeButton()}
-                            <Show when={!settings.appearance.navigationPrototype()}>{searchButton()}</Show>
+                            {searchButton()}
                             {automationsButton()}
                           </div>
                         </Show>
 
+                        <Show when={mobile()}>{searchButton()}</Show>
                         <Show
                           when={!mobile()}
                           fallback={
@@ -1058,20 +1068,10 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                     </Show>
                                     <div class="flex w-full shrink-0 flex-col gap-[3px]">
                                       <Show when={!actionInSidebarHeader()}>{firstSidebarAction()}</Show>
-                                      <Show
-                                        when={settings.appearance.navigationPrototype()}
-                                        fallback={
-                                          <>
-                                            {searchButton(true)}
-                                            {automationsButton(true)}
-                                            <Show when={projectNavigation()} fallback={newSessionButton()}>
-                                              {settingsButton()}
-                                            </Show>
-                                          </>
-                                        }
-                                      >
-                                        {homeButton(true)}
-                                        {automationsButton(true)}
+                                      <Show when={prototype()}>{homeButton(true)}</Show>
+                                      {searchButton(true)}
+                                      {automationsButton(true)}
+                                      <Show when={prototype() || projectNavigation()} fallback={newSessionButton()}>
                                         {settingsButton()}
                                       </Show>
                                     </div>

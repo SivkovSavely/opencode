@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test"
-import { openPaletteWorkspace, paletteSession } from "../utils/command-palette"
+import { openPaletteWorkspace, openSessionSearch, paletteSession } from "../utils/command-palette"
 import { openSettings } from "../utils/workspace"
 
 // Headless Chromium hides scrollbars by default, so a native scrollbar would take no width and the contract below
@@ -36,8 +36,7 @@ const surfaces = [
           time: { created: 1700000000000 - index - 1, updated: 1700000000000 - index - 1 },
         })),
       ])
-      await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
-      const dialog = page.getByRole("dialog")
+      const dialog = await openSessionSearch(page)
       await dialog.getByRole("combobox").fill("Overflowing")
       await expect(dialog.getByRole("option")).toHaveCount(23)
 

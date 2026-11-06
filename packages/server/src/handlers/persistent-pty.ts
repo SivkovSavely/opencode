@@ -1,5 +1,6 @@
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { PtyTicket } from "@opencode/core/pty/ticket"
+import { TranscriptSearch } from "@opencode/core/session/transcript-search"
 import {
   ForbiddenError,
   InvalidRequestError,
@@ -43,8 +44,23 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const machineLink = yield* makeMachineLink
     const browserTunnel = yield* makeBrowserTunnel
     const push = yield* makePush
+    const transcript = yield* TranscriptSearch.make
 
     return handlers
+      .handle("transcript.search", (ctx) =>
+        transcript.search(ctx.payload).pipe(
+          Effect.map((data) => ({ data })),
+          Effect.catchTag(
+            "TranscriptSearch.InvalidQuery",
+            (error) => new InvalidRequestError({ message: error.message, kind: "transcript_query" }),
+          ),
+        ),
+      )
+      .handle("transcript.status", () => transcript.status().pipe(Effect.map((data) => ({ data }))))
+      .handle("transcript.backfill", ({ payload }) =>
+        transcript.advance(payload).pipe(Effect.map((data) => ({ data }))),
+      )
+      .handle("transcript.facets", () => transcript.facets().pipe(Effect.map((data) => ({ data }))))
       .handleRaw("media.get", (ctx) => mediaGet(ctx.params.hash, ctx.request))
       .handleRaw("blob.get", (ctx) => blobGet(ctx.params.id, ctx.request))
       .handleRaw("browser.tunnel", (ctx) => browserTunnel(ctx.request))

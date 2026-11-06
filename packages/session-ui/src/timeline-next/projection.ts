@@ -21,6 +21,7 @@ import {
   type TurnPhase,
   type TurnPhaseEvent,
   type TurnThinkingPlacement,
+  idleErrorMessageID,
 } from "../timeline/turn-phase-machine"
 import { errorInfo } from "./errors"
 import { launchOf } from "../timeline/facts"
@@ -588,7 +589,8 @@ function turnRows(
         }),
       )
 
-    if (view.error) rows.push(new TimelineRow.Error({ userMessageID: turn.id, ...view.error }))
+    if (view.error)
+      rows.push(new TimelineRow.Error({ userMessageID: turn.id, messageID: lastStep.message.id, ...view.error }))
   }
 
   let assistantSegment: SessionMessageAssistant[] = []
@@ -603,7 +605,13 @@ function turnRows(
         assistantSegment = []
 
         if (entry === lastStep && view.error)
-          rows.push(new TimelineRow.Error({ userMessageID: turn.id, ...view.error }))
+          rows.push(
+            new TimelineRow.Error({
+              userMessageID: turn.id,
+              messageID: idleErrorMessageID(entry.message, lastAssistant),
+              ...view.error,
+            }),
+          )
 
         return
       case "diff":

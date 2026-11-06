@@ -138,7 +138,7 @@ test("keeps a grouped tool summary stable as its calls complete", async ({ page 
 
   const status = (tool: string) =>
     context.locator(
-      `[data-slot="context-tool-group-item"] [data-component="text-shimmer"][aria-label="${tool[0]!.toUpperCase()}${tool.slice(1)}"]`,
+      `[data-slot="context-tool-group-item"] [data-component="text-shimmer"][aria-label="${tool[0]!.toUpperCase()}${tool.slice(1)}"]:not([data-component="raw-tool-entry"] *)`,
     )
 
   for (const tool of contextTools) await expect(status(tool.tool)).toHaveAttribute("data-active", "true")

@@ -11,6 +11,7 @@ import {
   createUniqueId,
   For,
   Match,
+  mergeProps,
   onCleanup,
   onMount,
   Show,
@@ -372,8 +373,31 @@ export function ExaOutput(props: { output?: string }) {
   )
 }
 
+export type NavigableTool = SessionMessageAssistantTool & { ownerMessageID?: string }
+
+export function createOwnedTools() {
+  const owned = new WeakMap<SessionMessageAssistantTool, NavigableTool>()
+
+  return (content: SessionMessageAssistantTool, messageID: string) => {
+    const previous = owned.get(content)
+
+    if (previous) return previous
+    // Keep disclosure identity stable while reading live input and state from the canonical tool.
+    const tool = mergeProps(() => content, { ownerMessageID: messageID })
+    owned.set(content, tool)
+
+    return tool
+  }
+}
+
+export function toolTranscriptTargets(tools: readonly NavigableTool[]) {
+  return tools
+    .flatMap((tool) => (tool.ownerMessageID ? [JSON.stringify([tool.ownerMessageID, tool.id])] : []))
+    .join("\n") || undefined
+}
+
 export type ContextGroupPart =
-  | SessionMessageAssistantTool
+  | NavigableTool
   | (SessionMessageAssistantReasoning & { id: string; streaming?: boolean })
   | { type: "notice" | "shell" | "text"; id: string; render: () => JSX.Element }
   | { type: "file"; id: string; file: FileFact; render: () => JSX.Element }
@@ -448,7 +472,7 @@ export function CurrentContextToolGroup(props: {
 
   const items = createMemo(() =>
     (props.open ? props.parts : []).reduce<
-      (SessionMessageAssistantTool[] | Exclude<ContextGroupPart, SessionMessageAssistantTool>)[]
+      (NavigableTool[] | Exclude<ContextGroupPart, SessionMessageAssistantTool>)[]
     >((groups, tool) => {
       if (tool.type !== "tool") {
         groups.push(tool)
@@ -684,7 +708,11 @@ export function CurrentContextToolGroup(props: {
                     )
 
                     return (
-                      <div data-slot="context-tool-group-item" data-timestamped={timestamp() ? "true" : undefined}>
+                      <div
+                        data-slot="context-tool-group-item"
+                        data-transcript-targets={toolTranscriptTargets(group())}
+                        data-timestamped={timestamp() ? "true" : undefined}
+                      >
                         <Show
                           when={!currentToolGroupedRead(tool())}
                           fallback={
@@ -710,6 +738,7 @@ export function CurrentContextToolGroup(props: {
                                     fallback={
                                       <ToolDisplay
                                         id={tool().id}
+                                        ownerMessageID={tool().ownerMessageID}
                                         tool={tool().name}
                                         rawTool={tool()}
                                         input={currentToolInput(tool())}
@@ -837,7 +866,7 @@ export function CurrentContextToolGroup(props: {
 }
 
 export function CurrentReadToolGroup(props: {
-  tools: SessionMessageAssistantTool[]
+  tools: NavigableTool[]
   open?: boolean
   onOpenChange?: (open: boolean) => void
   onSizeChange?: () => void
@@ -859,10 +888,16 @@ export function CurrentReadToolGroup(props: {
       const input = toolInput(currentToolInput(tool))
       const name = getFilename(input.path ?? "")
 
-      return name ? [{
-        id: tool.id, path: input.path ?? "", name, args: readArgs(input),
-        timestamp: props.inspect ? toolTimestamp(tool, i18n.locale()) : "",
-      }] : []
+      return name
+        ? [{
+            id: tool.id,
+            ownerMessageID: tool.ownerMessageID,
+            path: input.path ?? "",
+            name,
+            args: readArgs(input),
+            timestamp: props.inspect ? toolTimestamp(tool, i18n.locale()) : "",
+          }]
+        : []
     })
 
     if (props.names === undefined) return reads
@@ -920,6 +955,7 @@ export function CurrentReadToolGroup(props: {
   return (
     <div
       data-component="read-tool-group"
+      data-transcript-targets={toolTranscriptTargets(props.tools)}
       data-timeline-part-ids={props.tools.map((tool) => tool.id).join(",")}
       data-expanded={open() ? "true" : undefined}
       data-inspect={props.inspect ? "true" : undefined}
@@ -941,7 +977,11 @@ export function CurrentReadToolGroup(props: {
                         {(file, index) => (
                           <>
                             <Show when={index > 0}> </Show>
-                            <span data-slot="read-tool-group-file" data-timeline-part-id={file().id}>
+                            <span
+                              data-slot="read-tool-group-file"
+                              data-timeline-part-id={file().id}
+                              data-transcript-message-id={file().ownerMessageID}
+                            >
                               {file().name}
                               <For each={file().args}>
                                 {(arg) => <span data-slot="basic-tool-tool-arg">{` ${arg}`}</span>}
@@ -982,7 +1022,7 @@ export function CurrentReadToolGroup(props: {
 }
 
 export function CurrentFileToolGroup(props: {
-  tools: SessionMessageAssistantTool[]
+  tools: NavigableTool[]
   fileOpen?: (path: string) => boolean | undefined
   onFileOpenChange?: (path: string, open: boolean) => void
   onSizeChange?: () => void
@@ -1088,6 +1128,7 @@ export function CurrentFileToolGroup(props: {
     <div
       data-component="tool-part-wrapper"
       data-timeline-part-id={props.tools.length === 1 ? props.tools[0]?.id : undefined}
+      data-transcript-targets={toolTranscriptTargets(props.tools)}
       data-timeline-part-ids={props.tools.length > 1 ? props.tools.map((tool) => tool.id).join(",") : undefined}
     >
       <Dynamic
@@ -1484,6 +1525,7 @@ function currentContextToolTrigger(tool: SessionMessageAssistantTool, i18n: Retu
 export interface ToolProps {
   /** The call's part id, where the timeline passes it. */
   id?: string
+  ownerMessageID?: string
   rawDetails?: () => JSX.Element
   // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- see SAFETY above
   input: Record<string, unknown>
@@ -1734,6 +1776,7 @@ export function ToolDisplay(
         <div
           data-component="tool-part-wrapper"
           data-timeline-part-id={id}
+          data-transcript-message-id={props.ownerMessageID}
           data-timestamped={props.timestamp ? "true" : undefined}
         >
           <Switch>

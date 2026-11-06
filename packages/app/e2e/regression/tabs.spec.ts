@@ -20,6 +20,7 @@ import { fixture, mockStressTimeline } from "../utils/session-fixture"
 import { fileNode, mockWorkspace, openSession } from "../utils/workspace"
 import { expectSessionTitle } from "../utils/waits"
 import { openWithDirection } from "../utils/direction"
+import { openSessionSearch } from "../utils/command-palette"
 
 const a = { id: "ses_tab_a", title: "Tab A session" }
 
@@ -2924,8 +2925,7 @@ test("deleting from the inbox closes its dialog at once and a slow delete leaves
   await expect(rows).toHaveCount(1)
   await expect(rows).toContainText("Kept inbox session")
 
-  await page.getByRole("button", { name: "Search sessions", exact: true }).click()
-  const search = page.getByRole("dialog")
+  const search = await openSessionSearch(page)
   await expect(search.getByRole("combobox")).toBeFocused()
 
   const removed = page.waitForResponse(
@@ -3027,9 +3027,7 @@ test("sessions opened from Home and Search get a temporary Current session row w
   await expectPath(page, sessionHref("ses_current_recent"))
   await expect(rows).toHaveCount(10)
   await expect(rows.filter({ hasText: "Recent inbox session" })).toHaveAttribute("data-state", "active")
-  await page.getByRole("button", { name: "Search sessions", exact: true }).click()
-
-  const dialog = page.getByRole("dialog")
+  const dialog = await openSessionSearch(page)
 
   const search = dialog.getByRole("combobox")
 
@@ -3346,8 +3344,8 @@ test("tab groups reorder without color drift, collapse and auto-expand on naviga
   await expect(remoteTab).toBeVisible()
 
   // Inline search filters open tabs in place without showing closed/recent results underneath.
-  // The global Search sessions button stays above the inline open-tab filter.
-  await expect(sidebar.getByRole("button", { name: "Search sessions", exact: true })).toBeVisible()
+  // Global transcript search stays separate from the inline open-tab filter.
+  await expect(sidebar.getByRole("button", { name: "Search transcripts", exact: true })).toBeVisible()
   const filterInput = sidebar.getByRole("textbox", { name: "Filter tabs", exact: true })
   await filterInput.fill("Remote gamma")
   await expect(remoteTab).toBeVisible()

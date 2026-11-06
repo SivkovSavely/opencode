@@ -48,6 +48,7 @@ import {
 } from "./cold-mount"
 import { prefersReducedMotion } from "@opencode/ui/motion"
 import { holdLandingWidth } from "@/shell/panel-motion"
+import type { TranscriptTarget } from "../transcript-target"
 import type { TimelineFollow } from "./follow"
 import {
   CONTACT_LOST_EVENT,
@@ -128,6 +129,7 @@ type Input = {
     disclosure: Readonly<Record<string, boolean | undefined>>,
   ) => boolean
   setRevealMessage?: (fn: (id: string, partID?: string) => void) => void
+  setRevealTranscript?: (fn: RevealTranscript | undefined) => void
   setScrollToEnd?: (fn: (behavior?: ScrollBehavior) => void) => void
   /** Pages the timeline for keys pressed outside it, such as PageUp in the composer. */
   setPage?: (fn: (direction: 1 | -1) => void) => void
@@ -139,6 +141,8 @@ export type TimelineRouteReveal = {
   pending: () => { readonly entryKey: string; readonly target: string } | undefined
   consume: (entryKey: string) => void
 }
+
+export type RevealTranscript = (target: TranscriptTarget) => HTMLElement | undefined
 
 type ViewProps = {
   header: JSX.Element
@@ -582,6 +586,50 @@ export function createTimelineVirtualizer(input: Input) {
     return true
   }
 
+  function revealTranscript(target: TranscriptTarget) {
+    if (!active()) return
+    const anchor = input.follow.anchor()
+
+    if (anchor?.target === target) return pinAnchor()
+    const source = input.projection.messageByID().get(target.messageID)
+
+    if (!source) return
+    const index = rows().findIndex((row) => {
+      if (Predicate.isTagged(row, "UserMessage")) return row.userMessageID === target.messageID
+      if (Predicate.isTagged(row, "Shell")) return row.messageID === target.messageID
+      if (!target.partID) return Predicate.isTagged(row, "Error") && row.messageID === target.messageID
+      if (!Predicate.isTagged(row, "AssistantPart")) return false
+      const refs = row.group.type === "part" ? [row.group.ref] : row.group.refs
+
+      return refs.some((ref) => ref.messageID === target.messageID && ref.partID === target.partID)
+    })
+    const row = rows()[index]
+
+    if (!row) return
+    const key = TimelineRow.key(row)
+    prepareNavigation()
+    batch(() => {
+      if (source.type === "user" && target.partID) setToolOpen(`user-expanded:${source.id}`, true)
+      if (source.type === "shell") setToolOpen(source.id, true)
+      if (row._tag === "AssistantPart" && target.partID) {
+        const group = row.group
+
+        if (group.type === "context") {
+          setToolOpen({ [`context:${group.key}`]: true, [`${group.key}:tool:${target.partID}`]: true })
+        } else if (group.type === "events") {
+          setToolOpen(`events:${group.key}`, true)
+        } else if (group.type !== "subagent") {
+          setToolOpen(group.key, true)
+        }
+      }
+      // Keeping the keyed row in range mounts even an older result without exposing all intervening rows.
+      input.follow.dispatch({ type: "anchor", anchor: { key, target } })
+    })
+    virtualizer.scrollToIndex(index, { align: "center" })
+
+    return pinAnchor()
+  }
+
   // Puts the anchored row's top edge at its scroll margin, just below the headers that stick above it. Its own
   // growth extends downward, so only size changes at or above its row can move it; each of those calls this again.
   function pinAnchor() {
@@ -590,17 +638,35 @@ export function createTimelineVirtualizer(input: Input) {
 
     if (!anchor || !root || !active()) return
 
-    if (!rowByKey().has(anchor.key)) return input.follow.dispatch({ type: "release" })
+    if (!rowByKey().has(anchor.key)) {
+      input.follow.dispatch({ type: "release" })
+      return
+    }
     const row = virtualContent?.querySelector<HTMLElement>(`[data-timeline-key="${CSS.escape(anchor.key)}"]`)
 
     // A row that has not mounted yet pins once its first measurement lands.
     if (!row) return
 
+    if (anchor.target) {
+      const element = transcriptElement(row, anchor.target)
+
+      if (!element || !element.getClientRects().length || coldHidden()) return
+      const box = element.getBoundingClientRect()
+      const header = input.showHeader() ? headerHeight() : 0
+      const height = root.clientHeight - bottomInset() - header
+      const top = root.scrollTop + box.top - root.getBoundingClientRect().top
+      const offset = top - header - Math.max(0, (height - box.height) / 2)
+      virtualizer.scrollToOffset(Math.max(0, Math.min(root.scrollHeight - root.clientHeight, offset)))
+
+      return element
+    }
+
     // A tool inside a group of several names them all on the group; pin the group, or else the row.
+    const partID = anchor.partID
     const element =
-      row.querySelector<HTMLElement>(`[data-timeline-part-id="${CSS.escape(anchor.partID)}"]`) ??
+      row.querySelector<HTMLElement>(`[data-timeline-part-id="${CSS.escape(partID)}"]`) ??
       [...row.querySelectorAll<HTMLElement>("[data-timeline-part-ids]")].find((group) =>
-        group.dataset.timelinePartIds!.split(",").includes(anchor.partID),
+        group.dataset.timelinePartIds!.split(",").includes(partID),
       ) ??
       row
 
@@ -618,6 +684,26 @@ export function createTimelineVirtualizer(input: Input) {
     // Hand over every pin, even one the scroll already reaches: TanStack lands exactly on its last target once the
     // scroll is within a pixel of it, which would undo a compensation for a row above that resized since.
     virtualizer.scrollToOffset(offset)
+  }
+
+  function transcriptElement(row: HTMLElement, target: TranscriptTarget) {
+    const owner = `[data-transcript-message-id="${CSS.escape(target.messageID)}"]`
+
+    if (!target.partID)
+      return [...row.querySelectorAll<HTMLElement>(owner)].find((element) => element.getClientRects().length)
+    const part = `[data-timeline-part-id="${CSS.escape(target.partID)}"]`
+    const pair = JSON.stringify([target.messageID, target.partID])
+
+    return (
+      [...row.querySelectorAll<HTMLElement>(part)].find(
+        (element) =>
+          element.closest<HTMLElement>("[data-transcript-message-id]")?.dataset.transcriptMessageId ===
+            target.messageID && element.getClientRects().length,
+      ) ??
+      [...row.querySelectorAll<HTMLElement>("[data-transcript-targets]")].findLast(
+        (element) => element.dataset.transcriptTargets?.split("\n").includes(pair) && element.getClientRects().length,
+      )
+    )
   }
 
   // An anchored row that leaves the list lets its anchor go. Reads the rows only while anchored, never while scrolling.
@@ -667,6 +753,7 @@ export function createTimelineVirtualizer(input: Input) {
 
     if (root) input.setScrollRef(root)
     input.setVisibleRef?.(visibleArea())
+    input.setRevealTranscript?.(revealTranscript)
     queueMicrotask(() => {
       if (!active() || !root?.isConnected) return
       // A detached view can miss its nonzero ResizeObserver delivery. Publish
@@ -1302,6 +1389,7 @@ export function createTimelineVirtualizer(input: Input) {
     if (active()) {
       input.setScrollRef(undefined)
       input.setRevealMessage?.(() => {})
+      input.setRevealTranscript?.(undefined)
       input.setScrollToEnd?.(() => {})
       input.setPage?.(() => {})
     }

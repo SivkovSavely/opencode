@@ -32,6 +32,7 @@ import { useSources } from "../context/sources"
 import { turnSources } from "../sources/sources"
 import { SessionReadToolGroup, SessionUserMessage } from "../message/current-message"
 import {
+  createOwnedTools,
   FileChangeRuns,
   fileRuns,
   runDisclosureKey,
@@ -119,6 +120,7 @@ export function createNextTimelineRowRenderer(input: {
   // Cached timelines retain file-change subgroup identities alongside their disclosure choices.
   const patchGroupKeys = input.disclosure.patchGroupKeys ?? new Map<string, string>()
   const patchPartKeys = new WeakMap<SessionMessageAssistant["content"][number], string>()
+  const ownedTool = createOwnedTools()
 
   const turns = createMemo(() => {
     const messages = [...input.projection.messageByID().values()]
@@ -356,9 +358,10 @@ export function createNextTimelineRowRenderer(input: {
           const content = contents.get(ref.messageID)?.get(ref.partID)
 
           if (content?.type === "tool") {
-            patchPartKeys.set(content, `${ref.messageID}:${ref.partID}`)
+            const tool = ownedTool(content, ref.messageID)
+            patchPartKeys.set(tool, `${ref.messageID}:${ref.partID}`)
 
-            return [content]
+            return [tool]
           }
 
           if (content?.type === "reasoning")
@@ -404,7 +407,7 @@ export function createNextTimelineRowRenderer(input: {
           if (ref.messageID !== ref.partID || !message) return []
           const event = noticeEvent(message)
 
-          if (event) return [{ type: "event", id: ref.partID, event }]
+          if (event) return [{ type: "event", id: ref.partID, event: { ...event, target: ref } }]
 
           if (message.type !== "assistant" && message.type !== "user")
             return [{ type: "notice", id: ref.partID, render: () => <Notice messageID={ref.messageID} grouped /> }]
@@ -501,7 +504,7 @@ export function createNextTimelineRowRenderer(input: {
                 ? toolEvent(content)
                 : undefined
 
-          return event ? [event] : []
+          return event ? [{ ...event, target: ref }] : []
         })
       })
 
@@ -540,7 +543,7 @@ export function createNextTimelineRowRenderer(input: {
         return group.refs.flatMap((ref) => {
           const content = contents.get(ref.messageID)?.get(ref.partID)
 
-          return content?.type === "tool" ? [content] : []
+          return content?.type === "tool" ? [ownedTool(content, ref.messageID)] : []
         })
       })
 
@@ -565,7 +568,7 @@ export function createNextTimelineRowRenderer(input: {
         return group.refs.flatMap((ref) => {
           const content = contents.get(ref.messageID)?.get(ref.partID)
 
-          return content?.type === "tool" ? [content] : []
+          return content?.type === "tool" ? [ownedTool(content, ref.messageID)] : []
         })
       })
 
@@ -581,7 +584,7 @@ export function createNextTimelineRowRenderer(input: {
             (ref) => {
               const content = contents.get(ref.messageID)?.get(ref.partID)
 
-              if (content?.type === "tool") return [content]
+              if (content?.type === "tool") return [ownedTool(content, ref.messageID)]
               const message = input.projection.messageByID().get(ref.messageID)
 
               const file =
@@ -821,6 +824,7 @@ export function createNextTimelineRowRenderer(input: {
       }}
       id={Predicate.isTagged(props.row, "UserMessage") ? input.anchor?.(props.row.userMessageID) : undefined}
       data-message-id={props.row.userMessageID}
+      data-transcript-message-id={TimelineRow.transcriptMessageID(props.row)}
       data-timeline="next"
       data-timeline-row={props.row._tag}
       data-timeline-gap={gap(props.row)}
