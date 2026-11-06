@@ -1,6 +1,7 @@
 import { ServerHandoff } from "@opencode/core/codemode/handoff-signal"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { PtyTicket } from "@opencode/core/pty/ticket"
+import { TranscriptSearch } from "@opencode/core/session/transcript-search"
 import {
   ForbiddenError,
   InvalidRequestError,
@@ -20,11 +21,13 @@ import { Api } from "../api"
 import { ServerAuth } from "../auth"
 import { CorsConfig, isAllowedRequestOrigin } from "../cors"
 import { authorizedRequest, singleSearchParam } from "../middleware/authorization"
+import { makeWorkspaceDispatch } from "../workspace"
 import { makeArtifact } from "./artifact"
 import { makeBlob } from "./blob"
 import { makeBrowserTunnel } from "./experimental/browser-tunnel"
 import { makeAutomation } from "./automation"
 import { makeEnvSecret } from "./env-secret"
+import { makeRecurringAutomation } from "./recurring-automation"
 import { makeJob } from "./job"
 import { makeMachine, makeMachineLink } from "./machine"
 import { makePersistentPtyHandoff } from "./persistent-pty-handoff"
@@ -52,8 +55,23 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const browserTunnel = yield* makeBrowserTunnel
     const push = yield* makePush
     const envSecret = yield* makeEnvSecret
+    const transcript = yield* TranscriptSearch.make
 
     return handlers
+      .handle("transcript.search", (ctx) =>
+        transcript.search(ctx.payload).pipe(
+          Effect.map((data) => ({ data })),
+          Effect.catchTag(
+            "TranscriptSearch.InvalidQuery",
+            (error) => new InvalidRequestError({ message: error.message, kind: "transcript_query" }),
+          ),
+        ),
+      )
+      .handle("transcript.status", () => transcript.status().pipe(Effect.map((data) => ({ data }))))
+      .handle("transcript.backfill", ({ payload }) =>
+        transcript.advance(payload).pipe(Effect.map((data) => ({ data }))),
+      )
+      .handle("transcript.facets", () => transcript.facets().pipe(Effect.map((data) => ({ data }))))
       .handleRaw("media.get", (ctx) => mediaGet(ctx.params.hash, ctx.request))
       .handle("blob.list", (ctx) => blob.list(ctx.query))
       .handleRaw("blob.create", (ctx) => blob.create(ctx.query, ctx.request))
@@ -76,9 +94,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handle("push.device.register", (ctx) => push.register(ctx.params.deviceID, ctx.payload))
       .handle("push.device.remove", (ctx) => push.remove(ctx.params.deviceID))
       .handle("push.device.update", (ctx) => push.update(ctx.params.deviceID, ctx.payload))
-      .handle("push.device.session.set", (ctx) =>
-        push.setDeviceBell(ctx.params.deviceID, ctx.params.sessionID, ctx.payload),
-      )
+      .handle("push.device.session.set", (ctx) => push.setDeviceBell(ctx.params.deviceID, ctx.params.sessionID, ctx.payload))
       .handle("push.device.session.remove", (ctx) => push.removeDeviceBell(ctx.params.deviceID, ctx.params.sessionID))
       .handle("push.session.set", (ctx) => push.setSessionBell(ctx.params.sessionID, ctx.payload))
       .handle("push.session.remove", (ctx) => push.removeSessionBell(ctx.params.sessionID))

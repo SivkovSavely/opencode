@@ -1,14 +1,14 @@
-import type { FileDiffInfo, SessionMessageAssistantTool } from "@opencode/client/promise"
+import type { FileDiffInfo } from "@opencode/client/promise"
 import { createTwoFilesPatch, diffLines } from "diff"
 import { createMemo } from "solid-js"
 import { changedFileDiff } from "../../components/apply-patch-file"
 import { currentToolInput, currentToolMetadata } from "../../message/current-tool-state"
-import { samePatchFile, toolInput, toolMetadata } from "../../tools/tool-renderer"
+import { samePatchFile, toolInput, toolMetadata, toolTranscriptTargets, type NavigableTool } from "../../tools/tool-renderer"
 import { PatchTool } from "./patch"
 
 /** Calls that changed files, one after another, as one list of files. An edit or a write still in progress shows the change it is making. */
 export function FileGroup(props: {
-  tools: SessionMessageAssistantTool[]
+  tools: NavigableTool[]
   fileOpen?: (path: string) => boolean | undefined
   onFileOpenChange?: (path: string, open: boolean) => void
   onSizeChange?: () => void
@@ -110,6 +110,8 @@ export function FileGroup(props: {
     <div
       data-component="tool-part-wrapper"
       data-timeline-part-id={props.tools.length === 1 ? props.tools[0]?.id : undefined}
+      data-transcript-message-id={props.tools.length === 1 ? props.tools[0]?.ownerMessageID : undefined}
+      data-transcript-targets={toolTranscriptTargets(props.tools)}
       data-timeline-part-ids={props.tools.length > 1 ? props.tools.map((tool) => tool.id).join(",") : undefined}
     >
       <PatchTool

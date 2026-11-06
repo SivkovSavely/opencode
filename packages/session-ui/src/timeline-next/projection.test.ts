@@ -28,6 +28,30 @@ const step = (id: string, created: number, rest: Partial<SessionMessageAssistant
 })
 
 describe("New timeline projection", () => {
+  test("a final error keeps its exact source when an idle marker repeats it", () => {
+    const error = { type: "provider.no-route", message: "Model unavailable" }
+    const messages: SessionMessageInfo[] = [
+      { id: "user", type: "user", text: "Go", time: { created: 0 } },
+      step("failed-step", 1, { error, time: { created: 1, completed: 2 } }),
+      { id: "idle-marker", type: "idle", outcome: "failed", error, time: { created: 3 } },
+    ]
+
+    createRoot((dispose) => {
+      const projection = createNextTimelineProjection({
+        sessionMessages: () => messages,
+        status: () => ({ type: "idle" }),
+        timelineDetail: () => detailed,
+      })
+
+      const errors = projection.rows().filter(Predicate.isTagged("Error"))
+      expect(errors).toEqual([
+        new TimelineRow.Error({ userMessageID: "user", messageID: "failed-step", text: "Model unavailable" }),
+      ])
+      expect(TimelineRow.transcriptMessageID(errors[0]!)).toBe("failed-step")
+      dispose()
+    })
+  })
+
   test("a stopped turn says how long it worked where the work stopped, above Interrupted and what followed", () => {
     const document = replayScript(scenarios["Feature work"], Number.MAX_SAFE_INTEGER, 0).document
 

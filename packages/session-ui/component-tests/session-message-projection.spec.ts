@@ -1,5 +1,35 @@
 import { expect, test } from "../../lab/playwright/test"
 
+test("preserves original multipart prompts, exact targets, and native attachment actions", async ({ mount, page }) => {
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  const root = await mount("current-prompt-message--multipart")
+  const first = root.locator('[data-timeline-part-id="part_first"]')
+  const second = root.locator('[data-timeline-part-id="part_second"]')
+  const stale = root.locator('[data-timeline-part-id="part_stale"]')
+
+  await expect(first).toBeVisible()
+  expect(await first.textContent()).toBe(" \t@notes.txt\n")
+  expect(await second.textContent()).toBe(" \t@notes.txt\n")
+  for (const part of [first, second])
+    await expect(part.locator('[data-highlight="file"][data-timeline-part-id="file_reference"]')).toHaveText("@notes.txt")
+  await expect(stale.locator('[data-highlight="file"]')).toHaveCount(0)
+  await expect(root.locator('[data-timeline-part-id="part_agent"] [data-highlight="agent"]')).toHaveText("@build")
+  await expect(root.getByText("Keep the original references", { exact: true })).toBeVisible()
+  await expect(root.locator('[data-timeline-part-id="file_unavailable"]')).toHaveText("missing notes.txt")
+
+  await root.locator('[data-timeline-part-id="file_report"]').getByText("report.json", { exact: true }).click()
+  await expect(root.getByText("Opened report.json", { exact: true })).toBeVisible()
+  await root.locator('[data-timeline-part-id="file_image"]').getByRole("img", { name: "image.png", exact: true }).click()
+  await expect(page.getByRole("dialog").getByRole("img", { name: "image.png", exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await root.locator('[data-slot="user-message-text"]').hover()
+  await root.getByRole("button", { name: "More actions", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Copy message", exact: true }).click()
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe(" \t@notes.txt\n \t@notes.txt\n \tdifferent\n @build ")
+})
+
 test("reveals turn speed with the response footer", async ({ mount, page }) => {
   const timeline = await mount("current-session-timeline-rows--response-speed", { args: { steered: true } })
 
@@ -94,7 +124,7 @@ test.describe("message actions menu", () => {
       const revert = page.getByRole("menuitem", { name: "Revert to here", exact: true })
       const remove = page.getByRole("menuitem", { name: "Delete", exact: true })
 
-      // The meta line keeps agent and model; the time lives in the menu.
+      // The inline clock does not replace the menu's date and time.
       await expect(timeline.locator('[data-slot="user-message-meta"] time')).toHaveCount(0)
 
       const bubble = timeline.locator('[data-slot="user-message-text"]')
@@ -362,6 +392,9 @@ test("marks pending metadata without badging delivered, starting, or queued prom
   const timeline = await mount("current-prompt-message--pending")
   const indicator = timeline.locator('[data-slot="user-message-meta"] [data-slot="user-message-pending"]')
   const text = timeline.locator('[data-slot="user-message-text"]')
+  const items = timeline.locator('[data-slot="user-message-meta-item"]')
+  const clock = items.filter({ hasText: /^\d{2}:\d{2}:\d{2}$/ })
+  const metadata = items.filter({ hasNotText: /^\d{2}:\d{2}:\d{2}$/ })
 
   for (const status of ["steering", "stranded", "sending", "starting", "queued", "delivered"]) {
     await timeline.getByLabel("Delivery state").selectOption(status)
@@ -390,19 +423,16 @@ test("marks pending metadata without badging delivered, starting, or queued prom
   }
 
   await text.hover()
-  await expect(timeline.locator('[data-slot="user-message-meta-item"]')).toHaveText([
-    "Build",
-    "Claude Sonnet 4",
-    "Balanced",
-  ])
+  await expect(metadata).toHaveText(["Build", "Claude Sonnet 4", "Balanced"])
+  await expect(clock).toHaveText("00:00:00")
   const separator = timeline.locator('[data-slot="user-message-meta-label"] [data-slot="user-message-meta-separator"]')
-  await expect(separator).toHaveText("\u00B7")
+  await expect(separator).toHaveText(["\u00B7", "\u00B7"])
   await expect(timeline.locator('[data-slot="user-message-meta-label"]')).toHaveCSS("gap", "4px")
 
   // A steer reads agent · model · Pending. Pending stays in view; the agent and model show on hover, as on any message.
   await timeline.getByLabel("Delivery state").selectOption("steering")
   await expect(timeline.locator('[data-slot="user-message-meta"]')).toHaveText(
-    /^Build\s*·\s*Claude Sonnet 4\s*Balanced\s*·\s*Pending$/,
+    /^Build\s*·\s*Claude Sonnet 4\s*Balanced\s*·\s*00:00:00\s*·\s*Pending$/,
     { useInnerText: true },
   )
   await expect(timeline.locator('[data-slot="user-message-meta-label"]')).toHaveCSS("opacity", "1")
@@ -433,7 +463,9 @@ test("marks pending metadata without badging delivered, starting, or queued prom
   await timeline.getByLabel("Grouped prompts", { exact: true }).uncheck()
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(indicator).toBeVisible()
-  await expect(timeline.locator('[data-slot="user-message-meta-item"]')).toHaveCount(0)
+  await expect(metadata).toHaveCount(0)
+  await text.hover()
+  await expect(clock).toHaveText("00:00:00")
   await timeline.getByLabel("Prompt text", { exact: true }).uncheck()
   await expect(timeline.getByText("notes.json", { exact: true })).toBeVisible()
   await expect(indicator).toBeVisible()

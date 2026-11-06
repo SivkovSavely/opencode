@@ -36,6 +36,16 @@ export async function openCommandPalette(page: Page, home = false) {
   return { dialog, input, push: mock.push }
 }
 
+export async function openSessionSearch(page: Page) {
+  await page.keyboard.press("ControlOrMeta+Shift+P")
+  const palette = page.getByRole("dialog")
+  await palette.getByRole("combobox").fill("Search sessions")
+  await palette.getByRole("option", { name: "Search sessions", exact: true }).click()
+  const dialog = page.getByRole("dialog").filter({ has: page.getByPlaceholder("Search sessions", { exact: true }) })
+  await expect(dialog.getByRole("combobox")).toBeFocused()
+  return dialog
+}
+
 export async function openPaletteWorkspace(page: Page, home = false, sessions = [paletteSession]) {
   const mock = await mockOpenCodeServer(page, {
     directory: paletteSession.directory,

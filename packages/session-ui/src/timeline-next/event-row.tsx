@@ -36,7 +36,12 @@ export function TimelineEventRow(props: {
 
   return (
     <Show when={summary().verbs.length > 0}>
-      <div data-component="timeline-event-row">
+      <div
+        data-component="timeline-event-row"
+        data-transcript-targets={props.events
+          .flatMap(({ target }) => (target ? [JSON.stringify([target.messageID, target.partID])] : []))
+          .join("\n") || undefined}
+      >
         <BasicTool
           icon="task"
           compact
@@ -129,6 +134,8 @@ export function TimelineEventItem(props: { event: TimelineEvent; onRevealShell?:
   return (
     <a
       data-slot="timeline-event-item"
+      data-transcript-message-id={props.event.target?.messageID}
+      data-timeline-part-id={props.event.target?.partID}
       data-kind={props.event.kind}
       href={href()}
       role={clickable() && !href() ? (props.event.kind === "subagent" ? "link" : "button") : undefined}

@@ -1,6 +1,7 @@
 import type { SessionMessageUser } from "@opencode/client/promise"
 import { useLocation, useNavigate } from "@solidjs/router"
 import { createEffect, createSignal, on, onCleanup, onMount, untrack, type Accessor } from "solid-js"
+import { transcriptTarget } from "../transcript-target"
 import {
   CLEAR_WITHOUT_HASH_EVENT,
   createTimelineCursorState,
@@ -83,11 +84,13 @@ export function createTimelineCursor(input: {
       // A frame later, once the virtualizer has registered its navigation.
       applyFrame = requestAnimationFrame(() => {
         applyFrame = undefined
+        // The exact transcript reveal owns this fragment; it is not an HTML anchor or a prompt jump.
+        const transcript = transcriptTarget(location.hash)
         dispatch({
           type: "hash.applied",
           attempt: effect.attempt,
-          hash: location.hash.slice(1),
-          reveal: input.revealing(),
+          hash: transcript ? "" : location.hash.slice(1),
+          reveal: !!transcript || input.revealing(),
         })
       })
 

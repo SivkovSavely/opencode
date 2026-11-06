@@ -75,6 +75,7 @@ export namespace TimelineRow {
    */
   export class Error extends Data.TaggedClass("Error")<{
     userMessageID: string
+    messageID: string
     text: string
     kind?: "free-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
     resetAt?: number
@@ -152,6 +153,13 @@ export namespace TimelineRow {
     Activity: () => "activity",
   })
 
+  export function transcriptMessageID(row: TimelineRow) {
+    if ("messageID" in row) return row.messageID
+    if (row._tag === "AssistantPart" && row.group.type === "part") return row.group.ref.messageID
+
+    return row._tag === "UserMessage" ? row.userMessageID : undefined
+  }
+
   // Every projection change compares each row with its previous version. Effect's structural `Equal.equals` hashes
   // every nested group and ref of the new row first, which cost milliseconds per change on long sessions. A field added
   // to a row needs a comparison here, or a change to only that field keeps the previous row.
@@ -177,6 +185,7 @@ export namespace TimelineRow {
       (row.before ?? []).every((ref, index) => sameRef(ref, other.before![index]!)),
     Error: (row) => (other: TimelineRow) =>
       Predicate.isTagged(other, "Error") &&
+      other.messageID === row.messageID &&
       other.text === row.text &&
       other.kind === row.kind &&
       other.resetAt === row.resetAt,

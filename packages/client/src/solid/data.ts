@@ -2217,6 +2217,17 @@ export function createData(config: CreateDataInput) {
             ),
           )
         },
+        async refresh(sessionID: string, messageID: string, signal?: AbortSignal) {
+          const started = deletionEpoch
+          const previous = result.session.message.get(sessionID, messageID)
+          const response = await api().session.message.get({ sessionID, messageID }, { signal }).catch(evictMissing)
+          if (disposed || signal?.aborted || (deletedAt.get(sessionID) ?? 0) > started) return
+          // A targeted refresh must not reset the loaded window or its older-page cursor.
+          const position = messageIndex.get(sessionID)?.get(messageID)
+          if (position !== undefined && result.session.message.get(sessionID, messageID) === previous)
+            setStore("session", "message", sessionID, position, reconcile(stored(response)))
+          return response
+        },
         sync(sessionID: string) {
           return sync.run(`session.message:${sessionID}`, async () => {
             const started = deletionEpoch

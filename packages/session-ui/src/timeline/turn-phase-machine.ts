@@ -1,3 +1,4 @@
+import type { SessionMessageAssistant, SessionMessageIdle } from "@opencode/client/promise"
 import type { PartRef } from "./timeline-row"
 
 export type TurnLimitKind = "free-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
@@ -6,6 +7,13 @@ export type TurnErrorInfo = {
   readonly text: string
   readonly kind?: TurnLimitKind
   readonly resetAt?: number
+}
+
+/** An idle marker can repeat the last step's error; the one displayed error belongs to that step. */
+export function idleErrorMessageID(idle: SessionMessageIdle, assistant: SessionMessageAssistant | undefined) {
+  return idle.error && assistant?.error?.type === idle.error.type && assistant.error.message === idle.error.message
+    ? assistant.id
+    : idle.id
 }
 
 export type TurnThinkingPlacement = "separate" | "grouped" | "hidden"

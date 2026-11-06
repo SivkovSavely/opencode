@@ -1,7 +1,9 @@
-import type { SessionMessageAssistantTool, SessionMessageInfo } from "@opencode/client/promise"
+import type { SessionMessageInfo } from "@opencode/client/promise"
 import { Option, Schema } from "effect"
 import { currentToolInput, currentToolMetadata } from "../message/current-tool-state"
 import { repeatCountOf } from "./codemode"
+import type { PartRef } from "../timeline/timeline-row"
+import type { NavigableTool } from "../tools/tool-renderer"
 import { toolRule } from "./rules"
 
 export type TimelineEventKind = "subagent" | "shell"
@@ -9,6 +11,7 @@ export type TimelineEventKind = "subagent" | "shell"
 export type TimelineEventVerb = "started" | "ran" | "finished" | "stopped"
 
 export type TimelineEvent = {
+  target?: PartRef
   verb: TimelineEventVerb | "updated"
   kind: TimelineEventKind
   failed: boolean
@@ -43,7 +46,7 @@ const decodeText = Schema.decodeUnknownOption(Schema.NonEmptyString)
  * What a call says happened. A call still being written has nothing to count yet. Older sessions marked a
  * foreground subagent's result as completed; current subagent calls only launch the work.
  */
-export function toolEvent(tool: SessionMessageAssistantTool): TimelineEvent | undefined {
+export function toolEvent(tool: NavigableTool): TimelineEvent | undefined {
   const kind = toolRule(tool).name === "shell" ? "shell" : "subagent"
   const state = tool.state
 
@@ -55,6 +58,7 @@ export function toolEvent(tool: SessionMessageAssistantTool): TimelineEvent | un
   const count = repeatCountOf(metadata)
 
   const item = {
+    target: tool.ownerMessageID ? { messageID: tool.ownerMessageID, partID: tool.id } : undefined,
     kind,
     title: Option.getOrUndefined(decodeText(kind === "shell" ? input.command : input.description)),
     agent: kind === "subagent" ? Option.getOrUndefined(decodeText(input.agent ?? input.subagent_type)) : undefined,

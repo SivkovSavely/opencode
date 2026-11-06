@@ -326,6 +326,9 @@ export function CurrentUserMessageDisplay(props: {
   const inlineFiles = createMemo(() => files().filter((file) => !!file.mention))
   const agents = createMemo(() => props.message.agents ?? [])
   const comments = createMemo(() => props.comments ?? [])
+  const textParts = createMemo(() => props.message.experimental?.textParts)
+  const originalText = createMemo(() => textParts()?.map((part) => part.text).join("") ?? props.message.text)
+  const bodyText = () => textParts() ? originalText() : props.text
   // Quotes give a message without text a bubble of its own.
   const bubble = createMemo(() => !!bodyText() || comments().length > 0)
   const copyText = () => (props.voice ? props.text : originalText())
@@ -523,7 +526,7 @@ export function CurrentUserMessageDisplay(props: {
               </Menu.Item>
               {/* Like the iOS app, a Voice message also offers the full prompt the session received. */}
               <Show when={props.voice}>
-                <Menu.Item onSelect={() => void writeClipboard(props.message.text)}>
+                <Menu.Item onSelect={() => void writeClipboard(originalText())}>
                   <Icon name="copy" />
                   {i18n.t("ui.message.copyFullMessage")}
                 </Menu.Item>
@@ -615,6 +618,7 @@ export function CurrentUserMessageDisplay(props: {
                 fallback={
                   <div
                     data-slot="user-message-attachment"
+                    data-timeline-part-id={filePartID(file())}
                     data-type="image"
                     data-clickable={media.view().clickable ? "true" : undefined}
                     data-placeholder={media.view().placeholder ? "true" : undefined}
@@ -657,6 +661,7 @@ export function CurrentUserMessageDisplay(props: {
                 }
               >
                 <AttachmentCard
+                  partID={filePartID(file())}
                   title={getFilename(name())}
                   hover={name()}
                   clickable={!!props.actions?.openAttachment}
@@ -675,9 +680,7 @@ export function CurrentUserMessageDisplay(props: {
   // Inline quotes follow the text inside the fold, so Collapse long messages folds the whole bubble.
   const renderBody = () => (
     <>
-      <Show when={props.text}>
-        <CurrentHighlightedText text={props.text} files={inlineFiles()} agents={agents()} />
-      </Show>
+      <Show when={bodyText()}>{renderText()}</Show>
       <Show when={comments().length > 0}>
         <UserMessageQuotes comments={comments()} />
       </Show>
@@ -698,9 +701,16 @@ export function CurrentUserMessageDisplay(props: {
         "--user-run-top": `${restingPose.top}`,
         "--user-run-bottom": `${restingPose.bottom}`,
       }}
-      data-timeline-part-id={props.text ? `${props.message.id}:text:0` : undefined}
+      data-timeline-part-id={bodyText() ? `${props.message.id}:text:0` : undefined}
     >
       {renderAttachments()}
+      <For each={props.message.experimental?.fileParts?.filter((part) => part.unavailable)}>
+        {(part) => (
+          <div data-slot="user-message-attachment" data-timeline-part-id={part.id}>
+            {part.unavailable}
+          </div>
+        )}
+      </For>
       <Show when={bubble()}>
         <div data-slot="user-message-body" data-voice={props.voice ? "true" : undefined}>
           <Show when={props.voice}>
@@ -710,15 +720,11 @@ export function CurrentUserMessageDisplay(props: {
               </Tooltip>
             </div>
           </Show>
-          <div
-            data-slot="user-message-text"
-            dir="auto"
-            onCopy={copySessionReferences}
-          >
+          <div data-slot="user-message-text" dir="auto" onCopy={copySessionReferences}>
             <Show when={props.fold} fallback={renderBody()}>
               <UserMessageFold
                 id={`${props.message.id}-text`}
-                text={props.text}
+                text={bodyText()}
                 expanded={expanded()}
                 onExpandedChange={setExpanded}
               >
@@ -860,7 +866,16 @@ function CurrentHighlightedText(props: {
   const segments = createMemo(() => {
     const references = [
       ...props.files.flatMap((file) =>
-        file.mention ? [{ start: file.mention.start, end: file.mention.end, type: "file" as const }] : [],
+        file.mention && (!props.strict || props.text.slice(file.mention.start, file.mention.end) === file.mention.text)
+          ? [
+              {
+                start: file.mention.start,
+                end: file.mention.end,
+                type: "file" as const,
+                partID: props.filePartID?.(file),
+              },
+            ]
+          : [],
       ),
       ...(props.references ?? []).flatMap((file) =>
         (file.mentions ?? [])
@@ -868,7 +883,10 @@ function CurrentHighlightedText(props: {
           .map((mention) => ({ start: mention.start, end: mention.end, type: "file" as const, partID: undefined })),
       ),
       ...props.agents.flatMap((agent) =>
-        agent.mention ? [{ start: agent.mention.start, end: agent.mention.end, type: "agent" as const }] : [],
+        agent.mention &&
+        (!props.strict || props.text.slice(agent.mention.start, agent.mention.end) === agent.mention.text)
+          ? [{ start: agent.mention.start, end: agent.mention.end, type: "agent" as const, partID: undefined }]
+          : [],
       ),
     ].sort((a, b) => a.start - b.start)
 
@@ -890,7 +908,11 @@ function CurrentHighlightedText(props: {
       if (reference.start < last) return
 
       if (reference.start > last) pushText(props.text.slice(last, reference.start))
-      result.push({ text: props.text.slice(reference.start, reference.end), type: reference.type })
+      result.push({
+        text: props.text.slice(reference.start, reference.end),
+        type: reference.type,
+        partID: reference.partID,
+      })
       last = reference.end
     })
 
@@ -905,7 +927,7 @@ function CurrentHighlightedText(props: {
         <Show
           when={segment.type === "link"}
           fallback={
-            <span data-highlight={segment.type}>
+            <span data-highlight={segment.type} data-timeline-part-id={segment.partID}>
               <Show
                 when={segment.type && segment.text.startsWith("@")}
                 fallback={<SessionReferenceText text={segment.text} />}
@@ -925,7 +947,7 @@ function CurrentHighlightedText(props: {
   )
 }
 
-type HighlightSegment = { text: string; type?: "file" | "agent" | "link" }
+type HighlightSegment = { text: string; type?: "file" | "agent" | "link"; partID?: string }
 
 function copySessionReferences(event: ClipboardEvent & { currentTarget: HTMLDivElement }) {
   const selection = window.getSelection()
@@ -1278,7 +1300,7 @@ export function AssistantTextContent(props: {
 
   return (
     <Show when={props.text}>
-      <div data-component="text-part" data-timeline-part-id={props.id}>
+      <div data-component="text-part" data-timeline-part-id={props.id} data-transcript-message-id={props.message.id}>
         <div data-slot="text-part-body">
           <PacedMarkdown
             text={props.text}

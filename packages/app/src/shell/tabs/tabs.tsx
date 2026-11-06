@@ -6,6 +6,7 @@ import { Persist, persisted, removePersisted, draftPersistedKeys } from "@/runti
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { usePluginServers } from "@/runtime/plugin/servers"
 import {
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -397,20 +398,22 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       else navigate("/")
     })
 
-    const navigateTab = (tab: Tab) => {
+    const navigateTab = (tab: Tab, destination?: { href: string; state: Record<string, unknown> }) => {
+      const href = destination?.href ?? tabHref(tab)
+      const options = destination && { state: destination.state }
+
       if (preview.current()) {
         void startTransition(() => {
           preview.clear()
           setRecentKey(tabKey(tab))
-          navigate(tabHref(tab))
+          navigate(href, options)
         })
 
         return
       }
 
-      const href = tabHref(tab)
       setRecentKey(tabKey(tab))
-      navigate(href)
+      navigate(href, options)
     }
 
     const disposeTab = (tab: Tab) => {

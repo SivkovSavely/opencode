@@ -33,6 +33,7 @@ import {
   type TurnPhase,
   type TurnPhaseEvent,
   type TurnThinkingPlacement,
+  idleErrorMessageID,
 } from "./turn-phase-machine"
 
 export { TimelineRow, type PartGroup, type PartRef, type TimelineRowMap, type TurnPhase }
@@ -626,7 +627,8 @@ export namespace Timeline {
           }),
         )
 
-      if (view.error) rows.push(new TimelineRow.Error({ userMessageID: turnID, ...view.error }))
+      if (view.error)
+        rows.push(new TimelineRow.Error({ userMessageID: turnID, messageID: lastStep.message.id, ...view.error }))
     }
 
     let assistantSegment: SessionMessageAssistant[] = []
@@ -641,7 +643,13 @@ export namespace Timeline {
           assistantSegment = []
 
           if (entry === lastStep && view.error)
-            rows.push(new TimelineRow.Error({ userMessageID: turnID, ...view.error }))
+            rows.push(
+              new TimelineRow.Error({
+                userMessageID: turnID,
+                messageID: idleErrorMessageID(entry.message, lastAssistant),
+                ...view.error,
+              }),
+            )
 
           return
         case "diff":

@@ -1,3 +1,5 @@
+import type { TranscriptTarget } from "../transcript-target"
+
 // Distance from the bottom that counts as "at the end". Deliberately tight: a collapse clamps
 // exactly to the end, while a one-pixel nudge upward is a deliberate move away from it.
 export const END_EPSILON = 0.5
@@ -9,8 +11,11 @@ export const ZOOM_SLACK = 4
 // A scroll range at or below this does not overflow.
 export const MIN_OVERFLOW = 1
 
-/** A revealed tool call, whose top edge stays put until the reader scrolls. */
-export type FollowAnchor = { readonly key: string; readonly partID: string }
+/** A revealed tool call or transcript hit, held until the reader scrolls. */
+export type FollowAnchor = { readonly key: string } & (
+  | { readonly partID: string; readonly target?: never }
+  | { readonly target: TranscriptTarget; readonly partID?: never }
+)
 
 /**
  * The reader's contact with the timeline. A held pointer or touch is what separates the reader's own upward scroll

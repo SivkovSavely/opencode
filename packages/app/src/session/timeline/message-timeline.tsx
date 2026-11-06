@@ -24,7 +24,7 @@ import { createNextTimelineRowRenderer, laneGap, StatusLane, timelineStatus } fr
 import { getReadyMarkdown, preloadMarkdown } from "@opencode/session-ui/markdown-cache"
 import { createTimelineController, type TimelineController, type TimelineSessionSource } from "./controller"
 import type { TimelineFollow } from "./follow"
-import { createTimelineVirtualizer, type TimelineRouteReveal } from "./virtualizer"
+import { createTimelineVirtualizer, type RevealTranscript, type TimelineRouteReveal } from "./virtualizer"
 import { createSelectedEffect } from "./selected-effect"
 import { containsDirectory } from "@opencode/util/path"
 import { isWorkspaceDirectory } from "@/workspaces/paths"
@@ -98,6 +98,7 @@ type MessageTimelineProps = {
   setVisibleRef?: (el: HTMLDivElement | undefined) => void
   anchor: (id: string) => string
   setRevealMessage?: (fn: (id: string, partID?: string) => void) => void
+  setRevealTranscript?: (fn: RevealTranscript | undefined) => void
   setScrollToEnd?: (fn: (behavior?: ScrollBehavior) => void) => void
   setPage?: (fn: (direction: 1 | -1) => void) => void
   reveal?: TimelineRouteReveal
@@ -295,6 +296,7 @@ function MessageTimelineView(
       )
     },
     setRevealMessage: props.setRevealMessage,
+    setRevealTranscript: props.setRevealTranscript,
     setScrollToEnd: props.setScrollToEnd,
     setPage: props.setPage,
     reveal: props.reveal,

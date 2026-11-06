@@ -116,7 +116,11 @@ export function ToolDisplay(
 
   return (
     <Show when={!hideQuestion()}>
-      <div data-component="tool-part-wrapper" data-timeline-part-id={toolProps.id}>
+      <div
+        data-component="tool-part-wrapper"
+        data-timeline-part-id={toolProps.id}
+        data-transcript-message-id={toolProps.ownerMessageID}
+      >
         <Switch>
           <Match when={stopped()}>
             {(stopped) => (

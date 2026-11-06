@@ -22,7 +22,9 @@ import {
   scrollParent,
   toolInput,
   toolMetadata,
+  toolTranscriptTargets,
   type ContextGroupPart,
+  type NavigableTool,
 } from "../../tools/tool-renderer"
 import { TimelineEventRow } from "../event-row"
 import { toolEvent, workKey, type TimelineEvent } from "../events"
@@ -352,7 +354,7 @@ export function ContextGroup(props: {
                       }
                     >
                       {(group) => (
-                        <div data-slot="context-tool-group-item">
+                        <div data-slot="context-tool-group-item" data-transcript-targets={toolTranscriptTargets(group())}>
                           <GroupItem
                             tools={group()}
                             patchKey={patchKeys().get(group()[0]!)}
@@ -389,7 +391,7 @@ export function ContextGroup(props: {
 
 // One item in an opened group: files read together, a search, skills loaded together, files changed together, or a call.
 function GroupItem(props: {
-  tools: SessionMessageAssistantTool[]
+  tools: NavigableTool[]
   patchKey?: string
   onSizeChange?: () => void
   toolDefaultOpen?: (tool: SessionMessageAssistantTool) => boolean | undefined
@@ -410,6 +412,7 @@ function GroupItem(props: {
       fallback={
         <ToolDisplay
           id={tool().id}
+          ownerMessageID={tool().ownerMessageID}
           tool={name()}
           input={currentToolInput(tool())}
           metadata={currentToolMetadata(tool())}
@@ -466,12 +469,16 @@ function GroupItem(props: {
 }
 
 // A search in an opened group: what was searched, and how many matches it found.
-function SearchItem(props: { tool: SessionMessageAssistantTool; action?: JSX.Element }) {
+function SearchItem(props: { tool: NavigableTool; action?: JSX.Element }) {
   const i18n = useI18n()
   const trigger = createMemo(() => searchTrigger(props.tool, i18n))
 
   return (
-    <div data-component="tool-trigger">
+    <div
+      data-component="tool-trigger"
+      data-timeline-part-id={props.tool.id}
+      data-transcript-message-id={props.tool.ownerMessageID}
+    >
       <div data-slot="basic-tool-tool-trigger-content">
         <div data-slot="basic-tool-tool-info">
           <div data-slot="basic-tool-tool-info-structured">

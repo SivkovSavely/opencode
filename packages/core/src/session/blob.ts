@@ -465,7 +465,10 @@ export const syncRefs = Effect.fnUntraced(function* (db: DatabaseService, owner:
 })
 
 /** Deletes the matching refs, then every blob among theirs that no ref names anymore. */
-const release = Effect.fnUntraced(function* (db: DatabaseService, ...where: readonly [SQL, ...SQL[]]) {
+const release = Effect.fnUntraced(function* (
+  db: Pick<DatabaseService, "delete" | "select">,
+  ...where: readonly [SQL, ...SQL[]]
+) {
   const released = yield* db
     .delete(BlobRefTable)
     .where(and(...where))
@@ -491,8 +494,11 @@ const release = Effect.fnUntraced(function* (db: DatabaseService, ...where: read
 })
 
 /** Releases the blobs a removed message or cancelled inbox row referenced. */
-export const releaseMessage = (db: DatabaseService, sessionID: SessionSchema.ID, messageID: SessionMessage.ID) =>
-  release(db, eq(BlobRefTable.session_id, sessionID), eq(BlobRefTable.message_id, messageID))
+export const releaseMessage = (
+  db: Pick<DatabaseService, "delete" | "select">,
+  sessionID: SessionSchema.ID,
+  messageID: SessionMessage.ID,
+) => release(db, eq(BlobRefTable.session_id, sessionID), eq(BlobRefTable.message_id, messageID))
 
 /** Releases the blobs referenced at or after `seq`, for a revert. */
 export const releaseFrom = (db: DatabaseService, sessionID: SessionSchema.ID, seq: number) =>

@@ -4,6 +4,7 @@ import {
   captureConsoleWarnings,
   openCommandPalette,
   openPaletteWorkspace,
+  openSessionSearch,
   paletteSession,
 } from "../utils/command-palette"
 import { REMOTE_SERVER, SERVER } from "../utils/app"
@@ -113,10 +114,9 @@ test("lists recent sessions before a query is entered", async ({ page }) => {
   await expect(page.getByRole("heading", { name: paletteSession.title, exact: true })).toBeVisible()
 })
 
-test("titlebar search lists recent sessions and opens the typed match", async ({ page }) => {
+test("Search sessions lists recent sessions and opens the typed match", async ({ page }) => {
   await openPaletteWorkspace(page, true)
-  await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openSessionSearch(page)
   const input = dialog.getByRole("combobox")
   await expect(input).toBeFocused()
   await expect(input).toHaveAttribute("placeholder", "Search sessions")
@@ -132,7 +132,7 @@ test("titlebar search lists recent sessions and opens the typed match", async ({
   await expect(page.getByRole("heading", { name: paletteSession.title, exact: true })).toBeVisible()
 })
 
-test("titlebar search finds archived sessions dimmed but keeps them out of recent sessions", async ({ page }) => {
+test("Search sessions finds archived sessions dimmed but keeps them out of recent sessions", async ({ page }) => {
   const archived = {
     ...paletteSession,
     id: "ses_command_palette_archived",
@@ -141,8 +141,7 @@ test("titlebar search finds archived sessions dimmed but keeps them out of recen
   }
 
   await openPaletteWorkspace(page, true, [paletteSession, archived])
-  await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openSessionSearch(page)
   const input = dialog.getByRole("combobox")
   const row = dialog.getByRole("option", { name: /Palette archived session/ })
   await expect(dialog.getByRole("option", { name: /Palette fixture session/ })).toBeVisible()
@@ -158,10 +157,11 @@ test("titlebar search finds archived sessions dimmed but keeps them out of recen
   await expect(page.getByRole("heading", { name: archived.title, exact: true })).toBeVisible()
 })
 
-test("titlebar search asks for one bounded active and one bounded archived result set after a pause in typing", async ({
+test("Search sessions asks for one bounded active and one bounded archived result set after a pause in typing", async ({
   page,
 }) => {
   await openPaletteWorkspace(page, true)
+  const dialog = await openSessionSearch(page)
   const searches: URL[] = []
   page.on("request", (request) => {
     const url = new URL(request.url())
@@ -172,8 +172,6 @@ test("titlebar search asks for one bounded active and one bounded archived resul
 
     searches.push(url)
   })
-  await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
-  const dialog = page.getByRole("dialog")
   const input = dialog.getByRole("combobox")
   await expect(dialog.getByRole("option", { name: /Palette fixture session/ })).toHaveAttribute("aria-selected", "true")
 
@@ -212,7 +210,7 @@ test("titlebar search asks for one bounded active and one bounded archived resul
   }
 })
 
-test("titlebar search shows one server's matches while another server's search fails", async ({ page }) => {
+test("Search sessions shows one server's matches while another server's search fails", async ({ page }) => {
   await mockRemoteServer(page, { name: "Remote" })
   const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   // Only typed searches fail, so the remote server still lists its recent sessions.
@@ -242,8 +240,7 @@ test("titlebar search shows one server's matches while another server's search f
       },
     }),
   )
-  await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openSessionSearch(page)
   await dialog.getByRole("combobox").fill("needle")
   await expect(dialog.getByRole("option")).toHaveText([/Matched on the server/])
   await expect(dialog.getByText("Request failed", { exact: true })).toHaveCount(0)
@@ -260,8 +257,7 @@ test("a working session keeps its project avatar in Search sessions and shows it
     sessionStatus: { [working.id]: { type: "running" } },
   })
   await page.goto("/")
-  await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openSessionSearch(page)
   const workingRow = dialog.getByRole("option", { name: /Working session/ })
   const idleRow = dialog.getByRole("option", { name: /Idle session/ })
   await expect(workingRow.locator('[data-component="activity-ring"]')).toBeVisible()
@@ -332,7 +328,7 @@ declare global {
   }
 }
 
-test("titlebar search keeps recent order stable across agent steps", async ({ page }) => {
+test("Search sessions keeps recent order stable across agent steps", async ({ page }) => {
   const busy = { ...paletteSession, time: { ...paletteSession.time } }
 
   const fresh = {
@@ -370,19 +366,25 @@ test("titlebar search keeps recent order stable across agent steps", async ({ pa
     window.__paletteOrders = seen
 
     new MutationObserver(() => {
-      const order = [...document.querySelectorAll('[role="dialog"] [role="option"] .command-palette-title')].map(
-        (title) => title.textContent ?? "",
-      )
+      const order = [
+        ...document.querySelectorAll('[role="dialog"].command-palette-bare [role="option"] .command-palette-title'),
+      ].map((title) => title.textContent ?? "")
 
       if (order.length > 0 && order.join() !== seen.at(-1)?.join()) seen.push(order)
     }).observe(document.body, { childList: true, subtree: true, characterData: true })
   })
 
-  const dialog = page.getByRole("dialog")
-
   const openAndClose = async () => {
-    const listed = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/session")
-    await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
+    const listed = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return (
+        url.pathname === "/api/session" &&
+        url.searchParams.get("limit") === "50" &&
+        url.searchParams.get("archived") === "true" &&
+        !url.searchParams.get("search")
+      )
+    })
+    const dialog = await openSessionSearch(page)
     await listed
     await expect(dialog.getByRole("option")).toHaveText([/Fresh fixture session/, /Palette fixture session/])
     await dialog.getByRole("combobox").press("Escape")
@@ -402,10 +404,10 @@ const olderSession = {
   time: { created: 1699999999000, updated: 1699999999000 },
 }
 
-test("titlebar search drops a recent session deleted while it is open", async ({ page }) => {
+test("Search sessions drops a recent session deleted while it is open", async ({ page }) => {
   const mock = await openPaletteWorkspace(page, true, [paletteSession, olderSession])
-  await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
-  const options = page.getByRole("dialog").getByRole("option")
+  const dialog = await openSessionSearch(page)
+  const options = dialog.getByRole("option")
   await expect(options).toHaveText([/Palette fixture session/, /Older fixture session/])
   await mock.push([
     {
@@ -765,9 +767,7 @@ test("keeps matching session and file results steady across keystrokes while sea
   })
 })
 
-test("titlebar session search shrinks with results while its field stays anchored through scrolling", async ({
-  page,
-}) => {
+test("Search sessions shrinks with results while its field stays anchored through scrolling", async ({ page }) => {
   await openPaletteWorkspace(page, true, [
     { ...paletteSession, time: { ...paletteSession.time } },
     ...Array.from({ length: 23 }, (_, index) => ({
@@ -777,8 +777,7 @@ test("titlebar session search shrinks with results while its field stays anchore
       time: { created: 1700000000000 - index - 1, updated: 1700000000000 - index - 1 },
     })),
   ])
-  await page.getByRole("banner").getByRole("button", { name: "Search sessions", exact: true }).click()
-  const dialog = page.getByRole("dialog")
+  const dialog = await openSessionSearch(page)
   const input = dialog.getByRole("combobox")
   const options = dialog.getByRole("option")
   const container = page.locator('[data-component="dialog-v2"] [data-slot="dialog-container"]')

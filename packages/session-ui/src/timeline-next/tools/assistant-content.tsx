@@ -69,6 +69,7 @@ export function AssistantContent(props: {
         {(tool) => (
           <ToolDisplay
             id={props.contentID}
+            ownerMessageID={props.message.id}
             tool={toolRule(tool()).name}
             input={currentToolInput(tool())}
             metadata={currentToolMetadata(tool())}
