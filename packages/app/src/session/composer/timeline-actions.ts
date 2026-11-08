@@ -10,8 +10,9 @@ export type TimelineActionsView = {
 }
 
 /** Pending input actions, for any session. */
-export type TimelinePendingActions = Omit<PendingActions, "status"> & {
+export type TimelinePendingActions = Omit<PendingActions, "status" | "confirmed"> & {
   status: (sessionID: string, messageID: string) => ReturnType<PendingActions["status"]>
+  confirmed?: (sessionID: string, messageID: string) => boolean
 }
 
 /** A timeline's message actions. A child session's timeline only opens attachments. */
@@ -22,6 +23,10 @@ export function createTimelineActions(
   },
 ): SessionUserActions {
   const pending: PendingActions = {
+    confirmed: (messageID) => {
+      const id = view.sessionID()
+      return !!id && !!actions.pending.confirmed?.(id, messageID)
+    },
     status: (messageID) => {
       const id = view.sessionID()
 

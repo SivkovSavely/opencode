@@ -38,8 +38,8 @@ export function createComposerSubmission(input: {
       if (!following) target.reset()
       cleared = target.current()
     },
-    retarget(next: ComposerStateTarget, options?: { preserveDraft?: boolean }) {
-      input.context.forEach((item) => next.context.add(item))
+    retarget(next: ComposerStateTarget, options?: { preserveDraft?: boolean; preserveContext?: boolean }) {
+      if (!options?.preserveContext) input.context.forEach((item) => next.context.add(item))
       sources.forEach((item) => next.quoteSource.add(item.key, item.source))
       target = next
       preserveDraft = options?.preserveDraft ?? false

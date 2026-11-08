@@ -1,5 +1,6 @@
 import type { ContentPart, ImageAttachmentPart, PathAttachmentPart, Prompt } from "./state"
 import { parseSessionMention, serializeSessionMention } from "@opencode/util/session-mention"
+import { unwrap } from "solid-js/store"
 
 export function serializePrompt(prompt: Prompt): Prompt {
   // Editor offsets measure titles; wire offsets measure stable session tokens.
@@ -29,9 +30,7 @@ export function isAttachment(part: ContentPart): part is ImageAttachmentPart | P
 }
 
 export function clonePrompt(prompt: Prompt): Prompt {
-  return prompt.map((part) =>
-    part.type === "file" ? { ...part, selection: part.selection ? { ...part.selection } : undefined } : { ...part },
-  )
+  return structuredClone(unwrap(prompt))
 }
 
 export function promptLength(prompt: Prompt) {

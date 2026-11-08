@@ -33,12 +33,14 @@ export function persistStore<T extends object>(input: {
   sync?: PersistenceSyncAPI
   delay?: number
   /** Replaces `storage.setItem` for stores whose storage can take the value itself. */
-  write?: (value: T, serialized: string) => void
+  write?: (value: T, serialized: string) => void | Promise<void>
 }) {
   const delay = input.delay ?? persistSaveDelay
   let dirty = false
   let touched = false
   let last: string | undefined
+  let writing: Promise<void> | undefined
+  let disposed = false
   // The newest value another window wrote while this store was dirty; applied at save time if the
   // local setter calls turned out not to change anything.
   let remote: string | undefined
@@ -64,7 +66,18 @@ export function persistStore<T extends object>(input: {
     last = next
     input.sync?.[1](input.name, next)
 
-    if (input.write) return input.write(input.store, next)
+    if (input.write) {
+      const result = input.write(input.store, next)
+      writing = result instanceof Promise ? result : undefined
+      if (result instanceof Promise)
+        void result.catch(() => {
+          if (writing !== result || disposed) return
+          last = undefined
+          dirty = true
+          pending.add(save)
+        })
+      return
+    }
     void input.storage.setItem(input.name, next)
   }
 
@@ -109,7 +122,11 @@ export function persistStore<T extends object>(input: {
     hydrate(data.newValue)
   })
 
-  if (getOwner()) onCleanup(save)
+  if (getOwner())
+    onCleanup(() => {
+      save()
+      disposed = true
+    })
 
   return { setStore, init, flush: save }
 }

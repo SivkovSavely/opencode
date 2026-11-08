@@ -13,6 +13,10 @@ import { blobDataUrl, resolveBlobUrl } from "@/runtime/persistence/drafts"
 import { isAttachment } from "./prompt-parts"
 import type { ModelSelection } from "@/providers/models/selection"
 import { parseSlashCommand } from "./client-slash-command"
+import { QueueCommand } from "@opencode/schema/queue-command"
+import { buildQueuePayload } from "./queue-payload"
+import type { SessionQueue } from "@opencode/schema/session-queue"
+import { unwrap } from "solid-js/store"
 
 const submitting = new WeakSet<object>()
 
@@ -31,6 +35,11 @@ type ComposerSubmission = {
 }
 
 type ComposerSubmitInput = {
+  queue?: {
+    manage: (intent: Exclude<QueueCommand.Result, { type: "enqueue" }>) => Promise<boolean>
+    admit: (session: ComposerSession, payload: SessionQueue.Payload, front: boolean) => Promise<void>
+    success: (session: ComposerSession) => void
+  }
   adapter: ComposerAdapter
   mode: Accessor<"normal" | "shell">
   commands: Accessor<readonly { name: string }[] | undefined>
@@ -67,7 +76,26 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
     const prompt = clonePrompt(input.adapter.state.current())
     const text = submissionText(prompt)
-    const clientCommand = input.mode() === "normal" ? input.clientCommand?.(text) : undefined
+    const context = structuredClone(unwrap(input.adapter.state.context.items()))
+    const intent =
+      input.mode() === "normal"
+        ? QueueCommand.parse(text, prompt.some((part) => part.type !== "text") || context.length > 0)
+        : undefined
+    if (intent && intent.type !== "enqueue") {
+      if (submitting.has(input.adapter.state)) return
+      submitting.add(input.adapter.state)
+      try {
+        if (await input.queue?.manage(intent)) {
+          if (JSON.stringify(input.adapter.state.current()) === JSON.stringify(prompt)) input.adapter.state.reset()
+        }
+      } catch (error) {
+        input.notify.failed("command", error)
+      } finally {
+        submitting.delete(input.adapter.state)
+      }
+      return
+    }
+    const clientCommand = !intent && input.mode() === "normal" ? input.clientCommand?.(text) : undefined
 
     if (clientCommand) {
       if (submitting.has(input.adapter.state)) return
@@ -98,7 +126,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     const submission = createComposerSubmission({
       target: input.adapter.state,
       prompt,
-      context: input.adapter.state.context.items().map((item) => {
+      context: context.map((item) => {
         if (item.type === "note") return { ...item, live: item.live ? { ...item.live } : undefined }
 
         if (item.type === "quote") return { ...item, source: item.source ? { ...item.source } : undefined }
@@ -126,6 +154,77 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       return
     }
 
+    const explicit =
+      read.delivery === "queue"
+        ? read.mode === "shell"
+          ? { type: "enqueue" as const, front: false, kind: "shell" as const, body: text, command: text }
+          : QueueCommand.parse(
+              `/queue front ${text}`,
+              prompt.some((part) => part.type !== "text") || context.length > 0,
+            )
+        : undefined
+    const queued =
+      intent?.type === "enqueue" ? intent : explicit?.type === "enqueue" ? { ...explicit, front: false } : undefined
+    if (queued && input.queue) {
+      if (submitting.has(input.adapter.state)) return
+      submitting.add(input.adapter.state)
+      try {
+        const captured = {
+          ...read,
+          selection: { ...structuredClone(read.selection), variant: read.selection.variant ?? "default" },
+        }
+        const comments = structuredClone(unwrap(input.comments.capture()))
+        if (
+          (queued.kind === "shell" || queued.kind === "compact") &&
+          (context.length || prompt.some((part) => part.type !== "text"))
+        )
+          throw new Error("queue.unsupported")
+        const started =
+          input.adapter.kind === "active-session"
+            ? { session: input.adapter.session(), cleanupReady: Promise.resolve(), complete: undefined }
+            : await input.adapter.start(captured.selection, submission, handoffMessage(captured), {
+                deferPromotion: true,
+              })
+        if (!started) return
+        const payload = await buildQueuePayload({
+          intent: queued,
+          prompt,
+          context,
+          selection: captured.selection,
+          directory: started.session.directory,
+          original: text,
+        })
+        await started.cleanupReady
+        await input.queue.admit(started.session, payload, queued.front)
+        const promoted = await started.complete?.()
+        if (promoted === false) {
+          input.queue.success(started.session)
+          return
+        }
+        if (JSON.stringify(submission.target().current()) === JSON.stringify(prompt)) {
+          submission.target().reset()
+          context.forEach((item) => {
+            if (
+              JSON.stringify(
+                submission
+                  .target()
+                  .context.items()
+                  .find((current) => current.key === item.key),
+              ) === JSON.stringify(item)
+            )
+              submission.target().context.remove(item.key)
+          })
+          if (JSON.stringify(input.comments.capture()) === JSON.stringify(comments)) input.comments.clear()
+        }
+        input.queue.success(started.session)
+      } catch (error) {
+        input.notify.failed("prompt", error)
+      } finally {
+        submitting.delete(input.adapter.state)
+      }
+      return
+    }
+
     // Like the TUI, a shell command runs now or not at all; it cannot wait in the queue.
     if (read.mode === "shell" && read.delivery === "queue") {
       input.notify.unqueueable()
@@ -136,22 +235,20 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     if (submitting.has(input.adapter.state)) return
 
     // Images restored from a draft or history carry ids only; the optimistic message shows their URLs.
-    const value = {
-      ...read,
-      images: await Promise.all(
-        read.images.map(async (image) => ({
-          ...image,
-          blob: { ...image.blob, url: (await resolveBlobUrl(image.blob)) ?? image.blob.url },
-        })),
-      ),
-    }
-
     submitting.add(input.adapter.state)
-    const comments = input.comments.capture()
-    // Capture command intent before starting a session in a worktree whose catalog has not loaded.
-    const command = value.mode === "normal" ? findCommand(input.commands(), value.text) : undefined
-
     try {
+      const comments = input.comments.capture()
+      const command = read.mode === "normal" ? findCommand(input.commands(), read.text) : undefined
+      const value = {
+        ...read,
+        images: await Promise.all(
+          read.images.map(async (image) => ({
+            ...image,
+            blob: { ...image.blob, url: (await resolveBlobUrl(image.blob)) ?? image.blob.url },
+          })),
+        ),
+      }
+
       const started =
         input.adapter.kind === "active-session"
           ? { session: input.adapter.session(), cleanupReady: Promise.resolve() }
@@ -198,6 +295,8 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
         return
       }
+    } catch (error) {
+      input.notify.failed(read.mode === "shell" ? "shell" : "prompt", error)
     } finally {
       submitting.delete(input.adapter.state)
     }

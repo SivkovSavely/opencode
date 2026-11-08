@@ -13,6 +13,9 @@ import { createMemoryComposerState, type Prompt } from "./state"
 import { createComposerSubmit } from "./submit"
 import { createSteerBackground } from "@/session/requests/steer-background"
 import type { ComposerStateTarget } from "./submission-state"
+import { createDraftStore } from "@/runtime/persistence/drafts"
+import type { SessionQueue } from "@opencode/schema/session-queue"
+import { uuid } from "@opencode/util/uuid"
 
 // SAFETY: submission reads only the selected model's id, name, and provider id.
 const selectedModel = {
@@ -85,8 +88,10 @@ function submitInput(
   history: string[] = [],
   clientCommand?: (text: string) => (() => void | Promise<void>) | undefined,
   delivery: (alternate: boolean) => ComposerDelivery = () => "steer",
+  queue?: Parameters<typeof createComposerSubmit>[0]["queue"],
 ) {
   return createComposerSubmit({
+    queue,
     adapter,
     mode: () => mode,
     commands,
@@ -176,6 +181,100 @@ function session(input: {
 }
 
 describe("Composer submission", () => {
+  test("PASS1 live queue captures displayed Default instead of omitted legacy variant", async () => {
+    const state = createMemoryComposerState({ prompt: "/queue default" }).capture()
+    const captured: SessionQueue.Payload[] = []
+    const ctl = controls()
+    ctl.model.selection = { ...selection, variant: { ...selection.variant, current: () => undefined } }
+    const submit = submitInput(
+      active(state, session({ calls: [] }), () => ctl),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        manage: async () => false,
+        admit: async (_session, payload) => {
+          captured.push(payload)
+        },
+        success() {},
+      },
+    )
+    await submit.submit(new Event("submit"))
+    expect(captured).toMatchObject([{ model: { variant: "default" } }])
+  })
+
+  for (const changed of [false, true])
+    test(`PASS1 a rejected blob read releases submission ownership for ${changed ? "edited" : "unchanged"} input`, async () => {
+      let failed = true
+      const id = uuid()
+      createDraftStore({
+        get: async () => null,
+        set: async () => [],
+        remove: async () => {},
+        putBlob: async () => "unused",
+        getBlob: async () => {
+          if (failed) throw new Error("blob driver unavailable")
+          return new Blob(["fixture"], { type: "image/png" })
+        },
+      })
+      const state = createMemoryComposerState({ prompt: "captured draft" }).capture()
+      state.set(
+        [
+          ...state.current(),
+          {
+            type: "image",
+            id,
+            filename: "fixture.png",
+            mime: "image/png",
+            blob: { id, url: "" },
+          },
+        ],
+        14,
+      )
+      const calls: string[] = []
+      const errors: unknown[] = []
+      const escaped: unknown[] = []
+      const admitted = Promise.withResolvers<void>()
+      const submit = submitInput(
+        fresh(state, async () => ({
+          session: session({
+            calls,
+            prompt: async () => {
+              admitted.resolve()
+            },
+          }),
+          cleanupReady: Promise.resolve(),
+        })),
+        {
+          missingSelection() {},
+          unqueueable() {},
+          failed: (_kind, error) => {
+            errors.push(error)
+          },
+        },
+      )
+      await submit.submit(new Event("submit")).then(
+        () => {},
+        (error) => {
+          escaped.push(error)
+        },
+      )
+      expect(state.current()).toHaveLength(2)
+      expect(calls).toEqual([])
+      failed = false
+      if (changed) state.set([{ type: "text", content: "edited draft", start: 0, end: 12 }], 12)
+      await submit.submit(new Event("submit"))
+      await admitted.promise
+      expect(errors.map((error) => (error instanceof Error ? error.message : String(error)))).toEqual([
+        "blob driver unavailable",
+      ])
+      expect(calls).toContain("admit")
+      expect(escaped).toEqual([])
+    })
+
   test.each(["steer", "queue"] as const)(
     "sends only the selected quote as a %s, including its comment mentions, without clearing the draft",
     async (delivery) => {

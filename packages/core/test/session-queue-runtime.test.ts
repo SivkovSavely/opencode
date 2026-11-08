@@ -24,6 +24,7 @@ import { ReferenceInstructions } from "@opencode/core/reference/instructions"
 import { Session } from "@opencode/core/session"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionQueuePrepared } from "@opencode/core/session/queue-prepared"
 import { SessionQueueMigration } from "@opencode/core/session/queue-migration"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionContext } from "@opencode/core/session/context"
@@ -34,6 +35,7 @@ import { SessionRevert } from "@opencode/core/session/revert"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SkillInstructions } from "@opencode/core/skill/instructions"
+import { Skill } from "@opencode/core/skill"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Shell } from "@opencode/core/shell"
 import { Tool } from "@opencode/core/tool"
@@ -1732,6 +1734,255 @@ describe("native durable queue runtime", () => {
       ).toEqual(["Review the queue", "Override the model"])
       expect(yield* fixture.sessions.get(fixture.session.id)).toMatchObject({ agent: "build", model: ref })
     }),
+  )
+
+  for (const sample of [
+    { name: "empty", command: "override", selection: {}, expected: "command-model", temperature: 0.5 },
+    {
+      name: "same model",
+      command: "override",
+      selection: { model: { providerID, id: ref.id } },
+      expected: ref.id,
+      temperature: 0.1,
+    },
+    {
+      name: "explicit Default",
+      command: "review",
+      selection: { variant: Model.VariantID.make("default") },
+      expected: "agent-model",
+      temperature: 0.5,
+    },
+    { name: "command variant", command: "review", selection: {}, expected: "agent-model", temperature: 0.9 },
+    {
+      name: "different explicit model",
+      command: "review",
+      selection: { model: { providerID, id: Model.ID.make("command-model") } },
+      expected: "command-model",
+      temperature: 0.5,
+    },
+  ])
+    it.live(`PASS1 command selection ${sample.name} respects effective model identity`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const client = yield* TestLLM.Test
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "variant-identity",
+            payload: {
+              kind: "command",
+              agent: Agent.ID.make("build"),
+              model: { ...ref, variant: Model.VariantID.make("low") },
+              command: sample.command,
+              arguments: "captured",
+              selection: sample.selection,
+            },
+          },
+          { wake: false },
+        )
+        yield* fixture.queue.resume(fixture.scope)
+        yield* fixture.sessions.wait(fixture.session.id)
+        expect(yield* Effect.forEach(yield* client.requests(), compileRequest)).toMatchObject([
+          { body: { model: sample.expected, temperature: sample.temperature } },
+        ])
+      }),
+    )
+
+  it.live("PASS1 explicit prompt Default defeats matching agent nondefault variant", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "default-prompt",
+          payload: {
+            kind: "prompt",
+            agent: Agent.ID.make("reviewer"),
+            model: { ...ref, id: Model.ID.make("agent-model"), variant: Model.VariantID.make("default") },
+            text: "Default input",
+          },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(yield* Effect.forEach(yield* client.requests(), compileRequest)).toMatchObject([
+        { body: { model: "agent-model", temperature: 0.5 } },
+      ])
+    }),
+  )
+
+  it.live("PASS1 command references reach native preparation and provider without changing command agent", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const instances = yield* Instance.Service
+      yield* Effect.gen(function* () {
+        const skills = yield* Skill.Service
+        yield* skills.transform((editor) =>
+          editor.add(
+            Skill.Info.make({
+              id: Skill.ID.make("research"),
+              name: Skill.Name.make("research"),
+              path: AbsolutePath.make("/fixture/SKILL.md"),
+              content: "Use selected research",
+            }),
+          ),
+        )
+      }).pipe(instances.provide(fixture.session))
+      const payload = {
+        kind: "command" as const,
+        agent: Agent.ID.make("build"),
+        model: ref,
+        command: "review",
+        arguments: "@worker $research",
+        agents: [{ name: "worker", mention: { start: 0, end: 7, text: "@worker" } }],
+        skills: [{ id: Skill.ID.make("research"), mention: { start: 8, end: 17, text: "$research" } }],
+      }
+      yield* fixture.queue.submit(
+        fixture.scope,
+        { id: "command-references", delivery: "steer", payload },
+        { wake: false },
+      )
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toMatchObject([
+        {
+          payload: {
+            text: "Review @worker $research",
+            agents: [{ name: "worker", mention: { start: 7, end: 14, text: "@worker" } }],
+            skills: [{ id: "research", mention: { start: 15, end: 24, text: "$research" } }],
+          },
+        },
+      ])
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      const client = yield* TestLLM.Test
+      expect(JSON.stringify(yield* client.requests())).toContain("Use selected research")
+      expect(
+        (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).find(
+          (message) => message.type === "assistant",
+        ),
+      ).toMatchObject({ agent: "reviewer" })
+    }),
+  )
+
+  it.live(
+    "explicit legacy command model and default variant override configured defaults without switching its agent",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const client = yield* TestLLM.Test
+        const payload = {
+          kind: "command" as const,
+          agent: Agent.ID.make("build"),
+          model: ref,
+          command: "override",
+          arguments: "captured override",
+          selection: { model: ref, variant: Model.VariantID.make("default") },
+        }
+        yield* fixture.queue.submit(fixture.scope, { id: "explicit-command", payload }, { wake: false })
+        yield* fixture.queue.resume(fixture.scope)
+        yield* fixture.sessions.wait(fixture.session.id)
+        expect(yield* Effect.forEach(yield* client.requests(), compileRequest)).toMatchObject([
+          { body: { model: ref.id, temperature: 0.5 } },
+        ])
+        const history = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
+        expect(history.find((message) => message.type === "assistant")).toMatchObject({
+          agent: "reviewer",
+          model: { ...ref, variant: "default" },
+        })
+      }),
+  )
+
+  it.live(
+    "PASS2 converted command subtasks preserve structured references through durable preparation and child provider execution",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const instances = yield* Instance.Service
+        yield* Effect.gen(function* () {
+          const skills = yield* Skill.Service
+          yield* skills.transform((editor) =>
+            editor.add(
+              Skill.Info.make({
+                id: Skill.ID.make("research"),
+                name: Skill.Name.make("research"),
+                path: AbsolutePath.make("/fixture/CHILD-SKILL.md"),
+                content: "Use selected child research",
+              }),
+            ),
+          )
+        }).pipe(instances.provide(fixture.session))
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "child-references",
+            delivery: "steer",
+            payload: {
+              kind: "command",
+              agent: Agent.ID.make("build"),
+              model: ref,
+              command: "task",
+              arguments: "@worker $research",
+              selection: { variant: Model.VariantID.make("default") },
+              agents: [{ name: "worker", mention: { start: 0, end: 7, text: "@worker" } }],
+              skills: [{ id: Skill.ID.make("research"), mention: { start: 8, end: 17, text: "$research" } }],
+            },
+          },
+          { wake: false },
+        )
+        const database = yield* Database.Service
+        const receipt = yield* SessionQueueStore.make(database.db).read(fixture.scope, "child-references")
+        if (!receipt?.prepared) return yield* Effect.die("Missing prepared command subtask")
+        const prepared = Schema.decodeUnknownSync(SessionQueuePrepared.Info)(
+          JSON.parse(JSON.stringify(Schema.encodeSync(SessionQueuePrepared.Info)(receipt.prepared))),
+        )
+        yield* fixture.queue.update(
+          fixture.scope,
+          {
+            revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+            mutation: { action: "convert", id: "child-references", delivery: "queue" },
+          },
+          { wake: false },
+        )
+        const client = yield* TestLLM.Test
+        const gate = yield* client.gate()
+        yield* fixture.queue.resume(fixture.scope)
+        yield* gate.started
+        const children = (yield* fixture.sessions.list({ parentID: fixture.session.id })).data
+        const child = children[0]
+        if (!child) return yield* Effect.die("Missing queued reference child")
+        const requests = yield* Effect.forEach(yield* client.requests(), compileRequest)
+        yield* gate.release
+        yield* fixture.sessions.wait(child.id)
+        yield* fixture.sessions.wait(fixture.session.id)
+        expect(JSON.stringify(requests)).toContain("Use selected child research")
+        expect(prepared.tasks).toMatchObject([
+          {
+            agents: [{ name: "worker", mention: { start: 5, end: 12, text: "@worker" } }],
+            skills: [{ id: "research", mention: { start: 13, end: 22, text: "$research" } }],
+          },
+        ])
+        const text = "You are a subagent spawned by another session.\nTask @worker $research"
+        expect((yield* fixture.sessions.context(child.id)).find((message) => message.type === "user")).toMatchObject({
+          text,
+          agents: [
+            {
+              name: "worker",
+              mention: { start: text.indexOf("@worker"), end: text.indexOf("@worker") + 7, text: "@worker" },
+            },
+          ],
+          skills: [
+            {
+              id: "research",
+              text: expect.stringContaining("Use selected child research"),
+              mention: { start: text.indexOf("$research"), end: text.indexOf("$research") + 9, text: "$research" },
+            },
+          ],
+        })
+        expect(child).toMatchObject({ agent: "worker", model: { id: "child-model", variant: "default" } })
+        expect(requests[0]).toMatchObject({ body: { model: "child-model", temperature: 0.5 } })
+        expect(yield* fixture.sessions.get(fixture.session.id)).toMatchObject({ agent: "build", model: ref })
+      }),
   )
 
   it.live("subtask commands run native child jobs with child selections without switching the parent", () =>

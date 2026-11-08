@@ -121,7 +121,10 @@ export type NewSessionComposerAdapter = ComposerAdapterBase & {
     selection: ComposerSelection,
     submission: ReturnType<typeof createComposerSubmission>,
     message: SessionMessageUser,
-  ) => Promise<{ session: ComposerSession; cleanupReady: Promise<void>; complete?: () => Promise<void> } | undefined>
+    options?: { deferPromotion: boolean },
+  ) => Promise<
+    { session: ComposerSession; cleanupReady: Promise<void>; complete?: () => Promise<void | boolean> } | undefined
+  >
 }
 
 export type ComposerAdapter = ActiveComposerAdapter | NewSessionComposerAdapter

@@ -16,6 +16,7 @@ type PersistedWithReady<T> = [
   SetStoreFunction<T>,
   InitType,
   Accessor<boolean> & { promise: undefined | Promise<unknown> },
+  () => Promise<void>,
 ]
 
 type PersistTarget = {
@@ -746,6 +747,7 @@ export function persisted<S extends Schema.ConstraintCodec<object, unknown>>(
 
   if (channel) onCleanup(() => channel.close())
 
+  let draftWrite = Promise.resolve()
   const persist = persistStore({
     store: store[0],
     setStore: store[1],
@@ -760,9 +762,9 @@ export function persisted<S extends Schema.ConstraintCodec<object, unknown>>(
       ? (value, serialized) => {
           draftLatest = serialized
           // A failed chunk upload is retried by the next save; see drafts.ts.
-          void draft
-            .setDocument(prefix + config.key, encode(value))
-            .catch((error) => console.error(`[persistence] draft write failed for ${config.key}`, error))
+          draftWrite = draft.setDocument(prefix + config.key, encode(value))
+          void draftWrite.catch((error) => console.error(`[persistence] draft write failed for ${config.key}`, error))
+          return draftWrite
         }
       : undefined,
   })
@@ -790,5 +792,9 @@ export function persisted<S extends Schema.ConstraintCodec<object, unknown>>(
     Object.assign(() => (ready.loading ? false : ready.latest === true), {
       promise: init instanceof Promise ? init : undefined,
     }),
+    async () => {
+      persist.flush()
+      await draftWrite
+    },
   ]
 }

@@ -373,6 +373,7 @@ export const ComposerStore = Persistence.struct({
       providerID: Schema.String,
       modelID: Schema.String,
       variant: Persistence.optional(Schema.String),
+      queueKey: Persistence.optional(Schema.String),
     }),
   ),
   context: Persistence.struct({ items: Persistence.array(ContextEntry) }),

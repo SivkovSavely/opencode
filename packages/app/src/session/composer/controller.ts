@@ -11,6 +11,7 @@ import { createSessionComposerRegionController } from "./session-composer-region
 
 export function createSessionComposerController(input: {
   sessionID: string
+  durable: Parameters<typeof createSessionQueue>[0]["durable"]
   sessionKey: Accessor<string>
   controls: Accessor<ComposerControls>
   dock: Parameters<typeof createSessionComposerRegionController>[0]
@@ -36,6 +37,7 @@ export function createSessionComposerController(input: {
 
   const queue = createSessionQueue({
     sessionID: input.sessionID,
+    durable: input.durable,
     draft: adapter.state,
     working: adapter.working,
     behavior: settings.general.followUpBehavior,

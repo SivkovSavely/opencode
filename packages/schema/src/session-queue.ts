@@ -36,6 +36,8 @@ export const Subtask = Schema.Struct({
   description: Schema.String,
   model: Model.Ref.pipe(optional),
   files: PromptInput.Prompt.fields.files,
+  agents: PromptInput.Prompt.fields.agents,
+  skills: PromptInput.Prompt.fields.skills,
 }).annotate({ identifier: "SessionQueue.Subtask" })
 export interface Subtask extends Schema.Schema.Type<typeof Subtask> {}
 
@@ -55,6 +57,13 @@ export const Payload = Schema.Union([
     command: Schema.String,
     arguments: Schema.String,
     files: Schema.Array(PromptInput.FileAttachment).pipe(optional),
+    agents: PromptInput.Prompt.fields.agents,
+    skills: PromptInput.Prompt.fields.skills,
+    /** Authored overrides take precedence over command/agent defaults; absence retains native defaults. */
+    selection: Schema.Struct({
+      model: Model.Ref.pipe(optional),
+      variant: Model.VariantID.pipe(optional),
+    }).pipe(optional),
   }),
   Schema.Struct({ kind: Schema.Literal("shell"), ...common, command: Schema.String }),
   Schema.Struct({ kind: Schema.Literal("compact"), ...common }),

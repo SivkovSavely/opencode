@@ -1153,6 +1153,8 @@ export type SessionQueueSubtask = {
   description: string
   model?: ModelRef
   files?: Array<PromptInputFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  skills?: Array<PromptInputSkillAttachment>
 }
 
 export type SessionInboxUserPayload = {
@@ -2674,6 +2676,9 @@ export type SessionQueuePayload =
       command: string
       arguments: string
       files?: Array<PromptInputFileAttachment>
+      agents?: Array<PromptAgentAttachment>
+      skills?: Array<PromptInputSkillAttachment>
+      selection?: { model?: ModelRef; variant?: string }
     }
   | { kind: "shell"; agent: AgentID; model: ModelRef; command: string }
   | { kind: "compact"; agent: AgentID; model: ModelRef }
@@ -4937,6 +4942,14 @@ export type ExperimentalQueueSubmitInput = {
               readonly description?: string
               readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
             }>
+            readonly agents?: ReadonlyArray<{
+              readonly name: string
+              readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+            }>
+            readonly skills?: ReadonlyArray<{
+              readonly id: string
+              readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+            }>
           }>
           readonly system?: string
           readonly format?:
@@ -4961,6 +4974,18 @@ export type ExperimentalQueueSubmitInput = {
             readonly description?: string
             readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
           }>
+          readonly agents?: ReadonlyArray<{
+            readonly name: string
+            readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+          }>
+          readonly skills?: ReadonlyArray<{
+            readonly id: string
+            readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+          }>
+          readonly selection?: {
+            readonly model?: { readonly id: string; readonly providerID: string; readonly variant?: string }
+            readonly variant?: string
+          }
         }
       | {
           readonly kind: "shell"

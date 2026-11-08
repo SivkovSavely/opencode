@@ -38,6 +38,8 @@ import {
 import { SessionHeaderSpacer } from "@/session/header/session-header"
 import { SessionHeaderGap } from "@/session/header/drag-area"
 import { SessionWorkingIndicator } from "@/session/header/session-working-indicator"
+import { useDialog } from "@opencode/ui/context/dialog"
+import { DialogQueue } from "@/session/dialog-queue"
 
 type BlockingTask = { type: "shell" | "subagent"; partID: string; id?: string; label?: string }
 
@@ -141,6 +143,7 @@ function MessageTimelineView(
   },
 ) {
   const language = useLanguage()
+  const dialog = useDialog()
   const command = useCommand()
   const pluginScoped = usePluginScoped()
   const server = useServer()
@@ -700,6 +703,9 @@ function MessageTimelineView(
                         </Menu.Item>
                         <Menu.Item onSelect={() => props.action.jumpToMessage()}>
                           {language.t("session.jump.menu")}
+                        </Menu.Item>
+                        <Menu.Item onSelect={() => dialog.show(() => <DialogQueue sessionID={id} />)}>
+                          {language.t("queue.title")}
                         </Menu.Item>
                         <Menu.Item onSelect={() => command.trigger("session.bookmark")}>
                           {language.t(

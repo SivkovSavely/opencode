@@ -1876,3 +1876,11 @@
   color: var(--v2-text-text-muted);
   transition: none;
 }
+
+:root
+  body
+  [data-component="user-message"][data-pending="confirmed"]
+  :is([data-slot="user-message-text"], [data-slot="user-message-attachment"], [data-component="attachment-card"]) {
+  outline: 1px dashed var(--v2-border-border-strong);
+  outline-offset: 2px;
+}

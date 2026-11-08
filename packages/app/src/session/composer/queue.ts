@@ -18,6 +18,7 @@ import { useServerSDK } from "@/runtime/server/client"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { useLanguage } from "@/runtime/i18n/language"
 import { showToast } from "@/shell/notifications/toast"
+import type { createDurableQueue } from "@/session/queue"
 
 type QueuedPromptFile = PromptAttachment
 
@@ -46,6 +47,7 @@ type EditStash = {
 
 export function createSessionQueue(input: {
   sessionID: string
+  durable: ReturnType<typeof createDurableQueue>
   draft: ComposerStateTarget
   working: Accessor<boolean>
   behavior: Accessor<ComposerDelivery>
@@ -56,6 +58,8 @@ export function createSessionQueue(input: {
   const server = useServerSDK()
   const location = useWorkspaceLocation()
   const language = useLanguage()
+  const durable = input.durable
+  const owned = (id: string) => durable.state.snapshot?.items.some((item) => item.messageID === id)
 
   const [state, setState] = createStore<{
     editing?: { id: string; stash: EditStash }
@@ -182,7 +186,10 @@ export function createSessionQueue(input: {
   const queued = createMemo(() =>
     data.session.pending
       .list(input.sessionID)
-      .filter((item): item is QueuedPrompt => item.type === "user" && item.delivery === "queue"),
+      .filter(
+        (item): item is QueuedPrompt =>
+          !!durable.state.snapshot && !owned(item.id) && item.type === "user" && item.delivery === "queue",
+      ),
   )
 
   const rows = createMemo(() => {
@@ -233,6 +240,10 @@ export function createSessionQueue(input: {
     replace?: { original: string; admission: Parameters<typeof data.session.prompt>[0]; moved: Record<string, string> },
   ) => {
     const pending = await server.api.session.inbox.list({ sessionID: input.sessionID })
+
+    await durable.refresh()
+    if (pending.some((item) => item.delivery === "queue" && owned(item.id)))
+      throw new Error("Strict queue entries must be managed separately")
 
     if (pending.some((item) => item.delivery === "queue" && item.type !== "user"))
       throw new Error("Queued control items block reordering")
@@ -493,14 +504,15 @@ export function createSessionQueue(input: {
   }
 
   return {
+    durable,
     count: () => rows().length,
-    delivery: () => (input.working() ? input.behavior() : "steer"),
+    delivery: () => "steer" as const,
     alternate: () => {
       if (state.editing) return "steer"
 
       if (!input.working()) return undefined
 
-      return input.behavior() === "queue" ? "steer" : "queue"
+      return "queue" as const
     },
     editing: () => state.editing?.id,
     confirmEdit,

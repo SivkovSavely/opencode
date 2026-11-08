@@ -36,6 +36,7 @@ export function createNewSessionComposerAdapter(props: {
   const language = useLanguage()
   const model = createComposerModelSelection({ agent: () => local.agent.current() })
   const controls = createComposerControls({ model })
+  let prepared: { key: string; id: string; directory: string } | undefined
 
   const adapter: NewSessionComposerAdapter = {
     kind: "new-session",
@@ -44,7 +45,7 @@ export function createNewSessionComposerAdapter(props: {
     controls,
     working: () => false,
     submitted: props.submitted,
-    async start(selection, submission, message) {
+    async start(selection, submission, message, options) {
       const draftID = props.draftID
       const currentDirectory = location().directory
 
@@ -53,24 +54,28 @@ export function createNewSessionComposerAdapter(props: {
 
       const worktree = props.worktree()
       const branch = props.branch()
+      const destination = JSON.stringify([currentDirectory, worktree, branch])
+      if (prepared?.key !== destination) prepared = undefined
       const mcp = props.mcp.capture()
-      const id = Session.ID.create()
+      const id = prepared?.id ?? Session.ID.create()
 
       const pending =
-        worktree === "create"
+        worktree === "create" && !options?.deferPromotion
           ? tabs.prepareSession(draftID, { server: server.key, sessionId: id }, { message, selection })
           : undefined
 
       await pending?.ready
 
-      const sessionDirectory = await resolveSessionDirectory({
-        projectDirectory,
-        worktree,
-        branch,
-        data,
-        serverSDK,
-        language,
-      })
+      const sessionDirectory =
+        prepared?.directory ??
+        (await resolveSessionDirectory({
+          projectDirectory,
+          worktree,
+          branch,
+          data,
+          serverSDK,
+          language,
+        }))
 
       if (!sessionDirectory) {
         await pending?.rollback()
@@ -93,19 +98,24 @@ export function createNewSessionComposerAdapter(props: {
         return
       }
 
-      const created = data.session.create({
-        id,
-        agent: selection.agent,
-        model: {
-          id: selection.model.modelID,
-          providerID: selection.model.providerID,
-          variant: selection.variant,
-        },
-        location: { directory: sessionDirectory },
-      })
+      const created = prepared
+        ? { id: prepared.id, request: Promise.resolve() }
+        : data.session.create({
+            id,
+            agent: selection.agent,
+            model: {
+              id: selection.model.modelID,
+              providerID: selection.model.providerID,
+              variant: selection.variant,
+            },
+            location: { directory: sessionDirectory },
+          })
 
       const creation = created.request.then(
-        () => ({ ok: true as const }),
+        () => {
+          if (options?.deferPromotion) prepared = { key: destination, id: created.id, directory: sessionDirectory }
+          return { ok: true as const }
+        },
         (error) => {
           showToast({
             title: language.t("prompt.toast.sessionCreateFailed.title"),
@@ -135,28 +145,45 @@ export function createNewSessionComposerAdapter(props: {
         SessionRouteKey.fromRoute(base64Encode(sessionDirectory), created.id),
       )
 
-      const cleanupReady = startTransition(() => {
-        if (!pending) tabs.updateDraft(draftID, { worktree: undefined, branch: undefined })
-        local.session.promote(sessionDirectory, created.id, {
-          agent: selection.agent,
-          model: selection.model,
-          variant: selection.variant ?? null,
-          choices: model.remembered(),
-        })
+      const promote = () =>
+        startTransition(() => {
+          if (
+            options?.deferPromotion &&
+            JSON.stringify([location().directory, props.worktree(), props.branch()]) !== destination
+          )
+            return
+          if (!pending) tabs.updateDraft(draftID, { worktree: undefined, branch: undefined })
+          local.session.promote(sessionDirectory, created.id, {
+            agent: selection.agent,
+            model: selection.model,
+            variant: selection.variant ?? null,
+            choices: model.remembered(),
+          })
 
-        if (!pending) tabs.promoteDraft(draftID, { server: server.key, sessionId: created.id })
-        submission.retarget(
-          prompt.capture(
+          if (!pending) tabs.promoteDraft(draftID, { server: server.key, sessionId: created.id })
+          const target = prompt.capture(
             { dir: base64Encode(sessionDirectory), id: created.id },
             { server: server.key, scope: serverSDK.scope },
-          ),
-          { preserveDraft: !!pending },
-        )
-      })
+          )
+          if (options?.deferPromotion) {
+            target.set(state.current(), state.cursor())
+            state.context.items().forEach((item) => target.context.add(item))
+          }
+          submission.retarget(target, { preserveDraft: !!pending, preserveContext: options?.deferPromotion })
+        })
 
       return {
-        cleanupReady,
-        complete: pending ? () => pending.complete(submission.target()) : undefined,
+        cleanupReady: options?.deferPromotion ? afterCreation(async () => undefined) : promote(),
+        complete: options?.deferPromotion
+          ? async () => {
+              if (JSON.stringify([location().directory, props.worktree(), props.branch()]) !== destination) return false
+              await promote()
+              prepared = undefined
+              return true
+            }
+          : pending
+            ? () => pending.complete(submission.target())
+            : undefined,
         session: {
           id: created.id,
           directory: sessionDirectory,
