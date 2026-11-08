@@ -68,6 +68,7 @@ import { formLocationLayer } from "./middleware/form-location"
 import { sessionLocationLayer } from "./middleware/session-location"
 import { ServerInfo } from "./server-info"
 import type { EmbeddedRoutesOptions, ServerOptions } from "./options"
+import { WorkspaceTargets } from "./workspace"
 
 const applicationServiceNodes = [
   App.node,
@@ -128,7 +129,8 @@ export function createRoutes(
   serviceURLs: () => ReadonlyArray<string> = () => [],
   overrides: LayerNode.Replacements = [],
 ) {
-  return makeRoutes(options.password ? Option.some(options.password) : Option.none(), options, serviceURLs, overrides)
+  const password = Option.fromNullishOr(options.password || undefined)
+  return makeRoutes(password, options, serviceURLs, overrides, options.experimental?.workspaceTargets)
 }
 
 type InstanceNode = LayerNode.Provider<Instance.Service, never, typeof Node.tags.values.global>
@@ -157,6 +159,7 @@ function makeRoutes(
   serviceURLs: () => ReadonlyArray<string>,
   // Runtime-profile replacements (e.g. workerd) applied after the standard set, so later entries win.
   overrides: LayerNode.Replacements,
+  workspaceTargets?: NonNullable<ServerOptions["experimental"]>["workspaceTargets"],
 ) {
   const auth = ServerAuth.Config.configLayer({ password })
   // Code Mode `opencode://` fetches go straight to this router, set once the router below is built. They carry the
@@ -244,7 +247,13 @@ function makeRoutes(
         ServerInfo.layer(serviceURLs, Context.get(context, Global.Service).tmp, options.app),
       )
       const api = HttpApiBuilder.layer(Api, { openapiPath: "/openapi.json" }).pipe(
-        Layer.provide(handlers.pipe(Layer.provide(services), Layer.provide(Layer.succeed(CorsConfig, options)))),
+        Layer.provide(
+          handlers.pipe(
+            Layer.provide(services),
+            Layer.provide(Layer.succeed(CorsConfig, options)),
+            Layer.provide(Layer.succeed(WorkspaceTargets, workspaceTargets)),
+          ),
+        ),
         Layer.provide(formLocationLayer),
         Layer.provide(sessionLocationLayer),
         Layer.provide(layer),
@@ -255,9 +264,8 @@ function makeRoutes(
         Layer.merge(defectResponseLayer),
         Layer.provideMerge(services),
         // MCP server names are path parameters, and clients name servers longer than find-my-way's default 100 characters.
-        Layer.provideMerge(
-          HttpRouter.layer.pipe(Layer.provide(Layer.succeed(HttpRouter.RouterConfig)({ maxParamLength: 512 }))),
-        ),
+        Layer.provideMerge(HttpRouter.layer),
+        Layer.provide(Layer.succeed(HttpRouter.RouterConfig)({ maxParamLength: 512 })),
         Layer.tap((context) =>
           Effect.sync(() => {
             internal = Context.get(context, HttpRouter.HttpRouter)

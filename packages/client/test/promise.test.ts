@@ -70,6 +70,9 @@ test("exposes every standard HTTP API group", () => {
     "machine",
     "push",
     "space",
+    "transcript",
+    "projects",
+    "workspace",
     "migration",
     "usage",
     "flag",
@@ -95,6 +98,9 @@ test("exposes every standard HTTP API group", () => {
   expect(Object.keys(client.experimental.browser)).toEqual(["tunnel"])
   expect(Object.keys(client.experimental.automation)).toEqual(["create", "list", "get", "pause", "resume", "delete"])
   expect(client.experimental.persistentPty.read).toBeFunction()
+  expect(Object.keys(client.experimental.transcript)).toEqual(["search", "status", "backfill", "facets"])
+  expect(Object.keys(client.experimental.projects)).toEqual(["list", "update"])
+  expect(Object.keys(client.experimental.workspace)).toEqual(["dispatch"])
 })
 
 test("nests a method under client.experimental exactly when its route is experimental", async () => {
