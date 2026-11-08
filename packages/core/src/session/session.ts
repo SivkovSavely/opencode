@@ -143,10 +143,14 @@ export const make = Effect.fn("Session.make")(function* () {
     }) => Effect.Effect<void, SessionInbox.LifecycleConflict>,
   ) =>
     mutation({ sessionID, id: inboxID }).pipe(
-      Effect.catchTag("SessionInbox.LifecycleConflict", () =>
+      Effect.catchTag("SessionInbox.LifecycleConflict", (error) =>
         Effect.gen(function* () {
           yield* get(sessionID)
-          return yield* new InboxConflictError({ sessionID, inboxID })
+          return yield* new InboxConflictError({
+            sessionID,
+            inboxID,
+            ...(error.queueOwned ? { queueOwned: true } : {}),
+          })
         }),
       ),
     )

@@ -434,6 +434,14 @@ export type TranscriptSearchFacets = {
 
 export type ProjectListSnapshot = { projects: Array<string>; revision: number }
 
+export type SessionQueueFormat =
+  | { type: "text" }
+  | { type: "json_schema"; schema: { [x: string]: JsonValue }; retryCount?: number }
+
+export type SessionQueueDelivery = "queue" | "steer"
+
+export type SessionQueueState = "pending" | "claimed" | "uncertain" | "delivered" | "deleted"
+
 export type ReferenceGitSource = { type: "git"; repository: string; branch?: string }
 
 export type VcsBranch = { current?: string; default?: string }
@@ -566,6 +574,16 @@ export type PromptFileAttachment = {
 }
 
 export type PromptAgentAttachment = { name: string; mention?: PromptMention }
+
+export type PromptInputFileAttachment = {
+  uri: string
+  source?: PromptFileSource
+  name?: string
+  description?: string
+  mention?: PromptMention
+}
+
+export type PromptInputSkillAttachment = { id: SkillID; mention?: PromptMention }
 
 export type PromptSkillAttachment = { id: SkillID; name: SkillName; text?: string; mention?: PromptMention }
 
@@ -1284,6 +1302,14 @@ export type GenerateImageResult = {
   native?: GenerateNative
 }
 
+export type SessionQueueSubtask = {
+  agent: AgentID
+  prompt: string
+  description: string
+  model?: ModelRef
+  files?: Array<PromptInputFileAttachment>
+}
+
 export type SessionInboxUserPayload = {
   text: string
   files?: Array<PromptFileAttachment>
@@ -1978,6 +2004,15 @@ export type SessionCompactionDelta = {
   type: "session.compaction.delta"
   location?: LocationRef
   data: { sessionID: SessionID; text: string }
+}
+
+export type SessionQueueChanged = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.queue.changed"
+  location?: LocationRef
+  data: { sessionID: SessionID; revision: number }
 }
 
 export type FilesystemChanged = {
@@ -2909,6 +2944,31 @@ export type UsageLimitsInfo = {
 
 export type GenerateImageResponse = { data: GenerateImageResult }
 
+export type SessionQueuePayload =
+  | {
+      kind: "prompt"
+      agent: AgentID
+      model: ModelRef
+      text: string
+      files?: Array<PromptInputFileAttachment>
+      agents?: Array<PromptAgentAttachment>
+      skills?: Array<PromptInputSkillAttachment>
+      subtasks?: Array<SessionQueueSubtask>
+      system?: string
+      format?: SessionQueueFormat
+      tools?: { [x: string]: boolean }
+    }
+  | {
+      kind: "command"
+      agent: AgentID
+      model: ModelRef
+      command: string
+      arguments: string
+      files?: Array<PromptInputFileAttachment>
+    }
+  | { kind: "shell"; agent: AgentID; model: ModelRef; command: string }
+  | { kind: "compact"; agent: AgentID; model: ModelRef }
+
 export type SessionInboxUser = {
   id: SessionMessageID
   sessionID: SessionID
@@ -3028,6 +3088,18 @@ export type AutomationInfo = {
   time: { created: number; updated: number }
 }
 
+export type SessionQueueEntry = {
+  id: string
+  sessionID: SessionID
+  payload: SessionQueuePayload
+  delivery: SessionQueueDelivery
+  state: SessionQueueState
+  position: number
+  created: number
+  messageID?: SessionMessageID
+  effect?: "unconfirmed" | "completed" | "uncertain"
+}
+
 export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
 
 export type SessionMessageAssistant = {
@@ -3086,6 +3158,15 @@ export type GenerateVideoGetResponse = { data: GenerateVideoJob }
 export type GenerateDecisionsResponse = { data: GenerateDecisionResult }
 
 export type FormInfo1 = { id: FormID; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields1 }
+
+export type SessionQueueSnapshot = {
+  sessionID: SessionID
+  revision: number
+  paused: boolean
+  blocked: boolean
+  items: Array<SessionQueueEntry>
+  legacyImport?: { status: "completed" | "partial" | "invalid"; diagnostics: Array<string> }
+}
 
 export type SessionMessageInfo =
   | SessionMessageAgentSelected
@@ -3254,6 +3335,7 @@ export type V2Event =
   | SessionRevertStaged
   | SessionRevertCleared
   | SessionRevertCommitted
+  | SessionQueueChanged
   | FilesystemChanged
   | ReferenceUpdated
   | PermissionAsked
@@ -4831,6 +4913,7 @@ export type EventSubscribeInput = {
         | "session.revert.staged"
         | "session.revert.cleared"
         | "session.revert.committed"
+        | "session.queue.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"
@@ -5268,6 +5351,153 @@ export type ExperimentalWorkspaceDispatchInput = {
 }
 
 export type ExperimentalWorkspaceDispatchOutput = globalThis.Uint8Array
+
+export type ExperimentalQueueSnapshotInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+}
+
+export type ExperimentalQueueSnapshotOutput = { data: SessionQueueSnapshot }["data"]
+
+export type ExperimentalQueueSubmitInput = {
+  readonly scope: {
+    readonly sessionID: string
+    readonly projectID: string
+    readonly directory: string
+    readonly workspaceID?: string
+  }
+  readonly input: {
+    readonly id: string
+    readonly payload:
+      | {
+          readonly kind: "prompt"
+          readonly agent: string
+          readonly model: { readonly id: string; readonly providerID: string; readonly variant?: string }
+          readonly text: string
+          readonly files?: ReadonlyArray<{
+            readonly uri: string
+            readonly source?: { readonly type: "inline" } | { readonly type: "uri"; readonly uri: string }
+            readonly name?: string
+            readonly description?: string
+            readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+          }>
+          readonly agents?: ReadonlyArray<{
+            readonly name: string
+            readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+          }>
+          readonly skills?: ReadonlyArray<{
+            readonly id: string
+            readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+          }>
+          readonly subtasks?: ReadonlyArray<{
+            readonly agent: string
+            readonly prompt: string
+            readonly description: string
+            readonly model?: { readonly id: string; readonly providerID: string; readonly variant?: string }
+            readonly files?: ReadonlyArray<{
+              readonly uri: string
+              readonly source?: { readonly type: "inline" } | { readonly type: "uri"; readonly uri: string }
+              readonly name?: string
+              readonly description?: string
+              readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+            }>
+          }>
+          readonly system?: string
+          readonly format?:
+            | { readonly type: "text" }
+            | {
+                readonly type: "json_schema"
+                readonly schema: { readonly [x: string]: JsonValue }
+                readonly retryCount?: number
+              }
+          readonly tools?: { readonly [x: string]: boolean }
+        }
+      | {
+          readonly kind: "command"
+          readonly agent: string
+          readonly model: { readonly id: string; readonly providerID: string; readonly variant?: string }
+          readonly command: string
+          readonly arguments: string
+          readonly files?: ReadonlyArray<{
+            readonly uri: string
+            readonly source?: { readonly type: "inline" } | { readonly type: "uri"; readonly uri: string }
+            readonly name?: string
+            readonly description?: string
+            readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+          }>
+        }
+      | {
+          readonly kind: "shell"
+          readonly agent: string
+          readonly model: { readonly id: string; readonly providerID: string; readonly variant?: string }
+          readonly command: string
+        }
+      | {
+          readonly kind: "compact"
+          readonly agent: string
+          readonly model: { readonly id: string; readonly providerID: string; readonly variant?: string }
+        }
+    readonly delivery?: "queue" | "steer"
+    readonly front?: boolean
+  }
+  readonly wake?: boolean | undefined
+}
+
+export type ExperimentalQueueSubmitOutput = { data: SessionQueueEntry }["data"]
+
+export type ExperimentalQueueUpdateInput = {
+  readonly scope: {
+    readonly sessionID: string
+    readonly projectID: string
+    readonly directory: string
+    readonly workspaceID?: string
+  }
+  readonly input: {
+    readonly revision: number
+    readonly mutation:
+      | { readonly action: "pause"; readonly paused: boolean }
+      | { readonly action: "unblock" }
+      | { readonly action: "clear" }
+      | { readonly action: "delete"; readonly id: string }
+      | { readonly action: "convert"; readonly id: string; readonly delivery: "queue" | "steer" }
+      | { readonly action: "reorder"; readonly delivery: "queue" | "steer"; readonly ids: ReadonlyArray<string> }
+      | {
+          readonly action: "reconcile"
+          readonly id: string
+          readonly decision: "retry" | "discard"
+          readonly reason: string
+          readonly acknowledgePossibleDuplicateEffects: true
+        }
+  }
+}
+
+export type ExperimentalQueueUpdateOutput = { data: SessionQueueSnapshot }["data"]
+
+export type ExperimentalQueueResumeInput = {
+  readonly scope: {
+    readonly sessionID: string
+    readonly projectID: string
+    readonly directory: string
+    readonly workspaceID?: string
+  }
+  readonly revision: number
+}
+
+export type ExperimentalQueueResumeOutput = { data: SessionQueueSnapshot }["data"]
+
+export type ExperimentalQueueFlushInput = {
+  readonly scope: {
+    readonly sessionID: string
+    readonly projectID: string
+    readonly directory: string
+    readonly workspaceID?: string
+  }
+  readonly revision: number
+}
+
+export type ExperimentalQueueFlushOutput = { data: SessionQueueSnapshot }["data"]
 
 export type ShellListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

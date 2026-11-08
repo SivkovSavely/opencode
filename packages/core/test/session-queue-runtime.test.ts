@@ -1,0 +1,2066 @@
+import { describe, expect } from "bun:test"
+import { eq, sql } from "drizzle-orm"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { TestLLM, compileRequest } from "@opencode/ai/testing"
+import { LanguageModel } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
+import { Command } from "@opencode/core/command"
+import { ConfigCommandPlugin } from "@opencode/core/config/plugin/command"
+import { Database } from "@opencode/core/database/database"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
+import { Instance } from "@opencode/core/instance/service"
+import { InstructionBuiltIns } from "@opencode/core/instructions/builtins"
+import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
+import { Instructions } from "@opencode/core/instructions/index"
+import { Model } from "@opencode/core/model"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
+import { ReferenceInstructions } from "@opencode/core/reference/instructions"
+import { Session } from "@opencode/core/session"
+import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
+import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionQueueMigration } from "@opencode/core/session/queue-migration"
+import { SessionMessage } from "@opencode/core/session/message"
+import { SessionContext } from "@opencode/core/session/context"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionRevert } from "@opencode/core/session/revert"
+import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { SkillInstructions } from "@opencode/core/skill/instructions"
+import { Snapshot } from "@opencode/core/snapshot"
+import { Shell } from "@opencode/core/shell"
+import { Tool } from "@opencode/core/tool"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
+import { FSUtil } from "@opencode/util/fs-util"
+import { AppProcess } from "@opencode/util/process"
+import { ID, type Info } from "@opencode/schema/shell"
+import { Document } from "@opencode/schema/config"
+import { Provider } from "@opencode/schema/provider"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Node } from "@opencode/util/effect/app-node"
+import { testEffect } from "./lib/effect"
+import { offlineModels } from "./fixture/models"
+import { tmpdirScoped } from "./fixture/tmpdir"
+import { host } from "./plugin/host"
+
+class QueueBusFixture extends Context.Service<
+  QueueBusFixture,
+  {
+    before: (type: string) => Effect.Effect<void>
+    afterTransaction: Effect.Effect<void>
+    beforeContext: Effect.Effect<void>
+  }
+>()("test/QueueBus") {}
+const queueBusLayer = Layer.sync(QueueBusFixture, () => ({
+  before: (_type: string) => Effect.void,
+  afterTransaction: Effect.void,
+  beforeContext: Effect.void,
+}))
+const queueBusNode = Node.makeGlobalNode({
+  service: QueueBusFixture,
+  layer: queueBusLayer,
+  deps: [],
+})
+const observedBus = Node.makeGlobalNode({
+  service: Bus.Service,
+  deps: [Bus.configured({ persist: true }), queueBusNode],
+  layer: Layer.effect(
+    Bus.Service,
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      const fixture = yield* QueueBusFixture
+      return Bus.Service.of({
+        ...bus,
+        publish: (definition, data, options) =>
+          fixture.before(definition.type).pipe(Effect.andThen(bus.publish(definition, data, options))),
+        publishAll: (events) => fixture.before(events[0][0].type).pipe(Effect.andThen(bus.publishAll(events))),
+      })
+    }),
+  ),
+})
+
+class ShellFixture extends Context.Service<
+  ShellFixture,
+  { readonly commands: string[]; beforeSpawn: Effect.Effect<void>; exit: number }
+>()("test/QueueShell") {}
+const shellFixture = Layer.sync(ShellFixture, () => ({ commands: [], beforeSpawn: Effect.void, exit: 0 }))
+const shellFixtureNode = Node.makeGlobalNode({ service: ShellFixture, layer: shellFixture, deps: [] })
+const fakeShell = Layer.unwrap(
+  Effect.gen(function* () {
+    const fixture = yield* ShellFixture
+    return Layer.mock(Shell.Service, {
+      handoffPrepared: () => false,
+      create: (input, _before, admitted) =>
+        Effect.gen(function* () {
+          const info: Info = {
+            id: ID.ascending(),
+            command: input.command,
+            cwd: input.cwd ?? "/fixture",
+            shell: "/bin/sh",
+            file: "/fixture/capture",
+            status: "running",
+            metadata: input.metadata ?? {},
+            time: { started: Date.now() },
+          }
+          if (admitted) yield* admitted(info)
+          yield* fixture.beforeSpawn
+          fixture.commands.push(input.command)
+          return info
+        }),
+      result: (info) =>
+        Effect.succeed({
+          info: { ...info, status: "exited", exit: fixture.exit },
+          capture: { output: "fixture shell output", truncated: false },
+        }),
+      output: () => Effect.succeed({ output: "fixture shell output", truncated: false, cursor: 20, size: 20 }),
+    })
+  }),
+)
+const fakeShellNode = Node.makeLocationNode({ service: Shell.Service, layer: fakeShell, deps: [shellFixtureNode] })
+
+const providerID = Provider.ID.make("queue-fixture")
+const ref = { providerID, id: Model.ID.make("captured"), variant: Model.VariantID.make("low") }
+const llm = TestLLM.testLayer({ fallback: TestLLM.text("complete", "answer") })
+const layer = () =>
+  AppNodeBuilder.build(
+    LayerNode.group([
+      Session.node,
+      SessionQueueRuntime.node,
+      SessionExecution.node,
+      SessionInbox.node,
+      Database.node,
+      Bus.node,
+      Instance.node,
+      SubagentJob.node,
+      FSUtil.node,
+      AppProcess.node,
+      shellFixtureNode,
+      queueBusNode,
+    ]),
+    [
+      offlineModels,
+      Bus.node.replace(observedBus),
+      Database.node.replace(
+        Database.node.mapLayer((layer) =>
+          Layer.effect(
+            Database.Service,
+            Effect.gen(function* () {
+              const database = yield* Database.Service
+              const fixture = yield* QueueBusFixture
+              return {
+                db: new Proxy(database.db, {
+                  get(target, key, receiver) {
+                    // eslint-disable-next-line no-restricted-globals -- Preserve the real Drizzle handle's accessors and symbol properties.
+                    if (key !== "transaction") return Reflect.get(target, key, receiver)
+                    return (...args: Parameters<typeof target.transaction>) =>
+                      target.transaction(...args).pipe(Effect.tap(() => fixture.afterTransaction))
+                  },
+                }),
+              }
+            }),
+          ).pipe(Layer.provide(layer), Layer.provide(queueBusLayer)),
+        ),
+      ),
+      LayerNodePlatform.llmClient.replace(llm),
+      Config.node.replace(
+        Config.testLayer([
+          Schema.decodeUnknownSync(Document)({
+            type: "document",
+            info: {
+              commands: {
+                review: { agent: "reviewer", template: "Review $ARGUMENTS" },
+                override: { agent: "reviewer", model: "queue-fixture/command-model", template: "Override $ARGUMENTS" },
+                task: { agent: "worker", subagent: true, template: "Task $ARGUMENTS", description: "Queued task" },
+              },
+            },
+          }),
+        ]),
+      ),
+      Shell.node.replace(fakeShellNode),
+      Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
+      PluginSupervisor.node.replace(Layer.empty),
+      Snapshot.node.replace(Snapshot.noopLayer),
+      InstructionBuiltIns.node.replace(
+        Node.makeLocationNode({
+          service: InstructionBuiltIns.Service,
+          deps: [queueBusNode],
+          layer: Layer.effect(
+            InstructionBuiltIns.Service,
+            Effect.gen(function* () {
+              const fixture = yield* QueueBusFixture
+              return { load: () => fixture.beforeContext.pipe(Effect.as(Instructions.empty)) }
+            }),
+          ),
+        }),
+      ),
+      InstructionDiscovery.node.replace(
+        Layer.mock(InstructionDiscovery.Service, {
+          project: false,
+          global: false,
+          claude: false,
+          load: () => Effect.succeed(Instructions.empty),
+        }),
+      ),
+      SkillInstructions.node.replace(
+        Layer.mock(SkillInstructions.Service, { load: () => Effect.succeed(Instructions.empty) }),
+      ),
+      ReferenceInstructions.node.replace(
+        Layer.mock(ReferenceInstructions.Service, { load: () => Effect.succeed(Instructions.empty) }),
+      ),
+      Model.node.replace(
+        Layer.mock(Model.Service, { available: () => Effect.succeed([]), get: () => Effect.undefined }),
+      ),
+      SessionRunnerModel.node.replace(
+        Layer.succeed(SessionRunnerModel.Service, {
+          select: (session) =>
+            Effect.succeed({
+              info: Model.Info.default(session.model?.providerID ?? providerID, session.model?.id ?? ref.id),
+              variant: session.model?.variant,
+            }),
+          resolve: (session) =>
+            Effect.succeed(
+              SessionRunnerModel.resolved(
+                LanguageModel.make({
+                  id: session.model?.id ?? ref.id,
+                  provider: session.model?.providerID ?? providerID,
+                  route: OpenAIChat.route.with({
+                    temperature: session.model?.variant === "low" ? 0.1 : session.model?.variant === "high" ? 0.9 : 0.5,
+                  }),
+                }),
+                {
+                  capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+                  cost: [],
+                  limit: { context: 200_000, output: 1000 },
+                  variant: session.model?.variant,
+                },
+              ),
+            ),
+        }),
+      ),
+    ],
+  )
+const it = testEffect(layer().pipe(Layer.provideMerge(llm)))
+const compactionSummary =
+  "## Objective\n- Preserve input.\n\n## Requirements\n- Synthetic fixture.\n\n## Decisions\n- Keep pending steers.\n\n## Work State\n\n### Completed\n- Prior history.\n\n### Active\n- Pending input.\n\n### Blocked\n- None.\n\n## Next Move\n- Execute input.\n\n## Relevant Files\n- None.\n\n## Important Context\n- Disposable fixture."
+const setup = Effect.gen(function* () {
+  const directory = yield* tmpdirScoped()
+  const sessions = yield* Session.Service
+  const session = yield* sessions.create({
+    location: { directory: AbsolutePath.make(directory.path) },
+    agent: Agent.ID.make("build"),
+    model: ref,
+    title: "Queue fixture",
+  })
+  const instances = yield* Instance.Service
+  yield* Effect.gen(function* () {
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) => {
+      editor.update(Agent.ID.make("build"), () => {})
+      editor.update(Agent.ID.make("reviewer"), (agent) => {
+        agent.model = { ...ref, id: Model.ID.make("agent-model"), variant: Model.VariantID.make("high") }
+        agent.system = "Reviewer captured agent instructions"
+      })
+      editor.update(Agent.ID.make("worker"), (agent) => {
+        agent.mode = "subagent"
+        agent.model = { ...ref, id: Model.ID.make("child-model") }
+      })
+    })
+    const commands = yield* Command.Service
+    yield* ConfigCommandPlugin.Plugin.effect(
+      host({
+        command: {
+          list: () => Effect.die("unused command list"),
+          reload: commands.reload,
+          transform: commands.transform,
+        },
+        event: { subscribe: () => Stream.empty },
+      }),
+    )
+  }).pipe(instances.provide(session))
+  const queue = yield* SessionQueueRuntime.Service
+  return {
+    sessions,
+    session,
+    queue,
+    scope: { sessionID: session.id, projectID: session.projectID, ...session.location },
+  }
+})
+
+it.live("queue publication waits for the aggregate without holding SQL, so another Session remains operable", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    const database = yield* Database.Service
+    const bus = yield* Bus.Service
+    const probe = yield* QueueBusFixture
+    const other = yield* fixture.sessions.create({ location: fixture.session.location, title: "Independent Session" })
+    const context = yield* Effect.context<never>()
+    const locked = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const unsubscribe = yield* bus.listen((event) =>
+      event.type === SessionEvent.Renamed.type
+        ? Deferred.succeed(locked, undefined).pipe(Effect.andThen(Deferred.await(release)))
+        : Effect.void,
+    )
+    const publication = yield* bus
+      .publish(SessionEvent.Renamed, { sessionID: fixture.session.id, title: "held aggregate" })
+      .pipe(Effect.forkChild)
+    yield* Deferred.await(locked)
+    probe.before = (type) =>
+      type !== SessionEvent.InboxEnqueued.type
+        ? Effect.void
+        : Effect.gen(function* () {
+            // A new fiber deliberately uses the pre-transaction context, not an inherited SQL connection.
+            const query = Effect.runForkWith(context)(
+              database.db.select().from(SessionTable).where(eq(SessionTable.id, other.id)).get().pipe(Effect.orDie),
+            )
+            const result = query.pollUnsafe()
+            yield* Fiber.interrupt(query)
+            expect(result?._tag).toBe("Success")
+            if (result?._tag === "Success") expect(result.value?.id).toBe(other.id)
+            yield* Deferred.succeed(release, undefined)
+          })
+    const result = yield* fixture.queue
+      .submit(
+        fixture.scope,
+        {
+          id: "aggregate-order",
+          delivery: "steer",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "atomic steer" },
+        },
+        { wake: false },
+      )
+      .pipe(Effect.exit, Effect.ensuring(Deferred.succeed(release, undefined)))
+    yield* Fiber.join(publication)
+    yield* unsubscribe
+    yield* result
+  }),
+)
+;["marker", "receipts"].forEach((kind) =>
+  it.live(`retained V1 ${kind} quarantine the old file even after Resume and Flush`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const database = yield* Database.Service
+      const directory = yield* tmpdirScoped()
+      yield* database.db.run(sql`CREATE TABLE session_queue_import(session_id TEXT PRIMARY KEY,hidden TEXT NOT NULL)`)
+      yield* database.db.run(
+        sql`CREATE TABLE session_queue(id TEXT PRIMARY KEY,session_id TEXT,state TEXT,payload TEXT)`,
+      )
+      if (kind === "marker")
+        yield* database.db.run(sql`INSERT INTO session_queue_import VALUES(${fixture.session.id},'[]')`)
+      if (kind === "receipts") {
+        yield* database.db.run(
+          sql`INSERT INTO session_queue VALUES('old-delivered',${fixture.session.id},'delivered','{"kind":"shell","command":"old shell"}')`,
+        )
+        yield* database.db.run(
+          sql`INSERT INTO session_queue VALUES('old-deleted',${fixture.session.id},'deleted','{"kind":"command","command":"review"}')`,
+        )
+      }
+      const markers = yield* database.db.all(sql`SELECT * FROM session_queue_import`)
+      const receipts = yield* database.db.all(sql`SELECT * FROM session_queue`)
+      const file = SessionQueueMigration.storagePath(directory.path, fixture.session.projectID)
+      const source =
+        JSON.stringify({
+          version: 1,
+          projectID: fixture.session.projectID,
+          sessions: {
+            [fixture.session.id]: {
+              stopped: false,
+              hidden: [],
+              items: [
+                {
+                  kind: "shell",
+                  source: "old shell",
+                  shell: "old shell",
+                  info: { agent: "build", model: { providerID, modelID: ref.id } },
+                },
+                {
+                  kind: "command",
+                  source: "/review",
+                  cmd: "review",
+                  args: "old",
+                  files: [],
+                  info: { agent: "build", model: { providerID, modelID: ref.id } },
+                },
+              ],
+            },
+          },
+        }) + "\n"
+      yield* Effect.promise(() => Bun.write(file, source))
+      const migrate = SessionQueueMigration.make(database.db, directory.path)
+      yield* migrate(fixture.scope)
+      const snapshot = yield* fixture.queue.snapshot(fixture.scope)
+      expect(snapshot.items).toEqual([])
+      expect(snapshot.legacyImport).toMatchObject({
+        status: "partial",
+        diagnostics: expect.arrayContaining([expect.stringContaining("Retained V1")]),
+      })
+      yield* fixture.queue.resume(fixture.scope)
+      const execution = yield* SessionExecution.Service
+      yield* execution.awaitIdle(fixture.session.id)
+      yield* fixture.queue.flush(fixture.scope)
+      yield* execution.awaitIdle(fixture.session.id)
+      yield* migrate(fixture.scope)
+      expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+      expect((yield* ShellFixture).commands).toEqual([])
+      const client = yield* TestLLM.Test
+      expect(yield* client.requests()).toEqual([])
+      expect(yield* database.db.all(sql`SELECT * FROM session_queue_import`)).toEqual(markers)
+      expect(yield* database.db.all(sql`SELECT * FROM session_queue`)).toEqual(receipts)
+      expect(yield* Effect.promise(() => Bun.file(file).text())).toBe(source)
+    }),
+  ),
+)
+
+it.live(
+  "retry reconciliation cancels abandoned native steering before releasing its association and never dispatches itself",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const database = yield* Database.Service
+      const store = SessionQueueStore.make(database.db)
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "abandoned-steer",
+          delivery: "steer",
+          payload: {
+            kind: "prompt",
+            agent: Agent.ID.make("build"),
+            model: ref,
+            text: "never promote abandoned input",
+          },
+        },
+        { wake: false },
+      )
+      const row = yield* store.read(fixture.scope, "abandoned-steer")
+      const fence = { owner: "synthetic-unknown-owner", intent: "abandoned-intent" }
+      yield* store.claim(fixture.scope, { ...fence, id: row.id, delivery: "steer" })
+      yield* store.settle(fixture.session.id, { ...fence, failed: true })
+      expect(yield* SessionInbox.list(database.db, fixture.session.id)).toHaveLength(1)
+      yield* fixture.queue.update(fixture.scope, {
+        revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+        mutation: {
+          action: "reconcile",
+          id: row.id,
+          decision: "retry",
+          reason: "explicit synthetic duplicate-risk decision",
+          acknowledgePossibleDuplicateEffects: true,
+        },
+      })
+      const client = yield* TestLLM.Test
+      expect(yield* client.requests()).toEqual([])
+      const execution = yield* SessionExecution.Service
+      yield* execution.wake(fixture.session.id)
+      yield* execution.awaitIdle(fixture.session.id)
+      expect(yield* client.requests()).toEqual([])
+      expect(yield* SessionInbox.list(database.db, fixture.session.id)).toEqual([])
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+        blocked: true,
+        items: [{ id: row.id, state: "pending" }],
+      })
+      expect((yield* store.read(fixture.scope, row.id)).message_id).toBeNull()
+    }),
+)
+;["delete", "convert"].forEach((action) =>
+  it.live(`a steer-only boundary cannot fall back to queued input after concurrent ${action}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const probe = yield* QueueBusFixture
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "waiting-queue",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "must wait for idle" },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "changing-steer",
+          delivery: "steer",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "concurrent steer" },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.begin(fixture.session.id)
+      const selected = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      probe.afterTransaction = Effect.gen(function* () {
+        probe.afterTransaction = Effect.void
+        yield* Deferred.succeed(selected, undefined)
+        yield* Deferred.await(release)
+      })
+      const boundary = yield* fixture.queue.boundary(fixture.session.id, "steer").pipe(Effect.forkChild)
+      yield* Deferred.await(selected)
+      const snapshot = yield* fixture.queue.snapshot(fixture.scope)
+      yield* fixture.queue.update(
+        fixture.scope,
+        {
+          revision: snapshot.revision,
+          mutation:
+            action === "delete"
+              ? { action: "delete", id: "changing-steer" }
+              : { action: "convert", id: "changing-steer", delivery: "queue" },
+        },
+        { wake: false },
+      )
+      yield* Deferred.succeed(release, undefined)
+      expect(yield* Fiber.join(boundary)).toEqual({ prompt: false, delivered: false })
+      expect(
+        (yield* fixture.queue.snapshot(fixture.scope)).items.find((entry) => entry.id === "waiting-queue")?.state,
+      ).toBe("pending")
+      yield* fixture.queue.end(fixture.session.id, false)
+    }),
+  ),
+)
+
+it.live(
+  "a native queued prompt arriving during compatibility context preparation waits for the captured first response",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const probe = yield* QueueBusFixture
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "captured-A",
+          payload: {
+            kind: "prompt",
+            agent: Agent.ID.make("reviewer"),
+            model: { ...ref, id: Model.ID.make("A-captured-model") },
+            text: "Compatibility A must execute first",
+          },
+        },
+        { wake: false },
+      )
+      probe.beforeContext = Effect.gen(function* () {
+        probe.beforeContext = Effect.void
+        yield* Deferred.succeed(entered, undefined)
+        yield* Deferred.await(release)
+      })
+      yield* fixture.queue.resume(fixture.scope)
+      yield* Deferred.await(entered)
+      expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+      yield* fixture.sessions.prompt({
+        sessionID: fixture.session.id,
+        text: "Native queued B must wait",
+        delivery: "queue",
+        resume: false,
+      })
+      yield* Deferred.succeed(release, undefined)
+      yield* fixture.sessions.wait(fixture.session.id)
+      const client = yield* TestLLM.Test
+      const requests = yield* client.requests()
+      expect(requests).toHaveLength(2)
+      expect(String(requests[0].model.id)).toBe("A-captured-model")
+      const first = JSON.stringify(yield* compileRequest(requests[0]))
+      expect(first).toContain("Compatibility A must execute first")
+      expect(first).not.toContain("Native queued B must wait")
+      expect(String(requests[1].model.id)).toBe(String(ref.id))
+      expect(JSON.stringify(yield* compileRequest(requests[1]))).toContain("Native queued B must wait")
+    }),
+)
+;["idle", "locally unowned"].forEach((kind) =>
+  it.live(`interrupt of a known ${kind} Session is a queue no-op`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const database = yield* Database.Service
+      const store = SessionQueueStore.make(database.db)
+      const execution = yield* SessionExecution.Service
+      if (kind === "locally unowned") {
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "foreign-claim",
+            payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "foreign intent" },
+          },
+          { wake: false },
+        )
+        yield* store.claim(fixture.scope, {
+          id: "foreign-claim",
+          delivery: "queue",
+          owner: "unverifiable-foreign-owner",
+          intent: "foreign-intent",
+        })
+        yield* database.db
+          .update(SessionTable)
+          .set({ time_suspended: 1234 })
+          .where(eq(SessionTable.id, fixture.session.id))
+      }
+      const before = yield* fixture.queue.snapshot(fixture.scope)
+      expect(yield* execution.interrupt(fixture.session.id)).toBe(false)
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toEqual(before)
+      if (kind === "locally unowned")
+        expect(yield* store.read(fixture.scope, "foreign-claim")).toMatchObject({
+          state: "claimed",
+          owner: "unverifiable-foreign-owner",
+          intent: "foreign-intent",
+        })
+      if (kind === "idle") {
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "future-input",
+            payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "future unblocked input" },
+          },
+          { wake: false },
+        )
+        expect((yield* fixture.queue.snapshot(fixture.scope)).blocked).toBe(false)
+      }
+    }),
+  ),
+)
+;["prompt", "command", "compact", "visible"].forEach((kind) =>
+  it.live(`compatibility ${kind} commits staged revert before native admission and model history`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const keep = yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "RETAIN_THIS_HISTORY" })
+      yield* fixture.sessions.wait(fixture.session.id)
+      const client = yield* TestLLM.Test
+      const prior = (yield* client.requests()).length
+      const drop = yield* fixture.sessions.prompt({
+        sessionID: fixture.session.id,
+        text: "STAGED_AWAY_NEVER_SEND",
+        resume: false,
+      })
+      yield* SessionInbox.promote(database.db, bus, fixture.session.id, "steer")
+      yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+        sessionID: fixture.session.id,
+        revert: { messageID: drop.id, files: [] },
+      })
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "after-revert",
+          payload:
+            kind === "compact"
+              ? { kind: "compact", agent: Agent.ID.make("build"), model: ref }
+              : kind === "command"
+                ? {
+                    kind: "command",
+                    agent: Agent.ID.make("build"),
+                    model: ref,
+                    command: "review",
+                    arguments: "after revert",
+                  }
+                : { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "NEW_COMPATIBILITY_INPUT" },
+        },
+        { wake: false },
+      )
+      if (kind === "visible") {
+        yield* fixture.queue.update(
+          fixture.scope,
+          {
+            revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+            mutation: { action: "convert", id: "after-revert", delivery: "steer" },
+          },
+          { wake: false },
+        )
+        expect((yield* fixture.sessions.get(fixture.session.id)).revert).toBeUndefined()
+        expect(yield* fixture.sessions.inbox(fixture.session.id)).toHaveLength(1)
+      }
+      if (kind === "compact")
+        yield* client.push(
+          TestLLM.text(
+            "## Objective\n- Preserve retained history.\n\n## Requirements\n- Synthetic fixture only.\n\n## Decisions\n- Commit staged revert.\n\n## Work State\n\n### Completed\n- Retained prompt.\n\n### Active\n- Compaction.\n\n### Blocked\n- None.\n\n## Next Move\n- Continue.\n\n## Relevant Files\n- None.\n\n## Important Context\n- Disposable fixture.",
+            "summary",
+          ),
+        )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      const requests = (yield* client.requests()).slice(prior)
+      expect(requests.length).toBeGreaterThan(0)
+      expect(JSON.stringify(yield* compileRequest(requests[0]))).not.toContain("STAGED_AWAY_NEVER_SEND")
+      expect((yield* fixture.sessions.get(fixture.session.id)).revert).toBeUndefined()
+      expect((yield* fixture.sessions.context(fixture.session.id)).map((message) => message.id)).not.toContain(drop.id)
+      expect(
+        yield* database.db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, keep.id)),
+      ).toHaveLength(1)
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({ items: [], blocked: false })
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual([])
+    }),
+  ),
+)
+;(["cancel", "steer", "queue"] as const).forEach((action) =>
+  ["Inbox", "Session"].forEach((owner) =>
+    it.live(`native ${owner}.${action} rejects compatibility ownership atomically`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const database = yield* Database.Service
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "owned-steer",
+            delivery: "steer",
+            payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "OWNED_STEER_EXECUTES_ONCE" },
+          },
+          { wake: false },
+        )
+        const receipt = yield* SessionQueueStore.make(database.db).read(fixture.scope, "owned-steer")
+        if (!receipt.message_id) return yield* Effect.die("Missing owned native association")
+        const before = yield* fixture.queue.snapshot(fixture.scope)
+        const pending = yield* fixture.sessions.inbox(fixture.session.id)
+        const inbox = yield* SessionInbox.Service
+        const result = yield* owner === "Inbox"
+          ? inbox[action]({ sessionID: fixture.session.id, id: receipt.message_id }).pipe(Effect.exit)
+          : action === "cancel"
+            ? fixture.sessions
+                .cancelInbox({ sessionID: fixture.session.id, inboxID: receipt.message_id })
+                .pipe(Effect.exit)
+            : action === "steer"
+              ? fixture.sessions
+                  .steerInbox({ sessionID: fixture.session.id, inboxID: receipt.message_id })
+                  .pipe(Effect.exit)
+              : fixture.sessions
+                  .queueInbox({ sessionID: fixture.session.id, inboxID: receipt.message_id })
+                  .pipe(Effect.exit)
+        expect(result._tag).toBe("Failure")
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toEqual(before)
+        expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual(pending)
+        expect(yield* SessionQueueStore.make(database.db).read(fixture.scope, "owned-steer")).toEqual(receipt)
+        yield* fixture.queue.update(
+          fixture.scope,
+          { revision: before.revision, mutation: { action: "convert", id: receipt.id, delivery: "queue" } },
+          { wake: false },
+        )
+        yield* fixture.queue.resume(fixture.scope)
+        yield* fixture.sessions.wait(fixture.session.id)
+        const client = yield* TestLLM.Test
+        expect(yield* client.requests()).toHaveLength(1)
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({ blocked: false, items: [] })
+      }),
+    ),
+  ),
+)
+;["compatibility", "native prompt", "native compact", "explicit commit"].forEach((path) =>
+  it.live(`all prepared steers survive canonical revert through ${path}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const client = yield* TestLLM.Test
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Retained history" })
+      yield* fixture.sessions.wait(fixture.session.id)
+      const prior = (yield* client.requests()).length
+      const drop = yield* fixture.sessions.prompt({
+        sessionID: fixture.session.id,
+        text: "DROP_TWO_STEER_TAIL",
+        resume: false,
+      })
+      yield* SessionInbox.promote(database.db, bus, fixture.session.id, "steer")
+      const calls: string[] = []
+      const instances = yield* Instance.Service
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "prompt", (event) =>
+          Effect.sync(() => {
+            calls.push(event.prompt.text)
+          }),
+        )
+      }).pipe(instances.provide(fixture.session))
+      yield* Effect.forEach(["A", "B"], (id) =>
+        fixture.queue.submit(
+          fixture.scope,
+          {
+            id: `two-${id}`,
+            delivery: "steer",
+            payload: {
+              kind: "prompt",
+              agent: Agent.ID.make("build"),
+              model: ref,
+              text: `TWO_STEER_${id}`,
+              ...(id === "B" ? { files: [{ uri: "data:text/plain;base64,cHJlc2VydmVk", name: "preserved.txt" }] } : {}),
+            },
+          },
+          { wake: false },
+        ),
+      )
+      const pending = yield* fixture.sessions.inbox(fixture.session.id)
+      yield* fixture.sessions.prompt({
+        sessionID: fixture.session.id,
+        text: "DROP_ORDINARY_PENDING",
+        delivery: "queue",
+        resume: false,
+      })
+      const allPending = yield* fixture.sessions.inbox(fixture.session.id)
+      const before = yield* fixture.queue.snapshot(fixture.scope)
+      yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+        sessionID: fixture.session.id,
+        revert: { messageID: drop.id, files: [] },
+      })
+      if (path === "explicit commit") {
+        const rolled = yield* bus
+          .publish(
+            SessionEvent.RevertEvent.Committed,
+            { sessionID: fixture.session.id, to: drop.id },
+            {
+              commit: () => Effect.die(new Error("synthetic revert rollback")),
+            },
+          )
+          .pipe(Effect.exit)
+        expect(Exit.isFailure(rolled)).toBe(true)
+        expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual(allPending)
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toEqual(before)
+        expect((yield* fixture.sessions.get(fixture.session.id)).revert?.messageID).toBe(drop.id)
+        yield* SessionRevert.commit(bus, yield* fixture.sessions.get(fixture.session.id))
+      }
+      if (path === "native prompt")
+        yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "New native input", resume: false })
+      if (path === "native compact") {
+        yield* client.push(TestLLM.text(compactionSummary, "summary"))
+        yield* fixture.sessions.compact({ sessionID: fixture.session.id })
+        yield* fixture.sessions.wait(fixture.session.id)
+      }
+      if (path === "native prompt" || path === "explicit commit") {
+        expect(
+          (yield* fixture.sessions.inbox(fixture.session.id)).filter((item) =>
+            pending.some((old) => old.id === item.id),
+          ),
+        ).toEqual(pending)
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toEqual(before)
+      }
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      const requests = (yield* client.requests()).slice(prior)
+      expect(requests).toHaveLength(path === "native compact" ? 2 : 1)
+      const request = JSON.stringify(yield* compileRequest(requests[requests.length - 1]))
+      expect(request).not.toContain("DROP_TWO_STEER_TAIL")
+      expect(request).not.toContain("DROP_ORDINARY_PENDING")
+      expect(request.match(/TWO_STEER_A/g)).toHaveLength(1)
+      expect(request.match(/TWO_STEER_B/g)).toHaveLength(1)
+      expect(request).toContain("Attached file: preserved.txt\\n\\npreserved")
+      expect(calls.filter((text) => text.startsWith("TWO_STEER_"))).toEqual(["TWO_STEER_A", "TWO_STEER_B"])
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({ items: [], blocked: false })
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual([])
+      const store = SessionQueueStore.make(database.db)
+      expect(yield* store.read(fixture.scope, "two-A")).toMatchObject({ state: "delivered", message_id: pending[0].id })
+      expect(yield* store.read(fixture.scope, "two-B")).toMatchObject({ state: "delivered", message_id: pending[1].id })
+    }),
+  ),
+)
+;[false, true].forEach((withB) =>
+  it.live(
+    `compaction arriving during captured input preparation cannot erase its promised first step (${withB ? "with" : "without"} queued successor)`,
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const probe = yield* QueueBusFixture
+        const client = yield* TestLLM.Test
+        yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Initial retained context" })
+        yield* fixture.sessions.wait(fixture.session.id)
+        const prior = (yield* client.requests()).length
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "promised-A",
+            payload: {
+              kind: "prompt",
+              agent: Agent.ID.make("reviewer"),
+              model: { ...ref, id: Model.ID.make("promised-model") },
+              text: "PROMISED_A_FIRST_STEP",
+            },
+          },
+          { wake: false },
+        )
+        probe.beforeContext = Effect.gen(function* () {
+          probe.beforeContext = Effect.void
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+        })
+        yield* fixture.queue.resume(fixture.scope)
+        yield* Deferred.await(entered)
+        yield* client.push(TestLLM.text(compactionSummary, "summary"))
+        yield* fixture.sessions.compact({ sessionID: fixture.session.id })
+        if (withB)
+          yield* fixture.sessions.prompt({
+            sessionID: fixture.session.id,
+            text: "LATER_NATIVE_B",
+            delivery: "queue",
+            resume: false,
+          })
+        yield* Deferred.succeed(release, undefined)
+        yield* fixture.sessions.wait(fixture.session.id)
+        const requests = (yield* client.requests()).slice(prior)
+        expect(requests).toHaveLength(withB ? 3 : 2)
+        expect(String(requests[1].model.id)).toBe("promised-model")
+        const first = JSON.stringify(yield* compileRequest(requests[1]))
+        expect(first).toContain("PROMISED_A_FIRST_STEP")
+        expect(first).not.toContain("LATER_NATIVE_B")
+        if (withB) {
+          expect(String(requests[2].model.id)).toBe(String(ref.id))
+          expect(JSON.stringify(yield* compileRequest(requests[2]))).toContain("LATER_NATIVE_B")
+        }
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({ items: [], blocked: false })
+      }),
+  ),
+)
+
+it.live("failed compatibility preparation preserves staged history until acknowledged retry succeeds", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    const database = yield* Database.Service
+    const bus = yield* Bus.Service
+    const previous = yield* fixture.sessions.prompt({
+      sessionID: fixture.session.id,
+      text: "FAILED_PREPARATION_PRESERVES_THIS",
+      resume: false,
+    })
+    yield* SessionInbox.promote(database.db, bus, fixture.session.id, "steer")
+    yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+      sessionID: fixture.session.id,
+      revert: { messageID: previous.id, files: [] },
+    })
+    const calls: number[] = []
+    const instances = yield* Instance.Service
+    yield* Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "prompt", () =>
+        Effect.suspend(() => {
+          calls.push(1)
+          return calls.length === 1 ? Effect.die(new Error("synthetic preparation failure")) : Effect.void
+        }),
+      )
+    }).pipe(instances.provide(fixture.session))
+    yield* fixture.queue.submit(
+      fixture.scope,
+      {
+        id: "retry-revert",
+        payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "RETRY_SUCCEEDS" },
+      },
+      { wake: false },
+    )
+    expect(
+      Exit.isFailure(
+        yield* fixture.queue
+          .update(
+            fixture.scope,
+            { revision: 1, mutation: { action: "convert", id: "retry-revert", delivery: "steer" } },
+            { wake: false },
+          )
+          .pipe(Effect.exit),
+      ),
+    ).toBe(true)
+    expect((yield* fixture.sessions.get(fixture.session.id)).revert?.messageID).toBe(previous.id)
+    expect(
+      yield* database.db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, previous.id)),
+    ).toHaveLength(1)
+    expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual([])
+    yield* fixture.queue.update(fixture.scope, {
+      revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+      mutation: {
+        action: "reconcile",
+        id: "retry-revert",
+        decision: "retry",
+        reason: "Synthetic preparation failed before admission",
+        acknowledgePossibleDuplicateEffects: true,
+      },
+    })
+    const client = yield* TestLLM.Test
+    expect(yield* client.requests()).toEqual([])
+    yield* fixture.queue.resume(fixture.scope)
+    yield* fixture.sessions.wait(fixture.session.id)
+    expect(calls).toHaveLength(2)
+    expect((yield* fixture.sessions.get(fixture.session.id)).revert).toBeUndefined()
+    expect(JSON.stringify(yield* compileRequest((yield* client.requests())[0]))).not.toContain(
+      "FAILED_PREPARATION_PRESERVES_THIS",
+    )
+  }),
+)
+
+it.live("reused visible preparation commits a newly staged revert once and reattaches atomically", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    const database = yield* Database.Service
+    const bus = yield* Bus.Service
+    const previous = yield* fixture.sessions.prompt({
+      sessionID: fixture.session.id,
+      text: "LATE_STAGED_TAIL",
+      resume: false,
+    })
+    yield* SessionInbox.promote(database.db, bus, fixture.session.id, "steer")
+    const committed: string[] = []
+    const unsubscribe = yield* bus.listen((event) =>
+      Effect.sync(() => {
+        if (event.type === SessionEvent.RevertEvent.Committed.type) committed.push(event.id)
+      }),
+    )
+    yield* fixture.queue.submit(
+      fixture.scope,
+      {
+        id: "prepared-before-revert",
+        delivery: "steer",
+        payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "CAPTURED_VISIBLE_INPUT" },
+      },
+      { wake: false },
+    )
+    const receipt = yield* SessionQueueStore.make(database.db).read(fixture.scope, "prepared-before-revert")
+    yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+      sessionID: fixture.session.id,
+      revert: { messageID: previous.id, files: [] },
+    })
+    yield* fixture.queue.resume(fixture.scope)
+    yield* fixture.sessions.wait(fixture.session.id)
+    expect(committed).toHaveLength(1)
+    expect((yield* fixture.sessions.get(fixture.session.id)).revert).toBeUndefined()
+    expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual([])
+    expect((yield* SessionQueueStore.make(database.db).read(fixture.scope, receipt.id)).prepared).toEqual(
+      receipt.prepared,
+    )
+    const client = yield* TestLLM.Test
+    expect(yield* client.requests()).toHaveLength(1)
+    const request = JSON.stringify(yield* compileRequest((yield* client.requests())[0]))
+    expect(request).toContain("CAPTURED_VISIBLE_INPUT")
+    expect(request).not.toContain("LATE_STAGED_TAIL")
+    yield* unsubscribe
+  }),
+)
+
+describe("native durable queue runtime", () => {
+  it.live(
+    "verified imported placeholders never enter a real runner/provider request, while ordinary lookalikes remain",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const db = (yield* Database.Service).db
+        const directory = yield* tmpdirScoped()
+        const hidden = SessionMessage.ID.make("msg_verified_legacy_placeholder")
+        const mixedText = SessionMessage.ID.make("msg_legacy_mixed_text")
+        const mixedFile = SessionMessage.ID.make("msg_legacy_mixed_file")
+        yield* db.run(sql`CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT)`)
+        yield* db.run(sql`CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT)`)
+        yield* db.run(sql`INSERT INTO message VALUES(${hidden},${fixture.session.id},'{"role":"user"}')`)
+        yield* db.run(
+          sql`INSERT INTO part VALUES('legacy-placeholder-part',${hidden},${fixture.session.id},'{"type":"text","text":"","synthetic":true,"ignored":true}')`,
+        )
+        yield* Effect.forEach([mixedText, mixedFile], (id) =>
+          Effect.gen(function* () {
+            yield* db.run(sql`INSERT INTO message VALUES(${id},${fixture.session.id},'{"role":"user"}')`)
+            yield* db.run(
+              sql`INSERT INTO part VALUES(${`${id}-sentinel`},${id},${fixture.session.id},'{"type":"text","text":"","synthetic":true,"ignored":true}')`,
+            )
+          }),
+        )
+        yield* db.run(
+          sql`INSERT INTO part VALUES('mixed-text-content',${mixedText},${fixture.session.id},'{"type":"text","text":"MIXED_TEXT_MUST_REMAIN"}')`,
+        )
+        yield* db.run(
+          sql`INSERT INTO part VALUES('mixed-file-content',${mixedFile},${fixture.session.id},'{"type":"file","url":"data:text/plain;base64,SGVsbG8=","mime":"text/plain"}')`,
+        )
+        yield* db.insert(SessionMessageTable).values([
+          {
+            id: hidden,
+            session_id: fixture.session.id,
+            type: "user",
+            seq: 1,
+            data: { text: "FORENSIC_PLACEHOLDER_NOT_MODEL_CONTEXT", time: { created: 1 } },
+          },
+          {
+            id: mixedText,
+            session_id: fixture.session.id,
+            type: "user",
+            seq: -2,
+            data: { text: "MIXED_TEXT_MUST_REMAIN", time: { created: 3 } },
+          },
+          {
+            id: mixedFile,
+            session_id: fixture.session.id,
+            type: "user",
+            seq: -1,
+            data: {
+              text: "MIXED_FILE_MUST_REMAIN",
+              files: [{ data: "SGVsbG8=", mime: "text/plain", source: { type: "inline" }, name: "mixed.txt" }],
+              time: { created: 4 },
+            },
+          },
+          {
+            id: SessionMessage.ID.make("msg_ordinary_queue_lookalike"),
+            session_id: fixture.session.id,
+            type: "user",
+            seq: 2,
+            data: { text: "[Queued message] ordinary user text", time: { created: 2 } },
+          },
+        ])
+        yield* Effect.promise(() =>
+          Bun.write(
+            SessionQueueMigration.storagePath(directory.path, fixture.scope.projectID),
+            JSON.stringify({
+              version: 1,
+              projectID: fixture.scope.projectID,
+              sessions: { [fixture.session.id]: { stopped: true, items: [], hidden: [hidden, mixedText, mixedFile] } },
+            }),
+          ),
+        )
+        yield* SessionQueueMigration.make(db, directory.path)(fixture.scope)
+        yield* fixture.queue.submit(fixture.scope, {
+          id: "after-legacy-import",
+          payload: { kind: "prompt", text: "Continue from real history", agent: Agent.ID.make("build"), model: ref },
+        })
+        expect(yield* (yield* TestLLM.Test).requests()).toHaveLength(0)
+        yield* fixture.queue.resume(fixture.scope)
+        yield* fixture.sessions.wait(fixture.session.id)
+        const requests = yield* (yield* TestLLM.Test).requests()
+        expect(requests).toHaveLength(1)
+        const request = JSON.stringify(yield* compileRequest(requests[0]))
+        expect(request).not.toContain("FORENSIC_PLACEHOLDER_NOT_MODEL_CONTEXT")
+        expect(request).toContain("[Queued message] ordinary user text")
+        expect(request).toContain("MIXED_TEXT_MUST_REMAIN")
+        expect(request).toContain("MIXED_FILE_MUST_REMAIN")
+        expect(request).toContain("Attached file: mixed.txt\\n\\nHello")
+        expect(
+          yield* db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, hidden)).get(),
+        ).toBeDefined()
+      }),
+  )
+  it.live("prepared steering converted back to queue executes once and admission wins over later deletion", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const instances = yield* Instance.Service
+      const preparations: string[] = []
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "prompt", (event) =>
+          Effect.sync(() => {
+            preparations.push(event.prompt.text)
+          }),
+        )
+      }).pipe(instances.provide(fixture.session))
+      const submission = {
+        id: "prepared-cycle",
+        delivery: "steer" as const,
+        payload: { kind: "prompt" as const, agent: Agent.ID.make("build"), model: ref, text: "prepared exactly once" },
+      }
+      yield* fixture.queue.submit(fixture.scope, submission, { wake: false })
+      yield* fixture.queue.update(
+        fixture.scope,
+        {
+          revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+          mutation: { action: "convert", id: submission.id, delivery: "queue" },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      const snapshot = yield* fixture.queue.snapshot(fixture.scope)
+      expect(
+        yield* fixture.queue
+          .update(fixture.scope, { revision: snapshot.revision, mutation: { action: "delete", id: submission.id } })
+          .pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict" })
+      expect(yield* fixture.queue.submit(fixture.scope, submission)).toMatchObject({ state: "delivered" })
+      expect(preparations).toEqual(["prepared exactly once"])
+      expect(
+        (yield* fixture.sessions.context(fixture.session.id))
+          .filter((message) => message.type === "user")
+          .map((message) => message.text),
+      ).toEqual(["prepared exactly once"])
+      expect(yield* (yield* TestLLM.Test).requests()).toHaveLength(1)
+    }),
+  )
+
+  it.live("steers enter native history in durable group order and the final selected input supplies context", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const gate = yield* client.gate()
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "batch-running",
+        payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "running" },
+      })
+      yield* gate.started
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "batch-tail",
+        delivery: "steer",
+        payload: {
+          kind: "prompt",
+          agent: Agent.ID.make("reviewer"),
+          model: { ...ref, id: Model.ID.make("final-steer") },
+          text: "tail context",
+        },
+      })
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "batch-front",
+        delivery: "steer",
+        front: true,
+        payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "front context" },
+      })
+      yield* gate.release
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(
+        (yield* fixture.sessions.context(fixture.session.id))
+          .filter((message) => message.type === "user")
+          .map((message) => message.text),
+      ).toEqual(["running", "front context", "tail context"])
+      expect((yield* client.requests()).map((request) => String(request.model.id))).toEqual(["captured", "final-steer"])
+    }),
+  )
+
+  it.live("already admitted native input keeps its boundary ahead of a queued compatibility prompt", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "native first", resume: false })
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "compatibility-second",
+          payload: { kind: "prompt", agent: Agent.ID.make("reviewer"), model: ref, text: "compatibility second" },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(
+        (yield* fixture.sessions.context(fixture.session.id))
+          .filter((message) => message.type === "user")
+          .map((message) => message.text),
+      ).toEqual(["native first", "compatibility second"])
+      expect(yield* (yield* TestLLM.Test).requests()).toHaveLength(2)
+    }),
+  )
+
+  it.live("omitted variants inherit agent defaults while explicit default stays provider-default", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      for (const variant of [undefined, Model.VariantID.make("default")])
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: variant ?? "omitted",
+            payload: {
+              kind: "prompt",
+              agent: Agent.ID.make("reviewer"),
+              model: { providerID, id: Model.ID.make("agent-model"), variant },
+              text: variant ?? "omitted",
+            },
+          },
+          { wake: false },
+        )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(yield* Effect.forEach(yield* client.requests(), compileRequest)).toMatchObject([
+        { body: { temperature: 0.9 } },
+        { body: { temperature: 0.5 } },
+      ])
+    }),
+  )
+
+  it.live("a deterministic collision is rejected before command or prompt preparation", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const instances = yield* Instance.Service
+      const prepared: string[] = []
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "prompt", (event) =>
+          Effect.sync(() => {
+            prepared.push(event.prompt.text)
+          }),
+        )
+      }).pipe(instances.provide(fixture.session))
+      const id = SessionQueueRuntime.messageID(fixture.session.id, "collision")
+      yield* fixture.sessions.prompt({
+        sessionID: fixture.session.id,
+        id,
+        text: "ordinary native input",
+        resume: false,
+      })
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "collision",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "must not prepare" },
+        },
+        { wake: false },
+      )
+      expect(
+        Exit.isFailure(
+          yield* fixture.queue
+            .update(
+              fixture.scope,
+              { revision: 1, mutation: { action: "convert", id: "collision", delivery: "steer" } },
+              { wake: false },
+            )
+            .pipe(Effect.exit),
+        ),
+      ).toBe(true)
+      expect(prepared).toHaveLength(1)
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toMatchObject([
+        { id, payload: { text: "ordinary native input" } },
+      ])
+      expect((yield* fixture.queue.snapshot(fixture.scope)).items).toMatchObject([
+        { id: "collision", state: "uncertain" },
+      ])
+    }),
+  )
+
+  it.live("queue consent cannot clear native recovery claims or prepare delayed commands", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const database = yield* Database.Service
+      yield* database.db
+        .update(SessionTable)
+        .set({ time_suspended: 1234 })
+        .where(eq(SessionTable.id, fixture.session.id))
+        .run()
+        .pipe(Effect.orDie)
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "recovery",
+        payload: { kind: "shell", agent: Agent.ID.make("build"), model: ref, command: "must stay pending" },
+      })
+      for (const operation of [fixture.queue.resume(fixture.scope), fixture.queue.flush(fixture.scope)]) {
+        expect(yield* operation.pipe(Effect.flip)).toMatchObject({
+          code: "conflict",
+          message: expect.stringContaining("recovery"),
+        })
+      }
+      const snapshot = yield* fixture.queue.snapshot(fixture.scope)
+      expect(snapshot.blocked).toBe(true)
+      expect(
+        yield* fixture.queue
+          .update(fixture.scope, { revision: snapshot.revision, mutation: { action: "pause", paused: false } })
+          .pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict" })
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "delayed-recovery-command",
+          payload: {
+            kind: "command",
+            agent: Agent.ID.make("build"),
+            model: ref,
+            command: "review",
+            arguments: "deferred",
+          },
+        },
+        { wake: false },
+      )
+      expect(
+        yield* fixture.queue
+          .update(fixture.scope, {
+            revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+            mutation: { action: "convert", id: "delayed-recovery-command", delivery: "steer" },
+          })
+          .pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict", message: expect.stringContaining("recovery") })
+      expect(
+        yield* database.db
+          .select({ suspended: SessionTable.time_suspended })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, fixture.session.id))
+          .get()
+          .pipe(Effect.orDie),
+      ).toEqual({ suspended: 1234 })
+      expect((yield* ShellFixture).commands).toEqual([])
+      expect(yield* (yield* TestLLM.Test).requests()).toEqual([])
+    }),
+  )
+
+  it.live("historical delivered intent survives an explicit operator retry with a new attempt identity", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "historical",
+          delivery: "steer",
+          payload: {
+            kind: "prompt",
+            agent: Agent.ID.make("reviewer"),
+            model: { ...ref, id: Model.ID.make("historical-choice") },
+            text: "historical choices",
+            system: "historical system",
+          },
+        },
+        { wake: false },
+      )
+      const database = yield* Database.Service
+      const store = SessionQueueStore.make(database.db)
+      const row = yield* store.read(fixture.scope, "historical")
+      if (!row.message_id || !row.prepared) return yield* Effect.die("Missing prepared native association")
+      const fence = { owner: "controlled-unverifiable-owner", intent: "controlled-intent" }
+      yield* store.claim(fixture.scope, { ...fence, delivery: "steer", id: row.id })
+      const bus = yield* Bus.Service
+      yield* database.db
+        .transaction(() =>
+          bus.publish(SessionEvent.InboxDelivered, { sessionID: fixture.session.id, inboxID: row.message_id! }).pipe(
+            Effect.andThen(
+              store.deliver(fixture.scope, {
+                ...fence,
+                id: row.id,
+                messageID: row.message_id!,
+                prepared: row.prepared!,
+                effect: true,
+              }),
+            ),
+          ),
+        )
+        .pipe(Effect.orDie)
+      yield* store.settle(fixture.session.id, { ...fence, failed: true })
+      yield* fixture.queue.update(
+        fixture.scope,
+        {
+          revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+          mutation: {
+            action: "reconcile",
+            id: row.id,
+            decision: "retry",
+            reason: "Disposable fixture operator accepts duplicate effects",
+            acknowledgePossibleDuplicateEffects: true,
+          },
+        },
+        { wake: false },
+      )
+      const instances = yield* Instance.Service
+      const selected = yield* SessionContext.Service.use((context) => context.select(fixture.session.id)).pipe(
+        instances.provide(fixture.session),
+      )
+      expect(selected.intent).toMatchObject({
+        agent: "reviewer",
+        model: { id: "historical-choice" },
+        system: "historical system",
+      })
+      expect(SessionQueueRuntime.messageID(fixture.session.id, row.id, 1)).not.toBe(row.message_id)
+      yield* fixture.sessions.resume(fixture.session.id)
+      expect((yield* (yield* TestLLM.Test).requests()).map((request) => String(request.model.id))).toEqual([
+        "historical-choice",
+      ])
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+        blocked: true,
+        items: [{ id: row.id, state: "pending" }],
+      })
+    }),
+  )
+
+  for (const reason of ["content-filter", "unknown"] as const)
+    it.live(`${reason} completion does not drain queued backlog or an older steering doorbell`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const client = yield* TestLLM.Test
+        const instances = yield* Instance.Service
+        yield* Effect.gen(function* () {
+          const hooks = yield* PluginHooks.Service
+          yield* hooks.register("session", "retry", (event) =>
+            Effect.sync(() => {
+              event.decision = { retry: false }
+            }),
+          )
+        }).pipe(instances.provide(fixture.session))
+        yield* client.push(TestLLM.complete({ reason: { normalized: reason } }))
+        const gate = yield* client.gate()
+        yield* fixture.queue.submit(fixture.scope, {
+          id: "failing",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "failing request" },
+        })
+        yield* gate.started
+        yield* fixture.queue.submit(fixture.scope, {
+          id: "held-steer",
+          delivery: "steer",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "not after failure" },
+        })
+        yield* fixture.queue.submit(fixture.scope, {
+          id: "held-shell",
+          payload: { kind: "shell", agent: Agent.ID.make("build"), model: ref, command: "not after failure" },
+        })
+        yield* gate.release
+        yield* fixture.sessions.wait(fixture.session.id)
+        expect(yield* client.requests()).toHaveLength(1)
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+          blocked: true,
+          items: expect.arrayContaining([
+            {
+              id: "held-steer",
+              sessionID: fixture.session.id,
+              payload: expect.anything(),
+              delivery: "steer",
+              state: "pending",
+              position: expect.any(Number),
+              created: expect.any(Number),
+              messageID: expect.any(String),
+            },
+          ]),
+        })
+        expect((yield* ShellFixture).commands).toEqual([])
+      }),
+    )
+
+  it.live("a gated Session does not prevent another Session's queue from completing", () =>
+    Effect.gen(function* () {
+      const first = yield* setup
+      const second = yield* setup
+      const client = yield* TestLLM.Test
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const instances = yield* Instance.Service
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "prompt", () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+      }).pipe(instances.provide(first.session))
+      yield* first.queue.submit(first.scope, {
+        id: "independent-first",
+        payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "gated first" },
+      })
+      yield* Deferred.await(entered)
+      yield* second.queue.submit(second.scope, {
+        id: "independent-second",
+        payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "second completes" },
+      })
+      yield* second.sessions.wait(second.session.id)
+      expect((yield* second.queue.snapshot(second.scope)).items).toEqual([])
+      expect(yield* client.requests()).toHaveLength(1)
+      expect((yield* first.queue.snapshot(first.scope)).items).toMatchObject([
+        { id: "independent-first", state: "claimed" },
+      ])
+      yield* Deferred.succeed(release, undefined)
+      yield* first.sessions.wait(first.session.id)
+    }),
+  )
+
+  it.live("visible conversion is native pending input; cycles prepare once and rollback removes all facts", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const instances = yield* Instance.Service
+      const prepared: string[] = []
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "prompt", (event) =>
+          Effect.sync(() => {
+            if (event.messageID) prepared.push(event.messageID)
+          }),
+        )
+      }).pipe(instances.provide(fixture.session))
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "visible",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "visible pending" },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.update(
+        fixture.scope,
+        { revision: 1, mutation: { action: "convert", id: "visible", delivery: "steer" } },
+        { wake: false },
+      )
+      const snapshot = yield* fixture.queue.snapshot(fixture.scope)
+      const inbox = yield* fixture.sessions.inbox(fixture.session.id)
+      expect(inbox).toHaveLength(1)
+      expect(String(inbox[0]?.id)).toBe(String(snapshot.items[0]?.messageID))
+      expect(prepared).toHaveLength(1)
+      yield* fixture.queue.update(
+        fixture.scope,
+        { revision: snapshot.revision, mutation: { action: "convert", id: "visible", delivery: "queue" } },
+        { wake: false },
+      )
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual([])
+      const queued = yield* fixture.queue.snapshot(fixture.scope)
+      const database = yield* Database.Service
+      yield* database.db
+        .transaction(() =>
+          fixture.queue
+            .update(
+              fixture.scope,
+              { revision: queued.revision, mutation: { action: "convert", id: "visible", delivery: "steer" } },
+              { wake: false },
+            )
+            .pipe(Effect.andThen(Effect.fail("rollback"))),
+        )
+        .pipe(Effect.ignore)
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toEqual(queued)
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual([])
+      yield* fixture.queue.update(
+        fixture.scope,
+        { revision: queued.revision, mutation: { action: "convert", id: "visible", delivery: "steer" } },
+        { wake: false },
+      )
+      expect(prepared).toHaveLength(1)
+      const visible = yield* fixture.queue.snapshot(fixture.scope)
+      yield* fixture.queue.update(
+        fixture.scope,
+        { revision: visible.revision, mutation: { action: "delete", id: "visible" } },
+        { wake: false },
+      )
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual([])
+    }),
+  )
+
+  it.live("claim precedes hooks and cancellation invalidates delayed preparation without replay", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const instances = yield* Instance.Service
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "prompt", () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+      }).pipe(instances.provide(fixture.session))
+      yield* fixture.queue.submit(
+        fixture.scope,
+        { id: "delayed", payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "delayed" } },
+        { wake: false },
+      )
+      const converting = yield* fixture.queue
+        .update(
+          fixture.scope,
+          { revision: 1, mutation: { action: "convert", id: "delayed", delivery: "steer" } },
+          { wake: false },
+        )
+        .pipe(Effect.forkChild)
+      yield* Deferred.await(entered)
+      expect((yield* fixture.queue.snapshot(fixture.scope)).items[0]?.state).toBe("claimed")
+      yield* fixture.sessions.interrupt(fixture.session.id)
+      yield* Deferred.succeed(release, undefined)
+      expect(Exit.isFailure(yield* Fiber.await(converting))).toBe(true)
+      const snapshot = yield* fixture.queue.snapshot(fixture.scope)
+      expect(snapshot.blocked).toBe(true)
+      expect(snapshot.items[0]?.state).toBe("uncertain")
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toEqual([])
+    }),
+  )
+
+  it.live("captured agent, model, system, attachments and tool mask reach the real native step", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const instances = yield* Instance.Service
+      const calls: string[] = []
+      yield* Effect.gen(function* () {
+        const tools = yield* Tool.Service
+        yield* tools.transform((editor) => {
+          for (const name of ["chosen", "disabled"])
+            editor.add({
+              name,
+              description: name,
+              options: { codemode: false, permission: "fixture-tool-permission" },
+              input: Schema.Struct({}),
+              execute: () =>
+                Effect.sync(() => {
+                  calls.push(name)
+                  return { content: [{ type: "text" as const, text: "tool result" }] }
+                }),
+            })
+        })
+      }).pipe(instances.provide(fixture.session))
+      yield* client.push(TestLLM.toolCall("selected-tool", "chosen", {}), TestLLM.text("finished", "finished"))
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "choices",
+        payload: {
+          kind: "prompt",
+          agent: Agent.ID.make("reviewer"),
+          model: { ...ref, id: Model.ID.make("captured-choice") },
+          text: "",
+          system: "captured system instructions",
+          tools: { disabled: false },
+          files: [{ uri: "data:text/plain;base64,ZmlsZSBvbmx5", name: "note.txt" }],
+        },
+      })
+      yield* fixture.sessions.wait(fixture.session.id)
+      const requests = yield* client.requests()
+      expect(requests).toHaveLength(2)
+      expect(String(requests[0]?.model.id)).toBe("captured-choice")
+      expect(String(requests[0]?.model.provider)).toBe(String(providerID))
+      const request = requests[0]
+      if (!request) return yield* Effect.die("No captured native request")
+      expect((yield* compileRequest(request)).body).toMatchObject({ temperature: 0.1 })
+      expect(requests[0]?.system.some((part) => part.text.includes("Reviewer captured agent instructions"))).toBe(true)
+      expect(requests[0]?.system.some((part) => part.text.includes("captured system instructions"))).toBe(true)
+      expect(requests[0]?.tools.map((tool) => tool.name)).toContain("chosen")
+      expect(requests[0]?.tools.map((tool) => tool.name)).not.toContain("disabled")
+      expect(calls).toEqual(["chosen"])
+      expect(
+        (yield* fixture.sessions.context(fixture.session.id)).filter((message) => message.type === "user"),
+      ).toMatchObject([{ text: "", files: [{ name: "note.txt" }] }])
+      expect(yield* fixture.sessions.get(fixture.session.id)).toMatchObject({ agent: "build", model: ref })
+      expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+    }),
+  )
+
+  it.live("command-defined agent/model precedence executes through native command preparation", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "agent-command",
+          payload: {
+            kind: "command",
+            agent: Agent.ID.make("build"),
+            model: ref,
+            command: "review",
+            arguments: "the queue",
+          },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "model-command",
+          payload: {
+            kind: "command",
+            agent: Agent.ID.make("build"),
+            model: ref,
+            command: "override",
+            arguments: "the model",
+          },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(yield* Effect.forEach(yield* client.requests(), compileRequest)).toMatchObject([
+        { body: { model: "agent-model", temperature: 0.9 } },
+        { body: { model: "command-model", temperature: 0.5 } },
+      ])
+      expect(
+        (yield* fixture.sessions.context(fixture.session.id))
+          .filter((message) => message.type === "user")
+          .map((message) => message.text),
+      ).toEqual(["Review the queue", "Override the model"])
+      expect(yield* fixture.sessions.get(fixture.session.id)).toMatchObject({ agent: "build", model: ref })
+    }),
+  )
+
+  it.live("subtask commands run native child jobs with child selections without switching the parent", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const gate = yield* client.gate()
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "child",
+        payload: { kind: "command", agent: Agent.ID.make("build"), model: ref, command: "task", arguments: "inspect" },
+      })
+      yield* gate.started
+      const children = (yield* fixture.sessions.list({ parentID: fixture.session.id })).data
+      expect(children).toHaveLength(1)
+      const child = children[0]
+      if (!child) return yield* Effect.die("Missing queued command child")
+      expect(child).toMatchObject({ agent: "worker", model: { id: "child-model" } })
+      expect(String((yield* client.requests())[0]?.model.id)).toBe("child-model")
+      expect(yield* fixture.sessions.get(fixture.session.id)).toMatchObject({ agent: "build", model: ref })
+      yield* gate.release
+      yield* fixture.sessions.wait(child.id)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({ blocked: false, items: [] })
+    }),
+  )
+
+  it.live("finite flush coalesces and drains captured IDs ahead of later front inserts without changing flags", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      yield* fixture.queue.update(fixture.scope, { revision: 0, mutation: { action: "pause", paused: true } })
+      for (const id of ["first", "second"])
+        yield* fixture.queue.submit(
+          fixture.scope,
+          { id, payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: id } },
+          { wake: false },
+        )
+      const gate = yield* client.gate()
+      yield* Effect.all([fixture.queue.flush(fixture.scope), fixture.queue.flush(fixture.scope)], {
+        concurrency: "unbounded",
+      })
+      yield* gate.started
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "front",
+          front: true,
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "later front" },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.flush(fixture.scope)
+      yield* gate.release
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(
+        (yield* fixture.sessions.context(fixture.session.id))
+          .filter((message) => message.type === "user")
+          .map((message) => message.text),
+      ).toEqual(["first", "second"])
+      const snapshot = yield* fixture.queue.snapshot(fixture.scope)
+      expect(snapshot.paused).toBe(true)
+      expect(snapshot.blocked).toBe(false)
+      expect(snapshot.items.map((item) => item.id)).toEqual(["front"])
+      expect(yield* client.requests()).toHaveLength(2)
+    }),
+  )
+
+  it.live("steering waits for the in-flight step and pause does not hold an attached file-only steer", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const gate = yield* client.gate()
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "running",
+        payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "running" },
+      })
+      yield* gate.started
+      const before = yield* fixture.queue.snapshot(fixture.scope)
+      yield* fixture.queue.update(fixture.scope, {
+        revision: before.revision,
+        mutation: { action: "pause", paused: true },
+      })
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "steer",
+        delivery: "steer",
+        payload: {
+          kind: "prompt",
+          agent: Agent.ID.make("build"),
+          model: ref,
+          text: "",
+          files: [{ uri: "data:text/plain;base64,c3RlZXI=", name: "steer.txt" }],
+        },
+      })
+      expect(yield* client.requests()).toHaveLength(1)
+      expect(yield* fixture.sessions.inbox(fixture.session.id)).toHaveLength(1)
+      yield* gate.release
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(yield* client.requests()).toHaveLength(2)
+      expect(
+        (yield* fixture.sessions.context(fixture.session.id)).filter((message) => message.type === "user"),
+      ).toMatchObject([{ text: "running" }, { text: "", files: [{ name: "steer.txt" }] }])
+      expect((yield* fixture.queue.snapshot(fixture.scope)).paused).toBe(true)
+    }),
+  )
+
+  it.live("successful structured terminal output still drains the next queued prompt", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      yield* client.push(
+        TestLLM.toolCall("structured", "StructuredOutput", { ok: true }),
+        TestLLM.text("next complete", "next"),
+      )
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "structured",
+          payload: {
+            kind: "prompt",
+            agent: Agent.ID.make("build"),
+            model: ref,
+            text: "structured",
+            format: {
+              type: "json_schema",
+              schema: {
+                type: "object",
+                properties: { ok: { type: "boolean" } },
+                required: ["ok"],
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "after-structured",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "after structured" },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(yield* client.requests()).toHaveLength(2)
+      const history = yield* fixture.sessions.context(fixture.session.id)
+      expect(history.filter((message) => message.type === "user").map((message) => message.text)).toEqual([
+        "structured",
+        "after structured",
+      ])
+      expect(
+        history.flatMap((message) =>
+          message.type === "assistant" ? message.content.filter((part) => part.type === "tool") : [],
+        ),
+      ).toMatchObject([
+        { name: "StructuredOutput", state: { status: "completed", metadata: { structuredOutput: { ok: true } } } },
+      ])
+      expect((yield* fixture.queue.snapshot(fixture.scope)).blocked).toBe(false)
+    }),
+  )
+
+  for (const invalid of ["missing", "invalid"] as const)
+    it.live(`${invalid} structured output blocks backlog rather than reporting successful idle`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const client = yield* TestLLM.Test
+        yield* client.push(
+          invalid === "missing"
+            ? TestLLM.text("not structured", "missing")
+            : TestLLM.toolCall("invalid", "StructuredOutput", { ok: "wrong type" }),
+        )
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "invalid-format",
+            payload: {
+              kind: "prompt",
+              agent: Agent.ID.make("build"),
+              model: ref,
+              text: "format required",
+              format: {
+                type: "json_schema",
+                retryCount: 0,
+                schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+              },
+            },
+          },
+          { wake: false },
+        )
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "parked",
+            payload: { kind: "shell", agent: Agent.ID.make("build"), model: ref, command: "must not run" },
+          },
+          { wake: false },
+        )
+        yield* fixture.queue.resume(fixture.scope)
+        yield* fixture.sessions.wait(fixture.session.id)
+        expect(yield* client.requests()).toHaveLength(1)
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+          blocked: true,
+          items: [{ id: "parked", state: "pending" }],
+        })
+        expect((yield* ShellFixture).commands).toEqual([])
+      }),
+    )
+
+  it.live(
+    "shell receipt and native start precede external effects; interrupted dispatch is uncertain and never replayed",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const shells = yield* ShellFixture
+        const entered = yield* Deferred.make<void>()
+        shells.beforeSpawn = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+        yield* fixture.queue.submit(fixture.scope, {
+          id: "shell",
+          payload: { kind: "shell", agent: Agent.ID.make("build"), model: ref, command: "controlled shell" },
+        })
+        yield* Deferred.await(entered)
+        expect(shells.commands).toEqual([])
+        expect((yield* fixture.queue.snapshot(fixture.scope)).items).toMatchObject([
+          { id: "shell", state: "delivered", effect: "unconfirmed" },
+        ])
+        expect(
+          (yield* fixture.sessions.context(fixture.session.id)).filter((message) => message.type === "shell"),
+        ).toMatchObject([{ command: "controlled shell", status: "running" }])
+        yield* fixture.sessions.interrupt(fixture.session.id)
+        yield* fixture.sessions.wait(fixture.session.id)
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+          blocked: true,
+          items: [{ id: "shell", state: "delivered", effect: "uncertain" }],
+        })
+        yield* fixture.queue.resume(fixture.scope)
+        yield* fixture.sessions.wait(fixture.session.id)
+        expect(shells.commands).toEqual([])
+        expect((yield* fixture.queue.snapshot(fixture.scope)).items[0]?.effect).toBe("uncertain")
+      }),
+  )
+
+  it.live("cancelling an admitted captured compaction settles its native checkpoint and fences its receipt", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "history to compact", resume: false })
+      yield* fixture.sessions.resume(fixture.session.id)
+      yield* client.push(TestLLM.text(compactionSummary, "queued-summary"))
+      const gate = yield* client.gate()
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "compact-cancelled",
+        payload: { kind: "compact", agent: Agent.ID.make("build"), model: ref },
+      })
+      yield* gate.started
+      yield* fixture.sessions.interrupt(fixture.session.id)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(
+        (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).filter(
+          (message) => message.type === "compaction",
+        ),
+      ).toMatchObject([{ reason: "manual", status: "failed", error: { type: "aborted" } }])
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+        blocked: true,
+        items: [{ id: "compact-cancelled", state: "delivered", effect: "uncertain" }],
+      })
+    }),
+  )
+
+  it.live("shell and compact operations execute their native services rather than conversation text", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const instances = yield* Instance.Service
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) =>
+          editor.update(Agent.ID.make("compaction"), (agent) => {
+            agent.model = { ...ref, id: Model.ID.make("unrelated-compaction-default") }
+          }),
+        ),
+      ).pipe(instances.provide(fixture.session))
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "history to compact", resume: false })
+      yield* fixture.sessions.resume(fixture.session.id)
+      yield* client.push(
+        TestLLM.text("Shell notification acknowledged", "notification"),
+        TestLLM.text(
+          "## Objective\n- Preserve the history.\n\n## Requirements\n- Synthetic fixture only.\n\n## Decisions\n- Keep queue order.\n\n## Work State\n\n### Completed\n- First prompt.\n\n### Active\n- Queue operation.\n\n### Blocked\n- None.\n\n## Next Move\n- Continue.\n\n## Relevant Files\n- None.\n\n## Important Context\n- Disposable fixture.",
+          "summary",
+        ),
+      )
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "shell-complete",
+          payload: { kind: "shell", agent: Agent.ID.make("build"), model: ref, command: "synthetic success" },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "compact",
+          payload: {
+            kind: "compact",
+            agent: Agent.ID.make("build"),
+            model: { ...ref, id: Model.ID.make("captured-compaction") },
+          },
+        },
+        { wake: false },
+      )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect((yield* ShellFixture).commands).toEqual(["synthetic success"])
+      const transcript = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
+      expect(transcript.filter((message) => message.type === "shell")).toMatchObject([
+        { command: "synthetic success", status: "exited", exit: 0 },
+      ])
+      expect(transcript.filter((message) => message.type === "compaction")).toMatchObject([
+        { reason: "manual", status: "completed" },
+      ])
+      expect(yield* client.requests()).toHaveLength(3)
+      expect(String((yield* client.requests())[2]?.model.id)).toBe("captured-compaction")
+      expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+    }),
+  )
+})

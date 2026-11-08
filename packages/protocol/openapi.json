@@ -3505,9 +3505,19 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                }
+              }
+            }
           }
         },
-        "description": "Cancel an inbox item that has not yet been delivered. Unavailable items are a no-op.",
+        "description": "Cancel an inbox item that has not yet been delivered. Unavailable items are a no-op. Queue-owned items require experimental queue controls and return a conflict.",
         "summary": "Cancel inbox input"
       },
       "patch": {
@@ -10639,6 +10649,7 @@
                     "session.revert.staged",
                     "session.revert.cleared",
                     "session.revert.committed",
+                    "session.queue.changed",
                     "filesystem.changed",
                     "reference.updated",
                     "permission.asked",
@@ -10754,6 +10765,7 @@
                           "session.revert.staged",
                           "session.revert.cleared",
                           "session.revert.committed",
+                          "session.queue.changed",
                           "filesystem.changed",
                           "reference.updated",
                           "permission.asked",
@@ -15768,6 +15780,517 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/Workspace.DispatchInput"
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/api/experimental/queue": {
+      "get": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.queue.snapshot",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "projectID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Project.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/AbsolutePath"
+            },
+            "required": true
+          },
+          {
+            "name": "workspaceID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Workspace.ID"
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionQueue.Snapshot"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Queue events invalidate this authoritative snapshot; they never authorize execution.",
+        "summary": "Queue snapshot"
+      },
+      "post": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.queue.submit",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionQueue.Entry"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Queue events invalidate this authoritative snapshot; they never authorize execution.",
+        "summary": "Queue submit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "$ref": "#/components/schemas/SessionQueue.Scope"
+                  },
+                  "input": {
+                    "$ref": "#/components/schemas/SessionQueue.Submit"
+                  },
+                  "wake": {
+                    "type": "boolean"
+                  }
+                },
+                "required": ["scope", "input"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      },
+      "patch": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.queue.update",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionQueue.Snapshot"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Queue events invalidate this authoritative snapshot; they never authorize execution.",
+        "summary": "Queue update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "$ref": "#/components/schemas/SessionQueue.Scope"
+                  },
+                  "input": {
+                    "$ref": "#/components/schemas/SessionQueue.Update"
+                  }
+                },
+                "required": ["scope", "input"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/api/experimental/queue/resume": {
+      "post": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.queue.resume",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionQueue.Snapshot"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Queue events invalidate this authoritative snapshot; they never authorize execution.",
+        "summary": "Queue resume",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "$ref": "#/components/schemas/SessionQueue.Scope"
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": ["scope", "revision"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/api/experimental/queue/flush": {
+      "post": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.queue.flush",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionQueue.Snapshot"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Queue events invalidate this authoritative snapshot; they never authorize execution.",
+        "summary": "Queue flush",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "$ref": "#/components/schemas/SessionQueue.Scope"
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": ["scope", "revision"],
+                "additionalProperties": false
               }
             }
           },
@@ -27950,6 +28473,458 @@
         "required": ["_tag", "sessionID", "message"],
         "additionalProperties": false
       },
+      "SessionQueue.Delivery": {
+        "type": "string",
+        "enum": ["queue", "steer"]
+      },
+      "SessionQueue.Entry": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/SessionQueue.Payload"
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/SessionQueue.Delivery"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SessionQueue.State"
+          },
+          "position": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "messageID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "effect": {
+            "type": "string",
+            "enum": ["unconfirmed", "completed", "uncertain"]
+          }
+        },
+        "required": ["id", "sessionID", "payload", "delivery", "state", "position", "created"],
+        "additionalProperties": false
+      },
+      "SessionQueue.Format": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": ["text"]
+              }
+            },
+            "required": ["type"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": ["json_schema"]
+              },
+              "schema": {
+                "type": "object"
+              },
+              "retryCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": ["type", "schema"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "SessionQueue.Mutation": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["pause"]
+              },
+              "paused": {
+                "type": "boolean"
+              }
+            },
+            "required": ["action", "paused"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["unblock"]
+              }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["clear"]
+              }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["delete"]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": ["action", "id"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["convert"]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "delivery": {
+                "$ref": "#/components/schemas/SessionQueue.Delivery"
+              }
+            },
+            "required": ["action", "id", "delivery"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["reorder"]
+              },
+              "delivery": {
+                "$ref": "#/components/schemas/SessionQueue.Delivery"
+              },
+              "ids": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "required": ["action", "delivery", "ids"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["reconcile"]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "decision": {
+                "type": "string",
+                "enum": ["retry", "discard"]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              },
+              "acknowledgePossibleDuplicateEffects": {
+                "type": "boolean",
+                "enum": [true]
+              }
+            },
+            "required": ["action", "id", "decision", "reason", "acknowledgePossibleDuplicateEffects"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "SessionQueue.Payload": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["prompt"]
+              },
+              "agent": {
+                "$ref": "#/components/schemas/Agent.ID"
+              },
+              "model": {
+                "$ref": "#/components/schemas/Model.Ref"
+              },
+              "text": {
+                "type": "string"
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PromptInput.FileAttachment"
+                }
+              },
+              "agents": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Prompt.AgentAttachment"
+                }
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PromptInput.SkillAttachment"
+                }
+              },
+              "subtasks": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SessionQueue.Subtask"
+                }
+              },
+              "system": {
+                "type": "string"
+              },
+              "format": {
+                "$ref": "#/components/schemas/SessionQueue.Format"
+              },
+              "tools": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "required": ["kind", "agent", "model", "text"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["command"]
+              },
+              "agent": {
+                "$ref": "#/components/schemas/Agent.ID"
+              },
+              "model": {
+                "$ref": "#/components/schemas/Model.Ref"
+              },
+              "command": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "string"
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PromptInput.FileAttachment"
+                }
+              }
+            },
+            "required": ["kind", "agent", "model", "command", "arguments"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["shell"]
+              },
+              "agent": {
+                "$ref": "#/components/schemas/Agent.ID"
+              },
+              "model": {
+                "$ref": "#/components/schemas/Model.Ref"
+              },
+              "command": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "agent", "model", "command"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["compact"]
+              },
+              "agent": {
+                "$ref": "#/components/schemas/Agent.ID"
+              },
+              "model": {
+                "$ref": "#/components/schemas/Model.Ref"
+              }
+            },
+            "required": ["kind", "agent", "model"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "SessionQueue.Scope": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "directory": {
+            "$ref": "#/components/schemas/AbsolutePath"
+          },
+          "workspaceID": {
+            "$ref": "#/components/schemas/Workspace.ID"
+          }
+        },
+        "required": ["sessionID", "projectID", "directory"],
+        "additionalProperties": false
+      },
+      "SessionQueue.Snapshot": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "blocked": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionQueue.Entry"
+            }
+          },
+          "legacyImport": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["completed", "partial", "invalid"]
+              },
+              "diagnostics": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": ["status", "diagnostics"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["sessionID", "revision", "paused", "blocked", "items"],
+        "additionalProperties": false
+      },
+      "SessionQueue.State": {
+        "type": "string",
+        "enum": ["pending", "claimed", "uncertain", "delivered", "deleted"]
+      },
+      "SessionQueue.Submit": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "payload": {
+            "$ref": "#/components/schemas/SessionQueue.Payload"
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/SessionQueue.Delivery"
+          },
+          "front": {
+            "type": "boolean"
+          }
+        },
+        "required": ["id", "payload"],
+        "additionalProperties": false
+      },
+      "SessionQueue.Subtask": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/Agent.ID"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "model": {
+            "$ref": "#/components/schemas/Model.Ref"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PromptInput.FileAttachment"
+            }
+          }
+        },
+        "required": ["agent", "prompt", "description"],
+        "additionalProperties": false
+      },
+      "SessionQueue.Update": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "mutation": {
+            "$ref": "#/components/schemas/SessionQueue.Mutation"
+          }
+        },
+        "required": ["revision", "mutation"],
+        "additionalProperties": false
+      },
       "SessionStats.Activity": {
         "type": "object",
         "properties": {
@@ -29535,6 +30510,9 @@
           },
           {
             "$ref": "#/components/schemas/session.revert.committed"
+          },
+          {
+            "$ref": "#/components/schemas/session.queue.changed"
           },
           {
             "$ref": "#/components/schemas/filesystem.changed"
@@ -32971,6 +33949,44 @@
           }
         },
         "required": ["id", "created", "type", "durable", "data"],
+        "additionalProperties": false
+      },
+      "session.queue.changed": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.queue.changed"]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": ["sessionID", "revision"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "created", "type", "data"],
         "additionalProperties": false
       },
       "session.reasoning.delta": {

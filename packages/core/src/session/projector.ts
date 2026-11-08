@@ -1,7 +1,7 @@
 export * as SessionProjector from "./projector.js"
 
 import { castDraft, produce, type WritableDraft } from "immer"
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm"
 import { DateTime, Effect, Layer, Option, Schema, Stream } from "effect"
 import path from "path"
 import { Config } from "../config.js"
@@ -15,6 +15,7 @@ import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
 import { SessionInbox } from "./inbox.js"
+import { SessionQueueEntryTable } from "./queue.sql.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable, type SessionPartData } from "./sql.js"
@@ -1180,6 +1181,18 @@ const layer = Layer.effectDiscard(
             and(
               eq(SessionInboxTable.session_id, event.data.sessionID),
               gte(SessionInboxTable.enqueued_seq, boundary.seq),
+              // Compatibility receipts own captured input independently of the reverted transcript.
+              notExists(
+                db
+                  .select({ id: SessionQueueEntryTable.id })
+                  .from(SessionQueueEntryTable)
+                  .where(
+                    and(
+                      eq(SessionQueueEntryTable.session_id, event.data.sessionID),
+                      eq(SessionQueueEntryTable.message_id, SessionInboxTable.id),
+                    ),
+                  ),
+              ),
             ),
           )
           .run()

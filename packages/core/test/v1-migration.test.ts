@@ -9,6 +9,7 @@ import { SessionBlob } from "@opencode/core/session/blob"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionTable } from "@opencode/core/session/sql"
+import { SessionQueueMigration } from "@opencode/core/session/queue-migration"
 import { Project } from "@opencode/core/project"
 import { Agent } from "@opencode/schema/agent"
 import { ProjectTable } from "@opencode/core/project/sql"
@@ -1053,6 +1054,102 @@ describe("V1Migration database workflow", () => {
         )
       }),
     )
+
+  test("F006 copied legacy fixture verifies placeholder identities before native transformation and retains forensic rows/source bytes", async () => {
+    await using directory = await tmpdir("f006-v1-copy-")
+    const project = path.join(directory.path, "project")
+    await fs.mkdir(project)
+    await initRepo(project)
+    const source = JSON.stringify({
+      version: 1,
+      projectID: "global",
+      sessions: {
+        ses_test: {
+          stopped: false,
+          items: [
+            {
+              kind: "prompt",
+              body: "Retained backlog",
+              info: { agent: "build", model: { providerID: "provider", modelID: "model" } },
+              parts: [{ type: "text", text: "Retained backlog" }],
+            },
+          ],
+          hidden: ["msg_placeholder", "msg_zero", "msg_mixed_text", "msg_mixed_file", "msg_real", "msg_missing"],
+        },
+      },
+    })
+    const filename = SessionQueueMigration.storagePath(directory.path, "global")
+    await Bun.write(filename, source)
+    await database(
+      Effect.gen(function* () {
+        const db = (yield* Database.Service).db
+        yield* db.run(
+          sql`INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated) VALUES('ses_test','global','fixture',${project},'Fixture','1',1,2)`,
+        )
+        for (const message of [
+          user("msg_placeholder"),
+          user("msg_zero"),
+          user("msg_mixed_text"),
+          user("msg_mixed_file"),
+          user("msg_real"),
+        ]) {
+          yield* db.run(
+            sql`INSERT INTO message VALUES(${message.id},${message.session_id},${message.time_created},${message.time_updated},${message.data})`,
+          )
+        }
+        for (const input of [
+          part("prt_hidden", "msg_placeholder", { type: "text", text: "", synthetic: true, ignored: true }),
+          part("prt_mixed_text_sentinel", "msg_mixed_text", { type: "text", text: "", synthetic: true, ignored: true }),
+          part("prt_mixed_text", "msg_mixed_text", { type: "text", text: "Preserved mixed text" }),
+          part("prt_mixed_file_sentinel", "msg_mixed_file", { type: "text", text: "", synthetic: true, ignored: true }),
+          part("prt_mixed_file", "msg_mixed_file", {
+            type: "file",
+            url: "data:text/plain;base64,SGVsbG8=",
+            mime: "text/plain",
+            filename: "kept.txt",
+          }),
+          part("prt_real", "msg_real", { type: "text", text: "[Queued message] ordinary user text" }),
+        ]) {
+          yield* db.run(
+            sql`INSERT INTO part VALUES(${input.id},${input.message_id},${input.session_id},${input.time_created},${input.time_updated},${input.data})`,
+          )
+        }
+        const originalMessages = yield* db.all(sql`SELECT * FROM message ORDER BY id`)
+        const originalParts = yield* db.all(sql`SELECT * FROM part ORDER BY id`)
+        expect(yield* V1Migration.run()).toEqual({ status: "completed" })
+        expect(
+          yield* db.get(sql`SELECT project_id <> 'global' AS adopted FROM session_v2 WHERE id='ses_test'`),
+        ).toEqual({
+          adopted: 1,
+        })
+        expect(yield* db.get(sql`SELECT status FROM session_queue_legacy_import WHERE session_id='ses_test'`)).toEqual({
+          status: "partial",
+        })
+        expect(yield* db.all(sql`SELECT id FROM session_message WHERE type='user' ORDER BY id`)).toEqual([
+          { id: "msg_mixed_file" },
+          { id: "msg_mixed_text" },
+          { id: "msg_real" },
+        ])
+        expect(yield* db.all(sql`SELECT * FROM message ORDER BY id`)).toEqual(originalMessages)
+        expect(yield* db.all(sql`SELECT * FROM part ORDER BY id`)).toEqual(originalParts)
+        expect(
+          yield* db.get(sql`SELECT json_extract(data,'$.text') AS text FROM session_message WHERE id='msg_mixed_text'`),
+        ).toEqual({ text: "Preserved mixed text" })
+        expect(
+          yield* db.get(
+            sql`SELECT json_extract(data,'$.files[0].name') AS name FROM session_message WHERE id='msg_mixed_file'`,
+          ),
+        ).toEqual({ name: "kept.txt" })
+        expect(yield* db.get(sql`SELECT blocked FROM session_queue_control WHERE session_id='ses_test'`)).toEqual({
+          blocked: 1,
+        })
+        expect(
+          yield* db.all(sql`SELECT state, json_extract(payload,'$.text') AS text FROM session_queue_entry`),
+        ).toEqual([{ state: "pending", text: "Retained backlog" }])
+      }).pipe(Effect.provideService(Global.Service, Global.make({ data: directory.path }))),
+    )
+    expect(await Bun.file(filename).text()).toBe(source)
+  })
 
   test("reports required and completed status and completes an empty database idempotently", async () => {
     await database(

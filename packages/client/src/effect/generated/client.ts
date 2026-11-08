@@ -318,6 +318,16 @@ import type {
   ExperimentalProjectsUpdateOutput,
   ExperimentalWorkspaceDispatchInput,
   ExperimentalWorkspaceDispatchOutput,
+  ExperimentalQueueSnapshotInput,
+  ExperimentalQueueSnapshotOutput,
+  ExperimentalQueueSubmitInput,
+  ExperimentalQueueSubmitOutput,
+  ExperimentalQueueUpdateInput,
+  ExperimentalQueueUpdateOutput,
+  ExperimentalQueueResumeInput,
+  ExperimentalQueueResumeOutput,
+  ExperimentalQueueFlushInput,
+  ExperimentalQueueFlushOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2039,6 +2049,58 @@ const EndpointExperimentalWorkspaceDispatch =
       ),
     )
 
+const EndpointExperimentalQueueSnapshot =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalQueueSnapshotInput) =>
+    preserveEffect<ExperimentalQueueSnapshotOutput>()(
+      raw["queue.snapshot"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalQueueSubmit =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalQueueSubmitInput) =>
+    preserveEffect<ExperimentalQueueSubmitOutput>()(
+      raw["queue.submit"]({ payload: { scope: input["scope"], input: input["input"], wake: input["wake"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalQueueUpdate =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalQueueUpdateInput) =>
+    preserveEffect<ExperimentalQueueUpdateOutput>()(
+      raw["queue.update"]({ payload: { scope: input["scope"], input: input["input"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalQueueResume =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalQueueResumeInput) =>
+    preserveEffect<ExperimentalQueueResumeOutput>()(
+      raw["queue.resume"]({ payload: { scope: input["scope"], revision: input["revision"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalQueueFlush =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalQueueFlushInput) =>
+    preserveEffect<ExperimentalQueueFlushOutput>()(
+      raw["queue.flush"]({ payload: { scope: input["scope"], revision: input["revision"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
   persistentPty: {
     read: EndpointExperimentalPersistentPtyRead(raw),
@@ -2104,6 +2166,13 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
   },
   projects: { list: EndpointExperimentalProjectsList(raw), update: EndpointExperimentalProjectsUpdate(raw) },
   workspace: { dispatch: EndpointExperimentalWorkspaceDispatch(raw) },
+  queue: {
+    snapshot: EndpointExperimentalQueueSnapshot(raw),
+    submit: EndpointExperimentalQueueSubmit(raw),
+    update: EndpointExperimentalQueueUpdate(raw),
+    resume: EndpointExperimentalQueueResume(raw),
+    flush: EndpointExperimentalQueueFlush(raw),
+  },
 })
 
 const EndpointShellList = (raw: RawClient["server.shell"]) => (input?: ShellListInput) =>

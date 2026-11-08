@@ -1,4 +1,5 @@
 import { expect } from "bun:test"
+import path from "node:path"
 import { Cause, Deferred, Effect, Exit, Fiber, References, Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
@@ -9,7 +10,7 @@ import { tmpdirScoped } from "./fixture/tmpdir"
 const it = testEffect(sqliteLayer({ filename: ":memory:", disableWAL: true }))
 
 for (const budget of [32, 2048]) {
-for (const kind of ["query", "reservation"] as const) {
+  for (const kind of ["query", "reservation"] as const) {
     it.live(`reuses SQLite after interrupted ${kind} acquisition at yield budget ${budget}`, () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient
@@ -20,9 +21,7 @@ for (const kind of ["query", "reservation"] as const) {
           const owner = yield* Effect.gen(function* () {
             // Successful exits such as Effect.void do not consume scheduler operations.
             for (let i = 0; i < padding; i++) yield* Effect.sync(() => undefined)
-            yield* kind === "query"
-              ? sql`SELECT 1`
-              : sql.reserve
+            yield* kind === "query" ? sql`SELECT 1` : sql.reserve
             yield* Effect.never
           }).pipe(
             Effect.scoped,

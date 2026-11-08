@@ -5,6 +5,8 @@ import { Database } from "./database.js"
 import { storedAbsolutePath } from "./path.js"
 import { BlobRefTable, SessionMessageTable, SessionTable } from "../session/sql.js"
 import { SessionBlob } from "../session/blob.js"
+import { SessionQueueMigration } from "../session/queue-migration.js"
+import { SessionQueueImportTable } from "../session/queue.sql.js"
 import { SessionStored } from "../session/stored.js"
 import { SessionV1 } from "@opencode/schema/session-v1"
 import { SessionMessage } from "../session/message.js"
@@ -662,6 +664,7 @@ export function run(
         ]),
       )
       const directories = new Map<string, { project: Project.Resolved; path: string } | undefined>()
+      const importQueue = SessionQueueMigration.make(db, global.data)
       let lookupTimedOut = false
       while (true) {
         const state = yield* readState(db)
@@ -671,13 +674,12 @@ export function run(
           project_id: string
           workspace_id: string | null
           directory: string
-          path: string | null
           time_updated: number
           imported: number
           parent_id: string | null
           bookmarked: number
         }>(sql`
-          SELECT id, project_id, workspace_id, directory, path, time_updated, parent_id,
+          SELECT id, project_id, workspace_id, directory, time_updated, parent_id,
             ${bookmarkColumn ? sql`bookmarked` : sql`0`} AS bookmarked,
             EXISTS (SELECT 1 FROM session_v2 WHERE session_v2.id = session.id) AS imported
           FROM session
@@ -751,7 +753,7 @@ export function run(
                     revert, permission, agent, model, time_created, time_updated, time_compacting, time_archived, bookmarked
                   )
                   SELECT
-                    id, ${owner?.project.id ?? projectID}, workspace_id, parent_id, slug, ${directory}, ${owner?.path ?? nextID.path}, title, version, share_url,
+                    id, ${projectID}, workspace_id, parent_id, slug, ${directory}, path, title, version, share_url,
                     summary_additions, summary_deletions, summary_files, summary_diffs, metadata, cost,
                     tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
                     revert, NULL, agent, model, time_created, time_updated, time_compacting, time_archived, ${bookmarkColumn ? sql`bookmarked` : sql`0`}
@@ -764,6 +766,18 @@ export function run(
                 .where(eq(SessionTable.id, SessionSchema.ID.make(nextID.id)))
                 .get()
               if (!next) return yield* Effect.die(new Error(`Failed to copy V1 session ${nextID.id}`))
+              // The legacy queue file is keyed by the V1 project, so import it before adopting the session.
+              yield* importQueue({
+                sessionID: next.id,
+                projectID: next.project_id,
+                directory: next.directory,
+                workspaceID: next.workspace_id ?? undefined,
+              }).pipe(Effect.orDie)
+              const nativeQueueImport = yield* tx
+                .select()
+                .from(SessionQueueImportTable)
+                .where(eq(SessionQueueImportTable.session_id, next.id))
+                .get()
               const sourceMessages = yield* tx.all<SourceMessage>(
                 sql`SELECT id, session_id, time_created, time_updated, data FROM message WHERE session_id = ${next.id}`,
               )
@@ -782,7 +796,7 @@ export function run(
                 session: next,
                 messages: sourceMessages,
                 parts: sourceParts,
-                hiddenMessageIDs: hidden.map((row) => row.id),
+                hiddenMessageIDs: [...hidden.map((row) => row.id), ...(nativeQueueImport?.hidden ?? [])],
                 durableMessages,
               })
               yield* Effect.forEach(transformed.warnings, (warning) =>
@@ -842,7 +856,11 @@ export function run(
               }
               yield* tx
                 .update(SessionTable)
-                .set({ ...transformed.session, time_updated: next.time_updated })
+                .set({
+                  ...transformed.session,
+                  ...(owner ? { project_id: owner.project.id, path: owner.path } : {}),
+                  time_updated: next.time_updated,
+                })
                 .where(eq(SessionTable.id, next.id))
                 .run()
               yield* tx

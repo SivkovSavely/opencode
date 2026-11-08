@@ -30,6 +30,7 @@ import { makeMediaGet } from "./media"
 import { makePush } from "./push"
 import { makeSpace } from "./space"
 import { type Outbound, runPtySocket } from "./pty-socket"
+import { makeQueue } from "./queue"
 
 export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experimental", (handlers) =>
   Effect.gen(function* () {
@@ -49,8 +50,14 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const transcript = yield* TranscriptSearch.make
     const projectList = yield* ProjectList.Service
     const workspaceDispatch = yield* makeWorkspaceDispatch
+    const queue = yield* makeQueue
 
     return handlers
+      .handle("queue.snapshot", (ctx) => queue.snapshot(ctx.query))
+      .handle("queue.submit", (ctx) => queue.submit(ctx.payload.scope, ctx.payload.input, ctx.payload.wake))
+      .handle("queue.update", (ctx) => queue.update(ctx.payload.scope, ctx.payload.input))
+      .handle("queue.resume", (ctx) => queue.control(ctx.payload.scope, ctx.payload.revision, "resume"))
+      .handle("queue.flush", (ctx) => queue.control(ctx.payload.scope, ctx.payload.revision, "flush"))
       .handle("workspace.dispatch", (ctx) => workspaceDispatch(ctx.params.workspaceID, ctx.payload))
       .handle("projects.list", () =>
         projectList.list().pipe(Effect.mapError((error) => new ServiceUnavailableError({ message: error.message }))),

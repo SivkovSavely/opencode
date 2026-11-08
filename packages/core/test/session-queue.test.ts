@@ -1,0 +1,381 @@
+import { describe, expect } from "bun:test"
+import { Effect, Exit } from "effect"
+import path from "node:path"
+import { eq } from "drizzle-orm"
+import { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
+import { Project } from "@opencode/schema/project"
+import { Provider } from "@opencode/schema/provider"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { SessionQueue } from "@opencode/schema/session-queue"
+import { Database } from "@opencode/core/database/database"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { ProjectTable } from "@opencode/core/project/sql"
+import { SessionSchema } from "@opencode/core/session/schema"
+import { SessionTable } from "@opencode/core/session/sql"
+import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionQueueProcess } from "@opencode/core/session/queue-process"
+import { SessionQueueDecisionTable, SessionQueueEntryTable } from "@opencode/core/session/queue.sql"
+import { testEffect } from "./lib/effect"
+import { tmpdirScoped } from "./fixture/tmpdir"
+
+const it = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node])))
+const scope = {
+  sessionID: SessionSchema.ID.make("ses_queue_test"),
+  projectID: Project.ID.global,
+  directory: "/queue-test",
+}
+const payload: SessionQueue.Payload = {
+  kind: "prompt",
+  text: "future input",
+  agent: Agent.ID.make("build"),
+  model: Model.Ref.make({ providerID: Provider.ID.make("fixture"), id: Model.ID.make("fixture") }),
+}
+const setup = Effect.gen(function* () {
+  const database = yield* Database.Service
+  yield* database.db
+    .insert(ProjectTable)
+    .values({ id: Project.ID.global, worktree: AbsolutePath.make("/queue-test"), sandboxes: [] })
+  yield* database.db.insert(SessionTable).values({
+    id: scope.sessionID,
+    project_id: scope.projectID,
+    directory: scope.directory,
+    slug: "queue-test",
+    version: "fixture",
+  })
+  return SessionQueueStore.make(database.db)
+})
+
+describe("strict experimental queue storage", () => {
+  it.effect(
+    "all operation envelopes, attachment-only input and canonical optional fields round-trip",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      const prompt = {
+        ...payload,
+        text: "",
+        files: [{ uri: "data:text/plain;base64,Zml4dHVyZQ==", name: "fixture.txt" }],
+        system: "stored system",
+        format: {
+          type: "json_schema" as const,
+          schema: { type: "object", properties: { result: { type: "string" } } },
+        },
+        tools: { read: true, shell: false },
+        subtasks: [{ agent: Agent.ID.make("explore"), prompt: "inspect", description: "fixture" }],
+      }
+      yield* queue.submit(scope, { id: "prompt", payload: prompt })
+      yield* queue.submit(scope, {
+        id: "prompt",
+        front: false,
+        delivery: "queue",
+        payload: { ...prompt, system: "stored system", tools: { shell: false, read: true } },
+      })
+      yield* queue.submit(scope, {
+        id: "command",
+        payload: {
+          kind: "command",
+          agent: payload.agent,
+          model: payload.model,
+          command: "fixture",
+          arguments: "  meaningful whitespace  ",
+          files: prompt.files,
+        },
+      })
+      yield* queue.submit(scope, {
+        id: "shell",
+        payload: { kind: "shell", agent: payload.agent, model: payload.model, command: "printf fixture" },
+      })
+      yield* queue.submit(scope, {
+        id: "compact",
+        payload: { kind: "compact", agent: payload.agent, model: payload.model },
+      })
+      const snapshot = yield* queue.snapshot(scope)
+      expect(snapshot.revision).toBe(4)
+      expect(snapshot.items.map((item) => item.payload.kind)).toEqual(["prompt", "command", "shell", "compact"])
+      expect(snapshot.items.find((item) => item.id === "prompt")?.payload).toEqual(prompt)
+      expect(snapshot.items.find((item) => item.id === "command")?.payload).toMatchObject({
+        arguments: "  meaningful whitespace  ",
+        files: prompt.files,
+      })
+      expect(
+        yield* queue
+          .submit(scope, {
+            id: "prompt",
+            payload: { ...prompt, model: { ...prompt.model, variant: Model.VariantID.make("default") } },
+          })
+          .pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict" })
+    }),
+  )
+
+  it.effect(
+    "global admission IDs reject another Session and only one same-revision mutation wins",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      yield* queue.submit(scope, { id: "shared-id", payload })
+      const database = yield* Database.Service
+      const other = { ...scope, sessionID: SessionSchema.ID.make("ses_other_queue") }
+      yield* database.db.insert(SessionTable).values({
+        id: other.sessionID,
+        project_id: other.projectID,
+        directory: other.directory,
+        slug: "other",
+        version: "fixture",
+      })
+      expect(yield* queue.submit(other, { id: "shared-id", payload }).pipe(Effect.flip)).toMatchObject({
+        code: "conflict",
+      })
+      const mutations = yield* Effect.all(
+        [
+          queue.update(scope, { revision: 1, mutation: { action: "pause", paused: true } }).pipe(Effect.exit),
+          queue.update(scope, { revision: 1, mutation: { action: "delete", id: "shared-id" } }).pipe(Effect.exit),
+        ],
+        { concurrency: "unbounded" },
+      )
+      expect(mutations.filter(Exit.isSuccess)).toHaveLength(1)
+      expect(mutations.filter(Exit.isFailure)).toHaveLength(1)
+      expect((yield* queue.snapshot(scope)).revision).toBe(2)
+    }),
+  )
+
+  it.effect(
+    "exact concurrent retries and terminal tombstones retain immutable admission identity",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      const request = { id: "retry", payload }
+      const admissions = yield* Effect.all(
+        Array.from({ length: 12 }, () => queue.submit(scope, request)),
+        {
+          concurrency: "unbounded",
+        },
+      )
+      expect(admissions.every((item) => item.id === "retry")).toBe(true)
+      yield* queue.submit(scope, { id: "retry", payload: { ...payload, system: undefined }, front: false })
+      expect((yield* queue.snapshot(scope)).revision).toBe(1)
+      yield* queue.update(scope, { revision: 1, mutation: { action: "delete", id: "retry" } })
+      expect((yield* queue.submit(scope, { ...request, front: false })).state).toBe("deleted")
+      expect((yield* queue.snapshot(scope)).revision).toBe(2)
+      expect(yield* queue.submit(scope, { ...request, front: true }).pipe(Effect.flip)).toMatchObject({
+        code: "conflict",
+      })
+      expect(
+        yield* queue.submit(scope, { ...request, payload: { ...payload, text: "different" } }).pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict" })
+    }),
+  )
+
+  it.effect(
+    "group ordering, complete reorder, revision CAS and no-op stability",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      yield* queue.submit(scope, { id: "a", payload })
+      yield* queue.submit(scope, { id: "b", payload })
+      yield* queue.submit(scope, { id: "front", payload, front: true })
+      yield* queue.submit(scope, { id: "steer", payload, delivery: "steer" })
+      expect(
+        (yield* queue.snapshot(scope)).items.filter((item) => item.delivery === "queue").map((item) => item.id),
+      ).toEqual(["front", "a", "b"])
+      expect(
+        yield* queue
+          .update(scope, { revision: 4, mutation: { action: "reorder", delivery: "queue", ids: ["a", "a", "b"] } })
+          .pipe(Effect.flip),
+      ).toMatchObject({ code: "bad-request" })
+      yield* queue.update(scope, {
+        revision: 4,
+        mutation: { action: "reorder", delivery: "queue", ids: ["b", "front", "a"] },
+      })
+      const current = yield* queue.snapshot(scope)
+      expect(current.revision).toBe(5)
+      yield* queue.update(scope, {
+        revision: 5,
+        mutation: { action: "reorder", delivery: "queue", ids: ["b", "front", "a"] },
+      })
+      expect((yield* queue.snapshot(scope)).revision).toBe(5)
+      expect(
+        yield* queue.update(scope, { revision: 4, mutation: { action: "pause", paused: false } }).pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict" })
+    }),
+  )
+
+  it.effect(
+    "claim fences, uncertainty, clear and explicit recorded reconciliation",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      yield* queue.submit(scope, { id: "claimed", payload })
+      yield* queue.submit(scope, { id: "pending", payload })
+      yield* queue.submit(scope, { id: "steer", payload, delivery: "steer" })
+      const claim = yield* queue.claim(scope, { owner: "owner", intent: "intent", delivery: "queue" })
+      expect(claim?.id).toBe("claimed")
+      expect(yield* queue.claim(scope, { owner: "other", intent: "other", delivery: "queue" })).toBeUndefined()
+      expect(
+        yield* queue.deliver(scope, { id: "claimed", owner: "other", intent: "intent" }).pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict" })
+      expect(
+        yield* queue.update(scope, { revision: 4, mutation: { action: "delete", id: "claimed" } }).pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict" })
+      yield* queue.abandon(scope, { owner: "owner", intent: "intent" })
+      const abandoned = yield* queue.snapshot(scope)
+      expect(abandoned.blocked).toBe(true)
+      expect(abandoned.items.find((item) => item.id === "claimed")?.state).toBe("uncertain")
+      yield* queue.update(scope, { revision: abandoned.revision, mutation: { action: "clear" } })
+      const cleared = yield* queue.snapshot(scope)
+      expect(cleared.items.map((item) => item.id)).toEqual(["claimed", "steer"])
+      yield* queue.update(scope, {
+        revision: cleared.revision,
+        mutation: {
+          action: "reconcile",
+          id: "claimed",
+          decision: "discard",
+          reason: "Operator checked synthetic effect log; do not replay",
+          acknowledgePossibleDuplicateEffects: true,
+        },
+      })
+      const database = yield* Database.Service
+      const decisions = yield* database.db.select().from(SessionQueueDecisionTable)
+      expect(decisions).toHaveLength(1)
+      expect(decisions[0]).toMatchObject({ decision: "discard", previous_state: "uncertain", previous_owner: "owner" })
+      expect((yield* queue.submit(scope, { id: "claimed", payload })).state).toBe("deleted")
+    }),
+  )
+
+  it.effect(
+    "pause and unblock differ; finite claim ID filter skips a new front item",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      yield* queue.submit(scope, { id: "old", payload })
+      yield* queue.block(scope)
+      yield* queue.update(scope, { revision: 2, mutation: { action: "pause", paused: true } })
+      yield* queue.update(scope, { revision: 3, mutation: { action: "unblock" } })
+      expect((yield* queue.snapshot(scope)).paused).toBe(true)
+      yield* queue.submit(scope, { id: "new-front", payload, front: true })
+      expect(yield* queue.claim(scope, { owner: "owner", intent: "intent", delivery: "queue" })).toBeUndefined()
+      const claimed = yield* queue.claim(scope, {
+        owner: "owner",
+        intent: "intent",
+        delivery: "queue",
+        flush: new Set(["old"]),
+      })
+      expect(claimed?.id).toBe("old")
+      yield* queue.deliver(scope, { id: "old", owner: "owner", intent: "intent" })
+      expect((yield* queue.submit(scope, { id: "old", payload })).state).toBe("delivered")
+      expect((yield* queue.snapshot(scope)).items.map((item) => item.id)).toEqual(["new-front"])
+      expect((yield* queue.snapshot(scope)).paused).toBe(true)
+    }),
+  )
+
+  it.effect(
+    "scope, archive, global ID collision, validation and rollback",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      expect(yield* queue.snapshot({ ...scope, directory: "/foreign" }).pipe(Effect.flip)).toMatchObject({
+        code: "forbidden",
+      })
+      expect(
+        yield* queue.submit(scope, { id: "blank", payload: { ...payload, text: "  " } }).pipe(Effect.flip),
+      ).toMatchObject({
+        code: "bad-request",
+      })
+      expect(
+        yield* queue
+          .submit(scope, { id: "blob", payload: { ...payload, files: [{ uri: "blob:ephemeral" }] } })
+          .pipe(Effect.flip),
+      ).toMatchObject({ code: "bad-request" })
+      const database = yield* Database.Service
+      yield* database.db
+        .transaction(() =>
+          queue.submit(scope, { id: "rollback", payload }).pipe(Effect.andThen(Effect.fail("rollback"))),
+        )
+        .pipe(Effect.ignore)
+      expect((yield* queue.snapshot(scope)).revision).toBe(0)
+      expect(yield* database.db.select().from(SessionQueueEntryTable)).toEqual([])
+      yield* database.db.update(SessionTable).set({ time_archived: 1 }).where(eq(SessionTable.id, scope.sessionID))
+      expect(yield* queue.snapshot(scope).pipe(Effect.flip)).toMatchObject({ code: "conflict" })
+    }),
+  )
+
+  it.live(
+    "a real SQLite file preserves controls, receipts and reservations after close and reopen",
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const layer = () =>
+        AppNodeBuilder.build(
+          LayerNode.group([Database.configured({ path: path.join(directory.path, "queue.sqlite") })]),
+        )
+      const before = yield* setup.pipe(
+        Effect.flatMap((queue) =>
+          Effect.gen(function* () {
+            yield* queue.submit(scope, { id: "retained", payload })
+            yield* queue.submit(scope, { id: "deleted", payload })
+            yield* queue.update(scope, { revision: 2, mutation: { action: "delete", id: "deleted" } })
+            yield* queue.claim(scope, {
+              owner: "unverifiable-legacy-owner",
+              intent: "retained-intent",
+              delivery: "queue",
+            })
+            yield* queue.update(scope, { revision: 4, mutation: { action: "pause", paused: true } })
+            yield* queue.block(scope)
+            return yield* queue.snapshot(scope)
+          }),
+        ),
+        Effect.provide(layer()),
+        Effect.scoped,
+      )
+      yield* Effect.gen(function* () {
+        const database = yield* Database.Service
+        const queue = SessionQueueStore.make(database.db)
+        expect(yield* queue.snapshot(scope)).toEqual(before)
+        expect((yield* queue.submit(scope, { id: "deleted", payload })).state).toBe("deleted")
+        expect((yield* queue.snapshot(scope)).revision).toBe(before.revision)
+        expect(
+          yield* queue.claim(scope, {
+            owner: "foreign",
+            intent: "foreign",
+            delivery: "queue",
+            flush: new Set(["retained"]),
+          }),
+        ).toBeUndefined()
+      }).pipe(Effect.provide(layer()), Effect.scoped)
+    }),
+  )
+
+  it.live(
+    "live owners stay reserved; comparable missing owners quarantine exactly once",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      const owner = yield* SessionQueueProcess.capture
+      if (!owner) {
+        // Unavailable host identity is fail-closed, including on non-Linux test hosts.
+        expect(yield* SessionQueueProcess.liveness(null)).toBe("unknown")
+        return
+      }
+      yield* queue.submit(scope, { id: "owner", payload })
+      yield* queue.claim(scope, { owner: JSON.stringify(owner), intent: "live-intent", delivery: "queue" })
+      expect((yield* queue.snapshot(scope)).revision).toBe(2)
+      expect(
+        yield* queue
+          .update(scope, {
+            revision: 2,
+            mutation: {
+              action: "reconcile",
+              id: "owner",
+              decision: "retry",
+              reason: "must not steal live owner",
+              acknowledgePossibleDuplicateEffects: true,
+            },
+          })
+          .pipe(Effect.flip),
+      ).toMatchObject({ code: "conflict" })
+      const database = yield* Database.Service
+      yield* database.db
+        .update(SessionQueueEntryTable)
+        .set({ owner: JSON.stringify({ ...owner, pid: 2147483647 }) })
+        .where(eq(SessionQueueEntryTable.id, "owner"))
+      const quarantined = yield* queue.snapshot(scope)
+      expect(quarantined.revision).toBe(3)
+      expect(quarantined.blocked).toBe(true)
+      expect(quarantined.items[0]?.state).toBe("uncertain")
+      expect(yield* queue.snapshot(scope)).toEqual(quarantined)
+    }),
+  )
+})

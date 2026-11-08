@@ -3,6 +3,7 @@ export * as CommandPlugin from "./command.js"
 import { define } from "@opencode/plugin/effect/plugin"
 import { Effect, Stream } from "effect"
 import { Bus } from "../bus.js"
+import { Command } from "../command.js"
 import { Location } from "../location.js"
 import { Mcp } from "../mcp/index.js"
 import PROMPT_INITIALIZE from "./command/initialize.txt"
@@ -14,6 +15,7 @@ export const Plugin = define({
     const location = yield* Location.Service
     const mcp = yield* Mcp.Service
     const bus = yield* Bus.Service
+    const commands = yield* Command.Service
     const loaded = { prompts: [] as Mcp.Prompt[] }
     yield* bus.subscribe(Mcp.PromptsChanged).pipe(
       Stream.runForEach(() =>
@@ -25,10 +27,17 @@ export const Plugin = define({
       Effect.forkScoped({ startImmediately: true }),
     )
     loaded.prompts = yield* mcp.prompts()
-    yield* ctx.command.transform((editor) => {
+    yield* commands.transform((editor) => {
       editor.add({
         name: "init",
         description: "guided AGENTS.md setup",
+        prepare: (input) =>
+          Effect.succeed({
+            prompt: {
+              ...input.prompt,
+              text: append(PROMPT_INITIALIZE.replace("${path}", location.project.directory), input.prompt.text),
+            },
+          }),
         execute: (input) =>
           ctx.session
             .prompt({
@@ -42,6 +51,13 @@ export const Plugin = define({
       editor.add({
         name: "review",
         description: "review changes [commit|branch|pr], defaults to uncommitted",
+        prepare: (input) =>
+          Effect.succeed({
+            prompt: {
+              ...input.prompt,
+              text: append(PROMPT_REVIEW.replace("${path}", location.project.directory), input.prompt.text),
+            },
+          }),
         execute: (input) =>
           ctx.session
             .prompt({
@@ -58,6 +74,27 @@ export const Plugin = define({
         editor.add({
           name,
           description: prompt.description,
+          prepare: (input) =>
+            Effect.gen(function* () {
+              const args = parseArguments(input.prompt.text)
+              const result = yield* mcp.prompt({
+                server: prompt.server,
+                name: prompt.name,
+                args: Object.fromEntries(
+                  (prompt.arguments ?? []).map((argument, index) => [argument.name, args[index] ?? ""]),
+                ),
+              })
+              if (!result) return yield* Effect.fail(new Error(`MCP prompt not found: ${prompt.server}:${prompt.name}`))
+              return {
+                prompt: {
+                  ...input.prompt,
+                  text: result.messages
+                    .map((message) => promptMessageText(message.content))
+                    .join("\n")
+                    .trim(),
+                },
+              }
+            }),
           execute: (input) =>
             Effect.gen(function* () {
               const args = parseArguments(input.prompt.text)

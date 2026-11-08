@@ -8,6 +8,7 @@ import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema
 import { Database } from "../database/database.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { SessionHistory } from "./history.js"
+import { SessionQueueMigration } from "./queue-migration.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { Session } from "@opencode/schema/session"
@@ -109,6 +110,7 @@ const layer = Layer.effect(
 
     /** One page of a session's message rows, oldest first within the page when paging backwards. */
     const messageRows = Effect.fnUntraced(function* (input: MessagesInput) {
+      yield* SessionQueueMigration.ensure(db, input.sessionID)
       const direction = input.cursor?.direction ?? "next"
       const requestedOrder = input.order ?? "desc"
       const order = direction === "previous" ? (requestedOrder === "asc" ? "desc" : "asc") : requestedOrder
@@ -134,6 +136,7 @@ const layer = Layer.effect(
         .where(
           and(
             eq(SessionMessageTable.session_id, input.sessionID),
+            SessionQueueMigration.visible,
             boundary,
             input.type === undefined ? undefined : eq(SessionMessageTable.type, input.type),
           ),

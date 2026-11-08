@@ -345,7 +345,7 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const policy = input ?? PermissionPolicy.empty
           // Without Code Mode its tools would be unreachable, so expose them as direct tools instead.
-          const codeModeEnabled = codeModeAvailable(policy)
+          const codeModeEnabled = !options?.tools?.hidden?.has("execute") && codeModeAvailable(policy)
           const full = codeModeEnabled && options?.services !== undefined && (yield* flags.enabled("full_codemode"))
           const data = state.get()
           if (catalogData !== data) {

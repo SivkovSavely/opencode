@@ -1,6 +1,6 @@
 export * as SessionInbox from "./inbox.js"
 
-import { and, asc, eq, or } from "drizzle-orm"
+import { and, asc, eq, or, sql } from "drizzle-orm"
 import { Array, Context, DateTime, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import {
@@ -29,6 +29,11 @@ import { SessionSchema } from "./schema.js"
 import { SessionStored } from "./stored.js"
 import { SessionInboxTable, SessionMessageTable } from "./sql.js"
 import { SessionHistory } from "./history.js"
+import { SessionQueueEntryTable } from "./queue.sql.js"
+
+// Compatibility steers remain visible through the native inbox, but only the
+// owning queue adapter may consume them together with their receipt/fence.
+const nativePending = sql`not exists (select 1 from ${SessionQueueEntryTable} where ${SessionQueueEntryTable.message_id} = ${SessionInboxTable.id})`
 
 type DatabaseService = Database.Interface["db"]
 
@@ -76,6 +81,7 @@ const encodeMove = Schema.encodeSync(MovePayload)
 type PendingRef = { readonly id: SessionMessage.ID; readonly sessionID: SessionSchema.ID }
 
 export class LifecycleConflict extends Schema.TaggedError<LifecycleConflict>()("SessionInbox.LifecycleConflict", {
+  queueOwned: Schema.optionalKey(Schema.Boolean),
   id: SessionMessage.ID,
 }) {}
 
@@ -263,35 +269,57 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     )
   })
 
+  const unowned = (input: PendingRef) =>
+    Effect.gen(function* () {
+      const owned = yield* db
+        .select({ id: SessionQueueEntryTable.id })
+        .from(SessionQueueEntryTable)
+        .where(eq(SessionQueueEntryTable.message_id, input.id))
+        .get()
+        .pipe(Effect.orDie)
+      if (owned) return yield* Effect.die(new LifecycleConflict({ id: input.id, queueOwned: true }))
+    })
   const cancel = Effect.fn("SessionInbox.cancel")((input: PendingRef) =>
     publishMutation(
       input,
-      bus.publish(SessionEvent.InboxCancelled, {
-        sessionID: input.sessionID,
-        inboxID: input.id,
-      }),
+      bus.publish(
+        SessionEvent.InboxCancelled,
+        {
+          sessionID: input.sessionID,
+          inboxID: input.id,
+        },
+        { commit: () => unowned(input) },
+      ),
     ),
   )
 
   const steer = Effect.fn("SessionInbox.steer")((input: PendingRef) =>
     publishMutation(
       input,
-      bus.publish(SessionEvent.InboxDeliveryChanged, {
-        sessionID: input.sessionID,
-        inboxID: input.id,
-        delivery: "steer",
-      }),
+      bus.publish(
+        SessionEvent.InboxDeliveryChanged,
+        {
+          sessionID: input.sessionID,
+          inboxID: input.id,
+          delivery: "steer",
+        },
+        { commit: () => unowned(input) },
+      ),
     ),
   )
 
   const queue = Effect.fn("SessionInbox.queue")((input: PendingRef) =>
     publishMutation(
       input,
-      bus.publish(SessionEvent.InboxDeliveryChanged, {
-        sessionID: input.sessionID,
-        inboxID: input.id,
-        delivery: "queue",
-      }),
+      bus.publish(
+        SessionEvent.InboxDeliveryChanged,
+        {
+          sessionID: input.sessionID,
+          inboxID: input.id,
+          delivery: "queue",
+        },
+        { commit: () => unowned(input) },
+      ),
     ),
   )
 
@@ -571,6 +599,7 @@ export const has = Effect.fn("SessionInbox.has")(function* (
     .where(
       and(
         eq(SessionInboxTable.session_id, sessionID),
+        nativePending,
         scope === "input"
           ? or(eq(SessionInboxTable.delivery, "steer"), eq(SessionInboxTable.delivery, "queue"))
           : eq(SessionInboxTable.delivery, scope),
@@ -649,7 +678,7 @@ const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>
       payload: SessionInboxTable.payload,
     })
     .from(SessionInboxTable)
-    .where(eq(SessionInboxTable.session_id, sessionID))
+    .where(and(eq(SessionInboxTable.session_id, sessionID), nativePending))
     .orderBy(asc(SessionInboxTable.enqueued_seq))
     .all()
     .pipe(Effect.orDie, Effect.map(Array.map(promotion)))

@@ -154,6 +154,7 @@ export interface Interface {
   readonly create: <E = never, R = never>(
     input: CreateInput,
     before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
+    admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
   ) => Effect.Effect<Shell.Info, E | AppProcess.AppProcessError, R>
   // Currently running commands only; exited shells are retained for get/output but excluded here.
   readonly list: () => Effect.Effect<Shell.Info[]>
@@ -962,6 +963,7 @@ const layer = () =>
       const create = Effect.fn("Shell.create")(function* <E = never, R = never>(
         input: CreateInput,
         before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
+        admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
       ) {
         const sessionID = input.metadata?.sessionID
         const workingDirectory = yield* currentWorkingDirectory
@@ -984,6 +986,19 @@ const layer = () =>
             OPENCODE_TERMINAL: "1",
           },
         }
+        const infoFor = (id = Shell.ID.ascending(), started = Date.now()): Info => ({
+          id,
+          status: "running",
+          command: invocation.command,
+          cwd: invocation.cwd,
+          shell: invocation.shell,
+          file: path.join(outputDir, `${id}.out`),
+          metadata: input.metadata ?? {},
+          time: { started },
+        })
+        // The queue records the ID before any hook or process side effect. This is not proof of spawn.
+        const initial = admitted ? infoFor() : undefined
+        if (initial && admitted) yield* admitted(initial)
         yield* hooks.trigger("shell", "create.before", invocation)
         if (before) yield* before(invocation)
         // Absolute for the server's own commands, so the command reports the same cwd wherever it runs.
@@ -994,20 +1009,9 @@ const layer = () =>
           .ensureDir(outputDir)
           .pipe(Effect.mapError((cause) => new AppProcess.AppProcessError({ command: invocation.command, cause })))
 
-        const id = Shell.ID.ascending()
+        const info = infoFor(initial?.id, initial?.time.started)
+        const { id, file } = info
         const args = ShellSelect.args(invocation.shell, invocation.command)
-        const file = path.join(outputDir, `${id}.out`)
-
-        const info: Info = {
-          id,
-          status: "running",
-          command: invocation.command,
-          cwd: invocation.cwd,
-          shell: invocation.shell,
-          file,
-          metadata: input.metadata ?? {},
-          time: { started: Date.now() },
-        }
         yield* annotate(info)
 
         if (runs && target.local) {

@@ -966,6 +966,14 @@ describe("Tool", () => {
         expect(denied.definitions.find((tool) => tool.name === "shell")?.inputSchema.properties).toHaveProperty(
           "background",
         )
+        const hiddenExecute = yield* service.snapshot(undefined, { tools: { hidden: new Set(["execute", "glob"]) } })
+        expect(hiddenExecute.codeModeCatalog).toBeUndefined()
+        expect(hiddenExecute.definitions.map((tool) => tool.name)).toEqual([
+          "legacy_pin",
+          "mcp_search",
+          "shell",
+          "unpinned_override",
+        ])
 
         // Plugin edits to tool.description only change the direct form; options.codemode stays intact.
         yield* service.transform((editor) => {

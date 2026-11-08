@@ -502,7 +502,18 @@ export const releaseMessage = (
 
 /** Releases the blobs referenced at or after `seq`, for a revert. */
 export const releaseFrom = (db: DatabaseService, sessionID: SessionSchema.ID, seq: number) =>
-  release(db, eq(BlobRefTable.session_id, sessionID), gte(BlobRefTable.seq, seq))
+  release(
+    db,
+    eq(BlobRefTable.session_id, sessionID),
+    gte(BlobRefTable.seq, seq),
+    // Pending input retained by the revert projector still owns its media.
+    notExists(
+      db
+        .select({ id: SessionInboxTable.id })
+        .from(SessionInboxTable)
+        .where(and(eq(SessionInboxTable.session_id, sessionID), eq(SessionInboxTable.id, BlobRefTable.message_id))),
+    ),
+  )
 
 /** Releases every blob a deleted session referenced. */
 export const releaseSession = (db: DatabaseService, sessionID: SessionSchema.ID) =>

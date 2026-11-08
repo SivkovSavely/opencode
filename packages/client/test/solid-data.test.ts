@@ -2109,6 +2109,60 @@ test("projects background user shell metadata from durable shell data", () => {
   }
 })
 
+test("revert commit refetches authoritative pending input retained by the projector", async () => {
+  const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
+  let committed = false
+  let reads = 0
+  const owned = {
+    id: "msg_z_owned",
+    sessionID: "ses_refresh",
+    type: "user",
+    delivery: "steer",
+    time: { created: 2 },
+    payload: { text: "Protected captured input" },
+  }
+  const ordinary = { ...owned, id: "msg_y_native", payload: { text: "Reverted native input" } }
+  const api = OpenCode.make({
+    baseUrl: "http://opencode.local",
+    fetch: async () => {
+      reads++
+      return Response.json({ data: committed ? [owned] : [ordinary, owned] })
+    },
+  })
+  const setup = createRoot((dispose) => ({
+    dispose,
+    data: createData({
+      api: () => api,
+      directory: "/project",
+      event: {
+        on: () => () => {},
+        listen(handler) {
+          listeners.add(handler)
+          return () => listeners.delete(handler)
+        },
+      },
+    }),
+  }))
+  try {
+    await setup.data.session.pending.sync("ses_refresh")
+    expect(reads).toBe(1)
+    committed = true
+    const event: OpenCodeEvent = {
+      id: "evt_revert",
+      created: 3,
+      type: "session.revert.committed",
+      data: { sessionID: "ses_refresh", to: "msg_boundary" },
+    }
+    listeners.forEach((listener) => listener({ name: event.type, details: event }))
+    await setup.data.session.pending.sync("ses_refresh")
+    expect(reads).toBe(2)
+    expect(setup.data.session.pending.list("ses_refresh").map((item) => item.id)).toEqual([owned.id])
+    expect(setup.data.session.message.list("ses_refresh").map((item) => item.id)).toContain(owned.id)
+  } finally {
+    setup.dispose()
+  }
+})
+
 function modelInfo(name: string): ModelInfo {
   return {
     id: "chat",

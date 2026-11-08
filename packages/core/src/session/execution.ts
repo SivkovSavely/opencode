@@ -11,6 +11,7 @@ import { SessionEvent } from "./event.js"
 import { SessionInbox } from "./inbox.js"
 import { SubagentReport } from "./execution/subagent-report.js"
 import { SessionRunCoordinator } from "./run-coordinator.js"
+import { SessionQueueRuntime } from "./queue-runtime.js"
 import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
@@ -63,6 +64,7 @@ export const layer = Layer.effect(
     const jobs = yield* Job.Service
     const inbox = yield* SessionInbox.Service
     const scope = yield* Effect.scope
+    const queue = yield* SessionQueueRuntime.Service
     const db = (yield* Database.Service).db
     const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
       effect.pipe(
@@ -139,6 +141,8 @@ export const layer = Layer.effect(
             // Bind before the started publication yields to SQLite so a cancel arriving during
             // that window still matches this generation.
             const before = yield* jobs.currentGeneration(sessionID)
+            // Read the recovery marker before Started writes this busy period's own claim.
+            yield* queue.begin(sessionID)
             const event = yield* bus.publish(SessionEvent.Execution.Started, { sessionID }, claimOnCommit(sessionID))
             const bound = before?.running ? before : yield* jobs.currentGeneration(sessionID)
             subagentReport.started(sessionID, {
@@ -154,6 +158,7 @@ export const layer = Layer.effect(
           sessionID,
           Effect.gen(function* () {
             const outcome = terminal(exit, reason)
+            yield* queue.end(sessionID, outcome.type !== "succeeded")
             if (outcome.type === "interrupted" && outcome.reason === "shutdown") {
               subagentReport.clear(sessionID)
               // Shutdown keeps the claim and the running Job row for restart continuity.
@@ -175,11 +180,13 @@ export const layer = Layer.effect(
     holder.coordinator = coordinator
 
     interruption = coordinator.interruption
+    yield* queue.bind(coordinator.wake)
     return Service.of({
       active: coordinator.active,
       isActive: coordinator.isActive,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
+          yield* queue.stop(sessionID)
           const interrupted = yield* coordinator.interrupt(sessionID, "user")
           if (!options?.resume) return interrupted
           // Resume steering input and between-turn control work from the interrupted
@@ -218,7 +225,15 @@ function publishTerminal(
 export const node = makeGlobalNode({
   service: Service,
   layer,
-  deps: [SessionStore.node, Instance.node, Bus.node, Database.node, Job.node, SessionInbox.node],
+  deps: [
+    SessionStore.node,
+    Instance.node,
+    Bus.node,
+    Database.node,
+    Job.node,
+    SessionInbox.node,
+    SessionQueueRuntime.node,
+  ],
 })
 
 /** Low-level compatibility layer for callers that only need durable Session recording. */

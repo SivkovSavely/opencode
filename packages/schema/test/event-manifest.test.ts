@@ -12,6 +12,7 @@ import {
   Reference,
   Session,
   Workspace,
+  Worktree,
 } from "../src/index.js"
 import { EventManifest } from "../src/event-manifest.js"
 import { FileSystemV1 } from "../src/filesystem-v1.js"
@@ -19,6 +20,7 @@ import { McpEvent } from "../src/mcp-event.js"
 import { SessionEvent } from "../src/session-event.js"
 import { SessionID } from "../src/session-id.js"
 import { SessionMessage } from "../src/session-message.js"
+import { SessionQueue } from "../src/session-queue.js"
 import { WorkspaceEvent } from "../src/workspace-event.js"
 
 describe("public event manifest", () => {
@@ -124,6 +126,7 @@ describe("public event manifest", () => {
         "session.permissions.1",
         "session.viewed.1",
         "session.archived.1",
+        "session.bookmark.changed.1",
         "session.unarchived.1",
         "session.message.content.updated.1",
         "session.usage.recorded.1",
@@ -183,6 +186,10 @@ describe("public event manifest", () => {
     expect(EventManifest.Durable.has("session.compaction.delta.1")).toBe(false)
     expect(EventManifest.ServerDefinitions).toContain(SessionEvent.UsageUpdated)
     expect(EventManifest.Definitions.every((definition) => definition.durability !== undefined)).toBe(true)
+    for (const definition of SessionQueue.Definitions) {
+      expect(EventManifest.Server.get(definition.type)).toBe(definition)
+      expect(definition.durable).toBeUndefined()
+    }
   })
 
   test("uses the current Session skill event as durable version 1", () => {

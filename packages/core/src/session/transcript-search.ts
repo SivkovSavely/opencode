@@ -97,7 +97,8 @@ const context = (field: "agent" | "model.id" | "model.providerID") =>
 const visible = sql`m.type IN ('user','assistant','shell') AND m.seq < coalesce(
   (SELECT r.seq FROM session_message r WHERE r.id = json_extract(s.revert,'$.messageID') AND r.session_id = s.id),
   9223372036854775807) AND coalesce(json_extract(m.data,'$.metadata.hidden'),0) = 0
-  AND coalesce(json_extract(m.data,'$.metadata.queueImportHidden'),0) = 0`
+  AND coalesce(json_extract(m.data,'$.metadata.queueImportHidden'),0) = 0
+  AND NOT EXISTS(SELECT 1 FROM session_queue_legacy_import q,json_each(q.hidden) h WHERE q.session_id=m.session_id AND h.value=m.id)`
 const metadata = sql`WITH metadata AS (
   SELECT m.id, m.session_id, m.seq, m.time_created, m.type, m.data,
     CASE m.type WHEN 'user' THEN 'user' ELSE 'assistant' END AS role,

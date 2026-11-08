@@ -60,12 +60,16 @@ import m57 from "./migration/20261029165540_schedule_checks.js"
 import m58 from "./migration/20261030054400_job.js"
 import m59 from "./migration/20261105170223_session_bookmarks.js"
 import m60 from "./migration/20261106021221_transcript_search.js"
-import m61 from "./migration/20261116043204_automation.js"
-import m62 from "./migration/20261116181958_automation_event_position.js"
-import m63 from "./migration/20261116213417_automation_active_index.js"
-import m64 from "./migration/20261119211416_machine.js"
-import m65 from "./migration/20261120004954_machine-key.js"
-import m66 from "./migration/20261123115523_space.js"
+import m61 from "./migration/20261108114611_session_queue.js"
+import m62 from "./migration/20261108122937_queue_prepared.js"
+import m63 from "./migration/20261108125551_queue_messages.js"
+import m64 from "./migration/20261108133446_queue_legacy.js"
+import m65 from "./migration/20261116043204_automation.js"
+import m66 from "./migration/20261116181958_automation_event_position.js"
+import m67 from "./migration/20261116213417_automation_active_index.js"
+import m68 from "./migration/20261119211416_machine.js"
+import m69 from "./migration/20261120004954_machine-key.js"
+import m70 from "./migration/20261123115523_space.js"
 
 export const migrations = [
   m00,
@@ -135,4 +139,8 @@ export const migrations = [
   m64,
   m65,
   m66,
+  m67,
+  m68,
+  m69,
+  m70,
 ] satisfies DatabaseMigration.Migration[]

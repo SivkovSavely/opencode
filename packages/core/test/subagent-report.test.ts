@@ -19,6 +19,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SubagentReport } from "@opencode/core/session/execution/subagent-report"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
@@ -32,7 +33,15 @@ import { testEffect } from "./lib/effect"
 
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SessionStore.node, SessionInbox.node, SessionProjector.node, Job.node]),
+    LayerNode.group([
+      Database.node,
+      Bus.node,
+      SessionStore.node,
+      SessionInbox.node,
+      SessionProjector.node,
+      Job.node,
+      SessionQueueRuntime.node,
+    ]),
   ),
 )
 
@@ -557,7 +566,13 @@ describe("SubagentReport outbox", () => {
           output: "Outbox report",
           recovery: {
             outstanding: [
-              { kind: "subagent", sessionID: child, childSessionID: grandchild, agent: "explore", description: "Check logs" },
+              {
+                kind: "subagent",
+                sessionID: child,
+                childSessionID: grandchild,
+                agent: "explore",
+                description: "Check logs",
+              },
             ],
           },
         },
@@ -718,6 +733,7 @@ function buildExecution(scope: Scope.Scope, drain: Drain) {
     const store = yield* SessionStore.Service
     const jobs = yield* Job.Service
     const inbox = yield* SessionInbox.Service
+    const queue = yield* SessionQueueRuntime.Service
     const runner = Layer.succeed(
       SessionRunner.Service,
       SessionRunner.Service.of({
@@ -735,6 +751,7 @@ function buildExecution(scope: Scope.Scope, drain: Drain) {
     )
     return yield* Layer.buildWithScope(
       SessionExecution.layer.pipe(
+        Layer.provide(Layer.succeed(SessionQueueRuntime.Service, queue)),
         Layer.provide(Layer.succeed(Database.Service, database)),
         Layer.provide(Layer.succeed(Bus.Service, bus)),
         Layer.provide(Layer.succeed(SessionStore.Service, store)),

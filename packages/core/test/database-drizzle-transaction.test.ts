@@ -4,6 +4,7 @@ import { expect } from "bun:test"
 import { sql } from "drizzle-orm"
 import { Deferred, Effect, Fiber, Ref } from "effect"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
+import { AfterCommit } from "@opencode/core/database/after-commit"
 import { sqliteLayer } from "@opencode/core/database/sqlite.bun"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { it } from "./lib/effect"
@@ -55,8 +56,7 @@ it.live("a deferred transaction lets other connections write while it reads", ()
       yield* db.run(sql`CREATE TABLE probe (value TEXT)`)
 
       const other = yield* db.transaction(
-        (tx) =>
-          tx.all(sql`SELECT * FROM probe`).pipe(Effect.andThen(writeFromOtherConnection(filename, "other"))),
+        (tx) => tx.all(sql`SELECT * FROM probe`).pipe(Effect.andThen(writeFromOtherConnection(filename, "other"))),
         { behavior: "deferred" },
       )
 
@@ -77,11 +77,13 @@ it.live("concurrent nested transactions roll back only their own writes", () =>
         [
           tx
             .transaction((inner) =>
-              inner.run(sql`INSERT INTO probe VALUES ('failed')`).pipe(
-                Effect.andThen(Effect.yieldNow),
-                Effect.andThen(Effect.yieldNow),
-                Effect.andThen(Effect.fail("boom")),
-              ),
+              inner
+                .run(sql`INSERT INTO probe VALUES ('failed')`)
+                .pipe(
+                  Effect.andThen(Effect.yieldNow),
+                  Effect.andThen(Effect.yieldNow),
+                  Effect.andThen(Effect.fail("boom")),
+                ),
             )
             .pipe(Effect.ignore),
           tx.transaction((inner) =>
@@ -97,6 +99,40 @@ it.live("concurrent nested transactions roll back only their own writes", () =>
     )
 
     expect(yield* db.all(sql`SELECT value FROM probe ORDER BY value`)).toEqual([{ value: "deeper" }, { value: "kept" }])
+  }).pipe(Effect.provide(sqliteLayer({ filename: ":memory:" }))),
+)
+
+it.live("defers Drizzle notifications to the ambient SQL commit and drops rolled-back savepoints", () =>
+  Effect.gen(function* () {
+    const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+    yield* db.run("CREATE TABLE probe (value TEXT)")
+    const seen: Array<{ value: string }[]> = []
+    const observe = db.all<{ value: string }>("SELECT value FROM probe").pipe(
+      Effect.orDie,
+      Effect.tap((rows) => Effect.sync(() => seen.push(rows))),
+      Effect.asVoid,
+    )
+    const insert = (value: string) =>
+      db.transaction((tx) =>
+        tx.run(sql`INSERT INTO probe VALUES (${value})`).pipe(Effect.andThen(AfterCommit.add(observe))),
+      )
+
+    yield* db.$client.withTransaction(
+      Effect.gen(function* () {
+        yield* db
+          .transaction(() => insert("discarded").pipe(Effect.andThen(Effect.fail("rollback"))))
+          .pipe(Effect.ignore)
+        yield* insert("kept")
+        expect(seen).toEqual([])
+      }),
+    )
+    expect(seen).toEqual([[{ value: "kept" }]])
+
+    yield* db.$client
+      .withTransaction(insert("also discarded").pipe(Effect.andThen(Effect.fail("rollback"))))
+      .pipe(Effect.ignore)
+    expect(seen).toEqual([[{ value: "kept" }]])
+    expect(yield* db.all("SELECT value FROM probe")).toEqual([{ value: "kept" }])
   }).pipe(Effect.provide(sqliteLayer({ filename: ":memory:" }))),
 )
 

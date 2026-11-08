@@ -1443,7 +1443,7 @@ export function createData(config: CreateDataInput) {
         if (store.session.info[event.data.sessionID]) {
           setStore("session", "info", event.data.sessionID, "revert", undefined)
         }
-        // The projector also deletes inbox items enqueued at or after the boundary without a cancel event.
+        // Revert may retain compatibility-owned input; its minimal event does not enumerate that state.
         setStore(
           "session",
           "pending",
@@ -1455,6 +1455,8 @@ export function createData(config: CreateDataInput) {
           if (position === -1) return
           for (const item of draft.splice(position)) index.delete(item.id)
         })
+        result.session.pending.invalidate(event.data.sessionID)
+        refresh(() => result.session.pending.sync(event.data.sessionID))
         return
       case "session.compaction.delta":
         if (!store.session.message[event.data.sessionID]) return
