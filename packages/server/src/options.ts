@@ -69,6 +69,22 @@ export const ServerOptions = Schema.Struct({
   ...HttpListenerOptions.fields,
   // Swaps the service graph for the simulation backend (`OPENCODE_SIMULATE`).
   simulation: Schema.optional(Schema.Boolean),
+  experimental: Schema.optional(
+    Schema.Struct({
+      // Host-only authority for authenticated HTTP routes, never public config or workspace metadata.
+      workspaceTargets: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            url: Schema.String,
+            password: Schema.String,
+            directory: Schema.String,
+            operations: Schema.Array(Schema.String),
+          }),
+        ),
+      ),
+    }),
+  ),
 })
 export type ServerOptions = typeof ServerOptions.Type
 

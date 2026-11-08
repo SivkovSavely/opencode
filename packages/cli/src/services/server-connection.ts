@@ -15,6 +15,8 @@ export type Args = {
   /** Start the background service when none is running. When false, use a standalone server instead. */
   readonly autostart?: boolean
   readonly onStart?: EnsureOptions["onStart"]
+  readonly password?: string
+  readonly probe?: boolean
 }
 
 export type Resolved = {
@@ -32,11 +34,12 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
   if (server !== undefined && standalone)
     return yield* Effect.fail(new Error("--server and --standalone cannot be combined"))
   if (server !== undefined) {
-    const password = yield* Env.password
+    const password = args.password !== undefined ? Redacted.make(args.password) : yield* Env.password
     const endpoint = {
       url: server,
       auth: password ? { type: "basic" as const, username: "opencode", password: Redacted.value(password) } : undefined,
     } satisfies Endpoint
+    if (args.probe === false) return { endpoint } satisfies Resolved
     const client = OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) })
     const health = yield* Effect.tryPromise({
       try: () => client.server.info({ signal: AbortSignal.timeout(5_000) }),
