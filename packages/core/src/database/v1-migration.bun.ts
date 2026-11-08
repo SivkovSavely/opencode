@@ -760,6 +760,20 @@ export function run(
                 .where(eq(SessionTable.id, SessionSchema.ID.make(nextID.id)))
                 .get()
               if (!next) return yield* Effect.die(new Error(`Failed to copy V1 session ${nextID.id}`))
+              yield* SessionQueueMigration.make(
+                db,
+                global.data,
+              )({
+                sessionID: next.id,
+                projectID: next.project_id,
+                directory: next.directory,
+                workspaceID: next.workspace_id ?? undefined,
+              }).pipe(Effect.orDie)
+              const nativeQueueImport = yield* tx
+                .select()
+                .from(SessionQueueImportTable)
+                .where(eq(SessionQueueImportTable.session_id, next.id))
+                .get()
               const sourceMessages = yield* tx.all<SourceMessage>(
                 sql`SELECT id, session_id, time_created, time_updated, data FROM message WHERE session_id = ${next.id}`,
               )
@@ -778,7 +792,7 @@ export function run(
                 session: next,
                 messages: sourceMessages,
                 parts: sourceParts,
-                hiddenMessageIDs: hidden.map((row) => row.id),
+                hiddenMessageIDs: [...hidden.map((row) => row.id), ...(nativeQueueImport?.hidden ?? [])],
                 durableMessages,
               })
               yield* Effect.forEach(transformed.warnings, (warning) =>
@@ -1373,3 +1387,5 @@ function hasLegacySessions(db: Database.Interface["db"]) {
     Effect.orDie,
   )
 }
+import { SessionQueueMigration } from "../session/queue-migration.js"
+import { SessionQueueImportTable } from "../session/queue.sql.js"

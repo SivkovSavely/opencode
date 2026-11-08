@@ -4,6 +4,8 @@ import { Command } from "@opencode/schema/command"
 import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { Session } from "@opencode/schema/session"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
+import type { Agent } from "@opencode/schema/agent"
+import type { Model } from "@opencode/schema/model"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Bus } from "./bus.js"
@@ -23,6 +25,15 @@ export interface Definition {
   readonly name: string
   readonly description?: string
   readonly execute: (input: Invocation) => Effect.Effect<void, unknown>
+  readonly prepare?: (input: Invocation) => Effect.Effect<Prepared, unknown>
+}
+
+/** Serializable command expansion; executing a deferred command must not evaluate its template twice. */
+export interface Prepared {
+  readonly prompt: PromptInput.Prompt
+  readonly agent?: Agent.ID
+  readonly model?: Model.Ref
+  readonly task?: { readonly description: string }
 }
 
 export type Editor = {
@@ -42,6 +53,10 @@ export class ExecutionError extends Schema.TaggedError<ExecutionError>()("Comman
 export interface Interface extends State.Transformable<Editor> {
   readonly get: (name: string) => Effect.Effect<Info | undefined>
   readonly list: () => Effect.Effect<Info[]>
+  readonly prepare: (input: {
+    readonly name: string
+    readonly invocation: Invocation
+  }) => Effect.Effect<Prepared, NotFoundError | ExecutionError>
   readonly execute: (input: {
     readonly name: string
     readonly invocation: Invocation
@@ -81,6 +96,19 @@ export const layer = Layer.effect(
         }),
       ),
       list: Effect.fn("Command.list")(() => Effect.sync(() => Array.from(state.get().values(), info))),
+      prepare: Effect.fn("Command.prepare")(function* (input) {
+        const definition = state.get().get(input.name)
+        if (!definition)
+          return yield* new NotFoundError({ command: input.name, message: `Command not found: ${input.name}` })
+        if (!definition.prepare)
+          return yield* new ExecutionError({
+            command: input.name,
+            message: `Command ${input.name} has no durable preparation adapter; execute it directly instead`,
+          })
+        return yield* definition
+          .prepare(input.invocation)
+          .pipe(Effect.mapError((error) => new ExecutionError({ command: input.name, message: errorMessage(error) })))
+      }),
       execute: Effect.fn("Command.execute")(function* (input) {
         const definition = state.get().get(input.name)
         if (!definition)

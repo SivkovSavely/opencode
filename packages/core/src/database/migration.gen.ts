@@ -60,6 +60,10 @@ import m57 from "./migration/20261029165540_schedule_checks.js"
 import m58 from "./migration/20261030054400_job.js"
 import m59 from "./migration/20261105170223_session_bookmarks.js"
 import m60 from "./migration/20261106021221_transcript_search.js"
+import m61 from "./migration/20261108114611_session_queue.js"
+import m62 from "./migration/20261108122937_queue_prepared.js"
+import m63 from "./migration/20261108125551_queue_messages.js"
+import m64 from "./migration/20261108133446_queue_legacy.js"
 
 export const migrations = [
   m00,
@@ -123,4 +127,8 @@ export const migrations = [
   m58,
   m59,
   m60,
+  m61,
+  m62,
+  m63,
+  m64,
 ] satisfies DatabaseMigration.Migration[]

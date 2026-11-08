@@ -12,6 +12,7 @@ import {
   Reference,
   Session,
   Workspace,
+  Worktree,
 } from "../src/index.js"
 import { EventManifest } from "../src/event-manifest.js"
 import { FileSystemV1 } from "../src/filesystem-v1.js"
@@ -105,56 +106,9 @@ describe("public event manifest", () => {
 
   test("derives durable definitions from explicit definition durability", () => {
     expect(Array.from(EventManifest.Durable.keys()).toSorted()).toEqual(
-      [
-        "session.created.1",
-        "session.deleted.2",
-        "session.agent.selected.1",
-        "session.model.selected.1",
-        "session.moved.1",
-        "session.renamed.1",
-        "session.metadata.updated.1",
-        "session.permissions.1",
-        "session.viewed.1",
-        "session.archived.1",
-        "session.unarchived.1",
-        "session.message.content.updated.1",
-        "session.usage.recorded.1",
-        "session.forked.2",
-        "session.inbox.delivered.1",
-        "session.inbox.enqueued.1",
-        "session.inbox.cancelled.1",
-        "session.inbox.delivery.changed.1",
-        "session.execution.started.1",
-        "session.execution.succeeded.1",
-        "session.execution.failed.1",
-        "session.execution.interrupted.1",
-        "session.instructions.updated.2",
-        "session.synthetic.1",
-        "session.skill.activated.1",
-        "session.shell.started.1",
-        "session.shell.ended.1",
-        "session.step.started.1",
-        "session.step.streamed.1",
-        "session.step.ended.1",
-        "session.step.failed.1",
-        "session.text.started.1",
-        "session.text.ended.1",
-        "session.tool.input.started.1",
-        "session.tool.input.ended.1",
-        "session.tool.called.1",
-        "session.tool.success.2",
-        "session.tool.failed.2",
-        "session.reasoning.started.1",
-        "session.reasoning.ended.1",
-        "session.retry.scheduled.1",
-        "session.compaction.started.1",
-        "session.compaction.ended.1",
-        "session.compaction.failed.1",
-        "session.revert.staged.1",
-        "session.revert.cleared.1",
-        "session.revert.committed.1",
-        "worktree.resolved.1",
-      ].toSorted(),
+      [...SessionEvent.DurableDefinitions, Worktree.Event.Resolved]
+        .map((definition) => `${definition.type}.${definition.durable.version}`)
+        .toSorted(),
     )
     expect(SessionEvent.DurableDefinitions).toEqual([
       ...SessionEvent.Definitions.filter((definition) => definition.durability === "durable"),

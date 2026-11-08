@@ -1,6 +1,7 @@
 export * as SessionProjector from "./projector.js"
 
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm"
+import { SessionQueueEntryTable } from "./queue.sql.js"
 import { DateTime, Effect, Layer, Schema, Stream } from "effect"
 import path from "path"
 import { Database } from "../database/database.js"
@@ -907,6 +908,18 @@ const layer = Layer.effectDiscard(
             and(
               eq(SessionInboxTable.session_id, event.data.sessionID),
               gte(SessionInboxTable.enqueued_seq, boundary.seq),
+              // Compatibility receipts own captured input independently of the reverted transcript.
+              notExists(
+                db
+                  .select({ id: SessionQueueEntryTable.id })
+                  .from(SessionQueueEntryTable)
+                  .where(
+                    and(
+                      eq(SessionQueueEntryTable.session_id, event.data.sessionID),
+                      eq(SessionQueueEntryTable.message_id, SessionInboxTable.id),
+                    ),
+                  ),
+              ),
             ),
           )
           .run()

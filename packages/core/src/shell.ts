@@ -70,6 +70,7 @@ export interface Interface {
   readonly create: <E = never, R = never>(
     input: CreateInput,
     before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
+    admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
   ) => Effect.Effect<Shell.Info, E | AppProcess.AppProcessError, R>
   // Currently running commands only; exited shells are retained for get/output but excluded here.
   readonly list: () => Effect.Effect<Shell.Info[]>
@@ -264,6 +265,7 @@ const layer = () =>
       const create = Effect.fn("Shell.create")(function* <E = never, R = never>(
         input: CreateInput,
         before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
+        admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
       ) {
         const sessionID = input.metadata?.sessionID
         const baseEnv =
@@ -281,14 +283,9 @@ const layer = () =>
             OPENCODE_TERMINAL: "1",
           },
         }
-        yield* hooks.trigger("shell", "create.before", invocation)
-        if (before) yield* before(invocation)
-
         const id = Shell.ID.ascending()
-        const args = ShellSelect.args(invocation.shell, invocation.command)
         const file = path.join(outputDir, `${id}.out`)
-
-        const info: Info = {
+        const initial: Info = {
           id,
           status: "running",
           command: invocation.command,
@@ -298,6 +295,11 @@ const layer = () =>
           metadata: input.metadata ?? {},
           time: { started: Date.now() },
         }
+        if (admitted) yield* admitted(initial)
+        yield* hooks.trigger("shell", "create.before", invocation)
+        if (before) yield* before(invocation)
+        const info = { ...initial, command: invocation.command, cwd: invocation.cwd, shell: invocation.shell }
+        const args = ShellSelect.args(invocation.shell, invocation.command)
 
         // Spawn through the Environment and stream combined output to the file. The handle is scope-bound, so
         // the managing fiber keeps its scope open until the command terminates (it awaits `done` at the

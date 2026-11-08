@@ -143,13 +143,13 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
   ): Effect.Effect<A, E | SqlError, R> {
     const { dialect, relations } = this
 
-    return this.withTransaction(
+    return AfterCommit.transaction(
+      (effect) => this.withTransaction(effect, config),
       Effect.gen({ self: this }, function* () {
         const tx = new EffectSQLiteTransaction<TRelations>(dialect, this, relations)
 
         return yield* transaction(tx)
       }),
-      config,
     )
   }
 }
@@ -167,3 +167,4 @@ export class EffectSQLiteTransaction<TRelations extends AnyRelations> extends SQ
     ) => Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, SqlError | E, R> = (tx) => this.session.transaction(tx)
 }
+import { AfterCommit } from "../../after-commit.js"

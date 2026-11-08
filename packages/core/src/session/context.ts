@@ -2,7 +2,9 @@ export * as SessionContext from "./context.js"
 
 import { Model } from "../model.js"
 import { Permission } from "../permission.js"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
+import { and, desc, eq } from "drizzle-orm"
+import { SessionQueue } from "@opencode/schema/session-queue"
 import { Agent } from "../agent.js"
 import { CodeModeInstructions } from "../codemode/instructions.js"
 import { Database } from "../database/database.js"
@@ -24,8 +26,13 @@ import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
+import { SessionQueuePrepared } from "./queue-prepared.js"
+import { SessionQueueEntryTable, SessionQueueMessageTable } from "./queue.sql.js"
+import { SessionMessageTable } from "./sql.js"
+import { SessionQueueFormat } from "./queue-format.js"
 
 export interface Selection {
+  readonly intent?: SessionQueue.Selection
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
   readonly instructions: Instructions.List
@@ -33,6 +40,7 @@ export interface Selection {
 }
 
 export interface Loaded {
+  readonly intent?: SessionQueue.Selection
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
   readonly model: SessionRunnerModel.Resolved
@@ -49,7 +57,10 @@ export interface Loaded {
  */
 export interface Interface {
   /** Selects the Session, agent, instructions, and tools used by subsequent work. */
-  readonly select: (sessionID: SessionSchema.ID) => Effect.Effect<Selection, AgentNotFoundError>
+  readonly select: (
+    sessionID: SessionSchema.ID,
+    intent?: SessionQueue.Selection,
+  ) => Effect.Effect<Selection, AgentNotFoundError>
   /** Resolves the model and active history for that selection. */
   readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
   readonly resolveModel: (
@@ -123,9 +134,35 @@ const layer = Layer.effect(
       return { agent, primary, selected }
     })
 
-    const select = Effect.fn("SessionContext.select")(function* (sessionID: SessionSchema.ID) {
-      const session = yield* store.get(sessionID)
-      if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
+    const select = Effect.fn("SessionContext.select")(function* (
+      sessionID: SessionSchema.ID,
+      override?: SessionQueue.Selection,
+    ) {
+      const original = yield* store.get(sessionID)
+      if (!original) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
+      const latest = yield* db
+        .select({ id: SessionMessageTable.id })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "user")))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      const queued =
+        latest &&
+        (yield* db
+          .select({ prepared: SessionQueueEntryTable.prepared })
+          .from(SessionQueueEntryTable)
+          .innerJoin(SessionQueueMessageTable, eq(SessionQueueMessageTable.entry_id, SessionQueueEntryTable.id))
+          .where(
+            and(eq(SessionQueueMessageTable.session_id, sessionID), eq(SessionQueueMessageTable.message_id, latest.id)),
+          )
+          .get()
+          .pipe(Effect.orDie))
+      const intent =
+        override ??
+        (queued?.prepared ? Schema.decodeUnknownSync(SessionQueuePrepared.Info)(queued.prepared).selection : undefined)
+      const session = intent ? { ...original, agent: intent.agent, model: intent.model } : original
       if (session.location.directory !== location.directory || session.location.workspaceID !== location.workspaceID)
         return yield* Effect.interrupt
 
@@ -136,7 +173,7 @@ const layer = Layer.effect(
       const permissions = Permission.merge(agent.info.permissions, session.permissions ?? [])
       const loaded = yield* Effect.all(
         {
-          tools: registry.snapshot(permissions),
+          tools: registry.snapshot(permissions, intent?.tools),
           builtins: builtins.load(),
           discovery: discovery.load(),
           skills: skillInstructions.load(permissions),
@@ -147,6 +184,7 @@ const layer = Layer.effect(
         { concurrency: "unbounded" },
       )
       return {
+        intent,
         session,
         agent: { ...agent, info: agent.info },
         // Ordered from most to least shared across sessions so the baseline stays a reusable
@@ -174,12 +212,13 @@ const layer = Layer.effect(
         model.ref,
       )
       return {
+        intent: selection.intent,
         session: selection.session,
         agent: selection.agent,
         model,
         initial: history.initial,
         messages: history.entries.map((entry) => entry.message),
-        tools: selection.tools,
+        tools: SessionQueueFormat.tools(selection.tools, selection.intent?.format),
       }
     })
 
