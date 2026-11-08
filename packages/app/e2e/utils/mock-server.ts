@@ -7,7 +7,7 @@ import { TranscriptSearch } from "@opencode/schema/transcript-search"
 import { ProjectList } from "@opencode/schema/project-list"
 import { Worktree } from "@opencode/schema/worktree"
 import { Effect, Layer, Option, Predicate, Schema } from "effect"
-import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http"
+import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SERVER } from "./app"
 import {
@@ -50,6 +50,11 @@ export type MockFileContent =
   | undefined
 
 export interface MockServerConfig {
+  queue?: (input: {
+    action: "snapshot" | "submit" | "update" | "resume" | "flush"
+    sessionID: string
+    body?: unknown
+  }) => MockAnswer | Promise<MockAnswer>
   server?: string
   // The machine name `/api/info` reports; omitted like a server that predates it.
   hostname?: string
@@ -259,6 +264,7 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
         const url = new URL(request.url)
 
         if (url.origin !== server || url.pathname !== "/api/event") return originalFetch(request)
+        if (host.__testSseTransports?.[server]) return originalFetch(request)
         state.connections += 1
         const id = state.connections
         let ended = false
@@ -698,6 +704,24 @@ function mockHandlers(
 
   let explicitDirectories: string[] = []
   let explicitRevision = 0
+  const queueMutation = (
+    action: "submit" | "update" | "resume" | "flush",
+    request: HttpServerRequest.HttpServerRequest,
+  ) =>
+    Effect.gen(function* () {
+      const body = yield* request.json.pipe(Effect.orDie)
+      const decoded = Schema.decodeUnknownSync(Schema.Struct({ scope: Schema.Struct({ sessionID: Schema.String }) }))(
+        body,
+      )
+      const answer = yield* Effect.promise(
+        async () =>
+          config.queue?.({ action, sessionID: decoded.scope.sessionID, body }) ?? {
+            status: 501,
+            body: { message: "Queue mutation not configured" },
+          },
+      )
+      return HttpServerResponse.jsonUnsafe(answer.body, { status: answer.status })
+    })
 
   const projectList = config.projectList ?? {
     list: () => ({ projects: explicitDirectories, revision: explicitRevision }),
@@ -712,6 +736,20 @@ function mockHandlers(
 
   return HttpApiBuilder.group(MockApi, "mock", (handlers) =>
     handlers
+      .handleRaw("queueSnapshot", (ctx) =>
+        Effect.promise(async () => {
+          const sessionID = new URL(ctx.request.url, "http://localhost").searchParams.get("sessionID") ?? ""
+          const answer = (await config.queue?.({ action: "snapshot", sessionID })) ?? {
+            status: 200,
+            body: { data: { sessionID, revision: 0, paused: false, blocked: false, items: [] } },
+          }
+          return HttpServerResponse.jsonUnsafe(answer.body, { status: answer.status })
+        }),
+      )
+      .handleRaw("queueSubmit", (ctx) => queueMutation("submit", ctx.request))
+      .handleRaw("queueUpdate", (ctx) => queueMutation("update", ctx.request))
+      .handleRaw("queueResume", (ctx) => queueMutation("resume", ctx.request))
+      .handleRaw("queueFlush", (ctx) => queueMutation("flush", ctx.request))
       .handleRaw("explicitProjects", () =>
         Effect.promise(async () =>
           projectList

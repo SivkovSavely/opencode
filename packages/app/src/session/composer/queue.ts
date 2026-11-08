@@ -14,6 +14,7 @@ import { useServerSDK } from "@/runtime/server/client"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { useLanguage } from "@/runtime/i18n/language"
 import { showToast } from "@/shell/notifications/toast"
+import type { createDurableQueue } from "@/session/queue"
 import {
   createQueueState,
   editingID,
@@ -34,9 +35,9 @@ import {
 
 export function createSessionQueue(input: {
   sessionID: string
+  durable: ReturnType<typeof createDurableQueue>
   draft: ComposerStateTarget
   working: Accessor<boolean>
-  behavior: Accessor<ComposerDelivery>
   restoreFocus: (cursor: number) => void
   background: NonNullable<ComposerSession["background"]>
 }) {
@@ -44,15 +45,20 @@ export function createSessionQueue(input: {
   const server = useServerSDK()
   const location = useWorkspaceLocation()
   const language = useLanguage()
+  const durable = input.durable
 
   const queued = createMemo(() =>
     data.session.pending
       .list(input.sessionID)
-      .filter((item): item is QueuedPrompt => item.type === "user" && item.delivery === "queue"),
+      .filter(
+        (item): item is QueuedPrompt =>
+          !!durable.state.snapshot && !durable.owns(item.id) && item.type === "user" && item.delivery === "queue",
+      ),
   )
 
   const [state, setState] = createSignal(createQueueState(untrack(queued)))
-  const view = createMemo(() => viewQueue(state(), { working: input.working(), behavior: input.behavior() }))
+  // F007 keeps Enter as steer. The old App preference does not change the durable queue shortcut.
+  const view = createMemo(() => viewQueue(state(), { working: input.working(), behavior: "steer" }))
   // OS handles for the machine's expiry timers, keyed by its expiry IDs.
   const timers = new Map<number, ReturnType<typeof setTimeout>>()
   // The bound on the operation in flight, and each running operation's progress, keyed by attempt.
@@ -208,6 +214,19 @@ export function createSessionQueue(input: {
   const run = async (operation: ActiveOperation, progress: MutationProgress) => {
     const attempt = operation.attempt
 
+    if (
+      operation.type === "steer" ||
+      operation.type === "remove" ||
+      operation.type === "undo" ||
+      operation.type === "edit"
+    ) {
+      const id =
+        operation.type === "undo" ? operation.item.id : operation.type === "edit" ? operation.original : operation.id
+      const snapshot = await durable.refresh()?.catch(() => undefined)
+      if (!snapshot || durable.owns(id)) return dispatch({ type: "mutation.failed", attempt, hidden: [] })
+      if (progress.controller.signal.aborted) return
+    }
+
     // SSE retracts and updates materialized timeline messages for a steer or removal, so neither re-syncs the queue.
     if (operation.type === "steer") {
       const background = input.background()
@@ -328,6 +347,8 @@ export function createSessionQueue(input: {
     const signal = progress.controller.signal
     signal.throwIfAborted()
     const pending = await server.api.session.inbox.list({ sessionID: input.sessionID })
+    if (!(await durable.refresh()) || pending.some((item) => item.delivery === "queue" && durable.owns(item.id)))
+      throw new Error("Strict queue entries must be managed separately")
     signal.throwIfAborted()
 
     if (pending.some((item) => item.delivery === "queue" && item.type !== "user"))
@@ -446,7 +467,10 @@ export function createSessionQueue(input: {
   }
 
   return {
-    count: () => view().rows.length,
+    count: () =>
+      view().rows.length +
+      (durable.state.snapshot?.items.filter((item) => item.delivery === "queue" && item.state === "pending").length ??
+        0),
     delivery: () => view().delivery,
     alternate: () => view().alternate,
     editing: () => view().editing,

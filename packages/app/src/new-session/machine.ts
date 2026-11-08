@@ -64,7 +64,7 @@ export type NewSessionStartEvent =
   // Without a message, the MCP controller already reported the failed toggle.
   | { readonly type: "mcp.prepared"; readonly attempt: number }
   | { readonly type: "mcp.failed"; readonly attempt: number; readonly message?: string }
-  | { readonly type: "session.created"; readonly attempt: number }
+  | { readonly type: "session.created"; readonly attempt: number; readonly deferPromotion?: boolean }
   | { readonly type: "session.failed"; readonly attempt: number; readonly message: string }
   | { readonly type: "timed-out"; readonly attempt: number; readonly phase: ActiveState["type"] }
   | { readonly type: "dispose" }
@@ -168,9 +168,12 @@ export function transitionNewSessionStart(
     return rollback(state, event.message === undefined ? undefined : toast(state, event.message))
 
   if (state.type === "session" && event.type === "session.created") {
-    return changed({ type: "started", attempt: state.attempt, directory: state.directory }, [
-      { type: "session.promote", attempt: state.attempt, sessionID: state.sessionID, directory: state.directory },
-    ])
+    return changed(
+      event.deferPromotion
+        ? { type: "idle", attempt: state.attempt }
+        : { type: "started", attempt: state.attempt, directory: state.directory },
+      [{ type: "session.promote", attempt: state.attempt, sessionID: state.sessionID, directory: state.directory }],
+    )
   }
 
   if (state.type === "session" && event.type === "session.failed") return rollback(state, toast(state, event.message))

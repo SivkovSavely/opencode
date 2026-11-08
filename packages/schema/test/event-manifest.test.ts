@@ -176,6 +176,7 @@ describe("public event manifest", () => {
     ])
     expect(SessionEvent.UsageRecorded.durability).toBe("durable")
     expect(EventManifest.Durable.get("session.usage.recorded.1")).toBe(SessionEvent.UsageRecorded)
+    expect(EventManifest.Durable.get("worktree.resolved.1")).toBe(Worktree.Event.Resolved)
     expect(SessionEvent.Definitions).not.toContain(SessionEvent.UsageRecorded)
     expect(EventManifest.Definitions).not.toContain(SessionEvent.UsageRecorded)
     expect(EventManifest.ServerDefinitions).not.toContain(SessionEvent.UsageRecorded)

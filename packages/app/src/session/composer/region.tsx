@@ -61,6 +61,7 @@ import { SessionLocationMissing } from "./location-missing"
 import { SessionPluginPills } from "./plugin-pills"
 import { createTimelineActions, type TimelineActionsView, type TimelinePendingActions } from "./timeline-actions"
 import type { MountedSession, SessionScreen } from "@opencode/plugin/gui"
+import { createDurableQueue } from "@/session/queue"
 
 export function createActiveSessionRegion(input: {
   session: SessionModel
@@ -71,6 +72,7 @@ export function createActiveSessionRegion(input: {
 }) {
   const command = useCommand()
   const data = useData()
+  const durable = createDurableQueue(input.session.identity.sessionID)
   const server = useServerSDK()
   const dialog = useDialog()
   const language = useLanguage()
@@ -300,15 +302,48 @@ export function createActiveSessionRegion(input: {
   const handoffs = useServer().ctx.handoff
 
   const pendingSteer: TimelinePendingActions = {
-    // A prompt held for its Location's agents and models shows as sending until it has a server row.
-    status: (sessionID, messageID) =>
-      handoffs.held(sessionID, messageID) ? "sending" : data.session.pending.status(sessionID, messageID),
-    queue: ({ sessionID, messageID }) =>
-      server.api.session.inbox
+    confirmed: (sessionID, messageID) =>
+      durable.state.snapshot?.sessionID === sessionID &&
+      durable.state.snapshot.items.some(
+        (item) => item.messageID === messageID && item.state === "pending" && item.delivery === "steer",
+      ) === true,
+    status: (sessionID, messageID) => {
+      if (handoffs.held(sessionID, messageID)) return "sending"
+      const snapshot = durable.state.snapshot
+      if (snapshot?.sessionID !== sessionID) return data.session.pending.status(sessionID, messageID)
+      const strict = snapshot.items.find((item) => item.messageID === messageID)
+      return strict
+        ? strict.state === "pending" && strict.delivery === "steer"
+          ? "steering"
+          : undefined
+        : durable.owns(messageID)
+          ? undefined
+          : data.session.pending.status(sessionID, messageID)
+    },
+    queue: async ({ sessionID, messageID }) => {
+      const snapshot = await durable.refresh()?.catch(() => undefined)
+      if (snapshot?.sessionID !== sessionID) return notifyFailed()
+      const strict = snapshot.items.find((item) => item.messageID === messageID)
+      if (strict) {
+        if (!(await durable.mutate({ action: "convert", id: strict.id, delivery: "queue" }))) notifyFailed()
+        return
+      }
+      if (durable.owns(messageID)) return
+      return server.api.session.inbox
         .update({ sessionID, inboxID: messageID, delivery: "queue" })
-        .then(() => undefined, notifyFailed),
-    remove: ({ sessionID, messageID }) =>
-      server.api.session.inbox.cancel({ sessionID, inboxID: messageID }).then(() => undefined, notifyFailed),
+        .then(() => undefined, notifyFailed)
+    },
+    remove: async ({ sessionID, messageID }) => {
+      const snapshot = await durable.refresh()?.catch(() => undefined)
+      if (snapshot?.sessionID !== sessionID) return notifyFailed()
+      const strict = snapshot.items.find((item) => item.messageID === messageID)
+      if (strict) {
+        if (!(await durable.mutate({ action: "delete", id: strict.id }))) notifyFailed()
+        return
+      }
+      if (durable.owns(messageID)) return
+      return server.api.session.inbox.cancel({ sessionID, inboxID: messageID }).then(() => undefined, notifyFailed)
+    },
   }
 
   useComposerCommands()
@@ -368,6 +403,7 @@ export function createActiveSessionRegion(input: {
         sessionID
           ? createSessionComposerController({
               sessionID,
+              durable,
               sessionKey: input.session.identity.sessionKey,
               controls,
               dock,

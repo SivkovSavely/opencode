@@ -122,10 +122,19 @@ export interface ComposerStateValue {
   readonly quoteSource: ReturnType<typeof createComposerQuoteSource>
   readonly set: (prompt: Prompt, cursorPosition?: number) => void
   readonly reset: () => void
+  readonly queueRetry: {
+    readonly current: () => ComposerStore["queueRetry"]
+    readonly set: (retry: ComposerStore["queueRetry"]) => void
+  }
+  readonly flush: () => Promise<void>
   readonly capture: () => ComposerStateValue
 }
 
-function createComposerStateValue(store: ComposerStore, setStore: SetStoreFunction<ComposerStore>): ComposerStateValue {
+function createComposerStateValue(
+  store: ComposerStore,
+  setStore: SetStoreFunction<ComposerStore>,
+  flush = async () => {},
+): ComposerStateValue {
   const actions = createComposerActions(setStore)
   // The quote whose comment editor is open, by key; a request made before the composer shows waits for it.
   const quoteComment = createQuoteCommentController()
@@ -223,6 +232,11 @@ function createComposerStateValue(store: ComposerStore, setStore: SetStoreFuncti
     quoteSource,
     set: (prompt: Prompt, cursorPosition?: number) => actions.set(prompt, cursorPosition),
     reset: () => actions.reset(),
+    queueRetry: {
+      current: () => store.queueRetry,
+      set: (retry: ComposerStore["queueRetry"]) => setStore("queueRetry", () => retry),
+    },
+    flush,
     capture: () => value,
   }
 
@@ -234,9 +248,9 @@ function createPersistedComposer(
   initial?: InitialPrompt,
   platform?: Platform,
 ) {
-  const [store, setStore, _, ready] = persisted(target, ComposerStore, initialComposerStore(initial), platform)
+  const [store, setStore, _, ready, flush] = persisted(target, ComposerStore, initialComposerStore(initial), platform)
 
-  return { ready, ...createComposerStateValue(store, setStore) }
+  return { ready, ...createComposerStateValue(store, setStore, flush) }
 }
 
 export function createComposerState(

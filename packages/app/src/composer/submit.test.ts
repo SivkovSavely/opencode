@@ -15,6 +15,8 @@ import type {
 import { createMemoryComposerState, type Prompt } from "./state"
 import { composerSubmitView } from "./machine"
 import { clearSwitchedModel, createComposerSubmit } from "./submit"
+import type { SessionQueue } from "@opencode/schema/session-queue"
+import { composerSecrets } from "@/secrets/composer-secret-state"
 import { createSteerBackground } from "@/session/requests/steer-background"
 import { setMediaBlobLoader } from "@/runtime/persistence/drafts"
 import type { ComposerStateTarget } from "./submission-state"
@@ -96,9 +98,13 @@ function submitInput(
     remove() {},
     restore() {},
   },
+  queue?: Parameters<typeof createComposerSubmit>[0]["queue"],
+  secretScope?: () => string,
 ) {
   return createComposerSubmit({
     adapter,
+    queue,
+    secretScope,
     ready,
     mode: () => mode,
     commands,
@@ -227,6 +233,164 @@ function text(state: ComposerStateTarget) {
 }
 
 describe("Composer submission", () => {
+  test("strict queue rejects secret references before starting a session and preserves the draft", async () => {
+    const state = createMemoryComposerState({ prompt: "/queue follow up" }).capture()
+    const calls: string[] = []
+    const key = "dir:strict-queue"
+    const secret = { name: "EXAMPLE", scope: "global" } as const
+    composerSecrets.attach(key, secret)
+    const submit = submitInput(
+      fresh(state, async () => {
+        calls.push("start")
+        return { session: session({ calls }), cleanupReady: Promise.resolve() }
+      }),
+      { missingSelection() {}, unqueueable: () => calls.push("unsupported"), failed() {} },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { manage: async () => false, admit: async () => void calls.push("admit"), success() {} },
+      () => key,
+    )
+
+    try {
+      await submit.submit(new Event("submit"))
+      expect(calls).toEqual(["unsupported"])
+      expect(state.current()[0]).toMatchObject({ content: "/queue follow up" })
+      expect(composerSecrets.attached(key)).toEqual([secret])
+    } finally {
+      composerSecrets.clearAttached(key)
+    }
+  })
+
+  test("an unchanged retry keeps its secret references and ID, but changing scope needs a new ID", async () => {
+    const state = createMemoryComposerState({ prompt: "review" }).capture()
+    const sent: Parameters<ComposerSession["data"]["session"]["prompt"]>[0][] = []
+    const failed = { settled: Promise.withResolvers<void>() }
+    const target = session({
+      calls: [],
+      prompt: async (value) => {
+        sent.push(value)
+        throw new Error("offline")
+      },
+    })
+    const key = `session:${target.id}`
+    const secret = { name: "EXAMPLE", scope: "project", projectID: "local" } as const
+    composerSecrets.attach(key, secret)
+    const submit = submitInput(
+      active(state, target),
+      { missingSelection() {}, unqueueable() {}, failed: () => failed.settled.resolve() },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => key,
+    )
+    const send = async () => {
+      failed.settled = Promise.withResolvers<void>()
+      await submit.submit(new Event("submit"))
+      await failed.settled.promise
+      return sent.at(-1)
+    }
+
+    try {
+      const first = await send()
+      expect(first?.id).toBeDefined()
+      expect(composerSecrets.attached(key)).toEqual([secret])
+      const retry = await send()
+      expect(retry?.id).toBe(first?.id)
+      expect(retry?.metadata?.secrets).toEqual([{ name: "EXAMPLE", scope: "project" }])
+      composerSecrets.attach(key, { name: "EXAMPLE", scope: "global" })
+      expect((await send())?.id).not.toBe(first?.id)
+    } finally {
+      composerSecrets.clearAttached(key)
+    }
+  })
+
+  test("strict queue admission captures the default variant and leaves edits made before acknowledgment", async () => {
+    const state = createMemoryComposerState({ prompt: "/queue front follow up" }).capture()
+    const calls: string[] = []
+    const admitted = Promise.withResolvers<void>()
+    const captured: { payload: SessionQueue.Payload; front: boolean }[] = []
+    const ctl = controls()
+    ctl.model.selection = { ...selection, variant: { ...selection.variant, current: () => undefined } }
+    const submit = submitInput(
+      active(state, session({ calls }), () => ctl),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        manage: async () => false,
+        admit: async (_session, payload, front) => {
+          captured.push({ payload, front })
+          await admitted.promise
+        },
+        success: () => calls.push("ack"),
+      },
+    )
+
+    const sending = submit.submit(new Event("submit"))
+    await submit.submit(new Event("submit"))
+    expect(state.current()[0]).toMatchObject({ content: "/queue front follow up" })
+    state.set([{ type: "text", content: "keep this edit", start: 0, end: 14 }], 14)
+    admitted.resolve()
+    await sending
+    expect(captured).toMatchObject([
+      { payload: { kind: "prompt", text: "follow up", model: { variant: "default" } }, front: true },
+    ])
+    expect(calls).toEqual(["ack"])
+    expect(state.current()[0]).toMatchObject({ content: "keep this edit" })
+  })
+
+  test("strict queue sends the explicit default only in the receipt payload, not the native new Session model", async () => {
+    const state = createMemoryComposerState({ prompt: "/queue follow up" }).capture()
+    const ctl = controls()
+    ctl.model.selection = { ...selection, variant: { ...selection.variant, current: () => undefined } }
+    const native: Parameters<NewSessionComposerAdapter["start"]>[0][] = []
+    const queued: SessionQueue.Payload[] = []
+    const adapter = fresh(state, async (selection) => {
+      native.push(selection)
+      return { session: session({ calls: [] }), cleanupReady: Promise.resolve() }
+    })
+    const submit = submitInput(
+      { ...adapter, controls: () => ctl },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        manage: async () => false,
+        admit: async (_session, payload) => {
+          queued.push(payload)
+        },
+        success() {},
+      },
+    )
+
+    await submit.submit(new Event("submit"))
+
+    expect(native).toEqual([
+      { agent: "build", model: { modelID: "model-1", providerID: "provider-1" }, variant: undefined },
+    ])
+    expect(queued).toMatchObject([{ model: { variant: "default" } }])
+  })
+
   test("retains the submitting session before waiting for server admission", async () => {
     const calls: string[] = []
 
@@ -1079,6 +1243,23 @@ describe("Composer submission", () => {
     await admitted.promise
 
     expect(calls).toEqual(["admit", "send"])
+  })
+
+  test("commits an explicit default when the session's variant was unset", async () => {
+    const state = createMemoryComposerState({ prompt: "continue" }).capture()
+    const calls: string[] = []
+    const admitted = Promise.withResolvers<void>()
+    const selected = controls()
+    selected.model.selection = { ...selection, submissionVariant: () => "default" }
+    const target = session({
+      calls,
+      current: () => ({ agent: "build", model: { providerID: "provider-1", id: "model-1" } }),
+      prompt: async () => admitted.resolve(),
+    })
+
+    await submitInput(active(state, target, () => selected)).submit(new Event("submit"))
+    await admitted.promise
+    expect(calls).toEqual(["admit", "switch-model", "send"])
   })
 
   test("skips switchModel after a remote switch clears the cached local switch", async () => {

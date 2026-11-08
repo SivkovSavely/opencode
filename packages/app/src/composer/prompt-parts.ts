@@ -1,6 +1,7 @@
 import type { PromptAttachmentReference } from "./comment-note"
 import type { AttachmentMentionPart, ContentPart, ImageAttachmentPart, PathAttachmentPart, Prompt } from "./state"
 import { parseSessionMention, serializeSessionMention } from "@opencode/util/session-mention"
+import { unwrap } from "solid-js/store"
 
 export type InlinePart = Exclude<ContentPart, ImageAttachmentPart | PathAttachmentPart>
 
@@ -211,9 +212,7 @@ export function insertAttachmentMention(
 }
 
 export function clonePrompt(prompt: Prompt): Prompt {
-  return prompt.map((part) =>
-    part.type === "file" ? { ...part, selection: part.selection ? { ...part.selection } : undefined } : { ...part },
-  )
+  return structuredClone(unwrap(prompt))
 }
 
 export function promptLength(prompt: Prompt) {

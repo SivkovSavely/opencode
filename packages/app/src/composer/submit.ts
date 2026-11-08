@@ -1,4 +1,6 @@
 import { SessionMessage } from "@opencode/schema/session-message"
+import { QueueCommand } from "@opencode/schema/queue-command"
+import type { SessionQueue } from "@opencode/schema/session-queue"
 import type { SessionMessageUser } from "@opencode/client/promise"
 import { createEffect, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
 import type { PromptComment } from "./comment-note"
@@ -39,16 +41,14 @@ import {
   type SubmitSnapshot,
 } from "./machine"
 import { retryFingerprint } from "./retry"
-import type { AttachedSecret } from "@/secrets/composer-secret-state"
+import { composerSecrets, secretScopeKey } from "@/secrets/composer-secret-state"
+import { buildQueuePayload } from "./queue-payload"
 import {
   SERVER_PROMPT_STATUS,
   transitionPromptStatus,
   type PromptStatusEvent,
   type PromptStatusState,
 } from "./prompt-status-machine"
-
-// Secrets captured synchronously at submit time, keyed by submission message ID so they never race with clear().
-const capturedSecrets = new Map<string, readonly AttachedSecret[]>()
 
 // The model each session was last switched to from this client, by session ID.
 const switched = new Map<string, string>()
@@ -105,6 +105,11 @@ type Gate = { open: Promise<void>; cancel: () => void }
 const waiting = new Map<string, Set<Gate>>()
 
 type ComposerSubmitInput = {
+  queue?: {
+    manage: (intent: Exclude<QueueCommand.Result, { type: "enqueue" }>, session?: ComposerSession) => Promise<boolean>
+    admit: (session: ComposerSession, payload: SessionQueue.Payload, front: boolean) => Promise<void>
+    success: (session: ComposerSession) => void
+  }
   adapter: ComposerAdapter
   mode: Accessor<"normal" | "shell">
   commands: Accessor<readonly { name: string }[] | undefined>
@@ -134,11 +139,7 @@ type ComposerSubmitInput = {
     remove: (path: string, id: string) => void
     restore: (comments: PromptHistoryComment[]) => void
   }
-  secrets?: {
-    capture: () => AttachedSecret[]
-    clear: () => void
-    restore: (secrets: readonly AttachedSecret[]) => void
-  }
+  secretScope?: () => string
 }
 
 // The submit lifecycle is `transitionComposerSubmit`; this runs its effects and turns their results into events.
@@ -229,6 +230,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
           id: effect.snapshot.id,
           prompt: effect.snapshot.draft.prompt,
           context: effect.snapshot.draft.context,
+          secrets: effect.snapshot.draft.secrets?.items,
           images: effect.snapshot.draft.prompt.filter((part): part is ImageAttachmentPart => part.type === "image"),
         }),
       })
@@ -261,6 +263,21 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
         () => dispatch({ type: "run.settled", attempt: effect.attempt, sent: true }),
         (error) => {
           input.notify.failed("command", error)
+          dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
+        },
+      )
+
+      return
+    }
+
+    if (effect.type === "queue.run") {
+      const queue = input.queue
+      if (!queue) return dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
+
+      void runQueue(input, queue, effect).then(
+        (sent) => dispatch({ type: "run.settled", attempt: effect.attempt, sent }),
+        (error) => {
+          input.notify.failed(effect.intent.type === "enqueue" ? "prompt" : "command", error)
           dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
         },
       )
@@ -321,8 +338,8 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
               : { type: "submit.aborted", attempt: effect.attempt },
           ),
         (error) => {
+          input.notify.failed(effect.value.mode === "shell" ? "shell" : "prompt", error)
           dispatch({ type: "submit.aborted", attempt: effect.attempt })
-          throw error
         },
       )
 
@@ -450,6 +467,19 @@ function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false)
   const queueFirst = first && mode === "normal" && input.adapter.kind === "active-session" && input.adapter.working()
 
   const context = target.context.items().map(cloneContextItem)
+  const key = input.secretScope?.()
+  const delivery = queueFirst ? "queue" : (input.delivery?.(alternate) ?? "steer")
+  const attachments = prompt.some((part) => part.type !== "text") || context.length > 0
+  const intent = input.queue && mode === "normal" ? QueueCommand.parse(text, attachments) : undefined
+  const clientCommand = !intent && mode === "normal" ? input.clientCommand?.(text) : undefined
+  const explicit =
+    input.queue && !queueFirst && !intent && !clientCommand && delivery === "queue" && (text.trim() || attachments)
+      ? mode === "shell" && text.trim()
+        ? { type: "enqueue" as const, kind: "shell" as const, front: false, body: text, command: text }
+        : mode === "normal"
+          ? QueueCommand.parse(`/queue front ${text}`, attachments)
+          : undefined
+      : undefined
 
   return {
     draft: {
@@ -458,6 +488,7 @@ function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false)
       preserveDraft: false,
       prompt,
       context,
+      secrets: key ? { key, items: [...composerSecrets.attached(key)] } : undefined,
       sources: context.flatMap((item) => {
         const source = target.quoteSource.state.sources[item.key]
 
@@ -468,24 +499,88 @@ function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false)
     text,
     mode,
     alternate,
-    delivery: queueFirst ? "queue" : (input.delivery?.(alternate) ?? "steer"),
+    delivery,
     first: queueFirst,
     selection: currentSelection(input),
     loading: input.adapter.controls().model.loading,
     retry: target.retry.current(),
-    id: (() => {
-      const id = SessionMessage.ID.create()
-      const attached = input.secrets?.capture() ?? []
-
-      if (attached.length > 0) capturedSecrets.set(id, attached)
-
-      return id
-    })(),
+    id: SessionMessage.ID.create(),
     commands: input.commands(),
-    clientCommand: mode === "normal" ? input.clientCommand?.(text) : undefined,
+    clientCommand,
+    queue: intent ?? (explicit?.type === "enqueue" ? { ...explicit, front: false } : explicit),
     comments: input.comments.capture(),
     session: input.adapter.kind === "active-session" ? input.adapter.session() : undefined,
   }
+}
+
+async function runQueue(
+  input: ComposerSubmitInput,
+  queue: NonNullable<ComposerSubmitInput["queue"]>,
+  effect: Extract<ComposerSubmitEffect, { type: "queue.run" }>,
+) {
+  const snapshot = effect.snapshot
+  const draft = snapshot.draft
+  const unchanged = (target: CapturedDraft["target"]) =>
+    JSON.stringify(serializePrompt(target.current())) === JSON.stringify(serializePrompt(draft.prompt)) &&
+    JSON.stringify(target.context.items()) === JSON.stringify(draft.context) &&
+    target.mode.current() === snapshot.mode
+
+  const clear = (target: CapturedDraft["target"]) => {
+    if (!unchanged(draft.initial) || !unchanged(target)) return
+    target.reset()
+    draft.context.forEach((item) => target.context.remove(item.key))
+    target.mode.set("normal")
+    if (JSON.stringify(input.comments.capture()) === JSON.stringify(snapshot.comments)) input.comments.clear()
+  }
+
+  if (!("selection" in effect)) {
+    const managed = await queue.manage(effect.intent, snapshot.session)
+    if (managed && unchanged(draft.initial)) draft.initial.reset()
+    return managed
+  }
+
+  const selection = effect.selection
+  if (
+    (effect.intent.kind === "shell" || effect.intent.kind === "compact") &&
+    (draft.context.length || draft.prompt.some((part) => part.type !== "text"))
+  ) {
+    input.notify.unqueueable()
+    return false
+  }
+  let target = draft.initial
+  const started = snapshot.session
+    ? { session: snapshot.session, cleanupReady: Promise.resolve(), complete: undefined }
+    : input.adapter.kind === "new-session"
+      ? await input.adapter.start(
+          selection,
+          {
+            target: () => target,
+            retarget: (next) => {
+              target = next
+              clear(next)
+            },
+          },
+          handoffMessage({ id: snapshot.id, prompt: draft.prompt, context: draft.context, images: [], selection }),
+          { deferPromotion: true },
+        )
+      : undefined
+  if (!started) return false
+
+  const payload = await buildQueuePayload({
+    intent: effect.intent,
+    prompt: draft.prompt,
+    context: draft.context,
+    // The strict payload distinguishes an explicit Default from inheritance; native model selection omits it.
+    selection: { ...selection, variant: selection.variant ?? "default" },
+    directory: started.session.directory,
+    original: snapshot.text,
+  })
+  await started.cleanupReady
+  await queue.admit(started.session, payload, effect.intent.front)
+  if (started.complete) await started.complete()
+  else clear(draft.initial)
+  queue.success(started.session)
+  return true
 }
 
 async function runClientCommand(input: ComposerSubmitInput, prompt: Prompt, run: () => void | Promise<void>) {
@@ -512,7 +607,7 @@ async function startSession(
   const images = await Promise.all(
     submission.images.map(async (image) => ({
       ...image,
-      blob: { ...image.blob, url: (await resolveBlobUrl(image.blob).catch(() => undefined)) ?? image.blob.url },
+      blob: { ...image.blob, url: (await resolveBlobUrl(image.blob)) ?? image.blob.url },
     })),
   )
 
@@ -572,9 +667,20 @@ function clearComposer(input: ComposerSubmitInput, draft: CapturedDraft, kind: S
 
   if (kind === "prompt") {
     // Like the TUI, sent context goes with the prompt rather than riding along on the next one.
-    draft.context.forEach((item) => target.context.remove(item.key))
-    input.comments.clear()
-    input.secrets?.clear()
+    draft.context.forEach((item) => {
+      const current = target.context.items().find((entry) => entry.key === item.key)
+      const source = draft.sources.find((entry) => entry.key === item.key)?.source
+      if (
+        JSON.stringify(current) === JSON.stringify(item) &&
+        JSON.stringify(target.quoteSource.state.sources[item.key]) === JSON.stringify(source)
+      )
+        target.context.remove(item.key)
+    })
+    if (!comments || JSON.stringify(input.comments.capture()) === JSON.stringify(comments)) input.comments.clear()
+    const secrets = draft.secrets
+    secrets?.items.forEach((item) => {
+      if (composerSecrets.attached(secrets.key).includes(item)) composerSecrets.detach(secrets.key, item.name)
+    })
   }
 
   if (draft.initial !== target) draft.initial.reset()
@@ -628,12 +734,12 @@ function submissionText(prompt: Prompt) {
 
 // A held prompt has no agent or model until its Location's catalog loads.
 function handoffMessage(
-  value: Pick<ComposerSubmission, "id" | "prompt" | "context" | "images"> & { selection?: ComposerSelection },
+  value: Pick<ComposerSubmission, "id" | "prompt" | "context" | "images" | "secrets"> & { selection?: ComposerSelection },
 ): SessionMessageUser {
   const serialized = serializePrompt(value.prompt)
   const text = submissionText(serialized)
   const attachmentMentions = collectAttachmentMentions(serialized)
-  const attached = capturedSecrets.get(value.id)
+  const attached = value.secrets
 
   const baseMetadata = {
     displayText: text,
@@ -780,6 +886,7 @@ function restoreSubmission(
   input: ComposerSubmitInput,
   submission: {
     draft: CapturedDraft
+    session: ComposerSession
     value: ComposerSubmission
     kind: SubmissionKind
     comments: PromptHistoryComment[]
@@ -789,13 +896,6 @@ function restoreSubmission(
   const value = submission.value
 
   if (!restoreDraft(input, { ...submission, mode: value.mode }, back)) return false
-
-  const failedSecrets = capturedSecrets.get(value.id)
-
-  if (failedSecrets) {
-    capturedSecrets.delete(value.id)
-    input.secrets?.restore(failedSecrets)
-  }
 
   // Only a prompt was admitted under its ID. A recovered follow-up changes the payload, so it needs a new one.
   if (submission.kind.type === "prompt" && !back.following)
@@ -807,7 +907,7 @@ function restoreSubmission(
 // Puts a cleared draft back, unless the composer changed since it cleared: then the edit is the user's.
 function restoreDraft(
   input: ComposerSubmitInput,
-  submission: { draft: CapturedDraft; mode: "normal" | "shell"; comments: PromptHistoryComment[] },
+  submission: { draft: CapturedDraft; mode: "normal" | "shell"; comments: PromptHistoryComment[]; session?: ComposerSession },
   back: ClearedComposer,
 ) {
   const target = submission.draft.target
@@ -866,6 +966,15 @@ function restoreDraft(
     ...target.context.items().filter((item) => (back.edited || !isCommentItem(item)) && !sent.has(item.key)),
   ])
   submission.draft.sources.forEach((item) => target.quoteSource.add(item.key, item.source))
+
+  const secrets = submission.draft.secrets
+  if (secrets?.items.length) {
+    const key =
+      target !== submission.draft.initial && submission.session
+        ? secretScopeKey(submission.session.id, submission.session.directory)
+        : secrets.key
+    if (!composerSecrets.attached(key).length) composerSecrets.restore(key, secrets.items)
+  }
 
   if (target !== input.adapter.state) return true
 
@@ -974,6 +1083,8 @@ async function applySelection(
     if (
       current?.agent === selection.agent &&
       !current.revert &&
+      // An explicit child default must suppress the agent's configured variant even on an unset session.
+      (selection.variant !== "default" || current.model?.variant === "default") &&
       saved === model &&
       (switched.get(session.id) ?? model) === model
     )
@@ -1035,7 +1146,7 @@ async function admitPrompt(
   // A retried admission reuses the first commit rather than switching again.
   let committed: Promise<unknown> | undefined
 
-  const attached = capturedSecrets.get(value.id)
+  const attached = value.secrets
 
   const baseMetadata = {
     displayText: request.displayText,
@@ -1075,7 +1186,6 @@ async function admitPrompt(
   turn.joined()
   // An admission that fails is tried once more. A cancelled one is not: the person stopped it.
   await sending.catch((error) => (error === CANCELLED ? Promise.reject(error) : session.data.session.prompt(admission)))
-  capturedSecrets.delete(value.id)
   session.data.session.acceptSend(session.id)
 }
 

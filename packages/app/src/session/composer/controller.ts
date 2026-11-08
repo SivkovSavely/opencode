@@ -4,7 +4,6 @@ import type { ComposerControls } from "@/composer/adapter"
 import { setCursorPosition } from "@/composer/editor/dom"
 import { promptLength } from "@/composer/prompt-parts"
 import { createComposerModel } from "@/composer/model"
-import { useSettings } from "@/settings/model"
 import { createActiveComposerAdapter } from "./adapter"
 import { useComposerFocus } from "./focus"
 import { needsRealComposerFocus } from "./focus-machine"
@@ -13,12 +12,12 @@ import { createSessionComposerRegionController } from "./session-composer-region
 
 export function createSessionComposerController(input: {
   sessionID: string
+  durable: Parameters<typeof createSessionQueue>[0]["durable"]
   sessionKey: Accessor<string>
   controls: Accessor<ComposerControls>
   dock: Parameters<typeof createSessionComposerRegionController>[0]
   takeBack: () => Promise<void>
 }) {
-  const settings = useSettings()
   const dialog = useDialog()
   const focus = useComposerFocus(input.sessionID)
   const region = createSessionComposerRegionController(input.dock)
@@ -41,9 +40,9 @@ export function createSessionComposerController(input: {
 
   const queue = createSessionQueue({
     sessionID: input.sessionID,
+    durable: input.durable,
     draft: adapter.state,
     working: adapter.working,
-    behavior: settings.general.followUpBehavior,
     background,
     restoreFocus: (cursor) => {
       const target = editor()

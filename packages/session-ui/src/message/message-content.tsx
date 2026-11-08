@@ -691,7 +691,9 @@ export function CurrentUserMessageDisplay(props: {
     <div
       ref={root}
       data-component="user-message"
-      data-pending={waiting() ? "true" : undefined}
+      data-pending={
+        waiting() ? (props.actions?.pending?.confirmed?.(props.message.id) ? "confirmed" : "true") : undefined
+      }
       data-run-folded={folded() ? "" : undefined}
       data-run-above={meetsAbove() ? "" : undefined}
       data-run-hovered={props.runHovered ? "" : undefined}

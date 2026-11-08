@@ -98,9 +98,7 @@ export type ComposerSession = {
     }
   }
   file: {
-    list: (
-      input: Parameters<ServerSDK["api"]["file"]["list"]>[0],
-    ) => Promise<{ data: readonly { path: string }[] }>
+    list: (input: Parameters<ServerSDK["api"]["file"]["list"]>[0]) => Promise<{ data: readonly { path: string }[] }>
   }
   data: {
     location: { command: Pick<Data["location"]["command"], "list"> }
@@ -155,7 +153,10 @@ export type NewSessionComposerAdapter = ComposerAdapterBase & {
     selection: ComposerSelection,
     submission: ComposerSubmissionHandle,
     message: SessionMessageUser,
-  ) => Promise<{ session: ComposerSession; cleanupReady: Promise<void>; complete?: () => Promise<void> } | undefined>
+    options?: { deferPromotion: boolean },
+  ) => Promise<
+    { session: ComposerSession; cleanupReady: Promise<void>; complete?: () => Promise<void | boolean> } | undefined
+  >
 }
 
 export type ComposerAdapter = ActiveComposerAdapter | NewSessionComposerAdapter

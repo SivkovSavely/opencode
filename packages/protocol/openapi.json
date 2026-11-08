@@ -31825,6 +31825,30 @@
                 "items": {
                   "$ref": "#/components/schemas/PromptInput.FileAttachment"
                 }
+              },
+              "agents": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Prompt.AgentAttachment"
+                }
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PromptInput.SkillAttachment"
+                }
+              },
+              "selection": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "$ref": "#/components/schemas/Model.Ref"
+                  },
+                  "variant": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "required": ["kind", "agent", "model", "command", "arguments"],
@@ -31975,6 +31999,18 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/PromptInput.FileAttachment"
+            }
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Prompt.AgentAttachment"
+            }
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PromptInput.SkillAttachment"
             }
           }
         },

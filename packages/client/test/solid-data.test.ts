@@ -2043,6 +2043,49 @@ test.each([
 })
 
 test.each([
+  { type: "user", payload: { text: "Waiting" } },
+  { type: "synthetic", payload: { text: "Waiting", description: "Queued notice" } },
+] as const)("delivery preserves the $type message creation clock", (item) => {
+  const setup = transcript([])
+  const sessionID = "ses_refresh"
+  const inboxID = "msg_input"
+  try {
+    setup.emit({
+      id: "evt_input",
+      created: 1_000,
+      type: "session.inbox.enqueued",
+      durable: { aggregateID: sessionID, seq: 1, version: 1 },
+      data: { sessionID, inboxID, item: { ...item, delivery: "steer" } },
+    })
+    setup.emit({
+      id: "evt_intervening",
+      created: 2_000,
+      type: "session.synthetic",
+      durable: { aggregateID: sessionID, seq: 2, version: 1 },
+      data: { sessionID, text: "While waiting" },
+    })
+    const message = { id: inboxID, type: item.type, ...item.payload, time: { created: 1_000 } }
+    expect(setup.data.session.message.get(sessionID, inboxID)).toMatchObject(message)
+    expect(setup.data.session.input.has(sessionID, inboxID)).toBe(true)
+    expect(setup.ids()).toEqual([inboxID, "msg_intervening"])
+
+    setup.emit({
+      id: "evt_delivered",
+      created: 3_000,
+      type: "session.inbox.delivered",
+      durable: { aggregateID: sessionID, seq: 3, version: 1 },
+      data: { sessionID, inboxID },
+    })
+
+    expect(setup.data.session.input.has(sessionID, inboxID)).toBe(false)
+    expect(setup.ids()).toEqual(["msg_intervening", inboxID])
+    expect(setup.data.session.message.get(sessionID, inboxID)).toMatchObject(message)
+  } finally {
+    setup.dispose()
+  }
+})
+
+test.each([
   { name: "that still waits stays one row, after the newest page", delivered: false },
   { name: "delivered while its events were missed is placed by the server", delivered: true },
 ])("an input $name", async (item) => {

@@ -6,6 +6,7 @@ import type { SessionMessageUser } from "@opencode/client/promise"
 import type { SessionUserActions } from "@opencode/session-ui/actions"
 import { useData } from "@opencode/session-ui/context"
 import { Button } from "@opencode/ui/button"
+import { useDialog } from "@opencode/ui/context/dialog"
 import { Icon } from "@opencode/ui/icon"
 import { IconButton } from "@opencode/ui/icon-button"
 import { Menu } from "@opencode/ui/menu"
@@ -43,6 +44,7 @@ import { SessionHeaderSpacer } from "@/session/header/session-header"
 import { SessionHeaderGap } from "@/session/header/drag-area"
 import { SessionWorkingIndicator } from "@/session/header/session-working-indicator"
 import type { BlockingTask } from "@/session/requests/background"
+import { DialogQueue } from "@/session/dialog-queue"
 
 type SessionBackground = {
   blocking: Accessor<BlockingTask[]>
@@ -162,6 +164,7 @@ function MessageTimelineView(
   },
 ) {
   const language = useLanguage()
+  const dialog = useDialog()
   const command = useCommand()
   const pluginScoped = usePluginScoped()
   const server = useServer()
@@ -814,6 +817,9 @@ function MessageTimelineView(
                         </Menu.Item>
                         <Menu.Item onSelect={() => command.trigger("session.jumpToMessage")}>
                           {language.t("session.jump.menu")}
+                        </Menu.Item>
+                        <Menu.Item onSelect={() => dialog.show(() => <DialogQueue sessionID={id} />)}>
+                          {language.t("queue.title")}
                         </Menu.Item>
                         <Menu.Item onSelect={() => command.trigger("session.bookmark")}>
                           {language.t(

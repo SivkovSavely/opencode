@@ -42,21 +42,23 @@ describe("transitionMessageAction", () => {
   })
 
   test.each([
-    ["revert", "fork"],
-    ["fork", "revert"],
-  ] as const)("a running %s blocks %s until it settles", (first, second) => {
-    const running = replay([{ type: "requested", action: first, capabilities: delivered }])
+    ["queue", "remove", steer],
+    ["remove", "queue", steer],
+    ["revert", "fork", delivered],
+    ["fork", "revert", delivered],
+  ] as const)("a running %s blocks %s until it settles", (first, second, capabilities) => {
+    const running = replay([{ type: "requested", action: first, capabilities }])
 
-    expect(viewMessageActions(running, delivered).disabled).toMatchObject({ revert: true, fork: true })
+    expect(viewMessageActions(running, capabilities).disabled).toMatchObject({ [first]: true, [second]: true })
 
-    const blocked = transitionMessageAction(running, { type: "requested", action: second, capabilities: delivered })
+    const blocked = transitionMessageAction(running, { type: "requested", action: second, capabilities })
 
     expect(blocked.state).toBe(running)
     expect(blocked.effects).toEqual([])
 
     const settled = replay([{ type: "succeeded", attempt: 1 }], running)
 
-    expect(viewMessageActions(settled, delivered).disabled).toMatchObject({ revert: false, fork: false })
+    expect(viewMessageActions(settled, capabilities).disabled).toMatchObject({ [first]: false, [second]: false })
   })
 
   test("keeps the lock when a pending steer is delivered mid-request", () => {

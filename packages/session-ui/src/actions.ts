@@ -49,6 +49,8 @@ export type SessionUserActions = {
    */
   pending?: {
     status: (messageID: string) => "starting" | "steering" | "stranded" | "queued" | "sending" | undefined
+    /** Confirmed pending-steer membership, distinct from an optimistic sending state. */
+    confirmed?: (messageID: string) => boolean
     queue: (input: { sessionID: string; messageID: string }) => Promise<void>
     remove: (input: { sessionID: string; messageID: string }) => Promise<void>
   }

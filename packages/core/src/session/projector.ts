@@ -1251,7 +1251,8 @@ function projectSession(
           id: event.data.inboxID,
           sessionID: event.data.sessionID,
         })
-        const time = { created: DateTime.makeUnsafe(event.created) }
+        // The delivery event still owns the transcript sequence; creation belongs to admission.
+        const time = { created: DateTime.makeUnsafe(input.timeCreated) }
         if (input.type === "user")
           yield* insertMessage(db, event, {
             id: input.id,

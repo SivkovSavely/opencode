@@ -35,6 +35,61 @@ const platform: Platform = {
 }
 
 describe("prompt persistence", () => {
+  test("PASS1 failed unchanged draft checkpoints write again and preserve retry identity after reopen", async () => {
+    const documents = new Map<string, string>()
+    let failed = true
+    let writes = 0
+    const draftStore = createDraftStore({
+      get: async (key) => documents.get(key) ?? null,
+      set: async (key, value) => {
+        writes++
+        if (failed) throw new Error("checkpoint unavailable")
+        documents.set(key, value)
+        return []
+      },
+      remove: async () => {},
+      putBlob: async () => "unused",
+      getBlob: async () => null,
+    })
+    const host = {
+      platform: "web" as const,
+      draftStore,
+      openExternal() {},
+      restart: async () => {},
+      notify: async () => {},
+    }
+    const schema = Schema.Struct({ prompt: Schema.String, retry: Schema.String })
+    const owner = createRoot((dispose) => ({
+      dispose,
+      saved: persisted(Persist.prompt(Persist.draft("pass1-retry", "prompt")), schema, { prompt: "", retry: "" }, host),
+    }))
+    try {
+      await owner.saved[2]
+      owner.saved[1]({ prompt: "authored", retry: "web-queue-stable" })
+      await expect(owner.saved[4]()).rejects.toThrow("checkpoint unavailable")
+      expect(writes).toBe(1)
+      failed = false
+      await owner.saved[4]()
+      expect(writes).toBe(2)
+      const loaded = createRoot((dispose) => ({
+        dispose,
+        saved: persisted(
+          Persist.prompt(Persist.draft("pass1-retry", "prompt")),
+          schema,
+          { prompt: "", retry: "" },
+          host,
+        ),
+      }))
+      try {
+        await loaded.saved[2]
+        expect(loaded.saved[0]).toEqual({ prompt: "authored", retry: "web-queue-stable" })
+      } finally {
+        loaded.dispose()
+      }
+    } finally {
+      owner.dispose()
+    }
+  })
   test.each([null, "null", '"invalid"', "not json"])(
     "keeps dynamic initial input with unavailable stored state: %s",
     async (raw) => {
