@@ -631,7 +631,14 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         Effect.fnUntraced(function* (ctx) {
           yield* session.cancelInbox({ sessionID: ctx.params.sessionID, inboxID: ctx.params.inboxID }).pipe(
             Effect.catchTag("Session.NotFoundError", missingSession),
-            Effect.catchTag("Session.InboxConflictError", () => Effect.void),
+            Effect.catchTag("Session.InboxConflictError", (error) =>
+              error.queueOwned
+                ? new ConflictError({
+                    resource: error.inboxID,
+                    message: `Queue-owned input requires queue controls: ${error.inboxID}`,
+                  })
+                : Effect.void,
+            ),
           )
           return HttpApiSchema.NoContent.make()
         }),

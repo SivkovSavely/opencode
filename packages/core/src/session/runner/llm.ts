@@ -1,6 +1,6 @@
 export * as SessionRunnerLLM from "./llm.js"
 
-import { Message } from "@opencode/ai/effect"
+import { Message, SystemPart } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
 import { Database } from "../../database/database.js"
@@ -43,6 +43,7 @@ import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
+import { SessionQueueRuntime } from "../queue-runtime.js"
 
 const MAX_MEDIA_RECOVERIES = 4
 
@@ -74,6 +75,9 @@ const layer = Layer.effect(
     const repl = yield* CodeModeRepl.Service
     const mediaLimits = yield* MediaLimit.Service
     const signatures = yield* ThinkingSignature.Service
+    const queue = yield* SessionQueueRuntime.Service
+    const queueError = (error: { readonly code: string; readonly message: string }) =>
+      new StepFailedError({ error: { type: `queue.${error.code}`, message: error.message } })
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -96,7 +100,11 @@ const layer = Layer.effect(
       let entering = true
       if (at._tag === "Fresh" && !at.forced) {
         const pending = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
-        if (pending._tag === "Empty" || pending._tag === "Parked") return DrainResult.Complete()
+        if (
+          (pending._tag === "Empty" || pending._tag === "Parked") &&
+          !(yield* queue.eligible(sessionID, promotable).pipe(Effect.mapError(queueError)))
+        )
+          return DrainResult.Complete()
       }
       yield* plugins.awaitActivation
       yield* settleStaleCompactions(sessionID)
@@ -159,18 +167,22 @@ const layer = Layer.effect(
                     })
                     // Preview updates without admitting them after the already-delivered compaction marker.
                     const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, model.ref)
-                    const result = yield* compaction.compact({
-                      reason: "manual",
-                      inputID,
-                      context: {
-                        session: selected.session,
-                        agent: selected.agent,
-                        tools: selected.tools,
-                        model,
-                        initial: history.initial,
-                        messages: history.messages,
+                    const result = yield* compaction.compact(
+                      {
+                        reason: "manual",
+                        inputID,
+                        context: {
+                          session: selected.session,
+                          agent: selected.agent,
+                          tools: selected.tools,
+                          model,
+                          initial: history.initial,
+                          messages: history.messages,
+                        },
                       },
-                    })
+                      undefined,
+                      input.execution,
+                    )
                     if (result.status === "completed") mediaLimits.clearSession(sessionID)
                     return result
                   }).pipe(
@@ -198,6 +210,29 @@ const layer = Layer.effect(
                 if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
                 continue
               }
+              // Native controls and already-admitted native prompts own their boundary. In a turn
+              // or when such a prompt is pending, compatibility may only deliver attached steers.
+              const delivered = yield* restore(
+                queue
+                  .boundary(sessionID, at._tag === "Continue" || pending._tag === "Promote" ? "steer" : promotable)
+                  .pipe(Effect.mapError(queueError)),
+              )
+              if (delivered.delivered && !delivered.prompt) {
+                if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
+                continue
+              }
+              if (delivered.prompt) {
+                // Commit to one native step before accepting another queued prompt, even on a Location handoff.
+                step = 1
+                if (pending._tag !== "Promote") {
+                  at = { _tag: "Continue", step }
+                  entering = false
+                }
+                while (true) {
+                  const steer = yield* restore(queue.boundary(sessionID, "steer").pipe(Effect.mapError(queueError)))
+                  if (!steer.delivered) break
+                }
+              }
               if ((at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) && pending._tag !== "Promote") {
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
                 if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
@@ -209,7 +244,12 @@ const layer = Layer.effect(
                     ),
                   ),
                 )
-                if (!(yield* SessionInbox.has(db, sessionID, "input"))) return DrainResult.Complete()
+                const next = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
+                if (
+                  (next._tag === "Empty" || next._tag === "Parked") &&
+                  !(yield* queue.eligible(sessionID, promotable).pipe(Effect.mapError(queueError)))
+                )
+                  return DrainResult.Complete()
                 continue
               }
               const ready = yield* restore(
@@ -222,12 +262,21 @@ const layer = Layer.effect(
                   )
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
-                  if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
+                  if (
+                    (promoted > 0 || delivered.prompt) &&
+                    !selected.session.parentID &&
+                    SessionTitle.isUntitled(selected.session)
+                  )
                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
-                  return { _tag: "Ready" as const, context: yield* loadContext(selected) }
+                  return {
+                    _tag: "Ready" as const,
+                    context: yield* loadContext(
+                      promoted > 0 && selected.intent ? yield* prepareContext(sessionID) : selected,
+                    ),
+                  }
                 }),
               )
               if (ready) return ready
@@ -239,7 +288,10 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
-        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
+        yield* input.execution?.checkpoint ?? Effect.void
+        yield* input.execution?.guard ?? Effect.void
+        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason, input.execution)
+        if (isolated && !continuing) return DrainResult.Complete()
         step++
         at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
         entering = false
@@ -277,6 +329,7 @@ const layer = Layer.effect(
       step: number,
       interruption: DrainInput["interruption"],
       stopReason: DrainInput["stopReason"],
+      execution?: Execution,
     ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
@@ -318,7 +371,17 @@ const layer = Layer.effect(
             agent: loaded.agent.id,
             model: loaded.model,
             tools: loaded.tools,
-            system: transcript.system,
+            system: [
+              ...transcript.system,
+              ...(loaded.intent?.system === undefined ? [] : [SystemPart.make(loaded.intent.system)]),
+              ...(loaded.intent?.format?.type === "json_schema"
+                ? [
+                    SystemPart.make(
+                      "When the task is complete, call StructuredOutput with the final result matching its schema.",
+                    ),
+                  ]
+                : []),
+            ],
             messages: stepLimitReached
               ? [...transcript.messages, Message.assistant(MAX_STEPS_PROMPT)]
               : transcript.messages,
@@ -401,6 +464,42 @@ const layer = Layer.effect(
         retryAttempt = undefined
         const completed = yield* SessionStep.Outcome.$match(outcome, {
           Completed: Effect.fnUntraced(function* (outcome) {
+            if (loaded.intent?.format?.type === "json_schema") {
+              const response = (yield* store.message(assistantMessageID))?.message
+              const structured =
+                response?.type === "assistant"
+                  ? response.content.filter((part) => part.type === "tool" && part.name === "StructuredOutput")
+                  : []
+              const validFinish =
+                response?.type === "assistant" &&
+                (response.finish === "stop" || response.finish === "tool-calls") &&
+                !response.error
+              if (validFinish && structured.some((part) => part.type === "tool" && part.state.status === "completed"))
+                return false
+              const format = loaded.intent.format
+              const previous = loaded.messages.slice(
+                loaded.messages.findLastIndex((message) => message.type === "user") + 1,
+              )
+              const failures = previous.flatMap((message) =>
+                message.type === "assistant"
+                  ? message.content.filter(
+                      (part) =>
+                        part.type === "tool" && part.name === "StructuredOutput" && part.state.status === "error",
+                    )
+                  : [],
+              ).length
+              if (
+                !validFinish ||
+                !outcome.needsContinuation ||
+                (structured.length > 0 && failures >= (format.retryCount ?? 2))
+              )
+                return yield* new StepFailedError({
+                  error: {
+                    type: "structured-output.invalid",
+                    message: "The model did not produce a complete valid StructuredOutput result",
+                  },
+                })
+            }
             // The Session is about to go idle, which leaves the background summary time to finish.
             if (!outcome.needsContinuation)
               yield* compaction.precompute(
@@ -564,5 +663,6 @@ export const node = makeLocationNode({
     CodeModeRepl.node,
     ToolOutput.node,
     Database.node,
+    SessionQueueRuntime.node,
   ],
 })

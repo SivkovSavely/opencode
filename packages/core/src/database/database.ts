@@ -78,7 +78,7 @@ export function layer(options: Options = { path: ":memory:" }) {
       const file = isAbsolute(filename) ? filename : join((yield* Global.Service).data, filename)
       if (existsSync(file)) {
         yield* DatabaseCompatibility.check.pipe(
-          Effect.provide(sqliteLayer({ filename: file, readonly: true, create: false, disableWAL: true })),
+          Effect.provide(sqliteLayer({ filename: file, readonly: true, disableWAL: true })),
           Effect.scoped,
           Effect.catchCause((cause) =>
             Effect.die(new Error(`Cannot open database ${file}: ${Cause.pretty(cause)}`, { cause })),

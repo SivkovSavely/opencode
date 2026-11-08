@@ -5,6 +5,67 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
   up(tx) {
     return Effect.gen(function* () {
       yield* tx.run(`
+        CREATE TABLE \`session_queue_control\` (
+          \`session_id\` text PRIMARY KEY,
+          \`revision\` integer DEFAULT 0 NOT NULL,
+          \`paused\` integer DEFAULT false NOT NULL,
+          \`blocked\` integer DEFAULT false NOT NULL,
+          CONSTRAINT \`fk_session_queue_control_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_queue_decision\` (
+          \`id\` integer PRIMARY KEY AUTOINCREMENT,
+          \`session_id\` text NOT NULL,
+          \`entry_id\` text NOT NULL,
+          \`revision\` integer NOT NULL,
+          \`decision\` text NOT NULL,
+          \`reason\` text NOT NULL,
+          \`previous_state\` text NOT NULL,
+          \`previous_owner\` text,
+          \`created\` integer NOT NULL,
+          CONSTRAINT \`fk_session_queue_decision_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_queue_entry\` (
+          \`id\` text PRIMARY KEY,
+          \`session_id\` text NOT NULL,
+          \`identity\` text NOT NULL,
+          \`payload\` text NOT NULL,
+          \`delivery\` text NOT NULL,
+          \`state\` text NOT NULL,
+          \`position\` integer NOT NULL,
+          \`created\` integer NOT NULL,
+          \`message_id\` text,
+          \`owner\` text,
+          \`intent\` text,
+          \`prepared\` text,
+          \`attempt\` integer DEFAULT 0 NOT NULL,
+          \`effect\` text,
+          CONSTRAINT \`fk_session_queue_entry_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_queue_legacy_import\` (
+          \`session_id\` text PRIMARY KEY,
+          \`status\` text NOT NULL,
+          \`digest\` text NOT NULL,
+          \`hidden\` text NOT NULL,
+          \`diagnostics\` text NOT NULL,
+          CONSTRAINT \`fk_session_queue_legacy_import_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_queue_message\` (
+          \`message_id\` text PRIMARY KEY,
+          \`entry_id\` text NOT NULL,
+          \`session_id\` text NOT NULL,
+          CONSTRAINT \`fk_session_queue_message_entry_id_session_queue_entry_id_fk\` FOREIGN KEY (\`entry_id\`) REFERENCES \`session_queue_entry\`(\`id\`) ON DELETE CASCADE,
+          CONSTRAINT \`fk_session_queue_message_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`transcript_document\` (
           \`id\` text PRIMARY KEY,
           \`message_id\` text NOT NULL,
@@ -423,6 +484,9 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
           CONSTRAINT \`fk_worktree_project_id_project_id_fk\` FOREIGN KEY (\`project_id\`) REFERENCES \`project\`(\`id\`) ON DELETE CASCADE
         );
       `)
+      yield* tx.run(
+        `CREATE INDEX \`session_queue_entry_group_idx\` ON \`session_queue_entry\` (\`session_id\`,\`delivery\`,\`state\`,\`position\`);`,
+      )
       yield* tx.run(`CREATE INDEX \`transcript_document_message_idx\` ON \`transcript_document\` (\`message_id\`);`)
       yield* tx.run(
         `CREATE INDEX \`transcript_document_time_idx\` ON \`transcript_document\` (\`time_created\`,\`message_id\`,\`id\`);`,

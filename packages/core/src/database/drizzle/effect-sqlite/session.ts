@@ -15,6 +15,7 @@ import {
 } from "../sqlite-core/effect/session.js"
 import type { SelectedFieldsOrdered } from "drizzle-orm/sqlite-core/query-builders/select.types"
 import type { PreparedQueryConfig, SQLiteExecuteMethod, SQLiteTransactionConfig } from "drizzle-orm/sqlite-core/session"
+import { AfterCommit } from "../../after-commit.js"
 
 export interface EffectSQLiteQueryEffectHKT extends QueryEffectHKTBase {
   readonly error: EffectDrizzleQueryError
@@ -85,11 +86,13 @@ export class EffectSQLiteSession extends SQLiteEffectSession<EffectSQLiteQueryEf
     config?: SQLiteTransactionConfig,
   ): Effect.Effect<A, E | SqlError, R> {
     const body = Effect.suspend(() => transaction(new EffectSQLiteTransaction(this.dialect, this)))
-    if (config?.behavior === undefined || managesTransactionsNatively(this.client)) {
-      return this.client.withTransaction(body)
+    if (managesTransactionsNatively(this.client)) {
+      return AfterCommit.transaction((effect) => this.client.withTransaction(effect), body)
     }
+    const registered = body.pipe(AfterCommit.withRegistrar(this.client.afterCommit))
+    if (config?.behavior === undefined) return this.client.withTransaction(registered)
     return this.client
-      .withTransaction(Effect.provideService(body, BeginTransaction, undefined))
+      .withTransaction(Effect.provideService(registered, BeginTransaction, undefined))
       .pipe(Effect.provideService(BeginTransaction, `BEGIN ${config.behavior.toUpperCase()}`))
   }
 }

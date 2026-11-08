@@ -318,6 +318,9 @@ const layer = Layer.effect(
       context: Call,
       reachable: ReadonlyMap<string, Tool.Info>,
     ) {
+      const profile = yield* ManagedProfile.Policy
+      if (profile.enabled && !ManagedTool.permitted(tool))
+        return yield* new Tool.Error({ message: `Tool is unavailable in managed mode: ${name}` })
       yield* annotateCall(name, context.id, context)
       const phases = Tool.durablePhases(tool.execute)
       // Only execute saves its run ID on the running part for a restarted server to wait on; any other durable call
@@ -620,7 +623,8 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const policy = input ?? PermissionPolicy.empty
           // Without Code Mode its tools would be unreachable, so expose them as direct tools instead.
-          const codeModeEnabled = codeModeAvailable(policy)
+          const codeModeEnabled =
+            !profile.enabled && !options?.tools?.hidden?.has("execute") && codeModeAvailable(policy)
           const mode = options?.mode ?? CodeModeTool.plain
           const data = state.get()
           if (catalogData !== data) {

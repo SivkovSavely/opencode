@@ -11,6 +11,7 @@ import { Environment } from "@opencode/core/environment/index"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Shell } from "@opencode/core/shell"
+import type { Info } from "@opencode/schema/shell"
 import { Bus } from "@opencode/core/bus"
 import { Global } from "@opencode/util/global"
 import { FSUtil } from "@opencode/util/fs-util"
@@ -30,6 +31,27 @@ const windows = process.platform === "win32"
 const lines = (count: number) => Array.from({ length: count }, (_, index) => `line ${index + 1}\n`).join("")
 
 describe("Shell on the process daemon", () => {
+  it.live("rejects before shell hooks and process creation when queue admission fails", () =>
+    Effect.gen(function* () {
+      const env = yield* daemonShells()
+      yield* env.withShell(env.directory, (shell) =>
+        Effect.gen(function* () {
+          const reason = new Error("admission refused")
+          const error = yield* shell
+            .create(
+              { shell: "/bin/sh", command: "echo hi" },
+              () => Effect.die(new Error("shell before callback must not run")),
+              () => Effect.fail(reason),
+            )
+            .pipe(Effect.flip)
+          expect(error).toBe(reason)
+          expect(env.created()).toEqual([])
+          expect(env.spawned()).toBe(0)
+        }),
+      )
+    }),
+  )
+
   it.live("runs a command with the server's environment, an absolute cwd and its metadata", () =>
     Effect.gen(function* () {
       const env = yield* daemonShells()
@@ -38,6 +60,7 @@ describe("Shell on the process daemon", () => {
       yield* Effect.addFinalizer(() => Effect.sync(() => delete process.env.OPENCODE_TEST_REMOVED))
       yield* env.withShell(env.directory, (shell) =>
         Effect.gen(function* () {
+          const admitted: Info[] = []
           const info = yield* shell.create(
             {
               shell: "/bin/sh",
@@ -48,19 +71,23 @@ describe("Shell on the process daemon", () => {
             },
             (invocation) =>
               Effect.sync(() => {
+                expect(admitted).toHaveLength(1)
+                invocation.command = "echo changed"
                 delete invocation.env.OPENCODE_TEST_REMOVED
                 invocation.env.OPENCODE_TEST_UNSET = undefined
               }),
+            (info) => Effect.sync(() => void admitted.push(info)),
           )
+          expect(admitted[0]).toMatchObject({ id: info.id, command: "echo hi", cwd: "sub", file: info.file })
           const [request] = env.created()
           expect(request).toMatchObject({
             program: "/bin/sh",
-            args: ["-c", "echo hi"],
+            args: ["-c", "echo changed"],
             cwd: path.join(env.directory, "sub"),
             output_path: info.file,
             metadata: {
               id: info.id,
-              command: "echo hi",
+              command: "echo changed",
               shell: "/bin/sh",
               location: { directory: env.directory },
               metadata: { sessionID: "ses_test" },

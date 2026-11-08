@@ -9,7 +9,7 @@ import { Hash } from "@opencode/util/hash"
 import { Npm } from "@opencode/util/npm"
 import { Deferred, Effect, FiberSet, PubSub, Schema, Stream } from "effect"
 import path from "path"
-import { readFile, stat } from "node:fs/promises"
+import { readFile, realpath, stat } from "node:fs/promises"
 import { fileURLToPath, pathToFileURL } from "url"
 import type { ConfigPluginSource } from "../config/plugin/source.js"
 import type { Generation } from "../plugin.js"
@@ -18,6 +18,7 @@ import { Config } from "../config.js"
 import { ManagedPolicy } from "../managed-policy.js"
 import { Wildcard } from "../util/wildcard.js"
 import { Watcher } from "../filesystem/watcher.js"
+import { QueueConflict } from "./queue-conflict.js"
 
 export const make = Effect.fn("PluginModule.make")(function* () {
   const config = yield* Config.Service
@@ -121,12 +122,41 @@ const load = Effect.fn("PluginModule.load")(function* (
   options?: { readonly install?: boolean },
 ) {
   const local = path.isAbsolute(operation.target)
+  if (QueueConflict.matches(operation.target)) return yield* new LoadError({ message: QueueConflict.Diagnostic })
+  if (local) {
+    const canonical = yield* Effect.tryPromise(() => realpath(operation.target)).pipe(
+      Effect.catch(() => Effect.succeed(operation.target)),
+    )
+    if (QueueConflict.matches(canonical)) return yield* new LoadError({ message: QueueConflict.Diagnostic })
+    const manifest = yield* Effect.tryPromise(async () =>
+      readFile(
+        path.join((await stat(canonical)).isDirectory() ? canonical : path.dirname(canonical), "package.json"),
+        "utf8",
+      ),
+    ).pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))),
+      Effect.catch(() => Effect.succeed(undefined)),
+    )
+    if (
+      manifest &&
+      typeof manifest === "object" &&
+      "name" in manifest &&
+      QueueConflict.matches(operation.target, manifest)
+    )
+      return yield* new LoadError({ message: QueueConflict.Diagnostic })
+  }
   const npm = yield* Npm.Service
   const installed = local
     ? undefined
     : options?.install === false
       ? yield* npm.resolve(operation.target)
       : yield* npm.add(operation.target)
+  if (
+    installed &&
+    (QueueConflict.matches(operation.target, { name: installed.name }) ||
+      QueueConflict.matches(operation.target, { name: Host.packageID({ directory: installed.directory }) }))
+  )
+    return yield* new LoadError({ message: QueueConflict.Diagnostic })
   // Legacy auto-discovery still admits standalone server sources. Configured
   // local plugins always arrive here as directories.
   const entrypoints: Host.Entrypoints =

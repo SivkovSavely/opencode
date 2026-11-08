@@ -15,6 +15,7 @@ export const Plugin = define({
     const location = yield* Location.Service
     const mcp = yield* Mcp.Service
     const bus = yield* Bus.Service
+    const commands = yield* Command.Service
     const loaded = { prompts: [] as Mcp.Prompt[] }
     yield* bus.subscribe(Mcp.PromptsChanged).pipe(
       Stream.runForEach(() =>
@@ -26,71 +27,77 @@ export const Plugin = define({
       Effect.forkScoped({ startImmediately: true }),
     )
     loaded.prompts = yield* mcp.prompts()
-    yield* ctx.command.transform((editor) => {
+    yield* commands.transform((editor) => {
       for (const [name, description, template] of [
         ["init", "guided AGENTS.md setup", PROMPT_INITIALIZE],
         ["review", "review changes [commit|branch|pr], defaults to uncommitted", PROMPT_REVIEW],
       ] as const) {
+        const expand = (input: Command.Invocation) => ({
+          ...input.prompt,
+          text: append(template.replace("${path}", location.project.directory), input.prompt.text),
+        })
         editor.add({
           name,
           description,
+          prepare: (input) => Effect.succeed({ prompt: expand(input) }),
           execute: (input) =>
             ctx.session
-              .prompt({
-                ...input.prompt,
-                sessionID: input.sessionID,
-                text: append(template.replace("${path}", location.project.directory), input.prompt.text),
-                delivery: input.delivery,
-              })
+              .prompt({ ...expand(input), sessionID: input.sessionID, delivery: input.delivery })
               .pipe(Effect.asVoid),
         })
       }
       for (const prompt of loaded.prompts) {
         const name = mcpCommandName(prompt.server, prompt.name)
         const declared = prompt.arguments ?? []
+        const prepare = Effect.fnUntraced(function* (input: Command.Invocation) {
+          const args = Command.parseArguments(input.prompt.text)
+          const missing = declared.filter((argument, index) => argument.required && args[index] === undefined)
+          if (missing.length > 0)
+            return yield* Effect.fail(
+              new Error(
+                `/${name} needs ${missing.map((argument) => argument.name).join(", ")}. Usage: /${name} ${declared
+                  .map((argument) => (argument.required ? `<${argument.name}>` : `[${argument.name}]`))
+                  .join(" ")}`,
+              ),
+            )
+          const result = yield* mcp
+            .prompt({
+              server: prompt.server,
+              name: prompt.name,
+              sessionID: input.sessionID,
+              // Optional arguments the user left out are omitted, not sent as empty strings.
+              args: Object.fromEntries(
+                declared.flatMap((argument, index) => {
+                  const value = args[index]
+                  return value === undefined ? [] : [[argument.name, value]]
+                }),
+              ),
+            })
+            .pipe(
+              Effect.mapError((error) => new Error(`MCP prompt ${prompt.server}:${prompt.name} failed: ${error.message}`)),
+            )
+          if (!result) return yield* Effect.fail(new Error(`MCP prompt not found: ${prompt.server}:${prompt.name}`))
+          return {
+            prompt: {
+              ...input.prompt,
+              text: result.messages
+                .map((message) => promptMessageText(message.content))
+                .join("\n")
+                .trim(),
+            },
+          }
+        })
         editor.add({
           name,
           description: prompt.description,
+          prepare,
           execute: (input) =>
-            Effect.gen(function* () {
-              const args = Command.parseArguments(input.prompt.text)
-              const missing = declared.filter((argument, index) => argument.required && args[index] === undefined)
-              if (missing.length > 0)
-                return yield* Effect.fail(
-                  new Error(
-                    `/${name} needs ${missing.map((argument) => argument.name).join(", ")}. Usage: /${name} ${declared
-                      .map((argument) => (argument.required ? `<${argument.name}>` : `[${argument.name}]`))
-                      .join(" ")}`,
-                  ),
-                )
-              const result = yield* mcp
-                .prompt({
-                  server: prompt.server,
-                  name: prompt.name,
-                  // Optional arguments the user left out are omitted, not sent as empty strings.
-                  args: Object.fromEntries(
-                    declared.flatMap((argument, index) => {
-                      const value = args[index]
-                      return value === undefined ? [] : [[argument.name, value]]
-                    }),
-                  ),
-                })
-                .pipe(
-                  Effect.mapError(
-                    (error) => new Error(`MCP prompt ${prompt.server}:${prompt.name} failed: ${error.message}`),
-                  ),
-                )
-              if (!result) return yield* Effect.fail(new Error(`MCP prompt not found: ${prompt.server}:${prompt.name}`))
-              yield* ctx.session.prompt({
-                ...input.prompt,
-                sessionID: input.sessionID,
-                text: result.messages
-                  .map((message) => promptMessageText(message.content))
-                  .join("\n")
-                  .trim(),
-                delivery: input.delivery,
-              })
-            }).pipe(Effect.asVoid),
+            prepare(input).pipe(
+              Effect.flatMap(({ prompt }) =>
+                ctx.session.prompt({ ...prompt, sessionID: input.sessionID, delivery: input.delivery }),
+              ),
+              Effect.asVoid,
+            ),
         })
       }
     })

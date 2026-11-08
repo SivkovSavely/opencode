@@ -2,7 +2,9 @@ export * as SessionContext from "./context.js"
 
 import { Model } from "../model.js"
 import { Permission } from "../permission.js"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
+import { and, desc, eq } from "drizzle-orm"
+import { SessionQueue } from "@opencode/schema/session-queue"
 import { Agent } from "../agent.js"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { CodeModeAgents } from "../codemode/agents.js"
@@ -24,6 +26,7 @@ import { InstructionBuiltIns } from "../instructions/builtins.js"
 import { Location } from "../location.js"
 import { MachineInstructions } from "../machine/instructions.js"
 import { Environments } from "../environments.js"
+import { Mcp } from "../mcp/index.js"
 import { McpInstructions } from "../mcp/instructions.js"
 import { McpTool } from "../tool/mcp.js"
 import { EnvSecretInstructions } from "../env-secret/instructions.js"
@@ -43,8 +46,14 @@ import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { ThinkingSignature } from "./thinking-signature.js"
+import { SessionQueuePrepared } from "./queue-prepared.js"
+import { SessionQueueMigration } from "./queue-migration.js"
+import { SessionQueueEntryTable, SessionQueueMessageTable } from "./queue.sql.js"
+import { SessionMessageTable } from "./sql.js"
+import { SessionQueueFormat } from "./queue-format.js"
 
 export interface Selection {
+  readonly intent?: SessionQueue.Selection
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
   readonly instructions: Instructions.List
@@ -53,6 +62,7 @@ export interface Selection {
 }
 
 export interface Loaded {
+  readonly intent?: SessionQueue.Selection
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
   readonly model: SessionRunnerModel.Resolved
@@ -69,7 +79,10 @@ export interface Loaded {
  */
 export interface Interface {
   /** Selects the Session, agent, instructions, and tools used by subsequent work. */
-  readonly select: (sessionID: SessionSchema.ID) => Effect.Effect<Selection, AgentNotFoundError>
+  readonly select: (
+    sessionID: SessionSchema.ID,
+    intent?: SessionQueue.Selection,
+  ) => Effect.Effect<Selection, AgentNotFoundError>
   /** Resolves the model and active history for that selection. */
   readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
   readonly resolveModel: (
@@ -163,18 +176,51 @@ const layer = Layer.effect(
       return { agent, primary, selected }
     })
 
-    const select = Effect.fn("SessionContext.select")(function* (sessionID: SessionSchema.ID) {
-      const session = yield* store.get(sessionID)
-      if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
-      if (session.location.directory !== location.directory || session.location.workspaceID !== location.workspaceID)
+    const select = Effect.fn("SessionContext.select")(function* (
+      sessionID: SessionSchema.ID,
+      override?: SessionQueue.Selection,
+    ) {
+      const original = yield* store.get(sessionID)
+      if (!original) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
+      if (original.location.directory !== location.directory || original.location.workspaceID !== location.workspaceID)
         return yield* Effect.interrupt
+      yield* SessionQueueMigration.ensure(db, sessionID)
+      const latest = yield* db
+        .select({ id: SessionMessageTable.id })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            eq(SessionMessageTable.type, "user"),
+            SessionQueueMigration.visible,
+          ),
+        )
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      const queued =
+        latest &&
+        (yield* db
+          .select({ prepared: SessionQueueEntryTable.prepared })
+          .from(SessionQueueEntryTable)
+          .innerJoin(SessionQueueMessageTable, eq(SessionQueueMessageTable.entry_id, SessionQueueEntryTable.id))
+          .where(
+            and(eq(SessionQueueMessageTable.session_id, sessionID), eq(SessionQueueMessageTable.message_id, latest.id)),
+          )
+          .get()
+          .pipe(Effect.orDie))
+      const intent =
+        override ??
+        (queued?.prepared ? Schema.decodeUnknownSync(SessionQueuePrepared.Info)(queued.prepared).selection : undefined)
+      const session = intent ? { ...original, agent: intent.agent, model: intent.model } : original
 
       yield* mcpTools.flush
       const agent = yield* agents.select(session.agent)
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
-      const [selected, hasWebSearch, fullCodeMode, replFlag, opencodeApi, agentsFlag, agentsImplementation] =
+      const [selected, hasWebSearch, fullCodeMode, replFlag, opencodeApi, agentsFlag, agentsImplementation, visibility] =
         yield* Effect.all(
           [
             models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
@@ -184,6 +230,7 @@ const layer = Layer.effect(
             flags.enabled("opencode_api"),
             flags.enabled("codemode_agents"),
             agentRunner.current,
+            mcpTools.visibility(sessionID),
           ],
           { concurrency: "unbounded" },
         )
@@ -191,7 +238,8 @@ const layer = Layer.effect(
       const codeModeAgents = agentsFlag && agentsImplementation !== undefined
       const fallbackRef = session.model ?? agent.info.model
       const policyModel = selected?.info ?? (fallbackRef && Model.Info.default(fallbackRef.providerID, fallbackRef.id))
-      const full = fullCodeMode && Tool.codeModeAvailable(policy)
+      const full = fullCodeMode && intent?.tools?.execute !== false && Tool.codeModeAvailable(policy)
+      const toolPolicy = modelTools({ model: policyModel, websearch: hasWebSearch, fullCodeMode: full })
       const mode = {
         full,
         agents: codeModeAgents,
@@ -207,7 +255,14 @@ const layer = Layer.effect(
         ).pipe(Context.add(Location.Service, location)),
         agents: agentRunner,
         // An agent that can't run `execute` (such as explore) keeps every tool direct, so give it the flag-off policy.
-        tools: modelTools({ model: policyModel, websearch: hasWebSearch, fullCodeMode: mode.full }),
+        tools: {
+          ...toolPolicy,
+          hidden: new Set([
+            ...(toolPolicy.hidden ?? []),
+            ...Object.entries(intent?.tools ?? {}).flatMap(([name, enabled]) => (enabled ? [] : [name])),
+            ...Object.keys(visibility),
+          ]),
+        },
       })
       const cwd = yield* sessionCwd.current(session.id)
       const loaded = yield* Effect.all(
@@ -225,6 +280,7 @@ const layer = Layer.effect(
         { concurrency: "unbounded" },
       )
       return {
+        intent,
         session,
         agent: { ...agent, info: agent.info },
         // Ordered from most to least shared across sessions so the baseline stays a reusable
@@ -262,12 +318,13 @@ const layer = Layer.effect(
         model.ref,
       )
       return {
+        intent: selection.intent,
         session: selection.session,
         agent: selection.agent,
         model,
         initial: history.initial,
         messages: history.entries.map((entry) => entry.message),
-        tools: selection.tools,
+        tools: SessionQueueFormat.tools(selection.tools, selection.intent?.format),
       }
     })
 
@@ -313,6 +370,7 @@ export const node = makeLocationNode({
     McpInstructions.node,
     McpTool.node,
     EnvSecretInstructions.node,
+    Mcp.node,
     ReferenceInstructions.node,
     SessionCwdInstructions.node,
     SessionRunnerModel.node,

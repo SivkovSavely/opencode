@@ -11,7 +11,7 @@ import { Location } from "@opencode/core/location"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Hash } from "@opencode/util/hash"
-import { withTempDir } from "./fixture/tmpdir"
+import { tmpdir, withTempDir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
 describe.concurrent("Snapshot", () => {

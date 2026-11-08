@@ -1,0 +1,352 @@
+export * as SessionQueueMaterializer from "./queue-materializer.js"
+
+import { Cause, Effect, Exit, Layer } from "effect"
+import { Node } from "@opencode/util/effect/app-node"
+import type { LayerNode } from "@opencode/util/effect/layer-node"
+import { SessionQueue } from "@opencode/schema/session-queue"
+import { Event } from "@opencode/schema/event"
+import { Agent } from "../agent.js"
+import { Bus } from "../bus.js"
+import { Command } from "../command.js"
+import { Database } from "../database/database.js"
+import { Environments } from "../environment/environments.js"
+import { Environment } from "../environment/index.js"
+import { Flag } from "../flag.js"
+import { Image } from "../image.js"
+import { Location } from "../location.js"
+import { Model } from "../model.js"
+import { PersistentPty } from "../persistent-pty/index.js"
+import { Plugin } from "../plugin.js"
+import { PluginHooks } from "../plugin/hooks.js"
+import { Session } from "../session.js"
+import { Shell } from "../shell.js"
+import { ShellResult } from "../shell/result.js"
+import { Skill } from "../skill.js"
+import { FSUtil } from "@opencode/util/fs-util"
+import { SessionCompaction } from "./compaction.js"
+import { SessionContext } from "./context.js"
+import { SessionEvent } from "./event.js"
+import { SessionHistory } from "./history.js"
+import { SessionPrompt } from "./prompt.js"
+import { SessionQueueStore } from "./queue-store.js"
+import { SessionQueueFormat } from "./queue-format.js"
+import { SessionRunnerModel } from "./runner/model.js"
+import { SessionSchema } from "./schema.js"
+import { SessionShell } from "./shell.js"
+import { SessionStore } from "./store.js"
+import { SubagentJob } from "./subagent-job.js"
+import { toSessionError } from "./to-session-error.js"
+
+import { Service } from "./queue-materializer-service.js"
+export { Service, type Interface } from "./queue-materializer-service.js"
+
+const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const agents = yield* Agent.Service
+    const commands = yield* Command.Service
+    const plugins = yield* Plugin.Service
+    const models = yield* Model.Service
+    const resolver = yield* SessionRunnerModel.Service
+    const sessions = yield* Session.Service
+    const store = yield* SessionStore.Service
+    const subagents = yield* SubagentJob.Service
+    const bus = yield* Bus.Service
+    const db = (yield* Database.Service).db
+    const location = yield* Location.Service
+    const context = yield* SessionContext.Service
+    const compaction = yield* SessionCompaction.Service
+    const dependencies = yield* Effect.context<
+      | FSUtil.Service
+      | Image.Service
+      | PluginHooks.Service
+      | Plugin.Service
+      | Skill.Service
+      | Database.Service
+      | Shell.Service
+      | Environments.Service
+      | Environment.Service
+      | Flag.Service
+    >()
+
+    const selection = Effect.fn("SessionQueue.selection")(function* (
+      session: SessionSchema.Info,
+      input: SessionQueue.Selection,
+    ) {
+      const format = input.format
+      if (format?.type === "json_schema")
+        yield* Effect.try({
+          try: () => SessionQueueFormat.codec(format),
+          catch: (error) =>
+            new SessionQueueStore.Error({
+              code: "bad-request",
+              message: `Invalid structured output schema: ${error instanceof Error ? error.message : String(error)}`,
+            }),
+        })
+      const agent = yield* agents.get(input.agent)
+      if (!agent)
+        return yield* new SessionQueueStore.Error({
+          code: "bad-request",
+          message: `Queued agent not found: ${input.agent}`,
+        })
+      const preferred = agent.model
+      const selected = {
+        ...input,
+        model: {
+          ...input.model,
+          ...(input.model.variant === undefined &&
+          preferred?.providerID === input.model.providerID &&
+          preferred.id === input.model.id &&
+          preferred.variant !== undefined
+            ? { variant: preferred.variant }
+            : {}),
+        },
+      }
+      yield* resolver.select({ ...session, agent: selected.agent, model: selected.model }, models.available)
+      return selected
+    })
+
+    return Service.of({
+      prepare: Effect.fn("SessionQueue.prepare")(function* ({ entry, messageID }) {
+        yield* plugins.awaitActivation
+        const session = yield* store.get(entry.sessionID)
+        if (
+          !session ||
+          session.location.directory !== location.directory ||
+          session.location.workspaceID !== location.workspaceID
+        )
+          return yield* new SessionQueueStore.Error({
+            code: "conflict",
+            message: "Session moved before queue preparation",
+          })
+        const payload = entry.payload
+        if (payload.kind === "shell" || payload.kind === "compact")
+          return {
+            kind: payload.kind,
+            selection: yield* selection(session, payload),
+            item:
+              payload.kind === "compact"
+                ? { type: "compaction", payload: {}, delivery: entry.delivery }
+                : {
+                    type: "synthetic",
+                    payload: { text: payload.command, description: "Queued shell command" },
+                    delivery: entry.delivery,
+                  },
+            ...(payload.kind === "shell" ? { command: payload.command } : {}),
+          }
+        const command =
+          payload.kind === "command"
+            ? yield* commands.prepare({
+                name: payload.command,
+                invocation: {
+                  sessionID: session.id,
+                  prompt: { text: payload.arguments, files: payload.files },
+                  delivery: entry.delivery,
+                },
+              })
+            : undefined
+        const parent = yield* selection(
+          session,
+          command?.task
+            ? payload
+            : {
+                ...payload,
+                agent: command?.agent ?? payload.agent,
+                model: command?.model ?? payload.model,
+              },
+        )
+        const item = yield* SessionPrompt.prepare({
+          session,
+          messageID,
+          input: {
+            ...(command?.prompt ??
+              (payload.kind === "prompt" ? payload : { text: payload.arguments, files: payload.files })),
+            delivery: entry.delivery,
+          },
+        }).pipe(Effect.provide(dependencies))
+        const tasks = command?.task
+          ? [
+              {
+                agent: command.agent ?? payload.agent,
+                model: command.model,
+                prompt: item.payload.text,
+                description: command.task.description,
+                files: item.payload.files?.map((file) => ({ ...file, uri: `data:${file.mime};base64,${file.data}` })),
+              },
+            ]
+          : payload.kind === "prompt"
+            ? payload.subtasks
+            : undefined
+        const resolvedTasks =
+          tasks &&
+          (yield* Effect.forEach(tasks, (task) =>
+            Effect.gen(function* () {
+              const agent = yield* agents.get(task.agent)
+              if (!agent)
+                return yield* new SessionQueueStore.Error({
+                  code: "bad-request",
+                  message: `Queued task agent not found: ${task.agent}`,
+                })
+              const selected = yield* selection(session, {
+                agent: task.agent,
+                model: task.model ?? agent.model ?? parent.model,
+              })
+              return { ...task, model: selected.model }
+            }),
+          ))
+        return {
+          kind: payload.kind,
+          selection: parent,
+          tasks: resolvedTasks,
+          item: command?.task
+            ? {
+                type: "synthetic",
+                payload: {
+                  text: `Started subagent: ${command.task.description}`,
+                  description: command.task.description,
+                },
+                delivery: entry.delivery,
+              }
+            : item,
+        }
+      }),
+      execute: Effect.fn("SessionQueue.execute")(function* (input) {
+        const session = yield* store.get(input.sessionID)
+        if (!session)
+          return yield* new SessionQueueStore.Error({ code: "not-found", message: "Session no longer exists" })
+        const prepared = input.prepared
+        if (prepared.kind === "shell") {
+          const execution = yield* SessionShell.startAtLocation({ session, command: prepared.command ?? "" }, (shell) =>
+            input.commit([
+              [
+                SessionEvent.Shell.Started,
+                { sessionID: session.id, shell },
+                { id: Event.ID.make(input.messageID.replace(/^msg_/, "evt_")) },
+              ],
+            ]),
+          ).pipe(Effect.provide(dependencies))
+          const terminal = yield* execution.result
+          const output = yield* execution.output
+          yield* bus.publish(SessionEvent.Shell.Ended, { sessionID: session.id, shell: terminal.info, output })
+          yield* sessions.synthetic({ sessionID: session.id, ...ShellResult.userNotification(terminal), resume: false })
+          yield* input.done
+          if (terminal.info.status !== "exited" || terminal.info.exit !== 0)
+            return yield* new SessionQueueStore.Error({
+              code: "conflict",
+              message: `Queued shell did not succeed: ${terminal.info.status}${terminal.info.exit === undefined ? "" : ` (${terminal.info.exit})`}`,
+            })
+          return
+        }
+        const delivered = [SessionEvent.InboxDelivered, { sessionID: session.id, inboxID: input.messageID }] as const
+        if (prepared.kind === "compact") {
+          const result = yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              yield* input.commit([
+                delivered,
+                [
+                  SessionEvent.Compaction.Started,
+                  { sessionID: session.id, inputID: input.messageID, reason: "manual" },
+                ],
+              ])
+              // The manual compaction caller owns settlement on cancellation, not SessionCompaction.
+              const exit = yield* restore(
+                Effect.gen(function* () {
+                  yield* input.guard
+                  const selected = yield* context.select(session.id, prepared.selection)
+                  const model = yield* context.resolveModel(selected.session, {
+                    kind: "compaction",
+                    agent: selected.agent.id,
+                  })
+                  const history = yield* SessionHistory.preview(db, session.id, selected.instructions, model.ref)
+                  return yield* compaction.compact({
+                    reason: "manual",
+                    inputID: input.messageID,
+                    captured: true,
+                    context: { ...selected, model, initial: history.initial, messages: history.messages },
+                  })
+                }),
+              ).pipe(Effect.exit)
+              if (Exit.isSuccess(exit)) return exit.value
+              yield* bus.publish(SessionEvent.Compaction.Failed, {
+                sessionID: session.id,
+                inputID: input.messageID,
+                reason: "manual",
+                error: Cause.hasInterruptsOnly(exit.cause)
+                  ? { type: "aborted", message: "Compaction cancelled" }
+                  : toSessionError(Cause.squash(exit.cause)),
+              })
+              return yield* Effect.failCause(exit.cause)
+            }),
+          )
+          yield* input.done
+          if (result.status === "failed")
+            return yield* new SessionQueueStore.Error({
+              code: "conflict",
+              message: result.error.message ?? "Queued compaction failed",
+            })
+          return
+        }
+        yield* input.commit([delivered])
+        yield* Effect.forEach(
+          prepared.tasks ?? [],
+          (task) =>
+            Effect.gen(function* () {
+              yield* input.guard
+              const child = yield* sessions.create({
+                parentID: session.id,
+                title: task.description,
+                agent: task.agent,
+                model: task.model,
+              })
+              yield* sessions.prompt({
+                sessionID: child.id,
+                text: ["You are a subagent spawned by another session.", task.prompt].join("\n"),
+                files: task.files,
+                resume: false,
+              })
+              const recovery = {
+                kind: "subagent" as const,
+                parentSessionID: session.id,
+                childSessionID: child.id,
+                agent: task.agent,
+                description: task.description,
+              }
+              yield* subagents.start(recovery)
+            }),
+          { discard: true },
+        )
+        yield* input.done
+      }),
+    })
+  }),
+)
+
+// The Instance graph consumes this service while its Session dependency uses Instance to route children.
+export const node: LayerNode.Provider<Service, PersistentPty.UnavailableError, typeof Node.tags.values.location> =
+  Node.makeLocationNode({
+    service: Service,
+    layer,
+    deps: [
+      Agent.node,
+      Command.node,
+      Plugin.node,
+      Model.node,
+      SessionRunnerModel.node,
+      Session.node,
+      SessionStore.node,
+      SubagentJob.node,
+      Bus.node,
+      Database.node,
+      Location.node,
+      SessionContext.node,
+      SessionCompaction.node,
+      Image.node,
+      PluginHooks.node,
+      Skill.node,
+      FSUtil.node,
+      Shell.node,
+      Environments.node,
+      Environment.node,
+      Flag.node,
+    ],
+  })

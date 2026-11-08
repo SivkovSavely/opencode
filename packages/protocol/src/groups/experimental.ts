@@ -12,6 +12,7 @@ import { PushEndpoints } from "./push.js"
 import { TranscriptEndpoints } from "./transcript-search.js"
 import { ProjectListEndpoints } from "./project-list.js"
 import { WorkspaceDispatchEndpoint } from "./workspace.js"
+import { QueueEndpoints } from "./queue.js"
 
 /** `server.experimental`: routes under /api/experimental, without compatibility guarantees. */
 export const ExperimentalGroup = PersistentPtyGroup.add(
@@ -28,4 +29,5 @@ export const ExperimentalGroup = PersistentPtyGroup.add(
   ...TranscriptEndpoints,
   ...ProjectListEndpoints,
   WorkspaceDispatchEndpoint,
+  ...QueueEndpoints,
 )

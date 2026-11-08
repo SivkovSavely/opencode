@@ -15,6 +15,7 @@ import { SessionBlob } from "./blob.js"
 import { SessionRecentText } from "./recent-text.js"
 import { SessionMessageTable, SessionPartTable } from "./sql.js"
 import { SessionStored } from "./stored.js"
+import { SessionQueueMigration } from "./queue-migration.js"
 
 type DatabaseService = Database.Interface["db"]
 
@@ -227,6 +228,7 @@ const messageEntries = Effect.fnUntraced(function* (
   ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
   MessageDecodeError
 > {
+  yield* SessionQueueMigration.ensure(db, sessionID)
   const compaction = yield* latestCompaction(db, sessionID, boundary, before)
   const rows = yield* db
     .select()
@@ -234,6 +236,7 @@ const messageEntries = Effect.fnUntraced(function* (
     .where(
       and(
         eq(SessionMessageTable.session_id, sessionID),
+        SessionQueueMigration.visible,
         compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
       ),
     )
@@ -295,6 +298,7 @@ const withRecentText = Effect.fnUntraced(function* (
       and(
         eq(SessionMessageTable.session_id, sessionID),
         gte(SessionMessageTable.seq, start.seq),
+        SessionQueueMigration.visible,
         lt(SessionMessageTable.seq, first.seq),
       ),
     )
@@ -417,13 +421,20 @@ export const firstUserMessage = Effect.fn("SessionHistory.firstUserMessage")(fun
   db: DatabaseService,
   sessionID: SessionSchema.ID,
 ) {
+  yield* SessionQueueMigration.ensure(db, sessionID)
   const row = yield* db
     .select({
       id: SessionMessageTable.id,
       text: sql<unknown>`json_extract(${SessionMessageTable.data}, '$.text')`,
     })
     .from(SessionMessageTable)
-    .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "user")))
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "user"),
+        SessionQueueMigration.visible,
+      ),
+    )
     .orderBy(asc(SessionMessageTable.seq))
     .limit(1)
     .get()

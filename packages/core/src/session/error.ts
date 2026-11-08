@@ -94,6 +94,7 @@ export class BusyError extends Schema.TaggedError<BusyError>()("Session.BusyErro
 }) {}
 
 export class InboxConflictError extends Schema.TaggedError<InboxConflictError>()("Session.InboxConflictError", {
+  queueOwned: Schema.optionalKey(Schema.Boolean),
   sessionID: SessionSchema.ID,
   inboxID: SessionMessage.ID,
 }) {}

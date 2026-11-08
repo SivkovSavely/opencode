@@ -17,7 +17,7 @@ Returns: nothing
 
 ## DELETE /api/session/{sessionID}/inbox/{inboxID}
 
-Cancel an inbox item that has not yet been delivered. Unavailable items are a no-op.
+Cancel an inbox item that has not yet been delivered. Unavailable items are a no-op. Queue-owned items require experimental queue controls and return a conflict.
 
 Returns: nothing
 

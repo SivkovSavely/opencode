@@ -15,6 +15,7 @@ import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
 import { SessionInbox } from "./inbox.js"
+import { SessionQueueEntryTable } from "./queue.sql.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable, type SessionPartData } from "./sql.js"
@@ -1365,6 +1366,18 @@ function projectSession(
             and(
               eq(SessionInboxTable.session_id, event.data.sessionID),
               gte(SessionInboxTable.enqueued_seq, boundary.seq),
+              // Compatibility receipts own captured input independently of the reverted transcript.
+              notExists(
+                db
+                  .select({ id: SessionQueueEntryTable.id })
+                  .from(SessionQueueEntryTable)
+                  .where(
+                    and(
+                      eq(SessionQueueEntryTable.session_id, event.data.sessionID),
+                      eq(SessionQueueEntryTable.message_id, SessionInboxTable.id),
+                    ),
+                  ),
+              ),
             ),
           )
           .run()

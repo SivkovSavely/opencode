@@ -10,6 +10,7 @@ import { ChildProcess } from "effect/process"
 import { Agent } from "../../agent.js"
 import { Command } from "../../command.js"
 import { Config } from "../../config.js"
+import { Command } from "../../command.js"
 import { Location } from "../../location.js"
 import { Session } from "../../session.js"
 import { SubagentJob } from "../../session/subagent-job.js"
@@ -37,6 +38,7 @@ export const Plugin = define({
     const shell = yield* ShellSelect.Service
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
+    const commands = yield* Command.Service
     const subagents = yield* SubagentJob.Service
     const load = Effect.fn("ConfigCommandPlugin.load")(function* () {
       return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(Effect.map((documents) => documents.flat()))
@@ -48,13 +50,39 @@ export const Plugin = define({
       load,
       reload: ctx.command.reload(),
     })
-    yield* ctx.command.transform((editor) => {
+    yield* commands.transform((editor) => {
       for (const document of loaded.documents) {
         for (const [name, command] of Object.entries(document.commands ?? {})) {
           const subagent = command.subagent ?? command.subtask
           editor.add({
             name,
             description: command.description,
+            prepare: (input) =>
+              Effect.gen(function* () {
+                const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
+                const selected = agent === undefined ? undefined : yield* agents.get(agent)
+                if (agent !== undefined && !selected)
+                  return yield* Effect.fail(new Error(`Command agent not found: ${agent}`))
+                const model =
+                  command.model === undefined
+                    ? selected?.model
+                    : {
+                        id: command.model.model,
+                        providerID: command.model.providerID,
+                        ...(command.model.variant === undefined ? {} : { variant: command.model.variant }),
+                      }
+                return {
+                  prompt: {
+                    ...input.prompt,
+                    text: yield* evaluateTemplate(command.template, input.prompt.text, { location, processes, shell }),
+                  },
+                  agent,
+                  model,
+                  ...((subagent ?? selected?.mode === "subagent")
+                    ? { task: { description: command.description ?? name } }
+                    : {}),
+                }
+              }),
             execute: (input) =>
               Effect.gen(function* () {
                 const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)

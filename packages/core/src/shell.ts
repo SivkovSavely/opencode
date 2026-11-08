@@ -10,7 +10,6 @@ import {
   Exit,
   Fiber,
   FiberSet,
-  Latch,
   Layer,
   Option,
   type PlatformError,
@@ -58,6 +57,12 @@ export const RETENTION = Duration.days(7)
 export const DIRECTORY = "shell"
 const SPAN_COMMAND_LIMIT = 200
 const STOP_GRACE = Duration.seconds(3)
+const CAPTURE_GRACE = Duration.millis(3500)
+const POST_EXIT_DRAIN = Duration.seconds(1)
+const HOST_OUTPUT_INTERVAL = Duration.millis(25)
+
+const drainFor = (timeout: number) =>
+  Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(timeout + Duration.toMillis(CAPTURE_GRACE)))
 
 export const StopGrace = Context.Reference<Duration.Input>("@opencode/Shell/StopGrace", {
   defaultValue: () => STOP_GRACE,
@@ -102,12 +107,21 @@ const Stored = Schema.Struct({
 type Stored = typeof Stored.Type
 const decodeStored = Schema.decodeUnknownOption(Stored)
 
+type LocalCapture = {
+  changed: Deferred.Deferred<void>
+  retimed: Deferred.Deferred<void>
+  timeout: number
+  stopped: Deferred.Deferred<void>
+  incomplete: boolean
+}
+
 type CommandProcess = {
   readonly pid?: number
   readonly startedAt: number
   readonly output: ShellCapture.OutputStore
   readonly hasExited?: () => boolean
-  readonly store?: (metadata: Stored) => Effect.Effect<void, { readonly message: string }>
+  readonly capture?: LocalCapture
+  readonly store?: (metadata: Stored, drainForMs?: number) => Effect.Effect<void, { readonly message: string }>
   readonly wait: () => Effect.Effect<
     { readonly exitCode?: number; readonly signal?: string; readonly exitedAt: number; readonly killed?: string },
     { readonly message: string }
@@ -155,6 +169,7 @@ export interface Interface {
   readonly create: <E = never, R = never>(
     input: CreateInput,
     before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
+    admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
   ) => Effect.Effect<Shell.Info, E | AppProcess.AppProcessError, R>
   // Currently running commands only; exited shells are retained for get/output but excluded here.
   readonly list: () => Effect.Effect<Shell.Info[]>
@@ -314,9 +329,9 @@ const makeRunPool = <E, Extra = {}>(options: {
     ...(run.retain === true ? { retain: true } : {}),
   })
 
-  const store = (run: Run) =>
+  const store = (run: Run, drainForMs?: number) =>
     run.process
-      .store?.(persisted(run))
+      .store?.(persisted(run), drainForMs)
       .pipe(
         Effect.catch((error) =>
           Effect.logWarning("failed to update shell command metadata", { id: run.info.id, error: error.message }),
@@ -377,12 +392,12 @@ const makeRunPool = <E, Extra = {}>(options: {
     if (run.timeoutFiber) yield* Fiber.interrupt(run.timeoutFiber)
     run.timeoutFiber = undefined
     // Resolve waiters before retention eviction so an evicted command still reports its terminal Info.
-    yield* Deferred.succeed(run.done, run.info)
     yield* options.bus.publish(
       Shell.Event.Exited,
       { id, ...(outcome.exit !== undefined ? { exit: outcome.exit } : {}), status: outcome.status },
       publishOptions,
     )
+    yield* Deferred.succeed(run.done, run.info)
     exitOrder.push(id)
     yield* evict()
   })
@@ -394,7 +409,8 @@ const makeRunPool = <E, Extra = {}>(options: {
       if (run.stopReason !== undefined || run.info.status !== "running" || run.process.hasExited?.()) return
       run.stopReason = reason
       run.timeoutDeadline = undefined
-      yield* store(run)
+      if (run.process.capture) yield* Deferred.succeed(run.process.capture.stopped, undefined)
+      yield* store(run, drainFor(0))
       yield* run.process.signal("SIGTERM").pipe(Effect.ignore)
       run.stopping = yield* options.fork(
         Effect.gen(function* () {
@@ -421,13 +437,21 @@ const makeRunPool = <E, Extra = {}>(options: {
   const timeout = Effect.fnUntraced(function* (run: Run, duration: number) {
     if (run.stopReason !== undefined || run.info.status !== "running" || run.process.hasExited?.()) return
     if (run.timeoutFiber) yield* Fiber.interrupt(run.timeoutFiber)
+    if (run.stopReason !== undefined || run.info.status !== "running" || run.process.hasExited?.()) return
     run.timeoutFiber = undefined
     run.timeoutDeadline = undefined
+    const capture = run.process.capture
+    if (capture) {
+      capture.timeout = duration
+      const retimed = capture.retimed
+      capture.retimed = Deferred.makeUnsafe<void>()
+      yield* Deferred.succeed(retimed, undefined)
+    }
     if (duration > 0) {
       run.timeoutDeadline = Date.now() + duration
       yield* arm(run, duration)
     }
-    yield* store(run)
+    yield* store(run, duration > 0 ? drainFor(duration) : 0)
   })
 
   const attach = Effect.fnUntraced(function* (run: Run, duration: number | undefined) {
@@ -454,6 +478,22 @@ const makeRunPool = <E, Extra = {}>(options: {
           )
         }),
         Effect.flatMap((outcome) => (outcome ? finish(run, outcome) : Effect.void)),
+        Effect.onError((cause) =>
+          Effect.gen(function* () {
+            if (runs.get(run.info.id) !== run || Deferred.isDoneUnsafe(run.done)) return
+            if (run.info.status === "running") {
+              run.info = {
+                ...run.info,
+                status: run.stopReason ?? "killed",
+                time: { ...run.info.time, completed: Date.now() },
+              }
+              if (run.timeoutFiber) yield* Fiber.interrupt(run.timeoutFiber)
+            }
+            yield* Deferred.failCause(run.done, cause)
+            exitOrder.push(run.info.id)
+            yield* evict()
+          }),
+        ),
       ),
     )
     // A stop interrupted by a restart lost its grace period: kill now.
@@ -476,12 +516,9 @@ const makeRunPool = <E, Extra = {}>(options: {
     }
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const created = yield* restore(
-          options.start({
-            ...input,
-            metadata: persisted(pending),
-          }),
-        )
+        const starting = options.start({ ...input, metadata: persisted(pending) })
+        // A daemon request may already have launched the command. Register it before restoring cancellation.
+        const created = yield* options.persistent ? starting : restore(starting)
         const run: Run = {
           ...pending,
           info: produce(input.info, (draft) => {
@@ -543,6 +580,8 @@ const makeRunPool = <E, Extra = {}>(options: {
       runs.set(stored.id, run)
       if (running) {
         const deadline = stored.timeoutDeadline
+        // Foreground wait timeouts do not survive a handoff, including the daemon's pipe deadline.
+        if (deadline === undefined && stored.stopReason === undefined) yield* store(run, 0)
         yield* attach(run, deadline === undefined ? undefined : Math.max(0, deadline - Date.now()))
         continue
       }
@@ -610,7 +649,7 @@ export const daemonNode = makeGlobalNode({
             newlines: () => lines,
             writeError: () => err,
           }),
-          store: (metadata) => pty.setPipeMetadata(info.id, metadata),
+          store: (metadata, drainForMs) => pty.setPipeMetadata(info.id, metadata, drainForMs),
           wait: () =>
             pty.waitPipe(info.id).pipe(
               Effect.tap((exit) =>
@@ -648,6 +687,7 @@ export const daemonNode = makeGlobalNode({
                 groupID: location.project.id,
                 outputPath: input.outputPath,
                 metadata: input.metadata,
+                drainForMs: input.timeout > 0 ? drainFor(input.timeout) : 0,
               })
               .pipe(Effect.map(wrapPipe)),
         })
@@ -763,11 +803,9 @@ const layer = () =>
         withRun(id, (run) => Deferred.await(run.done).pipe(Effect.tap(annotate))),
       )
 
-      const output = Effect.fnUntraced(function* (id: Shell.ID, input?: Shell.OutputInput) {
-        const run = (yield* locateRun(id)).run
+      const readPage = Effect.fnUntraced(function* (run: Run, running: boolean, input?: Shell.OutputInput) {
         const cursor = input?.cursor ?? 0
         const limit = input?.limit ?? 65536
-        const running = run.info.status === "running"
         const known = run.process.output.knownSize?.()
         if (known !== undefined && cursor >= known) return { output: "", cursor: known, size: known, truncated: false }
         const start = Math.max(0, cursor)
@@ -827,7 +865,8 @@ const layer = () =>
         // half-flushed secret at EOF cannot be returned unredacted before the remaining bytes arrive.
         const overlap = redactor.maxNeedleLength
         const safeByteLimit = running ? Math.max(start, size - overlap) : size
-        const safeEnd = Math.min(end, Math.max(first, safeByteLimit - offset))
+        const cut = Math.min(end, Math.max(first, safeByteLimit - offset))
+        const safeEnd = splitCharacter(bytes, cut, running)?.start ?? cut
         const safeCursor = offset + Math.max(first, safeEnd)
         const body = bytes.toString("utf8", first, safeEnd)
         if (body.length === 0) {
@@ -846,6 +885,8 @@ const layer = () =>
           run.process.output.read(prefixStart, absStart - prefixStart),
           run.process.output.read(absEnd, suffixEnd - absEnd),
         ])
+        if (prefixBytes.length !== absStart - prefixStart || suffixBytes.length !== suffixEnd - absEnd)
+          return { output: "", cursor: start, size, truncated: false }
         return {
           output: redactor.window(prefixBytes.toString("utf8"), body, suffixBytes.toString("utf8"), {
             emitLeading: false,
@@ -853,6 +894,34 @@ const layer = () =>
           cursor: safeCursor,
           size,
           truncated: false,
+        }
+      })
+
+      const output = Effect.fnUntraced(function* (id: Shell.ID, input?: Shell.OutputInput) {
+        const run = (yield* locateRun(id)).run
+        while (true) {
+          // Take the change token before reading; a write during the read must also wake this reader.
+          const changed = run.process.capture?.changed
+          const terminal = Deferred.isDoneUnsafe(run.done)
+          if (terminal) yield* Deferred.await(run.done)
+          const page = yield* readPage(run, !terminal, input)
+          yield* locateRun(id)
+          if (!terminal && Deferred.isDoneUnsafe(run.done)) continue
+          if (
+            !input?.experimental?.waitForOutput ||
+            terminal ||
+            (input.limit ?? 65536) <= 0 ||
+            page.cursor > Math.max(0, input.cursor ?? 0)
+          ) {
+            if (run.process.capture?.incomplete || (daemonRuns?.get(id) && run.process.output.error()))
+              return { ...page, truncated: true }
+            return page
+          }
+          // Only the local pump can publish a write acknowledgement. Probe other hosts only while subscribed.
+          yield* Effect.raceFirst(
+            Deferred.await(run.done),
+            changed ? Deferred.await(changed) : Effect.sleep(HOST_OUTPUT_INTERVAL),
+          )
         }
       })
 
@@ -896,6 +965,7 @@ const layer = () =>
             ? yield* envSecrets.redactor(location.project.id)
             : undefined
           const formatStoppedEarly = () => {
+            if (run.process.capture?.incomplete) return "\n\n[output capture stopped before EOF]"
             const outputError = store.error()
             return outputError ? `\n\n[output file ${info.file} stopped early: ${outputError}]` : ""
           }
@@ -906,7 +976,7 @@ const layer = () =>
             const text = redactor?.active ? redactor.text(rawText) : rawText
             // One blank line before the notice, whether or not the output ended with a newline.
             const shown = stoppedEarly && text.endsWith("\n") ? text.slice(0, -1) : text
-            return { output: shown ? `${shown}${stoppedEarly}` : stoppedEarly.trimStart(), truncated: false, ...killed }
+            return { output: shown ? `${shown}${stoppedEarly}` : stoppedEarly.trimStart(), truncated: !!stoppedEarly, ...killed }
           }
           const newlines = store.newlines() ?? (whole ? newlinesIn(whole) : yield* countNewlines(store, size))
           // Each end is read with up to 3 bytes more, to cut on whole characters and see the line breaks next to the cut.
@@ -960,6 +1030,7 @@ const layer = () =>
       const create = Effect.fn("Shell.create")(function* <E = never, R = never>(
         input: CreateInput,
         before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
+        admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
       ) {
         const sessionID = input.metadata?.sessionID
         const workingDirectory = yield* currentWorkingDirectory
@@ -975,11 +1046,24 @@ const layer = () =>
           shell: target.shell ?? input.shell ?? (yield* shell.resolve({ priority: "config" })),
           env: { ...baseEnv, TERM: "xterm-256color", OPENCODE_TERMINAL: "1" },
         }
+        const infoFor = (id = Shell.ID.ascending()): Info => ({
+          id,
+          status: "running",
+          command: invocation.command,
+          cwd: invocation.cwd,
+          shell: invocation.shell,
+          file: path.join(outputDir, `${id}.out`),
+          metadata: input.metadata ?? {},
+          time: { started: Date.now() },
+        })
+        // The queue records the ID before any hook or process side effect. This is not proof of spawn.
+        const initial = admitted ? infoFor() : undefined
+        if (initial && admitted) yield* admitted(initial)
         yield* hooks.trigger("shell", "create.before", invocation)
         if (before) yield* before(invocation)
         if (target.local) invocation.cwd = path.resolve(cwdBase, invocation.cwd)
 
-        const id = Shell.ID.ascending()
+        const id = initial?.id ?? Shell.ID.ascending()
         const args = ShellSelect.args(invocation.shell, invocation.command)
         const storagePath = target.local
           ? path.join(outputDir, `${id}.out`)
@@ -999,16 +1083,7 @@ const layer = () =>
             ? EnvironmentPath.format(target.id, storagePath)
             : storagePath
 
-        const info: Info = {
-          id,
-          status: "running",
-          command: invocation.command,
-          cwd: invocation.cwd,
-          shell: invocation.shell,
-          file,
-          metadata: input.metadata ?? {},
-          time: { started: Date.now() },
-        }
+        const info = { ...infoFor(id), file }
         yield* annotate(info)
 
         const baseInput: RunCreateInput = {
@@ -1023,22 +1098,36 @@ const layer = () =>
           retain: input.retain,
           outputPath: storagePath,
         }
+        const spawn = Effect.gen(function* () {
+          if (boundary) yield* boundary
+          return yield* spawned.runs.create({ ...baseInput, target })
+        })
+        const abandon = () => Effect.gen(function* () {
+          const pool = daemonRuns?.get(id) ? daemonRuns : spawned.runs
+          const run = pool.get(id)
+          if (!run) return
+          yield* pool.stop(run, "killed")
+          yield* Deferred.await(run.done).pipe(Effect.exit)
+          yield* pool.release(id).pipe(Effect.ignore)
+        })
 
         if (daemonRuns && target.local) {
+          if (boundary) yield* boundary
           return yield* daemonRuns.create(baseInput).pipe(
             Effect.catchTags({
               "PersistentPty.UnavailableError": (error) =>
                 Effect.logWarning("process daemon unavailable; spawning shell command instead", {
                   error: error.message,
-                }).pipe(Effect.andThen(spawned.runs.create({ ...baseInput, target }))),
+                }).pipe(Effect.andThen(spawn)),
               // The daemon may have run it: never run it again here.
               "PersistentPty.RequestError": (cause) =>
                 Effect.fail(new AppProcess.AppProcessError({ command: invocation.command, cause })),
             }),
+            Effect.onError(abandon),
           )
         }
 
-        return yield* spawned.runs.create({ ...baseInput, target })
+        return yield* spawn.pipe(Effect.onError(abandon))
       })
 
       return Service.of({
@@ -1073,6 +1162,14 @@ const layer = () =>
           ),
         ),
         output,
+        cancel: Effect.fn("Shell.cancel")((id: Shell.ID) =>
+          withRun(id, (run, pool) => Effect.gen(function* () {
+            yield* pool.stop(run, "killed")
+            // Capture and publication defects belong to result/output, not cancellation.
+            yield* Deferred.await(run.done).pipe(Effect.exit)
+            if (run.wait) yield* Fiber.await(run.wait)
+          })),
+        ),
         remove: Effect.fn("Shell.remove")((id: Shell.ID) => withRun(id, (_run, pool) => pool.remove(id))),
         release: Effect.fn("Shell.release")((id: Shell.ID) => withRun(id, (_run, pool) => pool.release(id))),
         watch: daemon.watch,
@@ -1084,10 +1181,9 @@ const layer = () =>
 type StartedCommand = {
   readonly pid: number
   readonly output: ShellCapture.OutputStore
+  readonly capture?: LocalCapture
   readonly exit: Effect.Effect<{ readonly exitCode?: number; readonly signal?: string }, PlatformError.PlatformError>
-  readonly afterExit?: Effect.Effect<void>
   readonly kill: (options?: ChildProcess.KillOptions) => Effect.Effect<void, unknown>
-  readonly onRemove?: Effect.Effect<void>
 }
 
 // Holds the spawn scope open inside the Location's FiberSet until the process exits or is removed.
@@ -1100,6 +1196,8 @@ const manageCommandProcess = (
     Effect.gen(function* () {
       const ready = Deferred.makeUnsafe<CommandProcess, AppProcess.AppProcessError>()
       const release = Deferred.makeUnsafe<void>()
+      const released = Deferred.makeUnsafe<void>()
+      const close = Deferred.succeed(release, undefined).pipe(Effect.andThen(Deferred.await(released)))
       let exited = false
       const hasExited = () => exited
       const manager = runFork(
@@ -1110,6 +1208,7 @@ const manageCommandProcess = (
               pid: proc.pid,
               startedAt,
               output: proc.output,
+              capture: proc.capture,
               hasExited,
               wait: () =>
                 Effect.gen(function* () {
@@ -1124,18 +1223,22 @@ const manageCommandProcess = (
                     }),
                   )
                   exited = true
-                  const exitedAt = Date.now()
-                  if (proc.afterExit) yield* proc.afterExit
-                  yield* Deferred.succeed(release, undefined)
-                  return { ...outcome, exitedAt }
-                }),
+                  return { ...outcome, exitedAt: Date.now() }
+                }).pipe(Effect.ensuring(close)),
               signal: (signal) =>
-                Effect.sync(() => void runFork(proc.kill({ killSignal: signal }).pipe(Effect.ignore))),
+                Effect.sync(() => {
+                  // The run pool owns escalation. Don't leave a TERM waiter behind on a leaked inherited pipe.
+                  const send = proc.kill({ killSignal: signal }).pipe(Effect.ignore)
+                  runFork(proc.capture ? Effect.raceFirst(send, Deferred.await(release)) : send)
+                }),
               remove: () =>
                 Effect.gen(function* () {
-                  if (proc.onRemove) yield* proc.onRemove
-                  if (!exited) runFork(proc.kill({ forceKillAfter: STOP_GRACE }).pipe(Effect.ignore))
-                  yield* Deferred.succeed(release, undefined)
+                  if (!exited) {
+                    if (proc.capture) yield* Deferred.succeed(proc.capture.stopped, undefined)
+                    runFork(proc.kill({ forceKillAfter: STOP_GRACE }).pipe(Effect.ignore))
+                    if (proc.capture) return yield* Deferred.await(released)
+                  }
+                  yield* close
                 }),
             })
             yield* Deferred.await(release)
@@ -1144,6 +1247,7 @@ const manageCommandProcess = (
       )
       manager.addObserver((exit) => {
         if (Exit.isFailure(exit)) Deferred.doneUnsafe(ready, Exit.failCause(exit.cause))
+        Deferred.doneUnsafe(released, Exit.void)
       })
       return yield* restore(Deferred.await(ready)).pipe(Effect.onInterrupt(() => Fiber.interrupt(manager)))
     }),
@@ -1160,6 +1264,15 @@ const spawnProcess = (
   return manageCommandProcess(runFork, input.info.time.started, (hasExited) =>
     Effect.gen(function* () {
       if (input.target.local) {
+        const { open, unlink } = yield* Effect.promise(() => import("node:fs/promises"))
+        const file = yield* Effect.acquireRelease(
+          Effect.promise(() => open(input.outputPath, "w", 0o600)),
+          (handle) => Effect.promise(() => handle.close()),
+        )
+        const control = {
+          exited: Deferred.makeUnsafe<readonly [number | null, NodeJS.Signals | null]>(),
+          stop: Deferred.makeUnsafe<void>(),
+        }
         const handle = yield* input.target.spawner
           .spawn(
             ChildProcess.make(input.info.shell, input.args, {
@@ -1172,25 +1285,84 @@ const spawnProcess = (
               forceKillAfter: STOP_GRACE,
             }),
           )
-          .pipe(Effect.mapError(asProcessError))
+          .pipe(
+            Effect.provideService(CrossSpawnSpawner.WaitForOutputClose, true),
+            Effect.provideService(CrossSpawnSpawner.CaptureControl, control),
+            Effect.onError(() =>
+              Effect.promise(async () => {
+                await file.close()
+                await unlink(input.outputPath).catch(() => {})
+              }),
+            ),
+            Effect.mapError(asProcessError),
+          )
 
-        const capture = yield* ShellCapture.createLocalCapture(input.outputPath)
-        const outputDone = Latch.makeUnsafe()
-        const pumpFiber = yield* handle.all.pipe(
-          Stream.runForEach((chunk: Uint8Array) => capture.write(chunk)),
-          Effect.catch(() => Effect.void),
-          Effect.ensuring(capture.dispose().pipe(Effect.andThen(outputDone.open))),
+        const capture: LocalCapture = {
+          changed: Deferred.makeUnsafe<void>(),
+          retimed: Deferred.makeUnsafe<void>(),
+          timeout: input.timeout,
+          stopped: Deferred.makeUnsafe<void>(),
+          incomplete: false,
+        }
+        let size = 0
+        let newlines = 0
+        const pump = yield* handle.all.pipe(
+          Stream.runForEach((chunk: Uint8Array) =>
+            Effect.gen(function* () {
+              yield* Effect.promise(() => file.writeFile(chunk))
+              for (let index = chunk.indexOf(10); index !== -1; index = chunk.indexOf(10, index + 1)) newlines++
+              size += chunk.length
+              const changed = capture.changed
+              capture.changed = Deferred.makeUnsafe<void>()
+              yield* Deferred.succeed(changed, undefined)
+            }).pipe(Effect.uninterruptible),
+          ),
+          Effect.orDie,
           Effect.forkScoped({ startImmediately: true }),
         )
-
+        const parent = Effect.raceFirst(
+          Deferred.await(control.exited).pipe(
+            Effect.map(([code, signal]) => ({ exitCode: code ?? undefined, signal: signal ?? undefined })),
+          ),
+          Effect.map(handle.exitCode, (exitCode) => ({ exitCode })),
+        )
+        const cutoff = Effect.gen(function* () {
+          while (!Deferred.isDoneUnsafe(capture.stopped)) {
+            const changed = Effect.raceFirst(Deferred.await(capture.retimed), Deferred.await(capture.stopped))
+            if (capture.timeout !== 0) {
+              yield* changed
+              continue
+            }
+            if (Option.isNone(yield* Effect.timeoutOption(changed, POST_EXIT_DRAIN))) break
+          }
+          if (Deferred.isDoneUnsafe(capture.stopped)) yield* Effect.sleep(CAPTURE_GRACE)
+          capture.incomplete = true
+          yield* Deferred.succeed(control.stop, undefined)
+          yield* Fiber.interrupt(pump)
+        })
         return {
           pid: handle.pid,
-          output: capture,
-          // Report terminal status only once captured output is complete so readers never see a partial file.
-          afterExit: outputDone.await,
-          exit: Effect.map(handle.exitCode, (exitCode) => ({ exitCode })),
+          capture,
+          output: ShellCapture.createFileStore({
+            files: Environment.localFiles,
+            storagePath: input.outputPath,
+            knownSize: () => size,
+            newlines: () => newlines,
+            writeError: () => undefined,
+          }),
+          exit: Effect.gen(function* () {
+            // A stream failure must release the process even if its parent is still running. Conversely, parent
+            // exit need not close inherited pipes. Keep timeouts and cancellation live until capture is final.
+            const outcome = yield* Effect.raceFirst(
+              Effect.exit(parent),
+              Fiber.join(pump).pipe(Effect.andThen(Effect.never)),
+            )
+            yield* Effect.raceFirst(Fiber.await(pump).pipe(Effect.asVoid), cutoff)
+            if (!capture.incomplete) yield* Fiber.join(pump)
+            yield* Effect.promise(() => file.close())
+            return yield* outcome
+          }),
           kill: handle.kill,
-          onRemove: Fiber.interrupt(pumpFiber),
         }
       }
 

@@ -24,6 +24,7 @@ import { VideoGeneration } from "@opencode/core/video-generation"
 import { ProjectList } from "@opencode/core/project-list"
 import { Worktree } from "@opencode/core/worktree"
 import { Session } from "@opencode/core/session"
+import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { Instance } from "@opencode/core/instance/service"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
@@ -101,6 +102,7 @@ const applicationServiceNodes = [
   Project.sweepNode,
   Worktree.node,
   Session.node,
+  SessionQueueRuntime.node,
   Instance.node,
   SessionTransfer.node,
   InstructionEntry.node,

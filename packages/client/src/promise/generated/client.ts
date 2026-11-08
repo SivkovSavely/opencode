@@ -358,6 +358,16 @@ import type {
   ExperimentalProjectsUpdateOutput,
   ExperimentalWorkspaceDispatchInput,
   ExperimentalWorkspaceDispatchOutput,
+  ExperimentalQueueSnapshotInput,
+  ExperimentalQueueSnapshotOutput,
+  ExperimentalQueueSubmitInput,
+  ExperimentalQueueSubmitOutput,
+  ExperimentalQueueUpdateInput,
+  ExperimentalQueueUpdateOutput,
+  ExperimentalQueueResumeInput,
+  ExperimentalQueueResumeOutput,
+  ExperimentalQueueFlushInput,
+  ExperimentalQueueFlushOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -993,7 +1003,7 @@ export function make(options: ClientOptions) {
               method: "DELETE",
               path: `/api/session/${encodeURIComponent(input.sessionID)}/inbox/${encodeURIComponent(input.inboxID)}`,
               successStatus: 204,
-              declaredStatuses: [400, 401, 404],
+              declaredStatuses: [400, 401, 404, 409],
               empty: true,
             },
             requestOptions,
@@ -2431,6 +2441,73 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+      },
+      queue: {
+        snapshot: (input: ExperimentalQueueSnapshotInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalQueueSnapshotOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/queue`,
+              query: {
+                sessionID: input["sessionID"],
+                projectID: input["projectID"],
+                directory: input["directory"],
+                workspaceID: input["workspaceID"],
+              },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        submit: (input: ExperimentalQueueSubmitInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalQueueSubmitOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/queue`,
+              body: { scope: input["scope"], input: input["input"], wake: input["wake"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        update: (input: ExperimentalQueueUpdateInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalQueueUpdateOutput }>(
+            {
+              method: "PATCH",
+              path: `/api/experimental/queue`,
+              body: { scope: input["scope"], input: input["input"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        resume: (input: ExperimentalQueueResumeInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalQueueResumeOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/queue/resume`,
+              body: { scope: input["scope"], revision: input["revision"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        flush: (input: ExperimentalQueueFlushInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalQueueFlushOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/queue/flush`,
+              body: { scope: input["scope"], revision: input["revision"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
       },
       migration: {
         v1: {

@@ -44,6 +44,7 @@ import type { Artifact } from "@opencode/schema/artifact"
 import type { EnvSecret } from "@opencode/schema/env-secret"
 import type { Job } from "@opencode/schema/job"
 import type { Push } from "@opencode/schema/push"
+import type { SessionQueue } from "@opencode/schema/session-queue"
 import type { Reference } from "@opencode/schema/reference"
 import type { Worktree } from "@opencode/schema/worktree"
 import type { Vcs } from "@opencode/schema/vcs"
@@ -2242,6 +2243,7 @@ export type EventSubscribeInput = {
         | "session.revert.staged"
         | "session.revert.cleared"
         | "session.revert.committed"
+        | "session.queue.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"
@@ -3092,6 +3094,74 @@ export type ExperimentalWorkspaceDispatchOperation<E = never> = (
   input: ExperimentalWorkspaceDispatchInput,
 ) => Effect.Effect<ExperimentalWorkspaceDispatchOutput, E>
 
+export type ExperimentalQueueSnapshotInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+}
+export type ExperimentalQueueSnapshotOutput = SessionQueue.Snapshot
+export type ExperimentalQueueSnapshotOperation<E = never> = (
+  input: ExperimentalQueueSnapshotInput,
+) => Effect.Effect<ExperimentalQueueSnapshotOutput, E>
+
+export type ExperimentalQueueSubmitInput = {
+  readonly scope: {
+    readonly sessionID: Session.ID
+    readonly projectID: Project.ID
+    readonly directory: AbsolutePath
+    readonly workspaceID?: Workspace.ID | undefined
+  }
+  readonly input: SessionQueue.Submit
+  readonly wake?: boolean | undefined
+}
+export type ExperimentalQueueSubmitOutput = SessionQueue.Entry
+export type ExperimentalQueueSubmitOperation<E = never> = (
+  input: ExperimentalQueueSubmitInput,
+) => Effect.Effect<ExperimentalQueueSubmitOutput, E>
+
+export type ExperimentalQueueUpdateInput = {
+  readonly scope: {
+    readonly sessionID: Session.ID
+    readonly projectID: Project.ID
+    readonly directory: AbsolutePath
+    readonly workspaceID?: Workspace.ID | undefined
+  }
+  readonly input: SessionQueue.Update
+}
+export type ExperimentalQueueUpdateOutput = SessionQueue.Snapshot
+export type ExperimentalQueueUpdateOperation<E = never> = (
+  input: ExperimentalQueueUpdateInput,
+) => Effect.Effect<ExperimentalQueueUpdateOutput, E>
+
+export type ExperimentalQueueResumeInput = {
+  readonly scope: {
+    readonly sessionID: Session.ID
+    readonly projectID: Project.ID
+    readonly directory: AbsolutePath
+    readonly workspaceID?: Workspace.ID | undefined
+  }
+  readonly revision: number
+}
+export type ExperimentalQueueResumeOutput = SessionQueue.Snapshot
+export type ExperimentalQueueResumeOperation<E = never> = (
+  input: ExperimentalQueueResumeInput,
+) => Effect.Effect<ExperimentalQueueResumeOutput, E>
+
+export type ExperimentalQueueFlushInput = {
+  readonly scope: {
+    readonly sessionID: Session.ID
+    readonly projectID: Project.ID
+    readonly directory: AbsolutePath
+    readonly workspaceID?: Workspace.ID | undefined
+  }
+  readonly revision: number
+}
+export type ExperimentalQueueFlushOutput = SessionQueue.Snapshot
+export type ExperimentalQueueFlushOperation<E = never> = (
+  input: ExperimentalQueueFlushInput,
+) => Effect.Effect<ExperimentalQueueFlushOutput, E>
+
 export interface ExperimentalApi<E = never> {
   readonly persistentPty: {
     readonly read: ExperimentalPersistentPtyReadOperation<E>
@@ -3183,6 +3253,13 @@ export interface ExperimentalApi<E = never> {
     readonly update: ExperimentalProjectsUpdateOperation<E>
   }
   readonly workspace: { readonly dispatch: ExperimentalWorkspaceDispatchOperation<E> }
+  readonly queue: {
+    readonly snapshot: ExperimentalQueueSnapshotOperation<E>
+    readonly submit: ExperimentalQueueSubmitOperation<E>
+    readonly update: ExperimentalQueueUpdateOperation<E>
+    readonly resume: ExperimentalQueueResumeOperation<E>
+    readonly flush: ExperimentalQueueFlushOperation<E>
+  }
 }
 
 export type ShellListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }

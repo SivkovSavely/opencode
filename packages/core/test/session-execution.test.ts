@@ -7,6 +7,10 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
+import { Agent } from "@opencode/core/agent"
+import { Model } from "@opencode/core/model"
+import { Provider } from "@opencode/core/provider"
 import { Instance } from "@opencode/core/instance/service"
 import { Job } from "@opencode/core/job"
 import { JobTable } from "@opencode/core/job/sql"
@@ -22,6 +26,15 @@ import { SessionExecution } from "@opencode/core/session/execution"
 import { CodeModeRepl } from "@opencode/core/codemode/repl"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
 import { CodeModeSnapshots } from "@opencode/core/codemode/snapshots"
+import { SessionRetirement } from "@opencode/core/session/retirement"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
+import { SessionPrune } from "@opencode/core/session/prune"
+import { HistoricalFence } from "@opencode/core/historical-fence"
+import { RetirementCoverage } from "@opencode/core/session/retirement-coverage"
+import { ManagedProfile } from "@opencode/core/managed-profile"
+import { ManagedCommand } from "@opencode/core/managed-command"
+import { SessionChild } from "@opencode/core/session/child"
+import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -60,12 +73,14 @@ import {
   Layer,
   Logger,
   Option,
+  Queue,
   Schedule,
   Schema,
   Scope,
   Stream,
 } from "effect"
-import { eq } from "drizzle-orm"
+import { TestClock } from "effect/testing"
+import { eq, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(
@@ -80,6 +95,7 @@ const it = testEffect(
       CodeModeRepl.node,
       CodeModeSnapshotFile.node,
       Session.node,
+      SessionQueueRuntime.node,
     ]),
   ),
 )
@@ -443,7 +459,7 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  it.effect("honors a job cancellation persisted before its child could release the claim", () =>
+  it.effect("retains an unlinked cancellation without clearing the child's claim or waking the parent", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const jobs = yield* Job.Service
@@ -583,7 +599,7 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  it.effect("terminalizes a turn that exhausts its resume budget instead of crash-looping", () =>
+  it.effect("quarantines exhausted recovery without discarding the claim evidence", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const bus = yield* Bus.Service
@@ -1250,6 +1266,7 @@ describe("SessionRestart background recovery", () => {
         undefined,
         undefined,
         shell,
+        undefined,
         undefined,
         { flagOverrides: "-full_codemode" },
       )
@@ -2066,7 +2083,7 @@ describe("SessionRestart background recovery", () => {
     }),
   )
 
-  it.effect("wakes the parent of an admitted report if the restart sweep fails afterward", () =>
+  it.effect("keeps an ambiguous report pending without blocking a healthy root", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const jobs = yield* Job.Service
@@ -2682,6 +2699,7 @@ function buildExecution(
   shell?: Shell.Interface,
   // Extra Location services, such as those a recovered video job continues with.
   extra?: Layer.Layer<never>,
+  prepare: (input: Parameters<SessionRunner.Interface["drain"]>[0]) => Effect.Effect<void> = () => Effect.void,
   restart?: {
     // Defaults to full_codemode on, as the locations that save durable data run.
     readonly flagOverrides?: string
@@ -2694,6 +2712,7 @@ function buildExecution(
     const jobs = overrideJobs ?? (yield* Job.Service)
     const sessions = yield* Session.Service
     const inbox = yield* SessionInbox.Service
+    const queue = yield* SessionQueueRuntime.Service
     const sessionLayer = Layer.effect(
       Session.Service,
       Effect.gen(function* () {
@@ -2735,6 +2754,7 @@ function buildExecution(
       SessionRestart.layer(options).pipe(
         Layer.provideMerge(sessionLayer),
         Layer.provideMerge(Layer.fresh(SessionExecution.layer)),
+        Layer.provide(Layer.succeed(SessionQueueRuntime.Service, queue)),
         Layer.provide(Layer.succeed(Database.Service, database)),
         Layer.provide(Layer.succeed(Bus.Service, bus)),
         Layer.provide(Layer.succeed(SessionStore.Service, store)),

@@ -88,7 +88,11 @@ describe("ConfigCommandPlugin.Plugin", () => {
   ]) {
     it.live(`Markdown command ${item.name}`, () =>
       Effect.gen(function* () {
-        expect(yield* runMarkdownCommand(item.frontmatter)).toEqual([Model.Ref.parse(item.model)])
+        const model = Model.Ref.parse(item.model)
+        expect(yield* runMarkdownCommand(item.frontmatter)).toEqual({
+          prepared: { prompt: { text: "Probe." }, model },
+          executed: [model],
+        })
       }),
     )
   }
@@ -569,11 +573,14 @@ function runMarkdownCommand(frontmatter: string) {
         },
       }),
     ).pipe(Effect.provide(Config.testLayer([directoryEntry(tmp.path)])))
-    yield* command.execute({
+    const invocation = {
       name: "probe",
-      invocation: { sessionID: Session.ID.make("ses_test"), prompt: { text: "" }, delivery: "steer" },
-    })
-    return models
+      invocation: { sessionID: Session.ID.make("ses_test"), prompt: { text: "" }, delivery: "steer" as const },
+    }
+    const prepared = yield* command.prepare(invocation)
+    expect(models).toEqual([])
+    yield* command.execute(invocation)
+    return { prepared, executed: models }
   })
 }
 

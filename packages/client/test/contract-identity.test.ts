@@ -6,6 +6,7 @@ import { Model } from "@opencode/schema/model"
 import { Prompt } from "@opencode/schema/prompt"
 import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { SessionQueue } from "@opencode/schema/session-queue"
 import { Vcs } from "@opencode/schema/vcs"
 
 const Client = await import("../src/effect")
@@ -15,6 +16,8 @@ test("effect entrypoint exposes canonical Schema contracts", () => {
   expect(Client.Config).toBe(Config)
   expect(Client.Model).toBe(Model)
   expect(Client.Session).toBe(Session)
+  expect(Client.SessionQueue).toBe(SessionQueue)
+  expect(Client.SessionQueue.Changed).toBe(SessionQueue.Changed)
   expect(Client.Vcs.Base).toBe(Vcs.Base)
 })
 
@@ -23,6 +26,7 @@ test("generated Effect API names canonical and composed outputs", async () => {
 
   expect(source).toContain("export type SessionGetOutput = Session.Info")
   expect(source).toContain("export type EventSubscribeOutput = OpenCodeEvent")
+  expect(source).toContain("SessionQueue.Snapshot")
   expect(source).not.toContain("HttpApiClient.ForApi")
 })
 

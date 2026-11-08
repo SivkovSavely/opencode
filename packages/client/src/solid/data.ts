@@ -1474,9 +1474,10 @@ export function createData(config: CreateDataInput) {
             event.data.sessionID,
             pending.filter((item) => item.id < event.data.to),
           )
-          sync.invalidate(`session.pending:${event.data.sessionID}`)
-          refresh(() => result.session.pending.sync(event.data.sessionID))
         }
+        // A compatibility-owned input can survive the revert even if the cached inbox was empty.
+        result.session.pending.invalidate(event.data.sessionID)
+        refresh(() => result.session.pending.sync(event.data.sessionID))
         // IDs don't follow the transcript: a queued or steered prompt keeps the ID it was admitted with and moves to the
         // end on delivery, and automation prompts are `msg_aut_*`. So cut at the boundary's place.
         if (messageIndex.get(event.data.sessionID)?.has(event.data.to)) {
