@@ -196,7 +196,7 @@ export function JumpToMessage(props: {
   })
 
   return (
-    <Dialog size="large" class="message-jump-dialog" containerClass="message-jump-container">
+    <Dialog size="large" class="message-jump-dialog">
       <DialogHeader closeLabel={language.t("common.close")}>
         <DialogTitle>{language.t("dialog.jump.title")}</DialogTitle>
       </DialogHeader>

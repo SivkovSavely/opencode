@@ -68,7 +68,7 @@ test.each(["delivered", "cancelled"] as const)(
       expect(setup.data.session.input.has(item.sessionID, item.id)).toBe(false)
       const message = setup.data.session.message.get(item.sessionID, item.id)
       if (action === "cancelled") expect(message).toBeUndefined()
-      else expect(message?.time.created).toBe(2)
+      else expect(message?.time.created).toBe(enqueued.created)
     } finally {
       response.resolve(Response.json({ data: [] }))
       setup.dispose()

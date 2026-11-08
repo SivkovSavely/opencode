@@ -6,6 +6,7 @@ import type { Session } from "@opencode/schema/session"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
+import type { PromptMention } from "@opencode/schema/prompt"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Bus } from "./bus.js"
@@ -105,9 +106,24 @@ export const layer = Layer.effect(
             command: input.name,
             message: `Command ${input.name} has no durable preparation adapter; execute it directly instead`,
           })
-        return yield* definition
-          .prepare(input.invocation)
-          .pipe(Effect.mapError((error) => new ExecutionError({ command: input.name, message: errorMessage(error) })))
+        return yield* definition.prepare(input.invocation).pipe(
+          Effect.map((prepared) => ({
+            ...prepared,
+            prompt: {
+              ...prepared.prompt,
+              ...(prepared.prompt.files
+                ? { files: rebase(prepared.prompt.files, input.invocation.prompt.text, prepared.prompt.text) }
+                : {}),
+              ...(prepared.prompt.agents
+                ? { agents: rebase(prepared.prompt.agents, input.invocation.prompt.text, prepared.prompt.text) }
+                : {}),
+              ...(prepared.prompt.skills
+                ? { skills: rebase(prepared.prompt.skills, input.invocation.prompt.text, prepared.prompt.text) }
+                : {}),
+            },
+          })),
+          Effect.mapError((error) => new ExecutionError({ command: input.name, message: errorMessage(error) })),
+        )
       }),
       execute: Effect.fn("Command.execute")(function* (input) {
         const definition = state.get().get(input.name)
@@ -127,6 +143,19 @@ export const node = makeLocationNode({
   layer,
   deps: [Bus.node],
 })
+
+function rebase<T extends { readonly mention?: PromptMention }>(items: readonly T[], original: string, text: string) {
+  const offset = original ? text.indexOf(original) : -1
+  return items.map((item) => {
+    if (!item.mention || text.slice(item.mention.start, item.mention.end) === item.mention.text) return item
+    const start = offset >= 0 ? offset + item.mention.start : text.indexOf(item.mention.text)
+    // Templates may omit an argument; keep the structured attachment without highlighting unrelated text.
+    return {
+      ...item,
+      mention: start < 0 ? undefined : { ...item.mention, start, end: start + item.mention.text.length },
+    }
+  })
+}
 
 function errorMessage(error: unknown) {
   if (error instanceof Error) return error.message

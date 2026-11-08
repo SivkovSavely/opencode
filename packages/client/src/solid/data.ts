@@ -1096,7 +1096,7 @@ export function createData(config: CreateDataInput) {
           if (position === undefined) return
           const existing = draft[position]
           if (!existing || !admitted) return
-          existing.time.created = event.created
+          // Delivery moves the row to its transcript position without changing its admission clock.
           draft.splice(position, 1)
           draft.push(existing)
           message.reindex(draft, index, position)

@@ -37,6 +37,39 @@ function setup(input: { initial?: string | null; delay?: number; sync?: Persiste
 }
 
 describe("persistStore", () => {
+  test("PASS1 an older failed async write cannot invalidate a newer successful checkpoint", async () => {
+    const first = Promise.withResolvers<void>()
+    const writes: string[] = []
+    const owner = createRoot((dispose) => {
+      const [store, setStore] = createStore({ text: "" })
+      const persist = persistStore({
+        store,
+        setStore,
+        name: "async-checkpoint",
+        delay: 10_000,
+        storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+        serialize: JSON.stringify,
+        deserialize: JSON.parse,
+        write: (_value, raw) => {
+          writes.push(raw)
+          return writes.length === 1 ? first.promise : Promise.resolve()
+        },
+      })
+      return { dispose, persist }
+    })
+    try {
+      owner.persist.setStore("text", "older")
+      owner.persist.flush()
+      owner.persist.setStore("text", "newer")
+      owner.persist.flush()
+      first.reject(new Error("older checkpoint failed"))
+      await expect(first.promise).rejects.toThrow("older checkpoint failed")
+      owner.persist.flush()
+      expect(writes.map((raw) => JSON.parse(raw))).toEqual([{ text: "older" }, { text: "newer" }])
+    } finally {
+      owner.dispose()
+    }
+  })
   test("marks the store dirty on set and writes once after the delay", async () => {
     const value = setup({})
     value.set("count", 1)

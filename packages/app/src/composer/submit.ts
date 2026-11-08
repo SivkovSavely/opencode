@@ -1,4 +1,6 @@
 import { SessionMessage } from "@opencode/schema/session-message"
+import { QueueCommand } from "@opencode/schema/queue-command"
+import type { SessionQueue } from "@opencode/schema/session-queue"
 import type { SessionMessageUser } from "@opencode/client/promise"
 import { createEffect, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
 import type { PromptComment } from "./comment-note"
@@ -30,6 +32,7 @@ import {
   type SubmitSnapshot,
 } from "./machine"
 import { retryFingerprint } from "./retry"
+import { buildQueuePayload } from "./queue-payload"
 import {
   SERVER_PROMPT_STATUS,
   transitionPromptStatus,
@@ -87,6 +90,11 @@ type Gate = { open: Promise<void>; cancel: () => void }
 const waiting = new Map<string, Set<Gate>>()
 
 type ComposerSubmitInput = {
+  queue?: {
+    manage: (intent: Exclude<QueueCommand.Result, { type: "enqueue" }>, session?: ComposerSession) => Promise<boolean>
+    admit: (session: ComposerSession, payload: SessionQueue.Payload, front: boolean) => Promise<void>
+    success: (session: ComposerSession) => void
+  }
   adapter: ComposerAdapter
   mode: Accessor<"normal" | "shell">
   commands: Accessor<readonly { name: string }[] | undefined>
@@ -245,6 +253,21 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       return
     }
 
+    if (effect.type === "queue.run") {
+      const queue = input.queue
+      if (!queue) return dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
+
+      void runQueue(input, queue, effect).then(
+        (sent) => dispatch({ type: "run.settled", attempt: effect.attempt, sent }),
+        (error) => {
+          input.notify.failed(effect.intent.type === "enqueue" ? "prompt" : "command", error)
+          dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
+        },
+      )
+
+      return
+    }
+
     if (effect.type === "comment.send") {
       input.adapter.beforeSubmit?.()
       const target = input.adapter.state
@@ -298,8 +321,8 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
               : { type: "submit.aborted", attempt: effect.attempt },
           ),
         (error) => {
+          input.notify.failed(effect.value.mode === "shell" ? "shell" : "prompt", error)
           dispatch({ type: "submit.aborted", attempt: effect.attempt })
-          throw error
         },
       )
 
@@ -427,6 +450,18 @@ function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false)
   const queueFirst = first && mode === "normal" && input.adapter.kind === "active-session" && input.adapter.working()
 
   const context = target.context.items().map(cloneContextItem)
+  const delivery = queueFirst ? "queue" : (input.delivery?.(alternate) ?? "steer")
+  const attachments = prompt.some((part) => part.type !== "text") || context.length > 0
+  const intent = input.queue && mode === "normal" ? QueueCommand.parse(text, attachments) : undefined
+  const clientCommand = !intent && mode === "normal" ? input.clientCommand?.(text) : undefined
+  const explicit =
+    input.queue && !queueFirst && !intent && !clientCommand && delivery === "queue" && (text.trim() || attachments)
+      ? mode === "shell" && text.trim()
+        ? { type: "enqueue" as const, kind: "shell" as const, front: false, body: text, command: text }
+        : mode === "normal"
+          ? QueueCommand.parse(`/queue front ${text}`, attachments)
+          : undefined
+      : undefined
 
   return {
     draft: {
@@ -445,17 +480,88 @@ function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false)
     text,
     mode,
     alternate,
-    delivery: queueFirst ? "queue" : (input.delivery?.(alternate) ?? "steer"),
+    delivery,
     first: queueFirst,
     selection: currentSelection(input),
     loading: input.adapter.controls().model.loading,
     retry: target.retry.current(),
     id: SessionMessage.ID.create(),
     commands: input.commands(),
-    clientCommand: mode === "normal" ? input.clientCommand?.(text) : undefined,
+    clientCommand,
+    queue: intent ?? (explicit?.type === "enqueue" ? { ...explicit, front: false } : explicit),
     comments: input.comments.capture(),
     session: input.adapter.kind === "active-session" ? input.adapter.session() : undefined,
   }
+}
+
+async function runQueue(
+  input: ComposerSubmitInput,
+  queue: NonNullable<ComposerSubmitInput["queue"]>,
+  effect: Extract<ComposerSubmitEffect, { type: "queue.run" }>,
+) {
+  const snapshot = effect.snapshot
+  const draft = snapshot.draft
+  const unchanged = (target: CapturedDraft["target"]) =>
+    JSON.stringify(serializePrompt(target.current())) === JSON.stringify(serializePrompt(draft.prompt)) &&
+    JSON.stringify(target.context.items()) === JSON.stringify(draft.context) &&
+    target.mode.current() === snapshot.mode
+
+  const clear = (target: CapturedDraft["target"]) => {
+    if (!unchanged(draft.initial) || !unchanged(target)) return
+    target.reset()
+    draft.context.forEach((item) => target.context.remove(item.key))
+    target.mode.set("normal")
+    if (JSON.stringify(input.comments.capture()) === JSON.stringify(snapshot.comments)) input.comments.clear()
+  }
+
+  if (!("selection" in effect)) {
+    const managed = await queue.manage(effect.intent, snapshot.session)
+    if (managed && unchanged(draft.initial)) draft.initial.reset()
+    return managed
+  }
+
+  const selection = effect.selection
+  if (
+    (effect.intent.kind === "shell" || effect.intent.kind === "compact") &&
+    (draft.context.length || draft.prompt.some((part) => part.type !== "text"))
+  ) {
+    input.notify.unqueueable()
+    return false
+  }
+  let target = draft.initial
+  const started = snapshot.session
+    ? { session: snapshot.session, cleanupReady: Promise.resolve(), complete: undefined }
+    : input.adapter.kind === "new-session"
+      ? await input.adapter.start(
+          selection,
+          {
+            target: () => target,
+            retarget: (next) => {
+              target = next
+              clear(next)
+            },
+          },
+          handoffMessage({ id: snapshot.id, prompt: draft.prompt, context: draft.context, images: [], selection }),
+          { deferPromotion: true },
+        )
+      : undefined
+  if (!started) return false
+
+  const payload = await buildQueuePayload({
+    intent: effect.intent,
+    prompt: draft.prompt,
+    context: draft.context,
+    // The strict payload distinguishes an explicit Default from inheritance; native model selection omits it.
+    selection: { ...selection, variant: selection.variant ?? "default" },
+    directory: started.session.directory,
+    original: snapshot.text,
+  })
+  await started.cleanupReady
+  await queue.admit(started.session, payload, effect.intent.front)
+  if (started.complete) await started.complete()
+  else clear(draft.initial)
+  queue.success(started.session)
+  return true
 }
 
 async function runClientCommand(input: ComposerSubmitInput, prompt: Prompt, run: () => void | Promise<void>) {
@@ -482,7 +588,7 @@ async function startSession(
   const images = await Promise.all(
     submission.images.map(async (image) => ({
       ...image,
-      blob: { ...image.blob, url: (await resolveBlobUrl(image.blob).catch(() => undefined)) ?? image.blob.url },
+      blob: { ...image.blob, url: (await resolveBlobUrl(image.blob)) ?? image.blob.url },
     })),
   )
 

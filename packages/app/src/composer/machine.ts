@@ -1,4 +1,5 @@
 import type { SessionMessage } from "@opencode/schema/session-message"
+import type { QueueCommand } from "@opencode/schema/queue-command"
 import type { ComposerDelivery, ComposerSelection, ComposerSession } from "./adapter"
 import { parseSlashCommand } from "./client-slash-command"
 import type { PromptHistoryComment } from "./history/entry"
@@ -68,6 +69,7 @@ export type ComposerSubmitState =
   // A client command or one attached comment runs; neither takes the draft, but the composer submits nothing else
   // meanwhile. A comment is a prompt, so it waits on the gate as one does.
   | { type: "running"; attempt: number; gate: SendGate; done: SubmitDone }
+  | { type: "queueing"; attempt: number; done: SubmitDone }
   // Image attachments resolve and, for a new Session, the Session starts. Nothing is sent yet. `cleared` is the
   // composer a shown hold already cleared.
   | {
@@ -112,6 +114,7 @@ export type SubmitSnapshot = {
   id: SessionMessage.ID
   commands: readonly { name: string }[] | undefined
   clientCommand: (() => void | Promise<void>) | undefined
+  queue?: QueueCommand.Result
   comments: PromptHistoryComment[]
   /** The active Session, whose timeline can show a held prompt; a new-session draft has none yet. */
   session: ComposerSession | undefined
@@ -148,7 +151,7 @@ export type ComposerSubmitEvent =
       images: ImageAttachmentPart[]
       session: ComposerSession
       ready: Promise<void>
-      complete?: () => Promise<void>
+      complete?: () => Promise<void | boolean>
     }
   | { type: "session.retargeted"; attempt: number; target: ComposerStateTarget; preserveDraft: boolean }
   | { type: "submit.aborted"; attempt: number }
@@ -172,6 +175,19 @@ export type ComposerSubmitEffect =
   /** Removes a cancelled held prompt from the timeline and returns it to the composer it left. */
   | { type: "hold.cancel"; session: ComposerSession; snapshot: SubmitSnapshot; cleared: Prompt | undefined }
   | { type: "command.run"; attempt: number; prompt: Prompt; run: () => void | Promise<void> }
+  | {
+      type: "queue.run"
+      attempt: number
+      snapshot: SubmitSnapshot
+      intent: Exclude<QueueCommand.Result, { type: "enqueue" }>
+    }
+  | {
+      type: "queue.run"
+      attempt: number
+      snapshot: SubmitSnapshot
+      intent: Extract<QueueCommand.Result, { type: "enqueue" }>
+      selection: ComposerSelection
+    }
   | {
       type: "comment.send"
       attempt: number
@@ -199,7 +215,7 @@ export type ComposerSubmitEffect =
       /** The send waits on the gate: the driver starts it and reports `gate.settled`. */
       gated: boolean
       ready: Promise<void>
-      complete?: () => Promise<void>
+      complete?: () => Promise<void | boolean>
     }
   | {
       type: "composer.clear"
@@ -290,7 +306,7 @@ export function transitionComposerSubmit(
   }
 
   if (event.type === "run.settled") {
-    if (!current(state, "running", event.attempt)) return unchanged(state)
+    if (!current(state, "running", event.attempt) && !current(state, "queueing", event.attempt)) return unchanged(state)
 
     return settle(state, event.sent, [])
   }
@@ -366,7 +382,11 @@ export function composerSubmitView(state: ComposerSubmitState) {
     // Stop and Escape cancel the send rather than interrupt the Session.
     held: state.type === "held" || state.type === "sending",
     busy:
-      state.type === "held" || state.type === "preparing" || state.type === "handing-off" || state.type === "sending",
+      state.type === "held" ||
+      state.type === "preparing" ||
+      state.type === "handing-off" ||
+      state.type === "sending" ||
+      state.type === "queueing",
     canSubmit: state.type === "idle",
   }
 }
@@ -395,6 +415,13 @@ function stop(state: ComposerSubmitState): ComposerSubmitTransition {
 function submit(state: ComposerSubmitState, snapshot: SubmitSnapshot, done: SubmitDone): ComposerSubmitTransition {
   if (state.type !== "idle") return { state, effects: [{ type: "done", done, sent: false }] }
   const attempt = state.attempt + 1
+  const queue = snapshot.queue
+
+  if (queue && queue.type !== "enqueue")
+    return {
+      state: { type: "queueing", attempt, done },
+      effects: [{ type: "queue.run", attempt, snapshot, intent: queue }],
+    }
 
   if (snapshot.mode === "normal" && snapshot.clientCommand)
     return {
@@ -403,14 +430,14 @@ function submit(state: ComposerSubmitState, snapshot: SubmitSnapshot, done: Subm
     }
 
   // Like the TUI, a blank Enter never interrupts; only Stop, Escape and Ctrl+G do.
-  if (blank(snapshot)) return { state, effects: [{ type: "done", done, sent: false }] }
+  if (!queue && blank(snapshot)) return { state, effects: [{ type: "done", done, sent: false }] }
 
   if (!snapshot.selection) {
     // A cold Location lists its agents and models only after its plugins activate, so hold the send until then.
     if (snapshot.loading) {
       // A prompt that steers a Session shows in its timeline at once, like any sent prompt. A slash command, a shell
       // command or a queued prompt has no timeline row before the server takes it, so it waits in the composer.
-      const session = snapshot.session && showsWhileHeld(snapshot) ? snapshot.session : undefined
+      const session = !queue && snapshot.session && showsWhileHeld(snapshot) ? snapshot.session : undefined
 
       return {
         state: { type: "held", attempt, snapshot, shown: session && { session, cleared: undefined }, done },
@@ -420,6 +447,12 @@ function submit(state: ComposerSubmitState, snapshot: SubmitSnapshot, done: Subm
 
     return { state, effects: [{ type: "notify.missing-selection" }, { type: "done", done, sent: false }] }
   }
+
+  if (queue)
+    return {
+      state: { type: "queueing", attempt, done },
+      effects: [{ type: "queue.run", attempt, snapshot, intent: queue, selection: snapshot.selection }],
+    }
 
   // Like the TUI, a shell command runs now or not at all; it cannot wait in the queue.
   if (snapshot.mode === "shell" && snapshot.delivery === "queue")

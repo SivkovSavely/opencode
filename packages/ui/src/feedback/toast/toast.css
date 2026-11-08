@@ -153,6 +153,7 @@
 
   [data-description],
   [data-slot="toast-v2-description"] {
+    white-space: pre-line;
     color: var(--v2-text-text-muted);
     text-wrap-style: pretty;
     overflow-wrap: anywhere;

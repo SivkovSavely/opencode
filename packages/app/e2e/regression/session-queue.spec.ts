@@ -5,11 +5,13 @@ import { SessionInbox } from "@opencode/schema/session-inbox"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { timelinePresets } from "@opencode/session-ui/timeline/detail"
 import { Schema } from "effect"
-import { holdRoute, provider, seed, SERVER } from "../utils/app"
+import { holdRoute, provider, seed, SERVER, sessionHref } from "../utils/app"
 import type { MockServerConfig } from "../utils/mock-server"
+import { legacyQueueFixture, queueFixture } from "../utils/queue"
 import { installSseTransport } from "../utils/sse-transport"
 import { chooseUserMessageAction, openUserMessageMenu } from "../utils/timeline"
-import { openSession } from "../utils/workspace"
+import { startTranscriptServer } from "../utils/transcript"
+import { mockWorkspace, openDraft, openSession, openWorktreeDraft } from "../utils/workspace"
 
 const sessionID = "ses_session_queue_regression"
 
@@ -64,6 +66,7 @@ function createQueueMock(seed: string[], messages: SessionMessageInfo[] = []) {
   }))
 
   const events: OpenCodeEvent[] = []
+  const durable = queueFixture(sessionID)
   const prompts: (typeof PromptBody.Type)[] = []
   const compactions: SessionInboxInfo[] = []
   const changes: { inboxID: string; action: "cancel" | "steer" | "queue" }[] = []
@@ -88,6 +91,7 @@ function createQueueMock(seed: string[], messages: SessionMessageInfo[] = []) {
   }
 
   return {
+    durable,
     rows,
     compactions,
     prompts,
@@ -193,17 +197,19 @@ async function openQueue(
     onBackground: mock.onBackground,
     shellCommands: () => mock.shells,
     events: mock.events,
+    queue: mock.durable.handle,
     ...config,
   }
 
   if (followUpBehavior) options.seed = { settings: { general: { followUpBehavior } } }
-  await openSession(page, options)
+  const workspace = await openSession(page, options)
   const composer = page.locator('[data-component="composer"]')
 
   return {
     composer,
     input: composer.locator('[data-component="composer-editor"]'),
     rows: page.locator('[data-component="session-queue-row"]'),
+    push: workspace.push,
   }
 }
 
@@ -221,14 +227,16 @@ function userRow(page: Page, messageID: string) {
   )
 }
 
-test("follow-up preference controls Enter while Mod+Enter uses the alternate delivery", async ({ page }) => {
+test("F007 ignores obsolete follow-up preference: Enter steers and Mod+Enter explicitly queues with swapped newline mapping", async ({
+  page,
+}) => {
   const mock = createQueueMock([])
   const view = await openQueue(page, mock, "queue")
 
   await view.input.fill("queue this follow-up")
-  await expect(view.composer.locator('[data-action="composer-alternate-delivery"]')).toContainText("Steer")
+  await expect(view.composer.locator('[data-action="composer-alternate-delivery"]')).toContainText("Queue")
   await view.input.press("Enter")
-  await expect(view.rows.getByText("queue this follow-up", { exact: true })).toBeVisible()
+  await expect.poll(() => mock.prompts.map((prompt) => prompt.delivery)).toEqual(["steer"])
 
   await page.keyboard.press("Control+,")
   const settings = page.getByTestId("settings-screen")
@@ -240,24 +248,31 @@ test("follow-up preference controls Enter while Mod+Enter uses the alternate del
   await expect(view.input).toBeEditable()
   await view.input.fill("queue with swapped Enter")
   await view.input.press("Shift+Enter")
-  await expect(view.rows.getByText("queue with swapped Enter", { exact: true })).toBeVisible()
+  await expect.poll(() => mock.prompts.map((prompt) => prompt.delivery)).toEqual(["steer", "steer"])
 
-  await view.input.fill("steer this correction")
+  await view.input.fill("queue this correction")
   await view.input.press("ControlOrMeta+Enter")
-  await expect.poll(() => mock.prompts.map((prompt) => prompt.delivery)).toEqual(["queue", "queue", "steer"])
-  await view.input.fill("Alt keeps normal delivery")
+  await expect
+    .poll(() => mock.durable.submits.map((value) => value.payload))
+    .toMatchObject([{ kind: "prompt", text: "queue this correction" }])
+  await expect(view.input).toHaveText("")
+  await view.input.fill("Alt queues first")
   await view.input.press("Alt+Enter")
-  await expect(view.rows.getByText("Alt keeps normal delivery", { exact: true })).toBeVisible()
+  await expect(view.rows.locator('[data-action="session-queue-edit"]')).toHaveText(["Alt queues first"])
   await view.input.fill("Meta keeps alternate delivery")
   await view.input.press("Meta+Enter")
   await expect
     .poll(() => mock.prompts.map((prompt) => ({ text: prompt.text, delivery: prompt.delivery })))
     .toEqual([
-      { text: "queue this follow-up", delivery: "queue" },
-      { text: "queue with swapped Enter", delivery: "queue" },
-      { text: "steer this correction", delivery: "steer" },
-      { text: "Alt keeps normal delivery", delivery: "queue" },
-      { text: "Meta keeps alternate delivery", delivery: "steer" },
+      { text: "queue this follow-up", delivery: "steer" },
+      { text: "queue with swapped Enter", delivery: "steer" },
+      { text: "Alt queues first", delivery: "queue" },
+    ])
+  await expect
+    .poll(() => mock.durable.submits.map((value) => value.payload))
+    .toMatchObject([
+      { kind: "prompt", text: "queue this correction" },
+      { kind: "prompt", text: "Meta keeps alternate delivery" },
     ])
   await expect(view.input).toHaveText("")
 })
@@ -317,6 +332,67 @@ for (const behavior of ["queue", "steer"] as const) {
     steer.release()
     await expect.poll(() => mock.changes).toEqual([{ inboxID: "inb_seed_1", action: "steer" }])
     await expect(view.rows.locator('[data-action="session-queue-edit"]')).toHaveText(["Follow-up B", "Follow-up C"])
+    expect(mock.prompts).toEqual([])
+  })
+}
+
+for (const failure of ["malformed", "wrong-session", "rejected"] as const) {
+  test(`F007 ${failure} admission retains the draft, retries its identity and does not report success early`, async ({
+    page,
+  }) => {
+    const mock = createQueueMock([])
+    const arrived = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    mock.durable.controls.beforeSubmit = () => {
+      arrived.resolve()
+      return release.promise
+    }
+    mock.durable.controls.submitAnswer =
+      failure === "rejected"
+        ? undefined
+        : (input) => ({
+            status: 200,
+            body: {
+              data:
+                failure === "malformed"
+                  ? {}
+                  : {
+                      id: input.id,
+                      sessionID: "ses_foreign",
+                      payload: input.payload,
+                      delivery: "queue",
+                      state: "pending",
+                      position: 0,
+                      created: 0,
+                    },
+            },
+          })
+    if (failure === "rejected")
+      mock.durable.controls.afterSubmit = { status: 503, body: { message: "Admission acknowledged only on retry" } }
+    const view = await openQueue(page, mock)
+    await view.input.fill("/queue captured input")
+    await view.input.press("Enter")
+    await arrived.promise
+    await expect(view.input).toHaveText("/queue captured input")
+    await expect(page.getByText("Queued", { exact: true })).toHaveCount(0)
+    await view.input.press("Enter")
+    expect(mock.durable.submits).toHaveLength(1)
+    release.resolve()
+    await expect(page.getByText("Failed to send prompt", { exact: true })).toBeVisible()
+    await expect(view.input).toHaveText("/queue captured input")
+    delete mock.durable.controls.submitAnswer
+    delete mock.durable.controls.afterSubmit
+    if (failure === "rejected") {
+      expect(mock.durable.entries).toHaveLength(1)
+      await page.reload()
+      await expect(view.input).toHaveText("/queue captured input")
+    }
+    await view.input.press("Enter")
+    await expect(page.getByText("Queued", { exact: true })).toBeVisible()
+    await expect(view.input).toHaveText("")
+    expect(mock.durable.submits).toHaveLength(2)
+    expect(mock.durable.submits[1].id).toBe(mock.durable.submits[0].id)
+    expect(mock.durable.entries).toHaveLength(1)
     expect(mock.prompts).toEqual([])
   })
 }
@@ -406,7 +482,7 @@ test.describe("touch keyboard", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
 
   test("the touch bar stops, queues and steers a running session while Return only adds a line", async ({ page }) => {
-    const mock = createQueueMock([])
+    const mock = createQueueMock(["Already queued in the session inbox"])
     const view = await openQueue(page, mock, "steer")
     const bar = page.locator('[data-slot="composer-touch-bar"]')
     const stop = bar.getByRole("button", { name: "Stop", exact: true })
@@ -423,27 +499,692 @@ test.describe("touch keyboard", () => {
     await view.input.press("Enter")
     await view.input.pressSequentially("then the tests")
     expect(mock.prompts).toEqual([])
+    expect(mock.durable.submits).toEqual([])
     await bar.getByRole("button", { name: "Queue", exact: true }).tap()
     await expect
-      .poll(() => mock.prompts.map((prompt) => [prompt.delivery, prompt.text]))
-      .toEqual([["queue", "check the logs\nthen the tests"]])
+      .poll(() => mock.durable.submits)
+      .toMatchObject([{ delivery: "queue", payload: { kind: "prompt", text: "check the logs\nthen the tests" } }])
+    await expect(view.input).toBeEmpty()
 
     await view.input.fill("use the staging database")
     await bar.getByRole("button", { name: "Steer", exact: true }).tap()
     await expect
       .poll(() => mock.prompts.map((prompt) => [prompt.delivery, prompt.text]))
-      .toEqual([
-        ["queue", "check the logs\nthen the tests"],
-        ["steer", "use the staging database"],
-      ])
+      .toEqual([["steer", "use the staging database"]])
+    expect(mock.durable.submits).toHaveLength(1)
     await expect(view.input).toBeEmpty()
 
     // Editing a queued prompt: the primary action puts it back in the queue, the other steers it.
-    await view.rows.filter({ hasText: "check the logs" }).locator('[data-action="session-queue-edit"]').tap()
-    await expect(view.input).toHaveText(/check the logs/)
+    await view.rows
+      .filter({ hasText: "Already queued in the session inbox" })
+      .locator('[data-action="session-queue-edit"]')
+      .tap()
+    await expect(view.input).toHaveText("Already queued in the session inbox")
     await expect(bar.locator('[data-action="composer-alternate-delivery"]')).toHaveText("Steer")
     await expect(bar.locator('[data-action="composer-submit"]')).toHaveText("Queue")
   })
+})
+
+test("F007 held admission captures its payload while concurrent text survives", async ({ page }) => {
+  const mock = createQueueMock([])
+  const arrived = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  mock.durable.controls.beforeSubmit = () => {
+    arrived.resolve()
+    return release.promise
+  }
+  const view = await openQueue(page, mock)
+  await view.input.fill("/queue original")
+  await view.input.press("Enter")
+  await arrived.promise
+  await view.input.fill("next draft")
+  release.resolve()
+  await expect(page.getByText("Queued", { exact: true })).toBeVisible()
+  await expect(view.input).toHaveText("next draft")
+  expect(mock.durable.submits[0].payload).toMatchObject({
+    kind: "prompt",
+    text: "original",
+    agent: "build",
+    model: { id: "queue-model", providerID: "opencode" },
+  })
+})
+
+test("F007 changed front placement gets a new retry identity while a consumed receipt still acknowledges", async ({
+  page,
+}) => {
+  const mock = createQueueMock([])
+  mock.durable.controls.submitAnswer = { status: 503, body: { message: "ack lost" } }
+  const view = await openQueue(page, mock)
+  await view.input.fill("/queue original")
+  await view.input.press("Enter")
+  await expect(page.getByText("Failed to send prompt", { exact: true })).toBeVisible()
+  mock.durable.controls.submitAnswer = (input) => ({
+    status: 200,
+    body: { data: { ...input, sessionID, state: "delivered", position: 0, created: 0 } },
+  })
+  await view.input.fill("/queue front original")
+  await view.input.press("Enter")
+  await expect(page.getByText("Queued", { exact: true })).toBeVisible()
+  await expect(view.input).toHaveText("")
+  expect(mock.durable.submits).toHaveLength(2)
+  expect(mock.durable.submits[1].id).not.toBe(mock.durable.submits[0].id)
+  expect(mock.durable.submits[1].front).toBe(true)
+  expect(mock.durable.entries).toEqual([])
+})
+
+test("F007 indexed clear retains its command and reconciles a partial failure without replay", async ({ page }) => {
+  const mock = createQueueMock([])
+  mock.durable.add("a", "removed first")
+  mock.durable.add("b", "kept second")
+  mock.durable.add("c", "retained after conflict")
+  mock.durable.controls.updateAnswer = (input) =>
+    input.mutation.action === "delete" && input.mutation.id === "c"
+      ? { status: 409, body: { message: "Concurrent mutation" } }
+      : undefined
+  const view = await openQueue(page, mock)
+  await view.input.fill("/queue clear 1 3")
+  await view.input.press("Enter")
+  await expect(page.getByText("Failed to send command", { exact: true })).toBeVisible()
+  await expect(view.input).toHaveText("/queue clear 1 3")
+  expect(mock.durable.entries.map((entry) => entry.id)).toEqual(["b", "c"])
+  expect(mock.durable.updates.map((update) => update.mutation)).toEqual([
+    { action: "delete", id: "a" },
+    { action: "delete", id: "c" },
+  ])
+  await view.input.fill("/queues")
+  await view.input.press("Enter")
+  const manager = page.getByRole("dialog", { name: "Manage queue" })
+  await expect(manager.getByRole("article")).toHaveCount(2)
+  await expect(manager.getByText("retained after conflict", { exact: true })).toBeVisible()
+  expect(mock.durable.updates).toHaveLength(2)
+})
+
+test("F007 worktree admission reuses creation on retry and invalidates it when the draft destination changes", async ({
+  page,
+}) => {
+  const durable = queueFixture("new-worktree-session")
+  durable.controls.submitAnswer = { status: 503, body: { message: "not acknowledged" } }
+  const model = { id: "queue-model", name: "Queue Model" }
+  const view = await openWorktreeDraft(page, {
+    name: "QueueWorktree",
+    provider: provider(model),
+    queue: durable.handle,
+  })
+  const workspace = "C:/OpenCode/QueueWorktree-disposable"
+  view.worktree.resolve({ status: 200, json: { directory: workspace } })
+  await view.editor.fill("/queue retained worktree input")
+  await view.editor.press("Enter")
+  await expect(page.getByText("Failed to send prompt", { exact: true })).toBeVisible()
+  expect(view.creates).toHaveLength(1)
+  expect(view.worktreeRequests).toHaveLength(1)
+  await view.editor.press("Enter")
+  await expect.poll(() => durable.submits.length).toBe(2)
+  expect(durable.submits[1].id).toBe(durable.submits[0].id)
+  await expect(page.getByText("Failed to send prompt", { exact: true }).last()).toBeVisible()
+  const modifier = await page.evaluate(() => (/Mac/i.test(navigator.platform) ? "Meta" : "Control"))
+  await view.editor.press(`${modifier}+Alt+KeyO`)
+  await expect(page.getByRole("combobox", { name: "Search worktrees", exact: true })).toBeFocused()
+  await page.getByRole("option", { name: /^Q QueueWorktree(?: main)? C:\/OpenCode\/QueueWorktree$/ }).click()
+  delete durable.controls.submitAnswer
+  await view.editor.press("Enter")
+  await expect(page.getByText("Queued", { exact: true })).toBeVisible()
+  expect(view.creates).toHaveLength(2)
+  expect(view.creates[1].location).toMatchObject({ directory: view.directory })
+  expect(durable.submits[2].id).not.toBe(durable.submits[1].id)
+  expect(view.worktreeRequests).toHaveLength(1)
+})
+
+for (const name of ["start", "stop", "flush", "clear"] as const)
+  test(`F007 ${name} management rejects its invalid acknowledgment without consuming input`, async ({ page }) => {
+    const durable = queueFixture(sessionID)
+    const actions: string[] = []
+    const model = { id: "queue-model", name: "Queue Model" }
+    const view = await openSession(page, {
+      name: "QueueControlAcknowledgment",
+      sessions: [{ id: sessionID, model: { id: model.id, providerID: "opencode" } }],
+      provider: provider(model),
+      queue: async (input) => {
+        if (input.action === "snapshot") return durable.handle(input)
+        actions.push(input.action)
+        if (input.action === "resume")
+          return { status: 200, body: { data: { ...durable.snapshot(), sessionID: "ses_foreign" } } }
+        if (input.action === "flush") return { status: 200, body: { error: { message: "Resolved error" } } }
+        return name === "stop"
+          ? { status: 200, body: { data: {} } }
+          : { status: 503, body: { message: "Control unavailable" } }
+      },
+    })
+    await view.editor.fill(`/queue ${name}`)
+    await view.editor.press("Enter")
+    await expect(page.getByText("Failed to send command", { exact: true })).toBeVisible()
+    await expect(view.editor).toHaveText(`/queue ${name}`)
+    expect(actions).toEqual([name === "start" ? "resume" : name === "flush" ? "flush" : "update"])
+    await expect(page.getByRole("dialog", { name: "Manage queue" })).toHaveCount(0)
+  })
+
+test("F007 manager preserves group identity, keyboard focus, immutable rows and current-set clear in narrow RTL", async ({
+  page,
+}) => {
+  const mock = createQueueMock([])
+  mock.durable.add("a", "alpha")
+  mock.durable.add("b", "beta")
+  mock.durable.add("c", "gamma")
+  mock.durable.add("s", "steering input", "steer")
+  mock.durable.add("claimed", "in flight", "queue", "claimed")
+  mock.durable.add("uncertain", "requires diagnosis", "queue", "uncertain")
+  const view = await openQueue(page, mock)
+  await view.input.fill("/queues")
+  await view.input.press("Enter")
+  const manager = page.getByRole("dialog", { name: "Manage queue" })
+  const queued = manager.getByRole("region", { name: "Queued", exact: true })
+  const steering = manager.getByRole("region", { name: "Steering", exact: true })
+  await expect(queued.getByRole("heading")).toHaveText("Queued (3)")
+  await expect(steering.getByRole("heading")).toHaveText("Steering (1)")
+  const beta = queued.getByRole("article").filter({ hasText: "beta" })
+  const up = beta.getByRole("button", { name: "Move up" })
+  await up.focus()
+  await up.press("Enter")
+  await expect
+    .poll(() => mock.durable.updates[0]?.mutation)
+    .toEqual({ action: "reorder", delivery: "queue", ids: ["b", "a", "c"] })
+  await expect(up).toBeFocused()
+  await expect(up).toHaveAttribute("aria-disabled", "true")
+  expect(mock.durable.updates).toHaveLength(1)
+  const flight = queued.getByRole("article").filter({ hasText: "in flight" })
+  await expect(flight.getByRole("button", { name: "Delete", exact: true })).toBeDisabled()
+  await beta.getByRole("button", { name: "Move to steering" }).click()
+  await expect(steering.getByRole("article").filter({ hasText: "beta" })).toBeVisible()
+  await manager.getByRole("button", { name: "Clear pending queue" }).click()
+  await manager.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(queued.getByRole("heading")).toHaveText("Queued (2)")
+  await manager.getByRole("button", { name: "Clear pending queue" }).click()
+  mock.durable.add("late", "late arrival")
+  await manager.getByRole("button", { name: "Confirm", exact: true }).click()
+  await expect(queued.getByRole("heading")).toHaveText("Queued (0)")
+  await expect(steering.getByRole("heading")).toHaveText("Steering (2)")
+  await page.setViewportSize({ width: 390, height: 640 })
+  await page.evaluate(() => (document.documentElement.dir = "rtl"))
+  await expect(manager).toBeInViewport()
+  await expect.poll(() => manager.evaluate((element) => element.getBoundingClientRect().width <= innerWidth)).toBe(true)
+})
+
+test("F007 manager conflict stays actionable after refresh and never replays a destructive mutation", async ({
+  page,
+}) => {
+  const mock = createQueueMock([])
+  mock.durable.add("a", "conflict input")
+  mock.durable.controls.updateAnswer = { status: 409, body: { message: "Revision conflict" } }
+  const view = await openQueue(page, mock)
+  await view.input.fill("/queues")
+  await view.input.press("Enter")
+  const manager = page.getByRole("dialog", { name: "Manage queue" })
+  await manager.getByRole("article").getByRole("button", { name: "Delete", exact: true }).click()
+  await expect(manager.getByRole("alert")).toContainText("Queue request failed")
+  await expect(manager.getByText("conflict input", { exact: true })).toBeVisible()
+  expect(mock.durable.updates).toHaveLength(1)
+})
+
+test("F007 queue manager outer container and controls fit short landscape and narrow portrait", async ({ page }) => {
+  const mock = createQueueMock([])
+  Array.from({ length: 12 }, (_, index) => mock.durable.add(`viewport-${index}`, `queued row ${index}`))
+  const view = await openQueue(page, mock)
+  await view.input.fill("/queues")
+  await view.input.press("Enter")
+  const manager = page.getByRole("dialog", { name: "Manage queue" })
+  await expect(manager.getByRole("article")).toHaveCount(12)
+  for (const viewport of [
+    { width: 900, height: 390 },
+    { width: 900, height: 320 },
+    { width: 390, height: 700 },
+  ]) {
+    await page.setViewportSize(viewport)
+    await expect
+      .poll(() =>
+        manager.evaluate((element) => {
+          const container = element.closest('[data-slot="dialog-container"]')
+          const bounds = container?.getBoundingClientRect()
+          return (
+            !!bounds &&
+            bounds.top >= 0 &&
+            bounds.left >= 0 &&
+            bounds.right <= innerWidth &&
+            bounds.bottom <= innerHeight
+          )
+        }),
+      )
+      .toBe(true)
+    await expect(manager.getByRole("heading", { name: "Manage queue", exact: true })).toBeInViewport({ ratio: 1 })
+    await expect(manager.getByRole("button", { name: "Close", exact: true })).toBeInViewport({ ratio: 1 })
+    await manager.getByRole("button", { name: "Pause queue" }).scrollIntoViewIfNeeded()
+    await expect(manager.getByRole("button", { name: "Pause queue" })).toBeInViewport({ ratio: 1 })
+    const last = manager
+      .getByRole("article")
+      .filter({ hasText: "queued row 11" })
+      .getByRole("button", { name: "Delete", exact: true })
+    await last.scrollIntoViewIfNeeded()
+    await expect(last).toBeInViewport({ ratio: 1 })
+  }
+})
+
+test("F007 disposable native F006 admission round trips through the real manager without model execution", async ({
+  page,
+  request,
+}) => {
+  await using backend = await startTranscriptServer()
+  console.log(`F007 native queue fixture log: ${backend.log}`)
+  const headers = { authorization: `Basic ${btoa("opencode:synthetic-f002")}` }
+  const scope = { sessionID: "ses_f002_import", projectID: "global", directory: backend.directory }
+  const info = await request.get(`${backend.origin}/api/session/${scope.sessionID}`, { headers })
+  expect(info.ok()).toBe(true)
+  const session = await info.json()
+  scope.projectID = session.data.projectID
+  const admission = await request.post(`${backend.origin}/api/experimental/queue`, {
+    headers,
+    data: {
+      scope,
+      wake: false,
+      input: {
+        id: "f007-native-browser",
+        delivery: "queue",
+        payload: {
+          kind: "prompt",
+          text: "native durable queued input",
+          agent: "build",
+          model: { providerID: "fake", id: "fake" },
+        },
+      },
+    },
+  })
+  expect(admission.ok()).toBe(true)
+  await page.setExtraHTTPHeaders(headers)
+  await seed(page, {
+    servers: [{ url: backend.origin, name: "Disposable queue" }],
+    tabs: [{ session: scope.sessionID, server: backend.origin }],
+  })
+  await page.goto(sessionHref(scope.sessionID, backend.origin))
+  await expect(page.getByRole("heading", { name: "Imported closed history", exact: true })).toBeVisible()
+  await page.getByRole("button", { name: "More options", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Manage queue", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Manage queue" })
+  const row = manager.getByRole("article").filter({ hasText: "native durable queued input" })
+  await expect(row).toContainText("fake/fake")
+  await row.getByRole("button", { name: "Delete", exact: true }).click()
+  await expect(row).toHaveCount(0)
+  const read = await request.get(`${backend.origin}/api/experimental/queue?${new URLSearchParams(scope)}`, { headers })
+  expect(read.ok()).toBe(true)
+  expect((await read.json()).data.items).toEqual([])
+  const retry = await request.post(`${backend.origin}/api/experimental/queue`, {
+    headers,
+    data: {
+      scope,
+      wake: false,
+      input: {
+        id: "f007-native-browser",
+        delivery: "queue",
+        payload: {
+          kind: "prompt",
+          text: "native durable queued input",
+          agent: "build",
+          model: { providerID: "fake", id: "fake" },
+        },
+      },
+    },
+  })
+  expect(retry.ok()).toBe(true)
+  expect((await retry.json()).data).toMatchObject({ id: "f007-native-browser", state: "deleted" })
+})
+
+test("F007 new draft rejects management without creating a session and reuses its prepared destination after failed admission", async ({
+  page,
+}) => {
+  const durable = queueFixture("new-session")
+  durable.controls.submitAnswer = { status: 503, body: { message: "not acknowledged" } }
+  const creates: unknown[] = []
+  const model = { id: "queue-model", name: "Queue Model" }
+  const view = await openDraft(page, {
+    name: "Queue new draft",
+    provider: provider(model),
+    queue: durable.handle,
+    onSessionCreate: (body) => {
+      creates.push(body)
+    },
+  })
+  await view.editor.fill("/queue list")
+  await view.editor.press("Enter")
+  await expect(page.getByText("Select a session to manage its queue.", { exact: true })).toBeVisible()
+  await expect(view.editor).toHaveText("/queue list")
+  expect(creates).toEqual([])
+  await view.editor.fill("/queue first draft")
+  await view.editor.press("Enter")
+  await expect(page.getByText("Failed to send prompt", { exact: true })).toBeVisible()
+  await expect(view.editor).toHaveText("/queue first draft")
+  expect(creates).toHaveLength(1)
+  const arrived = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  delete durable.controls.submitAnswer
+  durable.controls.beforeSubmit = () => {
+    arrived.resolve()
+    return release.promise
+  }
+  await view.editor.press("Enter")
+  await arrived.promise
+  await view.editor.fill("draft typed during admission")
+  release.resolve()
+  await expect(page.getByText("Queued", { exact: true })).toBeVisible()
+  await expect(page.locator('[data-component="composer-editor"]')).toHaveText("draft typed during admission")
+  await expect(page).toHaveURL(/\/session\/ses_/)
+  expect(creates).toHaveLength(1)
+  expect(durable.submits).toHaveLength(2)
+  expect(durable.submits[0].id).toBe(durable.submits[1].id)
+})
+
+test("F007 list is pending-only and bounded; indexed clear binds original IDs and pause resumes blocked work", async ({
+  page,
+}) => {
+  const mock = createQueueMock([])
+  mock.durable.add("a", "first\nline")
+  mock.durable.add("b", "second")
+  mock.durable.add("c", "third")
+  mock.durable.add("d", "fourth")
+  mock.durable.add("s", "not in list", "steer")
+  mock.durable.add("flight", "also excluded", "queue", "claimed")
+  const view = await openQueue(page, mock)
+  await view.input.fill("/queue list")
+  await view.input.press("Enter")
+  await expect(page.getByText("4 pending queued entries", { exact: true })).toBeVisible()
+  const description = page.getByText(
+    "1. first line\n2. second\n3. third\nMore entries are available in Manage queue.",
+    { exact: true },
+  )
+  await expect(description).toBeVisible()
+  await expect(description).toHaveCSS("white-space", "pre-line")
+  await view.input.fill("/queue clear 1 3")
+  await view.input.press("Enter")
+  await expect(view.input).toHaveText("")
+  expect(mock.durable.updates.map((update) => update.mutation)).toEqual([
+    { action: "delete", id: "a" },
+    { action: "delete", id: "c" },
+  ])
+  expect(mock.durable.updates[1].revision).toBe(mock.durable.updates[0].revision + 1)
+  mock.durable.state.blocked = true
+  await view.input.fill("/queues")
+  await view.input.press("Enter")
+  const manager = page.getByRole("dialog", { name: "Manage queue" })
+  await expect(manager.getByText("Blocked", { exact: true })).toBeVisible()
+  await manager.getByRole("button", { name: "Resume queue" }).click()
+  await expect(manager.getByText("Active", { exact: true })).toBeVisible()
+  await manager.getByRole("button", { name: "Pause queue" }).click()
+  await expect(manager.getByText("Paused", { exact: true })).toBeVisible()
+})
+
+test("F007 actual legacy browser storage imports sequentially after catalog and pause; partial failure keeps source bytes and stable retry", async ({
+  page,
+}) => {
+  const directory = "C:/OpenCode/SessionQueueRegression"
+  const model = { id: "queue-model", name: "Queue Model" }
+  const durable = queueFixture(sessionID)
+  const source = legacyQueueFixture(sessionID, directory)
+  durable.controls.submitAnswer = (input) =>
+    input.id === "web-followup-legacy-image"
+      ? { status: 503, body: { message: "retain unacknowledged source" } }
+      : undefined
+  await seed(page, { storage: { "followup.v1": source } })
+  const view = await openSession(page, {
+    name: "SessionQueueRegression",
+    directory,
+    sessions: [{ id: sessionID, model: { id: model.id, providerID: "opencode" } }],
+    provider: provider(model),
+    queue: durable.handle,
+    commands: [{ name: "review", description: "Review fixture", template: "fixture $ARGUMENTS" }],
+    skills: [{ id: "skill_legacy_research", name: "research", path: "/fixture/research/SKILL.md", content: "fixture" }],
+  })
+  await expect(
+    page.getByText("Could not import the remaining browser queue. Its source and attachments have been kept.", {
+      exact: true,
+    }),
+  ).toBeVisible()
+  expect(durable.updates[0].mutation).toEqual({ action: "pause", paused: true })
+  expect(durable.submits[0].payload).toMatchObject({
+    kind: "command",
+    command: "review",
+    arguments: "first\nsecond",
+    model: { id: "legacy-selected", providerID: "opencode", variant: "default" },
+    selection: { model: { id: "legacy-selected", providerID: "opencode" }, variant: "default" },
+  })
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        JSON.parse(localStorage.getItem("followup.v1") ?? "{}").items?.ses_session_queue_regression?.map(
+          (item: { id: string }) => item.id,
+        ),
+      ),
+    )
+    .toEqual(["legacy-image"])
+  expect(await page.evaluate(() => localStorage.getItem("followup.v1"))).toContain("data:image/png;base64,aGVsbG8=")
+  delete durable.controls.submitAnswer
+  await page.getByRole("button", { name: "Retry", exact: true }).click()
+  await expect
+    .poll(() =>
+      page.evaluate(() => JSON.parse(localStorage.getItem("followup.v1") ?? "{}").items?.ses_session_queue_regression),
+    )
+    .toEqual([])
+  expect(durable.submits.map((input) => input.id)).toEqual([
+    "web-followup-legacy-command",
+    "web-followup-legacy-image",
+    "web-followup-legacy-image",
+  ])
+  expect(durable.submits[2].payload).toMatchObject({
+    kind: "prompt",
+    files: [{ name: "retained.png", uri: "data:image/png;base64,aGVsbG8=" }],
+    skills: [{ id: "skill_legacy_research", mention: { start: 14, end: 23, text: "$research" } }],
+  })
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("followup.v1") ?? "{}").edit)).toEqual(source.edit)
+  await expect(view.editor).toBeEditable()
+})
+
+test("F007 failed legacy pause acknowledgment retains every source entry and admits nothing until explicit retry", async ({
+  page,
+}) => {
+  const directory = "C:/OpenCode/SessionQueueRegression"
+  const durable = queueFixture(sessionID)
+  const source = legacyQueueFixture(sessionID, directory)
+  durable.controls.updateAnswer = {
+    status: 200,
+    body: { data: { sessionID, revision: 1, paused: false, blocked: false, items: [] } },
+  }
+  await seed(page, { storage: { "followup.v1": source } })
+  await openSession(page, {
+    name: "SessionQueueRegression",
+    directory,
+    sessions: [{ id: sessionID }],
+    queue: durable.handle,
+    commands: [{ name: "review", description: "Review fixture", template: "fixture $ARGUMENTS" }],
+    skills: [{ id: "skill_legacy_research", name: "research", path: "/fixture/research/SKILL.md", content: "fixture" }],
+  })
+  await expect(
+    page.getByText("Could not import the remaining browser queue. Its source and attachments have been kept.", {
+      exact: true,
+    }),
+  ).toBeVisible()
+  expect(durable.submits).toEqual([])
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("followup.v1") ?? "{}"))).toEqual(source)
+  delete durable.controls.updateAnswer
+  await page.getByRole("button", { name: "Retry", exact: true }).click()
+  await expect
+    .poll(() => durable.submits.map((item) => item.id))
+    .toEqual(["web-followup-legacy-command", "web-followup-legacy-image"])
+  await expect
+    .poll(() =>
+      page.evaluate(() => JSON.parse(localStorage.getItem("followup.v1") ?? "{}").items?.ses_session_queue_regression),
+    )
+    .toEqual([])
+})
+
+test.describe("F007 touch queue manager", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 700 } })
+
+  test("exposes pending actions without hover and keeps the manager within the viewport", async ({ page }) => {
+    const mock = createQueueMock([])
+    mock.durable.add("touch", "touch input")
+    const view = await openQueue(page, mock)
+    expect(await page.evaluate(() => matchMedia("(hover: none)").matches)).toBe(true)
+    await view.input.fill("/queues")
+    await page.locator('[data-slot="composer-touch-bar"] [data-action="composer-submit"]').tap()
+    const manager = page.getByRole("dialog", { name: "Manage queue" })
+    const row = manager.getByRole("article").filter({ hasText: "touch input" })
+    await expect(manager).toBeInViewport()
+    await row.getByRole("button", { name: "Move to steering" }).tap()
+    await expect(manager.getByRole("region", { name: "Steering", exact: true }).getByRole("article")).toContainText(
+      "touch input",
+    )
+    await row.getByRole("button", { name: "Delete", exact: true }).tap()
+    await expect(row).toHaveCount(0)
+  })
+})
+
+test("F007 authoritative pending attachment roots lose their outline on a matching event, not on a foreign event", async ({
+  page,
+}) => {
+  const id = Schema.decodeUnknownSync(SessionMessage.ID)("msg_authoritative_attachments")
+  const mock = createQueueMock(
+    [],
+    [
+      {
+        id,
+        type: "user",
+        text: "",
+        time: { created: 1 },
+        files: [
+          { data: "aGk=", mime: "text/plain", name: "notes.txt", source: { type: "inline" } },
+          {
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII=",
+            mime: "image/png",
+            name: "pixel.png",
+            source: { type: "inline" },
+          },
+        ],
+      },
+    ],
+  )
+  mock.durable.entries.push({ ...mock.durable.add("attachment-receipt", "", "steer"), messageID: id })
+  mock.durable.entries.shift()
+  const view = await openQueue(page, mock)
+  const row = userRow(page, id)
+  const file = row.locator('[data-component="attachment-card"]')
+  const image = row.locator('[data-slot="user-message-attachment"][data-type="image"]')
+  await expect(file).toContainText("notes.txt")
+  await expect(file).toHaveCSS("outline-style", "dashed")
+  await expect(image).toHaveCSS("outline-style", "dashed")
+  await image.click()
+  await expect(page.getByRole("dialog")).toBeVisible()
+  await page.keyboard.press("Escape")
+  mock.durable.entries[0] = { ...mock.durable.entries[0], state: "claimed" }
+  mock.durable.state.revision++
+  await view.push([
+    {
+      id: "evt_foreign_queue",
+      type: "session.queue.changed",
+      created: Date.now(),
+      location: { directory: "C:/foreign" },
+      data: { sessionID, revision: mock.durable.state.revision },
+    },
+  ])
+  await expect(file).toHaveCSS("outline-style", "dashed")
+  await view.push([
+    {
+      id: "evt_local_queue",
+      type: "session.queue.changed",
+      created: Date.now(),
+      location: { directory: "C:/OpenCode/SessionQueueRegression" },
+      data: { sessionID, revision: mock.durable.state.revision },
+    },
+  ])
+  await expect(file).not.toHaveCSS("outline-style", "dashed")
+  await expect(image).not.toHaveCSS("outline-style", "dashed")
+  expect(mock.changes).toEqual([])
+})
+
+test("F007 late acknowledgment preserves another session and its delayed Manage action stays origin-bound", async ({
+  page,
+}) => {
+  const durable = queueFixture(sessionID)
+  const arrived = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  durable.controls.beforeSubmit = () => {
+    arrived.resolve()
+    return release.promise
+  }
+  const view = await openSession(page, {
+    name: "Queue switching",
+    provider: provider({ id: "queue-model", name: "Queue Model" }),
+    queue: durable.handle,
+    sessions: [
+      { id: sessionID, title: "Origin queue" },
+      { id: "ses_other_queue", title: "Other queue" },
+    ],
+  })
+  await view.editor.fill("/queue origin input")
+  await view.editor.press("Enter")
+  await arrived.promise
+  await page.getByRole("link", { name: /Other queue$/ }).click()
+  const editor = page.locator('[data-component="composer-editor"]')
+  await expect(editor).toBeEditable()
+  await editor.fill("other session draft")
+  release.resolve()
+  await expect(page.getByText("Queued", { exact: true })).toBeVisible()
+  await expect(editor).toHaveText("other session draft")
+  await expect(page).toHaveURL(/\/session\/ses_other_queue$/)
+  await page.getByRole("button", { name: "Manage queue", exact: true }).click()
+  await expect(page.getByText("Return to the original session to manage this queue.", { exact: true })).toBeVisible()
+  await expect(page.getByRole("dialog", { name: "Manage queue" })).toHaveCount(0)
+})
+
+test("F007 held initial queue read does not suspend editing, rereads a racing event and converges after a missed-event reconnect", async ({
+  page,
+}) => {
+  const durable = queueFixture(sessionID)
+  const arrived = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let reads = 0
+  durable.controls.beforeSnapshot = () => {
+    reads++
+    arrived.resolve()
+    return reads === 1 ? release.promise : Promise.resolve()
+  }
+  await mockWorkspace(page, {
+    name: "Queue reconnect",
+    queue: durable.handle,
+    provider: provider(),
+    sessions: [{ id: sessionID, title: "Queue reconnect" }],
+  })
+  const transport = await installSseTransport(page, { server: SERVER, retry: 1 })
+  await page.goto(sessionHref(sessionID))
+  const connection = await transport.waitForConnection()
+  await arrived.promise
+  const editor = page.locator('[data-component="composer-editor"]')
+  await expect(editor).toBeEditable()
+  await editor.fill("draft survives unknown queue")
+  durable.add("racing", "event raced initial fetch")
+  durable.state.revision++
+  await transport.send({
+    id: "evt_racing_queue",
+    type: "session.queue.changed",
+    created: Date.now(),
+    location: { directory: "C:/OpenCode/Queue reconnect" },
+    data: { sessionID, revision: durable.state.revision },
+  })
+  release.resolve()
+  await expect.poll(() => reads).toBeGreaterThan(1)
+  await expect(editor).toHaveText("draft survives unknown queue")
+  await page.getByRole("button", { name: "More options", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Manage queue", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Manage queue" })
+  await expect(manager.getByText("event raced initial fetch", { exact: true })).toBeVisible()
+  durable.add("missed", "missed while disconnected")
+  durable.state.revision++
+  await transport.disconnect()
+  await transport.waitForConnection({ after: connection.id })
+  await expect(manager.getByText("missed while disconnected", { exact: true })).toBeVisible()
 })
 
 test("a steer shows as pending in the timeline as the composer clears, before the server admits it", async ({
@@ -1264,7 +2005,7 @@ test("reverting a delivered prompt leaves queued prompts alone, as in the TUI", 
   await expect(view.rows).toHaveCount(1)
 })
 
-test("a shell command cannot wait in the queue, as in the TUI", async ({ page }) => {
+test("F007 shell mode stays literal and explicit Queue captures typed shell intent", async ({ page }) => {
   const mock = createQueueMock([])
   const view = await openQueue(page, mock, "queue")
   const shells: string[] = []
@@ -1274,10 +2015,11 @@ test("a shell command cannot wait in the queue, as in the TUI", async ({ page })
 
   await view.input.pressSequentially("!")
   await view.input.pressSequentially("git status")
-  await view.input.press("Enter")
+  await view.input.press("ControlOrMeta+Enter")
 
-  await expect(page.getByText("This prompt cannot be queued")).toBeVisible()
-  await expect(view.input).toHaveText("git status")
+  await expect(page.getByText("Queued", { exact: true })).toBeVisible()
+  await expect(view.input).toHaveText("")
+  expect(mock.durable.submits[0].payload).toMatchObject({ kind: "shell", command: "git status" })
   expect(shells).toEqual([])
   expect(mock.prompts).toEqual([])
 })
@@ -1304,6 +2046,65 @@ test("/compact runs with the composer model and shows a queued compaction, as in
   await expect.poll(() => mock.log).toEqual(["model", "compact"])
   expect(models).toMatchObject([{ model: { id: "queue-model", providerID: "opencode" } }])
 })
+
+for (const [action, failure] of [
+  ["Move to queue", 409],
+  ["Delete", 503],
+] as const) {
+  test(`F007 PASS3 strict timeline ${action} surfaces HTTP ${failure} without replay and permits a later explicit action`, async ({
+    page,
+  }) => {
+    const mock = createQueueMock(
+      ["Retain the failed strict steer"],
+      [{ id: "msg_queue_delivered", type: "user", text: "First prompt", time: { created: 1 } }],
+    )
+    const messageID = Schema.decodeUnknownSync(SessionMessage.ID)("msg_strict_timeline")
+    mock.rows[0].id = messageID
+    mock.rows[0].delivery = "steer"
+    mock.durable.entries[0] = {
+      ...mock.durable.add("strict-timeline-receipt", mock.rows[0].payload.text, "steer"),
+      messageID,
+    }
+    mock.durable.controls.updateAnswer = { status: failure, body: { message: "Strict timeline operation refused" } }
+    const before = structuredClone(mock.durable.snapshot())
+    const view = await openQueue(page, mock)
+    const pending = userRow(page, messageID)
+    const message = pending.locator('[data-component="user-message"]')
+    await expect(message).toHaveAttribute("data-pending", "confirmed")
+    await chooseUserMessageAction(page, pending, action)
+
+    await expect.poll(() => mock.durable.updates.length).toBe(1)
+    await expect(page.getByText("Request failed", { exact: true })).toBeVisible()
+    await expect(message).toHaveAttribute("data-pending", "confirmed")
+    const menu = await openUserMessageMenu(page, pending)
+    const item = menu.getByRole("menuitem", { name: action, exact: true })
+    await expect(item).toBeEnabled()
+    expect(mock.durable.snapshot()).toEqual(before)
+    expect(mock.durable.updates).toEqual([
+      {
+        revision: 0,
+        mutation:
+          action === "Delete"
+            ? { action: "delete", id: "strict-timeline-receipt" }
+            : { action: "convert", id: "strict-timeline-receipt", delivery: "queue" },
+      },
+    ])
+    expect(mock.changes).toEqual([])
+
+    delete mock.durable.controls.updateAnswer
+    await item.click()
+    await expect(message).not.toHaveAttribute("data-pending", "confirmed")
+    expect(mock.durable.updates).toHaveLength(2)
+    expect(mock.durable.updates[1]).toEqual(mock.durable.updates[0])
+    expect(mock.durable.snapshot()).toEqual({
+      ...before,
+      revision: 1,
+      items: action === "Delete" ? [] : [{ ...before.items[0], delivery: "queue" }],
+    })
+    expect(mock.changes).toEqual([])
+    await expect(view.input).toHaveText("")
+  })
+}
 
 for (const [action, status] of [
   ["Move to queue", "steering"],
@@ -1423,21 +2224,18 @@ for (const delivery of ["steer", "queue"] as const) {
     const assistantID = "msg_queue_continued_assistant"
     const followUp = "U2: Also check the retry path."
 
-    const mock = createQueueMock(
-      [],
-      [
-        { id: userID, type: "user", text: "U1: Inspect the queue ordering.", time: { created: 1700000000000 } },
-        {
-          id: "msg_queue_initial_assistant",
-          type: "assistant",
-          agent: "build",
-          model,
-          content: [{ type: "text", text: "A1: I will inspect the current implementation." }],
-          finish: "tool-calls",
-          time: { created: 1700000000001, completed: 1700000000002 },
-        },
-      ],
-    )
+    const mock = createQueueMock(delivery === "queue" ? [followUp] : [], [
+      { id: userID, type: "user", text: "U1: Inspect the queue ordering.", time: { created: 1700000000000 } },
+      {
+        id: "msg_queue_initial_assistant",
+        type: "assistant",
+        agent: "build",
+        model,
+        content: [{ type: "text", text: "A1: I will inspect the current implementation." }],
+        finish: "tool-calls",
+        time: { created: 1700000000001, completed: 1700000000002 },
+      },
+    ])
 
     const view = await openQueue(page, mock, delivery)
     const transcript = page.locator("[data-timeline-virtual-content]")
@@ -1445,8 +2243,10 @@ for (const delivery of ["steer", "queue"] as const) {
     await expect(transcript.getByText("A1: I will inspect the current implementation.", { exact: true })).toBeVisible()
     await expect(thinking).toHaveCount(0)
     await expect(view.input).toBeEditable()
-    await view.input.fill(followUp)
-    await view.input.press("Enter")
+    if (delivery === "steer") {
+      await view.input.fill(followUp)
+      await view.input.press("Enter")
+    }
     await expect.poll(() => mock.rows.map((row) => row.delivery)).toEqual([delivery])
     await expect(view.input).toHaveText("")
 
@@ -1496,21 +2296,21 @@ for (const delivery of ["steer", "queue"] as const) {
           }
         : undefined
 
+    const meta = pending.locator('[data-slot="user-message-meta"]')
+    const clock = meta.locator('[data-slot="user-message-meta-item"]').filter({ hasText: /^\d{2}:\d{2}:\d{2}$/ })
     if (colors) {
       // A pending steer is grey, switches to it without a transition, and keeps its Pending row in view without hover.
       await expect(bubble).toHaveCSS("background-color", colors.pending.background)
       await expect(bubble).toHaveCSS("color", colors.pending.text)
       await expect(bubble).toHaveCSS("transition-duration", "0s")
       await expect(pending.locator('[data-slot="user-message-copy-wrapper"]')).toHaveCSS("opacity", "1")
-      // Pending closes the meta line, after the agent and model that show on hover.
-      await expect(pending.locator('[data-slot="user-message-meta"]')).toHaveText(
-        /^Build\s*·\s*Queue Model\s*·\s*Pending$/,
-        {
-          useInnerText: true,
-        },
-      )
+      // Pending closes the native meta line, after its selection and F005 creation clock.
+      await expect(meta).toHaveText(/^Build\s*\u00B7\s*Queue Model\s*\u00B7\s*\d{2}:\d{2}:\d{2}\s*\u00B7\s*Pending$/, {
+        useInnerText: true,
+      })
       await bubble.evaluate((element) => (element.dataset.deliveryMarker = "pending"))
     }
+    const creationTime = colors ? await clock.innerText() : undefined
 
     // The next assistant step still belongs to U1: U2 has been admitted, not delivered.
     mock.emit("session.step.started", {
@@ -1590,9 +2390,10 @@ for (const delivery of ["steer", "queue"] as const) {
 
     if (colors) {
       await expect(bubble).toHaveAttribute("data-delivery-marker", "pending")
-      await expect(pending.locator('[data-slot="user-message-meta"]')).toHaveText(/^Build\s*·\s*Queue Model$/, {
+      await expect(meta).toHaveText(/^Build\s*\u00B7\s*Queue Model\s*\u00B7\s*\d{2}:\d{2}:\d{2}$/, {
         useInnerText: true,
       })
+      expect(await clock.innerText()).toBe(creationTime)
       await expect(bubble).toHaveCSS("background-color", colors.delivered.background)
       await expect(bubble).toHaveCSS("color", colors.delivered.text)
       // Only delivery animates the colour; reduced motion switches instantly.

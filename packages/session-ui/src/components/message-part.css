@@ -2241,6 +2241,16 @@
   color: var(--v2-text-text-faint);
 }
 
+:root
+  body
+  [data-component="user-message"][data-pending="confirmed"]
+  :is([data-slot="user-message-text"], [data-slot="user-message-attachment"], [data-component="attachment-card"]):not(
+    :focus-visible
+  ) {
+  outline: 1px dashed var(--v2-border-border-strong);
+  outline-offset: 2px;
+}
+
 /* In the current timeline, as in the New timeline, a block is as tall as its text, so the gaps between blocks are the
    gaps that show and every pair of blocks stands the same 16px apart. A row's 28px click area stays: 6px of padding
    above and below, taken back by margins of the same size. An open row keeps its header's room above its content.

@@ -362,30 +362,49 @@ describe("SessionProjector", () => {
     }).pipe(Effect.provide(sessionsLayer)),
   )
 
-  it.effect("consumes the pending row and projects the message at promotion", () =>
+  it.effect("preserves the native message creation clock at promotion and on reload", () =>
     Effect.gen(function* () {
       const db = yield* seedSession()
       const bus = yield* Bus.Service
       const inbox = yield* SessionInbox.Service
+      const store = yield* SessionStore.Service
       const id = SessionMessage.ID.make("msg_admitted")
+      yield* TestClock.setTime(1_000)
       const admitted = yield* inbox.admit({
         id,
         sessionID,
         item: { type: "user", payload: { text: "promote me" }, delivery: "steer" },
       })
-      if (!admitted) return yield* Effect.die("Prompt admission failed")
-
-      const event = yield* bus.publish(SessionEvent.InboxDelivered, {
+      expect(admitted.time.created).toEqual(DateTime.makeUnsafe(1_000))
+      const notice = SessionMessage.ID.make("msg_admitted_notice")
+      yield* inbox.admit({
+        id: notice,
         sessionID,
-        inboxID: id,
+        item: { type: "synthetic", payload: { text: "queued notice", description: "notice" }, delivery: "steer" },
       })
 
-      expect(
-        yield* db.select().from(SessionInboxTable).where(eq(SessionInboxTable.id, id)).get().pipe(Effect.orDie),
-      ).toBeUndefined()
+      yield* TestClock.setTime(2_000)
+      const intervening = yield* bus.publish(SessionEvent.Synthetic, {
+        sessionID,
+        text: "while waiting",
+      })
+      yield* TestClock.setTime(3_000)
+      expect(yield* inbox.promote(sessionID, "steer")).toBe(2)
+
+      expect(yield* SessionInbox.list(db, sessionID)).toEqual([])
+      const log = yield* Stream.runCollect(bus.log({ aggregateID: sessionID, follow: false }))
+      expect(log.filter((event) => event.type === SessionEvent.InboxDelivered.type)).toMatchObject([
+        { created: 3_000, durable: { seq: 3 }, data: { sessionID, inboxID: id } },
+        { created: 3_000, durable: { seq: 4 }, data: { sessionID, inboxID: notice } },
+      ])
       expect(
         yield* db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, id)).get().pipe(Effect.orDie),
-      ).toMatchObject({ session_id: sessionID, type: "user", seq: event.durable?.seq })
+      ).toMatchObject({ session_id: sessionID, type: "user", seq: 3, time_created: 1_000 })
+      expect(yield* store.messages({ sessionID, order: "asc" })).toMatchObject([
+        { id: SessionMessage.ID.fromEvent(intervening.id), time: { created: DateTime.makeUnsafe(2_000) } },
+        { id, type: "user", text: "promote me", time: { created: DateTime.makeUnsafe(1_000) } },
+        { id: notice, type: "synthetic", description: "notice", time: { created: DateTime.makeUnsafe(1_000) } },
+      ])
     }),
   )
 

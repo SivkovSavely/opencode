@@ -1,12 +1,7 @@
-[data-component="dialog-v2"][data-size="large"] [data-slot="dialog-container"].message-jump-container {
-  width: min(720px, calc(100vw - 24px));
-  height: min(600px, calc(100dvh - 24px));
-}
-[data-component="dialog-v2"] .message-jump-container [data-slot="dialog-content"].message-jump-dialog {
-  min-height: 0;
+[data-component="dialog-v2"] [data-slot="dialog-content"].message-jump-dialog {
   overflow: hidden;
 }
-[data-component="dialog-v2"] .message-jump-container [data-slot="dialog-body"] {
+[data-component="dialog-v2"] .message-jump-dialog [data-slot="dialog-body"] {
   min-height: 0;
 }
 .message-jump-query {

@@ -35,6 +35,8 @@ import { createComposerHistory } from "./history/store"
 import { createComposerSubmit } from "./submit"
 import { composerSubmitView } from "./machine"
 import { isComposerPopoverOpen } from "./suggestions/machine"
+import { createComposerQueue } from "./queue"
+import { QueueCommand } from "@opencode/schema/queue-command"
 import { useAttachmentDestination } from "./attachments/destination"
 import { parseClientSlashCommand } from "./client-slash-command"
 
@@ -67,6 +69,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
   const serverSDK = useServerSDK()
   const tabs = useTabs()
   const prompt = adapter.state
+  const durableQueue = createComposerQueue(adapter)
   // Editor actions write the captured store directly, rather than going through the context methods.
   createEffect(
     on(
@@ -298,6 +301,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
   const variants = createMemo(() => ["default", ...adapter.controls().model.selection.variant.list()])
 
   const submission = createComposerSubmit({
+    queue: durableQueue,
     adapter,
     mode,
     commands: () => data.location.command.list({ directory: sdk().directory }),
@@ -604,6 +608,15 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
 
   Object.defineProperty(controller, "model", { get: () => adapter.controls().model })
 
+  createEffect(() => {
+    if (mode() !== "normal" || controller.state.popover.type !== "command-inline") return
+    const text = prompt
+      .current()
+      .map((part) => ("content" in part ? part.content : ""))
+      .join("")
+    if (QueueCommand.parse(text) !== undefined) controller.dispatch({ type: "popover.close" })
+  })
+
   command.register("composer-editor", () => [
     {
       id: "file.attach",
@@ -656,6 +669,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
 }
 
 function composerErrorMessage(language: ReturnType<typeof useLanguage>, cause: unknown) {
+  if (cause instanceof Error && cause.message === "queue.unsupported") return language.t("queue.unsupported")
   if (Predicate.hasProperty(cause, "message") && Predicate.isString(cause.message)) return cause.message
 
   if (

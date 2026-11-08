@@ -110,6 +110,11 @@ const PersistentPtyUpdate = Schema.Struct({
 })
 
 const Group = HttpApiGroup.make("mock")
+  .add(HttpApiEndpoint.get("queueSnapshot", "/api/experimental/queue", { success: Json }))
+  .add(HttpApiEndpoint.post("queueSubmit", "/api/experimental/queue", { payload: JsonPayload, success: Json }))
+  .add(HttpApiEndpoint.patch("queueUpdate", "/api/experimental/queue", { payload: JsonPayload, success: Json }))
+  .add(HttpApiEndpoint.post("queueResume", "/api/experimental/queue/resume", { payload: JsonPayload, success: Json }))
+  .add(HttpApiEndpoint.post("queueFlush", "/api/experimental/queue/flush", { payload: JsonPayload, success: Json }))
   .add(HttpApiEndpoint.get("info", "/api/info", { success: Json }))
   .add(
     HttpApiEndpoint.get("event", "/api/event", {

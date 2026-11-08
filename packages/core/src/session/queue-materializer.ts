@@ -5,6 +5,7 @@ import { Node } from "@opencode/util/effect/app-node"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { SessionQueue } from "@opencode/schema/session-queue"
 import { Event } from "@opencode/schema/event"
+import type { PromptMention } from "@opencode/schema/prompt"
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Command } from "../command.js"
@@ -140,11 +141,35 @@ const layer = Layer.effect(
                 name: payload.command,
                 invocation: {
                   sessionID: session.id,
-                  prompt: { text: payload.arguments, files: payload.files },
+                  prompt: {
+                    text: payload.arguments,
+                    files: payload.files,
+                    agents: payload.agents,
+                    skills: payload.skills,
+                  },
                   delivery: entry.delivery,
                 },
               })
             : undefined
+        const override =
+          payload.kind === "command" && (payload.selection?.model || payload.selection?.variant !== undefined)
+            ? payload.selection
+            : undefined
+        const base = override?.model ?? command?.model ?? payload.model
+        const model = override
+          ? {
+              ...base,
+              variant:
+                override.variant ??
+                base.variant ??
+                (base.id === command?.model?.id && base.providerID === command.model.providerID
+                  ? command.model.variant
+                  : undefined) ??
+                (base.id === payload.model.id && base.providerID === payload.model.providerID
+                  ? payload.model.variant
+                  : undefined),
+            }
+          : base
         const parent = yield* selection(
           session,
           command?.task
@@ -152,7 +177,7 @@ const layer = Layer.effect(
             : {
                 ...payload,
                 agent: command?.agent ?? payload.agent,
-                model: command?.model ?? payload.model,
+                model,
               },
         )
         const item = yield* SessionPrompt.prepare({
@@ -168,10 +193,12 @@ const layer = Layer.effect(
           ? [
               {
                 agent: command.agent ?? payload.agent,
-                model: command.model,
+                model: override ? model : command.model,
                 prompt: item.payload.text,
                 description: command.task.description,
                 files: item.payload.files?.map((file) => ({ ...file, uri: `data:${file.mime};base64,${file.data}` })),
+                agents: item.payload.agents,
+                skills: item.payload.skills,
               },
             ]
           : payload.kind === "prompt"
@@ -298,10 +325,27 @@ const layer = Layer.effect(
                 agent: task.agent,
                 model: task.model,
               })
+              const text = ["You are a subagent spawned by another session.", task.prompt].join("\n")
+              const prefix = text.length - task.prompt.length
+              const references = <T extends { readonly mention?: PromptMention }>(items: readonly T[] | undefined) =>
+                items?.map((item) =>
+                  item.mention
+                    ? {
+                        ...item,
+                        mention: {
+                          ...item.mention,
+                          start: item.mention.start + prefix,
+                          end: item.mention.end + prefix,
+                        },
+                      }
+                    : item,
+                )
               yield* sessions.prompt({
                 sessionID: child.id,
-                text: ["You are a subagent spawned by another session.", task.prompt].join("\n"),
-                files: task.files,
+                text,
+                files: references(task.files),
+                agents: references(task.agents),
+                skills: references(task.skills),
                 resume: false,
               })
               const recovery = {
