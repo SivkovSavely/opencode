@@ -2,7 +2,7 @@
 
 ## Current continuation - all remaining features, 2026-11-08
 
-The latest owner instruction resumes **all remaining features autonomously**. It supersedes the historical F021-then-stop and temporary restart/reboot pauses below without deleting their evidence. F001-F007/F017/F021 are accepted for their supported baselines; F006 is committed as `4b3905b178388e63b9d1bd9ef3a3d61f7ec961af`, and earlier review budgets remain closed. B18/F007 is verified for the supported required baseline after parent integration of all five INITIAL ROOT PASS1, both ROOT PASS2 and the FINAL ROOT PASS3 corrections. All three independent F007 passes are exhausted; the final correction is regression-tested and parent-accepted, NOT independently re-reviewed. No fourth or clean final review is claimed. The true post-PASS3 canonical check passed all 35 tasks with 2,103 unsuppressed warnings and zero errors; local commit integration is prepared. F027 remains permanently retired; no model leases, provider restrictions or managed ownership accounting are authorized. The F037-F039 documentation gap, 13 historical App E2E errors, blocked entry benchmark and draft module-cache repeat diagnostics remain **not green**.
+The latest owner instruction resumes **all remaining features autonomously**. It supersedes the historical F021-then-stop and temporary restart/reboot pauses below without deleting their evidence. F001-F008/F017/F021 are accepted for their supported baselines; F006 is committed as `4b3905b178388e63b9d1bd9ef3a3d61f7ec961af` and F007 as `185d18a3cf6620b8bd3aa8344daafe73fd4b4279`. Earlier review budgets remain closed. All three independent F007 and F008 passes are exhausted; their final corrections were regression-tested and parent-accepted, NOT independently re-reviewed. No fourth or clean final review is claimed. B19/F008 is verified for its supported required baseline after native Entry acknowledgement and binary ID ordering corrections. Parent post-correction canonical validation passed all 35 tasks with 2,103 unsuppressed warnings and zero errors; all intended cached paths are reviewed and the local commit is prepared. F027 remains permanently retired; no model leases, provider restrictions or managed ownership accounting are authorized. The F037-F039 documentation gap, 13 historical App E2E errors, blocked entry benchmark and draft module-cache repeat diagnostics remain **not green**.
 
 F021 is committed as `5ca18f2f3244da30e7c6adebcf09c10f8ce36dc5`, with parsed trailer `Behavior-Spec: F021` and 36 committed paths. Fresh runtime verification for B17 used `/home/savochek/ExternalProjects/opencode-v2.2.5`, common Git directory `/home/savochek/ExternalProjects/opencode/.git`, branch `personal-v2.2.5`, that HEAD and an initially clean index/worktree. Current read-only V1 reference is `e5b1585f09e98422c601e4399a9a1c80ae1594e4`; its two successors to the previous reference are `6176093c60` (compacted-history pagination) and `e5b1585f09` (lockfile). Earlier reference evidence remains historical; these commits do not remove the prior structured-output terminal/hydration requirements.
 
@@ -76,7 +76,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F005 | verified       | B11     | Native message/grouped-tool clocks and raw-detail integration complete; locale, reload and ownership evidence below.                   |
 | F006 | verified       | B17 | Native durable operation runtime/API/import/history/event/plugin baseline accepted; three-pass and evidence limits below. |
 | F007 | verified | B18 | Native Web queue admission, ownership, manager and legacy import accepted; three-pass review and diagnostic limits recorded below. |
-| F008 | source-only    | -       | Full-screen queue manager, key consumption and owning-session destination need TUI validation.                                        |
+| F008 | verified | B19 | Full-screen queue, native receipt acknowledgement and immutable ordering accepted; three reviews exhausted, local commit prepared. |
 | F009 | source-only    | -       | Native recovery claims are not fenced external-effect ownership or uncertain-tool/child recovery parity.                              |
 | F010 | source-only    | -       | Server-wide drain/admission/listener lifecycle and initializer interruption need isolated process tests.                              |
 | F011 | source-only    | -       | Native bounded retry differs from repeated typed-429 policy; parser/deadline/recovery tests needed.                                   |
@@ -2166,3 +2166,459 @@ F007 is accepted for its supported required baseline, not exhaustive 52-case/pla
 The parent reviewed all 47 intended cached paths, including the complete queue browser keeper, native command/subtask execution assertions, persistence failure ownership, legacy import and generated changes. The staged catalog exactly matches native generation from the staged Protocol specification: **181 unique operations and 384 schemas**. All three staged generated artifacts match the validated native-generation SHA256 manifest and working bytes.
 
 Two unrelated pre-existing formatting hunks were restored without changing F007 behavior. Whole-file Bun transpilation against the reviewed index produced **identical JavaScript for both files**; proof and generated-artifact hashes are in `/tmp/opencode/f007-commit-check.m7sstzqm/integration-proof.log`. The final true canonical check after that cleanup passed **35 tasks, 31 cached, 2.774 seconds**, with **2,103 unsuppressed warnings and zero errors**: `/tmp/opencode/f007-commit-check.m7sstzqm/check.log`. No independent fourth review or browser repetition was added for these runtime-equivalent cosmetic edits. Only documentary results changed after validation; the final review finding remains tested and parent-accepted, not independently re-reviewed.
+
+### B18 Commit Record
+
+F007 was committed as `185d18a3cf6620b8bd3aa8344daafe73fd4b4279`,
+`feat(app): add durable Web queue controls`, with **47 changed paths**. Its three
+separate parsed trailers are `Behavior-Spec: F007`, `Behavior-Spec: F005`, and
+`Behavior-Spec: F006`. F008's initial runtime-context verification observed that
+commit at HEAD on `personal-v2.2.5` with a clean index and worktree. This records the
+clean postcommit handoff, not a claim that the subsequent F008 worktree is clean.
+The F007 independent-review budget remains closed.
+
+## B19: F008 Full-Screen Terminal Queue
+
+**Status: verified for the supported required baseline; all reported findings are
+corrected and parent canonical validation passed. All three independent reviews
+are exhausted. Final receipt/ordering corrections were regression-tested and
+parent-accepted, NOT independently re-reviewed; no fourth or clean final review
+is claimed.** Local commit is prepared; its exact SHA belongs in the following
+ledger update, without amendment. Implementation checkout:
+`/home/savochek/ExternalProjects/opencode-v2.2.5`; common Git directory:
+`/home/savochek/ExternalProjects/opencode/.git`. The implementation writer made no
+commit, index/history/branch change, delegation, independent review, or root
+`bun run check` invocation. No following specification was started.
+
+### Implemented Behavior
+
+The native full-screen prompt now uses the shared F007 grammar after actual-buffer
+synchronization and tracked-paste expansion. `/queue` and `/queue list` are
+read-only information; `/queues` is management. Neither creates an empty Session
+from Home. Explicit typed prompt/command/shell/compact admissions, captured model
+and explicit Default variant, typed references/files/skills, editor context and
+destination-aware retries use the generated Client and existing F006 runtime.
+There is no second runner, local queue database, optimistic queue membership, or
+native Inbox fallback for strict-owned work.
+
+The manager uses native dialogs, scroll geometry and key interception. Selection
+is ID-based, immutable rows remain visible, and confirmation cancellation consumes
+the entire key event. Only unmodified Y (including Shift+Y) consents. Clear uses
+**reviewed-set semantics**: captured pending queued IDs only, with fresh sequential
+CAS requests; new arrivals, steering and immutable rows survive. Partial failure
+retains its original diagnostic and is not described as rollback.
+
+The Session-scoped controller coalesces reads, handles revision invalidation and
+reconnect without polling, suppresses disposed/old-origin completions, serializes
+mutations per Session, and preserves original failures after recovery reads.
+Owning metadata is refreshed for every operation, inherited routing headers are
+removed, and structurally valid wrong-Session acknowledgements are rejected.
+Server-origin changes invalidate revision/ownership state and old consent.
+
+Admission uses deep capture, expected-selection acknowledgement and full-draft
+comparison. Home completion is route-generation fenced. New-copy preparation and
+Session-creation failure preserve controls, prepared directory, admission ID and
+Session identity for an identical retry; a changed destination invalidates the old
+association. Retry association is explicitly ephemeral, not a persistent outbox or
+an exactly-once external-effect guarantee. The native public location currently
+exposes directory placement; reserved explicit workspace placement is not invented.
+
+Ordinary full-screen delivery retains native steering. The unchanged inline
+runtime retains native busy-input queue admission and detach/shell lifecycle.
+Detailed behavior and limits: [F008-TUI-QUEUE.md](F008-TUI-QUEUE.md).
+
+### Writer Validation
+
+Historical serial, private-environment selections after the Default-boundary follow-up
+passed **339 tests, zero failures and zero skips**: **74** F008
+controller/API/real-disposable-storage/rendered-prompt tests, **58** native TUI
+regressions, **79** core queue/runtime/process/import/plugin
+tests, **1** server queue API test, **108** Client regressions, and **19** shared
+grammar tests. The core selection used native `script/test.ts` from `packages/core`.
+TUI and Client passed both Bun typechecking and separate official
+`typecheck:tsc` scripts. A focused 20-file/one-rule lint run reported zero warnings
+and errors; this is **not** the canonical root lint/check.
+
+Two focused rendered negative controls distinguish actual preparation regressions
+from missing-feature or fixture errors: restoring the original destination reset
+loses the requested copy on retry; the pre-fix retry path creates another copy after
+Session-creation failure. Their red/green logs are retained. Earlier authoring runs
+also retained fixture mistakes (Delete key spelling, schema diagnostic wording,
+native shell status and response placement), rather than counting those as product
+regressions. The Client run uncovered an existing expectation that omitted the
+already-shipped `experimental.queue`; that exact API-group assertion was corrected
+and the final selection passed.
+
+Artifacts: `/tmp/opencode/f008-work/IMPLEMENTATION-REPORT.md`, `commands.md`,
+`changed-paths.txt`, source hashes and all red/green/final logs. The report maps all
+18 contracts, 48 acceptance scenarios and eight diagnostics to owning evidence and
+explicit limits; it does not claim every permutation/platform is certified.
+
+The writer did not run real providers/accounts, shared services, production DBs,
+live TUI/server connections, or historical workflows. Renderer coverage includes
+desktop/narrow widths, long mixed-direction content, real native prompt/extmarks,
+and a disposable local editor WebSocket bridge, not real-OS IME or every-terminal
+certification. Canonical root validation and up to three independent reviews belong
+to the parent. The historical 13 App E2E diagnostics, blocked entry benchmark, and
+repeated persistence/media module-cache failures remain **not green**. F027 remains
+permanently retired; no model leases/provider restrictions were added.
+
+### Default-Boundary Follow-Up
+
+Parent identified a concrete native mismatch before canonical validation: the
+initial live TUI capture used an empty string for Default, but native model
+resolution accepts the explicit `default` sentinel and rejects empty variants.
+Only the live queue capture now supplies `selection.variant ?? "default"`;
+named variants are unchanged. The payload/schema/store do not reinterpret omitted
+historical intent, and Core's resolver and materializer are unchanged. The manager
+shows `Default` for that sentinel, `Agent default (uncaptured)` for omission, and
+`Invalid empty variant` for empty historical values. Pause/start/unblock and
+synthetic-selection policies were not changed.
+
+New production-TUI-to-native-F006 execution tests were added before the correction.
+`default-execution-owning-red.log` records **2 pass, 2 fail, 27 assertions**: named
+`high` prompt/command execute, while UI Default prompt/command produce no fake
+provider request. The manager's separate rendered red is **0 pass, 1 fail,
+7 assertions**. Initial import/service/route-fixture authoring errors remain
+separate retained logs, not product-regression claims.
+
+The owning fixture uses real SessionQueueRuntime, real ModelResolver and native
+model preparation, matching agent `high`, disposable data, and TestLLM only at the
+provider boundary. Final cases prove Default survives schema/JSON/snapshot admission
+and uses the base request overlay; named `high` retains its overlay. The four
+execution cases plus rendered labels passed **10 serial repeats: 50 pass, zero fail,
+370 assertions**, in addition to the final **74/0, 410-assertion** F008 selection.
+Final native TUI: **58/0, 179 assertions**; Core: **79/0, 450 assertions**; Client:
+**108/0, 327 assertions**; server: **1/0, 32 assertions**; grammar: **19/0,
+21 assertions**. All runtime commands used the private `env -i` wrapper; no real
+provider/account/credentials or live shared service was used. TUI Bun checks
+**1,939 files/two projects**, Client **182 files**, and both official scripts pass.
+
+The exact manifest grows from 21 to **22 paths** only for owning integration fixture
+`packages/tui/test/fixture/queue-execution.ts`. Writer source remains unstaged with
+unchanged HEAD and empty index. Parent canonical validation and **0 of 3** independent
+reviews are pending; no next feature was started. All previously documented
+historical failures, certification limits, retired F027 and missing-spec gaps remain
+unchanged.
+
+### Desktop Consumer Type Correction
+
+Parent's actual canonical root check **failed**, log
+`/tmp/opencode/f008-parent.2L6GXLTR/check.log`: Desktop typechecking reported
+`../client/src/promise/client.ts(27,46) TS2339`, because Node/DOM's fetch declaration
+does not expose Bun's `preconnect`. Turbo subsequently terminated with SIGBUS;
+that signal is recorded, not treated as another independently proven product bug.
+At that writer handoff the root check remained **not green**, awaiting the parent's
+true rerun; the later parent result is recorded below.
+
+Writer reproduced the compiler error with Desktop's official `typecheck:tsc` before
+changing source (`fetch-desktop-tsc-red.log`). The Client wrapper now uses
+`Object.assign(wrapper, options.fetch ?? fetch)`, preserving the supplied native
+call and its enumerable capability metadata without a direct Bun-only property
+reference, unsafe cast, ambient declaration change or compatibility helper. Bun's
+native `preconnect` was inspected and is enumerable (`fetch-capabilities.log`).
+
+A Client-owned regression exercises supplied fetch dispatch, prefixed queue URL,
+owner directory query, auth preservation, queue-only removal of both ambient scope
+headers, unchanged ordinary-route headers and no unsolicited preconnect. It passes
+before and after the fix; the actual red/green is the Desktop consumer compilation,
+not a fabricated runtime regression. Its ten serial repeats pass **10/0,
+100 assertions**. Fresh affected tests pass **109 Client / 0 failures / 337
+assertions** and **74 F008 TUI / 0 failures / 410 assertions**, no skips. Both Bun
+and official package checks pass for **Client, TUI and Desktop**; Desktop Bun checks
+2,996 files/two projects. All commands ran serially in the private complete `env -i`
+fixture. The earlier **339-test** selection remains historical, not a fresh full
+rerun of Core/server/grammar/native selections after this Client-only correction.
+
+Code changes for this correction are limited to the existing Client wrapper and
+`packages/client/test/promise.test.ts`; the 22-path manifest is unchanged in scope.
+Reports, commands, hashes and cleanup evidence are refreshed under
+`/tmp/opencode/f008-work/`. No real provider, account, credentials, live service,
+Desktop OS runtime certification, independent review or writer root check was used.
+Status stays **implemented-unverified**, parent canonical rerun pending, **zero of
+three independent review passes** used. Historical failures and limits remain.
+
+### Parent Integration Before INITIAL ROOT PASS1
+
+Parent freshly verified the active checkout/common Git directory, branch
+`personal-v2.2.5`, HEAD `185d18a3cf6620b8bd3aa8344daafe73fd4b4279`, exact 22-path
+manifest, empty index and clean whitespace check. Critical production prompt,
+controller, API, confirmation dispatch, captured Default and manager paths were
+inspected alongside actual native F006/TestLLM execution and the Client transport
+regression. The Desktop compiler failure was corrected, not treated as a passing
+root check or hidden by the later process signal.
+
+After all functional corrections, the true canonical `bun run check` from the
+active root passed **35 tasks, zero cached, 13.874 seconds**, including Desktop,
+with **2,103 unsuppressed warnings and zero errors**. Log:
+`/tmp/opencode/f008-integration-parent.WV8VaJux/check.log`. This is the same
+aggregate warning count as committed F007, not a claim that every diagnostic is
+individually unchanged. Validation used a fresh complete private `env -i`
+HOME/USERPROFILE/APPDATA/LOCALAPPDATA/XDG/TMPDIR/TMP/TEMP environment, empty config,
+disabled model fetching/project config/telemetry and serial heavy commands. No
+functional source changed afterward; only this documentary result was added.
+
+F008 remains **implemented-unverified** pending INITIAL ROOT PASS1 and integration.
+No independent F008 pass, staging or commit has occurred. Historical App E2E,
+benchmark and persistence/media diagnostics remain not green; real OS IME,
+Windows, physical-terminal and production cutover certification are not claimed.
+The owner-directed continuation remains all available features, without a
+checkpoint-only stop.
+
+### INITIAL ROOT PASS1 Corrections
+
+The parent used **one of at most three F008 independent passes** and verified three
+findings. All three are now corrected by the exclusive source writer; the writer
+invoked no reviewer/delegate, stage/commit, root canonical check or next feature.
+The writer handed off **implemented-unverified**, pending parent canonical
+validation on these changed bytes and ROOT PASS2. The canonical pass recorded
+immediately above is historical evidence for the pre-PASS1 source; current parent
+post-correction integration is recorded below.
+
+- Native queue dialog container mouse-up now cancels and consumes armed consent
+  for status, confirmation text and interior padding as well as rows. Row clicks
+  still cannot retarget selection, information stays read-only, and native header
+  dismissal/key behavior is preserved. Actual rendered input tests verify that Y
+  after cancellation does nothing and rearmed confirmation deletes the original ID.
+- Reorder captures its source revision before the controller refresh. A changed
+  revision fails visibly and reconciles without sending old IDs with a newer CAS,
+  replaying a destructive operation or undoing remote movement. Controlled held API
+  and actual rendered Shift-Down tests preserve the selected identity and remote order.
+- The native F006 store reuses sorted pending position slots for reorder rather
+  than collapsing them to zero-based positions. Immutable rows, gaps and negative
+  front positions retain their places. Exact-ID validation, stable identity,
+  revision/no-op semantics and the existing queue authority remain unchanged.
+  This narrowly adds `packages/core/src/session/queue-store.ts` and
+  `packages/core/test/session-queue.test.ts` to the full **24-path** manifest; it is
+  not a second F006 review or a runtime redesign.
+
+Genuine pre-fix red evidence: `pass1-tui-red.log` **1 pass/5 fail** (the row-click
+keeper passes; status/confirmation/padding, stale reorder and real-store integration
+fail), `pass1-rendered-reorder-red.log` **0/1**, and `pass1-core-red.log` **0/3**.
+The first focused green exposed only a test await boundary: the error was inspected
+before the mutation's recovery finished. That intermediate fixture failure is
+retained separately in `pass1-tui-green.log`; the controlled test now awaits the
+actual mutation result, while a separate rendered test owns real key dispatch.
+
+Final serial private `env -i` selections pass **386 tests, zero failures/skips,
+1,587 assertions**: **80** F008, **58** adjacent native TUI, **82** native Core
+queue/runtime/process/migration/plugin, **109** Client, **37** F007 Web queue
+keepers, **1** server queue API and **19** shared grammar. Randomized seed 8008,
+ten-repeat focused selections additionally pass **70 TUI + 30 native store** cases
+(not added to unique totals). Bun and separate official package typecheck scripts
+pass for **Core, TUI, Client and Desktop**. Focused eight-file/one-rule lint reports
+zero warnings/errors; it is not canonical root lint.
+
+Logs and exact commands, the refreshed 18-contract/48-scenario/eight-diagnostic
+report, 24-path manifest/hashes and final process/index evidence are retained under
+`/tmp/opencode/f008-work/`. Default capture and Desktop fetch corrections remain
+intact. No Protocol/HttpApi/generated format changed, no real provider/credentials,
+production DB/shared service/cutover or protected historical workflow was used.
+All prior certification limits, 13 App E2E diagnostics, blocked entry benchmark,
+persistence/media repeat failures, F027 retirement and missing 37-39 gap remain.
+
+### Parent Integration Before ROOT PASS2
+
+Fresh parent verification confirmed the active checkout/common Git directory,
+unchanged `185d18a3cf6620b8bd3aa8344daafe73fd4b4279`, the exact **24 intended
+unstaged paths**, an empty index and clean whitespace. The parent inspected the
+native dialog mouse boundary, source-revision reorder guard, slot-preserving native
+store update, rendered status/confirmation/padding/row cancellation and remote-order
+regressions, and production TUI controller/dialog-to-real-store integration. All
+three supplied findings have owning red/green evidence; no second queue authority
+or public API change was introduced.
+
+The true post-correction canonical `bun run check`, run from the active root in a
+fresh complete private `env -i` profile, passed **35 tasks, 29 cached, 6.478s**,
+with **2,103 unsuppressed warnings and zero errors**. Lint, SDK documentation,
+API catalog and source checks passed. Log:
+`/tmp/opencode/f008-pass1-parent.p6G99bcS/check.log`. This is the same aggregate
+warning count as the preceding phase, not an individual diagnostic-neutrality
+claim. No heavy validation overlapped, and no functional source changed after this
+check; only these documentary results were added. ROOT PASS2 remains pending,
+with **one of three** independent passes used. All previously disclosed platform,
+IME, historical App E2E, benchmark and repeated persistence-cache limits remain.
+
+### ROOT PASS2 Collision Correction
+
+The parent used **two of at most three F008 independent passes**. ROOT PASS2 found
+one reached native-store defect: pending position slots can tie an immutable row
+after native claim/abandon followed by new admissions. Reusing numeric slots alone
+ignored the full `(position, ID)` order and could move a pending row ahead of that
+immutable row. The exclusive writer corrected this finding without invoking a
+reviewer or changing any other feature or public format.
+
+The native `SessionQueueStore.update` now builds the requested full visible delivery
+order, reuses existing pending slots, and reads back the actual SQL order inside the
+same transaction. If it does not exactly represent the request with immutable rows
+in place, the existing conflict path rolls back all writes before the revision bump.
+This handles already-existing collisions, not just future admissions. Complete-ID
+validation and no-op handling remain unchanged; ordinary fresh pending swaps and
+negative/gapped positions retain existing semantics. No second ordering authority,
+DB migration, API/schema/codegen change or admission rewrite was added.
+
+Genuine pre-fix logs `pass2-core-red.log` and `pass2-tui-red.log` each show **zero
+passes/one failure**. Both use actual native admission, claim and abandon. The second
+drives production TUI dialog Shift-Down through its controller into disposable SQLite
+and shows the unsafe full order and revision increment. Corrected tests verify
+unchanged snapshots/revisions, stable selected ID and retained visible error. Native
+Core additionally covers negative/gapped tied positions, equal pending slots that
+cannot represent a request, and an ordinary fresh pending swap.
+
+Final serial private-environment selections pass **390 tests, zero failures/skips,
+1,610 assertions**: **80** F008, **58** native TUI, **86** Core queue/runtime/process/
+migration/plugin, **109** Client, **37** Web queue keepers, **1** server queue API,
+and **19** shared grammar. Randomized seed 8009 ten-repeat selections pass **70 Core
+and 70 TUI cases** (excluded from unique totals). Core, TUI, Client and Desktop pass
+both Bun and separate official package typechecks. Focused three-file/one-rule lint
+reports zero warnings/errors, not a canonical root check. Exact commands and all
+logs are retained under `/tmp/opencode/f008-work/` with `pass2-` prefixes.
+
+Full manifest remains **24 intended unstaged paths**, unchanged HEAD
+`185d18a3cf6620b8bd3aa8344daafe73fd4b4279`, empty index. The Default actual-execution,
+Desktop fetch, mouse consent, source-revision fencing, editor/destination and native
+queue corrections are preserved. At the writer handoff, status remained
+**implemented-unverified**, pending parent integration on these bytes and
+**FINAL ROOT PASS3**; parent validation follows below, without claiming independent
+re-review. Earlier parent canonical passes certify only their recorded earlier
+bytes. Historical 13 App E2E diagnostics, blocked entry benchmark, repeated cache
+failures, real-OS/IME/platform limits, F027 retirement, missing 37-39 gap and the
+owner's all-feature continuation scope remain unchanged. Writer stops here for
+parent acceptance without staging, committing, running root check or starting the
+next feature.
+
+### Parent Integration Before FINAL ROOT PASS3
+
+Fresh runtime verification retained the expected checkout/common Git directory,
+branch and `185d18a3cf6620b8bd3aa8344daafe73fd4b4279` HEAD, exact 24-path manifest,
+empty index and clean whitespace check. The parent inspected the full native
+reorder transaction and owning Core cases, plus the production controller/dialog
+to actual SQLite-store collision test. Existing post-claim ties now reject
+atomically without changing the full order, revision or selection; fresh valid
+pending swaps remain supported. The unique 390-pass selection and 140 focused
+repeat passes above remain the writer's evidence, not parent reruns.
+
+The parent ran the true canonical `bun run check` after all functional corrections:
+**35 tasks passed, 29 cached, 6.498 seconds; 2,103 unsuppressed warnings and zero
+errors**. Full log: `/tmp/opencode/f008-pass2-parent.vVLWJ3EB/check.log`. Validation
+used a fresh complete private `env -i` HOME/USERPROFILE/APPDATA/LOCALAPPDATA/XDG/
+TMPDIR/TMP/TEMP/test-home/config environment with model fetching, project config
+and telemetry disabled. No heavy suite overlapped it; parallel work was read-only
+source/report inspection. Only this documentary result update followed validation.
+
+F008 remains **implemented-unverified**, pending the final third independent ROOT
+review and local commit. No fourth pass, exhaustive platform certification,
+production cutover or universal 48-case permutation coverage is claimed. The
+historical diagnostics, F027 retirement, missing 37-39 definitions and autonomous
+continuation of the remaining available features remain unchanged.
+
+### FINAL ROOT PASS3 Corrections
+
+All **three of three** independent F008 passes are now exhausted. The parent
+verified two findings in FINAL ROOT PASS3. The exclusive writer corrected and
+tested them below; these final corrections are **TESTED, NOT independently
+re-reviewed**. No fourth review, delegation, stage, commit, root canonical check,
+history/config/branch change or following feature was invoked by the writer.
+
+Native queue POST returns an **Entry**, not a Snapshot. The TUI controller now
+decodes that receipt and explicitly checks both requested Session and captured
+admission ID before acknowledging it. Pending, delivered and deleted receipts
+acknowledge admission independently of active membership. A separate dirty/coalesced
+snapshot read reconciles membership without fabricated revisions or optimistic
+rows; read failure remains visible but does not turn valid acknowledged work into
+rejected input. Wrong-item, wrong-Session, malformed, disposed and old-origin
+completions remain unsuccessful. Prior Snapshot-shaped admission mocks and the
+store bridge were corrected to the actual native Entry shape; their older green
+results did not prove the native receipt boundary.
+
+The TUI row tie-breaker now compares UTF-8 bytes, matching native SQLite BINARY ID
+order rather than locale collation or JavaScript UTF-16 order. Actual native
+admission/claim/abandon followed by new admission proves full ordering through the
+production dialog/controller and disposable SQLite store for mixed-case ASCII,
+BMP/astral IDs, and an unrepresentable swap. Successful swaps retain immutable
+barriers and selection; conflicts retain the entire snapshot/revision and visible
+error. The previous source-revision and native transaction guards are unchanged.
+
+Production correction is confined to `packages/tui/src/queue/controller.ts`.
+Existing TUI queue/API/prompt/store tests now exercise actual receipt shapes. The
+one added owning path, `packages/cli/test/tui-queue.test.ts`, composes production TUI
+controller/API, generated Client and real authenticated native Server handler with
+disposable SQLite and admit-only requests. CLI's existing dependency closure owns
+all these layers. It proves the real HTTP Entry shape, successful pending admission,
+durable deleted receipt with a failed ancillary read, and no pending resurrection.
+No public Protocol/API/DB/schema or generated output changed in this correction.
+
+Genuine pre-fix logs: `pass3-native-red.log` **5 pass/7 fail**; actual Entry success,
+editor/Home acknowledgement and ASCII/astral ordering fail. The stronger native
+authenticated boundary red `pass3-http-owning-red.log` **0 pass/1 fail** first proves
+the real Entry has no revision, then observes false acknowledgement. An initial
+Core import-resolution fixture error and a generated-503-message expectation
+mistake are retained separately, not presented as product regressions.
+
+Final serial private-environment selections pass **408 non-overlapping tests,
+zero failures/skips, 1,803 assertions**: **97** F008, **1** cross-surface native
+authenticated receipt, **86** Core queue/runtime/process/migration/plugin, **58**
+native TUI, **109** Client, **37** Web queue, **1** server queue API and **19** grammar.
+Randomized seed 8010 ten-repeat runs pass **190** focused TUI/store/prompt cases and
+**10** real HTTP cases, excluded from unique totals. Core, TUI, CLI, Client and
+Desktop pass Bun and separate official package typechecks. Focused six-file/one-rule
+lint has zero warnings/errors; it is not canonical root lint. Logs and commands use
+`pass3-` prefixes under `/tmp/opencode/f008-work/`.
+
+Full manifest is now **25 intended unstaged paths**, all hashes verified, empty
+index, unchanged HEAD `185d18a3cf6620b8bd3aa8344daafe73fd4b4279`. Scoped fixture
+handlers, renderer/editor resources and database/temp scopes are awaited; final
+process inspection is recorded. Earlier canonical passes certify only their recorded
+bytes. At that writer handoff, status remained **implemented-unverified, pending
+parent integration**; the completed parent acceptance follows below.
+The earlier Default execution, Desktop fetch compatibility, mouse consent,
+source-revision fencing, captured editor/destination and native Core corrections
+remain intact. Historical 13 App E2E diagnostics, blocked entry benchmark,
+persistence/media cache repeats, real-OS/IME/platform limits, F027 retirement,
+current inspected V1 e5 ref, missing 37-39 gap and owner's all-feature scope are
+preserved. This handoff completes only the coherent F008 writer correction, not
+all-feature completion; the writer stops for parent acceptance.
+
+### Parent Acceptance After FINAL ROOT PASS3
+
+The parent freshly verified the active checkout/common directory, branch and HEAD
+`185d18a3cf6620b8bd3aa8344daafe73fd4b4279`, exact **25-path** manifest, empty index,
+no unrelated changes and clean whitespace. Parent inspection covered the production
+Entry-versus-Snapshot boundary, Session/admission identity validation, dirty-read
+reconciliation without optimistic membership, valid terminal receipts despite read
+outages, and UTF-8 byte ordering. Complete owning native HTTP and SQLite/dialog
+fixtures were read: actual generated Client/native authenticated admission returns
+an Entry without a revision; retry after durable deletion cannot resurrect work;
+mixed-case/BMP/astral IDs preserve SQL-identical full order and selected identity.
+
+Parent canonical `bun run check` after all final corrections passed **35 tasks,
+33 cached, 2.912 seconds**, including lint, SDK docs, API catalog and source checks.
+Actual aggregate: **2,103 unsuppressed warnings, zero errors**; this matches the
+preceding aggregate, not an individual-diagnostic neutrality claim. Full log:
+`/tmp/opencode/f008-final-parent.7fIGTrKT/check.log`; pointer:
+`/tmp/opencode/f008-work/PARENT-FINAL-PROFILE`. Validation ran alone in a fresh
+complete private `env -i` HOME/USERPROFILE/APPDATA/LOCALAPPDATA/XDG/TMPDIR/TMP/TEMP
+profile with empty config, model fetch/project config/telemetry disabled. Parallel
+work was read-only inspection. No functional source changed after this check.
+
+F008 is accepted for the supported baseline demonstrated by the **408 unique
+selected passes** and separate **200 repeated executions**, not exhaustive
+48-scenario permutations, real OS IME, every terminal/Windows/Desktop OS, real
+provider execution or production cutover certification. All three independent
+review passes are closed; the final two corrections are tested and parent
+integration-accepted, NOT independently re-reviewed. No fourth review occurred.
+The historical diagnostics remain not green. Complete the local feature commit,
+then continue recovery, drain, model-selection and the
+remaining available specifications autonomously without a checkpoint-only stop.
+
+### Parent Staged Review
+
+All **25 intended cached paths** were reviewed in full, including native prompt,
+manager, controller and API ownership, Client transport, transactional Core ordering,
+all owning and rendered tests, real authenticated HTTP/SQLite fixtures and both
+documents. No generated artifact changed. Cached whitespace checks pass and the
+unstaged diff is empty. No source behavior changed after the canonical validation
+above; only documentary acceptance and this staged-review record were updated.
+The local commit carries separate F008 and F006 trailers for the full-screen
+feature and its native immutable-ordering correction. The exact SHA is recorded
+in the next ledger update without amendment.

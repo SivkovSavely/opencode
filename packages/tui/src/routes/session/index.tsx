@@ -241,10 +241,24 @@ export function Session(props: {
       .flatMap((sessionID) => data.session.form.list(sessionID) ?? [])
       .concat(global)
   })
+  const client = useClient()
   const pendingUsers = createMemo(() =>
-    data.session.pending.list(route.sessionID).flatMap((item) => (item.type === "user" ? [item] : [])),
+    data.session.pending
+      .list(route.sessionID)
+      .flatMap((item) => (item.type === "user" && !client.queue.owns(route.sessionID, item.id) ? [item] : [])),
   )
-  const pendingDeliveries = createMemo(() => new Map(pendingUsers().map((item) => [item.id, item.delivery])))
+  createEffect(() => {
+    void client.queue.refresh(route.sessionID).catch(() => undefined)
+  })
+  const pendingDeliveries = createMemo(
+    () =>
+      new Map([
+        ...pendingUsers().map((item) => [item.id, item.delivery] as const),
+        ...client.queue
+          .pending(route.sessionID)
+          .flatMap((item) => (item.messageID ? [[item.messageID, item.delivery] as const] : [])),
+      ]),
+  )
   const queuedPrompts = createMemo(() =>
     pendingUsers().flatMap((item) =>
       item.delivery === "queue" ? [{ id: item.id, text: item.payload.text, payload: item.payload }] : [],
@@ -834,6 +848,27 @@ export function Session(props: {
   const runPendingAction = createSingleFlight<string>()
   // Uses the captured sessionID: after an await, route.sessionID may already name another tab, or none.
   const requestPending = async (action: PendingAction, inboxID: string, failureLabel?: string) => {
+    if (!(await client.queue.refresh(sessionID).catch(() => undefined))) {
+      toast.show({ message: "Unable to verify pending queue ownership; refresh and try again", variant: "error" })
+      return false
+    }
+    if (client.queue.owns(sessionID, inboxID)) {
+      const item = client.queue.pending(sessionID).find((item) => item.messageID === inboxID)
+      const success = item
+        ? await client.queue.update(
+            sessionID,
+            action === "cancel"
+              ? { action: "delete", id: item.id }
+              : { action: "convert", id: item.id, delivery: action },
+          )
+        : false
+      if (!success)
+        toast.show({
+          message: client.queue.data.errors[sessionID] ?? "Queue entry is no longer pending",
+          variant: "error",
+        })
+      return success
+    }
     const request =
       action === "steer"
         ? client.api.session.inbox.update({ sessionID, inboxID, delivery: "steer" })

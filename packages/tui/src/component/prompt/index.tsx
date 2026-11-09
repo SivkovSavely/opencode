@@ -99,6 +99,9 @@ import { useWorkingDirectoryActions } from "../../ui/working-directory-actions"
 import { truncateFilePath } from "../../ui/file-path"
 import { PromptMetadataRow } from "./metadata"
 import { limitLabel, useUsageLimits } from "../usage"
+import { QueueCommand } from "@opencode/schema/queue-command"
+import { queuePayload } from "../../queue/payload"
+import { DialogQueue, DialogQueueClear } from "../dialog-queue"
 
 export type PromptProps = {
   sessionID?: string
@@ -1127,6 +1130,10 @@ export function Prompt(props: PromptProps) {
           title: "Shell mode",
           group: "Prompt",
           run: () => {
+            if (input.cursorOffset !== 0) {
+              input.insertText("!")
+              return
+            }
             setStore("placeholder", randomIndex(shell().length))
             setStore("mode", "shell")
           },
@@ -1256,6 +1263,7 @@ export function Prompt(props: PromptProps) {
   }))
 
   let submitting = false
+  let queueRetry: { key: string; id: string; sessionID?: string; directory?: string; created?: boolean } | undefined
   async function submit(delivery: SessionInbox.Delivery = "steer") {
     if (disabled()) return false
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
@@ -1298,6 +1306,14 @@ export function Prompt(props: PromptProps) {
       }),
       renderer.widthMethod,
     )
+    const queueIntent =
+      store.mode === "normal"
+        ? QueueCommand.parse(
+            inputText,
+            Boolean(store.prompt.files?.length || store.prompt.agents?.length || store.prompt.skills?.length),
+          )
+        : undefined
+    if (queueIntent) return submitQueue(queueIntent, inputText)
     const slash = argumentSlash(inputText, keymapCommands())
     if (delivery === "queue" && (store.mode === "shell" || exitWord || slash)) {
       toast.show({ message: "This prompt cannot be queued", variant: "warning" })
@@ -1573,6 +1589,178 @@ export function Prompt(props: PromptProps) {
     }
     if (finishMoveProgress) move.finishSubmit()
     return true
+  }
+
+  async function submitQueue(intent: QueueCommand.Result, text: string) {
+    if (intent.type === "error") {
+      toast.show({ message: `Invalid queue syntax: ${intent.message}`, variant: "error" })
+      return false
+    }
+    const draft = structuredClone(unwrap(store.prompt))
+    const mode = store.mode
+    const generation = route.generation
+    const queueOrigin = client.queue.origin()
+    const sessionID = props.sessionID
+    const matches = () =>
+      !disposed &&
+      route.generation === generation &&
+      props.sessionID === sessionID &&
+      !input.isDestroyed &&
+      input.plainText === draft.text &&
+      store.mode === mode &&
+      JSON.stringify(unwrap(store.prompt)) === JSON.stringify(draft)
+    const consume = () => {
+      if (matches()) resetComposer()
+    }
+    if (intent.type !== "enqueue") {
+      if (!sessionID) {
+        toast.show({ message: "No session queue yet", variant: "info" })
+        return false
+      }
+      if (intent.type === "manage" || intent.type === "list") {
+        consume()
+        dialog.replace(() => <DialogQueue sessionID={sessionID} manage={intent.type === "manage"} />)
+        return false
+      }
+      try {
+        await client.queue.refresh(sessionID)
+        if (client.queue.origin() !== queueOrigin)
+          throw new Error("Queue server changed; review the current queue before retrying")
+        if (intent.type === "clear") {
+          const pending = client.queue.pending(sessionID, "queue")
+          if (intent.indices.some((index) => index > pending.length)) throw new Error("Invalid pending queue index")
+          const ids = intent.indices.length
+            ? intent.indices.map((index) => pending[index - 1].id)
+            : pending.map((item) => item.id)
+          if (!ids.length) throw new Error("No pending queued entries")
+          if (disposed || route.generation !== generation) return false
+          dialog.replace(() => (
+            <DialogQueueClear
+              preview={
+                intent.indices.length
+                  ? `Reviewed positions ${intent.indices.join(", ")}`
+                  : `${ids.length} reviewed pending queued entries`
+              }
+              cancel={() => dialog.clear()}
+              confirm={() => {
+                if (client.queue.origin() !== queueOrigin) {
+                  toast.show({ message: "Queue server changed; clear cancelled", variant: "error" })
+                  return
+                }
+                void client.queue.remove(sessionID, ids, "queue").then((success) => {
+                  if (success) consume()
+                  else
+                    toast.show({
+                      message: client.queue.data.errors[sessionID] ?? "Clear partially failed; queue refreshed",
+                      variant: "error",
+                    })
+                })
+              }}
+            />
+          ))
+          return false
+        }
+        const success =
+          intent.type === "flush"
+            ? await client.queue.flush(sessionID)
+            : await client.queue.update(sessionID, { action: "pause", paused: intent.type === "stop" })
+        if (!success) throw new Error(client.queue.data.errors[sessionID] ?? "Queue operation failed")
+        consume()
+        return true
+      } catch (error) {
+        toast.show({ message: errorMessage(error), variant: "error" })
+        return false
+      }
+    }
+    const agent = local.agent.current()
+    const selection = local.model.selection()
+    if (!agent || !selection || !local.model.available(selection)) {
+      toast.show({ message: "Choose an available model before queueing", variant: "warning" })
+      return false
+    }
+    const captured = structuredClone(unwrap(editorContext()))
+    const context = captured && editor.labelState() === "pending" ? formatEditorContext(captured) : undefined
+    const destination = structuredClone(unwrap(move.destination()))
+    const location = structuredClone(unwrap(currentLocation.ref ?? data.location.default()))
+    try {
+      const expanded = expandPromptInputPastedText(draft, draft.pasted, renderer.widthMethod)
+      const payload = queuePayload({
+        intent,
+        original: text,
+        draft: {
+          ...draft,
+          ...expanded,
+          files: promptFilesForServer(expanded.files, terminalEnvironment.localServer === true),
+        },
+        agent: agent.id,
+        model: { providerID: selection.providerID, id: selection.modelID, variant: selection.variant ?? "default" },
+        context,
+        widthMethod: renderer.widthMethod,
+      })
+      const key = JSON.stringify({ payload, front: intent.front, sessionID, destination, location, queueOrigin })
+      if (queueRetry?.key !== key) queueRetry = { key, id: crypto.randomUUID() }
+      const retry = queueRetry
+      if (sessionID) {
+        retry.sessionID = sessionID
+        retry.created = true
+      }
+      if (!retry.sessionID || !retry.created) {
+        const directory = retry.directory ?? (await move.getDirectory())
+        if (destination && !directory) return false
+        if (
+          disposed ||
+          route.generation !== generation ||
+          client.queue.origin() !== queueOrigin ||
+          JSON.stringify(unwrap(move.destination())) !== JSON.stringify(destination)
+        )
+          return false
+        retry.directory = directory
+        const requestedID = args.takeNewSessionID()
+        const created = data.session.create({
+          id: retry.sessionID ?? requestedID,
+          location: directory ? { directory } : location,
+          agent: payload.agent,
+          model: { ...payload.model },
+        })
+        retry.sessionID = created.id
+        await created.request.catch((error) => {
+          if (requestedID) args.restoreNewSessionID(requestedID)
+          throw error
+        })
+        retry.created = true
+      }
+      if (disposed || route.generation !== generation || client.queue.origin() !== queueOrigin) return false
+      const target = retry.sessionID
+      if (!sessionID && terminalEnvironment.variables !== undefined)
+        await client.api.session.environment({ sessionID: target, variables: terminalEnvironment.variables })
+      if (disposed || route.generation !== generation || client.queue.origin() !== queueOrigin) return false
+      if (!(await client.queue.submit(target, { id: retry.id, payload, front: intent.front, delivery: "queue" })))
+        throw new Error(client.queue.data.errors[target] ?? "Queue admission failed")
+      history.append({ ...draft, mode })
+      if (payload.kind === "prompt" && context && captured) editor.markSelectionSent(editorSelectionKey(captured))
+      const same = matches() && JSON.stringify(unwrap(move.destination())) === JSON.stringify(destination)
+      if (same) consume()
+      if (queueRetry === retry) queueRetry = undefined
+      if (
+        !sessionID &&
+        !disposed &&
+        route.generation === generation &&
+        JSON.stringify(unwrap(move.destination())) === JSON.stringify(destination)
+      ) {
+        if (captured) editor.preserveSelectionFromNewSession()
+        if (!same && !input.isDestroyed) {
+          saveDraft(target, { prompt: structuredClone(unwrap(store.prompt)), cursor: input.cursorOffset })
+          resetComposer()
+        }
+        move.finishSubmit()
+        route.navigate({ type: "session", sessionID: target })
+      }
+      if (sessionID && same) move.finishSubmit()
+      return true
+    } catch (error) {
+      toast.show({ title: "Failed to queue", message: errorMessage(error), variant: "error" })
+      return false
+    }
   }
 
   function pasteText(text: string, virtualText: string) {
@@ -1982,7 +2170,7 @@ export function Prompt(props: PromptProps) {
                 }
               }}
               onSubmit={() => {
-                if (disabled()) return
+                if (disabled() || submitting) return
                 // IME: double-defer so the last composed character (e.g. Korean
                 // hangul) is flushed to plainText before we read it for submission.
                 setTimeout(() => setTimeout(() => submit(), 0), 0)
