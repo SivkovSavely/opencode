@@ -5,6 +5,7 @@ import { Model } from "@opencode/schema/model"
 import { TranscriptSearch } from "@opencode/schema/transcript-search"
 import { ProjectList } from "@opencode/schema/project-list"
 import { Worktree } from "@opencode/schema/worktree"
+import type { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
 import { Duration, Effect, Layer, Option, Predicate, Schema } from "effect"
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
@@ -49,6 +50,7 @@ export type MockFileContent =
   | undefined
 
 export interface MockServerConfig {
+  runtime?: (action: "status" | RuntimeLifecycle.Action) => RuntimeLifecycle.Status | Promise<RuntimeLifecycle.Status>
   queue?: (input: {
     action: "snapshot" | "submit" | "update" | "resume" | "flush"
     sessionID: string
@@ -683,6 +685,11 @@ function mockHandlers(
       new MockUnsupported({ message: `The mock server does not ${operation}; configure ${handler} for this scenario` }),
     )
 
+  const runtime = (action: "status" | RuntimeLifecycle.Action) =>
+    config.runtime
+      ? Effect.promise(async () => ({ data: await config.runtime?.(action) }))
+      : unsupported("control runtime lifecycle", "runtime")
+
   let explicitDirectories: string[] = []
   let explicitRevision = 0
   const queueMutation = (
@@ -717,6 +724,9 @@ function mockHandlers(
 
   return HttpApiBuilder.group(MockApi, "mock", (handlers) =>
     handlers
+      .handle("runtimeStatus", () => runtime("status"))
+      .handle("runtimeRestart", () => runtime("restart"))
+      .handle("runtimeShutdown", () => runtime("shutdown"))
       .handleRaw("queueSnapshot", (ctx) =>
         Effect.promise(async () => {
           const sessionID = new URL(ctx.request.url, "http://localhost").searchParams.get("sessionID") ?? ""

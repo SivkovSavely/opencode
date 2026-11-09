@@ -1,4 +1,4 @@
-import { Context, Duration, Effect, Exit, Layer, LayerMap, MutableHashMap, Option, Scope } from "effect"
+import { Cause, Context, Duration, Effect, Exit, Layer, LayerMap, MutableHashMap, Option, Scope } from "effect"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Instance } from "./instance.js"
 import { Location } from "./location.js"
@@ -23,8 +23,31 @@ export function buildLocationServiceMap(
           MutableHashMap.set(builds, ref, build)
           return Layer.fromBuild((memoMap, scope) =>
             Effect.suspend(() =>
-              Layer.buildWithMemoMap(Instance.layer(ref, { replacements: bindings }), memoMap, scope),
+              Effect.logDebug("location initialization started", {
+                directory: ref.directory,
+                workspaceID: ref.workspaceID,
+              }).pipe(
+                Effect.andThen(Layer.buildWithMemoMap(Instance.layer(ref, { replacements: bindings }), memoMap, scope)),
+                Effect.onExit((exit) =>
+                  Effect.logDebug("location initialization exited", {
+                    directory: ref.directory,
+                    workspaceID: ref.workspaceID,
+                    outcome: Exit.isSuccess(exit)
+                      ? "success"
+                      : Cause.hasInterruptsOnly(exit.cause)
+                        ? "interrupted"
+                        : "failure",
+                  }),
+                ),
+              ),
             ).pipe(
+              // RcMap automatically drops *any* interrupted exit. Preserve mixed
+              // failure evidence as a cached defect instead of treating it as abandonment.
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause) && !Cause.hasInterruptsOnly(cause)
+                  ? Effect.die(new Error("Location initialization failed with a mixed interruption cause", { cause }))
+                  : Effect.failCause(cause),
+              ),
               Effect.onExit((exit) => {
                 const finish = Effect.suspend(() => {
                   if (Exit.isSuccess(exit)) {
@@ -38,9 +61,11 @@ export function buildLocationServiceMap(
                   }
                   // An explicitly invalidated build must not evict its replacement.
                   if (Option.getOrUndefined(MutableHashMap.get(builds, ref)) !== build) return Effect.void
+                  // Only the initializer's pure interruption expires. A cancelled
+                  // borrower never owns this hook; ordinary and mixed failures stay cached.
+                  if (!Cause.hasInterruptsOnly(exit.cause)) return Effect.void
                   MutableHashMap.remove(builds, ref)
-                  // Evict once per failed build, before its result reaches borrowers.
-                  return Exit.isFailure(exit) ? inner.invalidate(ref) : Effect.void
+                  return inner.invalidate(ref)
                 })
                 // With no borrowers, invalidation closes the entry's scope and
                 // joins this lookup fiber. Let the owner finish that cleanup.

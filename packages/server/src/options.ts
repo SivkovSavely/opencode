@@ -18,6 +18,7 @@ export const ServerOptions = Schema.Struct({
   simulation: Schema.optional(Schema.Boolean),
   experimental: Schema.optional(
     Schema.Struct({
+      runtime: Schema.optional(Schema.Struct({ restartSupported: Schema.Boolean })),
       // Host-only authority. Never populated from a request, public config, or workspace metadata.
       workspaceTargets: Schema.optional(
         Schema.Array(

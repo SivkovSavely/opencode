@@ -560,6 +560,36 @@ export function make(
       ),
   )
 
+  const defer = Effect.fn("SessionQueue.defer")(
+    (
+      scope: Scope,
+      input: Fence & {
+        readonly id: string
+        readonly prepared: SessionQueuePrepared.Info
+      },
+    ) =>
+      transact(
+        Effect.gen(function* () {
+          yield* checkScope(scope)
+          const row = yield* lookup(scope, input.id)
+          if (row.state !== "claimed" || row.owner !== input.owner || row.intent !== input.intent)
+            return yield* new Error({ code: "conflict", message: "Queue reservation changed before deferral" })
+          yield* db
+            .update(SessionQueueEntryTable)
+            .set({
+              state: "pending",
+              owner: null,
+              intent: null,
+              prepared: Schema.encodeSync(SessionQueuePrepared.Info)(input.prepared),
+            })
+            .where(eq(SessionQueueEntryTable.id, row.id))
+            .run()
+            .pipe(Effect.orDie)
+          yield* bump(scope.sessionID)
+        }),
+      ),
+  )
+
   const abandon = Effect.fn("SessionQueue.abandon")((scope: Scope, input: Fence) =>
     transact(
       Effect.gen(function* () {
@@ -657,7 +687,7 @@ export function make(
       ),
   )
 
-  return { snapshot, submit, update, claim, deliver, abandon, block, read, stage, settle, completeEffect }
+  return { snapshot, submit, update, claim, deliver, defer, abandon, block, read, stage, settle, completeEffect }
 }
 
 export function validate(input: SessionQueue.Submit) {

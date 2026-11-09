@@ -19,6 +19,7 @@ import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
 import { databasePath } from "./database-path"
+import { ShutdownDeadline } from "./shutdown-deadline"
 
 export type Mode = "default" | "service" | "stdio"
 
@@ -107,6 +108,13 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           },
           hostname,
           port,
+          experimental: {
+            runtime: {
+              restartSupported:
+                options.mode === "default" &&
+                (process.env.OPENCODE_RUNTIME_RESTART === "1" || process.env.INVOCATION_ID !== undefined),
+            },
+          },
           cors: options.cors ?? config.cors,
           password,
           pty: { handoff },
@@ -187,6 +195,21 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         }),
       )
       if (server === undefined) return
+      const fork = Effect.runForkWith(yield* Effect.context<never>())
+      const requestShutdown = () => {
+        fork(server.runtime.requestRuntime("shutdown").pipe(Effect.ignore))
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          process.on("SIGTERM", requestShutdown)
+          process.on("SIGINT", requestShutdown)
+        }),
+        () =>
+          Effect.sync(() => {
+            process.off("SIGTERM", requestShutdown)
+            process.off("SIGINT", requestShutdown)
+          }),
+      )
       if (serviceOptions !== undefined && config.remote !== undefined && NetAddress.isInetAddress(server.address)) {
         const bound = NetAddress.formatIp(server.address.address)
         // A wildcard bind also listens on loopback, which is all the tunnel needs to reach.
@@ -207,11 +230,29 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       const url = HttpServer.formatAddress(server.address)
       console.log(options.mode === "stdio" ? JSON.stringify({ url }) : `server listening on ${url}`)
       if (foreground && !environmentPassword) console.log(`server password ${password}`)
-      return yield* options.mode === "service"
-        ? server.shutdown
-        : options.mode === "stdio"
-          ? waitForStdinClose()
-          : Effect.never
+      yield* ShutdownDeadline.cooperativeDrain
+      // runMain's signal interrupts remain pending while the listener owner waits
+      // for safe checkpoints. In particular, never interrupt a held provider/tool.
+      yield* Effect.raceFirst(
+        server.runtime.awaitRuntimeStop,
+        (options.mode === "service"
+          ? server.shutdown
+          : options.mode === "stdio"
+            ? waitForStdinClose()
+            : Effect.never
+        ).pipe(
+          Effect.andThen(server.runtime.requestRuntime("shutdown")),
+          Effect.andThen(server.runtime.awaitRuntimeStop),
+        ),
+      ).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const runtime = yield* server.runtime.runtimeStatus
+            if (runtime.action === "restart" && runtime.restartSupported) process.exitCode = 75
+          }),
+        ),
+        Effect.uninterruptible,
+      )
     }).pipe(Effect.annotateLogs({ role: "server" })),
   )
 })

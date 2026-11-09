@@ -119,6 +119,8 @@ export const make = Effect.gen(function* () {
     const providerStream = Stream.unwrap(
       (input.execution?.guard ?? Effect.void).pipe(
         Effect.orDie,
+        // Preparation and immediate continuations can outlive the outer drain checkpoint.
+        Effect.andThen(input.execution?.checkpoint ?? Effect.void),
         Effect.map(() => llm.stream(input.prepared.request, input.prepared.options)),
       ),
     ).pipe(

@@ -87,6 +87,8 @@ const layer = Layer.effect(
       }
       yield* plugins.awaitActivation
       const guard = input.execution?.guard.pipe(Effect.orDie) ?? Effect.void
+      // Recheck after inbox/aggregate/SQL waits; interruption rolls control delivery back.
+      const controlGuard = guard.pipe(Effect.andThen(input.execution?.checkpoint ?? Effect.void))
       const repair = settleStaleCompactions(sessionID, guard).pipe(
         Effect.andThen(settleStaleToolCalls(sessionID, guard)),
       )
@@ -97,6 +99,7 @@ const layer = Layer.effect(
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             while (true) {
+              yield* input.execution?.checkpoint ?? Effect.void
               yield* input.execution?.guard ?? Effect.void
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
@@ -118,17 +121,21 @@ const layer = Layer.effect(
                   )
                   if (next?.type === "compaction")
                     yield* bus.publishAll([
-                      [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }, { commit: () => guard }],
+                      [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }, { commit: () => controlGuard }],
                       [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: next.id }],
                     ])
                   if (next?.type === "move")
                     yield* restore(
                       Effect.gen(function* () {
-                        yield* modelTransport.close(sessionID)
                         yield* bus.publishAll([
-                          [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }, { commit: () => guard }],
+                          [
+                            SessionEvent.InboxDelivered,
+                            { sessionID, inboxID: next.id },
+                            { commit: () => controlGuard },
+                          ],
                           [SessionEvent.Moved, { sessionID, ...next.payload }],
                         ])
+                        yield* modelTransport.close(sessionID)
                       }),
                     )
                   return next
@@ -192,7 +199,7 @@ const layer = Layer.effect(
                 ? { delivered: false, prompt: false }
                 : yield* restore(
                     queue
-                      .boundary(sessionID, awaitingStep || continuing || pending ? "steer" : promotable)
+                      .boundary(sessionID, awaitingStep || continuing || pending ? "steer" : promotable, controlGuard)
                       .pipe(Effect.mapError(queueError)),
                   )
               if (delivered.delivered && !delivered.prompt) {
@@ -203,7 +210,9 @@ const layer = Layer.effect(
                 // Deliver one queued input, then any attached steers, before exactly one
                 // native logical step. Never pull a second queued input across that step.
                 while (true) {
-                  const steer = yield* restore(queue.boundary(sessionID, "steer").pipe(Effect.mapError(queueError)))
+                  const steer = yield* restore(
+                    queue.boundary(sessionID, "steer", controlGuard).pipe(Effect.mapError(queueError)),
+                  )
                   if (!steer.delivered) break
                 }
                 force = true
@@ -267,6 +276,7 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
+        yield* input.execution?.checkpoint ?? Effect.void
         yield* input.execution?.guard ?? Effect.void
         continuing = yield* runStep(next.context, step, input.execution)
         awaitingStep = false
@@ -306,6 +316,10 @@ const layer = Layer.effect(
       execution?: Execution,
     ) {
       const sessionID = first.session.id
+      const admit = (execution?.guard ?? Effect.void).pipe(
+        Effect.orDie,
+        Effect.andThen(execution?.checkpoint ?? Effect.void),
+      )
       let assistantMessageID = SessionMessage.ID.create()
       const retry = yield* SessionRunnerRetry.make(bus, sessionID, execution)
       let initial: SessionContext.Loaded | undefined = first
@@ -316,13 +330,13 @@ const layer = Layer.effect(
         const loaded = initial ?? (yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load)))
         initial = undefined
         const estimate = SessionCompaction.estimatePrompt(loaded)
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate })
+        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate }, admit)
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
           assistantMessageID = SessionMessage.ID.create()
           continue
         }
-        yield* compaction.precompute(Effect.succeed(loaded), estimate)
+        yield* compaction.precompute(Effect.succeed(loaded), estimate, execution?.checkpoint)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
@@ -392,7 +406,7 @@ const layer = Layer.effect(
           recoverOverflow: Effect.suspend(() =>
             recoverOverflow
               ? compaction
-                  .compact({ reason: "overflow", context: loaded, estimate })
+                  .compact({ reason: "overflow", context: loaded, estimate }, admit)
                   .pipe(Effect.map((result) => result.status === "completed"))
               : Effect.succeed(false),
           ),
@@ -439,6 +453,8 @@ const layer = Layer.effect(
             if (!outcome.needsContinuation)
               yield* compaction.precompute(
                 store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
+                undefined,
+                execution?.checkpoint,
               )
             return outcome.needsContinuation
           }),

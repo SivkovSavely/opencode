@@ -3,6 +3,7 @@ export * as ServerProcess from "./process"
 import { NodeHttpServer } from "@effect/platform-node"
 import { Bus } from "@opencode/core/bus"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { Schedule } from "@opencode/core/schedule"
 import { InstallationEvent } from "@opencode/schema/installation-event"
 import { hasPtyConnectTicketURL } from "@opencode/protocol/groups/pty"
@@ -78,12 +79,20 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       errorResponseLogger,
     )
     .pipe(Effect.provide(NodeHttpServer.layerHttpServices), withoutParentSpan)
+  let publicationCleanup = Effect.void
+  const closeListener = yield* Effect.cached(
+    Scope.close(bound.scope, Exit.void).pipe(Effect.andThen(Effect.suspend(() => publicationCleanup))),
+  )
+  yield* Effect.addFinalizer(() => closeListener)
   if (lifecycle)
     yield* lifecycle.onListen(bound.http.address, shutdown.open.pipe(Effect.asVoid)).pipe(
-      Effect.flatMap((cleanup) =>
-        Effect.addFinalizer(() => Scope.close(bound.scope, Exit.void).pipe(Effect.andThen(cleanup))),
+      Effect.tap((cleanup) =>
+        Effect.sync(() => {
+          publicationCleanup = cleanup
+        }),
       ),
       Effect.uninterruptible,
+      Effect.onExit((exit) => (Exit.isFailure(exit) ? closeListener : Effect.void)),
     )
 
   const parentScope = yield* Scope.Scope
@@ -106,7 +115,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
-    if (lifecycle) {
+    if (lifecycle || options.experimental?.runtime) {
       yield* installRestartContinuity(Context.get(context, SessionRestart.Service)).pipe(
         Effect.provideService(Scope.Scope, applicationScope),
       )
@@ -116,16 +125,18 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     yield* Ref.set(application, Option.some(Context.get(context, HttpRouter.HttpRouter).asHttpEffect()))
     yield* status.ready
     const bus = Context.get(context, Bus.Service)
+    const execution = Context.get(context, SessionExecution.Service)
+    if (options.experimental?.runtime) yield* execution.configureRuntime(options.experimental.runtime.restartSupported)
     return {
       address: bound.http.address,
       shutdown: shutdown.await,
+      runtime: execution,
       updateAvailable: (version: string) =>
         bus.publish(InstallationEvent.UpdateAvailable, { version }).pipe(Effect.asVoid),
       updated: (version: string) => bus.publish(InstallationEvent.Updated, { version }).pipe(Effect.asVoid),
     }
   }).pipe(
     Effect.catchCause((cause) => {
-      if (!lifecycle || Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
       return status.fail.pipe(
         Effect.andThen(
           Scope.close(applicationScope, Exit.failCause(cause)).pipe(
@@ -134,8 +145,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
             ),
           ),
         ),
-        Effect.andThen(Effect.logError("background service boot failed", { cause })),
-        Effect.andThen(Effect.never),
+        Effect.andThen(closeListener),
+        Effect.andThen(Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError("server boot failed", { cause })),
+        Effect.andThen(Effect.failCause(cause)),
       )
     }),
   )

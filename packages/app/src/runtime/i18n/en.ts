@@ -1,6 +1,25 @@
 import { DESKTOP_NATIVE_ENGLISH } from "./desktop-native"
 
 export const dict = {
+  "runtime.restart": "Restart server when safe",
+  "runtime.shutdown": "Shut down server when safe",
+  "runtime.explain.restart":
+    "This affects the named server, not just this session. Current work finishes at a safe checkpoint and remaining intent parks. A configured supervisor must launch the replacement; the client may need to reconnect.",
+  "runtime.explain.shutdown":
+    "This affects the named server, not just this session. Current work finishes at a safe checkpoint and remaining intent parks. The server then shuts down. Closing this app is a separate action.",
+  "runtime.state.loading": "Checking this server's lifecycle capability...",
+  "runtime.state.ready":
+    "Ready for confirmation. Held tools, questions or provider streams may delay safe shutdown indefinitely.",
+  "runtime.state.unavailable": "This server does not support the requested lifecycle action.",
+  "runtime.state.pending": "Sending request. Waiting for acknowledgment; do not submit again.",
+  "runtime.state.failed": "Could not read runtime status. No lifecycle request was sent.",
+  "runtime.state.rejected": "The server rejected the request. No lifecycle action was accepted by this request.",
+  "runtime.state.uncertain":
+    "The acknowledgment is missing or invalid. The server may already be draining. Check its status before trying again.",
+  "runtime.accepted.restart":
+    "Effective action: restart. The server is waiting for safe checkpoints; restart and reconnection are not yet complete.",
+  "runtime.accepted.shutdown":
+    "Effective action: shutdown. The first accepted action is unchanged. The server is waiting for safe checkpoints; shutdown is not yet complete.",
   "queue.title": "Manage queue",
   "queue.confirmAction": "Confirm",
   "queue.retry": "Retry",

@@ -74,7 +74,8 @@ export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID, execution?
           error: input.error,
         })
         const remaining = Math.max(0, scheduled + input.decision.delay - (yield* Clock.currentTimeMillis))
-        yield* Effect.sleep(Duration.millis(remaining))
+        yield* execution?.wait ? execution.wait(remaining) : Effect.sleep(Duration.millis(remaining))
+        yield* execution?.checkpoint ?? Effect.void
         yield* execution?.guard ?? Effect.void
         yield* execution?.retry(null) ?? Effect.void
       })

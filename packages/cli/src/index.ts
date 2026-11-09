@@ -2,7 +2,7 @@
 
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
 import { Cause, Effect } from "effect"
-import { getErrorReported } from "effect/Runtime"
+import { defaultTeardown, getErrorReported } from "effect/Runtime"
 import { Commands } from "./commands/commands"
 import { Runtime } from "./framework/runtime"
 import { Observability } from "@opencode/util/observability"
@@ -170,5 +170,11 @@ Effect.gen(function* () {
       process.stderr.write(Cause.pretty(cause) + "\n")
     }),
   ),
-  NodeRuntime.runMain({ disableErrorReporting: true }),
+  NodeRuntime.runMain({
+    disableErrorReporting: true,
+    // A later signal must not replace an effective safe restart after its drain.
+    // Preserve normal signal and real failure codes for every other CLI path.
+    teardown: (exit, onExit) =>
+      defaultTeardown(exit, (code) => onExit(code === 130 && process.exitCode === 75 ? 75 : code)),
+  }),
 )
