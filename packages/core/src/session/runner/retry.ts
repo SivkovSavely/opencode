@@ -11,6 +11,7 @@ import type { PluginHooks } from "../../plugin/hooks.js"
 import { SessionEvent } from "../event.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
+import type { SessionRunner } from "./index.js"
 
 export { isRetryable }
 
@@ -54,7 +55,7 @@ export const policy = (sessionID: SessionSchema.ID) =>
       })
   })
 
-export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID) =>
+export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID, execution?: SessionRunner.Execution) =>
   Effect.gen(function* () {
     const decide = yield* policy(sessionID)
     const wait = (input: {
@@ -63,16 +64,21 @@ export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID) =>
       readonly error: SessionError.Error
     }) =>
       Effect.gen(function* () {
-        const scheduled = yield* Clock.currentTimeMillis
-        yield* bus.publish(SessionEvent.RetryScheduled, {
-          sessionID,
-          assistantMessageID: input.assistantMessageID,
-          attempt: input.decision.attempt,
-          at: scheduled + input.decision.delay,
-          error: input.error,
-        })
-        const remaining = Math.max(0, scheduled + input.decision.delay - (yield* Clock.currentTimeMillis))
+        const at = (yield* Clock.currentTimeMillis) + input.decision.delay
+        yield* bus.publish(
+          SessionEvent.RetryScheduled,
+          {
+            sessionID,
+            assistantMessageID: input.assistantMessageID,
+            attempt: input.decision.attempt,
+            at,
+            error: input.error,
+          },
+          { commit: () => execution?.retry(at) ?? Effect.void },
+        )
+        const remaining = Math.max(0, at - (yield* Clock.currentTimeMillis))
         yield* Effect.sleep(Duration.millis(remaining))
+        yield* execution?.retry(null) ?? Effect.void
       })
     return { decide, wait }
   })

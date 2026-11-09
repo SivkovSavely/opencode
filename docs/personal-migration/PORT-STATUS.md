@@ -1,6 +1,14 @@
 # Personal V1 to V2 port status
 
-## Current continuation - all remaining features, 2026-11-08
+## Current continuation - finish F009 and hand off, 2026-11-09
+
+The latest owner instruction bounds this session to **finish F009, validate and locally commit it, create a persistent handoff, then STOP for a fresh session in the same project/working directory**. Do not start F010 or another feature here. The earlier all-feature continuation remains the future migration plan, not permission to ignore this stop boundary. F008 is committed as `2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9`, with separate F008/F006 trailers and 25 paths. F009/B20 is verified for its supported required baseline after regression testing and parent integration of all reported corrections. **All three independent review passes are EXHAUSTED; NO fourth review. Final corrections are NOT independently re-reviewed; no clean final review is claimed.** All 71 intended cached paths and generated artifacts have been reviewed. The final post-cleanup canonical root check passed 35 tasks with 2,103 unsuppressed warnings and zero errors. Only the local commit, genuinely persistent handoff outside `/tmp`, and owner-required STOP remain. The commit is prepared; its exact SHA belongs in the final handoff or next ledger update, without amendment. Historical full-Core and other diagnostic failures remain not green.
+
+Persistent fresh-session handoff location, to be finalized after the local commit:
+`/home/savochek/.local/state/opencode-migration/handoffs/f009-20261109T090513Z.Exrb8TAf`.
+The stable pointer is `/home/savochek/.local/state/opencode-migration/LATEST-HANDOFF.txt`.
+
+### Historical all-feature continuation - 2026-11-08
 
 The latest owner instruction resumes **all remaining features autonomously**. It supersedes the historical F021-then-stop and temporary restart/reboot pauses below without deleting their evidence. F001-F008/F017/F021 are accepted for their supported baselines; F006 is committed as `4b3905b178388e63b9d1bd9ef3a3d61f7ec961af` and F007 as `185d18a3cf6620b8bd3aa8344daafe73fd4b4279`. Earlier review budgets remain closed. All three independent F007 and F008 passes are exhausted; their final corrections were regression-tested and parent-accepted, NOT independently re-reviewed. No fourth or clean final review is claimed. B19/F008 is verified for its supported required baseline after native Entry acknowledgement and binary ID ordering corrections. Parent post-correction canonical validation passed all 35 tasks with 2,103 unsuppressed warnings and zero errors; all intended cached paths are reviewed and the local commit is prepared. F027 remains permanently retired; no model leases, provider restrictions or managed ownership accounting are authorized. The F037-F039 documentation gap, 13 historical App E2E errors, blocked entry benchmark and draft module-cache repeat diagnostics remain **not green**.
 
@@ -76,8 +84,8 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F005 | verified       | B11     | Native message/grouped-tool clocks and raw-detail integration complete; locale, reload and ownership evidence below.                   |
 | F006 | verified       | B17 | Native durable operation runtime/API/import/history/event/plugin baseline accepted; three-pass and evidence limits below. |
 | F007 | verified | B18 | Native Web queue admission, ownership, manager and legacy import accepted; three-pass review and diagnostic limits recorded below. |
-| F008 | verified | B19 | Full-screen queue, native receipt acknowledgement and immutable ordering accepted; three reviews exhausted, local commit prepared. |
-| F009 | source-only    | -       | Native recovery claims are not fenced external-effect ownership or uncertain-tool/child recovery parity.                              |
+| F008 | verified | B19 | Full-screen queue, native receipt acknowledgement and immutable ordering accepted; committed as 2cbd8a8d; three reviews exhausted. |
+| F009 | verified | B20 | Supported baseline parent-accepted; final corrections tested, NOT independently re-reviewed. All 3 passes exhausted. Local commit and persistent handoff prepared. |
 | F010 | source-only    | -       | Server-wide drain/admission/listener lifecycle and initializer interruption need isolated process tests.                              |
 | F011 | source-only    | -       | Native bounded retry differs from repeated typed-429 policy; parser/deadline/recovery tests needed.                                   |
 | F012 | source-only    | -       | Attempt/deadline-bound one-shot manual wake and UI races depend on F009-F011.                                                         |
@@ -2622,3 +2630,674 @@ above; only documentary acceptance and this staged-review record were updated.
 The local commit carries separate F008 and F006 trailers for the full-screen
 feature and its native immutable-ordering correction. The exact SHA is recorded
 in the next ledger update without amendment.
+
+## B20 - F009 Recovery, Verified Supported Baseline - 2026-11-09
+
+Current status: implementation, lock-order, all six PASS1/two PASS2 fixes and both FINAL ROOT PASS3 corrections are present, tested and parent-accepted for the supported required baseline. All THREE independent review passes are EXHAUSTED; no fourth review. Final corrections are NOT independently re-reviewed, and no clean final verdict is claimed. The post-correction parent canonical check passed; its exact result is recorded below. Earlier canonical/phase records are historical checkpoints, not current acceptance or unimplemented-work claims. Local commit is prepared, with its exact SHA to be recorded in the final persistent handoff or following ledger update without amendment. Parent then STOPs without F010.
+
+The owner split the same uncommitted F009 feature into implementation phases.
+The first integrated ownership/startup/transcript/provider-attempt phase is
+**implemented-unverified pending parent canonical validation and bounded review**.
+At that first-phase checkpoint, full F009 remained **in progress**, not accepted or complete. No F010 lifecycle
+controls, F011 retry classifier, F012 RetryNow or managed-provider restrictions
+were started. F027 remains permanently retired.
+
+Fresh runtime verification used `/home/savochek/ExternalProjects/opencode-v2.2.5`,
+common Git directory `/home/savochek/ExternalProjects/opencode/.git`, branch
+`personal-v2.2.5`, initially clean index/worktree and previous F008 HEAD
+`2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9`. Read-only commit inspection confirms
+`feat(tui): add durable queue management and captured admission`, separate
+`Behavior-Spec: F008` and `Behavior-Spec: F006` trailers and 25 committed paths.
+This records the prior commit without amending B19's historical ledger. HEAD is
+unchanged; nothing was staged or committed by the implementation worker.
+
+The native process-global coordinator and Location-scoped runner now use durable
+execution identity, database lineage, process identity, placement and monotonic
+fences. Automatic active takeover requires positive comparable Linux owner-death
+evidence; live, unknown, foreign and timestamp-only legacy claims defer. Parked
+handoff is distinct. Protected release, cancellation, retry, progress and provider
+publication cannot overwrite a successor. Cancellation invalidates intent before
+joining cleanup and does not release its live fence early. Shutdown parks intent.
+
+Startup admissions wait for same-session safe repair, not the entire recovered
+provider response. Failure/interruption releases gates. Safe repair has two workers,
+a separate durable three-failure budget and caller-clock 250/500 ms deadlines;
+provider retry deadlines preserve remaining time outside those workers. Crash
+takeover has its own durable budget of three, reset by recorded progress. Recovery
+continues persisted history without a fabricated ordinary Continue message and
+does not automatically consume native or F006 queue backlog. Unresolved tools
+become explicit uncertain errors retaining original IDs/input/start/raw fragments,
+partial output and file metadata. A pending evidence sidecar preserves otherwise
+ephemeral progress. Provider-attempt closure/fence guards retain early callbacks
+and prevent late callbacks from touching a reused call in another attempt.
+
+All heavy commands ran serially through private `env -i` HOME/XDG/TMP/test-home
+fixtures, empty config, disabled model fetching/project config/telemetry and
+compiler concurrency three. Final adjacent Core selection: **1,124 pass, 11 skip,
+0 fail, 4,936 assertions across 62 files**; owning selection previously passed
+321 cases across five files. The Server session-diff keeper passes (one case,
+six assertions). The final focused recovery repeat passes 520 tests with 2,600
+assertions over ten randomized runs, including dedicated A61-A64 publisher probes.
+Core Bun and official TSC, Server Bun and official TSC, and native
+database generation consistency checks pass. Logs and the exact command sequence
+are in `/tmp/opencode/f009-work`; the final report identifies earlier failures and
+fixture mistakes rather than relabeling them green. Root `bun run check`, independent
+review, UI/e2e and full-Core certification are **NOT RUN** by this worker. No public
+Protocol/HttpApi changed; Client and CLI API generation is not applicable here.
+
+Disposable subprocess/SQLite tests observe live-owner refusal, replacement after
+positive death, two competing recoverers, stale fences, parked handoff and budget
+exhaustion. TestClock/barrier tests cover repair failure, retained deadlines,
+startup gates, cancellation-before-cleanup and worker availability. Native runner
+TestLLM evidence verifies one recovery provider request and zero redispatches of
+the uncertain tool. The complete production Execution + runner + TestLLM graph
+has not yet been certified as one replacement-process integration test; component
+graphs and adjacent owning suites are evidence, not that stronger assertion.
+
+Remaining F009 work includes foreground dependency ordering/cycles and exact
+current child-prompt/prepared-subtask linkage, targeted transactional parent
+settlement, durable background claims/notifications and lost acknowledgements,
+explicit warned unknown/quarantined-owner intervention, and synthetic migration
+classification with preserved identities/budgets/deadlines and fail-closed F034
+history handling. A65-A68 and child/notification acceptance are not implemented by
+this phase. No unknown-owner automatic takeover or exactly-once external-effect
+guarantee is claimed. Same-runtime disposal auto-resumption remains unverified.
+The full 68-case/20-contract/11-diagnostic phase matrix is in
+`/tmp/opencode/f009-work/IMPLEMENTATION-REPORT.md`. Existing 13 App E2E errors,
+blocked entry benchmark and media/module-cache repeat diagnostics remain not green.
+
+### B20 Phase Two - Child And Notification Integration
+
+The same exclusive writer continued the same uncommitted F009 feature, preserving
+all 32 phase-one paths. **Ownership plus child/dependency/notification phases are
+implemented-unverified pending parent canonical validation and bounded review.**
+This continuation supersedes the phase-one remaining-child-work statements above,
+not their historical evidence. Full F009 remains in progress; no completed-feature
+acceptance, commit, root canonical check or independent review is claimed.
+
+Durable linkage now binds exact parent Session/message/call/execution/provider
+attempt to the existing child/current prompt, placement, agent/model, original
+input and prepared native payload before dispatch. Native recovery orders foreground
+grandchild, child and parent before acquiring safe-repair workers, detects cycles,
+defers live/unknown children and quarantines failed dependencies. It reconstructs
+only saved prepared admissions without rerunning argument hooks or inventing a
+child, and never uses a previous child answer for an unverified current prompt.
+Targeted indexed result reads and immediate transactional parent settlement retain
+input/start/partial files, reject mismatched or cancelled parents and avoid repeat
+terminal writes. Stop records descendant cancellation barriers before joined cleanup;
+ordinary scope disposal parks the native graph instead.
+
+Background mode and pending/claimed/delivered notification state are separate from
+execution. Claims require exact current child/call/prompt and CAS owner identity.
+Stable native synthetic admission and delivery-state commit are atomic, failed or
+interrupted claims return pending, and caller-clock local retries wait one/five
+seconds with at most three attempts. Parent preparation/idle/completed-owner checks
+prevent notice takeover; notification execution consumes only its own inbox item,
+not native/F006 backlog. Job identity includes the current child prompt. A failed
+Job row is not proof that a still-pending child has completed. Native synthetic text
+is embedded atomically in one message, so there is no separately missing V1 summary
+part row; deterministic notice replay is the native equivalent, not a new part table.
+
+Final phase-two Core adjacent selection: **1,149 pass, 11 existing skip, 0 fail,
+5,099 assertions across 63 files** (`phase2-adjacent-final-2.log`). Five owning
+suites repeated ten times with randomized seed9009: **890 pass, 0 fail, 4,820
+assertions** (`phase2-repeat-final.log`). Core Bun checks1,919 files and Server
+Bun checks1,518 files; both official compiler checks pass. Native migration check,
+focused changed-file lint (41 files, zero warnings/errors) and Server session-diff
+(one pass/six assertions) pass. Commands remain serial isolated `env -i` fixtures.
+The genuine historical-answer, reused-call lookup and failed-Job status red/green
+logs remain in `/tmp/opencode/f009-work`, alongside corrected fixture/compiler
+failures; no known failure is relabeled as green.
+
+The full production Execution/coordinator/Location runner/TestLLM graph is now
+tested: three-level dependencies settle in order; disposal during one in-flight
+leaf provider call joins cleanup/closes SQLite; replacement reopens the same file,
+observes all owners parked and makes three recovery calls without tool replay or
+backlog consumption. Phase-one actual owned-process death/reopen/racing recoverers
+remain separate. Native background Job lost-ack replay asserts one notification and
+two total actual provider calls (child plus parent); component retry/ack tests report
+their admission counts separately. No external exactly-once guarantee is claimed.
+
+Remaining final F009 work: warned intentional unknown/quarantined-owner recovery,
+synthetic migration classification preserving IDs/budgets/deadlines with fail-closed
+F034 history handling, and explicitly bounded NOT RUN combined cases in the complete
+68-AC/20-contract/11-diagnostic report. Literal V1 missing-summary-part storage, UI
+history reload, exhaustive interpolating command hook crash windows, OS-killed
+combined provider/notification graphs, permanent retirement and managed authority
+are not certified by these tests. F010-F012 were not begun; F027 stays retired.
+Previous F008 HEAD remains `2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9`, index empty,
+all work unstaged. No real provider/account/service/database, V1 checkout write,
+delegation, reviewer or Git write occurred. Existing unrelated diagnostics stay not green.
+
+### B20 Final Implementation - Warned Recovery And Legacy Provenance
+
+The same exclusive writer completed the final supported F009 implementation phase,
+preserving the earlier uncommitted phases and their evidence. Status is
+**implemented-unverified pending parent canonical validation and INITIAL ROOT PASS1
+(0 of 3)**, not accepted, reviewed, committed or production migration sign-off.
+Earlier phase remaining-work statements are historical and superseded here.
+Checkout remains `/home/savochek/ExternalProjects/opencode-v2.2.5`, common Git
+`/home/savochek/ExternalProjects/opencode/.git`, branch `personal-v2.2.5`, HEAD
+`2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9`, index empty. The prior F008 subject,
+separate F008/F006 trailers, 25 paths and clean initial state remain recorded above.
+The final intended manifest has 68 unstaged paths; all canonical paths stay inside
+the active checkout and all 68 source hashes verify. No parent changes were reverted.
+
+Authenticated experimental recovery status and intentional continuation live at
+`/api/experimental/recovery` and `/api/experimental/recovery/continue`, identifiers
+`experimental.recovery.status` and `experimental.recovery.continue`. The generated
+Client and native CLI catalog expose both operations. Continuation binds exact
+Session/project/directory/workspace, execution identity, local lineage, state and
+fence; requires explicit uncertainty acknowledgment and a nonblank operator reason;
+records the previous owner/fence and decision; and enters the existing coordinator.
+It never steals a positively live owner, resets quarantine budgets or lets an
+internal notice override cancellation/archived ancestry. The existing conversation
+continues with no fabricated ordinary Continue prompt or automatic backlog drain.
+HTTP 401/400/403/404/409 failures leave state unchanged. Valid continuation is
+observed through the full native fake-provider child/parent graph, separately from
+the authenticated HTTP rejection fixture; no external exactly-once claim is made.
+
+The migration boundary inspects actual immutable V1 `runtime_execution`,
+`runtime_retirement` and `runtime_retirement_member` layouts. Available local rows
+and read-only external source rows are retained as lossless classified provenance,
+including completed/cancelled/parked/active-known/active-unknown/retry/quarantine,
+foreground/background and retirement records. Every original column, identity,
+relationship, fence, counter, deadline and notification/summary identity is retained;
+TEXT is preserved using hexadecimal SQL literals, including NUL/invalid UTF-8 bytes,
+and BLOB/large integer values are not rounded. The literals are data, never executed.
+Repeat capture is idempotent, source file bytes and newer native choices survive,
+and ambiguous imported execution remains explicitly reconciliation-required rather
+than becoming runnable inbox work. Status exposes safe reconciliation summaries.
+Unsupported encoded V1 event history remains refused under F034; no production
+cutover, guessed durable-event projection or managed workflow authority was added.
+
+Full-Core testing reached and corrected two remaining integration gaps: direct
+command-subtask launches now record a durable marker and prepared current prompt
+before Job dispatch, and moved children bind separately saved parent/child placement
+and project identity. Seven command/lifetime tests pass, including exact cancelled
+Job notification after child cleanup. Native generation produced all database
+artifacts. Protocol OpenAPI generation, Client generation and CLI catalog generation
+ran in that order; consistency/hash checks pass. Generated files were not hand-edited.
+
+All validation remained serial private `env -i`, with every home/XDG/temp/test-home
+isolated, empty config and project/model fetching/telemetry disabled. Exact commands,
+full 20-contract/68-AC/11-diagnostic decisions, manifests, hashes and cleanup are in
+`/tmp/opencode/f009-work/`.
+
+| Result | Final Evidence |
+| --- | --- |
+| PASS | Core adjacent owning selection: `final-adjacent-2.log`, 1,219 pass, 11 existing skip, 0 fail, 5,615 assertions, 66 files. |
+| PASS | Eight owning suites, randomized seed9009 and ten repetitions: `final-repeat.log`, 1,590 pass, 0 fail, 9,980 assertions. |
+| PASS | Full Server: `final-server-tests-2.log`, 120 pass, 1 skip, 0 fail, 6,481 assertions, 44 files. |
+| PASS | Full Schema: 111 pass/328 assertions; Protocol: 10 pass/17 assertions; Client: 297 pass/1,231 assertions; CLI API: 30 pass/192 assertions. Logs `final-{schema,protocol}-tests.log`, `final-client-tests-2.log`, `final-cli-tests.log`. |
+| PASS | Bun and official TypeScript separately for Schema/Core/Protocol/Server/Client/CLI; final Core 1,928 files, Server 1,529, CLI 2,110. Native migration/OpenAPI consistency, Client byte-stable regeneration and CLI 183-operation catalog check pass. Focused lint: 48 files, zero warnings/errors. |
+| NOT GREEN | Full Core final run `final-core-full-3.log`: 7,374 pass, 32 skip, 12 fail, 97,830 assertions, 316 files. Eleven GitLab OAuth tests cannot bind fixed port 8080; the organization external-plugin reload test reports `pending`. Its isolated diagnostic passes (`final-supervisor-diagnostic.log`, one pass/four assertions), but the full-suite failure is not relabeled green. Prior full run had only the eleven port failures. No unrelated service was stopped or port policy changed. |
+
+Genuine pre-fix route, legacy-row omission, NUL-loss, historical-child-answer,
+cancelled-cleanup and provider-attempt corruption logs remain; fixture/compiler
+failures are distinguished in the report. Client's API-surface expectation was
+updated after its real generated `recovery` group caused the old assertion to fail.
+Earlier command/lifetime timeouts from the first full-Core run are corrected, not
+suppressed or skipped. No root canonical command or independent reviewer was run.
+
+Finite NOT RUN diagnostics remain OS reboot/PID reuse, Windows, real providers,
+UI/export recovery round trips, OS-killed combined notification-ACK/provider graph,
+and every interpolating-hook crash permutation. Full native SQLite scoped disposal/
+reopen/provider ordering and separate actual owned-process death races are tested;
+these are not blanket platform certification. Managed retirement/cleanup authority
+is outside this feature; retained legacy retirement evidence fails closed. F010-F012
+were not begun, F027 remains permanently retired, and F024-F031 authority remains
+for later fake-only work. Existing 13 App E2E diagnostics, blocked entry benchmark
+and persistence/media-cache repeat diagnostics remain NOT GREEN and unchanged.
+All owned fixtures are awaited/closed; no intentional listener or background test
+process remains. No staging, commit, push, branch/history operation, V1 checkout write,
+live credential/provider/database/service action, delegation or review occurred.
+
+### B20 Final Lock-Order Correction And Fresh-Session Handoff
+
+Latest owner instruction is **finish F009, persist handoff, STOP for a fresh session**.
+The writer handed off **implemented-unverified**, pending fresh parent validation;
+the parent has since completed the post-correction canonical check recorded below.
+**INITIAL ROOT PASS1 (0 of 3 used)** remains pending. No independent review has been invoked.
+All 68 intended unstaged paths are preserved, index empty, checkout/common Git/branch
+and HEAD unchanged from the final implementation record above. No F010 or other
+feature was started.
+
+Parent reported a confirmed native SQL-to-Bus inversion in foreground child settlement
+and background notification admission. Both defects were reproduced BEFORE correction
+using the real Bus aggregate lock, native Session.synthetic and SQLite graph: two
+bounded Deferred/barrier tests fail because unrelated SQL cannot progress. The fix
+restores native **aggregate-before-SQL** order, not another mutex or execution path.
+Settlement snapshots only reads, releases SQL, then uses real Bus publication with
+atomic commit revalidation of parent ownership/cancellation, aggregate sequence,
+current child/prompt result and retained progress. Changed facts roll back projection,
+sequence and evidence deletion together. Terminal replay remains write-free and two
+concurrent settlers publish once; original input/start/files remain attributable.
+
+Notification delivery passes a SQL-only guarded receipt through the internal
+Session.synthetic/SessionInbox.admit native publication commit rather than calling
+generic admission under an outer SQL transaction. Claim identity/state, parent
+eligibility, durable admission and delivered receipt are atomic. Pending/consumed
+first-admission replay commits the receipt without another Bus acquisition or changed
+payload. Cancellation after precheck rolls back admission and receipt together.
+Only the expected private stale-fact sentinel is handled; other defects propagate.
+The same concrete inversion was checked in the other new F009 transaction paths;
+remaining explicit transactions are SQL-only. F006's earlier lock-order fix remains.
+No public wire or database schema changed in this correction; no generated file was
+hand-edited. Five existing Core paths changed, without expanding the 68-path manifest.
+
+All fresh checks below are serial private env-i, complete isolated homes/XDG/temp,
+empty config and disabled project/model fetching/telemetry, as documented above.
+Logs are under `/tmp/opencode/f009-work/`.
+
+| Result | Post-Correction Evidence |
+| --- | --- |
+| RED then GREEN | `lock-order-red.log`: 0 pass/2 expected failures before source correction. Expanded native child keeper `lock-order-green-2.log`: 25 pass/0 fail/175 assertions. |
+| PASS | `lock-order-adjacent.log`: 1,229 pass/11 existing skip/0 fail, 5,673 assertions, 1,240 tests/66 files, 35.08 s. Native Session/Execution/child/queue/Job/Task/command/shell/Bus/database/migration coverage. |
+| PASS | `lock-order-repeat.log`: six owning suites, ten randomized repetitions, seed9009, 1,570 pass/0 fail/8,510 assertions, 68 s. |
+| PASS | Core Bun plus official compiler separately: `lock-order-bun-final.log` (1,928 files/two projects), `lock-order-tsc-final.log`. Initial inference diagnostics in `lock-order-bun-1.log` were corrected, not suppressed. |
+| PASS | Native Server recovery/auth and diff tests: `lock-order-server-tests.log`, 2 pass/19 assertions. Server Bun plus official compiler: `lock-order-server-bun.log` (1,529 files/two projects), `lock-order-server-tsc.log`. |
+| PASS | Native migration check, Protocol OpenAPI consistency and CLI catalog: `lock-order-migration-check.log`, `lock-order-protocol-check.log`, `lock-order-cli-api-check.log` (75 migrations/183 operations). Focused five-path lint and formatting both pass, zero lint warnings/errors. |
+
+The parent-reported root canonical PASS at
+`/tmp/opencode/f009-parent.ybggC5Fz/check.log` (35 tasks, none cached, 15.623 s,
+2,103 unsuppressed warnings/0 errors) is **historical PRE-correction** and does not
+validate these new source changes. The writer did not rerun root canonical. The full
+Core 7,374 pass/32 skip/12 fail result above is also historical PRE-correction and
+remains **NOT GREEN**; no unrelated listener was stopped or failed test weakened.
+Existing App E2E/benchmark/persistence-cache diagnostics and finite platform/crash
+window NOT RUNs remain disclosed. No acceptance or supported-baseline-green claim.
+
+Persistent filesystem handoff: `/tmp/opencode/f009-work/HANDOFF.md`. The adjacent
+report retains all 20 contracts/68 ACs/11 diagnostics, phase histories and genuine
+red/intermediate failure logs; `changed-paths.txt`, `source-sha256.txt`,
+`hash-check.log` and `final-state.log` are refreshed after this ledger update. All
+owned fixtures/fibers/processes are joined/closed, with the final targeted process
+probe recorded. Writer stops here for a fresh session; no reviewer/delegation,
+staging/commit/history operation, V1 checkout write, live authority or next feature.
+
+### Parent Integration Before INITIAL ROOT PASS1
+
+The parent freshly verified the actual 68-path manifest, empty index, unchanged
+`2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9` HEAD and active checkout/common Git
+identity. The corrected child settlement, native synthetic/inbox commit callback,
+notification receipt path, actual aggregate-contention regressions and retained
+red evidence were inspected. This is an independent source/integration check,
+not another implementation-completion claim or an independent review pass.
+
+| Result | Parent Evidence |
+| --- | --- |
+| PASS | True root `bun run check` after all lock-order source corrections: 35 tasks, 29 cached, 11.701 s, 2,103 unsuppressed warnings and zero errors. Log: `/tmp/opencode/f009-lock-parent.PTLnEx5d/check.log`. Lint, SDK documentation, API catalog and package source checks passed. |
+
+The command ran alone in a fresh complete private `env -i` home/XDG/temp/test-home,
+with empty configuration and model/project fetching and telemetry disabled. Only
+read-only inspection ran in parallel; no functional source changed afterward.
+The full-Core twelve-failure result, finite crash/platform NOT RUNs, historical
+App E2E/benchmark/cache diagnostics and lack of external exactly-once certification
+remain explicit. INITIAL ROOT PASS1 and the bounded correction/review cycle remain
+before acceptance, intended cached review, local commit and a genuinely persistent
+fresh-session handoff. No F010 or other feature is authorized in this session.
+
+### B20 INITIAL ROOT PASS1 Implementation Corrections
+
+At implementation handoff, status was **implemented-unverified pending fresh parent
+canonical and ROOT PASS2, one of three review passes used**. Parent supplied six verified findings from
+INITIAL ROOT PASS1, reviewer `ses_e4152007bffe1pQp9Nb8PCJsS4`; this exclusive writer
+implemented and tested them without invoking a reviewer. Parent owns canonical,
+same-reviewer PASS2, staging, local commit and final durable fresh-session handoff.
+Latest owner scope remains finish F009, handoff and STOP, never F010/another feature.
+
+The active checkout/common Git/branch remain
+`/home/savochek/ExternalProjects/opencode-v2.2.5`,
+`/home/savochek/ExternalProjects/opencode/.git`, `personal-v2.2.5`; HEAD remains
+`2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9`, index empty. All prior 68 paths and
+parent documentary updates are preserved. Three legitimate additions to this
+feature's dirty manifest are Core `src/plugin/internal.ts` and owning
+`test/config/{command,reload}.test.ts`, making **71 intended unstaged paths**.
+The exact correction list is `/tmp/opencode/f009-work/pass1-followup-paths.txt`:
+12 Core source/test paths plus this ledger. No generated/public schema changed.
+
+1. **Generation-local cancellation:** durable cancellation takes the exact local
+   owner/execution/lineage/fence permit. Idle or locally unowned Stop cannot invalidate
+   another runtime's live owner, even with resume requested. Descendant ownership
+   cancellation is likewise local and fenced. The existing process-local queue stop
+   still cancels delayed F006 preparation under its own owner/intent fences; that
+   keeper and queue code are unchanged. Native idle steering/descendant Stop pass.
+2. **Recoverable child gates:** startup discovers coherent child dependencies, not
+   roots alone. Both foreground dependency and recoverChild paths install/release
+   gates on every exit; internal prepared admission bypasses its own gate. Failure
+   releases unscheduled descendant gates, and unlinked legacy evidence fails closed
+   without indefinitely blocking explicit callers. Native child prompt and shell are
+   observed before safe repair with zero admission/dispatch. Worker permits remain free
+   while dependency waits run.
+3. **Child doorbell:** after durable child admission, the existing native wake rings
+   before joining execution. Direct native resume preserves run errors; awaitIdle
+   joins successor settlement before exact current-prompt result inspection. The
+   settled-window fixture executes both prompts once with correct prompt-specific Jobs.
+4. **Concurrent notices:** a per-parent semaphore serializes isolated scheduling,
+   retaining every notice ID instead of overwriting the scheduled map slot. The real
+   two-child fixture consumes two notices with two child/two parent model calls and
+   leaves ordinary backlog pending. Durable admission receipt and execution remain
+   separate; aggregate-before-SQL order and cancellation guards remain intact.
+5. **Direct command readiness:** configured subagent command execution awaits the
+   parent's gate before template effects, markers, child preparation or Job dispatch.
+   Command.prepare is untouched, avoiding queue/provider self-deadlock. InternalPlugin
+   exposes the native execution service and direct config fixtures provide it. The
+   owning private-file effect is absent until gate release, with no child/model work.
+6. **Post-consent failure cleanup:** if status fails after a manual generation is
+   acquired, only that exact permit is parked and its maps/gate released. Real SQLite
+   post-decision archive/move triggers prove no dispatch and released waiters; a
+   successor-owner trigger proves stale cleanup cannot alter the successor. Recorded
+   warning/reason, counters and deadlines survive.
+
+Genuine pre-fix reds are retained separately from fixture/compiler errors:
+`pass1-red-service-command.log` (foreign intent mutation, absent child gate and stranded
+manual owner), `pass1-red-native-2.log` (R3 current Job error only),
+`pass1-red-notice.log` (missing second actual notice), and
+`pass1-red-command-2.log` (child-before-parent readiness). The final coherent child
+fixture was also red under the former root-only discovery behavior in
+`pass1-red-child-gate-current-fixture.log`, then green with the exact restored source
+and hash check. Earlier listener/fixture timeouts, service exposure and compiler
+diagnostics are not relabeled valid reds. One broad run caught an F006 cancellation
+regression; restoring the existing local queue stop fixed it without changing tests.
+
+All heavy commands below ran **serially**, package-local through the complete private
+`env -i` homes/XDG/temp/test-home wrapper, config `{}`, disabled project/model fetching
+and telemetry, CI and bounded compiler concurrency. No sleeps/global mocks or test-only
+production seams were introduced. Logs live under `/tmp/opencode/f009-work/`.
+
+| Result | Current PASS1 Correction Evidence |
+| --- | --- |
+| PASS | `pass1-adjacent-final-2.log`: **1,282 pass/12 existing skip/0 fail**, 5,791 assertions, 1,294 tests/68 files, 43.31 s. All Session plus queue/Task/subagent/lifetime/config command+reload/shell/Job/Bus/database/migration/V1 keepers. The added config selection accounts for the extra skip, not a newly skipped failure. |
+| PASS | `pass1-repeat-final.log`: **1,770 pass/0 fail**, 9,730 assertions, eight owning suites repeated ten times, randomized seed9009, 86.81 s. |
+| PASS | `pass1-owning-formatted-final.log`: **170 pass/0 fail**, 933 assertions/six files after final formatting. Core Bun plus official compiler separately pass in `pass1-core-bun-formatted-final.log` (1,928 files/two projects) and `pass1-core-tsc-formatted-final.log`. |
+| PASS | Native Server recovery/auth+diff `pass1-server-tests-final.log`: **2 pass/19 assertions**. Server Bun and official checks pass separately in `pass1-server-bun-final.log` (1,529 files/two projects) and `pass1-server-tsc-final.log`. |
+| PASS | Native migration, OpenAPI and CLI consistency: `pass1-migration-check-final.log`, `pass1-protocol-check-final.log`, `pass1-cli-api-check-final.log`, 75 migrations/183 operations. No public/generated change in this follow-up. |
+| PASS | `pass1-lint-final.log`: 12 manual paths, zero warnings/errors. Final formatting `pass1-format-check-final-2.log` passes; whitespace/hashes/context are finalized after this ledger update. |
+
+The parent's preceding root PASS (35 tasks, 29 cached, 11.701 s, 2,103 unsuppressed
+warnings/0 errors, `/tmp/opencode/f009-lock-parent.PTLnEx5d/check.log`) is historical
+**PRE these PASS1 source corrections** and does not validate current code. Fresh parent
+canonical is recorded below; ROOT PASS2 remains pending. Historical full Core **7,374 pass/32 skip/12
+fail** remains NOT GREEN: eleven occupied OAuth port8080 failures and organization
+reload pending; isolated pass does not erase it. That full suite was not blindly
+repeated, no user listener was killed and no keeper was weakened. Earlier App13,
+blocked benchmark, persistence/cache diagnostics and finite platform/crash NOT RUNs
+remain unchanged; there is no external exactly-once or production acceptance claim.
+
+The report retains exactly 20 contracts/68 ACs/11 diagnostics and all phase/review
+history; current evidence is E27-E29. `changed-paths.txt`, canonical paths, all 71
+source hashes and `final-state.log` are refreshed after documentary updates. Scoped
+fixtures/forks/listeners/processes are joined and closed; final targeted process
+probe is recorded. Writer returns this correction to parent and STOPs: no further
+feature, reviewer/delegation, root canonical, staging/commit/history change, V1 checkout
+write, real account/provider/service action or protected workflow authority used.
+
+### Parent Integration Before ROOT PASS2
+
+The parent freshly verified all 71 intended paths, the empty index, unchanged
+`2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9` HEAD and active checkout/common Git
+identity. The generation-local cancellation predicate, child preparation gates,
+native child doorbell, serialized parent notices, direct-command readiness and
+post-consent failure cleanup were inspected. Owning fixtures prove no foreign
+generation cancellation, public child prompt/shell gating, two exact child prompts
+across settlement, two independent parent notice executions with backlog retained,
+no command-template effect before readiness, and archive/placement/successor races
+that release only the acquired manual permit and its waiters.
+
+| Result | Parent Evidence |
+| --- | --- |
+| PASS | True root `bun run check` after all six PASS1 corrections: 35 tasks, 29 cached, 8.841 s, 2,103 unsuppressed warnings and zero errors. Log: `/tmp/opencode/f009-pass1-parent.DgU2tSlM/check.log`. Lint, SDK documentation, API catalog and package source checks passed. |
+
+The check ran alone in a fresh complete private `env -i` home/XDG/temp/test-home,
+with empty configuration and project/model fetching and telemetry disabled. Only
+read-only inspection ran in parallel; no functional source changed afterward.
+The full-Core twelve-failure run, finite crash/platform NOT RUNs and historical
+App E2E/benchmark/cache diagnostics remain not green. ROOT PASS2 is pending; one
+of three independent F009 passes is used. No F010 or other feature has started,
+and final acceptance still requires the bounded review, intended cached review,
+local commit and genuinely persistent fresh-session handoff before stopping.
+
+### B20 ROOT PASS2 Implementation Corrections
+
+At writer handoff: **implemented-unverified pending fresh parent canonical and FINAL
+ROOT PASS3, two of the maximum three independent passes used**. Parent supplied two
+verified findings covering all 71 paths. This exclusive writer corrected/tested them
+without invoking a reviewer or using the final pass. All six PASS1 fixes, the original
+aggregate-before-SQL correction, source histories and parent documentary updates are
+preserved. Parent owns FINAL ROOT PASS3, staging/local commit and a durable handoff
+**outside `/tmp`** after commit. The `/tmp` notes are working evidence, not that final
+persistent handoff. No F010/other feature is authorized before the required STOP.
+
+The active root/common Git/branch/HEAD remain
+`/home/savochek/ExternalProjects/opencode-v2.2.5`,
+`/home/savochek/ExternalProjects/opencode/.git`, `personal-v2.2.5`,
+`2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9`; index empty. The whole-feature manifest
+remains **71 intended unstaged paths**. This correction changes only existing Core
+`src/session/{execution,child}.ts`, `test/tool-subagent.test.ts`, and this ledger.
+Exact list: `/tmp/opencode/f009-work/pass2-followup-paths.txt`. No new path, public
+schema, database schema, dependency or generated artifact change.
+
+1. **Stop across a completed intermediate:** traversal validates each current
+   parent/message/call/child-prompt/placement/agent/model/lineage edge independently
+   of local permit presence. A completed intermediate with exact terminal proof is
+   traversed without mutating its completed record. Active descendants still require
+   the matching locally owned generation and successful cancellation CAS. Exact link
+   barriers and cycle-safe traversal prevent late results/notices; normal validation
+   rejects a cancelled ancestor even above a completed immediate parent. Stale child
+   prompts and foreign generations are not cancelled. Stop's narrow intent-check
+   bypass is not used by normal settlement or notification.
+2. **Verified terminal child readiness:** startup releases gates for safely verified
+   terminal CURRENT child prompts, including the actual background notification
+   restart branch. Successful parent settlement also releases inactive bookkeeping-
+   only children after exact current-link/result validation. Genuine pending repair,
+   live/unknown ownership, ambiguous links and old historical answers are not opened
+   by that success path. Existing failure/teardown cleanup remains. No provider replay,
+   second runner, queue backlog drain or fabricated Continue input was introduced.
+
+The actual nested native Session/Execution/coordinator/Location runner/SubagentJob/
+Bus/Projector/SQLite/TestLLM fixture holds G running under completed C under active R.
+Stop R cancels G's exact local intent/link, leaves C byte-for-byte equivalent in
+durable execution state, joins cleanup and produces no late C notice or extra call
+after restart. Initial requests are exactly G+C+R (three). Stale-prompt and foreign-
+generation variants leave G untouched. Terminal foreground/background current-child
+fixtures run real parent recovery/startup/notification then await readiness and admit
+an ordinary child prompt without another child call: two total calls foreground,
+three background (child+parent+notice). Old-answer plus unknown-current-owner remains
+gated with no admission/replay. All forks/barriers are scoped and joined; no copied
+traversal algorithm, sleeps, global mocks or production test seam.
+
+BEFORE production changes, `pass2-red-native.log` shows **0 pass/3 genuine failures,
+14 assertions**: surviving grandchild intent and foreground/background readiness
+timeouts. `pass2-green-native-1.log` passes the same three; expanded
+`pass2-green-native-2.log` passes all **six cases/60 assertions**. Logs below live
+under `/tmp/opencode/f009-work/`; every heavy command ran serially in the complete
+private `env -i` home/XDG/temp/test-home/config/model/project/telemetry isolation.
+
+| Result | Current PASS2 Evidence |
+| --- | --- |
+| PASS | `pass2-adjacent.log`: **1,288 pass/12 existing skip/0 fail**, 5,851 assertions, 1,300 tests/68 files, 45.44 s. Session/Task/command/queue/shell/Job/Bus/database/migration/API-adjacent owning keepers; no new skipped failure. |
+| PASS | `pass2-repeat-2.log`: **1,830 pass/0 fail**, 10,330 assertions, eight owning suites repeated ten times with randomized seed9009, 109.76 s. |
+| NOT COMPLETE, then PASS | Earlier `pass2-repeat.log` hit the outer shell's 120 s deadline without a test summary; it is not green. No matching runner remained. Successful rerun used unchanged per-test budgets and a larger bounded command deadline, not a weakened test timeout. |
+| PASS | Core Bun and official TypeScript separately: `pass2-core-bun-final.log` (1,928 files/two projects), `pass2-core-tsc-final.log`. Server Bun and official: `pass2-server-bun.log` (1,529 files/two projects), `pass2-server-tsc.log`. |
+| PASS | Native Server recovery/auth+diff `pass2-server-tests.log`: **2 pass/19 assertions**. Migration/OpenAPI/CLI freshness: `pass2-migration-check.log`, `pass2-protocol-check.log`, `pass2-cli-api-check.log`, 75 migrations/183 operations. |
+| PASS | Three-path lint/format checks: `pass2-lint.log` **zero warnings/errors**, `pass2-format-check.log` pass. Final whitespace, all71 hashes, context/index and cleanup probe refreshed after this documentary update. |
+
+Parent's preceding canonical result at
+`/tmp/opencode/f009-pass1-parent.DgU2tSlM/check.log` (35 tasks,29 cached,8.841 s,
+2,103 unsuppressed warnings/0 errors) remains historical **PRE these corrections**,
+not validation of current source. No root canonical or independent reviewer was run
+by this writer. Historical full Core **7,374 pass/32 skip/12 fail** remains NOT GREEN;
+the eleven occupied port8080 OAuth cases and organization reload pending were not
+blindly rerun, suppressed or erased by isolated passes. No unrelated listener/process
+was killed. Prior App13/blocked benchmark/cache diagnostics and finite platform/crash
+NOT RUNs remain; no external exactly-once, production cutover or remote drain claim.
+
+Current report retains all 20 contracts/68 ACs/11 diagnostics with E30-E32 evidence;
+commands, exact71-path manifest, canonical paths, hashes and `final-state.log` are
+updated. Scoped fixtures/listeners/fibers/processes are closed and the final targeted
+owned-process probe recorded. Writer returns these two tested corrections and stops
+for parent integration: fresh canonical, FINAL ROOT PASS3, local commit and genuinely
+persistent outside-`/tmp` handoff, then STOP. No new feature, reviewer/delegation,
+Git index/history change, V1 checkout write or live account/provider/service action.
+
+### Parent Integration Before FINAL ROOT PASS3
+
+The parent re-established the active checkout, unchanged F008 HEAD, exact 71-path
+manifest, empty index and clean whitespace after both PASS2 corrections. Inspection
+covered current-prompt/placement/lineage traversal through completed intermediate
+children, exact local cancellation permits, cancelled-ancestor notification barriers,
+verified terminal readiness at startup and successful settlement, and the native
+provider/SQLite regressions for current, stale-prompt and foreign-generation cases.
+No additional supported defect was confirmed by this inspection.
+
+| Result | Post-PASS2 Parent Verification |
+| --- | --- |
+| PASS | True root `bun run check`: **35 successful tasks, 29 cached, 10.972 s, 2,103 unsuppressed warnings and zero errors**. Lint, SDK documentation, API catalog and package source checks passed. Log: `/tmp/opencode/f009-pass2-parent.oWyljw6p/check.log`. |
+
+The check ran alone in a fresh complete private `env -i` home/XDG/temp/test-home
+with empty configuration, project/model fetching and telemetry disabled. Only
+read-only source/test/report inspection ran in parallel. No functional source
+changed after validation; this addition records results only. Historical full-Core
+failures, App E2E/benchmark/cache diagnostics and finite platform/crash-window NOT
+RUNs remain not green. FINAL ROOT PASS3 is pending, two of three passes used. The
+remaining scope is F009 acceptance, intended cached review, local commit and a
+genuinely persistent fresh-session handoff, then STOP without starting F010.
+
+### B20 FINAL ROOT PASS3 Corrections - Review Budget Exhausted
+
+**All THREE F009 independent review passes are EXHAUSTED. NO fourth review.** Parent
+verified two final P2 defects; the exclusive writer corrected and owning-regression-
+tested them. These final corrections are **NOT independently re-reviewed**, and no
+clean verdict or verified-baseline status was claimed at the writer handoff. F009 was **implemented-
+unverified pending fresh PARENT canonical integration**, now completed below. Parent owns staging/local
+commit and genuinely persistent fresh-session handoff OUTSIDE `/tmp`, then STOP.
+
+All 71 intended paths, six PASS1/two PASS2 fixes, original aggregate-before-SQL
+correction, earlier feature/owner metadata, F027 retirement and missing F037-F039
+definition boundaries are preserved. Checkout/common Git/branch remain
+`/home/savochek/ExternalProjects/opencode-v2.2.5`,
+`/home/savochek/ExternalProjects/opencode/.git`, `personal-v2.2.5`; HEAD remains
+`2cbd8a8dfd5dcd70cf57f67bdfa3c3e18ed1f2a9`, index empty. Four already-intended
+Core paths plus this ledger changed; exact list is
+`/tmp/opencode/f009-work/pass3-followup-paths.txt`. No public/DB declaration,
+generated artifact, dependency or additional implementation path changed.
+
+**Stop before native started:** recovery captures its original durable generation
+before entering the real coordinator, whose leading yield precedes the started hook.
+If user interruption settles before a local permit exists, a SQL-only exact CAS can
+cancel only that captured eligible parked/positive-dead generation and clear its
+native claim atomically. Active live/unknown/foreign owners are refused; an installed
+successor is untouched. No fresh later claim, fabricated lifecycle event, extra crash
+attempt, second runner or SQL-to-Bus inversion is introduced. Existing active/manual
+ownership and duplicate-recovery joins remain native.
+
+The owning fixture uses the actual MixedScheduler leading-yield boundary: local
+activity is visible, started has not run, Stop is acknowledged, cleanup leaves durable
+cancelled/nonrecoverable intent with zero provider dispatch. Closing and reopening
+the same disposable SQLite graph proves startup cannot replay it. Live/unknown and
+post-snapshot successor controls retain exact durable records.
+
+**Stop before child prompt promotion:** stopping validation accepts either the exact
+delivered current prompt or the exact hydrated native pending prepared User. Item,
+Session, type, payload, actual pending row, saved linkage, placement/model/agent/call/
+attempt and sequence are checked; competing pending users are ambiguous and refused.
+Only the matching local generation is cancelled/joined, never historical or foreign
+ownership. Real Location Plugin.hold blocks initialization after child Started and
+permit acquisition but before promotion. Ancestor Stop cancels child intent/link;
+after release/join/restart there is no late child/provider/tool/notice dispatch. One
+already-running parent model call is counted separately. Mismatched prepared payload,
+conflicting second user and foreign generation controls leave child ownership intact.
+
+Both genuine reds were captured BEFORE production corrections in
+`pass3-red-native-2.log`: **0 pass/2 fail/10 assertions**, 811 ms. The earlier
+`pass3-red-native.log` second timeout was a fixture Location-instance mismatch and is
+NOT counted as second-defect evidence; it was replaced with actual Plugin.hold before
+the valid red. Initial green is 2 pass/18 assertions, expanded owning/negative
+coverage is **8 pass/64 assertions** (`pass3-green-native-2.log`). No failure is hidden.
+
+All heavy checks remain SERIAL, package-local, complete private `env -i` homes/XDG/
+temp/test-home, empty config, disabled project/model fetching and telemetry, CI and
+bounded compiler concurrency. Native fake providers and scoped actual services only;
+no sleeps/global mocks/production test seams. Logs under `/tmp/opencode/f009-work/`:
+
+| Result | Final Correction Evidence |
+| --- | --- |
+| PASS | `pass3-adjacent.log`: **1,296 pass/12 existing skip/0 fail**, 5,915 assertions, 1,308 tests/68 files, 107.19 s. All affected Session/child/queue/Task/command/shell/notification/Job/Bus/database/migration/V1 keepers. |
+| PASS | `pass3-repeat.log`: **1,910 pass/0 fail**, 10,970 assertions, eight suites repeated ten times, randomized seed9009, 98.54 s. Per-test budgets unchanged. |
+| PASS | Core Bun and official TypeScript separately: `pass3-core-bun-final.log` (1,928 files/two projects) and `pass3-core-tsc-final.log`. |
+| PASS | Real Server recovery/auth+diff `pass3-server-tests.log`: **2 pass/19 assertions**. Server Bun/official separately pass in `pass3-server-bun.log` (1,529 files/two projects) and `pass3-server-tsc.log`. |
+| PASS | Native migration/OpenAPI/catalog freshness: `pass3-migration-check.log`, `pass3-protocol-check.log`, `pass3-cli-api-check.log`, 75 migrations/183 operations. No actual declaration change, unnecessary generation or manual generated edit. |
+| PASS | `pass3-lint.log`: four manual source/test paths, zero warnings/errors. `pass3-format-check.log` passes; whitespace and all 71 source hashes finalized after docs. |
+
+The preceding parent root result above (35 tasks, 29 cached, 10.972 s, 2,103 warnings/
+0 errors, `/tmp/opencode/f009-pass2-parent.oWyljw6p/check.log`) is **historical PRE
+these final corrections**, not current validation. Writer did not run canonical.
+Historical full Core **7,374 pass/32 skip/12 fail** remains NOT GREEN; occupied port8080
+and organization reload failures were not blindly rerun, erased or weakened. Existing
+App13/blocked benchmark/cache failures and finite OS reboot/PID reuse/Windows/real
+provider/UI-export/combined crash-window NOT RUNs remain disclosed. No external
+exactly-once, production cutover or managed workflow authority claim.
+
+The report retains all 20 contracts/68 ACs/11 diagnostics and history, current E33-E35.
+Manifests, canonical paths, source hashes, final index/HEAD and owned-process probe
+are refreshed after this entry. Scoped children/fibers/listeners are joined/closed.
+`/tmp/opencode/f009-work/HANDOFF.md` is working notes only, NOT the final persistent
+handoff. Writer STOPs after this coherent correction: no fourth review, delegation,
+canonical root check, staging/commit/history, V1 checkout/shared service/real account
+action or F010/other feature. Parent canonical integration was pending at this writer handoff; final acceptance follows.
+
+### Parent Acceptance After FINAL ROOT PASS3
+
+The parent re-established the active checkout, common Git directory, unchanged F008
+HEAD, exact 71-path scope and empty index. It inspected the actual captured-generation
+CAS, native coordinator settlement, exact pending-prepared-child validation and all
+eight positive/negative owning cases. Stop remains generation-fenced; live, unknown,
+successor, mismatched-payload and conflicting-prompt controls remain protected.
+
+After all functional corrections, the true root `bun run check` passed **35 tasks,
+29 cached, 34.51 s**, with **2,103 unsuppressed warnings and zero errors**. Full log:
+`/tmp/opencode/f009-final-parent.pXjotaSu/check.log`; pointer:
+`/tmp/opencode/f009-work/PARENT-FINAL-PROFILE`. Lint, SDK documentation, API catalog
+and source checks passed. Validation used a fresh complete private `env -i` profile,
+empty config, disabled project/model fetching and telemetry, bounded compiler
+concurrency and no overlapping heavy suite. Only documentary results changed after
+that validated source snapshot.
+
+F009 is accepted for the supported required baseline, not exhaustive 68-case
+permutation, platform, production-cutover or external exactly-once certification.
+All three independent passes are exhausted; the final two corrections are tested
+and parent-accepted, **NOT independently re-reviewed**, with no fourth review or
+clean final verdict. The full-Core **7,374 pass/32 skip/12 fail**, historical App
+E2E, benchmark and persistence/media-cache diagnostics remain **not green**.
+The remaining work in this session is a new local F009 commit, persistent
+fresh-session handoff outside `/tmp`, and the owner-required STOP. No F010 or other
+feature is started.
+
+### Parent staged review and final integration
+
+All 71 intended cached paths were reviewed, including the complete native execution,
+child, provider-attempt, recovery API, legacy-import and owning regression changes.
+Large generated JSON was checked structurally rather than blindly dumped: the staged
+catalog exactly matches generation from the staged Protocol specification, contains
+183 unique operations and 387 schemas, adds only the two experimental recovery
+operations, and removes no operation. All 19 native generated artifacts match their
+generation hashes and validated working bytes. The database snapshot adds six
+recovery tables without removing or modifying existing DDL.
+
+Unrelated formatting was restored in five files. Whole-file Bun Transpiler comparison
+against the reviewed index proved **5/5 identical JavaScript** before the restoration
+was accepted. One new test's nested service yield was changed to a named binding as
+required by repository instructions; that change is not part of the equivalence
+claim. The actual owning `test/tool-subagent.test.ts` then passed **40 tests, zero
+failures, 251 assertions**. Proof and log:
+`/tmp/opencode/f009-commit-check.k0tcLjbY/cosmetic-js-equivalence.log` and
+`/tmp/opencode/f009-commit-check.k0tcLjbY/tool-subagent-final.log`.
+
+After these final source adjustments, the true root `bun run check` passed **35
+tasks, 29 cached, 18.187 s**, with **2,103 unsuppressed warnings and zero errors**.
+Log: `/tmp/opencode/f009-commit-check.k0tcLjbY/check.log`. Lint, SDK documentation,
+API catalog and source checks passed in the complete private environment, with no
+overlapping heavy validation. No fourth independent review or new feature was run.
+Historical full-Core failures, other retained diagnostics and finite platform/crash
+window limits remain not green; these checks do not erase them.

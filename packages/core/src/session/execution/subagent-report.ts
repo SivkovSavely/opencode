@@ -131,15 +131,17 @@ export const make = (deps: Deps) => {
   const prepare = Effect.fnUntraced(function* (
     sessionID: SessionSchema.ID,
     outcome: Exclude<Outcome, { readonly type: "interrupted"; readonly reason: "shutdown" }>,
+    settle: () => Effect.Effect<void> = () => deps.store.release(sessionID),
+    requireJob = false,
   ) {
     const period = periods.get(sessionID)
     periods.delete(sessionID)
     const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
     const initial = yield* deps.store.get(sessionID)
     // An automation run's child finishes quietly; only a follow-up the parent sent through a Job reports back.
-    if ((!initial?.parentID || Automation.isRunSession(sessionID)) && jobState.mode === "none") {
+    if ((requireJob || !initial?.parentID || Automation.isRunSession(sessionID)) && jobState.mode === "none") {
       return {
-        commit: () => deps.store.release(sessionID),
+        commit: settle,
         deliver: Effect.void,
       }
     }
@@ -154,7 +156,7 @@ export const make = (deps: Deps) => {
     const commit = () =>
       Effect.gen(function* () {
         box.postCommit = { type: "none" }
-        yield* deps.store.release(sessionID)
+        yield* settle()
         const child = yield* deps.store.get(sessionID)
         const parent = child?.parentID ? yield* deps.store.get(child.parentID) : undefined
         if (!child?.parentID || !parent) {

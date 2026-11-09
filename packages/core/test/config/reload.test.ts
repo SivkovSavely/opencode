@@ -27,6 +27,7 @@ import { WebSearch } from "@opencode/core/websearch"
 import { ShellSelect } from "@opencode/core/shell/select"
 import { Job } from "@opencode/core/job"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { Global } from "@opencode/util/global"
 import { Location } from "@opencode/core/location"
 import { Credential } from "@opencode/core/credential"
@@ -46,7 +47,9 @@ import { tmpdir } from "../fixture/tmpdir"
 const it = testEffect(
   Layer.merge(
     PluginTestLayer,
-    AppNodeBuilder.build(LayerNode.group([AppProcess.node, ShellSelect.node, Job.node, SubagentJob.node])),
+    AppNodeBuilder.build(
+      LayerNode.group([AppProcess.node, ShellSelect.node, Job.node, SubagentJob.node, SessionExecution.node]),
+    ),
   ),
 )
 const decode = Schema.decodeUnknownSync(Info)

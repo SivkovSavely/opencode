@@ -26,6 +26,7 @@ import { SessionUsage } from "../usage.js"
 import { SessionRunnerModel } from "./model.js"
 import { createLLMEventPublisher } from "./publish-llm-event.js"
 import { SessionRunnerRetry } from "./retry.js"
+import type { SessionRunner } from "./index.js"
 
 export type Outcome = Data.TaggedEnum<{
   Completed: { readonly needsContinuation: boolean }
@@ -41,6 +42,7 @@ export type Outcome = Data.TaggedEnum<{
 export const Outcome = Data.taggedEnum<Outcome>()
 
 interface Input {
+  readonly execution?: SessionRunner.Execution
   readonly isLocationClosed: () => boolean
   /** Why the execution is being interrupted, once it is: `"user"` when someone stopped it. */
   readonly interruption?: () => "user" | "shutdown" | undefined
@@ -92,6 +94,10 @@ export const make = Effect.gen(function* () {
       ...(input.retryAttempt === undefined ? {} : { "opencode.retry.attempt": input.retryAttempt }),
     })
     const publisher = createLLMEventPublisher(bus, {
+      valid: input.execution?.valid,
+      settlementValid: input.execution?.settlementValid,
+      progress: input.execution?.progress,
+      retain: input.execution?.retain,
       sessionID: input.sessionID,
       assistantMessageID: input.assistantMessageID,
       agent: input.agent,
@@ -121,21 +127,33 @@ export const make = Effect.gen(function* () {
     const executeTool = (call: ToolCall, cancel: Cancel) => {
       if (input.prepared.request.toolChoice?.type === "none")
         return new Tool.Error({ message: "Tools are disabled after the maximum agent steps" })
-      return input.prepared.executeTool({
-        sessionID: input.sessionID,
-        agent: input.agent,
-        messageID: input.assistantMessageID,
-        call,
-        progress: (update) => publisher.progress(call.id, update),
-        cancel: cancel.effect,
-      })
+      return (input.execution?.guard ?? Effect.void).pipe(
+        Effect.orDie,
+        Effect.andThen(
+          Effect.suspend(() =>
+            input.prepared.executeTool({
+              sessionID: input.sessionID,
+              agent: input.agent,
+              messageID: input.assistantMessageID,
+              call,
+              progress: (update) => publisher.progress(call.id, update),
+              cancel: cancel.effect,
+            }),
+          ),
+        ),
+      )
     }
 
     // Provider and tool fibers retain per-source order without a shared writer queue.
     // A local execution starts only after its Tool.Called publication completes.
     // Read to the end, not just the finish event, so the next request can reuse this response.
     // The span covers only the provider stream, so model time separates from tools, which run in this consumer.
-    const providerStream = llm.stream(input.prepared.request, input.prepared.options).pipe(
+    const providerStream = Stream.unwrap(
+      (input.execution?.guard ?? Effect.void).pipe(
+        Effect.orDie,
+        Effect.map(() => llm.stream(input.prepared.request, input.prepared.options)),
+      ),
+    ).pipe(
       Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
       Stream.runForEach((event) =>
         Effect.gen(function* () {
@@ -146,6 +164,7 @@ export const make = Effect.gen(function* () {
           if (firstOutputAt === undefined && publisher.record().outputStarted)
             firstOutputAt = yield* Clock.currentTimeMillis
           if (event.type !== "tool-call" || event.providerExecuted) return
+          if (input.execution && !(yield* input.execution.valid)) return
           const cancel = makeCancel()
           toolRuns.push({
             call: event,
@@ -308,16 +327,26 @@ export const make = Effect.gen(function* () {
           if (usage) yield* Effect.annotateCurrentSpan("opencode.usage.cost_usd", usage.cost)
           if (record.failure) yield* publisher.publishStepFailure({ ...usage, snapshot, files })
           if (record.finish && usage && !record.failure)
-            yield* bus.publish(SessionEvent.Step.Ended, {
-              sessionID: input.sessionID,
-              assistantMessageID: yield* publisher.startAssistant(),
-              finish: record.finish.finish,
-              rawFinish: record.finish.rawFinish,
-              native: record.finish.native,
-              ...usage,
-              snapshot,
-              files,
-            })
+            yield* bus.publish(
+              SessionEvent.Step.Ended,
+              {
+                sessionID: input.sessionID,
+                assistantMessageID: yield* publisher.startAssistant(),
+                finish: record.finish.finish,
+                rawFinish: record.finish.rawFinish,
+                native: record.finish.native,
+                ...usage,
+                snapshot,
+                files,
+              },
+              {
+                commit: () =>
+                  Effect.gen(function* () {
+                    const valid = input.execution?.settlementValid ?? input.execution?.valid
+                    if (valid && !(yield* valid)) return yield* Effect.die(new Error("Stale step settlement refused"))
+                  }),
+              },
+            )
         }
 
         if (llmError && retry?.retry && tools.declines.length === 0 && !tools.interrupted)
@@ -336,7 +365,7 @@ export const make = Effect.gen(function* () {
         if (record.finish?.finish === "length") return Outcome.OutputLimit({ needsContinuation })
         return Outcome.Completed({ needsContinuation })
       }),
-    )
+    ).pipe(Effect.ensuring(publisher.close))
   }, Effect.scoped)
 
   return { attempt }

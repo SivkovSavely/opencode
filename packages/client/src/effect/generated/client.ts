@@ -328,6 +328,10 @@ import type {
   ExperimentalQueueResumeOutput,
   ExperimentalQueueFlushInput,
   ExperimentalQueueFlushOutput,
+  ExperimentalRecoveryStatusInput,
+  ExperimentalRecoveryStatusOutput,
+  ExperimentalRecoveryContinueInput,
+  ExperimentalRecoveryContinueOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2101,6 +2105,41 @@ const EndpointExperimentalQueueFlush =
       ),
     )
 
+const EndpointExperimentalRecoveryStatus =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalRecoveryStatusInput) =>
+    preserveEffect<ExperimentalRecoveryStatusOutput>()(
+      raw["recovery.status"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalRecoveryContinue =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalRecoveryContinueInput) =>
+    preserveEffect<ExperimentalRecoveryContinueOutput>()(
+      raw["recovery.continue"]({
+        payload: {
+          scope: input["scope"],
+          executionID: input["executionID"],
+          lineage: input["lineage"],
+          fence: input["fence"],
+          state: input["state"],
+          acknowledgeUncertainEffects: input["acknowledgeUncertainEffects"],
+          reason: input["reason"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
   persistentPty: {
     read: EndpointExperimentalPersistentPtyRead(raw),
@@ -2173,6 +2212,7 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     resume: EndpointExperimentalQueueResume(raw),
     flush: EndpointExperimentalQueueFlush(raw),
   },
+  recovery: { status: EndpointExperimentalRecoveryStatus(raw), continue: EndpointExperimentalRecoveryContinue(raw) },
 })
 
 const EndpointShellList = (raw: RawClient["server.shell"]) => (input?: ShellListInput) =>

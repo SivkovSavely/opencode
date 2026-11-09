@@ -12320,6 +12320,203 @@
         ],
         "additionalProperties": false
       },
+      "SessionRecovery.Continue": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "$ref": "#/components/schemas/SessionRecovery.Scope"
+          },
+          "executionID": {
+            "type": "string"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "fence": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "state": {
+            "type": "string"
+          },
+          "acknowledgeUncertainEffects": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "scope",
+          "executionID",
+          "lineage",
+          "fence",
+          "state",
+          "acknowledgeUncertainEffects",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "SessionRecovery.Scope": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "directory": {
+            "$ref": "#/components/schemas/AbsolutePath"
+          },
+          "workspaceID": {
+            "$ref": "#/components/schemas/Workspace.ID"
+          }
+        },
+        "required": [
+          "sessionID",
+          "projectID",
+          "directory"
+        ],
+        "additionalProperties": false
+      },
+      "SessionRecovery.Status": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string"
+          },
+          "executionID": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lineage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fence": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "desiredActive": {
+            "type": "boolean"
+          },
+          "liveness": {
+            "type": "string",
+            "enum": [
+              "live",
+              "dead",
+              "unknown"
+            ]
+          },
+          "crashAttempts": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "preparationAttempts": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "retryAt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "Infinity",
+                  "-Infinity",
+                  "NaN"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preparationRetryAt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "Infinity",
+                  "-Infinity",
+                  "NaN"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "warning": {
+            "type": "string"
+          },
+          "reconciliation": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "classification": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "classification",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "state",
+          "executionID",
+          "lineage",
+          "fence",
+          "desiredActive",
+          "liveness",
+          "crashAttempts",
+          "preparationAttempts",
+          "retryAt",
+          "preparationRetryAt",
+          "warning",
+          "reconciliation"
+        ],
+        "additionalProperties": false
+      },
       "SessionStats.Activity": {
         "type": "object",
         "properties": {
@@ -24469,6 +24666,77 @@
         },
         "required": true
       },
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.recovery.continue",
+      "command": [
+        "experimental",
+        "recovery",
+        "continue"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/recovery/continue",
+      "summary": "Recovery continue",
+      "description": "Experimental: may change without compatibility guarantees. Explicit warned continuation is distinct from queue resume and never displaces a positively live owner.",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/SessionRecovery.Continue"
+            }
+          }
+        },
+        "required": true
+      },
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.recovery.status",
+      "command": [
+        "experimental",
+        "recovery",
+        "status"
+      ],
+      "method": "GET",
+      "path": "/api/experimental/recovery",
+      "summary": "Recovery status",
+      "description": "Experimental: may change without compatibility guarantees. Explicit warned continuation is distinct from queue resume and never displaces a positively live owner.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "projectID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "directory",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/AbsolutePath"
+          },
+          "required": true
+        },
+        {
+          "name": "workspaceID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Workspace.ID"
+          },
+          "required": false
+        }
+      ],
       "transport": "http"
     },
     {

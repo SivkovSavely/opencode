@@ -1373,6 +1373,45 @@ describe("V1Migration database workflow", () => {
     source.run("ALTER TABLE session ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0")
     source.run("UPDATE session SET bookmarked = 1, time_archived = 4 WHERE id = 'ses_next'")
     source.run("UPDATE session SET bookmarked = 1 WHERE id = 'ses_existing'")
+    source.run(`CREATE TABLE runtime_execution (id text PRIMARY KEY, session_id text NOT NULL, state text NOT NULL,
+      desired_active integer, fence integer, recovery_attempts integer, recovery_preparation_attempts integer,
+      retry_at integer, parent_session_id text, parent_message_id text, parent_call_id text, parent_mode text,
+      parent_notification_state text, owner_host text, owner_machine_id text, owner_boot_id text,
+      owner_pid_namespace text, owner_pid integer, owner_start_time text, extra_evidence blob)`)
+    for (const [index, state] of [
+      "completed",
+      "cancelled",
+      "parked",
+      "active",
+      "retry_wait",
+      "recovery_needed",
+      "waiting_child",
+      "unknown-state",
+    ].entries())
+      source
+        .query(
+          "INSERT INTO runtime_execution (id, session_id, state, desired_active, fence, recovery_attempts, recovery_preparation_attempts, retry_at, parent_session_id, parent_message_id, parent_call_id, parent_mode, parent_notification_state, extra_evidence) VALUES (?, ?, ?, 1, 9, 3, 2, 123456, ?, 'msg_original', 'call_original', ?, 'pending', X'00FF27')",
+        )
+        .run(
+          `execution_${index}`,
+          index === 0 ? "ses_next" : `ses_runtime_${index}`,
+          state,
+          index > 5 ? "ses_next" : null,
+          index === 6 ? "foreground" : "background",
+        )
+    source.run(`INSERT INTO runtime_execution (id, session_id, state, desired_active, owner_host, owner_machine_id, owner_boot_id, owner_pid_namespace, owner_pid, owner_start_time)
+      VALUES ('execution_known', 'ses_known', 'active', 1, 'host', 'machine', 'boot', 'namespace', 123, '456');
+      INSERT INTO runtime_execution (id, session_id, state, desired_active, parent_mode, parent_notification_state)
+      VALUES ('execution_background', 'ses_background', 'waiting_child', 1, 'background', 'delivering');
+      CREATE TABLE runtime_retirement (session_id text PRIMARY KEY, root_session_id text, time_created integer);
+      INSERT INTO runtime_retirement VALUES ('ses_retired', 'ses_root', 123);
+      CREATE TABLE runtime_retirement_member (root_session_id text, session_id text);
+      INSERT INTO runtime_retirement_member VALUES ('ses_root', 'ses_retired');`)
+    source.run("ALTER TABLE runtime_execution ADD COLUMN nul_evidence text")
+    source.run("ALTER TABLE runtime_execution ADD COLUMN huge_evidence integer")
+    source
+      .query("UPDATE runtime_execution SET nul_evidence = ?, huge_evidence = 9007199254740993 WHERE id = 'execution_3'")
+      .run("a\u0000b")
     source.close()
     const before = await Bun.file(filename).bytes()
 
@@ -1396,6 +1435,36 @@ describe("V1Migration database workflow", () => {
           status: "required",
         })
         expect(yield* V1Migration.run({ nextDatabasePath: filename })).toEqual({ status: "completed" })
+        const runtime = yield* db.all<{ classification: string; raw_sql: string }>(
+          sql`SELECT classification, raw_sql FROM session_execution_import ORDER BY classification`,
+        )
+        expect(runtime).toHaveLength(12)
+        expect(runtime.map((row) => row.classification)).toEqual([
+          "active-known",
+          "active-unknown",
+          "background-pending",
+          "cancelled",
+          "completed",
+          "foreground-pending",
+          "malformed-or-unknown",
+          "parked",
+          "recovery_needed",
+          "retired",
+          "retired",
+          "retry_wait",
+        ])
+        expect(
+          JSON.parse(runtime.find((row) => row.classification === "active-unknown")?.raw_sql ?? "{}"),
+        ).toMatchObject({
+          fence: "9",
+          recovery_attempts: "3",
+          recovery_preparation_attempts: "2",
+          retry_at: "123456",
+          extra_evidence: "X'00FF27'",
+          parent_call_id: "CAST(X'63616C6C5F6F726967696E616C' AS TEXT)",
+          nul_evidence: "CAST(X'610062' AS TEXT)",
+          huge_evidence: "9007199254740993",
+        })
         expect(yield* db.get(sql`SELECT bookmarked, time_archived FROM session_v2 WHERE id = 'ses_next'`)).toEqual({
           bookmarked: 1,
           time_archived: 4,
@@ -1406,6 +1475,7 @@ describe("V1Migration database workflow", () => {
         expect(yield* db.get(sql`SELECT bookmarked FROM session_v2 WHERE id = 'ses_orphan'`)).toEqual({ bookmarked: 0 })
         yield* db.run(sql`UPDATE session_v2 SET bookmarked = 0 WHERE id = 'ses_next'`)
         expect(yield* V1Migration.run({ nextDatabasePath: filename })).toEqual({ status: "completed" })
+        expect(yield* db.all(sql`SELECT id FROM session_execution_import`)).toHaveLength(12)
         expect(yield* db.get(sql`SELECT bookmarked FROM session_v2 WHERE id = 'ses_next'`)).toEqual({ bookmarked: 0 })
         expect(yield* V1Migration.status()).toEqual({
           status: "completed",

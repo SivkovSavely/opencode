@@ -334,6 +334,10 @@ import type {
   ExperimentalQueueResumeOutput,
   ExperimentalQueueFlushInput,
   ExperimentalQueueFlushOutput,
+  ExperimentalRecoveryStatusInput,
+  ExperimentalRecoveryStatusOutput,
+  ExperimentalRecoveryContinueInput,
+  ExperimentalRecoveryContinueOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2245,6 +2249,45 @@ export function make(options: ClientOptions) {
               method: "POST",
               path: `/api/experimental/queue/flush`,
               body: { scope: input["scope"], revision: input["revision"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+      },
+      recovery: {
+        status: (input: ExperimentalRecoveryStatusInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalRecoveryStatusOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/recovery`,
+              query: {
+                sessionID: input["sessionID"],
+                projectID: input["projectID"],
+                directory: input["directory"],
+                workspaceID: input["workspaceID"],
+              },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        continue: (input: ExperimentalRecoveryContinueInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalRecoveryContinueOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/recovery/continue`,
+              body: {
+                scope: input["scope"],
+                executionID: input["executionID"],
+                lineage: input["lineage"],
+                fence: input["fence"],
+                state: input["state"],
+                acknowledgeUncertainEffects: input["acknowledgeUncertainEffects"],
+                reason: input["reason"],
+              },
               successStatus: 200,
               declaredStatuses: [400, 401, 403, 404, 409],
               empty: false,

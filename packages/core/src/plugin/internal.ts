@@ -13,6 +13,7 @@ import { BlobStore } from "../blob-store.js"
 import { Model } from "../model.js"
 import { Provider } from "../provider.js"
 import { Command } from "../command.js"
+import { SessionExecution } from "../session/execution.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { llmClient } from "../effect/app-node-platform.js"
@@ -185,6 +186,7 @@ const nodes = [
   SessionSearch.node,
   SessionSearchBuild.node,
   SubagentJob.node,
+  SessionExecution.node,
   SharedCache.node,
   Shell.node,
   ShellSelect.node,
