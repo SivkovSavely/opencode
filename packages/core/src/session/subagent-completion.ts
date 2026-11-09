@@ -1,11 +1,14 @@
 export * as SubagentCompletion from "./subagent-completion.js"
 
-import { Effect } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import { BackgroundResult } from "./background-result.js"
 import type { Job } from "../job.js"
+import type { Session } from "../session.js"
 import type { SessionBackground } from "./background.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
+import type { SessionChild } from "./child.js"
+import type { SessionExecution } from "./execution.js"
 
 export const NO_TEXT = "Subagent completed without a text response."
 
@@ -92,4 +95,78 @@ export const deliver = Effect.fnUntraced(function* <E>(
     metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
   })
   if (input.notificationID) yield* jobs.completeBackground(input.notificationID, recovery.parentSessionID)
+})
+
+export const deliverLinked = Effect.fnUntraced(function* (
+  children: SessionChild.Store,
+  execution: SessionExecution.Interface,
+  sessions: Pick<Session.Interface, "synthetic">,
+  jobs: Pick<Job.Interface, "completeBackground">,
+  link: SessionChild.Link,
+  terminal?: Pick<Job.Info, "status">,
+  outstanding?: ReadonlyArray<RunningBackgroundItem>,
+) {
+  yield* execution.awaitPrepared(link.parent_id)
+  yield* execution.awaitIdle(link.parent_id)
+  yield* execution.awaitIdle(link.child_id)
+  const readOutcome = Effect.gen(function* () {
+    if (terminal?.status !== "cancelled") return yield* children.result(link)
+    if (yield* children.isCurrentPrompt(link)) return { status: "cancelled" as const, error: "Subagent cancelled" }
+  })
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) yield* Effect.sleep(attempt === 1 ? "1 second" : "5 seconds")
+    const current = yield* children.read(link.prompt_id)
+    if (current?.notification_state === "delivered") {
+      yield* jobs.completeBackground(link.notification_id)
+      yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
+      return
+    }
+    const outcome = yield* readOutcome
+    if (!outcome) return
+    if (!(yield* children.claim(link))) return
+    const body = outcome.status === "completed" ? outcome.output : outcome.error
+    const state = outcome.status === "completed" && outstanding?.length ? "running" : outcome.status
+    const delivered = yield* children
+      .deliver(link, (commit) =>
+        sessions.synthetic({
+          commit,
+          id: link.notification_id,
+          sessionID: link.parent_id,
+          resume: false,
+          description: link.description,
+          text: BackgroundResult.render(
+            `kind="subagent" sessionID="${link.child_id}" state="${state}" description="${link.description}"`,
+            formatBody(body, link.child_id, outstanding),
+          ),
+          metadata: {
+            source: "subagent",
+            childID: link.child_id,
+            agent: link.agent,
+            promptID: link.prompt_id,
+            parentMessageID: link.parent_message_id,
+            parentCallID: link.parent_call_id,
+            state: outcome.status,
+          },
+        }),
+        readOutcome.pipe(
+          Effect.map(
+            (current) =>
+              current?.status === outcome.status &&
+              (current.status === "completed" ? current.output : current.error) === body,
+          ),
+        ),
+      )
+      .pipe(
+        Effect.onInterrupt(() => children.release(link)),
+        Effect.exit,
+      )
+    if (Exit.isSuccess(delivered) && delivered.value) {
+      yield* jobs.completeBackground(link.notification_id)
+      yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
+      return
+    }
+    yield* children.release(link)
+    if (Exit.isFailure(delivered) && Cause.hasInterrupts(delivered.cause))
+      return yield* Effect.failCause(delivered.cause)
+  }
 })

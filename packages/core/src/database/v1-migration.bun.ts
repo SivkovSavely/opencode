@@ -23,6 +23,7 @@ import { Agent } from "@opencode/schema/agent"
 import { Project } from "../project.js"
 import { AbsolutePath } from "../schema.js"
 import { ProjectTable } from "../project/sql.js"
+import { ExecutionImport } from "./execution-import.js"
 
 export type SourceMessage = {
   readonly id: string
@@ -602,6 +603,18 @@ export function run(
     Effect.gen(function* () {
       const db = (yield* Database.Service).db
       const global = yield* Global.Service
+      yield* ExecutionImport.capture(db, "native-legacy", (statement) => db.all(sql.raw(statement))).pipe(Effect.orDie)
+      const runtimeSource = nextPath(options, global.data)
+      if (runtimeSource && existsSync(runtimeSource))
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const source = yield* openNextDatabase(runtimeSource)
+            requireTextEvents(source)
+            yield* ExecutionImport.capture(db, runtimeSource, (statement) =>
+              Effect.sync(() => source.query(statement).all()),
+            )
+          }),
+        ).pipe(Effect.orDie)
       const state = yield* readState(db)
       if (state?.phase === "completed") return { status: "completed" as const }
       if (!(yield* hasLegacySessions(db))) return { status: "completed" as const }
@@ -639,6 +652,7 @@ export function run(
           )
           .pipe(Effect.orDie)
       const legacyTotal = (yield* db.get<{ value: number }>(sql`SELECT COUNT(*) AS value FROM session`))?.value ?? 0
+      yield* ExecutionImport.capture(db, "native-legacy", (statement) => db.all(sql.raw(statement)))
       const bookmarkColumn = yield* db.get<{ name: string }>(
         sql`SELECT name FROM pragma_table_info('session') WHERE name = 'bookmarked'`,
       )
@@ -986,6 +1000,7 @@ function importNextDatabase(
           if (source.inTransaction) source.run("ROLLBACK")
         }),
       )
+      yield* ExecutionImport.capture(db, sourcePath, (statement) => Effect.sync(() => source.query(statement).all()))
       const projects = new Map(
         selectNextRows<NextProject>(source, "project", NEXT_PROJECT_COLUMNS).map((project) => [project.id, project]),
       )

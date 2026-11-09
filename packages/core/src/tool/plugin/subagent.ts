@@ -6,13 +6,13 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Effect, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
-import { Job } from "../../job.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
+import { SessionMessage } from "../../session/message.js"
 
 export const name = "subagent"
 
@@ -60,7 +60,6 @@ export const Plugin = {
   id: "opencode.tool.subagent",
   effect: Effect.fn("SubagentTool.Plugin")(function* (ctx: Context) {
     const sessions = yield* Session.Service
-    const jobs = yield* Job.Service
     const agents = yield* Agent.Service
     const config = yield* Config.Service
     const permission = yield* Permission.Service
@@ -155,21 +154,64 @@ export const Plugin = {
                     ),
                   ))
 
-              // A child that is not draining yet must be admitted without waking: the job's resume
-              // owns the start, so the period cannot run before its boundary is registered.
-              const running =
-                existing !== undefined &&
-                ((yield* sessions.active).has(existing.id) || (yield* jobs.get(existing.id))?.status === "running")
-              yield* context.progress({ sessionID: child.id, status: "running" })
+              const saved = yield* sessions.get(child.id).pipe(Effect.orDie)
+              const fallback = saved.model || model ? undefined : yield* models.default()
+              const selectedModel =
+                saved.model ??
+                model ??
+                (fallback ? Model.Ref.make({ id: fallback.id, providerID: fallback.providerID }) : undefined)
+              if (!selectedModel)
+                return yield* new ToolFailure({ message: "No model is available for the child prompt" })
+              if (!saved.model)
+                yield* sessions.switchModel({ sessionID: child.id, model: selectedModel }).pipe(Effect.orDie)
+              const promptID = SessionMessage.ID.create()
+              const recovery = {
+                kind: "subagent" as const,
+                parentSessionID: context.sessionID,
+                childSessionID: child.id,
+                parentMessageID: context.messageID,
+                parentCallID: context.id,
+                promptID,
+                agent: agent.name,
+                description: input.description,
+              }
+              const prepared = yield* subagents.prepare({
+                prompt_id: promptID,
+                child_id: child.id,
+                parent_id: parent.id,
+                parent_message_id: context.messageID,
+                parent_call_id: context.id,
+                directory: parent.location.directory,
+                workspace_id: parent.location.workspaceID,
+                agent: agent.id,
+                model: selectedModel,
+                description: input.description,
+                source: "tool",
+                input,
+                mode: "background",
+              })
+              if (!prepared)
+                return yield* new ToolFailure({
+                  message: "Child prompt linkage conflicts with an existing or cancelled call",
+                })
+              yield* context.progress({
+                sessionID: child.id,
+                messageID: promptID,
+                parentMessageID: context.messageID,
+                parentCallID: context.id,
+                status: "running",
+              })
 
+              // Persist the exact prepared admission before the prompt-specific Job can start execution.
               yield* sessions
                 .prompt({
+                  id: promptID,
                   sessionID: child.id,
                   text:
                     existing === undefined
                       ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
                       : input.prompt,
-                  ...(running ? {} : { resume: false }),
+                  resume: false,
                 })
                 .pipe(
                   Effect.mapError(
@@ -177,13 +219,6 @@ export const Plugin = {
                   ),
                 )
 
-              const recovery = {
-                kind: "subagent" as const,
-                parentSessionID: context.sessionID,
-                childSessionID: child.id,
-                agent: agent.name,
-                description: input.description,
-              }
               yield* subagents.start(recovery)
               return backgroundResult(child.id)
             }).pipe(

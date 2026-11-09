@@ -524,6 +524,21 @@ export type SessionQueueDelivery = "queue" | "steer"
 
 export type SessionQueueState = "pending" | "claimed" | "uncertain" | "delivered" | "deleted"
 
+export type SessionRecoveryStatus = {
+  state: string
+  executionID: string | null
+  lineage: string | null
+  fence: number
+  desiredActive: boolean
+  liveness: "live" | "dead" | "unknown"
+  crashAttempts: number
+  preparationAttempts: number
+  retryAt: number | null
+  preparationRetryAt: number | null
+  warning: string
+  reconciliation: Array<{ id: string; classification: string; reason: string }>
+}
+
 export type ReferenceGitSource = { type: "git"; repository: string; branch?: string }
 
 export type VcsBranch = { current?: string; default?: string }
@@ -5981,6 +5996,32 @@ export type ExperimentalQueueFlushInput = {
 }
 
 export type ExperimentalQueueFlushOutput = { data: SessionQueueSnapshot }["data"]
+
+export type ExperimentalRecoveryStatusInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+}
+
+export type ExperimentalRecoveryStatusOutput = { data: SessionRecoveryStatus }["data"]
+
+export type ExperimentalRecoveryContinueInput = {
+  readonly scope: {
+    readonly sessionID: string
+    readonly projectID: string
+    readonly directory: string
+    readonly workspaceID?: string
+  }
+  readonly executionID: string
+  readonly lineage: string
+  readonly fence: number
+  readonly state: string
+  readonly acknowledgeUncertainEffects: true
+  readonly reason: string
+}
+
+export type ExperimentalRecoveryContinueOutput = { data: SessionRecoveryStatus }["data"]
 
 export type ShellListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

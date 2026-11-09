@@ -171,19 +171,24 @@ const toolResult = (tool: SessionMessage.AssistantTool, native: NativeMetadata |
 // Sessions migrated from V1 never recorded `time.ran`, so a completed call also counts as run.
 const ranTool = (item: SessionMessage.AssistantContent) =>
   item.type === "tool" && (item.time.ran !== undefined || item.state.status === "completed")
+const uncertainTool = (item: SessionMessage.AssistantContent) =>
+  item.type === "tool" && item.state.status === "error" && item.state.error.type === "tool.uncertain"
 
 const assistant = (message: SessionMessage.Assistant, model: Model.Ref, metadataKey: string) => {
   const sameProvider = message.model.providerID === model.providerID
   const sameModel = sameProvider && message.model.id === model.id
   // A failed stream is retried from what had already happened: the local calls that ran and everything
   // before them. Cutting after a local call's result keeps the retried request from ending on an assistant
-  // reply; hosted calls after it are provider-side reads, so the retry can redo them.
+  // reply; hosted calls after it are provider-side reads, so the retry can redo them. An uncertain tool
+  // from recovery stays visible even when the process stopped before a call record was committed.
   const kept =
     message.error === undefined || message.error.type === "aborted"
       ? message.content
       : message.content.slice(
           0,
-          message.content.findLastIndex((item) => item.type === "tool" && item.executed !== true && ranTool(item)) + 1,
+          message.content.findLastIndex(
+            (item) => uncertainTool(item) || (item.type === "tool" && item.executed !== true && ranTool(item)),
+          ) + 1,
         )
   // A stream cut by Esc, a crash or a failure may end mid-block, so its last block's provider state is not
   // replayed, and reasoning is only replayed once the model moved on to output. Calls it cut off before
@@ -195,6 +200,7 @@ const assistant = (message: SessionMessage.Assistant, model: Model.Ref, metadata
         (item) =>
           item.type !== "tool" ||
           ranTool(item) ||
+          uncertainTool(item) ||
           (item.state.status === "error" && item.state.error.type.startsWith("tool.input")),
       )
     : kept

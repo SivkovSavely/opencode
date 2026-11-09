@@ -10,6 +10,7 @@ import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
 import { Instance } from "../instance/service.js"
 import { SessionEvent } from "./event.js"
+import { SessionExecutionImportTable, SessionExecutionTable } from "./execution/sql.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
 import { SessionQueueMaterializer } from "./queue-materializer-service.js"
@@ -48,11 +49,12 @@ export interface Interface {
     sessionID: SessionSchema.ID,
     mode: SessionInbox.Promotable,
   ) => Effect.Effect<{ readonly prompt: boolean; readonly delivered: boolean }, SessionQueueStore.Error>
-  readonly begin: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly begin: (sessionID: SessionSchema.ID, recovery?: boolean) => Effect.Effect<void>
   readonly end: (sessionID: SessionSchema.ID, failed: boolean) => Effect.Effect<void>
   readonly stop: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly bind: (
     wake: (sessionID: SessionSchema.ID, mode?: SessionInbox.Promotable) => Effect.Effect<void>,
+    awaitPrepared?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
   ) => Effect.Effect<void>
 }
 
@@ -89,6 +91,7 @@ const layer = Layer.effect(
     const owner = identity ? JSON.stringify(identity) : unknownOwner
     const dispatch = {
       wake: (_sessionID: SessionSchema.ID, _mode?: SessionInbox.Promotable): Effect.Effect<void> => Effect.void,
+      awaitPrepared: (_sessionID: SessionSchema.ID): Effect.Effect<void> => Effect.void,
     }
     const state = (sessionID: SessionSchema.ID) => {
       const existing = states.get(sessionID)
@@ -161,12 +164,25 @@ const layer = Layer.effect(
       const current = state(sessionID)
       if (current.active) return current.recovery
       const session = yield* db
-        .select({ suspended: SessionTable.time_suspended })
+        .select({
+          suspended: SessionTable.time_suspended,
+          desired: SessionExecutionTable.desired_active,
+          execution: SessionExecutionTable.state,
+          imported: SessionExecutionImportTable.session_id,
+        })
         .from(SessionTable)
+        .leftJoin(SessionExecutionTable, eq(SessionExecutionTable.session_id, SessionTable.id))
+        .leftJoin(SessionExecutionImportTable, eq(SessionExecutionImportTable.session_id, SessionTable.id))
         .where(eq(SessionTable.id, sessionID))
         .get()
         .pipe(Effect.orDie)
-      return session?.suspended !== null && session?.suspended !== undefined
+      return (
+        !!session &&
+        (session.suspended !== null ||
+          session.desired === true ||
+          session.execution === "recovery_needed" ||
+          session.imported !== null)
+      )
     })
     const requireRecovered = Effect.fn("SessionQueue.requireRecovered")(function* (sessionID: SessionSchema.ID) {
       if (yield* recovering(sessionID))
@@ -237,6 +253,7 @@ const layer = Layer.effect(
       id: string,
       revision: number,
     ) {
+      yield* dispatch.awaitPrepared(scope.sessionID)
       const current = state(scope.sessionID)
       const epoch = current.epoch
       const active = current.active
@@ -471,23 +488,28 @@ const layer = Layer.effect(
       eligible,
       boundary,
       stop,
-      bind: (wake) =>
+      bind: (wake, awaitPrepared) =>
         Effect.sync(() => {
           dispatch.wake = wake
+          dispatch.awaitPrepared = awaitPrepared ?? (() => Effect.void)
         }),
       submit: (scope, input, options) =>
-        operations.withLock(scope.sessionID)(
-          Effect.gen(function* () {
-            yield* store.snapshot(scope)
-            yield* SessionQueueMigration.ensure(db, scope.sessionID)
-            const receipt = yield* store.submit(scope, input)
-            if (receipt.state === "pending" && receipt.delivery === "steer" && !receipt.messageID)
-              yield* prepareVisible(scope, receipt.id, (yield* store.snapshot(scope)).revision)
-            if (options?.wake !== false && receipt.state === "pending")
-              yield* wake(scope.sessionID, receipt.delivery === "steer" ? "steer" : "input")
-            const row = yield* store.read(scope, receipt.id)
-            return { ...receipt, state: row.state, ...(row.message_id ? { messageID: row.message_id } : {}) }
-          }),
+        dispatch.awaitPrepared(scope.sessionID).pipe(
+          Effect.andThen(
+            operations.withLock(scope.sessionID)(
+              Effect.gen(function* () {
+                yield* store.snapshot(scope)
+                yield* SessionQueueMigration.ensure(db, scope.sessionID)
+                const receipt = yield* store.submit(scope, input)
+                if (receipt.state === "pending" && receipt.delivery === "steer" && !receipt.messageID)
+                  yield* prepareVisible(scope, receipt.id, (yield* store.snapshot(scope)).revision)
+                if (options?.wake !== false && receipt.state === "pending")
+                  yield* wake(scope.sessionID, receipt.delivery === "steer" ? "steer" : "input")
+                const row = yield* store.read(scope, receipt.id)
+                return { ...receipt, state: row.state, ...(row.message_id ? { messageID: row.message_id } : {}) }
+              }),
+            ),
+          ),
         ),
       resume: (scope, revision) =>
         operations.withLock(scope.sessionID)(
@@ -525,7 +547,7 @@ const layer = Layer.effect(
             yield* wake(scope.sessionID)
           }),
         ),
-      begin: Effect.fn("SessionQueue.begin")(function* (sessionID) {
+      begin: Effect.fn("SessionQueue.begin")(function* (sessionID, recovery) {
         const current = state(sessionID)
         current.epoch++
         current.active = randomUUID()
@@ -535,7 +557,7 @@ const layer = Layer.effect(
           .where(eq(SessionTable.id, sessionID))
           .get()
           .pipe(Effect.orDie)
-        current.recovery = session?.suspended !== null && session?.suspended !== undefined
+        current.recovery = recovery === true || (session?.suspended !== null && session?.suspended !== undefined)
         if (current.recovery) {
           current.flush = undefined
           yield* store.settle(sessionID, { owner, intent: "", failed: true })

@@ -31,7 +31,7 @@ import { SessionTitle } from "../title.js"
 import { MediaLimit } from "../media-limit.js"
 import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
-import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
+import { DrainResult, reach, Service, type Execution, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
@@ -44,6 +44,7 @@ import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
 import { SessionQueueRuntime } from "../queue-runtime.js"
+import { SessionExecutionToolTable } from "../execution/sql.js"
 
 const MAX_MEDIA_RECOVERIES = 4
 
@@ -93,12 +94,13 @@ const layer = Layer.effect(
     const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
       const sessionID = input.sessionID
       const promotable = input.promotable ?? "input"
+      const isolated = input.execution?.recovery === true
       let at: Position = input.at ?? { _tag: "Fresh", forced: false }
       // The step allowance. `at` carries it for a handoff: a mid-turn reset to step 1 always runs
       // that step, which records the next position, before the next handoff can happen.
       let step = at._tag === "Continue" ? at.step : 1
       let entering = true
-      if (at._tag === "Fresh" && !at.forced) {
+      if (!isolated && at._tag === "Fresh" && !at.forced) {
         const pending = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
         if (
           (pending._tag === "Empty" || pending._tag === "Parked") &&
@@ -107,42 +109,49 @@ const layer = Layer.effect(
           return DrainResult.Complete()
       }
       yield* plugins.awaitActivation
-      yield* settleStaleCompactions(sessionID)
-      yield* settleStaleToolCalls(sessionID)
+      const guard = input.execution?.guard.pipe(Effect.orDie) ?? Effect.void
+      const repair = settleStaleCompactions(sessionID, guard).pipe(
+        Effect.andThen(settleStaleToolCalls(sessionID, guard)),
+      )
+      yield* input.execution ? input.execution.prepare(repair) : repair
+      yield* input.execution?.ready ?? Effect.void
 
       const advanceToStep = Effect.fn("SessionRunner.advanceToStep")(() =>
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             while (true) {
+              yield* input.execution?.guard ?? Effect.void
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
                 return DrainResult.Reloaded({ at })
               }
               // Location entry and idle boundaries allow queued controls, not necessarily queued prompts.
-              const pending = yield* inbox.serialized(
-                sessionID,
-                Effect.gen(function* () {
-                  const next = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
-                  if (next._tag !== "Control") return next
-                  const item = next.item
-                  if (item.type === "compaction")
-                    yield* bus.publishAll([
-                      [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
-                      [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: item.id }],
-                    ])
-                  if (item.type === "move")
-                    yield* restore(
-                      Effect.gen(function* () {
-                        yield* modelTransport.close(sessionID)
+              const pending: SessionInbox.Boundary = isolated
+                ? { _tag: "Empty" }
+                : yield* inbox.serialized(
+                    sessionID,
+                    Effect.gen(function* () {
+                      const next = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
+                      if (next._tag !== "Control") return next
+                      const item = next.item
+                      if (item.type === "compaction")
                         yield* bus.publishAll([
-                          [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
-                          [SessionEvent.Moved, { sessionID, ...item.payload }],
+                          [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }, { commit: () => guard }],
+                          [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: item.id }],
                         ])
-                      }),
-                    )
-                  return next
-                }),
-              )
+                      if (item.type === "move")
+                        yield* restore(
+                          Effect.gen(function* () {
+                            yield* modelTransport.close(sessionID)
+                            yield* bus.publishAll([
+                              [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }, { commit: () => guard }],
+                              [SessionEvent.Moved, { sessionID, ...item.payload }],
+                            ])
+                          }),
+                        )
+                      return next
+                    }),
+                  )
               // Anything but a steer outside a turn starts a fresh one, with a fresh step allowance.
               const steered =
                 pending._tag === "Control"
@@ -212,11 +221,13 @@ const layer = Layer.effect(
               }
               // Native controls and already-admitted native prompts own their boundary. In a turn
               // or when such a prompt is pending, compatibility may only deliver attached steers.
-              const delivered = yield* restore(
-                queue
-                  .boundary(sessionID, at._tag === "Continue" || pending._tag === "Promote" ? "steer" : promotable)
-                  .pipe(Effect.mapError(queueError)),
-              )
+              const delivered = isolated
+                ? { delivered: false, prompt: false }
+                : yield* restore(
+                    queue
+                      .boundary(sessionID, at._tag === "Continue" || pending._tag === "Promote" ? "steer" : promotable)
+                      .pipe(Effect.mapError(queueError)),
+                  )
               if (delivered.delivered && !delivered.prompt) {
                 if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
                 continue
@@ -233,7 +244,11 @@ const layer = Layer.effect(
                   if (!steer.delivered) break
                 }
               }
-              if ((at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) && pending._tag !== "Promote") {
+              if (
+                !isolated &&
+                (at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) &&
+                pending._tag !== "Promote"
+              ) {
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
                 if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
                 // The Session would go idle; a plugin may admit input to keep this execution working.
@@ -256,10 +271,9 @@ const layer = Layer.effect(
                 Effect.gen(function* () {
                   const selected = yield* prepareContext(sessionID)
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
-                  const promoted = yield* inbox.promote(
-                    sessionID,
-                    entering && at._tag !== "Continue" ? promotable : "steer",
-                  )
+                  const promoted = isolated
+                    ? 0
+                    : yield* inbox.promote(sessionID, entering && at._tag !== "Continue" ? promotable : "steer", guard)
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
                   if (
@@ -288,7 +302,6 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
-        yield* input.execution?.checkpoint ?? Effect.void
         yield* input.execution?.guard ?? Effect.void
         const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason, input.execution)
         if (isolated && !continuing) return DrainResult.Complete()
@@ -333,7 +346,7 @@ const layer = Layer.effect(
     ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
-      const retry = yield* SessionRunnerRetry.make(bus, sessionID)
+      const retry = yield* SessionRunnerRetry.make(bus, sessionID, execution)
       let initial: SessionContext.Loaded | undefined = first
       let recoverOverflow = true
       let mediaRecoveries = MAX_MEDIA_RECOVERIES
@@ -341,6 +354,7 @@ const layer = Layer.effect(
       let recoverContinuation = true
       let retryAttempt: number | undefined
       while (true) {
+        yield* execution?.guard ?? Effect.void
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const loaded =
           initial ??
@@ -409,6 +423,7 @@ const layer = Layer.effect(
             : undefined
         const outcome = yield* steps
           .attempt({
+            execution,
             isLocationClosed: lifecycle.isClosed,
             interruption,
             stopReason,
@@ -421,7 +436,11 @@ const layer = Layer.effect(
             prepared: {
               ...prepared,
               // A tool call can arrive during a reload; its permission check reads the session's agent.
-              executeTool: (call) => plugins.awaitActivation.pipe(Effect.andThen(prepared.executeTool(call))),
+              executeTool: (call) =>
+                plugins.awaitActivation.pipe(
+                  Effect.andThen((execution?.guard ?? Effect.void).pipe(Effect.orDie)),
+                  Effect.andThen(Effect.suspend(() => prepared.executeTool(call))),
+                ),
             },
             ...(endsTurnTool === undefined ? {} : { endsTurnTool }),
             retryAttempt,
@@ -552,7 +571,13 @@ const layer = Layer.effect(
                 },
               })
             if (outcome.needsContinuation) return true
-            yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
+            yield* bus.publish(
+              SessionEvent.Synthetic,
+              { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT },
+              {
+                commit: () => (execution?.guard ?? Effect.void).pipe(Effect.orDie),
+              },
+            )
             assistantMessageID = SessionMessage.ID.create()
           }),
           Compacted: Effect.fnUntraced(function* () {
@@ -576,6 +601,7 @@ const layer = Layer.effect(
 
     const settleStaleCompactions = Effect.fn("SessionRunner.settleStaleCompactions")(function* (
       sessionID: SessionSchema.ID,
+      guard: Effect.Effect<void>,
     ) {
       // A process death skips compaction finalizers. Include orphans behind a
       // completed checkpoint, and settle newest first to match event projection.
@@ -595,36 +621,98 @@ const layer = Layer.effect(
       for (const row of rows) {
         const message = yield* SessionHistory.decodeMessageRow(row)
         if (message.type !== "compaction") continue
-        yield* bus.publish(SessionEvent.Compaction.Failed, {
-          sessionID,
-          reason: message.reason,
-          inputID: message.id,
-          error: { type: "compaction.interrupted", message: "Compaction was interrupted" },
-        })
+        yield* bus.publish(
+          SessionEvent.Compaction.Failed,
+          {
+            sessionID,
+            reason: message.reason,
+            inputID: message.id,
+            error: { type: "compaction.interrupted", message: "Compaction was interrupted" },
+          },
+          { commit: () => guard },
+        )
       }
     })
 
     const settleStaleToolCalls = Effect.fn("SessionRunner.settleStaleToolCalls")(function* (
       sessionID: SessionSchema.ID,
+      guard: Effect.Effect<void>,
     ) {
       for (const message of yield* SessionHistory.incompleteAssistants(db, sessionID)) {
         if (message.type !== "assistant") continue
         for (const tool of message.content) {
           if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
-          const metadata = tool.state.status === "running" ? tool.state.metadata : undefined
+          const evidence = yield* db
+            .select()
+            .from(SessionExecutionToolTable)
+            .where(
+              and(
+                eq(SessionExecutionToolTable.session_id, sessionID),
+                eq(SessionExecutionToolTable.assistant_id, message.id),
+                eq(SessionExecutionToolTable.call_id, tool.id),
+              ),
+            )
+            .get()
+            .pipe(Effect.orDie)
+          const metadata = { ...(tool.state.status === "running" ? tool.state.metadata : {}), ...evidence?.metadata }
           const childID =
-            tool.name === "subagent" && typeof metadata?.sessionID === "string" ? metadata.sessionID : undefined
-          yield* bus.publish(SessionEvent.Tool.Failed, {
-            sessionID,
-            assistantMessageID: message.id,
-            id: tool.id,
-            error: {
-              type: "aborted",
-              message: `Tool execution interrupted: ${tool.name}${childID ? ` (sessionID: ${childID})` : ""}`,
+            tool.name === "subagent" && typeof metadata.sessionID === "string" ? metadata.sessionID : undefined
+          const label = childID ? `${tool.name} (sessionID: ${childID})` : tool.name
+          const retainedInput = evidence?.raw_input
+          // A bare input start has no call, arguments, or progress to replay to the provider.
+          const uncertain =
+            tool.state.status === "running" ||
+            tool.state.input !== "" ||
+            !!retainedInput ||
+            Object.keys(metadata).length > 0
+          const failure = [
+            SessionEvent.Tool.Failed,
+            {
+              sessionID,
+              assistantMessageID: message.id,
+              id: tool.id,
+              error: uncertain
+                ? {
+                    type: "tool.uncertain",
+                    message: `Tool execution was interrupted: ${label}. Its outcome is uncertain: it may have partially or fully executed. Inspect current state before repeating non-idempotent work. Any retained output is incomplete.`,
+                  }
+                : { type: "aborted", message: `Tool execution interrupted: ${label}` },
+              ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+              executed: tool.executed === true,
             },
-            ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
-            executed: tool.executed === true,
-          })
+            {
+              commit: () =>
+                guard.pipe(
+                  Effect.andThen(
+                    evidence
+                      ? db
+                          .delete(SessionExecutionToolTable)
+                          .where(
+                            and(
+                              eq(SessionExecutionToolTable.session_id, sessionID),
+                              eq(SessionExecutionToolTable.assistant_id, message.id),
+                              eq(SessionExecutionToolTable.call_id, tool.id),
+                              eq(SessionExecutionToolTable.fence, evidence.fence),
+                              eq(SessionExecutionToolTable.attempt_id, evidence.attempt_id),
+                            ),
+                          )
+                          .pipe(Effect.orDie, Effect.asVoid)
+                      : Effect.void,
+                  ),
+                ),
+            },
+          ] as const
+          if (tool.state.status === "streaming" && retainedInput) {
+            yield* bus.publishAll([
+              [
+                SessionEvent.Tool.Input.Ended,
+                { sessionID, assistantMessageID: message.id, id: tool.id, text: retainedInput },
+              ],
+              failure,
+            ])
+            continue
+          }
+          yield* bus.publish(...failure)
         }
         yield* settleAssistant(sessionID, message.id)
       }

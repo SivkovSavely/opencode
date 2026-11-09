@@ -28,6 +28,7 @@ import { SessionCompaction } from "./compaction.js"
 import { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
+import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
 import { SessionQueueStore } from "./queue-store.js"
 import { SessionQueueFormat } from "./queue-format.js"
@@ -316,7 +317,7 @@ const layer = Layer.effect(
         yield* input.commit([delivered])
         yield* Effect.forEach(
           prepared.tasks ?? [],
-          (task) =>
+          (task, index) =>
             Effect.gen(function* () {
               yield* input.guard
               const child = yield* sessions.create({
@@ -326,6 +327,28 @@ const layer = Layer.effect(
                 model: task.model,
               })
               const text = ["You are a subagent spawned by another session.", task.prompt].join("\n")
+              const promptID = SessionMessage.ID.create()
+              const parentCallID = `queue:${input.messageID}:${index}`
+              const linked = yield* subagents.prepare({
+                prompt_id: promptID,
+                child_id: child.id,
+                parent_id: session.id,
+                parent_message_id: input.messageID,
+                parent_call_id: parentCallID,
+                directory: session.location.directory,
+                workspace_id: session.location.workspaceID,
+                agent: task.agent,
+                model: task.model ?? child.model ?? prepared.selection.model,
+                description: task.description,
+                source: "queue",
+                input: { prompt: task.prompt },
+                mode: "background",
+              })
+              if (!linked)
+                return yield* new SessionQueueStore.Error({
+                  code: "conflict",
+                  message: "Prepared child linkage conflicts with an existing or cancelled call",
+                })
               const prefix = text.length - task.prompt.length
               const references = <T extends { readonly mention?: PromptMention }>(items: readonly T[] | undefined) =>
                 items?.map((item) =>
@@ -341,6 +364,7 @@ const layer = Layer.effect(
                     : item,
                 )
               yield* sessions.prompt({
+                id: promptID,
                 sessionID: child.id,
                 text,
                 files: references(task.files),
@@ -354,6 +378,9 @@ const layer = Layer.effect(
                 childSessionID: child.id,
                 agent: task.agent,
                 description: task.description,
+                promptID,
+                parentMessageID: input.messageID,
+                parentCallID,
               }
               yield* subagents.start(recovery)
             }),

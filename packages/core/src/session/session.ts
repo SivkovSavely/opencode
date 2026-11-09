@@ -1,6 +1,8 @@
 export * as Session from "./session.js"
 
 import { DateTime, Effect, Fiber, Scope } from "effect"
+import { and, eq, isNull } from "drizzle-orm"
+import { SessionChildTable } from "./execution/sql.js"
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Permission } from "@opencode/schema/permission"
@@ -21,6 +23,7 @@ import {
   NotFoundError,
   PromptConflictError,
   ShellStartError,
+  SyntheticConflictError,
 } from "./error.js"
 import { SessionEvent } from "./event.js"
 import { SessionExecution } from "./execution.js"
@@ -33,7 +36,6 @@ import { SessionShell } from "./shell.js"
 import { SessionSkill } from "./skill.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
-import { SessionSynthetic } from "./synthetic.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 
 const bookmarkLocks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
@@ -177,7 +179,7 @@ export const make = Effect.fn("Session.make")(function* () {
     inboxID: SessionMessage.ID,
   ) {
     yield* mutatePending(sessionID, inboxID, admission.steer)
-    yield* execution.wake(sessionID)
+    yield* execution.wake(sessionID, true)
   }, Effect.uninterruptible)
   const queueInbox = Effect.fn("Session.queueInbox")(
     (sessionID: SessionSchema.ID, inboxID: SessionMessage.ID) => mutatePending(sessionID, inboxID, admission.queue),
@@ -187,6 +189,7 @@ export const make = Effect.fn("Session.make")(function* () {
     (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          yield* restore(execution.awaitPrepared(sessionID))
           const session = yield* get(sessionID)
           yield* requireOpen(session)
           const messageID = input.id ?? SessionMessage.ID.create()
@@ -208,6 +211,19 @@ export const make = Effect.fn("Session.make")(function* () {
                 id: messageID,
                 sessionID: session.id,
                 item,
+                // Keep the first hook-prepared child input with the exact receipt.
+                commit: () =>
+                  database.db
+                    .update(SessionChildTable)
+                    .set({ prepared: item.payload })
+                    .where(
+                      and(
+                        eq(SessionChildTable.prompt_id, messageID),
+                        eq(SessionChildTable.child_id, session.id),
+                        isNull(SessionChildTable.prepared),
+                      ),
+                    )
+                    .pipe(Effect.orDie, Effect.asVoid),
               })
             }).pipe(
               instances.provide(session),
@@ -217,7 +233,7 @@ export const make = Effect.fn("Session.make")(function* () {
           }).pipe(
             Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
           )
-          if (input.resume !== false) yield* execution.wake(sessionID)
+          if (input.resume !== false) yield* execution.wake(sessionID, true)
           // Checkpoint an accepted handoff before observing cancellation. Prompt preparation above stays interruptible.
           if (onAccepted) yield* onAccepted
           return admitted
@@ -228,6 +244,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; command: string },
   ) {
+    yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     yield* requireOpen(session)
     // The server owns completion recording even if the submitting client disconnects.
@@ -276,6 +293,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { messageID?: SessionMessage.ID; skill: Skill.ID; resume?: boolean },
   ) {
+    yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     yield* requireOpen(session)
     const skill = yield* SessionSkill.get({ session, skill: input.skill }).pipe(
@@ -300,6 +318,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; delivery?: SessionInbox.Delivery },
   ) {
+    yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     yield* requireOpen(session)
     if (session.revert) yield* SessionRevert.commit(bus, session)
@@ -313,7 +332,7 @@ export const make = Effect.fn("Session.make")(function* () {
       .pipe(
         Effect.catchTag("SessionInbox.LifecycleConflict", () => new CompactionConflictError({ sessionID, inputID })),
       )
-    yield* execution.wake(sessionID)
+    yield* execution.wake(sessionID, true)
     return admitted
   })
   const wait = Effect.fn("Session.wait")(function* (sessionID: SessionSchema.ID) {
@@ -325,9 +344,51 @@ export const make = Effect.fn("Session.make")(function* () {
     yield* requireOpen(session)
     yield* execution.resume(sessionID)
   })
-  const admitSynthetic = SessionSynthetic.make(store, admission, execution.wake)
-  const synthetic = (sessionID: SessionSchema.ID, input: Omit<Parameters<typeof admitSynthetic>[0], "sessionID">) =>
-    admitSynthetic({ ...input, sessionID })
+  const synthetic = Effect.fn("Session.synthetic")(
+    (
+      sessionID: SessionSchema.ID,
+      input: {
+        id?: SessionMessage.ID
+        text: string
+        description?: string
+        metadata?: Record<string, unknown>
+        delivery?: SessionInbox.Delivery
+        resume?: boolean
+        /** Internal SQL-only admission receipt. Never serialized into an inbox payload. */
+        commit?: () => Effect.Effect<void>
+      },
+    ) =>
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          yield* get(sessionID)
+          const inputID = input.id ?? SessionMessage.ID.create()
+          const admittedInput = {
+            type: "synthetic",
+            payload: SessionInbox.SyntheticPayload.make({
+              text: input.text,
+              description: input.description,
+              metadata: input.metadata,
+            }),
+            delivery: input.delivery ?? "steer",
+          } satisfies SessionInbox.Item
+          const admitted = yield* admission
+            .admit({
+              id: inputID,
+              sessionID,
+              item: admittedInput,
+              commit: input.commit,
+            })
+            .pipe(
+              Effect.catchTag(
+                "SessionInbox.LifecycleConflict",
+                () => new SyntheticConflictError({ sessionID, inputID }),
+              ),
+            )
+          if (input.resume !== false && !(yield* get(sessionID)).revert) yield* execution.wake(sessionID)
+          return admitted
+        }),
+      ),
+  )
   const interrupt = Effect.fn("Session.interrupt")(
     (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) =>
       Effect.uninterruptible(execution.interrupt(sessionID, options)),

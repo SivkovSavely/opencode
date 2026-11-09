@@ -3162,6 +3162,70 @@ export type ExperimentalQueueFlushOperation<E = never> = (
   input: ExperimentalQueueFlushInput,
 ) => Effect.Effect<ExperimentalQueueFlushOutput, E>
 
+export type ExperimentalRecoveryStatusInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+}
+export type ExperimentalRecoveryStatusOutput = {
+  readonly state: string
+  readonly executionID: string | null
+  readonly lineage: string | null
+  readonly fence: number
+  readonly desiredActive: boolean
+  readonly liveness: "live" | "dead" | "unknown"
+  readonly crashAttempts: number
+  readonly preparationAttempts: number
+  readonly retryAt: number | null
+  readonly preparationRetryAt: number | null
+  readonly warning: string
+  readonly reconciliation: ReadonlyArray<{
+    readonly id: string
+    readonly classification: string
+    readonly reason: string
+  }>
+}
+export type ExperimentalRecoveryStatusOperation<E = never> = (
+  input: ExperimentalRecoveryStatusInput,
+) => Effect.Effect<ExperimentalRecoveryStatusOutput, E>
+
+export type ExperimentalRecoveryContinueInput = {
+  readonly scope: {
+    readonly sessionID: Session.ID
+    readonly projectID: Project.ID
+    readonly directory: AbsolutePath
+    readonly workspaceID?: Workspace.ID | undefined
+  }
+  readonly executionID: string
+  readonly lineage: string
+  readonly fence: number
+  readonly state: string
+  readonly acknowledgeUncertainEffects: true
+  readonly reason: string
+}
+export type ExperimentalRecoveryContinueOutput = {
+  readonly state: string
+  readonly executionID: string | null
+  readonly lineage: string | null
+  readonly fence: number
+  readonly desiredActive: boolean
+  readonly liveness: "live" | "dead" | "unknown"
+  readonly crashAttempts: number
+  readonly preparationAttempts: number
+  readonly retryAt: number | null
+  readonly preparationRetryAt: number | null
+  readonly warning: string
+  readonly reconciliation: ReadonlyArray<{
+    readonly id: string
+    readonly classification: string
+    readonly reason: string
+  }>
+}
+export type ExperimentalRecoveryContinueOperation<E = never> = (
+  input: ExperimentalRecoveryContinueInput,
+) => Effect.Effect<ExperimentalRecoveryContinueOutput, E>
+
 export interface ExperimentalApi<E = never> {
   readonly persistentPty: {
     readonly read: ExperimentalPersistentPtyReadOperation<E>
@@ -3259,6 +3323,10 @@ export interface ExperimentalApi<E = never> {
     readonly update: ExperimentalQueueUpdateOperation<E>
     readonly resume: ExperimentalQueueResumeOperation<E>
     readonly flush: ExperimentalQueueFlushOperation<E>
+  }
+  readonly recovery: {
+    readonly status: ExperimentalRecoveryStatusOperation<E>
+    readonly continue: ExperimentalRecoveryContinueOperation<E>
   }
 }
 

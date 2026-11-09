@@ -64,10 +64,7 @@ let duringWake: Effect.Effect<void> = Effect.void
 const execution = Layer.succeed(
   SessionExecution.Service,
   SessionExecution.Service.of({
-    active: Effect.sync(() => new Set()),
-    isActive: () => Effect.succeed(false),
-    resume: () => Effect.void,
-    interrupt: () => Effect.succeed(false),
+    ...SessionExecution.noop(),
     wake: (sessionID) =>
       Effect.suspend(() => {
         wakes.push(sessionID)
@@ -75,7 +72,6 @@ const execution = Layer.succeed(
         duringWake = Effect.void
         return effect
       }),
-    awaitIdle: () => Effect.void,
   }),
 )
 const enabledEntries = [

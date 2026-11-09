@@ -75,6 +75,7 @@ test("exposes every standard HTTP API group", () => {
     "projects",
     "workspace",
     "queue",
+    "recovery",
     "migration",
     "usage",
     "flag",
@@ -106,6 +107,7 @@ test("exposes every standard HTTP API group", () => {
   expect(Object.keys(client.experimental.projects)).toEqual(["list", "update"])
   expect(Object.keys(client.experimental.workspace)).toEqual(["dispatch"])
   expect(Object.keys(client.experimental.queue)).toEqual(["snapshot", "submit", "update", "resume", "flush"])
+  expect(Object.keys(client.experimental.recovery)).toEqual(["status", "continue"])
 })
 
 test("nests a method under client.experimental exactly when its route is experimental", async () => {

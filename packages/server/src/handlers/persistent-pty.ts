@@ -37,6 +37,7 @@ import { makePush } from "./push"
 import { makeSpace } from "./space"
 import { type Outbound, runPtySocket } from "./pty-socket"
 import { makeQueue } from "./queue"
+import { makeRecovery } from "./recovery"
 
 export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experimental", (handlers) =>
   Effect.gen(function* () {
@@ -61,8 +62,11 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const projectList = yield* ProjectList.Service
     const workspaceDispatch = yield* makeWorkspaceDispatch
     const queue = yield* makeQueue
+    const recovery = yield* makeRecovery
 
     return handlers
+      .handle("recovery.status", (ctx) => recovery.status(ctx.query))
+      .handle("recovery.continue", (ctx) => recovery.continue(ctx.payload))
       .handle("queue.snapshot", (ctx) => queue.snapshot(ctx.query))
       .handle("queue.submit", (ctx) => queue.submit(ctx.payload.scope, ctx.payload.input, ctx.payload.wake))
       .handle("queue.update", (ctx) => queue.update(ctx.payload.scope, ctx.payload.input))

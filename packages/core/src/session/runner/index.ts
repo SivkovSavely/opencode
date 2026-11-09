@@ -5,6 +5,8 @@ import type { AIError } from "@opencode/ai/effect"
 import { Context, Data, Effect } from "effect"
 import { SessionSchema } from "../schema.js"
 import type { Promotable, Reach } from "../inbox.js"
+import type { SessionMessage } from "../message.js"
+import type { SessionExecutionStore } from "../execution/store.js"
 import type { AgentNotFoundError, MessageDecodeError, StepFailedError } from "../error.js"
 import { SessionRunnerModel } from "./model.js"
 import type { Instructions } from "../../instructions/index.js"
@@ -26,6 +28,25 @@ export type Position =
   | { readonly _tag: "Fresh"; readonly forced: boolean }
   | { readonly _tag: "Continue"; readonly step: number }
   | { readonly _tag: "BetweenTurns" }
+
+/** Captured once by the process-global owner, never reconstructed from a Session ID. */
+export interface Execution {
+  readonly retain: (
+    assistantID: SessionMessage.ID,
+    attemptID: string,
+    callID: string,
+    evidence: SessionExecutionStore.ToolEvidence | undefined,
+  ) => Effect.Effect<void>
+  readonly recovery: boolean
+  readonly valid: Effect.Effect<boolean>
+  /** Same fence, still occupied while user cancellation joins native tool cleanup. Cannot authorize new work. */
+  readonly settlementValid?: Effect.Effect<boolean>
+  readonly guard: Effect.Effect<void, StepFailedError>
+  readonly ready: Effect.Effect<void, StepFailedError>
+  readonly prepare: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E | StepFailedError>
+  readonly progress: Effect.Effect<void>
+  readonly retry: (at: number | null) => Effect.Effect<void, StepFailedError>
+}
 
 export type DrainResult = Data.TaggedEnum<{
   Complete: {}
@@ -57,6 +78,7 @@ export interface Interface {
     readonly interruption?: () => "user" | "shutdown" | undefined
     /** Records that the drain is about to stop itself deliberately, e.g. because the user declined a tool call. */
     readonly stopReason?: (reason: "user") => Effect.Effect<void>
+    readonly execution?: Execution
   }) => Effect.Effect<DrainResult, RunError>
 }
 

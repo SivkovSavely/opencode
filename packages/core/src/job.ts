@@ -12,6 +12,7 @@ import {
   Layer,
   Option,
   Ref,
+  Result,
   Schema,
   Scope,
   SynchronizedRef,
@@ -22,13 +23,22 @@ import type { Info as JobInfo } from "@opencode/schema/job"
 import { Bus } from "./bus.js"
 import { Database } from "./database/database.js"
 import { JobList } from "./job/list.js"
-import { type Recovery, RecoverySchema } from "./job/recovery.js"
+import { RecoverySchema } from "./job/recovery.js"
 import { JobTable } from "./job/sql.js"
 import { SessionMessage } from "./session/message.js"
 import { SessionInboxTable, SessionTable } from "./session/sql.js"
 import { SessionSchema } from "./session/schema.js"
 
-export type { Recovery }
+const ChildProvenance = Schema.Struct({
+  promptID: Schema.optionalKey(SessionMessage.ID),
+  parentMessageID: Schema.optionalKey(SessionMessage.ID),
+  parentCallID: Schema.optionalKey(Schema.String),
+})
+type NativeRecovery = typeof RecoverySchema.Type
+export type Recovery =
+  | Exclude<NativeRecovery, { kind: "subagent" }>
+  | (Extract<NativeRecovery, { kind: "subagent" }> & typeof ChildProvenance.Type)
+const decodeChildProvenance = Schema.decodeUnknownResult(ChildProvenance)
 
 /** A session-wide background request releases the outer blocker; its nested waits keep their own deadlines. */
 export const BlockingParent = Context.Reference<string | undefined>("@opencode/Job/BlockingParent", {
@@ -44,7 +54,7 @@ const Background = Schema.Struct({
   error: Schema.optionalKey(Schema.String),
 })
 
-export type Background = typeof Background.Type
+export type Background = Omit<typeof Background.Type, "recovery"> & { readonly recovery: Recovery }
 export type Status = Background["status"]
 
 export type SubagentReportState =
@@ -186,6 +196,7 @@ export interface Interface {
   readonly completeBackground: (notificationID: SessionMessage.ID, wakeParent?: SessionSchema.ID) => Effect.Effect<void>
   /** Whether an explicit caller cancellation stopped this job (not shutdown teardown). */
   readonly isCancelled: (id: string) => Effect.Effect<boolean>
+  readonly hasLinkedSubagent: (childID: SessionSchema.ID) => Effect.Effect<boolean>
   readonly currentGeneration: (
     id: string,
   ) => Effect.Effect<{ readonly generation: number; readonly running: boolean } | undefined>
@@ -509,7 +520,15 @@ export const make = Effect.gen(function* () {
       blockingSessions: new Map<SessionSchema.ID, number>(),
       info: {
         ...job.info,
-        ...(job.recovery ? { notificationID: job.info.notificationID ?? SessionMessage.ID.create() } : {}),
+        ...(job.recovery
+          ? {
+              notificationID:
+                job.info.notificationID ??
+                (job.recovery.kind === "subagent" && job.recovery.promptID
+                  ? SessionMessage.ID.make(`msg_child_notice_${job.recovery.promptID}`)
+                  : SessionMessage.ID.create()),
+            }
+          : {}),
       },
     }
     yield* persistBackground(next)
@@ -661,7 +680,13 @@ export const make = Effect.gen(function* () {
         status: row.status,
         ...(row.output !== null ? { output: row.output } : {}),
         ...(row.error !== null ? { error: row.error } : {}),
-      }),
+      }).pipe(Result.flatMap((item): Result.Result<Background, Schema.SchemaError> => {
+        const recovery = item.recovery
+        if (recovery.kind !== "subagent") return Result.succeed(item)
+        return decodeChildProvenance(row.recovery).pipe(
+          Result.map((provenance) => ({ ...item, recovery: { ...recovery, ...provenance } })),
+        )
+      })),
     )
   }).pipe(Effect.withSpan("Job.pendingBackground"))
 
@@ -729,6 +754,16 @@ export const make = Effect.gen(function* () {
 
   const isCancelled: Interface["isCancelled"] = Effect.fn("Job.isCancelled")(function* (id) {
     return (yield* SynchronizedRef.get(state.jobs)).get(id)?.cancelledByCaller === true
+  })
+
+  const hasLinkedSubagent: Interface["hasLinkedSubagent"] = Effect.fn("Job.hasLinkedSubagent")(function* (childID) {
+    return [...(yield* SynchronizedRef.get(state.jobs)).values()].some(
+      (job) =>
+        job.recovery?.kind === "subagent" &&
+        job.recovery.childSessionID === childID &&
+        job.recovery.promptID !== undefined &&
+        (job.info.status === "running" || job.cancelledByCaller),
+    )
   })
 
   const prepareSubagentReport: Interface["prepareSubagentReport"] = Effect.fn("Job.prepareSubagentReport")(
@@ -803,6 +838,7 @@ export const make = Effect.gen(function* () {
     backgroundJobs: JobList.read(db, state.jobs),
     completeBackground,
     isCancelled,
+    hasLinkedSubagent,
     currentGeneration,
     prepareSubagentReport,
     recordSubagentReport,

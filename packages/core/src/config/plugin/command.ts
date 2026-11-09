@@ -14,6 +14,8 @@ import { Command } from "../../command.js"
 import { Location } from "../../location.js"
 import { Session } from "../../session.js"
 import { SubagentJob } from "../../session/subagent-job.js"
+import { SessionMessage } from "../../session/message.js"
+import { SessionExecution } from "../../session/execution.js"
 import { ShellSelect } from "../../shell/select.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { ConfigMarkdown } from "../markdown.js"
@@ -40,6 +42,7 @@ export const Plugin = define({
     const agents = yield* Agent.Service
     const commands = yield* Command.Service
     const subagents = yield* SubagentJob.Service
+    const execution = yield* SessionExecution.Service
     const load = Effect.fn("ConfigCommandPlugin.load")(function* () {
       return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(Effect.map((documents) => documents.flat()))
     })
@@ -85,6 +88,7 @@ export const Plugin = define({
               }),
             execute: (input) =>
               Effect.gen(function* () {
+                yield* execution.awaitPrepared(input.sessionID)
                 const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
                 const commandAgent = agent === undefined ? undefined : (yield* ctx.agent.get({ agentID: agent })).data
                 const model =
@@ -109,8 +113,35 @@ export const Plugin = define({
                     agent: selected.id,
                     model: model ?? selected.info?.model ?? parent.model,
                   })
+                  const promptID = SessionMessage.ID.create()
+                  const markerID = SessionMessage.ID.create()
+                  const saved = yield* sessions.get(child.id)
+                  if (!saved.model) return yield* Effect.fail(new Error("Command child model was not resolved"))
+                  yield* sessions.synthetic({
+                    id: markerID,
+                    sessionID: parent.id,
+                    text: `Started subagent: ${command.description ?? name}`,
+                    resume: false,
+                  })
+                  const prepared = yield* subagents.prepare({
+                    prompt_id: promptID,
+                    child_id: child.id,
+                    parent_id: parent.id,
+                    parent_message_id: markerID,
+                    parent_call_id: `command:${markerID}`,
+                    directory: parent.location.directory,
+                    workspace_id: parent.location.workspaceID,
+                    agent: selected.id,
+                    model: saved.model,
+                    description: command.description ?? name,
+                    source: "queue",
+                    input: { command: name, text },
+                    mode: "background",
+                  })
+                  if (!prepared) return yield* Effect.fail(new Error("Command child linkage could not be recorded"))
                   yield* sessions.prompt({
                     ...input.prompt,
+                    id: promptID,
                     sessionID: child.id,
                     text: ["You are a subagent spawned by another session.", text].join("\n"),
                     resume: false,
@@ -119,6 +150,9 @@ export const Plugin = define({
                     kind: "subagent" as const,
                     parentSessionID: parent.id,
                     childSessionID: child.id,
+                    promptID,
+                    parentMessageID: markerID,
+                    parentCallID: `command:${markerID}`,
                     agent: selected.id,
                     description: command.description ?? name,
                   }

@@ -8,18 +8,20 @@ import type { SessionMessage } from "../message.js"
  * Progress is only published as an ephemeral event, so message reads overlay it onto running tool
  * parts; this keeps clients that load a session mid-call from seeing empty metadata.
  */
-const live = new Map<string, Map<string, Tool.Metadata>>()
+type Progress = { readonly metadata: Tool.Metadata; readonly attempt?: string }
+const live = new Map<string, Map<string, Progress>>()
 
-export function set(messageID: string, callID: string, metadata: Tool.Metadata) {
-  const calls = live.get(messageID) ?? new Map<string, Tool.Metadata>()
-  calls.set(callID, metadata)
+export function set(messageID: string, callID: string, metadata: Tool.Metadata, attempt?: string) {
+  const calls = live.get(messageID) ?? new Map<string, Progress>()
+  calls.set(callID, { metadata, attempt })
   live.set(messageID, calls)
 }
 
-export function clear(messageID: string, callID?: string) {
+export function clear(messageID: string, callID?: string, attempt?: string) {
   if (callID === undefined) return void live.delete(messageID)
   const calls = live.get(messageID)
   if (!calls) return
+  if (attempt !== undefined && calls.get(callID)?.attempt !== attempt) return
   calls.delete(callID)
   if (calls.size === 0) live.delete(messageID)
 }
@@ -33,9 +35,9 @@ export function overlay(message: SessionMessage.Info | SessionMessage.MediaInfo)
   return { ...message, content: message.content.map((part) => overlayPart(part, calls)) }
 }
 
-function overlayPart(part: SessionMessage.AssistantContent, calls: Map<string, Tool.Metadata>) {
+function overlayPart(part: SessionMessage.AssistantContent, calls: Map<string, Progress>) {
   if (part.type !== "tool" || part.state.status !== "running") return part
-  const metadata = calls.get(part.id)
+  const metadata = calls.get(part.id)?.metadata
   if (metadata === undefined) return part
   return { ...part, state: { ...part.state, metadata: { ...part.state.metadata, ...metadata } } }
 }

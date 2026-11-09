@@ -1,0 +1,609 @@
+export * as SessionChild from "./child.js"
+
+import { randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
+import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm"
+import { Effect } from "effect"
+import type { Database } from "../database/database.js"
+import { Bus } from "../bus.js"
+import type { Job } from "../job.js"
+import type { SessionStore } from "./store.js"
+import { SessionChildTable, SessionExecutionTable, SessionExecutionToolTable } from "./execution/sql.js"
+import { SessionExecutionStore } from "./execution/store.js"
+import { SessionInbox } from "./inbox.js"
+import { SessionInboxTable, SessionMessageTable, SessionTable } from "./sql.js"
+import { SessionMessage } from "./message.js"
+import { SessionEvent } from "./event.js"
+import type { SessionSchema } from "./schema.js"
+import { SubagentCompletion } from "./subagent-completion.js"
+
+export type Link = typeof SessionChildTable.$inferSelect
+export type Input = Omit<
+  typeof SessionChildTable.$inferInsert,
+  | "notification_id"
+  | "notification_state"
+  | "notification_owner"
+  | "notification_process"
+  | "parent_execution_id"
+  | "parent_attempt_id"
+  | "original_input"
+  | "current"
+  | "child_directory"
+  | "child_workspace_id"
+  | "parent_project_id"
+  | "child_project_id"
+>
+
+export const make = Effect.fn("SessionChild.make")(function* (
+  db: Database.Interface["db"],
+  store: SessionStore.Interface,
+  bus: Bus.Interface,
+) {
+  const identity = yield* SessionExecutionStore.make(db)
+  const owner = randomUUID()
+  const read = (promptID: SessionMessage.ID) =>
+    db.select().from(SessionChildTable).where(eq(SessionChildTable.prompt_id, promptID)).get().pipe(Effect.orDie)
+  const links = (parentID: SessionSchema.ID) =>
+    db.select().from(SessionChildTable).where(eq(SessionChildTable.parent_id, parentID)).all().pipe(Effect.orDie)
+  const matches = (link: Link, recovery: Extract<Job.Recovery, { kind: "subagent" }>) =>
+    link.prompt_id === recovery.promptID &&
+    link.child_id === recovery.childSessionID &&
+    link.parent_id === recovery.parentSessionID &&
+    link.parent_message_id === recovery.parentMessageID &&
+    link.parent_call_id === recovery.parentCallID
+  const latestPrompt = (childID: SessionSchema.ID) =>
+    db.select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
+      .from(SessionMessageTable)
+      .where(and(eq(SessionMessageTable.session_id, childID), eq(SessionMessageTable.type, "user")))
+      .orderBy(desc(SessionMessageTable.seq))
+      .get()
+      .pipe(Effect.orDie)
+  const validate = Effect.fn("SessionChild.validate")(function* (link: Link, stopping = false) {
+    const saved = yield* read(link.prompt_id)
+    if (!saved || saved.cancelled || !saved.current) return false
+    const parent = yield* store.get(link.parent_id)
+    const child = yield* store.get(link.child_id)
+    if (!parent || !child || child.parentID !== parent.id) return false
+    if (
+      parent.projectID !== (link.parent_project_id ?? parent.projectID) ||
+      child.projectID !== (link.child_project_id ?? parent.projectID)
+    )
+      return false
+    if (
+      parent.location.directory !== link.directory ||
+      (parent.location.workspaceID ?? null) !== link.workspace_id ||
+      child.location.directory !== (link.child_directory ?? link.directory) ||
+      (child.location.workspaceID ?? null) !==
+        (link.child_directory === null ? link.workspace_id : link.child_workspace_id)
+    )
+      return false
+    if (
+      child.agent !== link.agent ||
+      child.model?.id !== link.model.id ||
+      child.model.providerID !== link.model.providerID ||
+      (child.model.variant ?? "default") !== (link.model.variant ?? "default")
+    )
+      return false
+    const execution = yield* db
+      .select()
+      .from(SessionExecutionTable)
+      .where(eq(SessionExecutionTable.session_id, parent.id))
+      .get()
+      .pipe(Effect.orDie)
+    if (
+      execution &&
+      ((!stopping && !execution.desired_active && execution.state !== "completed") ||
+        execution.state === "recovery_needed")
+    )
+      return false
+    if (!stopping) {
+      const blocked = yield* db
+        .get(
+          sql`WITH RECURSIVE ancestors(id) AS (
+        SELECT parent_id FROM session_v2 WHERE id = ${parent.id}
+        UNION SELECT s.parent_id FROM session_v2 s JOIN ancestors a ON s.id = a.id
+      ) SELECT 1 FROM session_execution e WHERE e.session_id IN (SELECT id FROM ancestors)
+        AND (e.state = 'cancelled' OR (e.desired_active = 0 AND e.state IN ('active','retry_wait')))
+        LIMIT 1`,
+        )
+        .pipe(Effect.orDie)
+      if (blocked) return false
+    }
+    // Stop traverses current-prompt edges after the ancestor's intent has been cancelled.
+    if (stopping) {
+      const latest = yield* latestPrompt(child.id)
+      if (latest?.id !== link.prompt_id) {
+        const pending = yield* SessionInbox.find(db, link.prompt_id)
+        if (
+          !pending ||
+          pending.sessionID !== child.id ||
+          pending.type !== "user" ||
+          !link.prepared ||
+          !isDeepStrictEqual(pending.payload, link.prepared)
+        )
+          return false
+        const current = yield* db
+          .select()
+          .from(SessionInboxTable)
+          .where(and(eq(SessionInboxTable.id, link.prompt_id), eq(SessionInboxTable.session_id, child.id)))
+          .get()
+          .pipe(Effect.orDie)
+        if (!current || (latest && current.enqueued_seq <= latest.seq)) return false
+        const conflicting = yield* db
+          .select({ id: SessionInboxTable.id })
+          .from(SessionInboxTable)
+          .where(
+            and(
+              eq(SessionInboxTable.session_id, child.id),
+              eq(SessionInboxTable.type, "user"),
+              ne(SessionInboxTable.id, link.prompt_id),
+            ),
+          )
+          .get()
+          .pipe(Effect.orDie)
+        if (conflicting) return false
+      }
+    }
+    if (link.mode === "foreground" && link.parent_execution_id && execution?.id !== link.parent_execution_id)
+      return false
+    const message = yield* store.message(link.parent_message_id)
+    if (message?.sessionID !== parent.id) return false
+    if (link.source === "queue") {
+      // F006 queued prompt subtasks bind to the delivered user message; commands bind to their marker.
+      return message.message.type === "synthetic" ||
+        (message.message.type === "user" && link.parent_call_id.startsWith(`queue:${link.parent_message_id}:`))
+    }
+    if (message.message.type !== "assistant") return false
+    const call = message.message.content.findLast(
+      (part) => part.type === "tool" && part.id === link.parent_call_id && part.name === "subagent",
+    )
+    if (call?.type !== "tool" || call.state.status === "streaming") return false
+    if (!link.original_input || JSON.stringify(call.state.input) !== JSON.stringify(link.original_input)) return false
+    const metadata = call.state.metadata ?? {}
+    const pending = yield* db
+      .select()
+      .from(SessionExecutionToolTable)
+      .where(
+        and(
+          eq(SessionExecutionToolTable.session_id, link.parent_id),
+          eq(SessionExecutionToolTable.assistant_id, link.parent_message_id),
+          eq(SessionExecutionToolTable.call_id, link.parent_call_id),
+        ),
+      )
+      .get()
+      .pipe(Effect.orDie)
+    if (pending && link.parent_attempt_id !== null && pending.attempt_id !== link.parent_attempt_id) return false
+    if (pending?.metadata.messageID !== undefined && pending.metadata.messageID !== link.prompt_id) return false
+    return (
+      (metadata.sessionID === undefined || metadata.sessionID === link.child_id) &&
+      (metadata.messageID === undefined || metadata.messageID === link.prompt_id)
+    )
+  })
+  const result = Effect.fn("SessionChild.result")(function* (link: Link) {
+    const execution = yield* db
+      .select()
+      .from(SessionExecutionTable)
+      .where(eq(SessionExecutionTable.session_id, link.child_id))
+      .get()
+      .pipe(Effect.orDie)
+    if (execution?.desired_active || execution?.state === "active" || execution?.state === "retry_wait")
+      return undefined
+    const prompt = yield* db
+      .select()
+      .from(SessionMessageTable)
+      .where(
+        and(
+          eq(SessionMessageTable.id, link.prompt_id),
+          eq(SessionMessageTable.session_id, link.child_id),
+          eq(SessionMessageTable.type, "user"),
+        ),
+      )
+      .get()
+      .pipe(Effect.orDie)
+    if (!prompt) return undefined
+    const latest = yield* latestPrompt(link.child_id)
+    // A reused child's older answer, or an answer after a different user prompt, is not this call's result.
+    if (latest?.id !== link.prompt_id) return undefined
+    const row = yield* db
+      .select({ id: SessionMessageTable.id })
+      .from(SessionMessageTable)
+      .where(
+        and(
+          eq(SessionMessageTable.session_id, link.child_id),
+          eq(SessionMessageTable.type, "assistant"),
+          gt(SessionMessageTable.seq, prompt.seq),
+        ),
+      )
+      .orderBy(desc(SessionMessageTable.seq))
+      .get()
+      .pipe(Effect.orDie)
+    const message = row ? (yield* store.message(row.id))?.message : undefined
+    if (message?.type !== "assistant" || !message.time.completed) return undefined
+    if (message.error) return { status: "error" as const, error: message.error.message }
+    if (message.finish !== "stop")
+      return { status: "error" as const, error: "Current child response did not finish successfully" }
+    return { status: "completed" as const, output: SubagentCompletion.text(message) }
+  })
+  const eligible = Effect.fnUntraced(function* (link: Link) {
+    const parent = yield* db
+      .select()
+      .from(SessionExecutionTable)
+      .where(eq(SessionExecutionTable.session_id, link.parent_id))
+      .get()
+      .pipe(Effect.orDie)
+    if (parent) return parent.state === "completed"
+    // A deliberate command can launch from a never-run idle parent, but a legacy claim cannot prove idleness.
+    if (link.source !== "queue") return false
+    const session = yield* db
+      .select()
+      .from(SessionTable)
+      .where(eq(SessionTable.id, link.parent_id))
+      .get()
+      .pipe(Effect.orDie)
+    return session?.time_suspended === null
+  })
+  const settle = Effect.fn("SessionChild.settle")(function* (link: Link, guard: Effect.Effect<void> = Effect.void) {
+    yield* guard
+    const snapshot = yield* db
+      .transaction(
+        () =>
+          Effect.gen(function* () {
+            yield* guard
+            if (!(yield* validate(link))) return { done: false }
+            const outcome = yield* result(link)
+            if (!outcome) return { done: false }
+            if (link.source !== "tool") return { done: true }
+            const message = (yield* store.message(link.parent_message_id))?.message
+            if (message?.type !== "assistant") return { done: false }
+            const call = message.content.findLast((part) => part.type === "tool" && part.id === link.parent_call_id)
+            if (call?.type !== "tool" || call.state.status === "streaming") return { done: false }
+            if (call.state.status === "completed" || call.state.status === "error") return { done: true }
+            const metadata = {
+              ...call.state.metadata,
+              sessionID: link.child_id,
+              messageID: link.prompt_id,
+              parentMessageID: link.parent_message_id,
+              parentCallID: link.parent_call_id,
+            }
+            const pending = yield* db
+              .select()
+              .from(SessionExecutionToolTable)
+              .where(
+                and(
+                  eq(SessionExecutionToolTable.session_id, link.parent_id),
+                  eq(SessionExecutionToolTable.assistant_id, link.parent_message_id),
+                  eq(SessionExecutionToolTable.call_id, link.parent_call_id),
+                ),
+              )
+              .get()
+            const retained = { ...pending?.metadata, ...metadata }
+            return { seq: yield* Bus.latestSequence(db, link.parent_id), outcome, pending, retained }
+          }),
+        { behavior: "immediate" },
+      )
+      .pipe(Effect.orDie)
+    if ("done" in snapshot) return snapshot.done === true
+    const changed = new Error("Child settlement changed before publication")
+    // Bus owns aggregate -> SQL ordering. Fence the pre-read inside its transaction;
+    // a failed commit rolls back both the projected result and pending-evidence deletion.
+    const commit = (seq: number) =>
+      Effect.gen(function* () {
+        yield* guard
+        if (
+          seq !== snapshot.seq + 1 ||
+          !(yield* validate(link)) ||
+          !isDeepStrictEqual(yield* result(link), snapshot.outcome)
+        )
+          return yield* Effect.die(changed)
+        const pending = yield* db
+          .select()
+          .from(SessionExecutionToolTable)
+          .where(
+            and(
+              eq(SessionExecutionToolTable.session_id, link.parent_id),
+              eq(SessionExecutionToolTable.assistant_id, link.parent_message_id),
+              eq(SessionExecutionToolTable.call_id, link.parent_call_id),
+            ),
+          )
+          .get()
+          .pipe(Effect.orDie)
+        if (!isDeepStrictEqual(pending, snapshot.pending)) return yield* Effect.die(changed)
+        yield* db
+          .delete(SessionExecutionToolTable)
+          .where(
+            and(
+              eq(SessionExecutionToolTable.session_id, link.parent_id),
+              eq(SessionExecutionToolTable.assistant_id, link.parent_message_id),
+              eq(SessionExecutionToolTable.call_id, link.parent_call_id),
+            ),
+          )
+          .pipe(Effect.orDie)
+      })
+    const data = {
+      sessionID: link.parent_id,
+      assistantMessageID: link.parent_message_id,
+      id: link.parent_call_id,
+      metadata: snapshot.retained,
+      executed: false,
+    }
+    return yield* (
+      snapshot.outcome.status === "completed"
+        ? bus
+            .publish(
+              SessionEvent.Tool.Success,
+              { ...data, content: [{ type: "text", text: snapshot.outcome.output }] },
+              { commit },
+            )
+            .pipe(Effect.asVoid)
+        : bus
+            .publish(
+              SessionEvent.Tool.Failed,
+              { ...data, error: { type: "tool.child", message: snapshot.outcome.error } },
+              { commit },
+            )
+            .pipe(Effect.asVoid)
+    ).pipe(
+      Effect.as(true),
+      Effect.catchDefect((error) => (error === changed ? Effect.succeed(false) : Effect.die(error))),
+    )
+  })
+  return {
+    read,
+    links,
+    matches,
+    isCurrentPrompt: (link: Link) => validate(link, true),
+    superseded: Effect.fn("SessionChild.superseded")(function* (link: Link) {
+      const latest = yield* latestPrompt(link.child_id)
+      if (!latest || latest.id === link.prompt_id) return false
+      const original = yield* db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.id, link.prompt_id), eq(SessionMessageTable.session_id, link.child_id)))
+        .get()
+        .pipe(Effect.orDie)
+      if (!original || original.seq >= latest.seq) return false
+      const successor = yield* read(latest.id)
+      return successor?.child_id === link.child_id && successor.parent_id === link.parent_id &&
+        (yield* validate(successor))
+    }),
+    validate,
+    result,
+    settle,
+    cancel: (parentID: SessionSchema.ID, promptID?: SessionMessage.ID) =>
+      db
+        .update(SessionChildTable)
+        .set({ cancelled: true })
+        .where(
+          and(
+            eq(SessionChildTable.parent_id, parentID),
+            promptID === undefined ? undefined : eq(SessionChildTable.prompt_id, promptID),
+          ),
+        )
+        .pipe(Effect.orDie, Effect.asVoid),
+    waiting: Effect.fn("SessionChild.waiting")(function* (parentID: SessionSchema.ID) {
+      return yield* Effect.filter(yield* links(parentID), (link) =>
+        Effect.gen(function* () {
+          if (link.mode !== "foreground" || link.source !== "tool" || !link.current || link.cancelled) return false
+          const message = (yield* store.message(link.parent_message_id))?.message
+          return (
+            message?.type === "assistant" &&
+            message.content.some(
+              (part) =>
+                part.type === "tool" &&
+                part.id === link.parent_call_id &&
+                (part.state.status === "running" || part.state.status === "streaming"),
+            )
+          )
+        }),
+      )
+    }),
+    register: Effect.fn("SessionChild.register")(function* (input: Input) {
+      return yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              const existing = yield* read(input.prompt_id)
+              if (existing)
+                return existing.child_id === input.child_id &&
+                  existing.parent_id === input.parent_id &&
+                  existing.parent_message_id === input.parent_message_id &&
+                  existing.parent_call_id === input.parent_call_id &&
+                  existing.current &&
+                  !existing.cancelled
+                  ? existing
+                  : undefined
+              const child = yield* store.get(input.child_id)
+              const parent = yield* store.get(input.parent_id)
+              if (!child || !parent) return undefined
+              const message = (yield* store.message(input.parent_message_id))?.message
+              const call =
+                message?.type === "assistant"
+                  ? message.content.findLast((part) => part.type === "tool" && part.id === input.parent_call_id)
+                  : undefined
+              const original = call?.type === "tool" && call.state.status !== "streaming" ? call.state.input : null
+              const execution = yield* db
+                .select()
+                .from(SessionExecutionTable)
+                .where(eq(SessionExecutionTable.session_id, input.parent_id))
+                .get()
+                .pipe(Effect.orDie)
+              const pending = yield* db
+                .select()
+                .from(SessionExecutionToolTable)
+                .where(
+                  and(
+                    eq(SessionExecutionToolTable.session_id, input.parent_id),
+                    eq(SessionExecutionToolTable.assistant_id, input.parent_message_id),
+                    eq(SessionExecutionToolTable.call_id, input.parent_call_id),
+                  ),
+                )
+                .get()
+              yield* db
+                .update(SessionChildTable)
+                .set({ current: false })
+                .where(
+                  and(
+                    eq(SessionChildTable.parent_id, input.parent_id),
+                    eq(SessionChildTable.parent_message_id, input.parent_message_id),
+                    eq(SessionChildTable.parent_call_id, input.parent_call_id),
+                  ),
+                )
+              yield* db
+                .insert(SessionChildTable)
+                .values({
+                  ...input,
+                  child_directory: child.location.directory,
+                  child_workspace_id: child.location.workspaceID,
+                  parent_project_id: parent.projectID,
+                  child_project_id: child.projectID,
+                  original_input: original,
+                  parent_execution_id: execution?.id,
+                  parent_attempt_id: pending?.attempt_id,
+                  notification_id: SessionMessage.ID.make(`msg_child_notice_${input.prompt_id}`),
+                })
+                .onConflictDoNothing()
+                .pipe(Effect.orDie)
+              return yield* read(input.prompt_id)
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+    }),
+    prepare: (promptID: SessionMessage.ID, prepared: SessionInbox.UserPayload) =>
+      db
+        .update(SessionChildTable)
+        .set({ prepared })
+        .where(eq(SessionChildTable.prompt_id, promptID))
+        .pipe(Effect.orDie, Effect.asVoid),
+    promote: (promptID: SessionMessage.ID) =>
+      db
+        .update(SessionChildTable)
+        .set({ mode: "background" })
+        .where(eq(SessionChildTable.prompt_id, promptID))
+        .pipe(Effect.orDie, Effect.asVoid),
+    pending: () =>
+      db
+        .select()
+        .from(SessionChildTable)
+        .where(
+          and(
+            eq(SessionChildTable.mode, "background"),
+            eq(SessionChildTable.current, true),
+            eq(SessionChildTable.cancelled, false),
+            or(
+              ne(SessionChildTable.notification_state, "delivered"),
+              inArray(
+                SessionChildTable.notification_id,
+                db.select({ id: SessionInboxTable.id }).from(SessionInboxTable),
+              ),
+            ),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie),
+    deliver: <A, E, R>(
+      link: Link,
+      admission: (commit: () => Effect.Effect<void>) => Effect.Effect<A, E, R>,
+      guard: Effect.Effect<boolean> = Effect.succeed(true),
+    ) =>
+      Effect.gen(function* () {
+        const changed = new Error("Child notification claim changed before admission")
+        let committed = false
+        const valid = Effect.gen(function* () {
+          const current = yield* read(link.prompt_id)
+          if (
+            !current ||
+            current.notification_owner !== owner ||
+            current.notification_state !== "claimed" ||
+            !(yield* validate(current))
+          )
+            return false
+          if (!(yield* eligible(link))) return false
+          return yield* guard
+        })
+        if (!(yield* valid)) return false
+        return yield* admission(() =>
+          Effect.gen(function* () {
+            if (!(yield* valid)) return yield* Effect.die(changed)
+            yield* db
+              .update(SessionChildTable)
+              .set({ notification_state: "delivered", notification_owner: null, notification_process: null })
+              .where(
+                and(
+                  eq(SessionChildTable.prompt_id, link.prompt_id),
+                  eq(SessionChildTable.notification_owner, owner),
+                  eq(SessionChildTable.notification_state, "claimed"),
+                ),
+              )
+              .pipe(Effect.orDie)
+            committed = true
+          }),
+        ).pipe(
+          Effect.map(() => committed),
+          Effect.catchDefect((error) => (error === changed ? Effect.succeed(false) : Effect.die(error))),
+        )
+      }),
+    claim: Effect.fn("SessionChild.claimNotification")(function* (link: Link) {
+      const current = yield* read(link.prompt_id)
+      if (
+        !current ||
+        current.child_id !== link.child_id ||
+        current.parent_call_id !== link.parent_call_id ||
+        current.mode !== "background" ||
+        current.notification_state === "delivered" ||
+        !(yield* validate(current))
+      )
+        return false
+      if (
+        current.notification_state === "claimed" &&
+        (yield* identity.liveness(current.notification_process)) !== "dead"
+      )
+        return false
+      return yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              if (!(yield* validate(current))) return false
+              if (!(yield* eligible(link))) return false
+              const claimed = yield* db
+                .update(SessionChildTable)
+                .set({
+                  notification_state: "claimed",
+                  notification_owner: owner,
+                  notification_process: identity.process,
+                })
+                .where(
+                  and(
+                    eq(SessionChildTable.prompt_id, link.prompt_id),
+                    eq(SessionChildTable.parent_call_id, link.parent_call_id),
+                    eq(SessionChildTable.notification_state, current.notification_state),
+                    current.notification_owner === null
+                      ? isNull(SessionChildTable.notification_owner)
+                      : eq(SessionChildTable.notification_owner, current.notification_owner),
+                  ),
+                )
+                .returning()
+                .get()
+                .pipe(Effect.orDie)
+              return claimed !== undefined
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+    }),
+    release: (link: Link) =>
+      db
+        .update(SessionChildTable)
+        .set({ notification_state: "pending", notification_owner: null, notification_process: null })
+        .where(
+          and(
+            eq(SessionChildTable.prompt_id, link.prompt_id),
+            eq(SessionChildTable.notification_owner, owner),
+            eq(SessionChildTable.notification_state, "claimed"),
+          ),
+        )
+        .pipe(Effect.orDie, Effect.asVoid),
+  }
+})
+
+export type Store = Effect.Success<ReturnType<typeof make>>

@@ -324,6 +324,105 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_child\` (
+          \`prompt_id\` text PRIMARY KEY,
+          \`child_id\` text NOT NULL,
+          \`parent_id\` text NOT NULL,
+          \`parent_message_id\` text NOT NULL,
+          \`parent_call_id\` text NOT NULL,
+          \`parent_execution_id\` text,
+          \`parent_attempt_id\` text,
+          \`directory\` text NOT NULL,
+          \`workspace_id\` text,
+          \`child_directory\` text,
+          \`child_workspace_id\` text,
+          \`parent_project_id\` text,
+          \`child_project_id\` text,
+          \`agent\` text NOT NULL,
+          \`model\` text NOT NULL,
+          \`description\` text NOT NULL,
+          \`source\` text NOT NULL,
+          \`input\` text NOT NULL,
+          \`original_input\` text,
+          \`prepared\` text,
+          \`mode\` text NOT NULL,
+          \`cancelled\` integer DEFAULT false NOT NULL,
+          \`current\` integer DEFAULT true NOT NULL,
+          \`notification_id\` text NOT NULL,
+          \`notification_state\` text DEFAULT 'pending' NOT NULL,
+          \`notification_owner\` text,
+          \`notification_process\` text,
+          CONSTRAINT \`fk_session_child_child_id_session_v2_id_fk\` FOREIGN KEY (\`child_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE,
+          CONSTRAINT \`fk_session_child_parent_id_session_v2_id_fk\` FOREIGN KEY (\`parent_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_execution_import\` (
+          \`id\` text PRIMARY KEY,
+          \`session_id\` text,
+          \`source\` text NOT NULL,
+          \`source_table\` text NOT NULL,
+          \`classification\` text NOT NULL,
+          \`reason\` text NOT NULL,
+          \`raw_sql\` text NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_execution_lineage\` (
+          \`key\` integer PRIMARY KEY,
+          \`id\` text NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_execution\` (
+          \`session_id\` text PRIMARY KEY,
+          \`id\` text NOT NULL,
+          \`lineage\` text NOT NULL,
+          \`owner\` text NOT NULL,
+          \`process\` text,
+          \`fence\` integer NOT NULL,
+          \`desired_active\` integer NOT NULL,
+          \`state\` text NOT NULL,
+          \`directory\` text NOT NULL,
+          \`workspace_id\` text,
+          \`crash_attempts\` integer DEFAULT 0 NOT NULL,
+          \`preparation_attempts\` integer DEFAULT 0 NOT NULL,
+          \`preparation_retry_at\` integer,
+          \`retry_at\` integer,
+          \`prepared\` integer DEFAULT false NOT NULL,
+          \`reason\` text,
+          CONSTRAINT \`fk_session_execution_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_execution_tool\` (
+          \`session_id\` text NOT NULL,
+          \`assistant_id\` text NOT NULL,
+          \`call_id\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`attempt_id\` text NOT NULL,
+          \`fence\` integer NOT NULL,
+          \`metadata\` text NOT NULL,
+          \`raw_input\` text,
+          CONSTRAINT \`session_execution_tool_pk\` PRIMARY KEY(\`session_id\`, \`assistant_id\`, \`call_id\`),
+          CONSTRAINT \`fk_session_execution_tool_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_recovery_decision\` (
+          \`id\` text PRIMARY KEY,
+          \`session_id\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`previous_fence\` integer NOT NULL,
+          \`fence\` integer NOT NULL,
+          \`previous_state\` text NOT NULL,
+          \`previous_process\` text,
+          \`reason\` text NOT NULL,
+          \`acknowledged_warning\` text NOT NULL,
+          \`time_created\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`blob_ref\` (
           \`session_id\` text NOT NULL,
           \`message_id\` text NOT NULL,
@@ -512,6 +611,14 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
       yield* tx.run(`CREATE UNIQUE INDEX \`machine_key_idx\` ON \`machine\` (\`key\`);`)
       yield* tx.run(
         `CREATE UNIQUE INDEX \`permission_project_action_resource_idx\` ON \`permission\` (\`project_id\`,\`action\`,\`resource\`);`,
+      )
+      yield* tx.run(`CREATE INDEX \`session_child_parent_idx\` ON \`session_child\` (\`parent_id\`,\`mode\`);`)
+      yield* tx.run(
+        `CREATE INDEX \`session_child_call_idx\` ON \`session_child\` (\`parent_message_id\`,\`parent_call_id\`);`,
+      )
+      yield* tx.run(`CREATE INDEX \`session_child_session_idx\` ON \`session_child\` (\`child_id\`);`)
+      yield* tx.run(
+        `CREATE INDEX \`session_execution_recovery_idx\` ON \`session_execution\` (\`desired_active\`,\`state\`);`,
       )
       yield* tx.run(`CREATE INDEX \`blob_ref_hash_idx\` ON \`blob_ref\` (\`hash\`);`)
       yield* tx.run(`CREATE INDEX \`blob_ref_session_seq_idx\` ON \`blob_ref\` (\`session_id\`,\`seq\`);`)
