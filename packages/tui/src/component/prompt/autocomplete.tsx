@@ -43,6 +43,8 @@ import { parseFileLineRange, stripFileLineRange } from "../../prompt/parse"
 import { moveSelection, reconcileSelectionWindow, revealSelectionOffset } from "../../ui/select-controller"
 import { directoryAutocomplete, slashArgumentAutocomplete } from "../../prompt/directory-completion"
 
+import { QueueCommand } from "@opencode/schema/queue-command"
+
 export type AutocompleteRef = {
   onInput: (value: string) => void
   visible: false | "reference" | "command" | "directory"
@@ -795,6 +797,8 @@ export function Autocomplete(props: {
         return true
       },
       onInput(value) {
+        const queueIntent = QueueCommand.parse(value)
+        if (queueIntent && store.visible === "command") hide()
         if (dismissedValue() === value) return
         setDismissedValue(undefined)
         const input = props.input()
@@ -827,7 +831,7 @@ export function Autocomplete(props: {
         if (offset === 0) return
 
         const slash = slashTriggerIndex(beforeCursor, renderer.widthMethod)
-        if (slash === 0) {
+        if (slash === 0 && !queueIntent) {
           show("command")
           setStore("index", slash)
           return

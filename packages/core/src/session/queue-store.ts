@@ -257,9 +257,14 @@ export function make(
           return
         }
         if (mutation.action === "reorder") {
-          const pending = (yield* rows(scope.sessionID)).filter(
-            (row) => row.delivery === mutation.delivery && row.state === "pending",
+          const group = (yield* rows(scope.sessionID)).filter(
+            (row) =>
+              row.delivery === mutation.delivery &&
+              ((row.state !== "delivered" && row.state !== "deleted") ||
+                row.effect === "uncertain" ||
+                row.effect === "unconfirmed"),
           )
+          const pending = group.filter((row) => row.state === "pending")
           if (
             pending.length !== mutation.ids.length ||
             new Set(mutation.ids).size !== mutation.ids.length ||
@@ -270,14 +275,27 @@ export function make(
               message: "Reorder must name the complete pending delivery group exactly once",
             })
           if (pending.every((row, index) => row.id === mutation.ids[index])) return
-          yield* Effect.forEach(mutation.ids, (id, position) =>
+          const order = group.map((row) => (row.state === "pending" ? mutation.ids[pending.indexOf(row)] : row.id))
+          // Reuse pending slots so immutable rows, front positions and gaps stay in place.
+          yield* Effect.forEach(pending, (row, index) =>
             db
               .update(SessionQueueEntryTable)
-              .set({ position })
-              .where(eq(SessionQueueEntryTable.id, id))
+              .set({ position: row.position })
+              .where(eq(SessionQueueEntryTable.id, mutation.ids[index]))
               .run()
               .pipe(Effect.orDie),
           )
+          // SQL also sorts equal positions by ID. Reject and roll back if reusing slots
+          // cannot represent the requested pending order with immutable barriers intact.
+          if (
+            (yield* rows(scope.sessionID))
+              .filter((row) => order.includes(row.id))
+              .some((row, index) => row.id !== order[index])
+          )
+            return yield* new Error({
+              code: "conflict",
+              message: "Reorder cannot preserve pending order and immutable barriers; refetch before mutating",
+            })
           yield* bump(scope.sessionID)
           return
         }

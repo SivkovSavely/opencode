@@ -53,7 +53,6 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
       setProgress("Creating session")
       return directory
     } catch (err) {
-      setDestination(undefined)
       setProgress(undefined)
       setCreating(false)
       toast.show({ title: "Creating workspace failed", message: errorMessage(err), variant: "error" })
@@ -140,7 +139,9 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
     if (value.type === "directory") {
       return value.directory
     }
-    return await create(value.name)
+    const directory = await create(value.name)
+    setCreating(false)
+    return directory
   }
 
   function startSubmit() {
@@ -174,6 +175,7 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
     open,
     pending,
     pendingNew,
+    destination,
     progress,
     setDirectory,
     startSubmit,
