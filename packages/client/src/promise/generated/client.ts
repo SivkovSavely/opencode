@@ -338,6 +338,9 @@ import type {
   ExperimentalRecoveryStatusOutput,
   ExperimentalRecoveryContinueInput,
   ExperimentalRecoveryContinueOutput,
+  ExperimentalRuntimeStatusOutput,
+  ExperimentalRuntimeRestartOutput,
+  ExperimentalRuntimeShutdownOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2290,6 +2293,41 @@ export function make(options: ClientOptions) {
               },
               successStatus: 200,
               declaredStatuses: [400, 401, 403, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+      },
+      runtime: {
+        status: (requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalRuntimeStatusOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/runtime`,
+              successStatus: 200,
+              declaredStatuses: [400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        restart: (requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalRuntimeRestartOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/runtime/restart`,
+              successStatus: 200,
+              declaredStatuses: [400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        shutdown: (requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalRuntimeShutdownOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/runtime/shutdown`,
+              successStatus: 200,
+              declaredStatuses: [400, 401],
               empty: false,
             },
             requestOptions,

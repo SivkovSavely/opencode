@@ -6,6 +6,7 @@ import { Bus } from "@opencode/core/bus"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Automation } from "@opencode/core/automation"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { InstallationEvent } from "@opencode/schema/installation-event"
 import { hasPtyConnectTicketURL } from "@opencode/protocol/groups/pty"
 import { hasPersistentPtyConnectTicketURL } from "@opencode/protocol/groups/persistent-pty"
@@ -95,12 +96,20 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       errorResponseLogger,
     )
     .pipe(Effect.provide(NodeHttpServer.layerHttpServices), withoutParentSpan)
+  let publicationCleanup = Effect.void
+  const closeListener = yield* Effect.cached(
+    Scope.close(bound.scope, Exit.void).pipe(Effect.andThen(Effect.suspend(() => publicationCleanup))),
+  )
+  yield* Effect.addFinalizer(() => closeListener)
   if (lifecycle)
     yield* lifecycle.onListen(bound.http.address, shutdown.open.pipe(Effect.asVoid)).pipe(
-      Effect.flatMap((cleanup) =>
-        Effect.addFinalizer(() => Scope.close(bound.scope, Exit.void).pipe(Effect.andThen(cleanup))),
+      Effect.tap((cleanup) =>
+        Effect.sync(() => {
+          publicationCleanup = cleanup
+        }),
       ),
       Effect.uninterruptible,
+      Effect.onExit((exit) => (Exit.isFailure(exit) ? closeListener : Effect.void)),
     )
 
   const parentScope = yield* Scope.Scope
@@ -125,7 +134,10 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
-    if (lifecycle) {
+    const execution = Context.get(context, SessionExecution.Service)
+    const runtime = options.experimental?.runtime
+    if (runtime) yield* execution.configureRuntime(runtime.restartSupported)
+    if (lifecycle || runtime) {
       yield* installRestartContinuity(Context.get(context, SessionRestart.Service)).pipe(
         Effect.provideService(Scope.Scope, applicationScope),
       )
@@ -147,6 +159,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     return {
       address: bound.http.address,
       shutdown: shutdown.await,
+      runtime: execution,
       updateAvailable: (version: string) =>
         bus.publish(InstallationEvent.UpdateAvailable, { version }).pipe(Effect.asVoid),
       updated: (version: string) => bus.publish(InstallationEvent.Updated, { version }).pipe(Effect.asVoid),
@@ -154,22 +167,25 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   }).pipe(
     withoutParentSpan,
     Effect.catchCause((cause) => {
+      // A published managed service must keep answering with its failed state until its owner stops it.
       if (!lifecycle || Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
       return status.fail.pipe(
-        Effect.andThen(
-          Scope.close(applicationScope, Exit.failCause(cause)).pipe(
-            Effect.catchCause((cleanupCause) =>
-              Effect.logError("failed to clean up background service boot", { cause: cleanupCause }),
-            ),
-          ),
-        ),
+        Effect.andThen(closeApplication(Exit.failCause(cause))),
         Effect.andThen(Effect.logError("background service boot failed", { cause })),
         Effect.andThen(Effect.never),
       )
     }),
   )
-  if (!lifecycle) return yield* boot
-  return yield* Effect.raceFirst(boot, shutdown.await.pipe(Effect.andThen(Effect.interrupt)))
+  function closeApplication(exit: Exit.Exit<unknown, unknown>) {
+    return Scope.close(applicationScope, exit).pipe(
+      Effect.catchCause((cause) => Effect.logError("failed to clean up server boot", { cause })),
+    )
+  }
+  return yield* (lifecycle ? Effect.raceFirst(boot, shutdown.await.pipe(Effect.andThen(Effect.interrupt))) : boot).pipe(
+    Effect.onExit((exit) =>
+      Exit.isFailure(exit) ? closeApplication(exit).pipe(Effect.ensuring(closeListener)) : Effect.void,
+    ),
+  )
 })
 
 function listen(options: { readonly hostname: string; readonly port: Option.Option<number> }) {

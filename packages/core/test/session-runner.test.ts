@@ -2808,6 +2808,46 @@ describe("SessionRunnerLLM", () => {
     })
   }
 
+  scenario(
+    "runtime drain lets the current real tool finish and refuses the next provider step or steer promotion",
+    function* (s) {
+      yield* s.llm.push(
+        TestLLM.toolCall("call-drain", "echo", { text: "held work" }),
+        TestLLM.text("must not run", "forbidden-step"),
+      )
+      yield* s.admit("Current work")
+      const tools = yield* s.blockTools()
+      let draining = false
+      const runner = yield* SessionRunner.Service
+      const run = yield* runner
+        .drain({
+          sessionID,
+          at: { _tag: "Fresh", forced: true },
+          execution: {
+            recovery: false,
+            retain: () => Effect.void,
+            valid: Effect.succeed(true),
+            settlementValid: Effect.succeed(true),
+            guard: Effect.void,
+            ready: Effect.void,
+            prepare: (effect) => effect,
+            progress: Effect.void,
+            retry: () => Effect.void,
+            checkpoint: Effect.suspend(() => (draining ? Effect.interrupt : Effect.void)),
+          },
+        })
+        .pipe(Effect.forkChild)
+      yield* tools.started
+      draining = true
+      yield* s.admit("Pending steer")
+      expect(s.requests).toHaveLength(1)
+      yield* tools.release
+      expect(Exit.isFailure(yield* Fiber.await(run))).toBe(true)
+      expect(s.requests).toHaveLength(1)
+      expect(yield* s.inbox).toHaveLength(1)
+    },
+  )
+
   scenario("waits for active tools before prioritizing compaction over pending steers", function* (s) {
     yield* s.llm.push(
       TestLLM.toolCall("call-active", "echo", { text: "active" }),

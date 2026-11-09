@@ -62,6 +62,310 @@ const it = testEffect(
 )
 
 describe("SessionExecution lifecycle", () => {
+  it.effect("unsupported restart has no side effects; accepted restart remains effective after opposite request", () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, () => Effect.void)
+      const execution = Context.get(context, SessionExecution.Service)
+      expect(Exit.isFailure(yield* execution.requestRuntime("shutdown").pipe(Effect.exit))).toBe(true)
+      yield* execution.configureRuntime(false)
+      expect(Exit.isFailure(yield* execution.requestRuntime("restart").pipe(Effect.exit))).toBe(true)
+      expect(yield* execution.runtimeStatus).toMatchObject({ phase: "running", active: 0 })
+      yield* execution.configureRuntime(true)
+      yield* execution.requestRuntime("restart")
+      expect(yield* execution.requestRuntime("shutdown")).toMatchObject({ action: "restart" })
+      yield* execution.awaitRuntimeStop
+      expect(yield* execution.runtimeStatus).toMatchObject({ phase: "stopping", action: "restart", active: 0 })
+    }),
+  )
+
+  for (const failure of ["fence", "write"] as const) {
+    it.effect(`safe drain remains diagnosably blocked after protected ${failure} failure`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const id = Session.ID.make(`ses_drain_${failure}_failure`)
+        yield* seedSessions(database, [id])
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(scope, (input) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            yield* input.execution?.checkpoint ?? Effect.void
+          }),
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* execution.configureRuntime(true)
+        const work = yield* execution.resume(id).pipe(Effect.forkScoped)
+        yield* Deferred.await(entered)
+        yield* execution.requestRuntime("shutdown")
+        if (failure === "fence") yield* database.db.update(SessionExecutionTable).set({ fence: 99, owner: "successor" })
+        if (failure === "write")
+          yield* database.db.run(
+            sql`CREATE TRIGGER reject_f010_settle BEFORE UPDATE ON session_execution BEGIN SELECT RAISE(FAIL, 'fixture protected write refused'); END`,
+          )
+        yield* Deferred.succeed(release, undefined)
+        expect(Exit.isFailure(yield* Fiber.await(work))).toBe(true)
+        yield* execution.awaitIdle(id)
+        expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1, settlementFailures: 1 })
+        expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({
+          state: "active",
+          desired_active: true,
+          ...(failure === "fence" ? { fence: 99, owner: "successor" } : {}),
+        })
+      }),
+    )
+  }
+  it.effect(
+    "safe drain holds current work, parks at its checkpoint, rejects new execution and keeps first action",
+    () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const id = Session.ID.make("ses_safe_drain")
+        const rejected = Session.ID.make("ses_drain_rejected")
+        yield* seedSessions(database, [id, rejected])
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        let steps = 0
+        const context = yield* buildExecution(scope, (input) =>
+          Effect.gen(function* () {
+            steps++
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            yield* input.execution?.checkpoint ?? Effect.void
+            steps++
+          }),
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* execution.configureRuntime(true)
+        const first = yield* execution.resume(id).pipe(Effect.forkScoped)
+        const second = yield* execution.resume(id).pipe(Effect.forkScoped)
+        yield* Deferred.await(entered)
+        expect(yield* execution.requestRuntime("shutdown")).toMatchObject({
+          phase: "draining",
+          action: "shutdown",
+          active: 1,
+        })
+        expect(yield* execution.requestRuntime("restart")).toMatchObject({ action: "shutdown", active: 1 })
+        const duplicates = yield* Effect.all(
+          Array.from({ length: 5 }, () => execution.requestRuntime("shutdown")),
+          { concurrency: "unbounded" },
+        )
+        expect(duplicates.every((status) => status.action === "shutdown" && status.active === 1)).toBe(true)
+        const stopWaiter = yield* execution.awaitRuntimeStop.pipe(Effect.forkScoped)
+        expect(stopWaiter.pollUnsafe()).toBeUndefined()
+        expect(Exit.isFailure(yield* execution.resume(rejected).pipe(Effect.exit))).toBe(true)
+        expect(
+          yield* database.db
+            .select()
+            .from(SessionExecutionTable)
+            .where(eq(SessionExecutionTable.session_id, rejected))
+            .get(),
+        ).toBeUndefined()
+        expect(steps).toBe(1)
+        expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1 })
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.await(first)
+        yield* Fiber.await(second)
+        yield* execution.awaitRuntimeStop
+        yield* Fiber.join(stopWaiter)
+        expect(yield* execution.runtimeStatus).toMatchObject({
+          phase: "stopping",
+          action: "shutdown",
+          active: 0,
+          parked: 1,
+        })
+        expect(steps).toBe(1)
+        expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({
+          state: "parked",
+          desired_active: true,
+        })
+      }),
+  )
+  it.effect("drain and scope cancellation release startup admission waiters without dispatch", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const id = Session.ID.make("ses_drain_startup_waiters")
+      yield* seedSessions(database, [id], { time_suspended: 1 })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      let probes = 0
+      const context = yield* buildExecution(scope, () =>
+        Effect.sync(() => {
+          probes++
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* execution.configureRuntime(true)
+      const storageWaiter = yield* execution.awaitPrepared(id).pipe(Effect.forkChild({ startImmediately: true }))
+      const runtimeWaiter = yield* execution.resume(id).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+      expect(storageWaiter.pollUnsafe()).toBeUndefined()
+      expect(runtimeWaiter.pollUnsafe()).toBeUndefined()
+      yield* execution.requestRuntime("shutdown")
+      expect(Exit.isFailure(yield* Fiber.join(runtimeWaiter))).toBe(true)
+      yield* execution.awaitRuntimeStop
+      yield* Scope.close(scope, Exit.void)
+      yield* Fiber.join(storageWaiter)
+      expect(probes).toBe(0)
+      expect(
+        yield* database.db.select().from(SessionExecutionTable).where(eq(SessionExecutionTable.session_id, id)).get(),
+      ).toMatchObject({ state: "parked", desired_active: true })
+    }),
+  )
+
+  for (const order of ["drain-first", "deadline-first"] as const) {
+    it.effect(`same-clock retry deadline and drain ${order} park before the next provider checkpoint`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const id = Session.ID.make(`ses_retry_tie_${order}`)
+        yield* seedSessions(database, [id])
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        let probes = 0
+        const context = yield* buildExecution(scope, (input) =>
+          Effect.gen(function* () {
+            yield* input.execution?.retry(1000) ?? Effect.void
+            yield* Deferred.succeed(entered, undefined)
+            yield* input.execution?.wait?.(1000) ?? Effect.never
+            yield* Deferred.await(release)
+            yield* input.execution?.checkpoint ?? Effect.void
+            probes++
+          }),
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* execution.configureRuntime(true)
+        const stop = Effect.sleep(1000).pipe(Effect.andThen(execution.requestRuntime("restart")))
+        const first =
+          order === "drain-first" ? yield* stop.pipe(Effect.forkChild({ startImmediately: true })) : undefined
+        yield* execution.wake(id)
+        yield* Deferred.await(entered)
+        const second =
+          order === "deadline-first" ? yield* stop.pipe(Effect.forkChild({ startImmediately: true })) : undefined
+        yield* TestClock.adjust(1000)
+        if (first) yield* Fiber.join(first)
+        if (second) yield* Fiber.join(second)
+        yield* Deferred.succeed(release, undefined)
+        yield* execution.awaitRuntimeStop
+        expect(probes).toBe(0)
+        expect(
+          yield* database.db.select().from(SessionExecutionTable).where(eq(SessionExecutionTable.session_id, id)).get(),
+        ).toMatchObject({ state: "parked", desired_active: true, retry_at: 1000 })
+      }),
+    )
+  }
+
+  it.effect("drain parks a long retry immediately and retains the absolute deadline without another probe", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const id = Session.ID.make("ses_safe_retry_drain")
+      yield* seedSessions(database, [id])
+      const entered = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      let probes = 0
+      const context = yield* buildExecution(scope, (input) =>
+        Effect.gen(function* () {
+          yield* input.execution?.retry(86400000) ?? Effect.void
+          yield* Deferred.succeed(entered, undefined)
+          yield* input.execution?.wait?.(86400000) ?? Effect.never
+          probes++
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* execution.configureRuntime(true)
+      yield* execution.wake(id)
+      yield* Deferred.await(entered)
+      expect(yield* execution.runtimeStatus).toMatchObject({ active: 1, parked: 1 })
+      yield* execution.requestRuntime("restart")
+      yield* execution.awaitRuntimeStop
+      expect(probes).toBe(0)
+      expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({
+        state: "parked",
+        retry_at: 86400000,
+      })
+    }),
+  )
+  it.effect("authorized pre-start recovery parks on drain without another warning or provider probe", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const id = Session.ID.make("ses_authorized_prestart_drain")
+      yield* seedSessions(database, [id], { time_suspended: 1 })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      let probes = 0
+      const context = yield* buildExecution(scope, () =>
+        Effect.sync(() => {
+          probes++
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* execution.configureRuntime(true)
+      const session = yield* database.db.select().from(SessionTable).where(eq(SessionTable.id, id)).get()
+      if (!session) return yield* Effect.die("Missing Session")
+      const inputScope = {
+        sessionID: id,
+        projectID: session.project_id,
+        directory: AbsolutePath.make(session.directory),
+      }
+      yield* database.db
+        .update(SessionExecutionTable)
+        .set({ retry_at: 86400000 })
+        .where(eq(SessionExecutionTable.session_id, id))
+      const before = yield* execution.recoveryStatus(inputScope)
+      if (!before.executionID || !before.lineage) return yield* Effect.die("Missing execution identity")
+      yield* execution.continueRecovery({
+        scope: inputScope,
+        executionID: before.executionID,
+        lineage: before.lineage,
+        fence: before.fence,
+        state: "parked",
+        acknowledgeUncertainEffects: true,
+        reason: "Synthetic pre-start drain race",
+      })
+      yield* execution.requestRuntime("restart")
+      yield* execution.awaitRuntimeStop
+      expect(probes).toBe(0)
+      expect(yield* execution.runtimeStatus).toMatchObject({
+        phase: "stopping",
+        active: 0,
+        settlementFailures: 0,
+        parked: 1,
+      })
+      expect(
+        yield* database.db.select().from(SessionExecutionTable).where(eq(SessionExecutionTable.session_id, id)).get(),
+      ).toMatchObject({
+        state: "parked",
+        desired_active: true,
+        retry_at: 86400000,
+        fence: before.fence + 1,
+        id: before.executionID,
+      })
+      yield* Scope.close(scope, Exit.void)
+      const replacementScope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(replacementScope, Exit.void))
+      const replacement = yield* buildExecution(replacementScope, () =>
+        Effect.sync(() => {
+          probes++
+        }),
+      )
+      const restart = Context.get(replacement, SessionRestart.Service)
+      const next = Context.get(replacement, SessionExecution.Service)
+      const recovery = yield* restart.resumeSuspendedSessions.pipe(Effect.forkScoped)
+      yield* Effect.yieldNow
+      expect(probes).toBe(0)
+      yield* TestClock.adjust(86400000)
+      yield* Fiber.join(recovery)
+      expect(probes).toBe(1)
+      expect(yield* next.recoveryStatus(inputScope)).toMatchObject({ state: "completed", desiredActive: false })
+    }),
+  )
   test("classifies success and typed failure terminals", () => {
     expect(SessionExecution.terminal(Exit.succeed(undefined))).toEqual({ type: "succeeded" })
     expect(
@@ -2378,70 +2682,79 @@ it.effect("safe repair retries on caller-clock 250/500ms, quarantines at three a
   }),
 )
 
-it.effect("shutdown during safe preparation backoff preserves its remaining durable deadline", () =>
-  Effect.gen(function* () {
-    const database = yield* Database.Service
-    const sessionID = Session.ID.make("ses_preparation_shutdown")
-    yield* seedSessions(database, [sessionID], { time_suspended: 1 })
-    const failed = yield* Deferred.make<void>()
-    const firstScope = yield* Scope.make()
-    yield* Effect.addFinalizer(() => Scope.close(firstScope, Exit.void))
-    const first = yield* buildExecution(
-      firstScope,
-      () => Effect.die("Must not dispatch"),
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      () => Deferred.succeed(failed, undefined).pipe(Effect.andThen(Effect.die("Safe repair failed"))),
-    )
-    const execution = Context.get(first, SessionExecution.Service)
-    const recovering = yield* execution.recover(sessionID).pipe(Effect.forkChild)
-    yield* Deferred.await(failed)
-    yield* Effect.yieldNow
-    yield* TestClock.adjust(100)
-    yield* Scope.close(firstScope, Exit.void)
-    expect(Exit.isFailure(yield* Fiber.await(recovering))).toBe(true)
-    const ownership = yield* SessionExecutionStore.make(database.db)
-    expect(yield* ownership.read(sessionID)).toMatchObject({
-      state: "parked",
-      preparation_attempts: 1,
-      preparation_retry_at: 250,
-    })
-    const replacementScope = yield* Scope.make()
-    yield* Effect.addFinalizer(() => Scope.close(replacementScope, Exit.void))
-    let repairs = 0
-    let dispatches = 0
-    const replacement = yield* buildExecution(
-      replacementScope,
-      () =>
-        Effect.sync(() => {
-          dispatches++
-        }),
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      () =>
-        Effect.sync(() => {
-          repairs++
-        }),
-    )
-    const resumed = yield* Context.get(replacement, SessionExecution.Service).recover(sessionID).pipe(Effect.forkChild)
-    yield* Effect.yieldNow
-    yield* TestClock.adjust(149)
-    expect(repairs).toBe(0)
-    yield* TestClock.adjust(1)
-    yield* Fiber.join(resumed)
-    expect(repairs).toBe(1)
-    expect(dispatches).toBe(1)
-    expect(yield* ownership.read(sessionID)).toMatchObject({
-      state: "completed",
-      preparation_attempts: 0,
-      preparation_retry_at: null,
-    })
-  }),
-)
+for (const stop of ["scope closure", "safe drain"] as const)
+  it.effect(`${stop} during safe preparation backoff preserves its remaining durable deadline`, () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = Session.ID.make("ses_preparation_shutdown")
+      yield* seedSessions(database, [sessionID], { time_suspended: 1 })
+      const failed = yield* Deferred.make<void>()
+      const firstScope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(firstScope, Exit.void))
+      const first = yield* buildExecution(
+        firstScope,
+        () => Effect.die("Must not dispatch"),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => Deferred.succeed(failed, undefined).pipe(Effect.andThen(Effect.die("Safe repair failed"))),
+      )
+      const execution = Context.get(first, SessionExecution.Service)
+      const recovering = yield* execution.recover(sessionID).pipe(Effect.forkChild)
+      yield* Deferred.await(failed)
+      yield* Effect.yieldNow
+      yield* TestClock.adjust(100)
+      if (stop === "safe drain") {
+        yield* execution.configureRuntime(false)
+        yield* execution.requestRuntime("shutdown")
+        yield* execution.awaitRuntimeStop
+        expect(yield* execution.runtimeStatus).toMatchObject({ phase: "stopping", active: 0, parked: 1 })
+      }
+      yield* Scope.close(firstScope, Exit.void)
+      expect(Exit.isFailure(yield* Fiber.await(recovering))).toBe(true)
+      const ownership = yield* SessionExecutionStore.make(database.db)
+      expect(yield* ownership.read(sessionID)).toMatchObject({
+        state: "parked",
+        preparation_attempts: 1,
+        preparation_retry_at: 250,
+      })
+      const replacementScope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(replacementScope, Exit.void))
+      let repairs = 0
+      let dispatches = 0
+      const replacement = yield* buildExecution(
+        replacementScope,
+        () =>
+          Effect.sync(() => {
+            dispatches++
+          }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () =>
+          Effect.sync(() => {
+            repairs++
+          }),
+      )
+      const resumed = yield* Context.get(replacement, SessionExecution.Service)
+        .recover(sessionID)
+        .pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      yield* TestClock.adjust(149)
+      expect(repairs).toBe(0)
+      yield* TestClock.adjust(1)
+      yield* Fiber.join(resumed)
+      expect(repairs).toBe(1)
+      expect(dispatches).toBe(1)
+      expect(yield* ownership.read(sessionID)).toMatchObject({
+        state: "completed",
+        preparation_attempts: 0,
+        preparation_retry_at: null,
+      })
+    }),
+  )
 
 it.effect("retained retry deadlines wait only their remainder outside both recovery worker permits", () =>
   Effect.gen(function* () {

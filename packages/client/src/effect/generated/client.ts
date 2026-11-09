@@ -332,6 +332,9 @@ import type {
   ExperimentalRecoveryStatusOutput,
   ExperimentalRecoveryContinueInput,
   ExperimentalRecoveryContinueOutput,
+  ExperimentalRuntimeStatusOutput,
+  ExperimentalRuntimeRestartOutput,
+  ExperimentalRuntimeShutdownOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2140,6 +2143,30 @@ const EndpointExperimentalRecoveryContinue =
       ),
     )
 
+const EndpointExperimentalRuntimeStatus = (raw: RawClient["server.experimental"]) => () =>
+  preserveEffect<ExperimentalRuntimeStatusOutput>()(
+    raw["runtime.status"]({}).pipe(
+      Effect.mapError(mapClientError),
+      Effect.map((value) => value.data),
+    ),
+  )
+
+const EndpointExperimentalRuntimeRestart = (raw: RawClient["server.experimental"]) => () =>
+  preserveEffect<ExperimentalRuntimeRestartOutput>()(
+    raw["runtime.restart"]({}).pipe(
+      Effect.mapError(mapClientError),
+      Effect.map((value) => value.data),
+    ),
+  )
+
+const EndpointExperimentalRuntimeShutdown = (raw: RawClient["server.experimental"]) => () =>
+  preserveEffect<ExperimentalRuntimeShutdownOutput>()(
+    raw["runtime.shutdown"]({}).pipe(
+      Effect.mapError(mapClientError),
+      Effect.map((value) => value.data),
+    ),
+  )
+
 const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
   persistentPty: {
     read: EndpointExperimentalPersistentPtyRead(raw),
@@ -2213,6 +2240,11 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     flush: EndpointExperimentalQueueFlush(raw),
   },
   recovery: { status: EndpointExperimentalRecoveryStatus(raw), continue: EndpointExperimentalRecoveryContinue(raw) },
+  runtime: {
+    status: EndpointExperimentalRuntimeStatus(raw),
+    restart: EndpointExperimentalRuntimeRestart(raw),
+    shutdown: EndpointExperimentalRuntimeShutdown(raw),
+  },
 })
 
 const EndpointShellList = (raw: RawClient["server.shell"]) => (input?: ShellListInput) =>

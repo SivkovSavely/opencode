@@ -4,6 +4,55 @@ import { directory, json } from "./fixture/tui-client"
 import { tmpdir } from "./fixture/fixture"
 import { createAppFixture } from "./fixture/app"
 
+test("full-screen registry discovers both runtime slash commands and keeps app exit separate", async () => {
+  await using state = await tmpdir()
+  const mutations: string[] = []
+  let target = ""
+  await using setup = await createAppFixture({
+    state: state.path,
+    width: 100,
+    height: 34,
+    fetch: async (url, request) => {
+      if (!url.pathname.startsWith("/api/experimental/runtime")) return
+      target = url.origin
+      if (request.method === "POST") mutations.push(url.pathname)
+      return json({
+        data: {
+          phase: "running",
+          available: true,
+          restartSupported: true,
+          lineage: "fixture",
+          instance: "fixture",
+          active: 0,
+          parked: 0,
+          settlementFailures: 0,
+        },
+      })
+    },
+  })
+  await setup.ready
+  for (const action of ["restart", "shutdown"] as const) {
+    const heading = action === "restart" ? "Restart server when safe" : "Shut down server when safe"
+    await setup.waitForFrame(() => setup.renderer.currentFocusedRenderable instanceof TextareaRenderable)
+    await setup.mockInput.typeText(`/${action}-server`)
+    await setup.waitForFrame((frame) => frame.includes(heading))
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => frame.includes(heading) && frame.includes("Press Enter to confirm"))
+    expect(setup.captureCharFrame()).toContain(target)
+    expect(setup.captureCharFrame()).toContain("This is not app exit")
+    setup.mockInput.pressEscape()
+    await setup.waitForFrame(
+      (frame) => !frame.includes(heading) && setup.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+    )
+  }
+  expect(mutations).toEqual([])
+  await setup.mockInput.typeText("/exit")
+  await setup.waitForFrame((frame) => frame.includes("Exit the app"))
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => setup.renderer.isDestroyed)
+  expect(mutations).toEqual([])
+})
+
 test("custom commands commit the captured agent, model and variant before execution", async () => {
   await using state = await tmpdir()
   const agent = Promise.withResolvers<Response>()

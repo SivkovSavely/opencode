@@ -1,6 +1,6 @@
 export * as SessionExecution from "./execution.js"
 
-import { Cause, Clock, Context, Deferred, Effect, Exit, Layer, Semaphore } from "effect"
+import { Cause, Clock, Context, Deferred, Effect, Exit, FiberSet, Layer, Semaphore } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
@@ -23,10 +23,16 @@ import { SessionChild } from "./child.js"
 import { SessionMessage } from "./message.js"
 import { SessionRecovery } from "@opencode/schema/session-recovery"
 import { ExecutionRecovery } from "./execution/recovery.js"
+import { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
 
 type RecoveryRepair = (sessionID: SessionSchema.ID, guard: Effect.Effect<void>) => Effect.Effect<void>
 
 export interface Interface {
+  readonly runtimeStatus: Effect.Effect<RuntimeLifecycle.Status>
+  /** Listener owners enable controls only when they consume awaitRuntimeStop. */
+  readonly configureRuntime: (restartSupported: boolean) => Effect.Effect<void>
+  readonly requestRuntime: (action: RuntimeLifecycle.Action) => Effect.Effect<RuntimeLifecycle.Status, StepFailedError>
+  readonly awaitRuntimeStop: Effect.Effect<void>
   readonly recoveryStatus: (
     scope: SessionRecovery.Scope,
   ) => Effect.Effect<SessionRecovery.Status, ExecutionRecovery.Error>
@@ -96,6 +102,27 @@ export const layer = Layer.effect(
     const queue = yield* SessionQueueRuntime.Service
     const db = (yield* Database.Service).db
     const ownership = yield* SessionExecutionStore.make(db)
+    let phase: RuntimeLifecycle.Status["phase"] = "running"
+    let action: RuntimeLifecycle.Action | undefined
+    let available = false
+    let restartSupported = false
+    const draining = Deferred.makeUnsafe<void>()
+    const stopped = Deferred.makeUnsafe<void>()
+    const failedSettlements = new Set<SessionSchema.ID>()
+    const forkRuntime = yield* FiberSet.makeRuntime<never, void, never>()
+    const lifecycleLock = yield* Semaphore.make(1)
+    const checkpoint = Effect.suspend(() => (phase === "running" ? Effect.void : Effect.interrupt))
+    const wait = (milliseconds: number) =>
+      Effect.raceFirst(Effect.sleep(milliseconds), Deferred.await(draining)).pipe(Effect.andThen(checkpoint))
+    const requireRunning = Effect.suspend(() =>
+      phase === "running"
+        ? Effect.void
+        : Effect.fail(
+            new StepFailedError({
+              error: { type: "runtime.draining", message: "Runtime execution admission is closed for safe drain" },
+            }),
+          ),
+    )
     const recoveryControl = yield* ExecutionRecovery.make(db, ownership)
     const children = yield* SessionChild.make(db, store, bus)
     const childPrompts = new Map<SessionSchema.ID, SessionMessage.ID>()
@@ -140,6 +167,12 @@ export const layer = Layer.effect(
       Effect.suspend(() => {
         const gate = gates.get(sessionID)
         return gate ? Deferred.await(gate) : Effect.void
+      })
+    const admitRuntime = (sessionID: SessionSchema.ID) =>
+      Effect.suspend(() => {
+        const gate = gates.get(sessionID)
+        if (phase !== "running" || !gate) return requireRunning
+        return Effect.raceFirst(Deferred.await(gate), Deferred.await(draining)).pipe(Effect.andThen(requireRunning))
       })
     const releaseChildGates = (
       sessionID: SessionSchema.ID,
@@ -188,7 +221,9 @@ export const layer = Layer.effect(
     } = {}
     const wake = (sessionID: SessionSchema.ID) =>
       Effect.suspend(() =>
-        holder.coordinator && !gates.has(sessionID) ? holder.coordinator.wake(sessionID) : Effect.void,
+        phase === "running" && holder.coordinator && !gates.has(sessionID)
+          ? holder.coordinator.wake(sessionID)
+          : Effect.void,
       )
     const background = CodeModeJob.make(jobs, SessionSynthetic.make(store, inbox, wake), scope)
     const subagentReport = SubagentReport.make({
@@ -234,6 +269,7 @@ export const layer = Layer.effect(
     ): Effect.Effect<void, SessionRunner.RunError> =>
       Effect.gen(function* () {
         const previous = yield* ownership.read(sessionID)
+        yield* checkpoint
         if (previous && !pendingStarts.has(sessionID)) pendingStarts.set(sessionID, previous)
         if (repair) repairs.set(sessionID, repair)
         recovering.add(sessionID)
@@ -248,6 +284,7 @@ export const layer = Layer.effect(
       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
       const permit = permits.get(sessionID)
       if (!permit) return yield* lost()
+      yield* checkpoint
       yield* requireOwned(permit)
       const recovery = recovering.has(sessionID) && !completedRecovery.has(sessionID)
       const isolated = recovery || notices.has(sessionID)
@@ -258,14 +295,19 @@ export const layer = Layer.effect(
       }
       const promptID = childPrompts.get(sessionID) ?? notices.get(sessionID)
       if (promptID)
-        yield* SessionInbox.promoteExact(db, bus, sessionID, promptID, requireOwned(permit).pipe(Effect.orDie)).pipe(
-          Effect.provideService(SessionInbox.Service, inbox),
-        )
+        yield* SessionInbox.promoteExact(
+          db,
+          bus,
+          sessionID,
+          promptID,
+          requireOwned(permit).pipe(Effect.orDie, Effect.andThen(checkpoint)),
+        ).pipe(Effect.provideService(SessionInbox.Service, inbox))
       const waiting = yield* children.waiting(sessionID)
       if (recovery || waiting.length > 0) {
         yield* checkCycles(sessionID)
         for (const link of waiting) {
           if (link.mode !== "foreground") continue
+          yield* checkpoint
           if (!gates.has(link.child_id)) gates.set(link.child_id, Deferred.makeUnsafe<void>())
           yield* Effect.gen(function* () {
             yield* requireOwned(permit)
@@ -288,13 +330,14 @@ export const layer = Layer.effect(
                   id: link.prompt_id,
                   sessionID: link.child_id,
                   item: { type: "user", payload: link.prepared, delivery: "steer" },
-                  commit: () => requireOwned(permit).pipe(Effect.orDie),
+                  commit: () => requireOwned(permit).pipe(Effect.orDie, Effect.andThen(checkpoint)),
                 })
                 .pipe(Effect.orDie)
               yield* requireOwned(permit)
               yield* ownership.prepareChild(link.child_id)
               childPrompts.set(link.child_id, link.prompt_id)
               yield* runRecovery(link.child_id, repair)
+              yield* checkpoint
               yield* requireOwned(permit)
             }
             if (!(yield* children.settle(link, requireOwned(permit).pipe(Effect.orDie))))
@@ -308,9 +351,10 @@ export const layer = Layer.effect(
             yield* requireOwned(permit)
             const previous = yield* ownership.read(sessionID)
             if (previous?.preparation_retry_at !== null && previous?.preparation_retry_at !== undefined)
-              yield* Effect.sleep(Math.max(0, previous.preparation_retry_at - (yield* Clock.currentTimeMillis)))
+              yield* wait(Math.max(0, previous.preparation_retry_at - (yield* Clock.currentTimeMillis)))
+            yield* checkpoint
             const result = yield* workers
-              .withPermit(requireOwned(permit).pipe(Effect.andThen(effect)))
+              .withPermit(requireOwned(permit).pipe(Effect.andThen(checkpoint), Effect.andThen(effect)))
               .pipe(Effect.exit)
             if (Exit.isSuccess(result)) {
               yield* requireOwned(permit)
@@ -330,6 +374,8 @@ export const layer = Layer.effect(
           promotable,
           interruption: () => coordinator.interruption(sessionID),
           execution: {
+            checkpoint,
+            wait,
             recovery: isolated,
             retain: (assistantID, attemptID, callID, evidence) =>
               ownership.retain(permit, assistantID, attemptID, callID, evidence),
@@ -341,8 +387,9 @@ export const layer = Layer.effect(
               yield* requireOwned(permit)
               const row = yield* ownership.read(sessionID)
               if (row?.retry_at !== null && row?.retry_at !== undefined) {
-                yield* Effect.sleep(Math.max(0, row.retry_at - (yield* Clock.currentTimeMillis)))
+                yield* wait(Math.max(0, row.retry_at - (yield* Clock.currentTimeMillis)))
                 yield* requireOwned(permit)
+                yield* checkpoint
                 if (!(yield* ownership.retry(permit, null))) return yield* lost()
               }
             }),
@@ -374,6 +421,8 @@ export const layer = Layer.effect(
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
       started: (sessionID) =>
         Effect.gen(function* () {
+          // Authorized recovery can be admitted before its coordinator fiber starts.
+          yield* checkpoint
           // Bind before the started publication yields to SQLite so a cancel arriving during
           // that window still matches this generation.
           const before = yield* jobs.currentGeneration(sessionID)
@@ -442,7 +491,8 @@ export const layer = Layer.effect(
               return
             }
             const current = yield* ownership.read(sessionID)
-            if (current?.owner !== permit.owner || current.fence !== permit.fence || current.id !== permit.id) return
+            if (current?.owner !== permit.owner || current.fence !== permit.fence || current.id !== permit.id)
+              return yield* Effect.die(new Error("Execution settlement fence lost"))
             const outcome = !current.desired_active
               ? { type: "interrupted" as const, reason: "user" as const }
               : terminal(exit, reason)
@@ -496,13 +546,15 @@ export const layer = Layer.effect(
                 yield* releaseChildGates(sessionID, new Set(), Exit.isSuccess(exit))
               }),
             ),
+            Effect.tapCause(() => Effect.sync(() => failedSettlements.add(sessionID))),
           ),
         ),
     })
     holder.coordinator = coordinator
 
     yield* queue.bind(
-      (sessionID, mode) => awaitPrepared(sessionID).pipe(Effect.andThen(coordinator.wake(sessionID, mode))),
+      (sessionID, mode) =>
+        admitRuntime(sessionID).pipe(Effect.andThen(coordinator.wake(sessionID, mode)), Effect.ignore),
       awaitPrepared,
     )
     const cancelDescendants = (sessionID: SessionSchema.ID, seen = new Set<SessionSchema.ID>()): Effect.Effect<void> =>
@@ -585,39 +637,104 @@ export const layer = Layer.effect(
           yield* cancelDescendants(link.child_id, seen)
         }
       })
+    const runtimeStatus = Effect.gen(function* () {
+      const active = yield* coordinator.active
+      return {
+        phase,
+        action,
+        available,
+        restartSupported,
+        lineage: ownership.lineage,
+        instance: ownership.owner,
+        active: new Set([...active, ...failedSettlements]).size,
+        parked: yield* ownership.parked,
+        settlementFailures: failedSettlements.size,
+      }
+    })
     return Service.of({
+      runtimeStatus,
+      configureRuntime: (supported) =>
+        Effect.sync(() => {
+          available = true
+          restartSupported = supported
+        }),
+      awaitRuntimeStop: Deferred.await(stopped),
+      requestRuntime: (requested) =>
+        Effect.uninterruptible(
+          lifecycleLock.withPermit(
+            Effect.gen(function* () {
+              if (!available || (requested === "restart" && !restartSupported))
+                return yield* new StepFailedError({
+                  error: { type: "runtime.unavailable", message: "Requested runtime action is unavailable" },
+                })
+              if (phase !== "running") return yield* runtimeStatus
+              phase = "draining"
+              action = requested
+              yield* Deferred.succeed(draining, undefined)
+              yield* Effect.logInfo("runtime safe drain requested", {
+                action,
+                lineage: ownership.lineage,
+                instance: ownership.owner,
+              })
+              forkRuntime(
+                Effect.gen(function* () {
+                  const active = yield* coordinator.active
+                  yield* Effect.forEach(active, coordinator.awaitIdle, { concurrency: "unbounded", discard: true })
+                  if (failedSettlements.size > 0) {
+                    yield* Effect.logError("runtime drain blocked by failed execution settlement", {
+                      count: failedSettlements.size,
+                    })
+                    return
+                  }
+                  phase = "quiescent"
+                  yield* Effect.yieldNow
+                  phase = "stopping"
+                  yield* Deferred.succeed(stopped, undefined)
+                }),
+              )
+              return yield* runtimeStatus
+            }),
+          ),
+        ),
       recoveryStatus: recoveryControl.status,
       continueRecovery: (input) =>
         Effect.uninterruptible(
-          Effect.gen(function* () {
-            if (yield* coordinator.isActive(input.scope.sessionID))
-              return yield* new ExecutionRecovery.Error({
-                code: "conflict",
-                message: "Local execution or cleanup is still active",
-              })
-            const permit = yield* recoveryControl.authorize(input)
-            permits.set(input.scope.sessionID, permit)
-            recovering.add(input.scope.sessionID)
-            if (!gates.has(input.scope.sessionID)) gates.set(input.scope.sessionID, Deferred.makeUnsafe<void>())
-            const status = yield* recoveryControl.status(input.scope).pipe(
-              Effect.onExit((exit) =>
-                Exit.isSuccess(exit)
-                  ? Effect.void
-                  : ownership.relinquish(permit).pipe(
-                      Effect.ensuring(
-                        Effect.gen(function* () {
-                          if (permits.get(input.scope.sessionID) !== permit) return
-                          permits.delete(input.scope.sessionID)
-                          recovering.delete(input.scope.sessionID)
-                          yield* openGate(input.scope.sessionID)
-                        }),
+          lifecycleLock.withPermit(
+            Effect.gen(function* () {
+              yield* requireRunning.pipe(
+                Effect.mapError(
+                  () => new ExecutionRecovery.Error({ code: "conflict", message: "Runtime is draining" }),
+                ),
+              )
+              if (yield* coordinator.isActive(input.scope.sessionID))
+                return yield* new ExecutionRecovery.Error({
+                  code: "conflict",
+                  message: "Local execution or cleanup is still active",
+                })
+              const permit = yield* recoveryControl.authorize(input)
+              permits.set(input.scope.sessionID, permit)
+              recovering.add(input.scope.sessionID)
+              if (!gates.has(input.scope.sessionID)) gates.set(input.scope.sessionID, Deferred.makeUnsafe<void>())
+              const status = yield* recoveryControl.status(input.scope).pipe(
+                Effect.onExit((exit) =>
+                  Exit.isSuccess(exit)
+                    ? Effect.void
+                    : ownership.relinquish(permit).pipe(
+                        Effect.ensuring(
+                          Effect.gen(function* () {
+                            if (permits.get(input.scope.sessionID) !== permit) return
+                            permits.delete(input.scope.sessionID)
+                            recovering.delete(input.scope.sessionID)
+                            yield* openGate(input.scope.sessionID)
+                          }),
+                        ),
                       ),
-                    ),
-              ),
-            )
-            yield* coordinator.wake(input.scope.sessionID)
-            return status
-          }),
+                ),
+              )
+              yield* coordinator.wake(input.scope.sessionID)
+              return status
+            }),
+          ),
         ),
       awaitPrepared,
       notify: (sessionID, messageID) =>
@@ -626,12 +743,13 @@ export const layer = Layer.effect(
           noticeLocks.set(sessionID, lock)
           return lock.withPermit(
             Effect.gen(function* () {
-              yield* awaitPrepared(sessionID)
+              yield* admitRuntime(sessionID)
               if (yield* coordinator.isActive(sessionID)) return false
               const row = yield* ownership.read(sessionID)
               if (row && row.state !== "completed") return false
               const pending = yield* SessionInbox.find(db, messageID)
               if (!pending || pending.sessionID !== sessionID || pending.type !== "synthetic") return false
+              yield* requireRunning
               notices.set(sessionID, messageID)
               yield* coordinator.run(sessionID)
               return true
@@ -640,6 +758,7 @@ export const layer = Layer.effect(
         }),
       recoverChild: (promptID, repair) =>
         Effect.gen(function* () {
+          yield* requireRunning
           const link = yield* children.read(promptID)
           if (!link) return false
           if (!gates.has(link.child_id)) gates.set(link.child_id, Deferred.makeUnsafe<void>())
@@ -663,6 +782,7 @@ export const layer = Layer.effect(
               })
               .pipe(Effect.orDie)
             if (!(yield* children.validate(link))) return false
+            yield* requireRunning
             yield* ownership.prepareChild(link.child_id)
             childPrompts.set(link.child_id, link.prompt_id)
             yield* runRecovery(link.child_id, repair)
@@ -703,6 +823,7 @@ export const layer = Layer.effect(
       }),
       recover: (sessionID, repair) =>
         Effect.gen(function* () {
+          yield* requireRunning
           if (yield* coordinator.isActive(sessionID)) {
             if (!recovering.has(sessionID)) return yield* lost()
             return yield* coordinator.run(sessionID)
@@ -737,24 +858,26 @@ export const layer = Layer.effect(
           // promotable here or was fully delivered and needs no resumption.
           const next = yield* SessionInbox.boundary(db, sessionID, "control")
           if (next._tag === "Control" || next._tag === "Promote") {
+            if (phase !== "running") return interrupted
             userIntents.add(sessionID)
             yield* coordinator.wake(sessionID, "steer")
           }
           return interrupted
         }),
       resume: (sessionID) =>
-        awaitPrepared(sessionID).pipe(
+        admitRuntime(sessionID).pipe(
           Effect.andThen(Effect.sync(() => userIntents.add(sessionID))),
           Effect.andThen(coordinator.run(sessionID)),
         ),
       wake: (sessionID, user) =>
-        awaitPrepared(sessionID).pipe(
+        admitRuntime(sessionID).pipe(
           Effect.andThen(
             Effect.sync(() => {
               if (user) userIntents.add(sessionID)
             }),
           ),
           Effect.andThen(coordinator.wake(sessionID)),
+          Effect.ignore,
         ),
       awaitIdle: coordinator.awaitIdle,
     })
@@ -792,6 +915,22 @@ export const node = makeGlobalNode({
 /** Low-level compatibility layer for callers that only need durable Session recording. */
 export const noop = () =>
   Service.of({
+    runtimeStatus: Effect.succeed({
+      phase: "unavailable",
+      available: false,
+      restartSupported: false,
+      lineage: "",
+      instance: "",
+      active: 0,
+      parked: 0,
+      settlementFailures: 0,
+    }),
+    configureRuntime: () => Effect.void,
+    requestRuntime: () =>
+      Effect.fail(
+        new StepFailedError({ error: { type: "runtime.unavailable", message: "Runtime lifecycle is unavailable" } }),
+      ),
+    awaitRuntimeStop: Effect.never,
     recoveryStatus: () =>
       Effect.fail(new ExecutionRecovery.Error({ code: "conflict", message: "Execution is unavailable" })),
     continueRecovery: () =>

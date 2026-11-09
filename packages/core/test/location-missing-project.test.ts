@@ -28,10 +28,7 @@ const it = testEffect(
 const load = (directory: AbsolutePath) =>
   Effect.gen(function* () {
     const locations = yield* LocationServiceMap.Service
-    return yield* Location.Service.pipe(
-      Effect.provide(locations.get(Location.Ref.make({ directory }))),
-      Effect.scoped,
-    )
+    return yield* Location.Service.pipe(Effect.provide(locations.get(Location.Ref.make({ directory }))), Effect.scoped)
   })
 
 describe("Location missing project persistence", () => {
@@ -45,6 +42,10 @@ describe("Location missing project persistence", () => {
       expect((yield* projects.list({ archived: true })).some((item) => item.canonical === missing)).toBe(false)
 
       yield* Effect.promise(() => fs.mkdir(missing))
+      expect(Exit.isFailure(yield* Effect.exit(load(missing)))).toBe(true)
+      expect((yield* projects.list({ archived: true })).some((item) => item.canonical === missing)).toBe(false)
+      const locations = yield* LocationServiceMap.Service
+      yield* locations.invalidate(Location.Ref.make({ directory: missing }))
       const resolved = yield* load(missing)
       expect(resolved.project.canonical).toBe(missing)
       expect((yield* projects.list({ archived: true })).some((item) => item.id === resolved.project.id)).toBe(true)

@@ -5,6 +5,18 @@ import { Duration, Effect } from "effect"
 export const DEADLINE = Duration.seconds(10)
 // The file logger batches writes for up to a second.
 const LOG_FLUSH = Duration.millis(1_500)
+let cooperativeDrains = 0
+
+/** Serving owns its signal drain and deliberately has no unsafe teardown deadline. */
+export const cooperativeDrain = Effect.acquireRelease(
+  Effect.sync(() => {
+    cooperativeDrains++
+  }),
+  () =>
+    Effect.sync(() => {
+      cooperativeDrains--
+    }),
+)
 
 /**
  * Bounds signal-initiated teardown. NodeRuntime.runMain interrupts the main fiber on SIGTERM or SIGINT and then waits
@@ -29,6 +41,7 @@ export const install = Effect.fnUntraced(function* (input: Duration.Input = DEAD
       yield* Effect.sync(() => process.exit(1))
     })
   const onSignal = (signal: NodeJS.Signals) => {
+    if (cooperativeDrains > 0) return
     if (started) {
       process.stderr.write(report(`received ${signal} again during shutdown`, Teardown.pending()))
       process.exit(1)

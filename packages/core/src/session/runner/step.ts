@@ -148,9 +148,20 @@ export const make = Effect.gen(function* () {
     // A local execution starts only after its Tool.Called publication completes.
     // Read to the end, not just the finish event, so the next request can reuse this response.
     // The span covers only the provider stream, so model time separates from tools, which run in this consumer.
+    let parkedBeforeSubscription = false
     const providerStream = Stream.unwrap(
       (input.execution?.guard ?? Effect.void).pipe(
         Effect.orDie,
+        // Preparation and immediate continuations can outlive the outer drain checkpoint.
+        Effect.andThen(
+          input.execution?.checkpoint?.pipe(
+            Effect.tapCause((cause) =>
+              Effect.sync(() => {
+                parkedBeforeSubscription = Cause.hasInterruptsOnly(cause)
+              }),
+            ),
+          ) ?? Effect.void,
+        ),
         Effect.map(() => llm.stream(input.prepared.request, input.prepared.options)),
       ),
     ).pipe(
@@ -191,6 +202,8 @@ export const make = Effect.gen(function* () {
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const stream = yield* restore(providerStream).pipe(Effect.exit)
+        // Drain declined a new attempt; there is no provider work to settle as aborted.
+        if (Exit.isFailure(stream) && parkedBeforeSubscription) return yield* Effect.failCause(stream.cause)
         const streamFailure = Option.getOrUndefined(Exit.findErrorOption(stream))
         const streamInterrupted = Exit.hasInterrupts(stream)
         // Cancelled before the start snapshot existed: record nothing, as when the capture preceded the request.

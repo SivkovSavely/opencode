@@ -1,6 +1,7 @@
 import { expect, type Page } from "@playwright/test"
-import { NO_PROVIDER, project, sessionHref } from "./app"
-import { mockOpenCodeServer } from "./mock-server"
+import { NO_PROVIDER, REMOTE_SERVER, SERVER, project, seed, session, sessionHref } from "./app"
+import { mockOpenCodeServer, mockServers, type MockServerConfig } from "./mock-server"
+import type { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
 import { APP_READY_TIMEOUT } from "./waits"
 
 export const paletteSession = {
@@ -69,4 +70,55 @@ export async function openPaletteWorkspace(page: Page, home = false, sessions = 
   }
 
   return mock
+}
+
+export async function openRuntimeWorkspace(page: Page) {
+  const ready = Promise.withResolvers<void>()
+  const arrived = Promise.withResolvers<string>()
+  const mutations: { server: string; action: RuntimeLifecycle.Action }[] = []
+  const a = session({ id: "ses_runtime_a", title: "Runtime server A", directory: "C:/OpenCode/RuntimeA" })
+  const b = session({ id: "ses_runtime_b", title: "Runtime server B", directory: "C:/OpenCode/RuntimeB" })
+  await mockServers(
+    page,
+    Object.fromEntries(
+      (
+        [
+          [SERVER, a],
+          [REMOTE_SERVER, b],
+        ] as const
+      ).map(([server, item]) => {
+        return [
+          server,
+          {
+            directory: item.directory,
+            project: project({ id: `proj_${item.id}`, directory: item.directory }),
+            provider: NO_PROVIDER,
+            sessions: [item],
+            pageMessages: () => ({ items: [] }),
+            runtime: async (action: "status" | RuntimeLifecycle.Action) => {
+              if (action === "status") {
+                arrived.resolve(server)
+                await ready.promise
+              } else mutations.push({ server, action })
+              return {
+                phase: action === "status" ? "running" : "draining",
+                available: true,
+                restartSupported: true,
+                lineage: server,
+                instance: server,
+                active: 0,
+                parked: 0,
+                settlementFailures: 0,
+                ...(action === "status" ? {} : { action }),
+              }
+            },
+          } satisfies MockServerConfig,
+        ]
+      }),
+    ),
+  )
+  await seed(page, { servers: [REMOTE_SERVER], tabs: [a.id, { session: b.id, server: REMOTE_SERVER }] })
+  await page.goto(sessionHref(a.id))
+  await expect(page.locator('[data-component="composer-editor"]')).toBeEditable({ timeout: APP_READY_TIMEOUT })
+  return { mutations, arrived: arrived.promise, release: ready.resolve, a, b }
 }

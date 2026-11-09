@@ -6,6 +6,7 @@ import { Model } from "@opencode/schema/model"
 import { TranscriptSearch } from "@opencode/schema/transcript-search"
 import { ProjectList } from "@opencode/schema/project-list"
 import { Worktree } from "@opencode/schema/worktree"
+import type { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
 import { Effect, Layer, Option, Predicate, Schema } from "effect"
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
@@ -55,6 +56,7 @@ export interface MockServerConfig {
     sessionID: string
     body?: unknown
   }) => MockAnswer | Promise<MockAnswer>
+  runtime?: (action: "status" | RuntimeLifecycle.Action) => RuntimeLifecycle.Status | Promise<RuntimeLifecycle.Status>
   server?: string
   // The machine name `/api/info` reports; omitted like a server that predates it.
   hostname?: string
@@ -702,6 +704,12 @@ function mockHandlers(
       new MockUnsupported({ message: `The mock server does not ${operation}; configure ${handler} for this scenario` }),
     )
 
+  const runtimeHandler = config.runtime
+  const runtime = (action: "status" | RuntimeLifecycle.Action) =>
+    runtimeHandler
+      ? Effect.promise(async () => ({ data: await runtimeHandler(action) }))
+      : unsupported("control runtime lifecycle", "runtime")
+
   let explicitDirectories: string[] = []
   let explicitRevision = 0
   const queueMutation = (
@@ -750,6 +758,9 @@ function mockHandlers(
       .handleRaw("queueUpdate", (ctx) => queueMutation("update", ctx.request))
       .handleRaw("queueResume", (ctx) => queueMutation("resume", ctx.request))
       .handleRaw("queueFlush", (ctx) => queueMutation("flush", ctx.request))
+      .handle("runtimeStatus", () => runtime("status"))
+      .handle("runtimeRestart", () => runtime("restart"))
+      .handle("runtimeShutdown", () => runtime("shutdown"))
       .handleRaw("explicitProjects", () =>
         Effect.promise(async () =>
           projectList
