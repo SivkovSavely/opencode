@@ -33,12 +33,17 @@ export const { use: useRoute, provider: RouteProvider } = createSimpleContext({
     const [store, setStore] = createStore<Route>(
       props.initialRoute ?? initialRoute(startup.initialRoute) ?? { type: "home" },
     )
+    let generation = 0
 
     return {
       get data() {
         return store
       },
+      get generation() {
+        return generation
+      },
       navigate(route: Route) {
+        generation++
         setStore(reconcile(route))
       },
     }

@@ -75,6 +75,10 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
     const overridden = await override?.(url, request)
     if (overridden) return overridden
     if (url.pathname === "/api/event" && events) return events.v2()
+    if (url.pathname === "/api/experimental/queue" && request.method === "GET")
+      return json({
+        data: { sessionID: url.searchParams.get("sessionID"), revision: 0, paused: false, blocked: false, items: [] },
+      })
 
     if (
       [

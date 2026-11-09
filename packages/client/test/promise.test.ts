@@ -246,6 +246,50 @@ test("requests join against the base URL pathname", async () => {
   expect(request?.url).toBe("http://localhost:8888/ws/abc/api/info")
 })
 
+test("queue routing strips only ambient scope and preserves the supplied fetch transport", async () => {
+  const requests: Request[] = []
+  let preconnections = 0
+  const client = OpenCode.make({
+    baseUrl: "http://fixture/ws/owner",
+    headers: {
+      "x-opencode-directory": "/startup",
+      "x-opencode-workspace": "startup-workspace",
+      authorization: "Bearer synthetic-only",
+    },
+    fetch: Object.assign(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const request = new Request(input, init)
+        requests.push(request)
+        return Response.json(
+          new URL(request.url).pathname.endsWith("/queue")
+            ? { data: { sessionID: "ses_owner", revision: 0, paused: true, blocked: false, items: [] } }
+            : { version: "fixture", pid: 1, urls: [], paths: { tmp: "/fixture" } },
+        )
+      },
+      {
+        preconnect: () => {
+          preconnections++
+        },
+      },
+    ),
+  })
+  await client.experimental.queue.snapshot({ sessionID: "ses_owner", projectID: "project", directory: "/owner" })
+  await client.server.info()
+  expect(requests).toHaveLength(2)
+  expect(requests.map((request) => request.method)).toEqual(["GET", "GET"])
+  expect(new URL(requests[0].url).pathname).toBe("/ws/owner/api/experimental/queue")
+  expect(new URL(requests[0].url).searchParams.get("directory")).toBe("/owner")
+  expect(requests.map((request) => request.headers.get("authorization"))).toEqual([
+    "Bearer synthetic-only",
+    "Bearer synthetic-only",
+  ])
+  expect(requests[0].headers.has("x-opencode-directory")).toBe(false)
+  expect(requests[0].headers.has("x-opencode-workspace")).toBe(false)
+  expect(requests[1].headers.get("x-opencode-directory")).toBe("/startup")
+  expect(requests[1].headers.get("x-opencode-workspace")).toBe("startup-workspace")
+  expect(preconnections).toBe(0)
+})
+
 test("vcs.base and committed diffs preserve location and explicit base on the wire", async () => {
   const requests: Request[] = []
   const location = { directory: "/repo", project: { id: "global", directory: "/repo", canonical: "/repo" } }

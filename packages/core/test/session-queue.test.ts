@@ -48,6 +48,123 @@ const setup = Effect.gen(function* () {
 })
 
 describe("strict experimental queue storage", () => {
+  for (const positions of [undefined, [-7, -7, -1], [5, 5, 19]])
+    it.effect(
+      `post-claim admission ties cannot reorder across an immutable row: ${positions ?? "native"}`,
+      Effect.gen(function* () {
+        const queue = yield* setup
+        yield* queue.submit(scope, { id: "m", payload })
+        yield* queue.claim(scope, { id: "m", owner: "fixture", intent: "claim", delivery: "queue" })
+        yield* queue.abandon(scope, { owner: "fixture", intent: "claim" })
+        yield* queue.submit(scope, { id: "z", payload })
+        yield* queue.submit(scope, { id: "a", payload })
+        if (positions) {
+          const database = yield* Database.Service
+          yield* Effect.forEach(["m", "z", "a"], (id, index) =>
+            database.db
+              .update(SessionQueueEntryTable)
+              .set({ position: positions[index] })
+              .where(eq(SessionQueueEntryTable.id, id)),
+          )
+        }
+        const before = yield* queue.snapshot(scope)
+        expect(before.items.map((row) => [row.id, row.state, row.position])).toEqual([
+          ["m", "uncertain", positions?.[0] ?? 0],
+          ["z", "pending", positions?.[1] ?? 0],
+          ["a", "pending", positions?.[2] ?? 1],
+        ])
+        const result = yield* queue
+          .update(scope, {
+            revision: before.revision,
+            mutation: { action: "reorder", delivery: "queue", ids: ["a", "z"] },
+          })
+          .pipe(Effect.exit)
+        expect(Exit.isFailure(result)).toBe(true)
+        expect(yield* queue.snapshot(scope)).toEqual(before)
+        yield* queue.update(scope, {
+          revision: before.revision,
+          mutation: { action: "reorder", delivery: "queue", ids: ["z", "a"] },
+        })
+        expect(yield* queue.snapshot(scope)).toEqual(before)
+      }),
+    )
+
+  it.effect(
+    "fresh pending slots reorder normally but existing equal slots reject an unrepresentable order",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      yield* queue.submit(scope, { id: "z", payload })
+      yield* queue.submit(scope, { id: "a", payload })
+      const before = yield* queue.snapshot(scope)
+      yield* queue.update(scope, {
+        revision: before.revision,
+        mutation: { action: "reorder", delivery: "queue", ids: ["a", "z"] },
+      })
+      expect((yield* queue.snapshot(scope)).items.map((row) => [row.id, row.position])).toEqual([
+        ["a", 0],
+        ["z", 1],
+      ])
+      const database = yield* Database.Service
+      yield* database.db.update(SessionQueueEntryTable).set({ position: 0 })
+      const tied = yield* queue.snapshot(scope)
+      const result = yield* queue
+        .update(scope, {
+          revision: tied.revision,
+          mutation: { action: "reorder", delivery: "queue", ids: ["z", "a"] },
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(result)).toBe(true)
+      expect(yield* queue.snapshot(scope)).toEqual(tied)
+    }),
+  )
+
+  for (const positions of [
+    [0, 1, 2, 3, 4, 5],
+    [-9, -5, -1, 4, 11, 30],
+    [7, 19, 32, 41, 60, 99],
+  ])
+    it.effect(
+      `reorder preserves pending slots around immutable barriers: ${positions}`,
+      Effect.gen(function* () {
+        const queue = yield* setup
+        const database = yield* Database.Service
+        const ids = ["f", "a", "b", "g", "c", "d"]
+        yield* Effect.forEach(ids, (id) => queue.submit(scope, { id, payload }))
+        yield* Effect.forEach(ids, (id, index) =>
+          database.db
+            .update(SessionQueueEntryTable)
+            .set({
+              position: positions[index],
+              ...(id === "f" ? { state: "uncertain" as const } : id === "g" ? { state: "claimed" as const } : {}),
+            })
+            .where(eq(SessionQueueEntryTable.id, id)),
+        )
+        const before = yield* queue.snapshot(scope)
+        yield* queue.update(scope, {
+          revision: before.revision,
+          mutation: { action: "reorder", delivery: "queue", ids: ["b", "a", "d", "c"] },
+        })
+        const after = yield* queue.snapshot(scope)
+        expect(after.items.map((item) => [item.id, item.position])).toEqual([
+          ["f", positions[0]],
+          ["b", positions[1]],
+          ["a", positions[2]],
+          ["g", positions[3]],
+          ["d", positions[4]],
+          ["c", positions[5]],
+        ])
+        expect(after.items.filter((item) => item.state !== "pending")).toEqual(
+          before.items.filter((item) => item.state !== "pending"),
+        )
+        expect(after.revision).toBe(before.revision + 1)
+        yield* queue.update(scope, {
+          revision: after.revision,
+          mutation: { action: "reorder", delivery: "queue", ids: ["b", "a", "d", "c"] },
+        })
+        expect((yield* queue.snapshot(scope)).revision).toBe(after.revision)
+      }),
+    )
+
   it.effect(
     "all operation envelopes, attachment-only input and canonical optional fields round-trip",
     Effect.gen(function* () {
