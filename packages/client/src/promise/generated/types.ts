@@ -539,6 +539,18 @@ export type SessionRecoveryStatus = {
   reconciliation: Array<{ id: string; classification: string; reason: string }>
 }
 
+export type RuntimeLifecycleStatus = {
+  phase: "running" | "draining" | "quiescent" | "stopping" | "unavailable"
+  action?: "restart" | "shutdown"
+  available: boolean
+  restartSupported: boolean
+  lineage: string
+  instance: string
+  active: number | "Infinity" | "-Infinity" | "NaN"
+  parked: number | "Infinity" | "-Infinity" | "NaN"
+  settlementFailures: number | "Infinity" | "-Infinity" | "NaN"
+}
+
 export type ReferenceGitSource = { type: "git"; repository: string; branch?: string }
 
 export type VcsBranch = { current?: string; default?: string }
@@ -6022,6 +6034,12 @@ export type ExperimentalRecoveryContinueInput = {
 }
 
 export type ExperimentalRecoveryContinueOutput = { data: SessionRecoveryStatus }["data"]
+
+export type ExperimentalRuntimeStatusOutput = { data: RuntimeLifecycleStatus }["data"]
+
+export type ExperimentalRuntimeRestartOutput = { data: RuntimeLifecycleStatus }["data"]
+
+export type ExperimentalRuntimeShutdownOutput = { data: RuntimeLifecycleStatus }["data"]
 
 export type ShellListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

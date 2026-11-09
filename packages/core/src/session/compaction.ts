@@ -20,6 +20,7 @@ import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Sc
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
+import { SessionRetirement } from "./retirement.js"
 import { aiClient } from "../effect/app-node-platform.js"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
@@ -76,7 +77,7 @@ export type Outcome =
   | { readonly status: "failed"; readonly error: SessionError.Error }
 
 export interface Interface extends State.Transformable<Editor> {
-  readonly compact: (trigger: Trigger) => Effect.Effect<Outcome>
+  readonly compact: (trigger: Trigger, admit?: Effect.Effect<void>) => Effect.Effect<Outcome>
   /**
    * Starts a background summary when the context nears the threshold. Never waits for it. Loads `context` only when
    * background summaries are on. `estimate`, when given, is `estimatePrompt` of the loaded context.
@@ -84,6 +85,7 @@ export interface Interface extends State.Transformable<Editor> {
   readonly precompute: <E>(
     context: Effect.Effect<SessionContext.Loaded, E>,
     estimate?: Estimate,
+    admit?: Effect.Effect<void>,
   ) => Effect.Effect<void, E>
 }
 
@@ -113,6 +115,7 @@ type Streamed = {
 type Background = {
   readonly messages: ReadonlyArray<SessionMessage.Info>
   readonly usage: (usage: SessionUsage.Recorded) => void
+  readonly admit: Effect.Effect<void>
 }
 
 /** A background summary of everything before `keepID`, held until automatic compaction is due. */
@@ -312,7 +315,10 @@ export const layer = Layer.effect(
       return { context: model === context.model ? context : { ...context, model }, cap }
     })
 
-    const compact = Effect.fn("SessionCompaction.compact")(function* (trigger: Trigger): Effect.fn.Return<Outcome> {
+    const compact = Effect.fn("SessionCompaction.compact")(function* (
+      trigger: Trigger,
+      admit = Effect.void,
+    ): Effect.fn.Return<Outcome> {
       const settings = state.get()
       const context = trigger.context
 
@@ -323,8 +329,6 @@ export const layer = Layer.effect(
         !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
       )
         return { status: "skipped" }
-      const held = precomputed.get(context.session.id)
-      precomputed.delete(context.session.id)
       const native = context.model.compaction?.type === "native"
       const model = yield* selectModel(
         context,
@@ -341,20 +345,32 @@ export const layer = Layer.effect(
       // The runner opened the manual compaction's message when it delivered the `/compact` item. An automatic one
       // opens here, before any wait, so a background summary still being written shows as a running compaction.
       if (trigger.reason !== "manual")
-        yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
-      const swapped = held ? yield* usePrecomputed(selected, held, budget, native) : undefined
-      const compaction = swapped
-        ? Effect.succeed(swapped)
-        : native
-          ? compactNatively(selected, budget, settings.keep)
-          : summarize(selected, budget, settings.keep)
-      return yield* compaction.pipe(
-        Effect.matchEffect({
-          // A window replays only on the model it is stamped with. One a hook supplied for a summary was not written by
-          // the compaction agent's model, so it belongs to the session's model.
-          onSuccess: (result) => publish(result.native === undefined ? selected : trigger, result),
-          onFailure: (failure) => publish(selected, failure),
-        }),
+        yield* bus.publish(
+          SessionEvent.Compaction.Started,
+          { sessionID: context.session.id, reason: "auto" },
+          { commit: () => admit },
+        )
+      return yield* Effect.gen(function* () {
+        const held = precomputed.get(context.session.id)
+        precomputed.delete(context.session.id)
+        const swapped = held ? yield* usePrecomputed(selected, held, budget, native) : undefined
+        const compaction = swapped
+          ? Effect.succeed(swapped)
+          : native
+            ? compactNatively(selected, budget, settings.keep)
+            : summarize(selected, budget, settings.keep)
+        return yield* compaction.pipe(
+          Effect.matchEffect({
+            onSuccess: (result) => publish(result.native === undefined ? selected : trigger, result),
+            onFailure: (failure) => publish(selected, failure),
+          }),
+        )
+      }).pipe(
+        Effect.onInterrupt(() =>
+          trigger.reason === "manual"
+            ? Effect.void
+            : publish(trigger, { error: { type: "compaction.interrupted", message: "Compaction was interrupted" } }),
+        ),
       )
     })
 
@@ -371,6 +387,7 @@ export const layer = Layer.effect(
     const precompute = Effect.fn("SessionCompaction.precompute")(function* <E>(
       load: Effect.Effect<SessionContext.Loaded, E>,
       given?: Estimate,
+      admit = Effect.void,
     ) {
       const settings = state.get()
       if (!settings.background || !settings.auto) return
@@ -415,9 +432,11 @@ export const layer = Layer.effect(
 
       const model = yield* selectModel(context, settings.buffer, false)
       const usage: SessionUsage.Recorded[] = []
+      const admission = yield* Effect.cached(admit)
       const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, settings.keep, {
         messages: context.messages.slice(0, anchorIndex),
         usage: (recorded) => usage.push(recorded),
+        admit: admission,
       }).pipe(
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -676,7 +695,10 @@ export const layer = Layer.effect(
       background?: Background,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
-      if (prepared.event.result) return yield* fromHook(context, prepared.event.result, background)
+      if (prepared.event.result) {
+        yield* background?.admit ?? Effect.void
+        return yield* fromHook(context, prepared.event.result, background)
+      }
 
       const policy = yield* SessionRunnerRetry.policy(context.session.id)
       let rejections = 0
@@ -844,7 +866,9 @@ export const layer = Layer.effect(
       const sessionID = context.session.id
       const unusable = (error: SessionError.Error) => Effect.fail<Failure>({ error })
 
-      return llm.stream(request, options).pipe(
+      return Stream.unwrap(
+        (background?.admit ?? Effect.void).pipe(Effect.map(() => llm.stream(request, options))),
+      ).pipe(
         Stream.runFoldEffect(
           (): Streamed => ({ text: "" }),
           (streamed, event): Effect.Effect<Streamed, AIError | Failure> => {
@@ -1000,15 +1024,8 @@ export const layer = Layer.effect(
       transform: state.transform,
       reload: state.reload,
       // A manual compaction settles through its `/compact` inbox item, which the runner owns.
-      compact: (trigger) =>
-        compact(trigger).pipe(
-          Effect.onInterrupt(() =>
-            trigger.reason === "manual"
-              ? Effect.void
-              : publish(trigger, { error: { type: "compaction.interrupted", message: "Compaction was interrupted" } }),
-          ),
-          Effect.ensuring(Effect.sync(() => spent.delete(trigger.context.session.id))),
-        ),
+      compact: (trigger, admit) =>
+        compact(trigger, admit).pipe(Effect.ensuring(Effect.sync(() => spent.delete(trigger.context.session.id)))),
       precompute,
     })
   }),

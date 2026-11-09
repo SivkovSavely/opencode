@@ -4,13 +4,65 @@ import {
   captureConsoleWarnings,
   openCommandPalette,
   openPaletteWorkspace,
+  openRuntimeWorkspace,
   openSessionSearch,
   paletteSession,
 } from "../utils/command-palette"
-import { REMOTE_SERVER, SERVER } from "../utils/app"
+import { REMOTE_SERVER, SERVER, sessionHref } from "../utils/app"
 import { mockRemoteServer, mockWorkspace } from "../utils/workspace"
 
 test.use({ serviceWorkers: "block", permissions: ["clipboard-read", "clipboard-write"] })
+
+test("runtime palette command captures server A before status awaits even when its tab changes to B", async ({
+  page,
+}) => {
+  const view = await openRuntimeWorkspace(page)
+  try {
+    await page.keyboard.press("ControlOrMeta+Shift+P")
+    const palette = page.getByRole("dialog")
+    const input = palette.getByRole("combobox")
+    await expect(input).toBeFocused()
+    await input.fill("restart server")
+    const option = palette.getByRole("option", { name: "Restart server when safe", exact: true })
+    await expect(option).toHaveAttribute("aria-selected", "true")
+    await input.press("Enter")
+    const confirmation = page.getByRole("dialog", { name: "Restart server when safe", exact: true })
+    const confirm = confirmation.getByRole("button", { name: "Restart server when safe", exact: true })
+    await expect(confirmation.getByRole("status")).toContainText("Checking")
+    await expect(confirm).toBeDisabled()
+    expect(await view.arrived).toBe(SERVER)
+    // The modal traps input; simulate the tab changing independently of user input in the dialog.
+    await page
+      .locator(`a[href="${sessionHref(view.b.id, REMOTE_SERVER)}"]`)
+      .evaluate((link: HTMLAnchorElement) => link.click())
+    await expect(page).toHaveURL(sessionHref(view.b.id, REMOTE_SERVER))
+    view.release()
+    await expect(confirm).toBeEnabled()
+    await expect(confirmation.getByText(SERVER, { exact: true })).toBeVisible()
+    await expect(confirmation).not.toContainText(REMOTE_SERVER)
+    expect(view.mutations).toEqual([])
+    await confirm.click()
+    await expect(confirmation.getByRole("status")).toContainText("Effective action: restart")
+    expect(view.mutations).toEqual([{ server: SERVER, action: "restart" }])
+  } finally {
+    view.release()
+  }
+})
+
+test("runtime shutdown slash command opens confirmation and cancellation sends no mutation", async ({ page }) => {
+  const view = await openRuntimeWorkspace(page)
+  view.release()
+  const editor = page.locator('[data-component="composer-editor"]')
+  await editor.fill("/shutdown-server")
+  await expect(page.getByRole("button", { name: "/shutdown-server", exact: true })).toBeVisible()
+  await editor.press("Enter")
+  const confirmation = page.getByRole("dialog", { name: "Shut down server when safe", exact: true })
+  await expect(confirmation.getByRole("button", { name: "Shut down server when safe", exact: true })).toBeEnabled()
+  await confirmation.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(confirmation).toHaveCount(0)
+  await expect(editor).toBeFocused()
+  expect(view.mutations).toEqual([])
+})
 
 test("copies the session ID while file and session searches are still pending", async ({ page }) => {
   const warnings = captureConsoleWarnings(page)

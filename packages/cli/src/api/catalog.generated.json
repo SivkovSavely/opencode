@@ -10472,6 +10472,96 @@
         ],
         "additionalProperties": false
       },
+      "RuntimeLifecycle.Status": {
+        "type": "object",
+        "properties": {
+          "phase": {
+            "type": "string",
+            "enum": [
+              "running",
+              "draining",
+              "quiescent",
+              "stopping",
+              "unavailable"
+            ]
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "restart",
+              "shutdown"
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "restartSupported": {
+            "type": "boolean"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "active": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "Infinity",
+                  "-Infinity",
+                  "NaN"
+                ]
+              }
+            ]
+          },
+          "parked": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "Infinity",
+                  "-Infinity",
+                  "NaN"
+                ]
+              }
+            ]
+          },
+          "settlementFailures": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "Infinity",
+                  "-Infinity",
+                  "NaN"
+                ]
+              }
+            ]
+          }
+        },
+        "required": [
+          "phase",
+          "available",
+          "restartSupported",
+          "lineage",
+          "instance",
+          "active",
+          "parked",
+          "settlementFailures"
+        ],
+        "additionalProperties": false
+      },
       "ServerInfo": {
         "type": "object",
         "properties": {
@@ -27004,6 +27094,48 @@
           "required": false
         }
       ],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.runtime.restart",
+      "command": [
+        "experimental",
+        "runtime",
+        "restart"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/runtime/restart",
+      "summary": "Runtime restart",
+      "description": "Experimental: may change without compatibility guarantees. Server-scoped cooperative lifecycle control; health is not admission readiness.",
+      "parameters": [],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.runtime.shutdown",
+      "command": [
+        "experimental",
+        "runtime",
+        "shutdown"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/runtime/shutdown",
+      "summary": "Runtime shutdown",
+      "description": "Experimental: may change without compatibility guarantees. Server-scoped cooperative lifecycle control; health is not admission readiness.",
+      "parameters": [],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.runtime.status",
+      "command": [
+        "experimental",
+        "runtime",
+        "status"
+      ],
+      "method": "GET",
+      "path": "/api/experimental/runtime",
+      "summary": "Runtime status",
+      "description": "Experimental: may change without compatibility guarantees. Server-scoped cooperative lifecycle control; health is not admission readiness.",
+      "parameters": [],
       "transport": "http"
     },
     {

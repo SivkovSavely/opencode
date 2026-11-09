@@ -1,4 +1,5 @@
 import {
+  Cause,
   Context,
   Deferred,
   Duration,
@@ -131,6 +132,11 @@ export function buildLocationServiceMap(
           const tracked = entryScope(key)
           return Layer.fromBuild((memoMap, scope) =>
             Effect.gen(function* () {
+              yield* Effect.logDebug("location initialization started", {
+                directory: key.ref.directory,
+                workspaceID: key.ref.workspaceID,
+                instance: key.instance?.key,
+              })
               if (tracked) {
                 live.add(tracked)
                 yield* Scope.addFinalizer(
@@ -141,6 +147,24 @@ export function buildLocationServiceMap(
               const layer = yield* boot(key, yield* host)
               return yield* Layer.buildWithMemoMap(layer, memoMap, scope).pipe(withoutParentSpan)
             }).pipe(
+              Effect.onExit((exit) =>
+                Effect.logDebug("location initialization exited", {
+                  directory: key.ref.directory,
+                  workspaceID: key.ref.workspaceID,
+                  instance: key.instance?.key,
+                  outcome: Exit.isSuccess(exit)
+                    ? "success"
+                    : Cause.hasInterruptsOnly(exit.cause)
+                      ? "interrupted"
+                      : "failure",
+                }),
+              ),
+              // RcMap drops any interrupted exit. Cache a mixed cause as a defect without losing its evidence.
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause) && !Cause.hasInterruptsOnly(cause)
+                  ? Effect.die(new Error("Location initialization failed with a mixed interruption cause", { cause }))
+                  : Effect.failCause(cause),
+              ),
               Effect.onExit((exit) => {
                 const finish = Effect.suspend(() => {
                   if (Exit.isSuccess(exit)) {
@@ -154,8 +178,9 @@ export function buildLocationServiceMap(
                   }
                   // An explicitly invalidated build must not evict its replacement.
                   if (Option.getOrUndefined(MutableHashMap.get(builds, key)) !== build) return Effect.void
+                  // Only the initializer's own pure interruption expires.
+                  if (!Cause.hasInterruptsOnly(exit.cause)) return Effect.void
                   MutableHashMap.remove(builds, key)
-                  // Evict once per failed build, before its result reaches borrowers.
                   return inner.invalidate(key)
                 })
                 // With no borrowers, invalidation closes the entry's scope and

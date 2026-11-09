@@ -110,6 +110,16 @@ const PersistentPtyUpdate = Schema.Struct({
 })
 
 const Group = HttpApiGroup.make("mock")
+  .add(HttpApiEndpoint.get("runtimeStatus", "/api/experimental/runtime", { success: Json, error: Unsupported }))
+  .add(
+    HttpApiEndpoint.post("runtimeRestart", "/api/experimental/runtime/restart", { success: Json, error: Unsupported }),
+  )
+  .add(
+    HttpApiEndpoint.post("runtimeShutdown", "/api/experimental/runtime/shutdown", {
+      success: Json,
+      error: Unsupported,
+    }),
+  )
   .add(HttpApiEndpoint.get("queueSnapshot", "/api/experimental/queue", { success: Json }))
   .add(HttpApiEndpoint.post("queueSubmit", "/api/experimental/queue", { payload: JsonPayload, success: Json }))
   .add(HttpApiEndpoint.patch("queueUpdate", "/api/experimental/queue", { payload: JsonPayload, success: Json }))

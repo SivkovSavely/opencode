@@ -110,6 +110,8 @@ const layer = Layer.effect(
       }
       yield* plugins.awaitActivation
       const guard = input.execution?.guard.pipe(Effect.orDie) ?? Effect.void
+      // Recheck after inbox/aggregate/SQL waits; interruption rolls control delivery back.
+      const controlGuard = guard.pipe(Effect.andThen(input.execution?.checkpoint ?? Effect.void))
       const repair = settleStaleCompactions(sessionID, guard).pipe(
         Effect.andThen(settleStaleToolCalls(sessionID, guard)),
       )
@@ -120,6 +122,7 @@ const layer = Layer.effect(
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             while (true) {
+              yield* input.execution?.checkpoint ?? Effect.void
               yield* input.execution?.guard ?? Effect.void
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
@@ -136,19 +139,25 @@ const layer = Layer.effect(
                       const item = next.item
                       if (item.type === "compaction")
                         yield* bus.publishAll([
-                          [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }, { commit: () => guard }],
+                          [
+                            SessionEvent.InboxDelivered,
+                            { sessionID, inboxID: item.id },
+                            { commit: () => controlGuard },
+                          ],
                           [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: item.id }],
                         ])
                       if (item.type === "move")
-                        yield* restore(
-                          Effect.gen(function* () {
-                            yield* modelTransport.close(sessionID)
-                            yield* bus.publishAll([
-                              [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }, { commit: () => guard }],
-                              [SessionEvent.Moved, { sessionID, ...item.payload }],
-                            ])
-                          }),
-                        )
+                        yield* Effect.gen(function* () {
+                          yield* bus.publishAll([
+                            [
+                              SessionEvent.InboxDelivered,
+                              { sessionID, inboxID: item.id },
+                              { commit: () => controlGuard },
+                            ],
+                            [SessionEvent.Moved, { sessionID, ...item.payload }],
+                          ])
+                          yield* restore(modelTransport.close(sessionID))
+                        })
                       return next
                     }),
                   )
@@ -225,7 +234,11 @@ const layer = Layer.effect(
                 ? { delivered: false, prompt: false }
                 : yield* restore(
                     queue
-                      .boundary(sessionID, at._tag === "Continue" || pending._tag === "Promote" ? "steer" : promotable)
+                      .boundary(
+                        sessionID,
+                        at._tag === "Continue" || pending._tag === "Promote" ? "steer" : promotable,
+                        controlGuard,
+                      )
                       .pipe(Effect.mapError(queueError)),
                   )
               if (delivered.delivered && !delivered.prompt) {
@@ -240,7 +253,9 @@ const layer = Layer.effect(
                   entering = false
                 }
                 while (true) {
-                  const steer = yield* restore(queue.boundary(sessionID, "steer").pipe(Effect.mapError(queueError)))
+                  const steer = yield* restore(
+                    queue.boundary(sessionID, "steer", controlGuard).pipe(Effect.mapError(queueError)),
+                  )
                   if (!steer.delivered) break
                 }
               }
@@ -273,7 +288,11 @@ const layer = Layer.effect(
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   const promoted = isolated
                     ? 0
-                    : yield* inbox.promote(sessionID, entering && at._tag !== "Continue" ? promotable : "steer", guard)
+                    : yield* inbox.promote(
+                        sessionID,
+                        entering && at._tag !== "Continue" ? promotable : "steer",
+                        controlGuard,
+                      )
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
                   if (
@@ -302,6 +321,7 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
+        yield* input.execution?.checkpoint ?? Effect.void
         yield* input.execution?.guard ?? Effect.void
         const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason, input.execution)
         if (isolated && !continuing) return DrainResult.Complete()
@@ -345,6 +365,10 @@ const layer = Layer.effect(
       execution?: Execution,
     ) {
       const sessionID = first.session.id
+      const admit = (execution?.guard ?? Effect.void).pipe(
+        Effect.orDie,
+        Effect.andThen(execution?.checkpoint ?? Effect.void),
+      )
       let assistantMessageID = SessionMessage.ID.create()
       const retry = yield* SessionRunnerRetry.make(bus, sessionID, execution)
       let initial: SessionContext.Loaded | undefined = first
@@ -363,14 +387,14 @@ const layer = Layer.effect(
           ))
         initial = undefined
         const estimate = SessionCompaction.estimatePrompt(loaded)
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate })
+        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate }, admit)
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
           mediaLimits.clearSession(sessionID)
           assistantMessageID = SessionMessage.ID.create()
           continue
         }
-        yield* compaction.precompute(Effect.succeed(loaded), estimate)
+        yield* compaction.precompute(Effect.succeed(loaded), estimate, execution?.checkpoint)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
@@ -457,7 +481,7 @@ const layer = Layer.effect(
             recoverOverflow: Effect.suspend(() =>
               recoverOverflow
                 ? compaction
-                    .compact({ reason: "overflow", context: loaded, estimate })
+                    .compact({ reason: "overflow", context: loaded, estimate }, admit)
                     .pipe(Effect.map((result) => result.status === "completed"))
                 : Effect.succeed(false),
             ),
@@ -523,6 +547,8 @@ const layer = Layer.effect(
             if (!outcome.needsContinuation)
               yield* compaction.precompute(
                 store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
+                undefined,
+                execution?.checkpoint,
               )
             return outcome.needsContinuation
           }),

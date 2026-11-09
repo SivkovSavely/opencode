@@ -5,6 +5,7 @@ import { describe, expect } from "bun:test"
 import { Event } from "@opencode/schema/config"
 import { Money } from "@opencode/schema/money"
 import {
+  Cause,
   Context,
   DateTime,
   Deferred,
@@ -50,6 +51,8 @@ import { Bus } from "../src/bus"
 import { Reference } from "../src/reference"
 import { Tool } from "../src/tool"
 import { makeLocationServiceMap } from "./fixture/location-service-map"
+import { Permission } from "../src/permission"
+import { LocationEvent } from "@opencode/schema/location-event"
 
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, LocationServiceMap.node]), [
@@ -84,6 +87,158 @@ const itWithActivity = testEffect(
 )
 
 describe("LocationServiceMap", () => {
+  testEffect(Layer.empty).live(
+    "explicit disposal propagates its cached failure and never publishes completed invalidation",
+    () =>
+      Effect.gen(function* () {
+        const calls = { close: 0, events: 0 }
+        const layer = AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, LocationServiceMap.node]), [
+          Global.node.replace(tempGlobalLayer),
+          offlineModels,
+          Permission.node.replace(
+            Permission.node.mapLayer((layer) =>
+              Layer.effect(
+                Permission.Service,
+                Effect.gen(function* () {
+                  const permission = yield* Permission.Service
+                  return Permission.Service.of({
+                    ...permission,
+                    close: Effect.sync(() => {
+                      calls.close++
+                    }).pipe(Effect.andThen(Effect.die("fixture explicit disposal failure"))),
+                  })
+                }),
+              ).pipe(Layer.provide(layer)),
+            ),
+          ),
+        ])
+        yield* Effect.gen(function* () {
+          const dir = yield* tmpdirScoped()
+          const locations = yield* LocationServiceMap.Service
+          const bus = yield* Bus.Service
+          yield* bus.listen((event) =>
+            Effect.sync(() => {
+              if (event.type === LocationEvent.Shutdown.type) calls.events++
+            }),
+          )
+          const ref = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const context = yield* locations.contextEffect(ref)
+          const lifecycle = Context.get(context, LocationLifecycle.Service)
+          expect(Exit.isFailure(yield* locations.invalidate(ref).pipe(Effect.exit))).toBe(true)
+          expect(Exit.isFailure(yield* lifecycle.shutdown.pipe(Effect.exit))).toBe(true)
+          expect(calls).toEqual({ close: 1, events: 0 })
+        }).pipe(Effect.provide(layer), Effect.scoped)
+        expect(calls).toEqual({ close: 1, events: 0 })
+      }),
+  )
+  for (const retry of [true, false]) {
+    testEffect(Layer.empty).live(`a cancelled waiter never owns initializer invalidation (retry=${retry})`, () =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const events = { builds: 0, releases: 0 }
+        const layer = AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, LocationServiceMap.node]), [
+          Global.node.replace(tempGlobalLayer),
+          offlineModels,
+          LocationWatcher.node.replace(
+            LocationWatcher.node.mapLayer((layer) =>
+              layer.pipe(
+                Layer.tap(() =>
+                  Effect.gen(function* () {
+                    events.builds++
+                    yield* Effect.addFinalizer(() =>
+                      Effect.sync(() => {
+                        events.releases++
+                      }),
+                    )
+                    yield* Deferred.succeed(entered, undefined)
+                    yield* Deferred.await(release)
+                    if (!retry) yield* Effect.interrupt
+                  }),
+                ),
+              ),
+            ),
+          ),
+        ])
+        yield* Effect.gen(function* () {
+          const dir = yield* tmpdirScoped()
+          const ref = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const locations = yield* LocationServiceMap.Service
+          const owner = yield* locations.contextEffect(ref).pipe(Effect.scoped, Effect.forkScoped)
+          yield* Deferred.await(entered)
+          const waiter = yield* locations
+            .contextEffect(ref)
+            .pipe(Effect.scoped, Effect.forkScoped({ startImmediately: true }))
+          yield* Fiber.interrupt(waiter)
+          expect(events.builds).toBe(1)
+          yield* Deferred.succeed(release, undefined)
+          const result = yield* Fiber.await(owner)
+          expect(Exit.isSuccess(result)).toBe(retry)
+          if (!retry) return // The interrupted initializer is deliberately never looked up again.
+          expect(yield* locations.contextEffect(ref)).toBe(yield* Fiber.join(owner))
+          expect(events).toEqual({ builds: 1, releases: 0 })
+        }).pipe(Effect.provide(layer))
+        expect(events).toEqual({ builds: 1, releases: 1 })
+      }),
+    )
+  }
+  for (const outcome of ["interrupted", "defect", "mixed"] as const) {
+    testEffect(Layer.empty).live(`initializer ${outcome} has ownership-specific cache lifetime`, () =>
+      Effect.gen(function* () {
+        const builds = new Map<string, number>()
+        const finalized: string[] = []
+        const layer = AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, LocationServiceMap.node]), [
+          Global.node.replace(tempGlobalLayer),
+          offlineModels,
+          LocationWatcher.node.replace(
+            Layer.effect(
+              LocationWatcher.Service,
+              Effect.gen(function* () {
+                // The test boots neighbor B before the failing/replaced A.
+                const directory = builds.size ? "a" : "b"
+                const count = (builds.get(directory) ?? 0) + 1
+                builds.set(directory, count)
+                yield* Effect.addFinalizer(() => Effect.sync(() => finalized.push(directory)))
+                if (directory !== "a" || count !== 1) return LocationWatcher.Service.of({})
+                if (outcome === "interrupted") return yield* Effect.interrupt
+                if (outcome === "mixed")
+                  return yield* Effect.failCause(Cause.combine(Cause.interrupt(), Cause.die("mixed")))
+                return yield* Effect.die("ordinary defect")
+              }),
+            ),
+          ),
+        ])
+        yield* Effect.gen(function* () {
+          const dir = yield* tmpdirScoped()
+          yield* Effect.promise(() =>
+            Promise.all([fs.mkdir(path.join(dir.path, "a")), fs.mkdir(path.join(dir.path, "b"))]),
+          )
+          const a = Location.Ref.make({ directory: AbsolutePath.make(path.join(dir.path, "a")) })
+          const b = Location.Ref.make({ directory: AbsolutePath.make(path.join(dir.path, "b")) })
+          const locations = yield* LocationServiceMap.Service
+          const neighbor = yield* locations.contextEffect(b)
+          expect(Exit.isFailure(yield* locations.contextEffect(a).pipe(Effect.scoped, Effect.exit))).toBe(true)
+          if (outcome !== "interrupted") {
+            expect(Exit.isFailure(yield* locations.contextEffect(a).pipe(Effect.scoped, Effect.exit))).toBe(true)
+            expect(builds.get("a")).toBe(1)
+            yield* locations.invalidate(a)
+          }
+          const replacements = yield* Effect.forEach([1, 2, 3], () => locations.contextEffect(a).pipe(Effect.scoped), {
+            concurrency: "unbounded",
+          })
+          expect(replacements.every((value) => value === replacements[0])).toBe(true)
+          expect(builds.get("a")).toBe(2)
+          expect(yield* locations.contextEffect(b)).toBe(neighbor)
+          expect(builds.get("b")).toBe(1)
+          yield* locations.invalidate(a)
+          expect(finalized.filter((directory) => directory === "a")).toHaveLength(2)
+          yield* locations.contextEffect(a)
+          expect(builds.get("a")).toBe(3)
+        }).pipe(Effect.provide(layer))
+        expect(finalized).toHaveLength(4)
+      }),
+    )
+  }
   for (const failure of ["file", "permissions"] as const) {
     for (const invalidate of [false, true]) {
       // The file-path fixture boots on Windows rather than failing during
@@ -93,7 +248,7 @@ describe("LocationServiceMap", () => {
         (failure === "permissions" && (process.platform === "win32" || process.getuid?.() === 0))
           ? it.live.skip
           : it.live
-      test(`retries after repairing ${failure}${invalidate ? " with explicit invalidation" : ""}`, () =>
+      test(`${invalidate ? "retries" : "retains ordinary failure"} after repairing ${failure}${invalidate ? " with explicit invalidation" : ""}`, () =>
         Effect.gen(function* () {
           const dir = yield* tmpdirScoped()
           const directory = path.join(dir.path, "repaired")
@@ -108,7 +263,6 @@ describe("LocationServiceMap", () => {
           }
           const first = yield* Effect.exit(load)
           expect(Exit.isFailure(first)).toBe(true)
-          if (!invalidate) expect(yield* locations.contextEffectOption(ref).pipe(Effect.scoped)).toEqual(Option.none())
 
           if (failure === "file") {
             yield* Effect.promise(() => fs.rm(directory))
@@ -118,7 +272,8 @@ describe("LocationServiceMap", () => {
           expect((yield* Effect.promise(() => fs.stat(directory))).isDirectory()).toBe(true)
           if (invalidate) yield* locations.invalidate(ref)
           const repaired = yield* Effect.exit(load)
-          expect(Exit.isSuccess(repaired)).toBe(true)
+          expect(Exit.isSuccess(repaired)).toBe(invalidate)
+          if (!invalidate) return
           // A successful graph remains cached after its last borrower releases.
           expect(yield* load).toBe(yield* repaired)
         }))
@@ -147,6 +302,7 @@ describe("LocationServiceMap", () => {
         expect(failures.every(Exit.isFailure)).toBe(true)
         if (failure === "file") yield* Effect.promise(() => fs.rm(directory))
         yield* Effect.promise(() => fs.mkdir(directory))
+        yield* locations.invalidate(ref)
         const repaired = yield* locations.contextEffect(ref)
 
         yield* Effect.forEach(scopes, (scope) => Scope.close(scope, Exit.void))
@@ -161,7 +317,7 @@ describe("LocationServiceMap", () => {
         ? "does not let an invalidated boot failure evict its replacement"
         : disposition === "interrupt"
           ? "finishes a failed boot after its acquisition scopes close"
-          : "shares a failed boot across acquisition APIs and retries",
+          : "shares an ordinary failed boot across acquisition APIs until explicit invalidation",
       () =>
         Effect.gen(function* () {
           const entered = yield* Deferred.make<void>()
@@ -219,6 +375,7 @@ describe("LocationServiceMap", () => {
             expect(Exit.isFailure(yield* Fiber.join(third).pipe(Effect.timeout("2 seconds")))).toBe(true)
             expect(finalized).toEqual([1])
             expect(builds.started).toBe(disposition === "invalidate" ? 2 : 1)
+            if (disposition !== "invalidate") yield* locations.invalidate(ref)
             const recovered = yield* locations.contextEffect(ref)
             if (replacement) expect(recovered).toBe(replacement)
             yield* Scope.close(scope, Exit.void)
@@ -342,7 +499,12 @@ describe("LocationServiceMap", () => {
           yield* TestClock.adjust("30 seconds")
           expect(warnings).toEqual(
             holder === "stays"
-              ? [["location still held after shutdown", { directory: dir.path, workspaceID: undefined, holders: 1 }]]
+              ? [
+                  [
+                    "location still held after shutdown",
+                    { directory: dir.path, workspaceID: undefined, instance: undefined, holders: 1 },
+                  ],
+                ]
               : [],
           )
           yield* Scope.close(borrow, Exit.void)
@@ -367,9 +529,10 @@ describe("LocationServiceMap", () => {
           expect(location.directory).toBe(directory)
           expect(yield* locations.keys).toEqual([workspaceRef])
 
-          // A local ref with the same missing directory is dropped after its
-          // boot failure so a retry can rebuild it.
+          // An ordinary local failure stays cached independently of the healthy workspace.
           yield* Location.Service.pipe(Effect.provide(locations.get(localRef)), Effect.scoped, Effect.exit)
+          expect(yield* locations.keys).toEqual([workspaceRef, localRef])
+          yield* locations.invalidate(localRef)
           expect(yield* locations.keys).toEqual([workspaceRef])
         }),
       ),

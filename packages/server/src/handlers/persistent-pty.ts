@@ -38,6 +38,8 @@ import { makeSpace } from "./space"
 import { type Outbound, runPtySocket } from "./pty-socket"
 import { makeQueue } from "./queue"
 import { makeRecovery } from "./recovery"
+import { SessionExecution } from "@opencode/core/session/execution"
+import { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
 
 export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experimental", (handlers) =>
   Effect.gen(function* () {
@@ -63,8 +65,17 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const workspaceDispatch = yield* makeWorkspaceDispatch
     const queue = yield* makeQueue
     const recovery = yield* makeRecovery
+    const execution = yield* SessionExecution.Service
+    const requestRuntime = (action: RuntimeLifecycle.Action) =>
+      execution.requestRuntime(action).pipe(
+        Effect.map((data) => ({ data })),
+        Effect.mapError((error) => new InvalidRequestError({ message: error.error.message })),
+      )
 
     return handlers
+      .handle("runtime.status", () => execution.runtimeStatus.pipe(Effect.map((data) => ({ data }))))
+      .handle("runtime.restart", () => requestRuntime("restart"))
+      .handle("runtime.shutdown", () => requestRuntime("shutdown"))
       .handle("recovery.status", (ctx) => recovery.status(ctx.query))
       .handle("recovery.continue", (ctx) => recovery.continue(ctx.payload))
       .handle("queue.snapshot", (ctx) => queue.snapshot(ctx.query))

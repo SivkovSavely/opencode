@@ -75,7 +75,9 @@ export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID, execution?
           { commit: () => execution?.retry(at) ?? Effect.void },
         )
         const remaining = Math.max(0, at - (yield* Clock.currentTimeMillis))
-        yield* Effect.sleep(Duration.millis(remaining))
+        yield* execution?.wait ? execution.wait(remaining) : Effect.sleep(Duration.millis(remaining))
+        yield* execution?.guard ?? Effect.void
+        yield* execution?.checkpoint ?? Effect.void
         yield* execution?.retry(null) ?? Effect.void
       })
     return { decide, wait }

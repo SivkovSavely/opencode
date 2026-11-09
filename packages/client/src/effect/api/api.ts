@@ -3226,6 +3226,45 @@ export type ExperimentalRecoveryContinueOperation<E = never> = (
   input: ExperimentalRecoveryContinueInput,
 ) => Effect.Effect<ExperimentalRecoveryContinueOutput, E>
 
+export type ExperimentalRuntimeStatusOutput = {
+  readonly phase: "running" | "draining" | "quiescent" | "stopping" | "unavailable"
+  readonly action?: "restart" | "shutdown" | undefined
+  readonly available: boolean
+  readonly restartSupported: boolean
+  readonly lineage: string
+  readonly instance: string
+  readonly active: number
+  readonly parked: number
+  readonly settlementFailures: number
+}
+export type ExperimentalRuntimeStatusOperation<E = never> = () => Effect.Effect<ExperimentalRuntimeStatusOutput, E>
+
+export type ExperimentalRuntimeRestartOutput = {
+  readonly phase: "running" | "draining" | "quiescent" | "stopping" | "unavailable"
+  readonly action?: "restart" | "shutdown" | undefined
+  readonly available: boolean
+  readonly restartSupported: boolean
+  readonly lineage: string
+  readonly instance: string
+  readonly active: number
+  readonly parked: number
+  readonly settlementFailures: number
+}
+export type ExperimentalRuntimeRestartOperation<E = never> = () => Effect.Effect<ExperimentalRuntimeRestartOutput, E>
+
+export type ExperimentalRuntimeShutdownOutput = {
+  readonly phase: "running" | "draining" | "quiescent" | "stopping" | "unavailable"
+  readonly action?: "restart" | "shutdown" | undefined
+  readonly available: boolean
+  readonly restartSupported: boolean
+  readonly lineage: string
+  readonly instance: string
+  readonly active: number
+  readonly parked: number
+  readonly settlementFailures: number
+}
+export type ExperimentalRuntimeShutdownOperation<E = never> = () => Effect.Effect<ExperimentalRuntimeShutdownOutput, E>
+
 export interface ExperimentalApi<E = never> {
   readonly persistentPty: {
     readonly read: ExperimentalPersistentPtyReadOperation<E>
@@ -3327,6 +3366,11 @@ export interface ExperimentalApi<E = never> {
   readonly recovery: {
     readonly status: ExperimentalRecoveryStatusOperation<E>
     readonly continue: ExperimentalRecoveryContinueOperation<E>
+  }
+  readonly runtime: {
+    readonly status: ExperimentalRuntimeStatusOperation<E>
+    readonly restart: ExperimentalRuntimeRestartOperation<E>
+    readonly shutdown: ExperimentalRuntimeShutdownOperation<E>
   }
 }
 

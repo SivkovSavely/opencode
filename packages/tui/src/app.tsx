@@ -106,6 +106,7 @@ import { CommandPaletteDialog } from "./component/command-palette"
 import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "./context/keymap"
 
 import { DialogVariant } from "./component/dialog-variant"
+import { DialogRuntimeLifecycle } from "./component/dialog-runtime-lifecycle"
 import { destroyRenderer, setTerminalTitle } from "./util/renderer"
 import { cliErrorMessage, errorFormat } from "./util/error"
 import { AttentionProvider } from "./context/attention"
@@ -1208,6 +1209,17 @@ function App() {
         run: () => exit(),
         category: "System",
       },
+      ...(["restart", "shutdown"] as const).map((action) => ({
+        name: `server.${action}`,
+        title: action === "restart" ? "Restart server when safe" : "Shut down server when safe",
+        slash: { name: `${action}-server` },
+        category: "System",
+        run: () => {
+          const api = client.api
+          const target = client.url ?? "Embedded server (lifecycle may be unavailable)"
+          dialog.replace(() => <DialogRuntimeLifecycle api={api} target={target} action={action} />)
+        },
+      })),
       {
         name: "app.debug",
         title: "Toggle debug panel",

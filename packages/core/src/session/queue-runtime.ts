@@ -2,7 +2,7 @@ export * as SessionQueueRuntime from "./queue-runtime.js"
 
 import { createHash, randomUUID } from "node:crypto"
 import { eq } from "drizzle-orm"
-import { Context, Effect, Layer } from "effect"
+import { Cause, Context, Effect, Layer } from "effect"
 import { Node } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { SessionQueue } from "@opencode/schema/session-queue"
@@ -25,7 +25,14 @@ import { SessionQueueMigration } from "./queue-migration.js"
 type Scope = SessionQueueStore.Scope
 type Fence = { readonly owner: string; readonly intent: string }
 type Options = { readonly wake?: boolean }
-type State = { epoch: number; active?: string; recovery: boolean; flush?: Set<string>; operations: Set<Fence> }
+type State = {
+  epoch: number
+  active?: string
+  recovery: boolean
+  flush?: Set<string>
+  operations: Set<Fence>
+  settlementFailure?: Cause.Cause<SessionQueueStore.Error>
+}
 
 export interface Interface {
   readonly snapshot: (scope: Scope) => Effect.Effect<SessionQueue.Snapshot, SessionQueueStore.Error>
@@ -48,6 +55,7 @@ export interface Interface {
   readonly boundary: (
     sessionID: SessionSchema.ID,
     mode: SessionInbox.Promotable,
+    admit?: Effect.Effect<void>,
   ) => Effect.Effect<{ readonly prompt: boolean; readonly delivered: boolean }, SessionQueueStore.Error>
   readonly begin: (sessionID: SessionSchema.ID, recovery?: boolean) => Effect.Effect<void>
   readonly end: (sessionID: SessionSchema.ID, failed: boolean) => Effect.Effect<void>
@@ -107,7 +115,11 @@ const layer = Layer.effect(
       return { sessionID, projectID: session.projectID, ...session.location }
     })
     const fail = (message: string) => new SessionQueueStore.Error({ code: "conflict", message })
-    const publish = (events: readonly [Bus.PublishInput, ...Bus.PublishInput[]], expected?: number) =>
+    const publish = (
+      events: readonly [Bus.PublishInput, ...Bus.PublishInput[]],
+      expected?: number,
+      admit = Effect.void,
+    ) =>
       bus
         .publishAll(
           expected === undefined
@@ -120,6 +132,7 @@ const layer = Layer.effect(
                     ...events[0][2],
                     commit: (seq) =>
                       Effect.gen(function* () {
+                        yield* admit
                         if (seq !== expected + 1)
                           return yield* fail(
                             "Session history changed before queue admission; refetch before retrying",
@@ -349,7 +362,11 @@ const layer = Layer.effect(
               (current.flush?.has(entry.id) || (!snapshot.paused && !snapshot.blocked))),
       )
     })
-    const boundary: Interface["boundary"] = Effect.fn("SessionQueue.boundary")(function* (sessionID, mode) {
+    const boundary: Interface["boundary"] = Effect.fn("SessionQueue.boundary")(function* (
+      sessionID,
+      mode,
+      checkpoint = Effect.void,
+    ) {
       const scope = yield* scopeFor(sessionID)
       const current = state(sessionID)
       if (!(yield* eligible(sessionID, mode))) return { prompt: false, delivered: false }
@@ -381,6 +398,14 @@ const layer = Layer.effect(
         row.prepared ??
         (yield* materializer(sessionID, (service) => service.prepare({ entry: claimed, messageID: nativeID })))
       const effect = prepared.kind === "shell" || prepared.kind === "compact" || Boolean(prepared.tasks?.length)
+      let rejected = false
+      const admit = checkpoint.pipe(
+        Effect.tapCause((cause) =>
+          Effect.sync(() => {
+            if (Cause.hasInterruptsOnly(cause)) rejected = true
+          }),
+        ),
+      )
       yield* materializer(sessionID, (service) =>
         service.execute({
           sessionID,
@@ -440,12 +465,13 @@ const layer = Layer.effect(
                       Effect.gen(function* () {
                         yield* guard
                         if (last[2]?.commit) yield* last[2].commit(seq)
+                        yield* admit
                         yield* store.deliver(scope, { ...fence, id: row.id, messageID: nativeID, prepared, effect })
                       }).pipe(Effect.orDie),
                   },
                 ],
               ]
-              yield* publish([events[0], ...events.slice(1)], staged?.seq)
+              yield* publish([events[0], ...events.slice(1)], staged?.seq, admit)
               current.flush?.delete(row.id)
               if (current.flush?.size === 0) current.flush = undefined
             }),
@@ -453,6 +479,21 @@ const layer = Layer.effect(
             ? guard.pipe(Effect.andThen(store.completeEffect(scope, { ...fence, id: row.id })))
             : Effect.void,
         }),
+      ).pipe(
+        Effect.onExit(() =>
+          // These two preparations only select typed intent. Other kinds can already have
+          // external effects, so their interrupted claims retain F006's uncertainty rules.
+          rejected && (prepared.kind === "shell" || prepared.kind === "compact")
+            ? store.defer(scope, { ...fence, id: row.id, prepared }).pipe(
+                Effect.tapCause((cause) =>
+                  Effect.sync(() => {
+                    current.settlementFailure = cause
+                  }),
+                ),
+                Effect.orDie,
+              )
+            : Effect.void,
+        ),
       )
       return { prompt: prepared.item.type === "user", delivered: true }
     })
@@ -565,6 +606,7 @@ const layer = Layer.effect(
       }),
       end: Effect.fn("SessionQueue.end")(function* (sessionID, failed) {
         const current = state(sessionID)
+        if (current.settlementFailure) return yield* Effect.failCause(current.settlementFailure).pipe(Effect.orDie)
         const active = current.active
         current.epoch++
         current.active = undefined

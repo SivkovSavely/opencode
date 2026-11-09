@@ -84,7 +84,7 @@ const layer = Layer.effect(
             location: Location.Ref.make({ directory: location.directory, workspaceID: location.workspaceID }),
           },
         )
-      }).pipe(Effect.ensuring(Deferred.succeed(done, undefined)))
+      }).pipe(Effect.onExit((exit) => Deferred.done(done, exit)))
     }).pipe(Effect.uninterruptible)
     return Service.of({
       isClosed: () => closed,

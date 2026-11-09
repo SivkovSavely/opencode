@@ -20,6 +20,7 @@ import {
 } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { CommandProvider } from "@/shell/commands/command"
+import { RuntimeLifecycleCommands } from "@/shell/commands/runtime-lifecycle"
 import { DesktopCommands } from "@/shell/commands/desktop"
 import { KeySequenceHint } from "@/shell/commands/key-sequence"
 import { ProjectIconsProvider } from "@/shell/layout/project-icons"
@@ -120,6 +121,7 @@ export function AppInterface(props: {
             <BodyTypography />
             <CommandProvider>
               <DesktopCommands />
+              <RuntimeLifecycleCommands />
               <VoiceProvider>
                 {props.children}
                 {rootProps.children}

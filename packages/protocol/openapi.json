@@ -18145,6 +18145,153 @@
         }
       }
     },
+    "/api/experimental/runtime": {
+      "get": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.runtime.status",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RuntimeLifecycle.Status"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Server-scoped cooperative lifecycle control; health is not admission readiness.",
+        "summary": "Runtime status"
+      }
+    },
+    "/api/experimental/runtime/restart": {
+      "post": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.runtime.restart",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RuntimeLifecycle.Status"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Server-scoped cooperative lifecycle control; health is not admission readiness.",
+        "summary": "Runtime restart"
+      }
+    },
+    "/api/experimental/runtime/shutdown": {
+      "post": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.runtime.shutdown",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RuntimeLifecycle.Status"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Server-scoped cooperative lifecycle control; health is not admission readiness.",
+        "summary": "Runtime shutdown"
+      }
+    },
     "/api/shell": {
       "get": {
         "tags": ["shell"],
@@ -29352,6 +29499,75 @@
           }
         },
         "required": ["_tag", "type", "message"],
+        "additionalProperties": false
+      },
+      "RuntimeLifecycle.Status": {
+        "type": "object",
+        "properties": {
+          "phase": {
+            "type": "string",
+            "enum": ["running", "draining", "quiescent", "stopping", "unavailable"]
+          },
+          "action": {
+            "type": "string",
+            "enum": ["restart", "shutdown"]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "restartSupported": {
+            "type": "boolean"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "active": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "parked": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          },
+          "settlementFailures": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          }
+        },
+        "required": [
+          "phase",
+          "available",
+          "restartSupported",
+          "lineage",
+          "instance",
+          "active",
+          "parked",
+          "settlementFailures"
+        ],
         "additionalProperties": false
       },
       "ServerInfo": {

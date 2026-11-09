@@ -71,6 +71,8 @@ export const ServerOptions = Schema.Struct({
   simulation: Schema.optional(Schema.Boolean),
   experimental: Schema.optional(
     Schema.Struct({
+      // Only a listener owner that awaits runtime stop before closing its scope may opt in.
+      runtime: Schema.optional(Schema.Struct({ restartSupported: Schema.Boolean })),
       // Host-only authority for authenticated HTTP routes, never public config or workspace metadata.
       workspaceTargets: Schema.optional(
         Schema.Array(

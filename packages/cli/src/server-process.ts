@@ -19,6 +19,7 @@ import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
 import { databasePath } from "./database-path"
+import { ShutdownDeadline } from "./shutdown-deadline"
 
 export type Mode = "default" | "service" | "stdio"
 
@@ -107,6 +108,13 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           },
           hostname,
           port,
+          experimental: {
+            runtime: {
+              restartSupported:
+                options.mode === "default" &&
+                (process.env.OPENCODE_RUNTIME_RESTART === "1" || process.env.INVOCATION_ID !== undefined),
+            },
+          },
           cors: options.cors ?? config.cors,
           password,
           pty: { handoff },
@@ -203,34 +211,57 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         }),
       )
       if (server === undefined) return
-      if (registrationFile !== undefined && config.remote !== undefined && NetAddress.isInetAddress(server.address)) {
-        const bound = NetAddress.formatIp(server.address.address)
-        // A wildcard bind also listens on loopback, which is all the tunnel needs to reach.
-        const target =
-          bound === "0.0.0.0" || bound === "::"
-            ? `127.0.0.1:${server.address.port}`
-            : NetAddress.formatInet(server.address)
-        const denied = yield* server.remoteAccessDenied
-        yield* denied !== undefined
-          ? Effect.logError(`${denied}; not starting the remote access tunnel`)
-          : Effect.forkScoped(
-              RemoteTunnel.run({
-                route: config.remote.route,
-                target,
-                onURL: (url) => {
-                  remote.urls = url === undefined ? [] : [url]
-                },
-              }),
-            )
-      }
-      const url = HttpServer.formatAddress(server.address)
-      console.log(options.mode === "stdio" ? JSON.stringify({ url }) : `server listening on ${url}`)
-      if (foreground && !environmentPassword) console.log(`server password ${password}`)
-      return yield* options.mode === "service"
-        ? server.shutdown
-        : options.mode === "stdio"
-          ? waitForStdinClose()
-          : Effect.never
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          yield* ShutdownDeadline.cooperativeDrain
+          const awaitStop = server.runtime.awaitRuntimeStop
+          const shutdown = server.runtime.requestRuntime("shutdown").pipe(Effect.orDie, Effect.andThen(awaitStop))
+          const exitForRestart = Effect.gen(function* () {
+            const runtime = yield* server.runtime.runtimeStatus
+            if (runtime.action === "restart" && runtime.restartSupported) process.exitCode = 75
+          })
+
+          const wait = Effect.gen(function* () {
+            if (
+              registrationFile !== undefined &&
+              config.remote !== undefined &&
+              NetAddress.isInetAddress(server.address)
+            ) {
+              const bound = NetAddress.formatIp(server.address.address)
+              // A wildcard bind also listens on loopback, which is all the tunnel needs to reach.
+              const target =
+                bound === "0.0.0.0" || bound === "::"
+                  ? `127.0.0.1:${server.address.port}`
+                  : NetAddress.formatInet(server.address)
+              const denied = yield* server.remoteAccessDenied
+              yield* denied !== undefined
+                ? Effect.logError(`${denied}; not starting the remote access tunnel`)
+                : Effect.forkScoped(
+                    RemoteTunnel.run({
+                      route: config.remote.route,
+                      target,
+                      onURL: (url) => {
+                        remote.urls = url === undefined ? [] : [url]
+                      },
+                    }),
+                  )
+            }
+            const url = HttpServer.formatAddress(server.address)
+            console.log(options.mode === "stdio" ? JSON.stringify({ url }) : `server listening on ${url}`)
+            if (foreground && !environmentPassword) console.log(`server password ${password}`)
+            const stop =
+              options.mode === "service"
+                ? server.shutdown
+                : options.mode === "stdio"
+                  ? waitForStdinClose()
+                  : Effect.never
+            yield* Effect.raceFirst(awaitStop, stop.pipe(Effect.andThen(shutdown)))
+          })
+          // runMain already turns signals into interruption. Complete cooperative drain before the listener scope closes.
+          yield* restore(wait).pipe(Effect.onInterrupt(() => shutdown.pipe(Effect.andThen(exitForRestart))))
+          yield* exitForRestart
+        }),
+      )
     }).pipe(Effect.annotateLogs({ role: "server" })),
   )
 })

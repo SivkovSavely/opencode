@@ -169,6 +169,21 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
     lineage: lineage.id,
     owner,
     process,
+    parked: db
+      .select({ count: sql<number>`count(*)` })
+      .from(SessionExecutionTable)
+      .where(
+        and(
+          eq(SessionExecutionTable.lineage, lineage.id),
+          eq(SessionExecutionTable.desired_active, true),
+          inArray(SessionExecutionTable.state, ["parked", "retry_wait"]),
+        ),
+      )
+      .get()
+      .pipe(
+        Effect.orDie,
+        Effect.map((row) => row?.count ?? 0),
+      ),
     read,
     begin,
     prepareChild: (sessionID: SessionSchema.ID) =>

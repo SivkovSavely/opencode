@@ -3,7 +3,7 @@ import { eq, sql } from "drizzle-orm"
 import { Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
-import { LanguageModel } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, LanguageModel, LLMEvent } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -25,13 +25,18 @@ import { ReferenceInstructions } from "@opencode/core/reference/instructions"
 import { Session } from "@opencode/core/session"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionQueueMessageTable } from "@opencode/core/session/queue.sql"
 import { SessionQueuePrepared } from "@opencode/core/session/queue-prepared"
 import { SessionQueueMigration } from "@opencode/core/session/queue-migration"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionContext } from "@opencode/core/session/context"
+import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import { SessionExecutionStore } from "@opencode/core/session/execution/store"
+import { EventTable } from "@opencode/core/event/sql"
 import { SessionRevert } from "@opencode/core/session/revert"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -60,22 +65,23 @@ class QueueBusFixture extends Context.Service<
     before: (type: string) => Effect.Effect<void>
     afterTransaction: Effect.Effect<void>
     beforeContext: Effect.Effect<void>
+    beforeSelect: Effect.Effect<void>
   }
 >()("test/QueueBus") {}
 const queueBusLayer = Layer.sync(QueueBusFixture, () => ({
   before: (_type: string) => Effect.void,
   afterTransaction: Effect.void,
   beforeContext: Effect.void,
+  beforeSelect: Effect.void,
 }))
 const queueBusNode = Node.makeGlobalNode({
   service: QueueBusFixture,
   layer: queueBusLayer,
   deps: [],
 })
-const observedBus = Node.makeGlobalNode({
-  service: Bus.Service,
-  deps: [Bus.configured({ persist: true }), queueBusNode],
-  layer: Layer.effect(
+// Decorate the implementation, so Stage 1 exports only one Bus to the Location graph.
+const observedBus = Bus.configured({ persist: true }).mapLayer((layer) =>
+  Layer.effect(
     Bus.Service,
     Effect.gen(function* () {
       const bus = yield* Bus.Service
@@ -87,8 +93,8 @@ const observedBus = Node.makeGlobalNode({
         publishAll: (events) => fixture.before(events[0][0].type).pipe(Effect.andThen(bus.publishAll(events))),
       })
     }),
-  ),
-})
+  ).pipe(Layer.provide(layer), Layer.provide(queueBusLayer)),
+)
 
 class ShellFixture extends Context.Service<
   ShellFixture,
@@ -222,30 +228,43 @@ const layer = () =>
         Layer.mock(Model.Service, { available: () => Effect.succeed([]), get: () => Effect.undefined }),
       ),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, {
-          select: (session) =>
-            Effect.succeed({
-              info: Model.Info.default(session.model?.providerID ?? providerID, session.model?.id ?? ref.id),
-              variant: session.model?.variant,
+        Node.makeLocationNode({
+          service: SessionRunnerModel.Service,
+          deps: [queueBusNode],
+          layer: Layer.effect(
+            SessionRunnerModel.Service,
+            Effect.gen(function* () {
+              const probe = yield* QueueBusFixture
+              return {
+                select: (session) =>
+                  probe.beforeSelect.pipe(
+                    Effect.as({
+                      info: Model.Info.default(session.model?.providerID ?? providerID, session.model?.id ?? ref.id),
+                      variant: session.model?.variant,
+                    }),
+                  ),
+                resolve: (session) =>
+                  Effect.succeed(
+                    SessionRunnerModel.resolved(
+                      LanguageModel.make({
+                        id: session.model?.id ?? ref.id,
+                        provider: session.model?.providerID ?? providerID,
+                        route: OpenAIChat.route.with({
+                          temperature:
+                            session.model?.variant === "low" ? 0.1 : session.model?.variant === "high" ? 0.9 : 0.5,
+                        }),
+                      }),
+                      {
+                        capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+                        cost: [],
+                        limit: { context: 200_000, output: 1000 },
+                        variant: session.model?.variant,
+                      },
+                    ),
+                  ),
+              }
             }),
-          resolve: (session) =>
-            Effect.succeed(
-              SessionRunnerModel.resolved(
-                LanguageModel.make({
-                  id: session.model?.id ?? ref.id,
-                  provider: session.model?.providerID ?? providerID,
-                  route: OpenAIChat.route.with({
-                    temperature: session.model?.variant === "low" ? 0.1 : session.model?.variant === "high" ? 0.9 : 0.5,
-                  }),
-                }),
-                {
-                  capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
-                  cost: [],
-                  limit: { context: 200_000, output: 1000 },
-                  variant: session.model?.variant,
-                },
-              ),
-            ),
+          ),
         }),
       ),
     ],
@@ -338,6 +357,645 @@ it.effect("a captured queue-to-steer prompt keeps its native admission creation 
       { id: SessionMessage.ID.fromEvent(intervening.id), time: { created: DateTime.makeUnsafe(3_000) } },
       { id: pending.id, type: "user", text: "Captured prompt", time: { created: DateTime.makeUnsafe(2_000) } },
     ])
+  }),
+)
+
+it.effect("runtime drain remains incomplete when protected queue deferral cannot persist", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    const execution = yield* SessionExecution.Service
+    const database = yield* Database.Service
+    const probe = yield* QueueBusFixture
+    const client = yield* TestLLM.Test
+    const shells = yield* ShellFixture
+    yield* fixture.queue.submit(
+      fixture.scope,
+      {
+        id: "protected-control",
+        payload: {
+          kind: "shell",
+          agent: Agent.ID.make("build"),
+          model: ref,
+          command: "never-spawn",
+        },
+      },
+      { wake: false },
+    )
+    yield* database.db.run(sql`CREATE TRIGGER reject_queue_deferral BEFORE UPDATE ON session_queue_entry
+    WHEN OLD.state = 'claimed' AND NEW.state = 'pending'
+    BEGIN SELECT RAISE(ABORT, 'fixture refuses queue deferral'); END`)
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+    probe.beforeSelect = Effect.gen(function* () {
+      probe.beforeSelect = Effect.void
+      yield* Deferred.succeed(entered, undefined)
+      yield* Deferred.await(release)
+    })
+    yield* execution.configureRuntime(true)
+    const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+    yield* Deferred.await(entered)
+    yield* execution.requestRuntime("shutdown")
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.await(work)
+    yield* TestClock.adjust(0)
+    expect(yield* client.requests()).toEqual([])
+    expect(shells.commands).toEqual([])
+    expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1, settlementFailures: 1 })
+    expect(
+      yield* database.db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+        .get(),
+    ).toMatchObject({ state: "active", desired_active: true })
+    expect(yield* SessionQueueStore.make(database.db).read(fixture.scope, "protected-control")).toMatchObject({
+      state: "claimed",
+      effect: null,
+      prepared: undefined,
+    })
+  }),
+)
+
+for (const boundary of ["stream", "preparation", "initial-preparation"] as const) {
+  it.effect(`runtime drain parks text-only output-limit continuation at ${boundary} admission`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const execution = yield* SessionExecution.Service
+      const database = yield* Database.Service
+      const instances = yield* Instance.Service
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      const response = TestLLM.complete(
+        { reason: { normalized: "length" } },
+        LLMEvent.textStart({ id: "truncated" }),
+        LLMEvent.textDelta({ id: "truncated", text: "Current response" }),
+        LLMEvent.textEnd({ id: "truncated" }),
+      )
+      yield* client.push(
+        boundary === "stream"
+          ? Stream.fromIterable(response.slice(0, 3)).pipe(
+              Stream.concat(
+                Stream.unwrap(
+                  Deferred.succeed(entered, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.as(Stream.fromIterable(response.slice(3))),
+                  ),
+                ),
+              ),
+            )
+          : response,
+      )
+      let preparations = 0
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "model.request", () =>
+          Effect.gen(function* () {
+            preparations++
+            if (boundary === "stream" || preparations !== (boundary === "initial-preparation" ? 1 : 2)) return
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+          }),
+        )
+      }).pipe(instances.provide(fixture.session))
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "A long answer", resume: false })
+      yield* execution.configureRuntime(true)
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      yield* Deferred.await(entered)
+      const active = yield* database.db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+        .get()
+      yield* execution.requestRuntime("shutdown")
+      expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1 })
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.await(work)
+      yield* execution.awaitRuntimeStop
+      expect(yield* client.requests()).toHaveLength(boundary === "initial-preparation" ? 0 : 1)
+      const messages = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
+      expect(messages.filter((message) => message.type === "assistant")).toMatchObject(
+        boundary === "initial-preparation"
+          ? []
+          : [{ finish: "length", content: [{ type: "text", text: "Current response" }] }],
+      )
+      expect(
+        yield* database.db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+          .get(),
+      ).toMatchObject({
+        id: active?.id,
+        owner: active?.owner,
+        fence: active?.fence,
+        retry_at: active?.retry_at,
+        state: "parked",
+        desired_active: true,
+      })
+      expect(yield* execution.runtimeStatus).toMatchObject({ phase: "stopping", active: 0, parked: 1 })
+    }),
+  )
+}
+
+for (const control of ["compact", "shell"] as const) {
+  for (const delivery of ["queue", "steer"] as const) {
+    for (const boundary of ["preparation", "aggregate", "sql"] as const) {
+      if (delivery === "steer" && boundary === "preparation") continue
+      it.effect(`runtime drain retains queued ${control} ${delivery} at ${boundary} admission`, () =>
+        Effect.gen(function* () {
+          const fixture = yield* setup
+          const database = yield* Database.Service
+          const client = yield* TestLLM.Test
+          const execution = yield* SessionExecution.Service
+          const probe = yield* QueueBusFixture
+          const bus = yield* Bus.Service
+          const shells = yield* ShellFixture
+          yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Prior work", resume: false })
+          yield* fixture.sessions.resume(fixture.session.id)
+          const requests = (yield* client.requests()).length
+          yield* client.push(TestLLM.text(compactionSummary, "should-not-summarize"))
+          const receipt = yield* fixture.queue.submit(
+            fixture.scope,
+            {
+              id: "retained-control",
+              delivery,
+              payload:
+                control === "compact"
+                  ? { kind: "compact", agent: Agent.ID.make("build"), model: ref }
+                  : { kind: "shell", agent: Agent.ID.make("build"), model: ref, command: "must-not-spawn" },
+            },
+            { wake: false },
+          )
+          const store = SessionQueueStore.make(database.db)
+          const before = yield* store.read(fixture.scope, receipt.id)
+          const associations = yield* database.db
+            .select()
+            .from(SessionQueueMessageTable)
+            .where(eq(SessionQueueMessageTable.session_id, fixture.session.id))
+          const pending = yield* SessionInbox.list(database.db, fixture.session.id)
+          const entered = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const publish = yield* Deferred.make<void>()
+          const publishing = yield* Deferred.make<void>()
+          yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+          yield* Effect.addFinalizer(() => Deferred.succeed(publish, undefined))
+          if (boundary === "preparation")
+            probe.beforeSelect = Effect.gen(function* () {
+              probe.beforeSelect = Effect.void
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+            })
+          const unsubscribe = yield* bus.listen((event) =>
+            event.type === SessionEvent.Renamed.type
+              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+              : Effect.void,
+          )
+          const held = yield* Deferred.await(publishing).pipe(
+            Effect.andThen(
+              boundary === "sql"
+                ? database.db.transaction(() =>
+                    Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+                  )
+                : boundary === "aggregate"
+                  ? bus.publish(SessionEvent.Renamed, {
+                      sessionID: fixture.session.id,
+                      title: "held control admission",
+                    })
+                  : Effect.void,
+            ),
+            Effect.forkChild,
+          )
+          probe.before = (type) =>
+            type ===
+            (delivery === "steer"
+              ? control === "shell"
+                ? SessionEvent.InboxCancelled.type
+                : SessionEvent.InboxDelivered.type
+              : control === "shell"
+                ? SessionEvent.Shell.Started.type
+                : SessionEvent.InboxEnqueued.type)
+              ? Deferred.succeed(publishing, undefined).pipe(
+                  Effect.andThen(boundary === "preparation" ? Effect.void : Deferred.await(publish)),
+                  Effect.asVoid,
+                )
+              : Effect.void
+          yield* execution.configureRuntime(true)
+          const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+          yield* Deferred.await(entered)
+          yield* Deferred.succeed(publish, undefined)
+          yield* TestClock.adjust(0)
+          const stopping = yield* execution.requestRuntime("shutdown").pipe(Effect.forkChild)
+          // Drain closes before the held SQL connection becomes available to either observer.
+          yield* TestClock.adjust(0)
+          yield* Deferred.succeed(release, undefined)
+          if (boundary !== "preparation") yield* Fiber.join(held)
+          yield* Fiber.join(stopping)
+          yield* unsubscribe
+          yield* Fiber.await(work)
+          yield* execution.awaitRuntimeStop
+          const row = yield* store.read(fixture.scope, receipt.id)
+          expect(row).toMatchObject({
+            id: before.id,
+            identity: before.identity,
+            created: before.created,
+            payload: before.payload,
+            delivery: before.delivery,
+            position: before.position,
+            attempt: before.attempt,
+            message_id: before.message_id,
+            state: "pending",
+            owner: null,
+            intent: null,
+            effect: null,
+          })
+          expect(row.prepared).toMatchObject({
+            kind: control,
+            selection: { agent: Agent.ID.make("build"), model: ref },
+          })
+          if (before.prepared) expect(row.prepared).toEqual(before.prepared)
+          expect(yield* SessionInbox.list(database.db, fixture.session.id)).toEqual(pending)
+          expect(
+            yield* database.db
+              .select()
+              .from(SessionQueueMessageTable)
+              .where(eq(SessionQueueMessageTable.session_id, fixture.session.id)),
+          ).toEqual(associations)
+          expect((yield* client.requests()).length).toBe(requests)
+          expect(shells.commands).toEqual([])
+          const events = yield* database.db
+            .select({ type: EventTable.type, data: EventTable.data })
+            .from(EventTable)
+            .where(eq(EventTable.aggregate_id, fixture.session.id))
+          expect(
+            events.filter(
+              (event) =>
+                event.type === Bus.versionedType(SessionEvent.Compaction.Started.type, 1) ||
+                event.type === Bus.versionedType(SessionEvent.Shell.Started.type, 1),
+            ),
+          ).toEqual([])
+          expect(
+            events.filter(
+              (event) =>
+                event.data.inboxID ===
+                  (before.message_id ?? SessionQueueRuntime.messageID(fixture.session.id, before.id, before.attempt)) &&
+                (event.type === Bus.versionedType(SessionEvent.InboxDelivered.type, 1) ||
+                  event.type === Bus.versionedType(SessionEvent.InboxCancelled.type, 1)),
+            ),
+          ).toEqual([])
+          const parked = yield* database.db
+            .select()
+            .from(SessionExecutionTable)
+            .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+            .get()
+          expect(parked).toMatchObject({ state: "parked", desired_active: true, retry_at: null })
+          if (!parked) return yield* Effect.die("Missing parked execution")
+          const replacement = yield* SessionExecutionStore.make(database.db)
+          expect(yield* replacement.begin(fixture.session.id, true)).toMatchObject({
+            id: parked.id,
+            fence: parked.fence + 1,
+            retry_at: parked.retry_at,
+            desired_active: true,
+          })
+          expect(yield* execution.runtimeStatus).toMatchObject({ phase: "stopping", active: 0, settlementFailures: 0 })
+        }),
+      )
+    }
+  }
+}
+
+for (const control of ["compact", "shell"] as const) {
+  it.effect(`runtime drain lets already-admitted queued ${control} finish before parking`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const execution = yield* SessionExecution.Service
+      const shells = yield* ShellFixture
+      const database = yield* Database.Service
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Prior work", resume: false })
+      yield* fixture.sessions.resume(fixture.session.id)
+      yield* client.push(TestLLM.text(compactionSummary, "current-summary"))
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      const gate = yield* client.gate()
+      if (control === "shell")
+        shells.beforeSpawn = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "current-control",
+          payload:
+            control === "compact"
+              ? { kind: "compact", agent: Agent.ID.make("build"), model: ref }
+              : { kind: "shell", agent: Agent.ID.make("build"), model: ref, command: "current-shell" },
+        },
+        { wake: false },
+      )
+      yield* execution.configureRuntime(true)
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      yield* control === "compact" ? gate.started : Deferred.await(entered)
+      const store = SessionQueueStore.make(database.db)
+      expect(yield* store.read(fixture.scope, "current-control")).toMatchObject({
+        state: "delivered",
+        effect: "unconfirmed",
+      })
+      yield* execution.requestRuntime("shutdown")
+      expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1 })
+      yield* gate.release
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.await(work)
+      yield* execution.awaitRuntimeStop
+      expect(yield* store.read(fixture.scope, "current-control")).toMatchObject({
+        state: "delivered",
+        effect: "completed",
+      })
+      expect(shells.commands).toEqual(control === "shell" ? ["current-shell"] : [])
+      expect(yield* client.requests()).toHaveLength(control === "compact" ? 2 : 1)
+      expect(yield* execution.runtimeStatus).toMatchObject({
+        phase: "stopping",
+        active: 0,
+        parked: 1,
+        settlementFailures: 0,
+      })
+    }),
+  )
+}
+
+for (const reason of ["auto", "overflow"] as const) {
+  it.effect(`runtime drain rejects ${reason} compaction waiting for admission`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const execution = yield* SessionExecution.Service
+      const probe = yield* QueueBusFixture
+      const database = yield* Database.Service
+      const instances = yield* Instance.Service
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.transform((editor) => editor.configure({ auto: true, background: false, buffer: "15%", keep: 0 })),
+      ).pipe(instances.provide(fixture.session))
+      yield* client.push(TestLLM.textWithUsage("Prior work", "prior", reason === "auto" ? 180_000 : 100))
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "History", resume: false })
+      yield* fixture.sessions.resume(fixture.session.id)
+      const requests = (yield* client.requests()).length
+      if (reason === "overflow")
+        yield* client.push(
+          TestLLM.failAfter(
+            new AIError({
+              reason: new InvalidRequestError({ classification: "context-overflow", message: "Synthetic overflow" }),
+            }),
+          ),
+        )
+      yield* client.push(TestLLM.text(compactionSummary, "unadmitted-summary"))
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      probe.before = (type) =>
+        type === SessionEvent.Compaction.Started.type
+          ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.asVoid)
+          : Effect.void
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Next work", resume: false })
+      yield* execution.configureRuntime(true)
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      yield* Deferred.await(entered)
+      yield* execution.requestRuntime("shutdown")
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.await(work)
+      yield* execution.awaitRuntimeStop
+      expect(yield* client.requests()).toHaveLength(requests + (reason === "overflow" ? 1 : 0))
+      const events = yield* database.db
+        .select({ type: EventTable.type })
+        .from(EventTable)
+        .where(eq(EventTable.aggregate_id, fixture.session.id))
+      expect(
+        events.filter((event) => event.type === Bus.versionedType(SessionEvent.Compaction.Started.type, 1)),
+      ).toEqual([])
+      expect(yield* execution.runtimeStatus).toMatchObject({
+        phase: "stopping",
+        active: 0,
+        parked: 1,
+        settlementFailures: 0,
+      })
+    }),
+  )
+}
+
+for (const draining of [false, true])
+  it.effect(`runtime drain background admission after asynchronous preparation (draining=${draining})`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      const execution = yield* SessionExecution.Service
+      const instances = yield* Instance.Service
+      // Establish an earlier measured response so the later one enters the background lead window.
+      yield* client.push(TestLLM.textWithUsage("Initial answer", "initial", 80_000))
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Initial history", resume: false })
+      yield* fixture.sessions.resume(fixture.session.id)
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const idle = yield* Deferred.make<void>()
+      const releaseIdle = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseIdle, undefined))
+      yield* Effect.gen(function* () {
+        const compaction = yield* SessionCompaction.Service
+        yield* compaction.transform((editor) => editor.configure({ auto: true, keep: 0, background: true }))
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "model.request", (event) =>
+          event.kind === "compaction"
+            ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.asVoid)
+            : Effect.void,
+        )
+        yield* hooks.register("session", "experimental.idle", () =>
+          Deferred.succeed(idle, undefined).pipe(Effect.andThen(Deferred.await(releaseIdle)), Effect.asVoid),
+        )
+      }).pipe(instances.provide(fixture.session))
+      yield* client.push(
+        TestLLM.textWithUsage("Approaching threshold", "measured", 150_000),
+        TestLLM.text(compactionSummary, "background"),
+      )
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Next exchange", resume: false })
+      yield* execution.configureRuntime(true)
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      yield* Deferred.await(entered)
+      yield* Deferred.await(idle)
+      if (!draining) {
+        yield* Deferred.succeed(releaseIdle, undefined)
+        yield* Fiber.await(work)
+        yield* Deferred.succeed(release, undefined)
+        yield* client.wait(3)
+        expect(yield* client.requests()).toHaveLength(3)
+        expect(yield* execution.runtimeStatus).toMatchObject({ phase: "running", active: 0 })
+        return
+      }
+      yield* execution.requestRuntime("shutdown")
+      expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1 })
+      yield* Deferred.succeed(release, undefined)
+      yield* TestClock.adjust(0)
+      expect(yield* client.requests()).toHaveLength(2)
+      yield* Deferred.succeed(releaseIdle, undefined)
+      yield* Fiber.await(work)
+      yield* execution.awaitRuntimeStop
+    }),
+  )
+
+for (const item of ["compaction", "move", "prompt"] as const) {
+  for (const lock of ["inbox", "aggregate"] as const) {
+    it.effect(`runtime drain retains ${item} blocked on the native ${lock} lock`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const client = yield* TestLLM.Test
+        const execution = yield* SessionExecution.Service
+        const probe = yield* QueueBusFixture
+        yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Completed work", resume: false })
+        yield* fixture.sessions.resume(fixture.session.id)
+        const requests = (yield* client.requests()).length
+        const inboxID = SessionMessage.ID.create()
+        const inbox = yield* SessionInbox.Service
+        yield* inbox.admit({
+          id: inboxID,
+          sessionID: fixture.session.id,
+          item:
+            item === "compaction"
+              ? { type: "compaction", delivery: "steer", payload: {} }
+              : item === "prompt"
+                ? { type: "user", delivery: "steer", payload: { text: "Not delivered" } }
+                : {
+                    type: "move",
+                    delivery: "steer",
+                    payload: {
+                      location: { directory: AbsolutePath.make(`${fixture.session.location.directory}/not-admitted`) },
+                      projectID: fixture.session.projectID,
+                    },
+                  },
+        })
+        const pending = yield* inbox.list(fixture.session.id)
+        const locked = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        const delivering = yield* Deferred.make<void>()
+        const publish = yield* Deferred.make<void>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(publish, undefined))
+        const unsubscribe = yield* bus.listen((event) =>
+          event.type === SessionEvent.Renamed.type
+            ? Deferred.succeed(locked, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void,
+        )
+        const held = yield* (
+          lock === "inbox"
+            ? inbox.serialized(
+                fixture.session.id,
+                Deferred.succeed(locked, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              )
+            : Deferred.await(delivering).pipe(
+                Effect.andThen(
+                  bus.publish(SessionEvent.Renamed, { sessionID: fixture.session.id, title: "held aggregate" }),
+                ),
+              )
+        ).pipe(Effect.forkChild)
+        if (lock === "inbox") yield* Deferred.await(locked)
+        probe.before = (type) =>
+          type === SessionEvent.InboxDelivered.type
+            ? Deferred.succeed(delivering, undefined).pipe(
+                Effect.andThen(lock === "aggregate" ? Deferred.await(publish) : Effect.void),
+                Effect.asVoid,
+              )
+            : Effect.void
+        yield* execution.configureRuntime(true)
+        const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+        if (lock === "aggregate") {
+          yield* Deferred.await(locked)
+          yield* Deferred.succeed(publish, undefined)
+        }
+        // Settle all fibers at their native mutex wait without advancing real or retry time.
+        yield* TestClock.adjust(0)
+        const active = yield* database.db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+          .get()
+        expect(active).toMatchObject({ state: "active", desired_active: true })
+        yield* execution.requestRuntime("shutdown")
+        expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1 })
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(held)
+        yield* unsubscribe
+        expect(Exit.isFailure(yield* Fiber.await(work))).toBe(true)
+        yield* execution.awaitRuntimeStop
+        expect(yield* inbox.list(fixture.session.id)).toEqual(pending)
+        expect((yield* client.requests()).length).toBe(requests)
+        const events = yield* database.db
+          .select({ type: EventTable.type, data: EventTable.data })
+          .from(EventTable)
+          .where(eq(EventTable.aggregate_id, fixture.session.id))
+        expect(
+          events.filter(
+            (event) =>
+              event.data.inboxID === inboxID && event.type === Bus.versionedType(SessionEvent.InboxDelivered.type, 1),
+          ),
+        ).toEqual([])
+        expect(
+          events.filter((event) => event.type === Bus.versionedType(SessionEvent.Compaction.Started.type, 1)),
+        ).toEqual([])
+        expect(events.filter((event) => event.type === Bus.versionedType(SessionEvent.Moved.type, 1))).toEqual([])
+        expect((yield* fixture.sessions.get(fixture.session.id)).location).toEqual(fixture.session.location)
+        expect(
+          yield* database.db
+            .select()
+            .from(SessionExecutionTable)
+            .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+            .get(),
+        ).toMatchObject({
+          id: active?.id,
+          fence: active?.fence,
+          owner: active?.owner,
+          retry_at: active?.retry_at,
+          directory: fixture.session.location.directory,
+          state: "parked",
+          desired_active: true,
+        })
+        expect(yield* execution.runtimeStatus).toMatchObject({
+          phase: "stopping",
+          active: 0,
+          parked: 1,
+          settlementFailures: 0,
+        })
+      }),
+    )
+  }
+}
+
+it.effect("runtime drain lets an already-delivered manual compaction finish its current control", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    const database = yield* Database.Service
+    const client = yield* TestLLM.Test
+    const execution = yield* SessionExecution.Service
+    yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Completed work", resume: false })
+    yield* fixture.sessions.resume(fixture.session.id)
+    yield* client.push(TestLLM.text(compactionSummary, "held-summary"))
+    const control = yield* fixture.sessions.compact({ sessionID: fixture.session.id })
+    const gate = yield* client.gate()
+    yield* execution.configureRuntime(true)
+    const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+    yield* gate.started
+    expect(yield* SessionInbox.find(database.db, control.id)).toBeUndefined()
+    yield* execution.requestRuntime("shutdown")
+    expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1 })
+    yield* gate.release
+    expect(Exit.isFailure(yield* Fiber.await(work))).toBe(true)
+    yield* execution.awaitRuntimeStop
+    expect(yield* client.requests()).toHaveLength(2)
+    expect(
+      (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).find(
+        (message) => message.id === control.id,
+      ),
+    ).toMatchObject({ type: "compaction", status: "completed" })
+    expect(yield* execution.runtimeStatus).toMatchObject({ phase: "stopping", active: 0, parked: 1 })
   }),
 )
 
