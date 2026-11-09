@@ -24,6 +24,9 @@ const Background = Schema.Struct({
       childSessionID: SessionSchema.ID,
       agent: Schema.String,
       description: Schema.String,
+      promptID: Schema.optionalKey(SessionMessage.ID),
+      parentMessageID: Schema.optionalKey(SessionMessage.ID),
+      parentCallID: Schema.optionalKey(Schema.String),
     }),
     Schema.Struct({
       kind: Schema.Literal("image"),
@@ -409,7 +412,15 @@ export const make = Effect.gen(function* () {
       blockingSessions: new Map<SessionSchema.ID, number>(),
       info: {
         ...job.info,
-        ...(job.recovery ? { notificationID: job.info.notificationID ?? SessionMessage.ID.create() } : {}),
+        ...(job.recovery
+          ? {
+              notificationID:
+                job.info.notificationID ??
+                (job.recovery.kind === "subagent" && job.recovery.promptID
+                  ? SessionMessage.ID.make(`msg_child_notice_${job.recovery.promptID}`)
+                  : SessionMessage.ID.create()),
+            }
+          : {}),
       },
     }
     yield* persistBackground(next)

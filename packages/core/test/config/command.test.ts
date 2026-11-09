@@ -57,6 +57,7 @@ const it = testEffect(
       Session.node,
       Job.node,
       SubagentJob.node,
+      SessionExecution.node,
       Agent.node,
     ]),
     [

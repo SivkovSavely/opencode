@@ -46,6 +46,9 @@ import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { Money } from "@opencode/schema/money"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionExecutionStore } from "@opencode/core/session/execution/store"
+import { SessionExecutionToolTable } from "@opencode/core/session/execution/sql"
+import { createLLMEventPublisher } from "@opencode/core/session/runner/publish-llm-event"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
@@ -461,10 +464,11 @@ const layer = Layer.unwrap(
           drain: (sessionID, force) => drain(sessionID, force),
         })
         return SessionExecution.Service.of({
+          ...SessionExecution.noop(),
           active: coordinator.active,
           isActive: coordinator.isActive,
           resume: coordinator.run,
-          wake: coordinator.wake,
+          wake: (id) => coordinator.wake(id),
           interrupt: (sessionID) => coordinator.interrupt(sessionID),
           awaitIdle: coordinator.awaitIdle,
         })
@@ -4833,11 +4837,64 @@ describe("SessionRunnerLLM", () => {
       Expected.assistant({}, [
         Expected.failedTool(
           { id: "call-interrupted" },
-          { error: { type: "aborted", message: "Tool execution interrupted: echo" } },
+          { error: { type: "tool.uncertain", message: expect.stringContaining("outcome is uncertain") } },
         ),
       ]),
     ])
   })
+
+  scenario(
+    "repairs retained incomplete arguments and partial files without dispatching the uncertain tool",
+    function* (s) {
+      yield* s.admit("Recover partial evidence")
+      yield* SessionInbox.promote(s.db, s.bus, sessionID, "steer")
+      const ownership = yield* SessionExecutionStore.make(s.db)
+      const permit = yield* ownership.begin(sessionID)
+      if (!permit) return yield* Effect.die("Missing execution permit")
+      const assistantMessageID = SessionMessage.ID.create()
+      const publisher = createLLMEventPublisher(s.bus, {
+        sessionID,
+        assistantMessageID,
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: ID.make("fake-model"), providerID: Provider.ID.make("fake") }),
+        started: 0,
+        providerMetadataKey: "fake",
+        retain: (assistantID, attemptID, callID, evidence) =>
+          ownership.retain(permit, assistantID, attemptID, callID, evidence),
+      })
+      yield* publisher.publish({ type: "step-start", index: 0 })
+      yield* publisher.publish({ type: "tool-input-start", id: "partial", name: "echo" })
+      yield* publisher.publish({ type: "tool-input-delta", id: "partial", name: "echo", text: '{"text":"unfinished' })
+      yield* publisher.progress("partial", { output: "partial output", files: ["partial.txt"], marker: "preserved" })
+      yield* publisher.close
+      yield* ownership.settle(permit, "parked")
+      s.requests.length = 0
+      yield* s.llm.push([])
+      yield* s.resume
+      expect(s.requests).toHaveLength(1)
+      expect(s.executions).toEqual([])
+      expect(messageRoles(s.requests[0])).toEqual(["user", "assistant", "tool"])
+      expect(yield* s.context).toMatchObject([
+        Expected.user("Recover partial evidence"),
+        Expected.assistant({}, [
+          Expected.failedTool(
+            { id: "partial" },
+            {
+              error: { type: "tool.uncertain", message: expect.stringContaining("Inspect current state") },
+              input: {},
+              metadata: {
+                output: "partial output",
+                files: ["partial.txt"],
+                marker: "preserved",
+                __opencode_raw_tool_details: { input: '{"text":"unfinished' },
+              },
+            },
+          ),
+        ]),
+      ])
+      expect(yield* s.db.select().from(SessionExecutionToolTable).all().pipe(Effect.orDie)).toEqual([])
+    },
+  )
 
   scenario("preserves a stale subagent child session in its model-visible failure", function* (s) {
     yield* s.admit("Recover interrupted subagent")
@@ -4892,8 +4949,8 @@ describe("SessionRunnerLLM", () => {
           { id: "call-interrupted-subagent" },
           {
             error: {
-              type: "aborted",
-              message: "Tool execution interrupted: subagent (sessionID: ses_existing_child)",
+              type: "tool.uncertain",
+              message: expect.stringContaining("subagent (sessionID: ses_existing_child)"),
             },
             metadata: { sessionID: "ses_existing_child", status: "running", internal: "private" },
           },

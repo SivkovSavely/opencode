@@ -53,6 +53,7 @@ export interface Interface {
   readonly stop: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly bind: (
     wake: (sessionID: SessionSchema.ID, mode?: SessionInbox.Promotable) => Effect.Effect<void>,
+    awaitPrepared?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
   ) => Effect.Effect<void>
 }
 
@@ -89,6 +90,7 @@ const layer = Layer.effect(
     const owner = identity ? JSON.stringify(identity) : unknownOwner
     const dispatch = {
       wake: (_sessionID: SessionSchema.ID, _mode?: SessionInbox.Promotable): Effect.Effect<void> => Effect.void,
+      awaitPrepared: (_sessionID: SessionSchema.ID): Effect.Effect<void> => Effect.void,
     }
     const state = (sessionID: SessionSchema.ID) => {
       const existing = states.get(sessionID)
@@ -237,6 +239,7 @@ const layer = Layer.effect(
       id: string,
       revision: number,
     ) {
+      yield* dispatch.awaitPrepared(scope.sessionID)
       const current = state(scope.sessionID)
       const epoch = current.epoch
       const active = current.active
@@ -471,23 +474,28 @@ const layer = Layer.effect(
       eligible,
       boundary,
       stop,
-      bind: (wake) =>
+      bind: (wake, awaitPrepared) =>
         Effect.sync(() => {
           dispatch.wake = wake
+          dispatch.awaitPrepared = awaitPrepared ?? (() => Effect.void)
         }),
       submit: (scope, input, options) =>
-        operations.withLock(scope.sessionID)(
-          Effect.gen(function* () {
-            yield* store.snapshot(scope)
-            yield* SessionQueueMigration.ensure(db, scope.sessionID)
-            const receipt = yield* store.submit(scope, input)
-            if (receipt.state === "pending" && receipt.delivery === "steer" && !receipt.messageID)
-              yield* prepareVisible(scope, receipt.id, (yield* store.snapshot(scope)).revision)
-            if (options?.wake !== false && receipt.state === "pending")
-              yield* wake(scope.sessionID, receipt.delivery === "steer" ? "steer" : "input")
-            const row = yield* store.read(scope, receipt.id)
-            return { ...receipt, state: row.state, ...(row.message_id ? { messageID: row.message_id } : {}) }
-          }),
+        dispatch.awaitPrepared(scope.sessionID).pipe(
+          Effect.andThen(
+            operations.withLock(scope.sessionID)(
+              Effect.gen(function* () {
+                yield* store.snapshot(scope)
+                yield* SessionQueueMigration.ensure(db, scope.sessionID)
+                const receipt = yield* store.submit(scope, input)
+                if (receipt.state === "pending" && receipt.delivery === "steer" && !receipt.messageID)
+                  yield* prepareVisible(scope, receipt.id, (yield* store.snapshot(scope)).revision)
+                if (options?.wake !== false && receipt.state === "pending")
+                  yield* wake(scope.sessionID, receipt.delivery === "steer" ? "steer" : "input")
+                const row = yield* store.read(scope, receipt.id)
+                return { ...receipt, state: row.state, ...(row.message_id ? { messageID: row.message_id } : {}) }
+              }),
+            ),
+          ),
         ),
       resume: (scope, revision) =>
         operations.withLock(scope.sessionID)(

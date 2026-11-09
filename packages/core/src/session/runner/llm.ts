@@ -22,7 +22,7 @@ import { SessionStore } from "../store.js"
 import { SessionMessageTable } from "../sql.js"
 import { SessionTitle } from "../title.js"
 import { toSessionError } from "../to-session-error.js"
-import { DrainResult, Service, type Interface } from "./index.js"
+import { DrainResult, Service, type Interface, type Execution } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { llmClient } from "../../effect/app-node-platform.js"
@@ -34,6 +34,7 @@ import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
 import { SessionQueueRuntime } from "../queue-runtime.js"
+import { SessionExecutionToolTable } from "../execution/sql.js"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
   "The previous response was interrupted. Continue from where you left off without repeating completed content."
@@ -85,13 +86,18 @@ const layer = Layer.effect(
           return DrainResult.Complete()
       }
       yield* plugins.awaitActivation
-      yield* settleStaleCompactions(sessionID)
-      yield* settleStaleToolCalls(sessionID)
+      const guard = input.execution?.guard.pipe(Effect.orDie) ?? Effect.void
+      const repair = settleStaleCompactions(sessionID, guard).pipe(
+        Effect.andThen(settleStaleToolCalls(sessionID, guard)),
+      )
+      yield* input.execution ? input.execution.prepare(repair) : repair
+      yield* input.execution?.ready ?? Effect.void
 
       const advanceToStep = Effect.fn("SessionRunner.advanceToStep")(() =>
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             while (true) {
+              yield* input.execution?.guard ?? Effect.void
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
                 return DrainResult.Reloaded({
@@ -104,6 +110,7 @@ const layer = Layer.effect(
               const pending = yield* SessionInbox.serialized(
                 sessionID,
                 Effect.gen(function* () {
+                  if (input.execution?.recovery) return undefined
                   const next = yield* SessionInbox.nextPromotable(
                     db,
                     sessionID,
@@ -111,7 +118,7 @@ const layer = Layer.effect(
                   )
                   if (next?.type === "compaction")
                     yield* bus.publishAll([
-                      [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
+                      [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }, { commit: () => guard }],
                       [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: next.id }],
                     ])
                   if (next?.type === "move")
@@ -119,7 +126,7 @@ const layer = Layer.effect(
                       Effect.gen(function* () {
                         yield* modelTransport.close(sessionID)
                         yield* bus.publishAll([
-                          [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
+                          [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }, { commit: () => guard }],
                           [SessionEvent.Moved, { sessionID, ...next.payload }],
                         ])
                       }),
@@ -181,11 +188,13 @@ const layer = Layer.effect(
                 force = false
                 continue
               }
-              const delivered = yield* restore(
-                queue
-                  .boundary(sessionID, awaitingStep || continuing || pending ? "steer" : promotable)
-                  .pipe(Effect.mapError(queueError)),
-              )
+              const delivered = input.execution?.recovery
+                ? { delivered: false, prompt: false }
+                : yield* restore(
+                    queue
+                      .boundary(sessionID, awaitingStep || continuing || pending ? "steer" : promotable)
+                      .pipe(Effect.mapError(queueError)),
+                  )
               if (delivered.delivered && !delivered.prompt) {
                 force = false
                 continue
@@ -225,12 +234,15 @@ const layer = Layer.effect(
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const selected = yield* prepareContext(sessionID)
-                  const promoted = yield* SessionInbox.promote(
-                    db,
-                    bus,
-                    sessionID,
-                    entering && !continuing && !awaitingStep ? promotable : "steer",
-                  )
+                  const promoted = input.execution?.recovery
+                    ? 0
+                    : yield* SessionInbox.promote(
+                        db,
+                        bus,
+                        sessionID,
+                        entering && !continuing && !awaitingStep ? promotable : "steer",
+                        guard,
+                      )
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
@@ -255,9 +267,11 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
-        continuing = yield* runStep(next.context, step)
+        yield* input.execution?.guard ?? Effect.void
+        continuing = yield* runStep(next.context, step, input.execution)
         awaitingStep = false
         if (!continuing) {
+          if (input.execution?.recovery) return DrainResult.Complete()
           const last = (yield* store.context(sessionID)).findLast((message) => message.type === "assistant")
           if (
             !last ||
@@ -286,10 +300,14 @@ const layer = Layer.effect(
     })
 
     /** Owns logical Step policy; each attempt owns its streaming, tools, and durable settlement. */
-    const runStep = Effect.fn("SessionRunner.runStep")(function* (first: SessionContext.Loaded, step: number) {
+    const runStep = Effect.fn("SessionRunner.runStep")(function* (
+      first: SessionContext.Loaded,
+      step: number,
+      execution?: Execution,
+    ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
-      const retry = yield* SessionRunnerRetry.make(bus, sessionID)
+      const retry = yield* SessionRunnerRetry.make(bus, sessionID, execution)
       let initial: SessionContext.Loaded | undefined = first
       let recoverOverflow = true
       let recoverContinuation = true
@@ -350,6 +368,7 @@ const layer = Layer.effect(
             })),
           )
         const outcome = yield* steps.attempt({
+          execution,
           isLocationClosed: lifecycle.isClosed,
           sessionID,
           assistantMessageID,
@@ -483,6 +502,7 @@ const layer = Layer.effect(
 
     const settleStaleCompactions = Effect.fn("SessionRunner.settleStaleCompactions")(function* (
       sessionID: SessionSchema.ID,
+      guard: Effect.Effect<void>,
     ) {
       // A process death skips compaction finalizers. Include orphans behind a
       // completed checkpoint, and settle newest first to match event projection.
@@ -502,36 +522,83 @@ const layer = Layer.effect(
       for (const row of rows) {
         const message = yield* SessionHistory.decodeMessageRow(row)
         if (message.type !== "compaction") continue
-        yield* bus.publish(SessionEvent.Compaction.Failed, {
-          sessionID,
-          reason: message.reason,
-          inputID: message.id,
-          error: { type: "compaction.interrupted", message: "Compaction was interrupted" },
-        })
+        yield* bus.publish(
+          SessionEvent.Compaction.Failed,
+          {
+            sessionID,
+            reason: message.reason,
+            inputID: message.id,
+            error: { type: "compaction.interrupted", message: "Compaction was interrupted" },
+          },
+          { commit: () => guard },
+        )
       }
     })
 
     const settleStaleToolCalls = Effect.fn("SessionRunner.settleStaleToolCalls")(function* (
       sessionID: SessionSchema.ID,
+      guard: Effect.Effect<void>,
     ) {
       for (const message of yield* store.context(sessionID)) {
         if (message.type !== "assistant") continue
         for (const tool of message.content) {
           if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
-          const metadata = tool.state.status === "running" ? tool.state.metadata : undefined
+          const evidence = yield* db
+            .select()
+            .from(SessionExecutionToolTable)
+            .where(
+              and(
+                eq(SessionExecutionToolTable.session_id, sessionID),
+                eq(SessionExecutionToolTable.assistant_id, message.id),
+                eq(SessionExecutionToolTable.call_id, tool.id),
+              ),
+            )
+            .get()
+            .pipe(Effect.orDie)
+          if (tool.state.status === "streaming" && evidence?.raw_input !== null && evidence?.raw_input !== undefined)
+            yield* bus.publish(
+              SessionEvent.Tool.Input.Ended,
+              { sessionID, assistantMessageID: message.id, id: tool.id, text: evidence.raw_input },
+              { commit: () => guard },
+            )
+          const metadata = { ...(tool.state.status === "running" ? tool.state.metadata : {}), ...evidence?.metadata }
           const childID =
             tool.name === "subagent" && typeof metadata?.sessionID === "string" ? metadata.sessionID : undefined
-          yield* bus.publish(SessionEvent.Tool.Failed, {
-            sessionID,
-            assistantMessageID: message.id,
-            id: tool.id,
-            error: {
-              type: "aborted",
-              message: `Tool execution interrupted: ${tool.name}${childID ? ` (sessionID: ${childID})` : ""}`,
+          yield* bus.publish(
+            SessionEvent.Tool.Failed,
+            {
+              sessionID,
+              assistantMessageID: message.id,
+              id: tool.id,
+              error: {
+                type: "tool.uncertain",
+                message: `Tool execution was interrupted: ${tool.name}${childID ? ` (sessionID: ${childID})` : ""}. Its outcome is uncertain: it may have partially or fully executed. Inspect current state before repeating non-idempotent work. Any retained output is incomplete.`,
+              },
+              ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
+              executed: tool.executed === true,
             },
-            ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
-            executed: tool.executed === true,
-          })
+            {
+              commit: () =>
+                guard.pipe(
+                  Effect.andThen(
+                    evidence
+                      ? db
+                          .delete(SessionExecutionToolTable)
+                          .where(
+                            and(
+                              eq(SessionExecutionToolTable.session_id, sessionID),
+                              eq(SessionExecutionToolTable.assistant_id, message.id),
+                              eq(SessionExecutionToolTable.call_id, tool.id),
+                              eq(SessionExecutionToolTable.fence, evidence.fence),
+                              eq(SessionExecutionToolTable.attempt_id, evidence.attempt_id),
+                            ),
+                          )
+                          .pipe(Effect.orDie, Effect.asVoid)
+                      : Effect.void,
+                  ),
+                ),
+            },
+          )
         }
       }
     })

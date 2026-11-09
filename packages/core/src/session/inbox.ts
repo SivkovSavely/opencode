@@ -198,15 +198,41 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly item: Item & { readonly type: Type }
+    /** SQL-only receipt/guard, committed with admission (including an idempotent retry). */
+    readonly commit?: () => Effect.Effect<void>
   }) {
+    const commit = request.commit
+    const reuse = (existing: Extract<Info, { readonly type: Type }>) =>
+      !commit
+        ? Effect.succeed(existing)
+        : db
+            .transaction(
+              () =>
+                Effect.gen(function* () {
+                  const current = yield* reconcile({
+                    ...request,
+                    type: request.item.type,
+                    delivery: request.item.delivery,
+                  })
+                  if (!current) return yield* Effect.die(new LifecycleConflict({ id: request.id }))
+                  yield* commit()
+                  return current
+                }),
+              { behavior: "immediate" },
+            )
+            .pipe(Effect.orDie)
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
-    if (existing !== undefined) return existing
+    if (existing !== undefined) return yield* reuse(existing)
     const admitted = yield* bus
-      .publish(SessionEvent.InboxEnqueued, {
-        inboxID: request.id,
-        sessionID: request.sessionID,
-        item: request.item,
-      })
+      .publish(
+        SessionEvent.InboxEnqueued,
+        {
+          inboxID: request.id,
+          sessionID: request.sessionID,
+          item: request.item,
+        },
+        { commit },
+      )
       .pipe(
         Effect.map((event) =>
           Info.make({
@@ -219,7 +245,11 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
         Effect.catchDefect((defect) =>
           defect instanceof LifecycleConflict
             ? find(db, request.id).pipe(
-                Effect.flatMap((stored) => (stored === undefined ? Effect.fail(defect) : Effect.succeed(stored))),
+                Effect.flatMap((stored) =>
+                  stored === undefined || !matches(stored, { ...request, type: request.item.type })
+                    ? Effect.fail(defect)
+                    : reuse(stored),
+                ),
               )
             : Effect.die(defect),
         ),
@@ -567,6 +597,7 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
   rows: ReadonlyArray<typeof SessionInboxTable.$inferSelect>,
+  guard: Effect.Effect<void>,
 ) {
   yield* Effect.forEach(
     rows,
@@ -574,10 +605,14 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
       if (row.type !== "move" && row.type !== "user" && row.type !== "synthetic")
         return Effect.die(new LifecycleConflict({ id: row.id }))
       return bus
-        .publish(SessionEvent.InboxDelivered, {
-          sessionID,
-          inboxID: row.id,
-        })
+        .publish(
+          SessionEvent.InboxDelivered,
+          {
+            sessionID,
+            inboxID: row.id,
+          },
+          { commit: () => guard },
+        )
         .pipe(
           Effect.catchDefect((defect) =>
             defect instanceof LifecycleConflict
@@ -594,6 +629,29 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
   return rows.length
 })
 
+/** Deliver only an acknowledged child prompt or notification, never adjacent backlog. */
+export const promoteExact = Effect.fn("SessionInbox.promoteExact")(function* (
+  db: DatabaseService,
+  bus: Bus.Interface,
+  sessionID: SessionSchema.ID,
+  id: SessionMessage.ID,
+  guard: Effect.Effect<void>,
+) {
+  return yield* serialized(
+    sessionID,
+    Effect.gen(function* () {
+      const row = yield* db
+        .select()
+        .from(SessionInboxTable)
+        .where(and(eq(SessionInboxTable.id, id), eq(SessionInboxTable.session_id, sessionID), nativePending))
+        .get()
+        .pipe(Effect.orDie)
+      if (!row) return 0
+      return yield* publish(db, bus, sessionID, [row], guard)
+    }),
+  )
+})
+
 /**
  * Promotes pending input into visible messages and returns the promoted count,
  * or undefined when the runner must first handle a pending control.
@@ -605,6 +663,7 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
   scope: Promotable,
+  guard: Effect.Effect<void> = Effect.void,
 ) {
   return yield* serialized(
     sessionID,
@@ -613,7 +672,7 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
       if (steers.length > 0 || scope === "steer") {
         const control = steers.findIndex((row) => row.type === "compaction" || row.type === "move")
         if (control === 0) return undefined
-        return yield* publish(db, bus, sessionID, control === -1 ? steers : steers.slice(0, control))
+        return yield* publish(db, bus, sessionID, control === -1 ? steers : steers.slice(0, control), guard)
       }
 
       const queued = yield* db
@@ -626,12 +685,12 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
         .pipe(Effect.orDie)
       if (!queued) return 0
       if (queued.type === "compaction" || queued.type === "move") return undefined
-      const promoted = yield* publish(db, bus, sessionID, [queued])
+      const promoted = yield* publish(db, bus, sessionID, [queued], guard)
       const arrivedSteers = yield* pendingSteers(db, sessionID)
       const control = arrivedSteers.findIndex((row) => row.type === "compaction" || row.type === "move")
       return (
         promoted +
-        (yield* publish(db, bus, sessionID, control === -1 ? arrivedSteers : arrivedSteers.slice(0, control)))
+        (yield* publish(db, bus, sessionID, control === -1 ? arrivedSteers : arrivedSteers.slice(0, control), guard))
       )
     }),
   )

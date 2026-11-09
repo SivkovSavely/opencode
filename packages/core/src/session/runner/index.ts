@@ -5,6 +5,8 @@ import type { AIError } from "@opencode/ai/effect"
 import { Context, Data, Effect } from "effect"
 import { SessionSchema } from "../schema.js"
 import type { Promotable } from "../inbox.js"
+import type { SessionMessage } from "../message.js"
+import type { SessionExecutionStore } from "../execution/store.js"
 import type { AgentNotFoundError, MessageDecodeError, StepFailedError } from "../error.js"
 import { SessionRunnerModel } from "./model.js"
 import type { Instructions } from "../../instructions/index.js"
@@ -19,6 +21,23 @@ export type RunError =
   | FileSystem.DirectoryNotFoundError
 
 export type Continuation = { readonly step: number }
+
+/** Captured once by the process-global owner, never reconstructed from a Session ID. */
+export interface Execution {
+  readonly retain: (
+    assistantID: SessionMessage.ID,
+    attemptID: string,
+    callID: string,
+    evidence: SessionExecutionStore.ToolEvidence | undefined,
+  ) => Effect.Effect<void>
+  readonly recovery: boolean
+  readonly valid: Effect.Effect<boolean>
+  readonly guard: Effect.Effect<void, StepFailedError>
+  readonly ready: Effect.Effect<void, StepFailedError>
+  readonly prepare: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E | StepFailedError>
+  readonly progress: Effect.Effect<void>
+  readonly retry: (at: number | null) => Effect.Effect<void, StepFailedError>
+}
 
 export type DrainResult = Data.TaggedEnum<{
   Complete: {}
@@ -38,6 +57,7 @@ export interface Interface {
     readonly promotable?: Promotable
     /** The previous drain ran a step before handing off, so reaching idle still runs the idle hook. */
     readonly stepped?: boolean
+    readonly execution?: Execution
   }) => Effect.Effect<DrainResult, RunError>
 }
 

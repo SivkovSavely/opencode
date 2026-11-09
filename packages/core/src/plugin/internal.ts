@@ -12,6 +12,7 @@ import { Artifact } from "../artifact.js"
 import { Model } from "../model.js"
 import { Provider } from "../provider.js"
 import { Command } from "../command.js"
+import { SessionExecution } from "../session/execution.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { llmClient } from "../effect/app-node-platform.js"
@@ -154,6 +155,7 @@ const services = [
   SessionCompaction.Service,
   SessionInstructions.Service,
   SubagentJob.Service,
+  SessionExecution.Service,
   Shell.Service,
   ShellSelect.Service,
   Snapshot.Service,
@@ -210,6 +212,7 @@ export const requirements = LayerNode.group([
   SessionCompaction.node,
   SessionInstructions.node,
   SubagentJob.node,
+  SessionExecution.node,
   Shell.node,
   ShellSelect.node,
   Snapshot.node,

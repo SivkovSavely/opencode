@@ -16,8 +16,18 @@ import { Money } from "@opencode/schema/money"
 import { contentFilterError } from "../to-session-error.js"
 import type { Tool } from "../../tool.js"
 import { stringify } from "../../tool/runtime.js"
+import { randomUUID } from "node:crypto"
+import type { SessionExecutionStore } from "../execution/store.js"
 
 type Input = {
+  readonly retain?: (
+    assistantID: SessionMessage.ID,
+    attemptID: string,
+    callID: string,
+    evidence: SessionExecutionStore.ToolEvidence | undefined,
+  ) => Effect.Effect<void>
+  readonly valid?: Effect.Effect<boolean>
+  readonly progress?: Effect.Effect<void>
   readonly sessionID: SessionSchema.ID
   readonly agent: Agent.ID
   readonly model: Model.Ref
@@ -140,7 +150,7 @@ function inspectionMetadata(tool: { readonly originalInput?: unknown }, metadata
  * order: each publishing fiber is sequential, so per-source order holds by construction,
  * and consumers fold by id/ordinal rather than global position.
  */
-export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, input: Input) => {
+export const createLLMEventPublisher = (source: Pick<Bus.Interface, "publish">, input: Input) => {
   const deltaBatchInterval = 100
   type ToolState = {
     readonly name: string
@@ -151,8 +161,46 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     input?: InputExcerpt
     originalInput?: unknown
     malformed?: boolean
+    raw?: string
   }
   const tools = new Map<string, ToolState>()
+  const attemptID = randomUUID()
+  const retain = (id: string, tool: ToolState) =>
+    input.retain?.(input.assistantMessageID, attemptID, id, { metadata: tool.progress ?? {}, raw: tool.raw }) ??
+    Effect.void
+  const forget = (id: string) => input.retain?.(input.assistantMessageID, attemptID, id, undefined) ?? Effect.void
+  const earlyProgress = new Map<string, Tool.Metadata>()
+  const earlyResults = new Map<string, { name: string; result: Tool.NormalizedResult }>()
+  let closed = false
+  const publicationGuard = Effect.gen(function* () {
+    if (closed || !(yield* input.valid ?? Effect.succeed(true)))
+      return yield* Effect.die(new Error("Stale provider attempt publication refused"))
+  })
+  // Recheck inside the durable Bus transaction, not only before awaited snapshots/locks.
+  const bus: Pick<Bus.Interface, "publish"> = {
+    publish: (definition, data, options) =>
+      publicationGuard.pipe(
+        Effect.andThen(
+          source.publish(
+            definition,
+            data,
+            definition.durable
+              ? {
+                  ...options,
+                  commit: (seq) => publicationGuard.pipe(Effect.andThen(options?.commit?.(seq) ?? Effect.void)),
+                }
+              : options,
+          ),
+        ),
+      ),
+  }
+  const accept = (effect: Effect.Effect<void>) =>
+    Effect.suspend(() => {
+      if (closed) return Effect.void
+      return (input.valid ?? Effect.succeed(true)).pipe(
+        Effect.flatMap((valid) => (valid && !closed ? effect : Effect.void)),
+      )
+    })
   const failureSnapshot = (tool: ToolState, metadata?: Tool.Metadata) => {
     const snapshot = inspectionMetadata(
       tool,
@@ -329,6 +377,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       if (!tool) return yield* Effect.die(new Error(`Tool input end before start: ${id}`))
       // Keep a bounded excerpt for recovery errors; the full argument text is persisted below.
       tool.input = inputExcerpt(value)
+      tool.raw = value
+      yield* retain(id, tool)
       yield* bus.publish(SessionEvent.Tool.Input.Ended, {
         sessionID: input.sessionID,
         assistantMessageID,
@@ -363,6 +413,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       called: false,
       settled: false,
       providerExecuted: event.providerExecuted === true,
+      progress: earlyProgress.get(event.id),
     }
     tools.set(event.id, tool)
     yield* toolInput.start(event.id)
@@ -373,6 +424,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       id: event.id,
       name: event.name,
     })
+    yield* retain(event.id, tool)
     return tool
   })
 
@@ -431,6 +483,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       ...failureSnapshot(tool, metadata),
       executed: tool.providerExecuted,
     })
+    yield* forget(id)
     return true
   })
 
@@ -501,6 +554,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
         return
       case "text-end":
         yield* text.end(event.id, native(event.providerMetadata), event.text)
+        yield* input.progress ?? Effect.void
         return
       case "reasoning-start":
         outputStarted = true
@@ -530,6 +584,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
           return yield* Effect.die(new Error(`Tool input name changed for ${event.id}: ${tool.name} -> ${event.name}`))
         if (!toolInput.has(event.id)) return yield* Effect.die(new Error(`Tool input delta after end: ${event.id}`))
         yield* toolInput.append(event.id, event.text)
+        tool.raw = (tool.raw ?? "") + event.text
+        yield* retain(event.id, tool)
         return
       }
       case "tool-input-end":
@@ -560,6 +616,13 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
           executed: tool.providerExecuted,
           native: native(event.providerMetadata),
         })
+        if (tool.progress) yield* progress(event.id, tool.progress)
+        const early = earlyResults.get(event.id)
+        if (early) {
+          earlyResults.delete(event.id)
+          yield* toolExecution(event.id, early.name, early.result)
+        }
+        yield* input.progress ?? Effect.void
         return
       }
       case "tool-result": {
@@ -589,6 +652,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
             executed,
             native: native(event.providerMetadata),
           })
+          yield* forget(event.id)
           return
         }
         yield* bus.publish(SessionEvent.Tool.Success, {
@@ -596,17 +660,19 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
           assistantMessageID,
           id: event.id,
           content: hostedContent(event.result),
-          metadata: inspectionMetadata(
-            tool,
-            retainedDetails({
+          metadata: inspectionMetadata(tool, {
+            ...tool.progress,
+            ...retainedDetails({
               providerExecuted: executed,
               hasResult: true,
               result: retainedResult(event.result),
             }),
-          ),
+          }),
           executed,
           native: native(event.providerMetadata),
         })
+        yield* forget(event.id)
+        yield* input.progress ?? Effect.void
         return
       }
       case "tool-error": {
@@ -628,6 +694,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
           executed: tool.providerExecuted,
           native: native(event.providerMetadata),
         })
+        yield* forget(event.id)
         return
       }
       case "step-finish":
@@ -658,8 +725,17 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
 
   const progress = Effect.fnUntraced(function* (id: string, update: Tool.Metadata) {
     const tool = tools.get(id)
-    if (!tool?.called || tool.settled) return yield* Effect.die(new Error(`Tool progress outside running call: ${id}`))
-    tool.progress = inspectionMetadata(tool, update)
+    if (tool?.settled) return
+    if (!tool?.called) {
+      earlyProgress.set(id, { ...earlyProgress.get(id), ...update })
+      if (tool) {
+        tool.progress = earlyProgress.get(id)
+        yield* retain(id, tool)
+      }
+      return
+    }
+    tool.progress = inspectionMetadata(tool, { ...tool.progress, ...update })
+    yield* retain(id, tool)
     yield* bus.publish(SessionEvent.Tool.Progress, {
       sessionID: input.sessionID,
       assistantMessageID,
@@ -671,10 +747,13 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
   /** Publishes one canonical terminal event for a locally executed tool call. */
   const toolExecution = Effect.fnUntraced(function* (id: string, name: string, result: Tool.NormalizedResult) {
     const tool = tools.get(id)
-    if (!tool?.called) return yield* Effect.die(new Error(`Tool execution before call: ${id}`))
+    if (!tool?.called) {
+      if (!earlyResults.has(id)) earlyResults.set(id, { name, result })
+      return
+    }
     if (tool.name !== name)
       return yield* Effect.die(new Error(`Tool execution name changed for ${id}: ${tool.name} -> ${name}`))
-    if (tool.settled) return yield* Effect.die(new Error(`Duplicate tool execution: ${id}`))
+    if (tool.settled) return
     tool.settled = true
     const content = result.content
     if (!isReadonlyArrayNonEmpty(content)) return yield* Effect.die(new Error(`Tool execution has no content: ${id}`))
@@ -684,6 +763,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       id,
       content,
       metadata: inspectionMetadata(tool, {
+        ...tool.progress,
         ...result.metadata,
         ...(result.output === undefined
           ? {}
@@ -697,16 +777,21 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       }),
       executed: tool.providerExecuted,
     })
+    yield* forget(id)
+    yield* input.progress ?? Effect.void
   })
 
   return {
     publish: (event: LLMEvent) => {
       if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-input-delta")
-        return publish(event)
-      return publishTraced(event)
+        return accept(publish(event))
+      return accept(publishTraced(event))
     },
-    progress,
-    toolExecution,
+    progress: (id: string, update: Tool.Metadata) => accept(progress(id, update)),
+    toolExecution: (id: string, name: string, result: Tool.NormalizedResult) => accept(toolExecution(id, name, result)),
+    close: Effect.sync(() => {
+      closed = true
+    }),
     flush,
     failAssistant,
     failTool,

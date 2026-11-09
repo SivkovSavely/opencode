@@ -1,37 +1,25 @@
 export * as SessionRestart from "./restart.js"
 
-import { Context, Effect, Layer } from "effect"
+import { Cause, Context, Effect, Exit, Layer } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Bus } from "../../bus.js"
 import { Job } from "../../job.js"
 import { Session } from "../../session.js"
-import { SessionEvent } from "../event.js"
 import { SessionExecution } from "../execution.js"
-import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
 import { ImageNotice } from "../../image/notice.js"
 import { ShellResult } from "../../shell/result.js"
 import { SubagentCompletion } from "../subagent-completion.js"
-
-const CONTINUE_AFTER_SERVER_RESTART =
-  "The server restarted while you were working. Continue from where you left off without repeating completed work."
-
-const RESUME_EXHAUSTED = {
-  type: "aborted",
-  message: "Execution was interrupted repeatedly and will not be resumed automatically.",
-} as const
+import { SubagentJob } from "../subagent-job.js"
+import { SessionChild } from "../child.js"
+import { Database } from "../../database/database.js"
 
 export interface Options {
   /**
-   * Times a single turn may be resumed before it is terminalized instead.
-   * The counter is durable and only a terminal event resets it, so a turn
-   * that keeps dying cannot crash-loop across restarts. Turns that complete
-   * never accumulate: the budget is per-turn, not per-session.
+   * @deprecated The durable crash recovery budget is fixed at three. Removed in the next minor.
    */
   readonly maxAttempts?: number
 }
-
-const DEFAULT_MAX_ATTEMPTS = 10
 
 export interface Interface {
   /**
@@ -53,13 +41,10 @@ export interface Interface {
  * Recovery is at-least-once: local coordination prevents concurrent drains,
  * not repeated external side effects after a crash.
  *
- * The sweep assumes every orphaned claim's owner is dead. The managed-server
- * protocol guarantees this: a successor is only spawned after the previous
- * process is confirmed dead (client service `kill`/`evict` poll the PID), the
- * registration lock admits one managed server at a time, and unregistered
- * servers sharing the database never sweep. The service is inert until called
- * — the managed server invokes it at boot; embedders may call it from their
- * own start-up.
+ * Active owners require positive, comparable process-death evidence. A deliberately
+ * parked execution permits handoff; unknown owners and legacy timestamps defer.
+ * Startup installs preparation gates before this service is published. The managed
+ * server and embedders then invoke the sweep without waiting for model responses.
  */
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionRestart") {}
 
@@ -69,40 +54,18 @@ export const layer = (options?: Options) =>
     Effect.gen(function* () {
       const store = yield* SessionStore.Service
       const execution = yield* SessionExecution.Service
-      const bus = yield* Bus.Service
       const jobs = yield* Job.Service
       const sessions = yield* Session.Service
       const scope = yield* Effect.scope
-      const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+      const db = (yield* Database.Service).db
+      const bus = yield* Bus.Service
+      const children = yield* SessionChild.make(db, store, bus)
+      if (options?.maxAttempts !== undefined && options.maxAttempts !== 3)
+        yield* Effect.logWarning("SessionRestart.maxAttempts is deprecated; the durable crash budget is fixed at three")
+      // Install per-Session gates before this startup service is published to callers.
+      yield* execution.prepareRecovery
 
-      const prepareResume = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
-        // Durable before the resume runs, so a crash inside the resumed turn is
-        // counted by the next sweep and the budget cannot be dodged.
-        const attempts = yield* store.countResume(sessionID)
-        if (attempts === undefined) return false
-        if (attempts > maxAttempts) {
-          // Terminalize instead: the release hook clears the claim and resets the
-          // counter atomically with the terminal event.
-          yield* bus.publish(
-            SessionEvent.Execution.Failed,
-            { sessionID, error: RESUME_EXHAUSTED },
-            { commit: () => store.release(sessionID) },
-          )
-          return false
-        }
-        yield* bus.publish(SessionEvent.Synthetic, {
-          sessionID,
-          text: CONTINUE_AFTER_SERVER_RESTART,
-          description: "Continuing after restart",
-          metadata: { notice: "restart" },
-        })
-        return true
-      })
-
-      const restartMessage = (
-        background: Job.Background,
-        recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
-      ) => {
+      const restartMessage = (background: Job.Background, recovery: Exclude<Job.Recovery, { kind: "subagent" }>) => {
         const state = background.status === "running" ? "cancelled" : background.status
         if (recovery.kind === "shell") {
           const text =
@@ -167,32 +130,31 @@ export const layer = (options?: Options) =>
       const recoverSubagent = Effect.fnUntraced(function* (
         background: Job.Background,
         recovery: Extract<Job.Recovery, { kind: "subagent" }>,
-        suspended: ReadonlySet<SessionSchema.ID>,
       ) {
-        const child = yield* store.get(recovery.childSessionID)
-        if (!child || child.parentID !== recovery.parentSessionID || !(yield* store.get(recovery.parentSessionID))) {
-          yield* jobs.completeBackground(background.notificationID)
+        const link = recovery.promptID ? yield* children.read(recovery.promptID) : undefined
+        if (
+          !link ||
+          link.child_id !== recovery.childSessionID ||
+          link.parent_id !== recovery.parentSessionID ||
+          link.parent_call_id !== recovery.parentCallID ||
+          !(yield* children.validate(link))
+        ) {
+          yield* Effect.logWarning("Background child has no verified current-prompt linkage; pending evidence retained")
           return
         }
+        yield* children.promote(link.prompt_id)
 
-        const notify = Effect.fnUntraced(function* (result: Pick<Job.Background, "status" | "output" | "error">) {
-          yield* SubagentCompletion.deliver(sessions, jobs, {
-            ...result,
-            recovery,
-            notificationID: background.notificationID,
-            resume: suspended.has(recovery.parentSessionID) ? false : undefined,
-          }).pipe(Effect.orDie)
+        const notify = Effect.fnUntraced(function* () {
+          yield* SubagentCompletion.deliverLinked(children, execution, sessions, jobs, link, background).pipe(
+            Effect.orDie,
+          )
         })
 
-        if (background.status !== "running") {
-          yield* notify(background)
+        if (background.status === "cancelled" || (yield* children.result(link))) {
+          yield* notify().pipe(Effect.forkIn(scope))
           return
         }
         if (yield* execution.isActive(recovery.childSessionID)) return
-        if (!(yield* prepareResume(recovery.childSessionID))) {
-          yield* notify({ status: "error", error: RESUME_EXHAUSTED.message })
-          return
-        }
 
         yield* jobs.start({
           id: background.id,
@@ -200,38 +162,26 @@ export const layer = (options?: Options) =>
           title: recovery.description,
           notificationID: background.notificationID,
           recovery,
-          run: execution.resume(recovery.childSessionID).pipe(
-            Effect.andThen(store.context(recovery.childSessionID)),
-            Effect.map((messages) => {
-              const assistant = messages.findLast(
-                (message) =>
-                  message.type === "assistant" && message.time.completed !== undefined && message.error === undefined,
-              )
-              return SubagentCompletion.text(assistant)
-            }),
+          run: execution.recoverChild(link.prompt_id).pipe(
+            Effect.flatMap((recovered) => (recovered ? children.result(link) : Effect.succeed(undefined))),
+            Effect.flatMap((result) =>
+              result?.status === "completed"
+                ? Effect.succeed(result.output)
+                : Effect.die(new Error(result?.error ?? "Current child result could not be verified")),
+            ),
           ),
         })
         yield* jobs.background(background.id)
         yield* jobs.wait({ id: background.id }).pipe(
-          Effect.flatMap((result) => (result.info ? notify(result.info) : Effect.void)),
+          Effect.flatMap((result) => (result.info ? notify() : Effect.void)),
           Effect.forkIn(scope),
         )
       })
 
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
-          const active = yield* execution.active
           const pending = yield* jobs.pendingBackground
-          const children = pending.flatMap((background) =>
-            background.status === "running" && background.recovery.kind === "subagent"
-              ? [background.recovery.childSessionID]
-              : [],
-          )
-          // Early notices wait for recovery's accounting, including Sessions that exhaust their budget.
-          const suspended = new Set(
-            [...(yield* store.listSuspended()), ...children].filter((sessionID) => !active.has(sessionID)),
-          )
-          yield* store.releaseChildClaims(children)
+          yield* execution.prepareRecovery
           yield* Effect.forEach(
             // Admit shell outcomes before a recovered child can start its first model request.
             pending.toSorted((a, b) => Number(a.recovery.kind === "subagent") - Number(b.recovery.kind === "subagent")),
@@ -239,24 +189,67 @@ export const layer = (options?: Options) =>
               if ((yield* jobs.get(background.id))?.status === "running") return
               const recovery = background.recovery
               if (recovery.kind !== "subagent") return yield* recoverToolJob(background, recovery)
-              yield* recoverSubagent(background, recovery, suspended)
+              yield* recoverSubagent(background, recovery)
             }),
             { discard: true },
           )
 
+          // Linkage is written before Job.start/background, so a crash in that window is discoverable too.
+          const recorded = new Set(pending.map((background) => background.notificationID))
+          for (const link of yield* children.pending()) {
+            if (recorded.has(link.notification_id)) continue
+            yield* recoverSubagent(
+              {
+                id: SubagentJob.id({
+                  kind: "subagent",
+                  parentSessionID: link.parent_id,
+                  childSessionID: link.child_id,
+                  promptID: link.prompt_id,
+                  agent: link.agent,
+                  description: link.description,
+                }),
+                notificationID: link.notification_id,
+                status: "running",
+                recovery: {
+                  kind: "subagent",
+                  parentSessionID: link.parent_id,
+                  childSessionID: link.child_id,
+                  parentMessageID: link.parent_message_id,
+                  parentCallID: link.parent_call_id,
+                  promptID: link.prompt_id,
+                  agent: link.agent,
+                  description: link.description,
+                },
+              },
+              {
+                kind: "subagent",
+                parentSessionID: link.parent_id,
+                childSessionID: link.child_id,
+                parentMessageID: link.parent_message_id,
+                parentCallID: link.parent_call_id,
+                promptID: link.prompt_id,
+                agent: link.agent,
+                description: link.description,
+              },
+            )
+          }
+
           // Background completion can wake a parent, so inspect local ownership only after recovery.
           const resumed = yield* execution.active
           yield* Effect.forEach(
-            (yield* store.listSuspended()).filter((sessionID) => !resumed.has(sessionID)),
-            (sessionID) =>
-              execution
-                .resume(sessionID)
-                .pipe(Effect.ignore, Effect.forkIn(scope), Effect.when(prepareResume(sessionID))),
+            (yield* execution.prepareRecovery).filter((sessionID) => !resumed.has(sessionID)),
+            (sessionID) => execution.recover(sessionID).pipe(Effect.ignoreCause, Effect.forkIn(scope)),
             { concurrency: "unbounded", discard: true },
           )
-          // Async observers consult this set at delivery; later completions wake parents normally.
-          suspended.clear()
-        }),
+        }).pipe(
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit)
+              ? execution.deferRecovery(
+                  Cause.hasInterruptsOnly(exit.cause) ? undefined : "Startup recovery failed before safe repair",
+                )
+              : Effect.void,
+          ),
+        ),
       })
     }),
   )
@@ -264,5 +257,5 @@ export const layer = (options?: Options) =>
 export const node = makeGlobalNode({
   service: Service,
   layer: layer(),
-  deps: [SessionStore.node, SessionExecution.node, Bus.node, Job.node, Session.node],
+  deps: [SessionStore.node, SessionExecution.node, Bus.node, Job.node, Session.node, Database.node],
 })

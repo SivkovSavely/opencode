@@ -1,6 +1,8 @@
 export * as Session from "./session.js"
 
 import { DateTime, Effect, Fiber, Scope } from "effect"
+import { eq } from "drizzle-orm"
+import { SessionChildTable } from "./execution/sql.js"
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Permission } from "@opencode/schema/permission"
@@ -172,6 +174,7 @@ export const make = Effect.fn("Session.make")(function* () {
   const prompt = Effect.fn("Session.prompt")((sessionID: SessionSchema.ID, input: PromptRequest) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        yield* restore(execution.awaitPrepared(sessionID))
         const session = yield* get(sessionID)
         const messageID = input.id ?? SessionMessage.ID.create()
         const admitted = yield* Effect.gen(function* () {
@@ -186,6 +189,12 @@ export const make = Effect.fn("Session.make")(function* () {
           // services, so projections see its config whoever called prompt.
           return yield* Effect.gen(function* () {
             const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
+            // Persist the actual hook-prepared child prompt before admission can start execution.
+            yield* database.db
+              .update(SessionChildTable)
+              .set({ prepared: item.payload })
+              .where(eq(SessionChildTable.prompt_id, messageID))
+              .pipe(Effect.orDie)
             // Commit a staged revert only after preparation succeeds, before admitting new work.
             if (session.revert) yield* SessionRevert.commit(bus, session)
             return yield* admission.admit({
@@ -201,7 +210,7 @@ export const make = Effect.fn("Session.make")(function* () {
         }).pipe(
           Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
         )
-        if (input.resume !== false) yield* execution.wake(sessionID)
+        if (input.resume !== false) yield* execution.wake(sessionID, true)
         return admitted
       }),
     ),
@@ -210,6 +219,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; command: string },
   ) {
+    yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     // The server owns completion recording even if the submitting client disconnects.
     const running = yield* Effect.gen(function* () {
@@ -254,6 +264,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { messageID?: SessionMessage.ID; skill: Skill.ID; resume?: boolean },
   ) {
+    yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     const skill = yield* SessionSkill.get({ session, skill: input.skill }).pipe(
       Effect.provideService(Instance.Service, instances),
@@ -277,6 +288,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; delivery?: SessionInbox.Delivery },
   ) {
+    yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     if (session.revert) yield* SessionRevert.commit(bus, session)
     const inputID = input.id ?? SessionMessage.ID.create()
@@ -289,7 +301,7 @@ export const make = Effect.fn("Session.make")(function* () {
       .pipe(
         Effect.catchTag("SessionInbox.LifecycleConflict", () => new CompactionConflictError({ sessionID, inputID })),
       )
-    yield* execution.wake(sessionID)
+    yield* execution.wake(sessionID, true)
     return admitted
   })
   const wait = Effect.fn("Session.wait")(function* (sessionID: SessionSchema.ID) {
@@ -310,6 +322,8 @@ export const make = Effect.fn("Session.make")(function* () {
         metadata?: Record<string, unknown>
         delivery?: SessionInbox.Delivery
         resume?: boolean
+        /** Internal SQL-only admission receipt. Never serialized into an inbox payload. */
+        commit?: () => Effect.Effect<void>
       },
     ) =>
       Effect.uninterruptible(
@@ -330,6 +344,7 @@ export const make = Effect.fn("Session.make")(function* () {
               id: inputID,
               sessionID,
               item: admittedInput,
+              commit: input.commit,
             })
             .pipe(
               Effect.catchTag(

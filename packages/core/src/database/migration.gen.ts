@@ -64,6 +64,16 @@ import m61 from "./migration/20261108114611_session_queue.js"
 import m62 from "./migration/20261108122937_queue_prepared.js"
 import m63 from "./migration/20261108125551_queue_messages.js"
 import m64 from "./migration/20261108133446_queue_legacy.js"
+import m65 from "./migration/20261109010258_session_execution.js"
+import m66 from "./migration/20261109012351_session_execution_tool.js"
+import m67 from "./migration/20261109015118_session_preparation_deadline.js"
+import m68 from "./migration/20261109022314_session_child_recovery.js"
+import m69 from "./migration/20261109023036_child_cancellation.js"
+import m70 from "./migration/20261109023730_child_original_input.js"
+import m71 from "./migration/20261109030911_child_attempt_binding.js"
+import m72 from "./migration/20261109033334_recovery_decision_provenance.js"
+import m73 from "./migration/20261109040232_child_placement.js"
+import m74 from "./migration/20261109040619_child_project_binding.js"
 
 export const migrations = [
   m00,
@@ -131,4 +141,14 @@ export const migrations = [
   m62,
   m63,
   m64,
+  m65,
+  m66,
+  m67,
+  m68,
+  m69,
+  m70,
+  m71,
+  m72,
+  m73,
+  m74,
 ] satisfies DatabaseMigration.Migration[]

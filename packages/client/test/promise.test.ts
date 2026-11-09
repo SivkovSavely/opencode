@@ -67,6 +67,7 @@ test("exposes every standard HTTP API group", () => {
     "projects",
     "workspace",
     "queue",
+    "recovery",
     "migration",
     "usage",
     "config",
@@ -89,6 +90,7 @@ test("exposes every standard HTTP API group", () => {
   expect(Object.keys(client.experimental.schedule)).toEqual(["create", "list", "get", "pause", "resume", "delete"])
   expect(client.experimental.persistentPty.read).toBeFunction()
   expect(Object.keys(client.experimental.workspace)).toEqual(["dispatch"])
+  expect(Object.keys(client.experimental.recovery)).toEqual(["status", "continue"])
 })
 
 test("nests a method under client.experimental exactly when its route is experimental", async () => {
