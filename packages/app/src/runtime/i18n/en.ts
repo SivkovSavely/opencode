@@ -364,6 +364,8 @@ export const dict = {
   "dialog.model.search.placeholder": "Search models",
   "dialog.model.empty": "No model results",
   "dialog.model.unavailable": "{{model}} (unavailable)",
+  "session.child.selectionUnavailable":
+    "This child session's selection is unavailable. Choose an available agent, model, or variant to continue.",
   "dialog.model.manage": "Manage models",
   "dialog.model.manage.description": "Customize which models appear in the model selector.",
   "dialog.model.chatgptPlan": "Using ChatGPT plan",

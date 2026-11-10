@@ -14,8 +14,9 @@ import { createEffect, createMemo, createSignal, on, onCleanup, untrack, type Pa
 import { useProviders } from "@/providers/catalog/providers"
 import { LocalProvider } from "@/providers/models/selection"
 import type { ServerConnection } from "@/runtime/server/registry"
-import { sessionHref } from "@/shell/routes/session"
-import { useData } from "@/runtime/server/current"
+import { rootSession, sessionHref } from "@/shell/routes/session"
+import { useServer } from "@/runtime/server/current"
+import { useGlobal } from "@/runtime/server/runtime"
 import { useServerSDK } from "@/runtime/server/client"
 import { usePlatform } from "@/runtime/platform/platform"
 import { formatServerError, isSessionNotFoundError } from "@/runtime/server/errors"
@@ -28,6 +29,7 @@ import { SessionExportProvider } from "@/session/commands/export-session"
 import { createTurnDiffCache } from "@/session/timeline/turn-diffs"
 import { SessionReferenceMenu, type SessionReferenceMenuTarget } from "@/session/session-reference-menu"
 import { useSettings } from "@/settings/model"
+import { useCurrentRoute } from "@/shell/state/layout"
 import {
   INITIAL_SESSION_UI_NAVIGATE_STATE,
   transitionSessionUINavigate,
@@ -50,7 +52,10 @@ export function SessionUIProvider(
 ) {
   const navigate = useNavigate()
   const params = useParams()
-  const data = useData()
+  const server = useServer()
+  const global = useGlobal()
+  const data = server.ctx.data
+  const currentRoute = useCurrentRoute()
   const serverSDK = useServerSDK()
   const tabs = useTabs()
   const language = useLanguage()
@@ -94,24 +99,58 @@ export function SessionUIProvider(
     },
   }
 
-  const origin = (): SessionNavigateOrigin => ({ server: props.server, sessionID: params.id })
+  const origin = (): SessionNavigateOrigin => ({ server: props.server, sessionID: params.id, route: currentRoute() })
   const [navigation, setNavigation] = createSignal(INITIAL_SESSION_UI_NAVIGATE_STATE)
   const lookups = new Map<number, AbortController>()
+
+  const owns = (owner: SessionNavigateOrigin) =>
+    owner.route === currentRoute() && owner.server === server.key && global.serverCtx(owner.server) === server.ctx
+
+  const currentAttempt = (attempt: number) => {
+    const state = untrack(navigation)
+
+    return state.status === "resolving" && state.attempt === attempt && owns(state.origin) ? state : undefined
+  }
 
   const dispatchNavigation = (event: SessionUINavigateEvent) => {
     const previous = untrack(navigation)
     const next = transitionSessionUINavigate(previous, event)
 
     if (next.state !== previous) setNavigation(next.state)
-    next.effects.forEach((effect) =>
-      Promise.try(() => runNavigation(effect)).catch((cause: unknown) => console.error("[session.navigate]", cause)),
-    )
+    next.effects.forEach(runNavigation)
   }
 
   function runNavigation(effect: SessionUINavigateEffect) {
     if (effect.type === "child.sync") {
-      const settled = () => dispatchNavigation({ type: "child.synced", attempt: effect.attempt })
-      void Promise.try(() => data.session.sync(effect.targetSessionID)).then(settled, settled)
+      const state = currentAttempt(effect.attempt)
+
+      if (!state || state.origin.route?.type !== "session") return
+      const parentID = state.origin.route.sessionId
+      const sessionID = effect.targetSessionID
+
+      void Promise.try(async () => {
+        const cached = data.session.get(sessionID)
+        const child = cached ?? (await serverSDK.api.session.get({ sessionID }))
+
+        if (!currentAttempt(effect.attempt) || !validChild(child)) return false
+
+        if (!cached) data.session.remember(child)
+        await data.session.sync(sessionID).catch(() => undefined)
+
+        return validChild(data.session.get(sessionID))
+
+        function validChild(info: typeof cached) {
+          return info?.id === sessionID && info.parentID === parentID && info.time.archived === undefined
+        }
+      }).then(
+        (valid) => {
+          if (!currentAttempt(effect.attempt)) return
+          dispatchNavigation({ type: valid ? "child.synced" : "child.rejected", attempt: effect.attempt })
+        },
+        () => {
+          if (currentAttempt(effect.attempt)) dispatchNavigation({ type: "child.rejected", attempt: effect.attempt })
+        },
+      )
 
       return
     }
@@ -131,23 +170,33 @@ export function SessionUIProvider(
       // Resolve it on this server before touching tabs or the current route.
       const controller = new AbortController()
       lookups.set(effect.attempt, controller)
-      void Promise.try(() =>
-        serverSDK.api.session.get({ sessionID: effect.targetSessionID }, { signal: controller.signal }),
-      )
+      const fetch = (sessionID: string) => serverSDK.api.session.get({ sessionID }, { signal: controller.signal })
+      void Promise.try(async () => {
+        const session = await fetch(effect.targetSessionID)
+
+        if (session.id !== effect.targetSessionID || session.time.archived !== undefined) return
+        const root = await rootSession(session, (id) => Promise.resolve(data.session.get(id) ?? fetch(id)))
+
+        return { session, rootID: root.id }
+      })
         .finally(() => lookups.delete(effect.attempt))
         .then(
-          (session) =>
+          (resolved) => {
+            if (!currentAttempt(effect.attempt)) return
             dispatchNavigation(
-              session.time.archived
-                ? { type: "referenced.missing", attempt: effect.attempt }
-                : { type: "referenced.resolved", attempt: effect.attempt, session },
-            ),
-          (cause: unknown) =>
+              resolved
+                ? { type: "referenced.resolved", attempt: effect.attempt, ...resolved }
+                : { type: "referenced.missing", attempt: effect.attempt },
+            )
+          },
+          (cause: unknown) => {
+            if (!currentAttempt(effect.attempt)) return
             dispatchNavigation(
               isSessionNotFoundError(cause, effect.targetSessionID)
                 ? { type: "referenced.missing", attempt: effect.attempt }
                 : { type: "referenced.failed", attempt: effect.attempt, cause },
-            ),
+            )
+          },
         )
 
       return
@@ -161,8 +210,7 @@ export function SessionUIProvider(
     }
 
     if (effect.type === "referenced.open") {
-      data.session.remember(effect.session)
-      tabs.select(tabs.addSessionTab({ server: effect.server, sessionId: effect.session.id }))
+      tabs.selectSessionRoute(effect.server, effect.rootID, effect.session)
 
       return
     }
@@ -177,8 +225,12 @@ export function SessionUIProvider(
   )
   onCleanup(() => dispatchNavigation({ type: "disposed" }))
 
-  const navigateToSession = (sessionID: string) =>
-    dispatchNavigation({ type: "child.requested", origin: untrack(origin), targetSessionID: sessionID })
+  const navigateToSession = (sessionID: string) => {
+    const owner = untrack(origin)
+
+    if (owner.route?.type === "session" && owns(owner))
+      dispatchNavigation({ type: "child.requested", origin: owner, targetSessionID: sessionID })
+  }
 
   const openReferencedSession = (sessionID: string) =>
     dispatchNavigation({ type: "referenced.requested", origin: untrack(origin), targetSessionID: sessionID })

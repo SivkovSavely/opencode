@@ -79,6 +79,37 @@ function fresh(state: ComposerStateTarget, start: NewSessionComposerAdapter["sta
   return { kind: "new-session", state, ready: () => true, controls, working: () => false, submitted() {}, start }
 }
 
+test("F016 unavailable selection blocks client commands without clearing the draft or interrupting", async () => {
+  const state = createMemoryComposerState({ prompt: "/btw question" }).capture()
+  const calls: string[] = []
+  const adapter = active(state, session({ calls, current: () => ({ parentID: "parent" }) }), () => ({
+    ...controls(),
+    agents: { ...controls().agents, current: "" },
+  }))
+
+  adapter.working = () => true
+  adapter.interrupt = async () => void calls.push("interrupt")
+  const submit = submitInput(
+    adapter,
+    {
+      missingSelection: () => void calls.push("missing"),
+      unqueueable() {},
+      failed: () => void calls.push("failed"),
+    },
+    "normal",
+    () => [],
+    [],
+    () => () => void calls.push("command"),
+  )
+
+  await submit.submit(new Event("submit"))
+  expect(calls).toEqual(["missing"])
+  expect(state.current()[0]).toMatchObject({ content: "/btw question" })
+
+  await submit.stop()
+  expect(calls).toEqual(["missing", "interrupt"])
+})
+
 test("F015 Stop during preparation prevents a late successful start from dispatching", async () => {
   const state = createMemoryComposerState({ prompt: "do not dispatch" }).capture()
   const pending = Promise.withResolvers<void>()

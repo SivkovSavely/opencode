@@ -91,6 +91,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
 
   const available = () =>
     server.conn.type !== "plugin" || !server.conn.managed || server.ctx.sdk.connection.status() === "connected"
+  const childSelection = () => adapter.controls().model.selection.child?.()
 
   const files = useFile()
   const links = usePluginHost().links
@@ -458,7 +459,11 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
   const submitView = createMemo(() => composerSubmitView(submission.state()))
 
   const commentSendable = () =>
-    available() && !adapter.controls().model.loading && submitView().canSubmit && !options?.queue?.undoing()
+    available() &&
+    !childSelection()?.unavailable &&
+    !adapter.controls().model.loading &&
+    submitView().canSubmit &&
+    !options?.queue?.undoing()
 
   const controller = createComposerEditor({
     store: prompt.store,
@@ -637,6 +642,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
           return (preview ? ["default", ...preview.variants] : variants()).map((value) => ({ id: value, label: value }))
         },
         current: () =>
+          childSelection()?.variant ??
           adapter.controls().model.preview?.variant ??
           adapter.controls().model.selection.variant.current() ??
           "default",
@@ -690,6 +696,11 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
           const queue = options?.queue
 
           if (queue?.undoing()) return
+          if (childSelection()?.unavailable) {
+            void submission.submit(new Event("submit"), submitOptions)
+
+            return
+          }
 
           // Confirming an edit re-admits the queued prompt instead of sending
           // the composer value as a new prompt. Enter keeps it queued in

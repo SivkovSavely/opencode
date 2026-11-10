@@ -673,7 +673,8 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
               if (!tab) return language.t("home.title")
 
               if (tab.type === "draft") return language.t("session.tab.session")
-              const value = session()
+              // The drawer trigger names the tab, not the descendant shown in its transcript.
+              const value = preparing() ? undefined : global.serverCtx(tab.server)?.data.session.get(tab.sessionId)
 
               return sessionTabTitle(
                 value ? value.title : tabs.info[tabKey(tab)]?.title,

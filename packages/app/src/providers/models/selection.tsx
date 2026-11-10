@@ -31,6 +31,7 @@ import {
 import { cycleModelSpeed } from "./speed"
 import {
   cycleModelVariant,
+  DEFAULT_VARIANT,
   durableVariantSelection,
   getConfiguredAgentVariant,
   INHERIT_VARIANT,
@@ -324,10 +325,16 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const configuredModel = useConfiguredModel()
 
     const id = createMemo(() => params.id || undefined)
+    const durable = () => {
+      const session = id()
+
+      return session ? data.session.get(session) : undefined
+    }
+    const child = createMemo(() => !!durable()?.parentID)
 
     const list = createMemo(() =>
       normalizeAgentList(data.location.agent.list({ directory: sdk().directory }) ?? []).filter(
-        (item) => item.mode !== "subagent" && !item.hidden,
+        (item) => !item.hidden && (child() || item.mode !== "subagent"),
       ),
     )
 
@@ -344,7 +351,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       )
     })
 
-    const agentsVisible = createMemo(() => settings.visibility.customAgents() || hasCustomAgent(list()))
+    const agentsVisible = createMemo(() => child() || settings.visibility.customAgents() || hasCustomAgent(list()))
     const connected = createMemo(() => new Set(providers.connected().map((item) => item.id)))
 
     // The location object is rebuilt whenever its info loads, so key on the folder: reopening the same workspace
@@ -413,10 +420,37 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     const fallback = createMemo(() => firstModel(configuredModel, recentModel, defaultModel))
 
-    const durable = () => {
-      const session = id()
+    const [history, setHistory] = createSignal<{
+      workspace: Workspace
+      sessionID: string
+      agent?: string
+      choice: ModelChoice
+    }>()
+    const childHistory = (kind: "agent-switched" | "model-switched") => {
+      const latest = history()
+      if (!latest || latest.sessionID !== id() || latest.workspace !== workspace()) return
 
-      return session ? data.session.get(session) : undefined
+      // A newer switch supersedes just that part of the last user message's selection.
+      const last = data.session.message
+        .list(latest.sessionID)
+        .findLast((item) => item.type === "user" || item.type === kind)
+      if (last?.type !== kind) return latest
+    }
+    const childAgent = () => scope()?.agent ?? childHistory("agent-switched")?.agent ?? durable()?.agent
+    const childChoice = createMemo<ModelChoice | undefined>(() => {
+      if (!child()) return
+      const explicit = scope()?.choice ?? childHistory("model-switched")?.choice
+
+      if (explicit) return explicit
+      const model = durable()?.model
+
+      if (model)
+        return { providerID: model.providerID, modelID: model.id, variant: durableVariantSelection(model.variant) }
+    })
+    const childVariant = () => {
+      const variant = childChoice()?.variant
+
+      return variant?.type === "named" ? variant : DEFAULT_VARIANT
     }
 
     const edit = (change: SelectionEdit) => {
@@ -436,10 +470,16 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       visible: agentsVisible,
       selected: () => scope()?.agent,
       current() {
+        if (child()) {
+          const name = childAgent()
+
+          return list().find((item) => item.name === name)
+        }
+
         return pickAgent(scope()?.agent ?? durable()?.agent ?? (agentsVisible() ? list()[0]?.name : "build"))
       },
       set(name: string | undefined) {
-        const item = pickAgent(name)
+        const item = child() ? list().find((agent) => agent.name === name) : pickAgent(name)
 
         if (!item) return
 
@@ -449,6 +489,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (previous.agent === item.name) return
           edit({ type: "agent", agent: item.name, previous })
           // Pin both choices while the agent and model acknowledgments arrive separately.
+          if (child()) {
+            const choice = childChoice()
+
+            if (choice) edit({ type: "model", agent: item.name, choice })
+
+            return
+          }
           const selected = current()
 
           if (selected) model.set({ providerID: selected.provider.id, modelID: selected.id })
@@ -473,6 +520,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     // The chosen model, kept even when the catalog no longer offers it.
     const key = createMemo<ModelKey | undefined>(() => {
+      if (child()) {
+        const choice = childChoice()
+
+        return choice && { providerID: choice.providerID, modelID: choice.modelID }
+      }
       if (!configuredModel.ready()) return
 
       // Catalog availability must not replace a user's choice with a default on the next submission.
@@ -487,7 +539,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       if (!item) return
 
-      return models.find(item)
+      return !child() || validModel(item) ? models.find(item) : undefined
     })
 
     const ready = () => workspace().ready()
@@ -496,6 +548,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     // here: a local selection, else the Session's durable model unless the local selection picked another agent.
     const preview = () => {
       if (!ready()) return
+      if (child()) {
+        const model = key()
+
+        return model && { model, selected: childVariant() }
+      }
 
       return selectPreview(scope(), durable())
     }
@@ -518,7 +575,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       )
     }
 
+    const selectedVariant = () => selectVariant(scope(), durable(), agent.current()?.name, validModel)
+
     const snapshot = () => {
+      if (child()) return { agent: childAgent(), choice: childChoice() }
+
       const selected = current()
 
       return {
@@ -536,7 +597,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const choose = (item: ModelKey, variant: VariantSelection) =>
       edit({
         type: "model",
-        agent: agent.current()?.name,
+        agent: child() ? childAgent() : agent.current()?.name,
         choice: { providerID: item.providerID, modelID: item.modelID, variant },
       })
 
@@ -564,29 +625,20 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       }
 
       const targetDirectory = eventDirectory ?? current?.location?.directory
-
-      if (targetDirectory && pathKey(targetDirectory) !== pathKey(directory())) {
-        const opened = acquireWorkspace(serverSDK.scope, targetDirectory, platform)
-        opened.workspace.dispatch({
-          type: "commit.reconciled",
-          sessionID,
-          kind,
-          visible: opened.workspace.visible(sessionID),
-          durable,
-        })
-        opened.release()
-
-        return
-      }
-
-      const target = workspace()
+      const opened =
+        targetDirectory && pathKey(targetDirectory) !== pathKey(directory())
+          ? acquireWorkspace(serverSDK.scope, targetDirectory, platform)
+          : undefined
+      const target = opened?.workspace ?? workspace()
       target.dispatch({
         type: "commit.reconciled",
         sessionID,
         kind,
-        visible: target.visible(sessionID),
+        // A command can acknowledge a child override without admitting any new user history.
+        visible: !current?.parentID && target.visible(sessionID),
         durable,
       })
+      opened?.release()
     }
 
     onCleanup(
@@ -614,10 +666,34 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     }
 
     const model = {
-      ready: Object.assign(() => models.ready() && configuredModel.ready(), { promise: models.ready.promise }),
+      ready: Object.assign(() => models.ready() && (child() ? ready() : configuredModel.ready()), {
+        promise: models.ready.promise,
+      }),
       key,
       preview,
       current,
+      child: createMemo(() => {
+        if (!child()) return
+
+        const selected = childVariant()
+        const item = current()
+        const variant = selected.type === "named" ? selected.value : "default"
+
+        return {
+          variant,
+          unavailable:
+            !ready() ||
+            !agent.current() ||
+            !item ||
+            (variant !== "default" && !Object.hasOwn(item.variants ?? {}, variant)),
+        }
+      }),
+      submissionVariant(): string | undefined {
+        const variant = model.variant.current()
+
+        // A root can keep sending when its selected variant disappears: request Default rather than the stale name.
+        return variant ?? (selectedVariant().type === "named" ? "default" : undefined)
+      },
       /** The current model at its standard speed: the entry that stands for it in a list of models. */
       standard() {
         const item = currentKey()
@@ -665,6 +741,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       },
       trackSessionCommit(sessionID: string, selection: { agent: string; model: ModelKey; variant?: string }) {
         const target = workspace()
+        const session = data.session.get(sessionID)
 
         const next = target.dispatch({
           type: "commit.tracked",
@@ -674,8 +751,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             model: { providerID: selection.model.providerID, modelID: selection.model.modelID },
             variant: normalizeVariant(selection.variant),
           },
-          visible: target.visible(sessionID),
-          durable: data.session.get(sessionID),
+          visible: !session?.parentID && target.visible(sessionID),
+          durable: session,
         })
 
         const attempt = next.status === "disposed" ? 0 : next.attempt
@@ -705,8 +782,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       set(picked: ModelKey | undefined, options?: { recent?: boolean }) {
         batch(() => {
           if (picked && !validModel(picked)) return
-          // A model runs at the speed last used with it.
-          const item = picked && models.speed.remembered(picked)
+          // Root model picks can use the remembered speed. A child pick names the exact model.
+          const item = picked && (child() ? picked : models.speed.remembered(picked))
           const previous = currentKey()
 
           // Another speed of the same model keeps its variant.
@@ -717,15 +794,18 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             previous.providerID === item.providerID
 
           if (!item) {
-            edit({ type: "model", agent: agent.current()?.name, choice: undefined })
+            edit({ type: "model", agent: child() ? childAgent() : agent.current()?.name, choice: undefined })
 
             return
           }
 
-          choose(item, same ? durableVariantSelection(model.variant.current()) : INHERIT_VARIANT)
+          choose(
+            item,
+            same ? durableVariantSelection(model.variant.current()) : child() ? DEFAULT_VARIANT : INHERIT_VARIANT,
+          )
 
           // A session selection owns its variant even when preferences change in another session.
-          if (id() && !same) choose(item, durableVariantSelection(model.variant.current()))
+          if (id() && !child() && !same) choose(item, durableVariantSelection(model.variant.current()))
           models.setVisibility(item, true)
 
           if (!options?.recent) return
@@ -746,7 +826,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
           return resolveModelVariant({
             variants: Object.keys(model?.variants ?? {}),
-            selected: same ? selectVariant(scope(), durable(), agent.current()?.name, validModel) : INHERIT_VARIANT,
+            selected: child() ? (same ? childVariant() : DEFAULT_VARIANT) : same ? selectedVariant() : INHERIT_VARIANT,
             configured: configured(model),
             preferred: model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined,
           })
@@ -763,8 +843,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             const model = current()
 
             if (!model) return
+
             choose({ providerID: model.provider.id, modelID: model.id }, durableVariantSelection(value))
-            models.variant.set({ providerID: model.provider.id, modelID: model.id }, value)
+
+            if (!child()) models.variant.set({ providerID: model.provider.id, modelID: model.id }, value)
           })
         },
         cycle() {
@@ -815,11 +897,34 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           })
           target.release()
         },
-        restore(msg: { sessionID: string; agent: string; model: ModelKey }) {
-          workspace().dispatch({
+        restore(msg: { sessionID: string; agent?: string; model?: ModelKey }) {
+          if (msg.sessionID !== id()) return
+
+          const target = workspace()
+
+          if (child()) {
+            setHistory(
+              msg.model && {
+                workspace: target,
+                sessionID: msg.sessionID,
+                agent: msg.agent,
+                choice: {
+                  providerID: msg.model.providerID,
+                  modelID: msg.model.modelID,
+                  variant: durableVariantSelection(msg.model.variant),
+                },
+              },
+            )
+
+            return
+          }
+
+          if (!msg.agent || !msg.model) return
+
+          target.dispatch({
             type: "session.restored",
             sessionID: msg.sessionID,
-            visible: msg.sessionID === id(),
+            visible: true,
             durable: data.session.get(msg.sessionID),
             agent: msg.agent,
             choice: {
@@ -836,7 +941,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   },
 })
 
-type OptionalSelection = "trackSessionCommit" | "preview" | "standard" | "speed"
+type OptionalSelection = "trackSessionCommit" | "preview" | "standard" | "speed" | "child" | "submissionVariant"
 
 export type ModelSelection = Omit<ReturnType<typeof useLocal>["model"], OptionalSelection> &
   Partial<Pick<ReturnType<typeof useLocal>["model"], OptionalSelection>>

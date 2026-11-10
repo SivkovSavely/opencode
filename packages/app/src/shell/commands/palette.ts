@@ -9,7 +9,8 @@ import { FileContext } from "@/workspaces/files/model"
 import { useGlobal, type ServerCtx } from "@/runtime/server/runtime"
 import { isServerFailed } from "@/runtime/server/health-machine"
 import { useLanguage } from "@/runtime/i18n/language"
-import type { LocalProject } from "@/shell/state/layout"
+import { useCurrentRoute, type LocalProject } from "@/shell/state/layout"
+import { rootSession } from "@/shell/routes/session"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { useTabs } from "@/shell/tabs/tabs"
 import { displayName } from "@opencode/ui/project-avatar"
@@ -123,8 +124,7 @@ export function createCommandPaletteModel() {
   const language = useLanguage()
   const file = useContext(FileContext)
   const dialog = useDialog()
-  const global = useGlobal()
-  const appTabs = useTabs()
+  const openSession = createSessionSearchOpener()
   const links = usePluginHost().links
   const attachment = usePluginAttachment()
   const settings = createSettingsPaletteEntries()
@@ -171,24 +171,22 @@ export function createCommandPaletteModel() {
   const select = (item: CommandPaletteEntry | undefined) => {
     if (!item) return
     preview.select(item)
-    dialog.close()
 
-    if (item.type === "command") {
-      void item.option?.onSelect?.("palette")
+    if (item.type === "session") {
+      if (!item.sessionID || !item.server) return
+      void openSession({
+        server: item.server,
+        sessionID: item.sessionID,
+        directory: item.project?.worktree ?? item.directory,
+      })
 
       return
     }
 
-    if (item.type === "session") {
-      if (!item.sessionID || !item.server) return
-      const sessionID = item.sessionID
-      const server = item.server
-      const directory = item.project?.worktree ?? item.directory
+    dialog.close()
 
-      if (directory) global.serverCtx(server)?.projects.touch(directory)
-      void startTransition(() => {
-        appTabs.select(appTabs.addSessionTab({ server, sessionId: sessionID }))
-      })
+    if (item.type === "command") {
+      void item.option?.onSelect?.("palette")
 
       return
     }
@@ -210,6 +208,66 @@ export function createCommandPaletteModel() {
     highlight: preview.highlight,
     select,
     close: () => dialog.close(),
+  }
+}
+
+export function createSessionSearchOpener() {
+  const global = useGlobal()
+  const tabs = useTabs()
+  const dialog = useDialog()
+  const currentRoute = useCurrentRoute()
+  const servers = useServers()
+  let lookup: AbortController | undefined
+  onCleanup(() => lookup?.abort())
+
+  return async (input: {
+    server: ServerConnection.Key
+    sessionID: string
+    directory?: string
+    destination?: Parameters<typeof tabs.select>[1]
+  }) => {
+    const ctx = global.serverCtx(input.server)
+    const opening = dialog.active
+
+    if (!ctx || !opening || dialog.closing) return
+    const owner = currentRoute()
+    lookup?.abort()
+    const controller = new AbortController()
+    lookup = controller
+
+    const owns = () =>
+      !controller.signal.aborted &&
+      !dialog.closing &&
+      !servers.isHidden(input.server) &&
+      dialog.active?.id === opening.id &&
+      currentRoute() === owner &&
+      global.serverCtx(input.server) === ctx
+
+    // Publishing a destination here can rebind the active composer before navigation.
+    const get = async (id: string) => {
+      const cached = ctx.data.session.get(id)
+
+      const session = cached ?? (await ctx.sdk.api.session.get({ sessionID: id }, { signal: controller.signal }))
+
+      if (!owns() || session.id !== id) throw new Error("Session search owner or identity changed")
+
+      return session
+    }
+
+    const session = await get(input.sessionID).catch(() => undefined)
+
+    if (!session || !owns()) return
+    const root = await rootSession(session, get).catch(() => undefined)
+
+    if (!root || !owns()) return
+
+    void startTransition(() => {
+      if (!owns()) return
+      if (input.directory)
+        ctx.projects.touch(ctx.projects.explicit(session.location.directory) ? session.location.directory : input.directory)
+      tabs.selectSessionRoute(input.server, root.id, session, input.destination)
+      dialog.close(opening.id)
+    })
   }
 }
 
@@ -342,7 +400,7 @@ export function createServerSessionEntries(props: {
     const category = search ? props.category() : props.recentCategory()
 
     return sessions.flatMap((session) => {
-      if (session.time.archived && !(search && (props.includeArchived || parseSessionID(search) === session.id)))
+      if (session.time.archived !== undefined && !(search && (props.includeArchived || parseSessionID(search) === session.id)))
         return []
 
       const project = projectForSession(session, projects)
@@ -399,7 +457,7 @@ export function createServerSessionEntries(props: {
       if (!search)
         return entries(
           known()
-            .filter((session) => !session.time.archived)
+            .filter((session) => session.time.archived === undefined)
             .slice(0, props.recentLimit ?? ENTRY_LIMIT),
           search,
         )
@@ -505,6 +563,6 @@ export function createKnownServerSessions(context: Accessor<ServerCtx | undefine
     if (!server) return []
 
     // Raw records: `apply` adds the send bump after the merge, so a projected time never reaches it as a server time.
-    return server.data.session.known().filter((session) => !session.parentID && !session.time.archived)
+    return server.data.session.known().filter((session) => !session.parentID && session.time.archived === undefined)
   }
 }

@@ -88,13 +88,17 @@ export interface MockServerConfig {
   projectList?:
     | false
     | {
+        // oxlint-disable-next-line anti-slop/no-unknown-returns -- raw response hooks deliberately exercise the native decoding boundary
         list: () => unknown | Promise<unknown>
+        // oxlint-disable-next-line anti-slop/no-unknown-returns -- raw response hooks deliberately exercise the native decoding boundary
         update: (operation: ProjectList.Operation) => unknown | Promise<unknown>
       }
   // Runs on GET /api/location for a named directory before it answers, as the server registers the project of a
   // directory it resolves.
   onLocationGet?: (directory: string) => void
   sessions: MockSession[]
+  // Exact lookups can resolve a child that the current list snapshot has not observed yet.
+  listedSessionIDs?: readonly string[]
   pageMessages: (
     sessionId: string,
     limit: number,
@@ -274,6 +278,7 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
         const url = new URL(request.url)
 
         if (url.origin !== server || url.pathname !== "/api/event") return originalFetch(request)
+
         if (host.__testSseTransports?.[server]) return originalFetch(request)
         state.connections += 1
         const id = state.connections
@@ -613,6 +618,7 @@ function retryableDelivery(cause: unknown) {
 // Every directory this server's configuration names: its own, project and inventory worktrees, and session locations.
 function ownedDirectories(config: MockServerConfig) {
   const worktrees = config.worktrees
+
   const projects = [config.project, ...(config.projects ? resolve(config.projects) : [])].flatMap((item) =>
     Option.toArray(decodeProject(item)),
   )
@@ -726,15 +732,18 @@ function mockHandlers(
 
   let explicitDirectories: string[] = []
   let explicitRevision = 0
+
   const queueMutation = (
     action: "submit" | "update" | "resume" | "flush",
     request: HttpServerRequest.HttpServerRequest,
   ) =>
     Effect.gen(function* () {
       const body = yield* request.json.pipe(Effect.orDie)
+
       const decoded = Schema.decodeUnknownSync(Schema.Struct({ scope: Schema.Struct({ sessionID: Schema.String }) }))(
         body,
       )
+
       const answer = yield* Effect.promise(
         async () =>
           config.queue?.({ action, sessionID: decoded.scope.sessionID, body }) ?? {
@@ -742,6 +751,7 @@ function mockHandlers(
             body: { message: "Queue mutation not configured" },
           },
       )
+
       return HttpServerResponse.jsonUnsafe(answer.body, { status: answer.status })
     })
 
@@ -749,6 +759,7 @@ function mockHandlers(
     list: () => ({ projects: explicitDirectories, revision: explicitRevision }),
     update: (operation: ProjectList.Operation) => {
       const next = applyProjectListOperation(explicitDirectories, operation)
+
       if (JSON.stringify(next) !== JSON.stringify(explicitDirectories)) explicitRevision++
       explicitDirectories = next
 
@@ -761,10 +772,12 @@ function mockHandlers(
       .handleRaw("queueSnapshot", (ctx) =>
         Effect.promise(async () => {
           const sessionID = new URL(ctx.request.url, "http://localhost").searchParams.get("sessionID") ?? ""
+
           const answer = (await config.queue?.({ action: "snapshot", sessionID })) ?? {
             status: 200,
             body: { data: { sessionID, revision: 0, paused: false, blocked: false, items: [] } },
           }
+
           return HttpServerResponse.jsonUnsafe(answer.body, { status: answer.status })
         }),
       )
@@ -779,19 +792,17 @@ function mockHandlers(
         Effect.promise(async () =>
           projectList
             ? HttpServerResponse.jsonUnsafe(await projectList.list())
-            : HttpServerResponse.jsonUnsafe(
-                { _tag: "MockUnsupported", message: "Project list unsupported" },
-                { status: 404 },
-              ),
+            : HttpServerResponse.jsonUnsafe(new MockUnsupported({ message: "Project list unsupported" }), {
+                status: 404,
+              }),
         ),
       )
       .handleRaw("projectListUpdate", (ctx) =>
         Effect.gen(function* () {
           if (!projectList)
-            return HttpServerResponse.jsonUnsafe(
-              { _tag: "MockUnsupported", message: "Project list unsupported" },
-              { status: 404 },
-            )
+            return HttpServerResponse.jsonUnsafe(new MockUnsupported({ message: "Project list unsupported" }), {
+              status: 404,
+            })
 
           const payload = yield* ctx.request.json.pipe(
             Effect.flatMap(Schema.decodeUnknownEffect(Schema.Struct({ operation: ProjectList.Operation }))),
@@ -1467,6 +1478,7 @@ function mockHandlers(
           ),
         sessionList: (ctx) => {
           const sessions = config.sessions
+            .filter((session) => !config.listedSessionIDs || config.listedSessionIDs.includes(session.id))
             .filter(
               (session) =>
                 !ctx.query.directory ||
@@ -1509,8 +1521,10 @@ function mockHandlers(
             data: data.map((session) => currentSession(session, config.directory)),
             cursor: { next: offset + limit < ordered.length ? String(offset + limit) : undefined },
           }
+
           return Effect.promise(async () => {
             await config.beforeSessionsResponse?.({ bookmarked: ctx.query["experimental.bookmarked"] === "true" })
+
             return response
           })
         },
@@ -1555,6 +1569,7 @@ function mockHandlers(
               ? Effect.promise(async () => {
                   const data = currentSession(session, config.directory)
                   await config.beforeSessionResponse?.(ctx.params.sessionID)
+
                   return { data }
                 })
               : Effect.fail(new MockNotFound({ message: "Session not found" }))

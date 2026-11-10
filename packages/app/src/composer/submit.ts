@@ -279,7 +279,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
     if (effect.type === "command.run") {
       input.adapter.beforeSubmit?.()
-      void runClientCommand(input, effect.prompt, effect.run).then(
+      void runClientCommand(input, effect).then(
         () => dispatch({ type: "run.settled", attempt: effect.attempt, sent: true }),
         (error) => {
           input.notify.failed("command", error)
@@ -539,7 +539,7 @@ function snapshot(
     delivery,
     first: queueFirst,
     selection: currentSelection(input),
-    loading: input.adapter.controls().model.loading,
+    loading: input.adapter.controls().model.loading && !input.adapter.controls().model.selection.child?.(),
     retry: target.retry.current(),
     id: SessionMessage.ID.create(),
     commands: input.commands(),
@@ -626,19 +626,16 @@ async function runQueue(
   return true
 }
 
-async function runClientCommand(input: ComposerSubmitInput, prompt: Prompt, run: () => void | Promise<void>) {
+async function runClientCommand(
+  input: ComposerSubmitInput,
+  effect: Extract<ComposerSubmitEffect, { type: "command.run" }>,
+) {
   // Client commands such as /btw answer with the session's model, so apply the composer's selection first,
   // following the same steer rule as server commands.
-  const selection = currentSelection(input)
-
-  if (input.adapter.kind === "active-session" && selection && (input.delivery?.(false) ?? "steer") === "steer")
-    await applySelection(
-      input.adapter.session(),
-      selection,
-      input.adapter.controls().model.selection.trackSessionCommit,
-    )
-  clearClientCommand(input, prompt)
-  await run()
+  if (effect.session && (input.delivery?.(false) ?? "steer") === "steer")
+    await applySelection(effect.session, effect.selection, input.adapter.controls().model.selection.trackSessionCommit)
+  clearClientCommand(input, effect.prompt)
+  await effect.run()
 }
 
 async function startSession(
@@ -852,6 +849,10 @@ function handoffMessage(
 
 function currentSelection(input: ComposerSubmitInput): ComposerSelection | undefined {
   const controls = input.adapter.controls()
+  const child = controls.model.selection.child?.()
+
+  if (child?.unavailable) return
+
   const model = controls.model.selection.current()
   const agent = controls.agents.current
 
@@ -860,7 +861,8 @@ function currentSelection(input: ComposerSubmitInput): ComposerSelection | undef
   return {
     agent,
     model: { modelID: model.id, providerID: model.provider.id },
-    variant: controls.model.selection.variant.current(),
+    variant:
+      child?.variant ?? controls.model.selection.submissionVariant?.() ?? controls.model.selection.variant.current(),
   }
 }
 

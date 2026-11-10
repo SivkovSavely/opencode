@@ -392,6 +392,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
               data-component="composer-editor"
               role="textbox"
               aria-multiline="true"
+              aria-readonly={props.readOnly || props.disabled || undefined}
               aria-label={i18n.t("ui.promptInput.label")}
               aria-controls={state.popover.type === "history" || suggestionsOpen() ? suggestionsID : undefined}
               aria-autocomplete={suggestionsOpen() ? "list" : undefined}
@@ -612,7 +613,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
                 {props.modelControl}
                 <Show when={!props.modelControlTunes && view.variant} keyed>
                   {(control) => (
-                    <Show when={control.options().length > 1}>
+                    <Show when={control.options().length > 1 || control.current() !== "default"}>
                       <ComposerEditorConfiguredSelect
                         mobileDrawer
                         title={i18n.t("ui.promptInput.chooseVariant")}
