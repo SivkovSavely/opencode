@@ -1353,6 +1353,14 @@ describe("V1Migration database workflow", () => {
     `)
     source.run("ALTER TABLE session ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0")
     source.run("UPDATE session SET bookmarked = 1, time_archived = 4 WHERE id = 'ses_next'")
+    source.query("UPDATE session SET metadata = ? WHERE id = 'ses_next'").run(
+      JSON.stringify({
+        keep: true,
+        "opencode.mcp.activated.v1": ["unverified"],
+        "opencode.mcp.activated": ["legacy"],
+        "opencode.mcp.identities.v1": { unverified: "forged" },
+      }),
+    )
     source.run("UPDATE session SET bookmarked = 1 WHERE id = 'ses_existing'")
     source.run(`CREATE TABLE runtime_execution (id text PRIMARY KEY, session_id text NOT NULL, state text NOT NULL,
       desired_active integer, fence integer, recovery_attempts integer, recovery_preparation_attempts integer,
@@ -1461,10 +1469,11 @@ describe("V1Migration database workflow", () => {
         expect(yield* V1Migration.status()).toEqual({
           status: "completed",
         })
-        expect(yield* db.get(sql`SELECT title, agent, model FROM session_v2 WHERE id = 'ses_next'`)).toEqual({
+        expect(yield* db.get(sql`SELECT title, agent, model, metadata FROM session_v2 WHERE id = 'ses_next'`)).toEqual({
           title: "Imported",
           agent: "build",
           model: '{"id":"model","providerID":"provider"}',
+          metadata: '{"keep":true}',
         })
         expect(
           yield* db
@@ -1713,7 +1722,7 @@ describe("V1Migration database workflow", () => {
     )
   })
 
-  test("prefers retained durable history containing apostrophes and checkpoints completion", async () => {
+  test("prefers retained durable history, withholds unverified MCP grants and checkpoints completion", async () => {
     await database(
       Effect.gen(function* () {
         const { db } = yield* Database.Service
@@ -1726,7 +1735,7 @@ describe("V1Migration database workflow", () => {
           time_compacting, time_archived
         ) VALUES (
           'ses_test', 'global', 'test', '/tmp/test', 'Test', '1', 99, 99, 99, 99, 99, 99, '{}', 'preserved',
-          '{"id":"selected","providerID":"selected-provider","variant":"selected-variant"}', '{"keep":true}',
+          '{"id":"selected","providerID":"selected-provider","variant":"selected-variant"}', '{"keep":true,"opencode.mcp.activated.v1":["docs"],"opencode.mcp.activated":["legacy"],"opencode.mcp.identities.v1":{"docs":"unverified"}}',
           1, 2, 3, 4
         )`)
         const source = user("msg_000000000040aaaaaaaaaaaaaa")

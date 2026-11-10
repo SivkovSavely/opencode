@@ -13,6 +13,8 @@ import { Permission } from "../permission.js"
 import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
 import { ReadToolFileSystem } from "./read-filesystem.js"
+import type { Session } from "@opencode/schema/session"
+import { isDeepStrictEqual } from "node:util"
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 
@@ -25,6 +27,8 @@ export const name = (server: string, tool: string) => `${namespace(server)}_${to
 export interface Interface {
   /** Wait for the initial MCP tool registration to settle. */
   readonly flush: Effect.Effect<void>
+  /** Request-local exclusions, resolved by raw identity before converting to public aliases. */
+  readonly visibility: (sessionID: Session.ID) => Effect.Effect<Readonly<Record<string, false>>>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpTool") {}
@@ -38,6 +42,7 @@ export const layer = Layer.effect(
     const permission = yield* Permission.Service
     const toolOutput = yield* ToolOutput.Service
     const lock = Semaphore.makeUnsafe(1)
+    const executors = new WeakSet<object>()
     let discovered: Mcp.Tool[] = []
 
     // Register once after initial discovery; only subsequent updates need a debounced reload.
@@ -46,8 +51,15 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           discovered = yield* mcp.tools()
           yield* tools.transform((editor) => {
+            const counts = new Map<string, number>()
             for (const tool of discovered) {
-              editor.add({
+              const id = name(tool.server, tool.name)
+              counts.set(id, (counts.get(id) ?? 0) + 1)
+            }
+            for (const tool of discovered) {
+              // Withhold every ambiguous public name, including collisions with a hidden raw server.
+              if (counts.get(name(tool.server, tool.name)) !== 1) continue
+              const registration: Parameters<Tool.Editor["add"]>[0] = {
                 name: tool.name,
                 options: { namespace: namespace(tool.server), codemode: tool.codemode !== false },
                 description: tool.description ?? "",
@@ -114,7 +126,9 @@ export const layer = Layer.effect(
                       return new ToolFailure({ message: `Unable to execute ${name(tool.server, tool.name)}`, error })
                     }),
                   ),
-              })
+              }
+              executors.add(registration.execute)
+              editor.add(registration)
             }
           })
         }),
@@ -122,7 +136,9 @@ export const layer = Layer.effect(
       .pipe(Effect.forkScoped)
     const reconcile = lock.withPermit(
       Effect.gen(function* () {
-        discovered = yield* mcp.tools()
+        const current = yield* mcp.tools()
+        if (isDeepStrictEqual(discovered, current)) return
+        discovered = current
         yield* tools.reload()
       }),
     )
@@ -140,7 +156,26 @@ export const layer = Layer.effect(
       Stream.runForEach(() => reconcile),
       Effect.forkScoped({ startImmediately: true }),
     )
-    return Service.of({ flush: Effect.asVoid(Fiber.await(initial)) })
+    const flush = Effect.asVoid(Fiber.await(initial))
+    return Service.of({
+      flush,
+      visibility: Effect.fn("McpTool.visibility")(function* (sessionID) {
+        yield* flush
+        yield* reconcile
+        const visible = new Set((yield* mcp.tools(sessionID)).map((tool) => `${tool.server}\0${tool.name}`))
+        const hidden = discovered.filter((tool) => !visible.has(`${tool.server}\0${tool.name}`))
+        if (hidden.length === 0) return {}
+        // Native updates copy descriptors but retain executors; later add/execute overrides own their own visibility.
+        const owned = new Set(
+          (yield* tools.list()).filter((tool) => executors.has(tool.execute)).map((tool) => tool.id),
+        )
+        return Object.fromEntries(
+          hidden.flatMap((tool) =>
+            owned.has(name(tool.server, tool.name)) ? [[name(tool.server, tool.name), false as const]] : [],
+          ),
+        )
+      }),
+    })
   }),
 )
 

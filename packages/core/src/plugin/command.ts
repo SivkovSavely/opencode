@@ -78,6 +78,7 @@ export const Plugin = define({
               const result = yield* mcp.prompt({
                 server: prompt.server,
                 name: prompt.name,
+                sessionID: input.sessionID,
                 args: Object.fromEntries(
                   (prompt.arguments ?? []).map((argument, index) => [argument.name, args[index] ?? ""]),
                 ),
@@ -99,6 +100,7 @@ export const Plugin = define({
               const result = yield* mcp.prompt({
                 server: prompt.server,
                 name: prompt.name,
+                sessionID: input.sessionID,
                 args: Object.fromEntries(
                   (prompt.arguments ?? []).map((argument, index) => [argument.name, args[index] ?? ""]),
                 ),

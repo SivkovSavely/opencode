@@ -32,6 +32,7 @@ import { McpStdio } from "@opencode/core/mcp/stdio"
 import { Permission } from "@opencode/core/permission"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionStore } from "@opencode/core/session/store"
 import { State } from "@opencode/core/state"
 import { McpTool } from "@opencode/core/tool/mcp"
 import { McpResourceTools } from "@opencode/core/tool/plugin/mcp-resource"
@@ -384,6 +385,7 @@ function resourceMcpLayer(
           },
         }),
         Layer.mock(Credential.Service, {}),
+        Layer.mock(SessionStore.Service, { get: () => Effect.succeed(undefined) }),
         overrides?.environment ?? hostEnvironmentLayer,
       ),
     ),
@@ -2096,6 +2098,7 @@ const shutdownIt = testEffect(
       Form.node,
       Environment.node,
       Location.node,
+      SessionStore.node,
     ]),
     [
       Location.node.replace(

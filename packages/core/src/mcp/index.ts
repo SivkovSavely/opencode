@@ -19,6 +19,9 @@ import { Location } from "../location.js"
 import { waitForAbort } from "@opencode/util/process"
 import { State } from "../state.js"
 import type { McpClient } from "./client.js"
+import { SessionStore } from "../session/store.js"
+import { McpActivation } from "../session/mcp-activation.js"
+import { Permission } from "../permission.js"
 
 export const ServerName = Schema.String.pipe(Schema.brand("MCP.ServerName"))
 export type ServerName = typeof ServerName.Type
@@ -62,6 +65,33 @@ export class ToolCallError extends Schema.TaggedError<ToolCallError>()("MCP.Tool
   tool: Schema.String,
   message: Schema.String,
 }) {}
+
+export class ConfigurationChangedError extends Schema.TaggedError<ConfigurationChangedError>()(
+  "MCP.ConfigurationChangedError",
+  {
+    server: ServerName,
+  },
+) {
+  override get message() {
+    return `MCP server "${this.server}" changed configuration. Request activation again.`
+  }
+}
+
+// Relative commands/cwd and workspace execution belong to the approved Location; presentation does not.
+const identity = (config: Mcp.ServerConfig, location: Location.Ref) => {
+  const { disabled, codemode, timeout, experimental, ...authority } = config
+  return createHash("sha256")
+    .update(
+      JSON.stringify(
+        { authority, location: { directory: location.directory, workspaceID: location.workspaceID } },
+        (_, value: unknown) =>
+          value && typeof value === "object" && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value).toSorted(([a], [b]) => a.localeCompare(b)))
+            : value,
+      ),
+    )
+    .digest("hex")
+}
 
 const unavailable = (server: ServerName, status: Status) => {
   switch (status.status) {
@@ -124,7 +154,15 @@ export type Editor = {
 const cloneConfig = (config: Mcp.ServerConfig) => structuredClone(config) as Types.DeepMutable<Mcp.ServerConfig>
 
 export interface Interface extends State.Transformable<Editor> {
-  readonly servers: () => Effect.Effect<ServerInfo[]>
+  readonly catalogue: (permissions: Permission.Ruleset) => Effect.Effect<Array<{ name: string; description: string }>>
+  readonly configuration: (
+    server: ServerName | string,
+  ) => Effect.Effect<{ identity: string; disabled: boolean }, NotFoundError>
+  readonly ensureConnected: (
+    server: ServerName | string,
+    expectedIdentity?: string,
+  ) => Effect.Effect<{ status: Status; identity: string }, NotFoundError | ConfigurationChangedError>
+  readonly servers: (sessionID?: Session.ID) => Effect.Effect<ServerInfo[]>
   readonly add: (server: ServerName | string, config: Mcp.ServerConfig) => Effect.Effect<void>
   readonly connect: (server: ServerName | string) => Effect.Effect<void, NotFoundError>
   readonly disconnect: (server: ServerName | string) => Effect.Effect<void, NotFoundError>
@@ -135,25 +173,30 @@ export interface Interface extends State.Transformable<Editor> {
    * name until it closes, then the most recent remaining connection takes over.
    */
   readonly attach: (name: string, transport: Transport) => Effect.Effect<void, McpClient.ConnectError, Scope.Scope>
-  readonly tools: () => Effect.Effect<Tool[]>
+  readonly tools: (sessionID?: Session.ID) => Effect.Effect<Tool[]>
   readonly callTool: (input: {
     readonly server: ServerName | string
     readonly name: string
     readonly args?: Record<string, unknown>
     readonly sessionID?: Session.ID
   }) => Effect.Effect<ToolResult, NotFoundError | ToolCallError>
-  readonly instructions: () => Effect.Effect<ServerInstructions[]>
-  readonly prompts: () => Effect.Effect<Prompt[]>
+  readonly instructions: (sessionID?: Session.ID) => Effect.Effect<ServerInstructions[]>
+  readonly prompts: (sessionID?: Session.ID) => Effect.Effect<Prompt[]>
   readonly prompt: (input: {
     readonly server: ServerName | string
     readonly name: string
     readonly args?: Record<string, string>
+    readonly sessionID?: Session.ID
   }) => Effect.Effect<PromptResult | undefined, NotFoundError>
-  readonly resourceCatalog: () => Effect.Effect<ResourceCatalog>
-  readonly resources: (input: { readonly server: ServerName | string }) => Effect.Effect<ResourceCatalog, Error>
+  readonly resourceCatalog: (sessionID?: Session.ID) => Effect.Effect<ResourceCatalog>
+  readonly resources: (input: {
+    readonly server: ServerName | string
+    readonly sessionID?: Session.ID
+  }) => Effect.Effect<ResourceCatalog, Error>
   readonly readResource: (input: {
     readonly server: ServerName | string
     readonly uri: string
+    readonly sessionID?: Session.ID
   }) => Effect.Effect<ResourceContent | undefined, Error>
 }
 
@@ -179,6 +222,7 @@ export const layer = (options?: Options) =>
       const forms = yield* Form.Service
       const integration = yield* Integration.Service
       const credentials = yield* Credential.Service
+      const sessions = yield* SessionStore.Service
       const root = yield* Effect.scope
       const fork = yield* FiberSet.makeRuntime<never, void, never>()
       // Server scopes close in parallel on shutdown, so one slow server's stop grace does not delay
@@ -192,6 +236,22 @@ export const layer = (options?: Options) =>
 
       const entries = new Map<ServerName, ServerEntry>()
       const attached = new Map<ServerName, AttachedEntry[]>()
+      const visible = Effect.fnUntraced(function* (sessionID?: Session.ID) {
+        const session = sessionID ? yield* sessions.get(sessionID) : undefined
+        const grants = new Set(McpActivation.names(session?.metadata))
+        const identities = McpActivation.identities(session?.metadata)
+        const sameLocation =
+          session?.location.directory === location.directory && session?.location.workspaceID === location.workspaceID
+        return new Set(
+          Array.from(entries).flatMap(([name, entry]) =>
+            sessionID === undefined ||
+            !entry.config.disabled ||
+            (sameLocation && grants.has(name) && identities[name] === identity(entry.config, location))
+              ? [name]
+              : [],
+          ),
+        )
+      })
       // Serializes lifecycle operations per server. Anything taking this lock from a connection
       // callback must stay forked: lifecycle operations close scopes while holding it, firing onClose.
       const locks = KeyedMutex.makeUnsafe<ServerName>()
@@ -761,8 +821,46 @@ export const layer = (options?: Options) =>
       return Service.of({
         transform: state.transform,
         reload: state.reload,
-        servers: Effect.fn("MCP.servers")(function* () {
+        catalogue: Effect.fn("MCP.catalogue")(function* (permissions) {
+          return Array.from(state.get().servers)
+            .flatMap(([name, config]) =>
+              name.length === 0 ||
+              !config.disabled ||
+              Permission.evaluate("mcp_enable", name, permissions).effect === "deny"
+                ? []
+                : [
+                    {
+                      name,
+                      description: (
+                        config.experimental?.description?.replace(/\s+/g, " ").trim() ||
+                        "Configured MCP server. Activate to discover its capabilities."
+                      ).slice(0, 200),
+                    },
+                  ],
+            )
+            .toSorted((a, b) => a.name.localeCompare(b.name))
+        }),
+        configuration: Effect.fn("MCP.configuration")(function* (server) {
+          const target = yield* requireServer(ServerName.make(server))
+          return { identity: identity(target.entry.config, location), disabled: target.entry.config.disabled === true }
+        }),
+        ensureConnected: Effect.fn("MCP.ensureConnected")(function* (server, expectedIdentity) {
+          const name = ServerName.make(server)
+          return yield* Effect.gen(function* () {
+            const target = yield* requireServer(name)
+            if (expectedIdentity !== undefined && identity(target.entry.config, location) !== expectedIdentity)
+              return yield* new ConfigurationChangedError({ server: name })
+            if (!target.entry.client || target.entry.status.status !== "connected") {
+              yield* stopServer(name, target.entry)
+              yield* startServer(name, target.entry)
+            }
+            return { status: target.entry.status, identity: identity(target.entry.config, location) }
+          }).pipe(locks.withLock(name))
+        }),
+        servers: Effect.fn("MCP.servers")(function* (sessionID) {
+          const allowed = yield* visible(sessionID)
           return Array.from(entries)
+            .filter(([name]) => allowed.has(name))
             .toSorted(([a], [b]) => a.localeCompare(b))
             .map(
               ([name, entry]): ServerInfo => ({
@@ -805,19 +903,26 @@ export const layer = (options?: Options) =>
           yield* attach(ServerName.make(client), transport)
         }),
         // Reads report what is connected now; servers still starting contribute once they publish a change.
-        tools: Effect.fn("MCP.tools")(function* () {
+        tools: Effect.fn("MCP.tools")(function* (sessionID) {
+          const allowed = yield* visible(sessionID)
           const clients = Array.from(attached.values()).flatMap((stack) => stack.at(-1)?.tools ?? [])
           // Match callTool: an attached client's tool shadows a configured server's tool of the same name.
           const shadowed = new Set(clients.map((tool) => `${tool.server}\0${tool.name}`))
           return [
             ...Array.from(entries.values())
               .flatMap((entry) => entry.tools ?? [])
-              .filter((tool) => !shadowed.has(`${tool.server}\0${tool.name}`)),
-            ...clients,
+              .filter((tool) => allowed.has(tool.server) && !shadowed.has(`${tool.server}\0${tool.name}`)),
+            ...clients.filter((tool) => !entries.has(tool.server) || allowed.has(tool.server)),
           ].toSorted((a, b) => a.server.localeCompare(b.server) || a.name.localeCompare(b.name))
         }),
         callTool: Effect.fn("MCP.callTool")(function* (input) {
           const server = ServerName.make(input.server)
+          if (entries.has(server) && !(yield* visible(input.sessionID)).has(server))
+            return yield* new ToolCallError({
+              server,
+              tool: input.name,
+              message: `MCP server "${server}" is not activated for this Session. Use mcp_enable.`,
+            })
           // An attached client owns the tools it lists, even when a configured server shares its name, and
           // owns its name outright when no configured server has it.
           const client = attached.get(server)?.at(-1)
@@ -858,22 +963,26 @@ export const layer = (options?: Options) =>
           )
           return { ...result, server: target.name, tool: input.name }
         }),
-        instructions: Effect.fn("MCP.instructions")(function* () {
+        instructions: Effect.fn("MCP.instructions")(function* (sessionID) {
+          const allowed = yield* visible(sessionID)
           return Array.from(entries)
             .flatMap(([server, entry]) => {
               const instructions = entry.client?.instructions
-              if (!instructions) return []
+              if (!instructions || !allowed.has(server)) return []
               return [{ server, instructions }]
             })
             .toSorted((a, b) => a.server.localeCompare(b.server))
         }),
-        prompts: Effect.fn("MCP.prompts")(function* () {
+        prompts: Effect.fn("MCP.prompts")(function* (sessionID) {
+          const allowed = yield* visible(sessionID)
           return Array.from(entries.values())
             .flatMap((entry) => entry.prompts ?? [])
+            .filter((prompt) => allowed.has(prompt.server))
             .toSorted((a, b) => a.server.localeCompare(b.server) || a.name.localeCompare(b.name))
         }),
         prompt: Effect.fn("MCP.prompt")(function* (input) {
           const target = yield* requireServer(ServerName.make(input.server))
+          if (!(yield* visible(input.sessionID)).has(target.name)) return undefined
           yield* target.entry.startup.await
           if (!target.entry.client) return undefined
           const result = yield* recovering(target.name, target.entry, target.entry.client, (connection) =>
@@ -882,10 +991,11 @@ export const layer = (options?: Options) =>
           if (!result) return undefined
           return { ...result, server: target.name, name: input.name }
         }),
-        resourceCatalog: Effect.fn("MCP.resourceCatalog")(function* () {
+        resourceCatalog: Effect.fn("MCP.resourceCatalog")(function* (sessionID) {
+          const allowed = yield* visible(sessionID)
           const empty = ResourceCatalog.make({ resources: [], templates: [] })
           const catalogs = yield* Effect.forEach(
-            Array.from(entries),
+            Array.from(entries).filter(([name]) => allowed.has(name)),
             ([name, entry]) =>
               entry.client
                 ? loadCatalog(name, entry, entry.client).pipe(Effect.orElseSucceed(() => empty))
@@ -896,12 +1006,15 @@ export const layer = (options?: Options) =>
         }),
         resources: Effect.fn("MCP.resources")(function* (input) {
           const target = yield* requireServer(ServerName.make(input.server))
+          if (!(yield* visible(input.sessionID)).has(target.name))
+            return ResourceCatalog.make({ resources: [], templates: [] })
           yield* target.entry.startup.await
           if (!target.entry.client) return ResourceCatalog.make({ resources: [], templates: [] })
           return mergeCatalogs([yield* loadCatalog(target.name, target.entry, target.entry.client)])
         }),
         readResource: Effect.fn("MCP.readResource")(function* (input) {
           const target = yield* requireServer(ServerName.make(input.server))
+          if (!(yield* visible(input.sessionID)).has(target.name)) return undefined
           yield* target.entry.startup.await
           if (!target.entry.client) return undefined
           const result = yield* recovering(target.name, target.entry, target.entry.client, (connection) =>
@@ -944,7 +1057,7 @@ export function configured(options?: Options) {
   return makeLocationNode({
     service: Service,
     layer: layer(options),
-    deps: [Location.node, Environment.node, Bus.node, Form.node, Integration.node, Credential.node],
+    deps: [Location.node, Environment.node, Bus.node, Form.node, Integration.node, Credential.node, SessionStore.node],
   })
 }
 

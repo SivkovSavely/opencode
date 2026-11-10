@@ -4444,6 +4444,15 @@
           "disabled": {
             "type": "boolean"
           },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
           "codemode": {
             "type": "boolean"
           },
@@ -4546,6 +4555,15 @@
           },
           "disabled": {
             "type": "boolean"
+          },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
           },
           "codemode": {
             "type": "boolean"

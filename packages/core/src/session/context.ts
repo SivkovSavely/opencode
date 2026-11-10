@@ -30,6 +30,7 @@ import { SessionQueuePrepared } from "./queue-prepared.js"
 import { SessionQueueEntryTable, SessionQueueMessageTable } from "./queue.sql.js"
 import { SessionMessageTable } from "./sql.js"
 import { SessionQueueFormat } from "./queue-format.js"
+import { Mcp } from "../mcp/index.js"
 
 export interface Selection {
   readonly intent?: SessionQueue.Selection
@@ -93,6 +94,7 @@ const layer = Layer.effect(
     const location = yield* Location.Service
     const mcpInstructions = yield* McpInstructions.Service
     const mcpTools = yield* McpTool.Service
+    const mcp = yield* Mcp.Service
     const models = yield* SessionRunnerModel.Service
     const request = yield* SessionModelRequest.Service
     const referenceInstructions = yield* ReferenceInstructions.Service
@@ -171,14 +173,16 @@ const layer = Layer.effect(
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const permissions = Permission.merge(agent.info.permissions, session.permissions ?? [])
+      const visibility = yield* mcpTools.visibility(sessionID)
       const loaded = yield* Effect.all(
         {
-          tools: registry.snapshot(permissions, intent?.tools),
+          tools: registry.snapshot(permissions, { ...intent?.tools, ...visibility }),
           builtins: builtins.load(),
           discovery: discovery.load(),
           skills: skillInstructions.load(permissions),
           references: referenceInstructions.load(),
-          mcp: mcpInstructions.load(permissions),
+          mcp: mcpInstructions.load(permissions, sessionID),
+          lazyMcp: mcp.catalogue(permissions),
           entries: entries.load(sessionID),
         },
         { concurrency: "unbounded" },
@@ -193,6 +197,25 @@ const layer = Layer.effect(
         instructions: Instructions.combine([
           CodeModeInstructions.make(loaded.tools.codeModeCatalog),
           loaded.mcp,
+          Instructions.make({
+            key: Instructions.Key.make("core/experimental-mcp-catalogue"),
+            codec: Schema.String,
+            read: Effect.succeed(
+              loaded.lazyMcp.length === 0
+                ? Instructions.removed
+                : [
+                    "<experimental_mcp_catalogue>",
+                    "Configured disabled MCP servers. Use mcp_enable with the exact name to request activation for this Session; capabilities become available on the next step.",
+                    ...loaded.lazyMcp.map((server) => JSON.stringify(server)),
+                    "</experimental_mcp_catalogue>",
+                  ].join("\n"),
+            ),
+            render: {
+              initial: (value) => value,
+              changed: (_, value) => value,
+              removed: () => "The lazy MCP activation catalogue is no longer available.",
+            },
+          }),
           loaded.references,
           loaded.skills,
           loaded.discovery,
@@ -254,6 +277,7 @@ export const node = makeLocationNode({
     Location.node,
     McpInstructions.node,
     McpTool.node,
+    Mcp.node,
     ReferenceInstructions.node,
     SessionRunnerModel.node,
     SessionModelRequest.node,

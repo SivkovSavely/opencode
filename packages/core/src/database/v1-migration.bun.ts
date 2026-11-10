@@ -762,7 +762,8 @@ export function run(
                   )
                   SELECT
                     id, ${owner?.project.id ?? projectID}, workspace_id, parent_id, slug, ${directory}, ${owner?.path ?? nextID.path}, title, version, share_url,
-                    summary_additions, summary_deletions, summary_files, summary_diffs, metadata, cost,
+                    summary_additions, summary_deletions, summary_files, summary_diffs,
+                    json_remove(metadata, '$."opencode.mcp.activated.v1"', '$."opencode.mcp.activated"', '$."opencode.mcp.identities.v1"'), cost,
                     tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
                     revert, NULL, agent, model, time_created, time_updated, time_compacting, time_archived, ${bookmarkColumn ? sql`bookmarked` : sql`0`}
                   FROM session
@@ -1039,7 +1040,7 @@ function importNextDatabase(
                   ${session.fork_session_id}, ${session.fork_boundary}, ${session.slug}, ${session.directory},
                   ${session.path}, ${session.title}, ${session.version}, ${session.share_url},
                   ${session.summary_additions}, ${session.summary_deletions}, ${session.summary_files},
-                  ${session.summary_diffs}, ${session.metadata}, ${session.cost}, ${session.tokens_input},
+                  ${session.summary_diffs}, json_remove(${session.metadata}, '$."opencode.mcp.activated.v1"', '$."opencode.mcp.activated"', '$."opencode.mcp.identities.v1"'), ${session.cost}, ${session.tokens_input},
                   ${session.tokens_output}, ${session.tokens_reasoning}, ${session.tokens_cache_read},
                   ${session.tokens_cache_write}, ${session.revert}, ${session.permission}, ${session.agent},
                   ${session.model}, ${session.time_created}, ${session.time_updated}, ${session.time_compacting},

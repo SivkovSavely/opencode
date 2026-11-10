@@ -1,5 +1,7 @@
 export * as SessionProjector from "./projector.js"
 
+import { McpActivation } from "./mcp-activation.js"
+
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm"
 import { SessionQueueEntryTable } from "./queue.sql.js"
 import { DateTime, Effect, Layer, Schema, Stream } from "effect"
@@ -166,7 +168,7 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
       title: forkTitle(parent.title ?? undefined),
       agent: parent.agent,
       model: parent.model,
-      metadata: parent.metadata,
+      metadata: McpActivation.strip(parent.metadata),
       permission: parent.permission,
       version: parent.version,
       cost: 0,
@@ -210,7 +212,10 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
       .orderBy(asc(SessionMessageTable.seq))
       .limit(ForkBatchSize)
       .all()
-      .pipe(Effect.orDie, Effect.flatMap((rows) => SessionHistory.withParts(db, rows)))
+      .pipe(
+        Effect.orDie,
+        Effect.flatMap((rows) => SessionHistory.withParts(db, rows)),
+      )
     if (rows.length === 0) break
 
     const values = yield* Effect.forEach(rows, (row) =>
@@ -554,7 +559,7 @@ const layer = Layer.effectDiscard(
             title: event.data.title,
             agent: event.data.agent,
             model: event.data.model,
-            metadata: event.data.metadata,
+            metadata: McpActivation.strip(event.data.metadata),
             permission: event.data.permissions,
             version: event.data.version,
             time_created: event.created,
@@ -690,12 +695,49 @@ const layer = Layer.effectDiscard(
         .pipe(Effect.orDie),
     )
     yield* bus.project(SessionEvent.MetadataUpdated, (event) =>
-      db
-        .update(SessionTable)
-        .set({ metadata: event.data.metadata, time_updated: event.created })
-        .where(eq(SessionTable.id, event.data.sessionID))
-        .run()
-        .pipe(Effect.orDie),
+      Effect.gen(function* () {
+        const current = yield* db
+          .select({ metadata: SessionTable.metadata })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        yield* db
+          .update(SessionTable)
+          .set({ metadata: McpActivation.retain(event.data.metadata, current?.metadata), time_updated: event.created })
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .run()
+          .pipe(Effect.orDie)
+      }),
+    )
+    yield* bus.project(SessionEvent.McpActivated, (event) =>
+      Effect.gen(function* () {
+        const current = yield* db
+          .select({ metadata: SessionTable.metadata })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        if (!current) return yield* Effect.die(new Error(`Session not found: ${event.data.sessionID}`))
+        yield* db
+          .update(SessionTable)
+          .set({
+            metadata: {
+              ...McpActivation.strip(current.metadata),
+              [McpActivation.key]: [
+                ...new Set([...McpActivation.names(current.metadata ?? undefined), event.data.server]),
+              ],
+              [McpActivation.identityKey]: {
+                ...McpActivation.identities(current.metadata ?? undefined),
+                [event.data.server]: event.data.identity,
+              },
+            },
+            time_updated: event.created,
+          })
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .run()
+          .pipe(Effect.orDie)
+      }),
     )
     yield* bus.project(SessionEvent.Permissions, (event) =>
       db

@@ -2,7 +2,7 @@
 
 ## Current continuation - all remaining features, 2026-11-10
 
-The owner restarted and explicitly requested **"Please continue working till the end."**, then reiterated **"Continue uninterrupted work."** The historical F009/F021 stop boundaries were fulfilled session handoffs, not feature retirement. All remaining independent feature work continues. F010/B21 is committed as `1a52a8ed464e95d85255fbc357f012ad3d1695cd`, `feat(core): add cooperative runtime lifecycle controls`, with `Behavior-Spec: F010`; its three-review budget is closed. F011/B22 is committed as `c04d8313f86b4371061c11387764174ddf39100e`, `feat(core): retain quota retries and execution-owned deadlines`, with `Behavior-Spec: F011`, after its compaction correction, clean independent PASS2 and parent integration; that two-pass review cycle is closed. F012/B23 is verified for the supported required baseline after clean independent PASS1 and parent integration. Its review cycle is closed after one pass; the authorized local commit is prepared. F013 and all remaining available features follow without a checkpoint-only stop. F009 is committed as `56c8bb36cfdb6e6f296a42056781fd2712779981`; its verified persistent handoff is `/home/savochek/.local/state/opencode-migration/handoffs/f009-20261109T090513Z.Exrb8TAf/README.md`.
+The owner restarted and explicitly requested **"Please continue working till the end."**, then reiterated **"Continue uninterrupted work."** The historical F009/F021 stop boundaries were fulfilled session handoffs, not feature retirement. All remaining independent feature work continues. F010/B21 is committed as `1a52a8ed464e95d85255fbc357f012ad3d1695cd`, `feat(core): add cooperative runtime lifecycle controls`, with `Behavior-Spec: F010`; its three-review budget is closed. F011/B22 is committed as `c04d8313f86b4371061c11387764174ddf39100e`, `feat(core): retain quota retries and execution-owned deadlines`, with `Behavior-Spec: F011`, after its compaction correction, clean independent PASS2 and parent integration; that two-pass review cycle is closed. F012/B23 is committed as `0096ccbfd8446dc921156528e88359ab62bbc0e7`, verified for the supported required baseline after clean independent PASS1 and parent integration; its one-pass review cycle is closed. F013/B24 is verified for the documented supported baseline after final owning regressions, fresh parent canonical/Core checks and actual staged-content/generated-artifact review. All3/3 independent reviews are exhausted; there is no clean final verdict or fourth review. The final empty-name correction is tested and parent-accepted, not independently re-reviewed. Its authorized local commit is prepared; F014 and remaining available features follow without a checkpoint-only stop. F009 is committed as `56c8bb36cfdb6e6f296a42056781fd2712779981`; its verified persistent handoff is `/home/savochek/.local/state/opencode-migration/handoffs/f009-20261109T090513Z.Exrb8TAf/README.md`.
 
 Current read-only V1 reference: `baf3cfccf0146a33ef100f3b28b9060c649d8869`. Three NEW follow-ups since the prior F009 reference are optional Skill invocation reason (`7280d476ce`), per-call Task model overrides (`d8f879b244`), and Codex usage/banked-reset commands (`9813952fa6`, integrated by `baf3cfccf0`). None changes F010. They are not assigned F037-F039 IDs. Those missing definitions remain a per-ID attachment gap, not a reason to stop F010. F027 stays permanently retired; no managed model lease/accounting/provider restriction or F024/F030 prerequisite is restored. Other managed specifications remain future scope with synthetic authority only.
 
@@ -109,7 +109,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F010 | verified               | B21     | Native lifecycle/UI/cache supported baseline parent-accepted after final regressions and canonical check; all3 reviews exhausted, final corrections NOT independently re-reviewed, no clean verdict. |
 | F011 | verified | B22 | Typed429 policy and durable model/owned-compaction waits accepted after clean PASS2 and parent validation; bounded unowned/background capability remains explicit. |
 | F012 | verified | B23 | Attempt-bound native wake, generated authenticated API and active Web action accepted after clean PASS1 and parent validation; recovered deadlines remain timer-only. |
-| F013 | source-only    | -       | Location-scoped MCP connection is not a durable session grant across every model-facing lookup.                                       |
+| F013 | verified | B24 | Session/Location-bound lazy MCP activation and model-facing isolation parent-accepted after final regressions and staged/generated review. Reviews3/3 exhausted, no clean final verdict; final correction tested, not independently re-reviewed. |
 | F014 | partial        | B08     | Callback-state isolation fixed; replacement/commit ownership and account-scope decisions remain unverified.                            |
 | F015 | source-only    | -       | Worktree backend exists; external discovery, request capture and actual execution isolation need assertions.                          |
 | F016 | source-only    | -       | Deep child navigation, unavailable child model handling and explicit Default depend on F009/F036.                                     |
@@ -3676,3 +3676,297 @@ reviewed from index blobs, followed by a fresh canonical check and final hash/sc
 verification. The authorized conventional local commit is prepared with
 `Behavior-Spec: F012`; its exact SHA belongs in the next ledger update without
 amendment. F013 and the remaining available features follow, with F027 retired.
+
+## B24 - F013 Session MCP activation
+
+Status: **verified for the documented supported required baseline** after parent
+integration, not production migration sign-off. Initial parent canonical PASS1
+passed, then independent PASS1 returned
+two P2 findings. Both are corrected with owning regressions. Parent post-correction
+canonical validation and PASS2 completed; its one administrative-command-list
+finding is rejected as a model-facing F013 violation after source/caller tracing,
+with characterization coverage added below. Final PASS3 returned one P3 for empty
+server names; its localized correction has owning red-green evidence below but
+has not been independently re-reviewed. There is no clean verdict. All **3/3**
+reviews are exhausted, no fourth review. Fresh post-correction parent checks and
+actual staged-content/generated-artifact review support acceptance below, not a
+clean final independent verdict. The exclusive writer did not review,
+delegate, stage, commit, run root canonical or begin F014. F009-F012 and F006-F008
+review cycles remain closed. This entry records the actual F012 commit
+`0096ccbfd8446dc921156528e88359ab62bbc0e7` without amending B23's historical
+prepared-commit record.
+
+Implementation and disposable validation use
+`/home/savochek/ExternalProjects/opencode-v2.2.5`, common Git directory
+`/home/savochek/ExternalProjects/opencode/.git`, branch `personal-v2.2.5`, admission
+HEAD `0096ccbfd8446dc921156528e88359ab62bbc0e7`. All source targets were checked for
+canonical containment. No other checkout or historical snapshot supplies the
+implementation.
+
+The native Location-scoped MCP service supplies a config-only bounded discovery
+catalogue and serialized `ensureConnected`; it retains the existing transport,
+lifecycle locks, authentication integration, registry and Code Mode executor.
+The native experimental `mcp_enable` tool validates the exact raw configured name,
+asks separate activation permission before connecting, reuses a healthy client,
+and admits the grant only after a usable connection. Remembered `=raw-name`
+approvals are literal only for `mcp_enable`; intentional wildcard policy remains.
+Needs-auth/registration is informative incomplete activation, with no implicit
+authorization, token/registration exchange or browser flow. Concrete tool-use
+and resource-URI permissions remain separate.
+
+An internal irreducible `session.experimental.mcp.activated` fact carries the raw
+server name and approved configuration/Location fingerprint. The existing Bus aggregate
+serialization and native SQL transaction project an idempotent canonical-name
+union and identity binding while preserving ordinary metadata. Generic creation,
+metadata replacement, fork, child and import cannot forge, erase or inherit these
+reserved fields. Both fixture migration paths withhold unverified grants and
+preserve ordinary metadata; no live migration or unverified identity mapping ran.
+The fact is excluded from live public event manifests; the existing read-only
+experimental Session-log SDK union includes durable facts, including this one.
+
+Direct tool resolution and invocation, server instructions, prompt listings and
+known-name lookup, resource/template listings and known-URI reads, and Code Mode
+catalogue and actual execution all use current Session grants before exposing a
+disabled server. Native next-step resolution reloads grants; already-issued
+requests and other Sessions' snapshots are not mutated. Administrative connection
+status/listing may show more, and globally enabled servers retain native behavior.
+
+Cancellation before the native grant commit rolls back the projected grant and
+event without destroying a useful shared connection. Once committed, the grant
+and native durable tool evidence retain `activated:true`; the native caller may
+still finish interrupted, rather than falsely reporting rejected admission.
+A retry reports success and reuses the shared connection. Persistence failure
+does not announce durable success. These boundaries were exercised through both
+the real tool registry and native model drain, not a replacement runner.
+
+Ordinary decisions are explicit: no startup auto-reconnect for disabled persisted
+grants; another activation can ensure the connection. Changed authority or a Move
+to a different execution Location requires new approval there, with old names
+retained inert; activation denial is not retroactive
+revocation. The supported writer is one native server process/Bus over its
+transactional projection, not arbitrary cross-process or raw-SQL writers.
+Sanitized public-name collisions withhold every ambiguous MCP tool for all
+Sessions, in direct and Code Mode paths. There is no new deactivation UI, arbitrary
+server enrollment, credential vault, model lease or F027 prerequisite.
+
+Initial owning evidence in the complete private `env -i` harness: Core307/0fail,
+1,659 assertions across9 focused files; ten randomized F013 repetitions250/0fail,
+1,870 assertions; Schema113/0fail; Protocol10/0fail; focused Client10/0fail;
+CLI API27/0fail; native Server client-MCP5/0fail. Two Sessions share one Location
+and client while a second Location owns a separate transport. Real native model
+drains cover activation then next-step direct/Code Mode invocation and switched
+Session denial, using only a fake provider and counted disposable MCP servers.
+Separate Bun and official typechecks pass for Core, Schema, Protocol, Client and
+CLI. Focused lint reports0warnings/0errors. No browser was needed.
+
+Protocol OpenAPI, Client and CLI API catalog were generated by native scripts in
+that order, then generated again. All13 generated-file hashes are byte-identical
+between the two final generations. Four generated files change from the base:
+the experimental config description and typed read-only durable-log union;
+153 paths and187 operations remain. `api:check` and Protocol `check:generated`
+pass. No generated client/catalog or existing/generated DB DDL was edited by hand;
+the existing JSON metadata projection needs no new DB migration.
+
+Complete **18M/42A/8D/5O** executed/composed/source-only/unrun crosswalk, genuine
+reds versus fixture/authoring failures, architecture and concrete limits:
+`/tmp/opencode/f013-work/IMPLEMENTATION-REPORT.md`. Exact argv/cwd/exits and
+unsuppressed diagnostics are in `commands.executed.log` and `logs/`; commands.md,
+changed-paths.txt, source-sha256.txt, canonical-paths.txt, generated before/after/
+repeat proofs and final-checkout.txt retain the writer handoff evidence.
+
+Broader earlier results remain **not green**, not rerun or weakened here:
+Core7,546pass/32skip/11fail at occupied fixed8080 GitLab OAuth; Server123pass/1skip/
+2fail plus cleanupESRCH, without a pre-F012 Server baseline; Client304/1 old runtime
+group snapshot; composer34/1 old lifecycle-command order; App E2E13 diagnostics;
+palette16/5, entry baseline/comparison0/3 with no metrics, cache-repeat diagnostics,
+warm-only browser evidence and denied cache deletion. No unrelated listener was
+killed and no denial bypassed. Actual OS process-death reconnect, distributed
+writers, Windows/devices, real provider/account/OAuth lifecycle and production
+cutover are not certified. F027 remains permanently retired. The writer is stopped
+for parent canonical/review/integration; remaining-feature work stays parent-owned.
+
+### B24 PASS1 Corrections
+
+Parent reported initial canonical PASS1 passing35/35tasks,0cached,2,123warnings/
+0errors and187catalog operations, plus an independent Core307/0fail rerun.
+ROOT compression preceded independent review `ses_e3c1e47bfffe71d0QbFhZFSgGd`,
+which inspected all29 paths and returned two P2 findings. No clean review is
+claimed, and these corrections have not been independently re-reviewed.
+
+The approved authority now includes the Location directory and optional workspace
+identity, not only raw configuration. Moving an activated Session cannot authorize
+an already-connected same-name server in another execution Location. The Move
+preserves ordinary metadata and the old durable binding; the old binding is inert
+at the destination until explicit activation replaces it. Presentation/Code Mode
+changes still preserve identity, and globally enabled behavior is unchanged.
+Workspace identity participates defensively in the existing internal Location
+boundary; this does not expose public workspace-placement semantics.
+
+MCP request-local exclusions now apply only when the effective winning registry
+executor was emitted by the native MCP transform. Native descriptor-copy updates
+retain this ownership; later non-MCP add/execute overrides keep native precedence.
+Removing the override or reloading reveals the original MCP leaf, which remains
+grant-filtered and checks actual invocation. No registry origin field or second
+registry was added, and simultaneous sanitized-alias withholding is unchanged.
+
+Five corrected native-path regressions failed for the intended behavior before
+the production corrections, then passed. Six added cases cover real Move with
+shared destination clients in direct/Code Mode, every prompt/resource/instruction
+surface, local/workspace authority, actual relative local stdio execution after a
+queued Move, and non-MCP overrides through both add and executor updates. Current
+owning9-file Core validation passes313/0fail/1,746assertions; generation/Move
+adjacency passes21/0fail/87assertions. Ten randomized F013 repetitions pass310/
+0fail/2,740assertions. The first adjacent run's four empty-catalogue generation
+fixture failures are retained and corrected by skipping ownership lookup when no
+MCP exclusions are needed, without changing the existing tests.
+
+Current correction report and full18M/42A/8D/5O crosswalk are in
+`/tmp/opencode/f013-work/pass1-IMPLEMENTATION-REPORT.md`; `pass1-commands.md` and
+`logs/pass1-*` distinguish all setup/type/regression failures from current greens.
+The pass1 path/hash/canonical/generated/final-checkout artifacts preserve the
+initial unprefixed evidence. Source scope remains29 unstaged paths with an empty
+index; corrections touch only two Core implementations, the owning test and this
+ledger. Parent owns post-correction canonical/ROOT compression/PASS2/integration.
+
+### B24 PASS2 Disposition
+
+Parent post-PASS1-correction canonical validation passed35/35tasks,29cached, and
+its Core selection passed330/0fail before these test/doc additions. Independent
+PASS2 by `ses_e3bf2d301ffeiL9pq9AJn1mxfl` returned one P2 at
+`packages/core/src/plugin/command.ts:22`. The finding as supplied verbatim in the
+parent resume instruction was: "sessionless mcp.prompts registers globalcommands,
+Command.list/API shows names/descriptions to B; executeBblocked, but reviewer calls
+listing Sessionfacing." This quotes the supplied finding, not a reconstructed
+original reviewer transcript. Two of three reviews are used; no clean verdict is
+claimed and no fourth review is authorized.
+
+Parent disposition is **not accepted as an F013 model-facing violation**. The
+writer independently re-read all234 spec lines and traced native callers. M-12
+lines84-88 bounds the contract to Session execution/model catalogue paths, while
+section2 line30 explicitly permits broader administrative visibility. Core's only
+`Command.list()` consumer is the trusted plugin host at `plugin/host.ts:259`;
+the Server handler at `handlers/command.ts:7` exposes the existing Location-only
+API. Protocol `groups/command.ts:9-11` has a Location query, not a Session input.
+Web composer `model.ts:276,313`, TUI `autocomplete.tsx:505`, mini/ACP catalogues
+and legacy queue import use this operator catalogue for slash suggestions or
+classification, not an automatic model instruction/tool catalogue. Native
+`SessionContext.select` resolves current Session MCP tools/instructions; command
+execution/queue materialization pass the actual Session ID to native prepare or
+execute. MCP slash preparation/execution then gates exact prompt retrieval at
+`plugin/command.ts:81,103`. No automatic native model-facing consumer of unscoped
+`Command.list()` was found. External trusted plugins/ACP hosts may choose other
+uses; this is not a tenant-confidentiality guarantee for administrative names or
+descriptions. No Protocol/Client/cache/Web/TUI behavior was broadened or removed.
+
+Existing E18 now explicitly asserts the shared no-argument administrative names
+and descriptions, A-only `mcp.prompts(A)` versus empty `mcp.prompts(B)`, rejected
+known slash prepare/execute for B and hidden-sibling lookup for A with unchanged
+MCP request counters, eligible A preparation/admission, and native later non-MCP
+override precedence through reload/disposal without granting B or contacting MCP.
+This is characterization of existing behavior, not a production bugfix or a
+fabricated red-green claim. No production source changed in this pass.
+
+Current private owning validation passes333/0fail/1,822assertions across11 Core
+files. Ten randomized owning repetitions pass310/0fail/2,910assertions, seed13232;
+targeted Move repetitions pass20/0fail/540assertions. The first repeat retained one
+fixture race: a Move case read the prompt cache before native asynchronous refresh.
+Its first barrier attempt incorrectly waited for two Locations' events on a
+Location-filtered Bus stream and timed out; that incomplete120s run is retained,
+not reported as a completed suite. Waiting for the destination's own
+`PromptsChanged` event fixes only fixture synchronization, with no sleep, retry,
+timeout increase or production change. Core Bun/official types, focused lint and
+format, Protocol `check:generated` and CLI `api:check`187 operations pass.
+
+Current complete18M/42A/8D/5O crosswalk and caller assessment are in
+`/tmp/opencode/f013-work/pass2-IMPLEMENTATION-REPORT.md`; `pass2-commands.md`,
+`logs/pass2-*`, JUnit, all29-path/hash/canonical manifests, generated13 hash proof,
+cleanup and final-checkout captures preserve all initial/pass1 evidence. Only this
+ledger and the existing owning test changed since PASS1. The index stays empty;
+there are no new public/generated changes or leftover owned tests/processes. The
+writer stops for parent current canonical/ROOT compression/FINAL PASS3/integration;
+the parent continues all available features after integration, not a project STOP.
+
+### B24 PASS3 Correction
+
+Parent pre-correction canonical validation passed35/35tasks,29cached, with
+2,123warnings/0errors and187catalog operations; its Core selection passed333/0fail/
+1,822assertions across11 files. Final independent review
+`ses_e3bd2052dffeyz74PbbqmRqLuY` reviewed the full29-path scope, supported the PASS2
+administrative-catalogue disposition and returned NEEDS CHANGES with one P3:
+"Reject empty server names before committing activation" at
+`packages/core/src/tool/plugin/mcp-enable.ts:69`. Empty configured names could
+connect, commit `[""]` and report success even though the canonical reader ignored
+them. The parent supplied this finding; the writer verified it against current
+source and actual native execution. All3/3 reviews are exhausted. No clean verdict,
+fourth review or independent re-review of this final correction is claimed.
+
+The owning `mcp_enable` input now uses native `Schema.NonEmptyString`; native
+`Tool.snapshot.execute` rejects zero-length input before the leaf can request
+permission, connect, commit a grant or publish progress/success. Config-only
+discovery omits only zero-length raw names. Public MCP configuration/Protocol
+schemas are unchanged. Nonempty whitespace-only names still retain their exact
+raw characters in discovery, permission resources/remember patterns, persisted
+grants and usable Session-aware capability lookup; there is no trim/case/alias
+normalization. All PASS1/PASS2 corrections and administrative behavior remain.
+
+The pre-fix owning run genuinely failed both new empty-name regressions and passed
+the whitespace-only positive control:1pass/2fail/9assertions. After the two-line
+production correction, all3 pass with18assertions. A later typecheck exposed three
+test-only Bus callback typing errors; they were corrected without changing the
+production fix and are not counted as behavioral red-green evidence. Fresh
+private owning validation passes336/0fail/1,840assertions across11 Core files;
+ten randomized owning-file repetitions pass340/0fail/3,090assertions, seed13333.
+Separate Core Bun/official types, focused lint0warnings/0errors, format, Protocol
+`check:generated` and CLI `api:check`187 operations pass. All13 generated hashes
+remain unchanged from the preserved native after/repeat/PASS2 proof.
+
+Current complete18M/42A/8D/5O crosswalk and exact evidence:
+`/tmp/opencode/f013-work/pass3-IMPLEMENTATION-REPORT.md`, `pass3-commands.md`,
+appended `commands.executed.log`, unsuppressed `logs/pass3-*`, JUnit, all29-path/
+hash/canonical manifests, generated13-hash proof, cleanup and final-checkout
+captures. Only the MCP discovery boundary, activation tool input, existing owning
+test and this ledger changed since PASS2; overall scope remains29 unstaged paths
+with an empty index. Earlier evidence and `PARENT-INTEGRATION.md` are preserved.
+Broader NOT GREEN results, platform/OS-restart/real-OAuth/distributed limits and
+F027 retirement remain unchanged. The writer stops IMPLEMENTED-UNVERIFIED for
+parent post-correction canonical/integration/acceptance, with no running owned
+tests/builds/processes; the parent continues remaining features afterward.
+
+### B24 Parent Integration And Acceptance
+
+The parent verified the final correction against the owning schema/discovery
+boundaries and all three new regressions, then ran fresh checks in the same full
+private `env -i` harness, sequentially with unsuppressed diagnostics:
+
+- `parent-root-final`, repository cwd: `bun run check`, exit0. Lint2,123warnings/
+  0errors, SDK docs253declarations/929members/280parameters/21files/0problems,
+  CLI187operations current, typecheck35/35successful/29cached/6.834s.
+- `parent-core-final`, Core package cwd: native `script/test.ts` over activation,
+  MCP, instructions, import-boundary, attach, permission, command, plugin/command,
+  V1 migration, session-generate and session-move:336pass/0fail/1,840assertions,
+  11files/12.96s. Expected fake-auth, timeout and migration diagnostics remain
+  visible; these are not hidden errors or real-account operations.
+- All29 source hashes matched the owning-tested pass3 manifest before staging.
+  Canonical realpaths remained inside the active checkout; only those29 intended
+  paths were staged. The parent read every actual cached hunk, including the
+  complete1,618-line new owning test and all four generated files.
+- `parent-generated-final` read actual index blobs, not only working files.
+  All29 index hashes matched. OpenAPI and CLI catalog differ from HEAD only in
+  the two experimental MCP description schemas; all153paths,187operations and
+  388schema names remain, and removing those two additions reproduces HEAD
+  structurally. All13 generated hashes match the repeated native generation.
+
+Evidence is retained in `/tmp/opencode/f013-work/logs/parent-*-final.log`, actual
+`commands.executed.log`, `parent-staged-*.patch` and
+`PARENT-FINAL-INTEGRATION.md`. Initial/pass1/pass2/pass3 reports remain historical
+checkpoint evidence. Only this documentary acceptance changes after the tested
+source/hash review; the final index is checked again before commit.
+
+The supported baseline is parent-accepted. All3/3 independent reviews stay closed;
+the final P3 correction is tested, **not independently re-reviewed**, and no clean
+final verdict is invented. Earlier broader NOT GREEN results and explicit
+platform/OS-restart/distributed/real-OAuth/provider/cutover limits remain in force.
+No production migration or service operation is authorized. The conventional
+local commit is prepared with `Behavior-Spec: F013`; its exact SHA belongs in the
+next ledger update without amendment. Continue F014 and remaining available
+features, retaining permanent F027 retirement and the missing F037-F039 gap.
