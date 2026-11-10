@@ -211,6 +211,27 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
               return route.type === "session" && !!tabs.pendingSession(route.server, route.sessionId)
             })
 
+            const lineage = createMemo(() => {
+              const route = layout.route()
+
+              if (route.type !== "session") return ""
+              const conn = global.servers.list().find((item) => ServerConnection.key(item) === route.server)
+
+              if (!conn) return ""
+              const data = global.ensureServerCtx(conn).data
+              const seen = new Set<string>()
+              const path: string[] = []
+              let id: string | undefined = route.sessionId
+
+              while (id && !seen.has(id)) {
+                seen.add(id)
+                path.push(id)
+                id = data.session.get(id)?.parentID
+              }
+
+              return path.join("/")
+            })
+
             const [resolvedSession] = createResource(
               () => {
                 const route = layout.route()
@@ -220,9 +241,9 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                 if (preparing()) return undefined
                 const conn = global.servers.list().find((item) => ServerConnection.key(item) === route.server)
 
-                return conn ? { route, ctx: global.ensureServerCtx(conn) } : undefined
+                return conn ? { route, ctx: global.ensureServerCtx(conn), lineage: lineage() } : undefined
               },
-              async ({ route, ctx }) => {
+              async ({ route, ctx, lineage }) => {
                 const info = await ctx.sdk.api.session
                   .get({ sessionID: route.sessionId })
                   .catch(() => ctx.data.session.get(route.sessionId))
@@ -240,11 +261,24 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                   return ancestor
                 })
                   .then((root) => root.id)
-                  .catch(() => ctx.data.session.root(info.id))
+                  .catch(() => undefined)
 
-                return { info, rootID }
+                return { route, ctx, info, rootID, lineage }
               },
             )
+
+            const resolved = () => {
+              if (resolvedSession.state !== "ready" && resolvedSession.state !== "refreshing") return
+              const value = resolvedSession.latest
+              const route = layout.route()
+
+              return route.type === "session" &&
+                value?.route === route &&
+                value.ctx === global.serverCtx(route.server) &&
+                value.lineage === lineage()
+                ? value
+                : undefined
+            }
 
             const session = createMemo(() => {
               const route = layout.route()
@@ -256,9 +290,9 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
               const cached = conn ? global.ensureServerCtx(conn).data.session.get(route.sessionId) : undefined
 
               if (cached) return cached
-              const resolved = resolvedSession()
+              const value = resolved()
 
-              return resolved?.info.id === route.sessionId ? resolved.info : undefined
+              return value?.info.id === route.sessionId ? value.info : undefined
             })
 
             const matchRoute = (route: LayoutRoute) => {
@@ -269,10 +303,13 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
               }
 
               if (route.type === "session") {
+                const owner = resolved()
+
                 const main = tabsStore.find(
                   (item) =>
                     item.type === "session" &&
                     item.server === route.server &&
+                    (!owner || owner.info.id !== route.sessionId || owner.rootID === item.sessionId) &&
                     (item.sessionId === route.sessionId || item.routeSessionId === route.sessionId),
                 )
 
@@ -280,8 +317,8 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                 const s = session()
 
                 if (s?.parentID) {
-                  const resolved = resolvedSession()
-                  const parentID = resolved?.info.id === s.id ? resolved.rootID : s.parentID
+                  const value = resolved()
+                  const parentID = value?.info.id === s.id ? value.rootID : undefined
 
                   const parent = tabsStore.find(
                     (item) => item.type === "session" && item.server === route.server && item.sessionId === parentID,
@@ -326,10 +363,12 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                 const s = session()
 
                 if (!s) return
-                const resolved = resolvedSession()
+                const value = resolved()
 
-                if (s.parentID && resolved?.info.id !== s.id) return
-                const sessionId = resolved?.info.id === s.id ? resolved.rootID : s.id
+                if (s.parentID && (value?.info.id !== s.id || !value.rootID)) return
+                const sessionId = value?.info.id === s.id ? value.rootID : s.id
+
+                if (!sessionId) return
                 const next = { server: route.server, sessionId }
                 tabsStoreActions.addSessionTab(next)
               }

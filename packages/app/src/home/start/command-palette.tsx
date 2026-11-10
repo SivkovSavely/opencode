@@ -8,21 +8,20 @@ import {
   createCommandPaletteCommandEntry,
   createKnownServerSessions,
   createServerSessionEntries,
+  createSessionSearchOpener,
   type CommandPaletteEntry,
   type PaletteHighlight,
 } from "@/shell/commands/palette"
 import { CommandPaletteView, matchesCommandPaletteEntry } from "@/shell/commands/dialog"
 import { createSettingsPaletteEntries } from "@/settings/palette"
 
-export function HomeCommandPalette(props: {
-  server: ServerConnection.Any
-  onSelectSession: (entry: CommandPaletteEntry) => void
-}) {
+export function HomeCommandPalette(props: { server: ServerConnection.Any }) {
   const command = useCommand()
   const dialog = useDialog()
   const global = useGlobal()
   const language = useLanguage()
   const server = global.ensureServerCtx(props.server)
+  const openSession = createSessionSearchOpener()
   const state: PaletteHighlight = { cleanup: undefined, committed: false }
   const settings = createSettingsPaletteEntries()
 
@@ -56,6 +55,18 @@ export function HomeCommandPalette(props: {
     if (!item) return
     state.committed = true
     state.cleanup = undefined
+
+    if (item.type === "session") {
+      if (!item.sessionID || !item.server) return
+      void openSession({
+        server: item.server,
+        sessionID: item.sessionID,
+        directory: item.project?.worktree ?? item.directory,
+      })
+
+      return
+    }
+
     dialog.close()
 
     if (item.type === "command") {
@@ -63,8 +74,6 @@ export function HomeCommandPalette(props: {
 
       return
     }
-
-    if (item.type === "session") props.onSelectSession(item)
 
     if (item.type === "setting") settings.select(item)
   }

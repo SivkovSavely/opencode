@@ -1,11 +1,12 @@
 import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
 import { timelinePresets } from "@opencode/session-ui/timeline/detail"
 import { expect, test, type Locator, type Page } from "@playwright/test"
-import { expectPath, SERVER, sessionHref } from "../utils/app"
-import { currentSession } from "../utils/mock-server"
+import { expectPath, holdRoute, project, provider, REMOTE_SERVER, seed, SERVER, sessionHref, T0 } from "../utils/app"
+import { mockServers } from "../utils/mock-server"
 import { assistantMessage, session, sessionID, setupTimeline, textPart, toolPart, userMessage } from "../utils/timeline"
 import { expectSessionTitle } from "../utils/waits"
-import { mockWorkspace } from "../utils/workspace"
+import { transcriptHit, transcriptPage } from "../utils/transcript"
+import { mockRemoteServer, mockWorkspace } from "../utils/workspace"
 
 const directory = "C:/OpenCode/SubagentNavigation"
 
@@ -34,6 +35,1104 @@ const greatGrandchildTitle =
 const taskDescription = "Inspect child navigation"
 
 test.use({ viewport: { width: 1440, height: 900 } })
+
+const searchIngresses = ["palette", "sessions", "transcript"] as const
+
+for (const ingress of searchIngresses) {
+  for (const existing of [false, true]) {
+    test(`F016 PASS3 ${ingress} search ${existing ? "reuses" : "creates"} only the complete root`, async ({ page }) => {
+      const target = "ses_f016_search_descendant"
+      const anchor = "ses_search_order_anchor"
+      await mockWorkspace(page, {
+        name: "F016SearchRoot",
+        sessions: [
+          { id: parentID, title: "Search root" },
+          { id: childID, parentID, title: "Search parent" },
+          { id: target, parentID: childID, title: "Search descendant" },
+          { id: anchor, title: "Order anchor" },
+        ],
+        listedSessionIDs: [parentID, anchor],
+        seed: { tabs: existing ? [anchor, parentID] : [] },
+        pageMessages: (id) => ({
+          items:
+            id === target
+              ? [
+                  {
+                    id: "msg_f016_search",
+                    type: "assistant",
+                    agent: "build",
+                    model: { id: "claude-opus-4-6", providerID: "opencode" },
+                    time: { created: 1, completed: 2 },
+                    content: [{ type: "text", text: "needle in the exact descendant part" }],
+                  },
+                ]
+              : [],
+        }),
+        transcript: {
+          search: () =>
+            transcriptPage([
+              transcriptHit({
+                sessionID: target,
+                title: "Search descendant",
+                messageID: "msg_f016_search",
+                partID: "msg_f016_search:text:0",
+                role: "assistant",
+              }),
+            ]),
+        },
+      })
+      await page.goto(existing && ingress === "palette" ? sessionHref(anchor) : "/")
+
+      if (existing && ingress === "palette") await expectSessionTitle(page, "Order anchor")
+      const search = await openDescendantSearch(page, ingress, target)
+      await search.option.click()
+      await expect(search.dialog).toHaveCount(0)
+      await expectSessionTitle(page, "Search descendant")
+      const tabs = page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')
+      await expect(tabs).toHaveCount(existing ? 2 : 1)
+      await expect(tabs.locator('[data-slot="tab-title"]')).toHaveText(
+        existing ? ["Order anchor", "Search root"] : ["Search root"],
+      )
+      await expect(tabs.filter({ has: page.locator('[data-titlebar-tab][data-active="true"]') })).toContainText(
+        "Search root",
+      )
+
+      if (ingress === "transcript") {
+        expect(JSON.parse(decodeURIComponent(new URL(page.url()).hash.slice("#search:".length)))).toEqual({
+          messageID: "msg_f016_search",
+          partID: "msg_f016_search:text:0",
+        })
+        expect(await page.evaluate(() => history.state)).toMatchObject({ transcriptSearch: expect.any(String) })
+        await expect(page.locator('[data-timeline-part-id="msg_f016_search:text:0"]')).toHaveClass(
+          /transcript-target-highlight/,
+        )
+      }
+
+      await page.reload()
+      await expectSessionTitle(page, "Search descendant")
+      await expect(tabs).toHaveCount(existing ? 2 : 1)
+      await expect(tabs.locator('[data-slot="tab-title"]')).toHaveText(
+        existing ? ["Order anchor", "Search root"] : ["Search root"],
+      )
+      await page.getByRole("button", { name: "Home", exact: true }).click()
+      await page.locator(`[data-titlebar-tab-link][href="${sessionHref(target)}"]`).click()
+      await expectSessionTitle(page, "Search descendant")
+      await page.setViewportSize({ width: 390, height: 844 })
+      await expect(page.locator('[data-slot="mobile-tabs-trigger"]')).toContainText(existing ? "2" : "1")
+    })
+  }
+}
+
+for (const invalid of ["missing", "cycle"] as const) {
+  test(`F016 PASS3 session search rejects a ${invalid} ancestor without a partial tab`, async ({ page }) => {
+    const target = "ses_f016_search_descendant"
+    await mockWorkspace(page, {
+      name: "F016SearchInvalid",
+      sessions: [
+        { id: target, parentID: childID, title: "Search descendant" },
+        ...(invalid === "cycle" ? [{ id: childID, parentID: target, title: "Search parent" }] : []),
+      ],
+      listedSessionIDs: [],
+      seed: { tabs: [] },
+    })
+    await page.goto("/")
+    const search = await openDescendantSearch(page, "sessions", target)
+    const fetched = page.waitForResponse(new RegExp(`/api/session/${childID}(?:\\?|$)`))
+    await search.option.click()
+    await fetched
+    await expect(page).toHaveURL("/")
+    await expect(search.dialog).toBeVisible()
+    await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(0)
+  })
+}
+
+for (const ingress of searchIngresses) {
+  test(`F016 PASS3 cancelled ${ingress} ancestry cannot retarget a later owner`, async ({ page }) => {
+    const target = "ses_f016_search_descendant"
+    const remote = ingress === "sessions"
+    const owner = remote ? parentID : "ses_search_later_owner"
+    const ownerDirectory = remote ? "C:/OpenCode/SearchRemote" : "C:/OpenCode/F016SearchOwner"
+
+    const workspace = await mockWorkspace(page, {
+      name: "F016SearchOwner",
+      sessions: [
+        { id: parentID, title: "Search root" },
+        { id: childID, parentID, title: "Search parent" },
+        { id: target, parentID: childID, title: "Search descendant" },
+        { id: owner, title: "Later owner" },
+      ].filter((item, index, items) => items.findIndex((other) => other.id === item.id) === index),
+      listedSessionIDs: [parentID, owner],
+      seed: { tabs: remote ? [{ session: owner, server: REMOTE_SERVER }] : [owner] },
+      transcript: { search: () => transcriptPage([transcriptHit({ sessionID: target, title: "Search descendant" })]) },
+    })
+
+    const other = remote
+      ? await mockRemoteServer(page, {
+          name: "Search remote",
+          directory: ownerDirectory,
+          sessions: [session({ id: owner, title: "Later owner", location: { directory: ownerDirectory } })],
+        })
+      : undefined
+
+    await page.goto("/")
+    const search = await openDescendantSearch(page, ingress, target)
+    const gate = await holdRoute(page, new RegExp(`/api/session/${childID}(?:\\?|$)`))
+    const response = page.waitForResponse(new RegExp(`/api/session/${childID}(?:\\?|$)`))
+
+    try {
+      await search.option.click()
+      await gate.arrived
+      await expect(page).toHaveURL("/")
+      await search.query.press("Escape")
+      await expect(search.dialog).toHaveCount(0)
+      await page
+        .locator(`[data-titlebar-tab-link][href="${sessionHref(owner, remote ? REMOTE_SERVER : SERVER)}"]`)
+        .click()
+      await expectSessionTitle(page, "Later owner")
+    } finally {
+      gate.release()
+    }
+
+    await (await response).finished()
+    await (other ?? workspace).push([
+      {
+        id: "evt_f016_search_owner",
+        type: "session.renamed",
+        created: T0 + 1,
+        durable: { aggregateID: owner, seq: 1, version: 1 },
+        location: { directory: ownerDirectory },
+        data: { sessionID: owner, title: "Owner after search" },
+      },
+    ])
+    await expectSessionTitle(page, "Owner after search")
+    await expect(page).toHaveURL(sessionHref(owner, remote ? REMOTE_SERVER : SERVER))
+    await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(1)
+  })
+}
+
+for (const variant of [undefined, "default", "high"] as const) {
+  test(`F016 deep child submits its exact agent/model and ${variant ?? "unset"} variant`, async ({ page }) => {
+    const prompts: unknown[] = []
+    await mockWorkspace(page, {
+      name: "F016Selection",
+      provider: provider({ id: "child-model", name: "Child model", variants: { high: {} } }),
+      agents: [
+        { id: "build", name: "build", mode: "primary", native: true, options: {}, permission: [] },
+        {
+          id: "explore",
+          name: "explore",
+          mode: "subagent",
+          native: true,
+          options: {},
+          permission: [],
+          model: { id: "child-model", providerID: "opencode", variant: "high" },
+        },
+      ],
+      sessions: [
+        { id: parentID, title: parentTitle },
+        { id: childID, parentID, title: childTitle },
+        {
+          id: grandchildID,
+          parentID: childID,
+          title: grandchildTitle,
+          agent: "explore",
+          model: { id: "child-model", providerID: "opencode", variant },
+        },
+      ],
+      seed: { tabs: [parentID] },
+      onPrompt: (input) => void prompts.push(input),
+    })
+    await page.goto(sessionHref(grandchildID))
+    const editor = page.locator('[data-component="composer-editor"]')
+    await expect(editor).toBeEditable()
+    await expect(page.getByRole("button", { name: "Choose model variant", exact: true })).toHaveText(
+      variant === "high" ? "high" : "default",
+    )
+    await editor.fill("Continue this child")
+    await editor.press("Enter")
+    await expect.poll(() => prompts.length).toBe(1)
+    expect(prompts).toMatchObject([
+      {
+        sessionID: grandchildID,
+        body: {
+          metadata: {
+            agent: "explore",
+            model: { modelID: "child-model", providerID: "opencode", variant: variant === "high" ? "high" : "default" },
+          },
+        },
+      },
+    ])
+    await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(1)
+  })
+}
+
+for (const unavailable of ["agent", "model", "variant"] as const) {
+  test(`F016 unavailable child ${unavailable} is read-only until explicit recovery`, async ({ page }) => {
+    const prompts: unknown[] = []
+    await mockWorkspace(page, {
+      name: "F016Unavailable",
+      provider: provider({ id: "child-model", name: "Child model", variants: { high: {} } }),
+      sessions: [
+        { id: parentID, title: parentTitle },
+        {
+          id: childID,
+          parentID,
+          title: childTitle,
+          agent: unavailable === "agent" ? "removed" : "build",
+          model: {
+            id: unavailable === "model" ? "removed" : "child-model",
+            providerID: "opencode",
+            variant: unavailable === "variant" ? "removed" : undefined,
+          },
+        },
+      ],
+      seed: { tabs: [parentID] },
+      onPrompt: (input) => void prompts.push(input),
+    })
+    await page.goto(sessionHref(childID))
+    await expect(
+      page.getByRole("status").filter({ hasText: "This child session's selection is unavailable" }),
+    ).toBeVisible()
+    await expect(page.locator('[data-component="composer-editor"]')).not.toBeEditable()
+    expect(prompts).toHaveLength(0)
+
+    if (unavailable === "agent") {
+      await page.getByRole("button", { name: "Choose agent", exact: true }).click()
+      await page.getByRole("menuitemradio", { name: "build", exact: true }).click()
+    }
+
+    if (unavailable === "model") {
+      await page.locator('[data-action="composer-model"]').click()
+      await page
+        .getByRole("dialog", { name: "Select model" })
+        .getByRole("button", { name: "Child model Free", exact: true })
+        .click()
+    }
+
+    if (unavailable === "variant") {
+      await page.locator('[data-component="composer-editor"]').hover()
+      await page.getByRole("button", { name: "Choose model variant", exact: true }).click()
+      await page.getByRole("menuitemradio", { name: "default", exact: true }).click()
+    }
+
+    const editor = page.locator('[data-component="composer-editor"]')
+    await expect(editor).toBeEditable()
+    await editor.fill("Explicit recovery")
+    await editor.press("Enter")
+    await expect.poll(() => prompts.length).toBe(1)
+    expect(prompts).toMatchObject([
+      {
+        sessionID: childID,
+        body: {
+          metadata: {
+            agent: "build",
+            model: { providerID: "opencode", modelID: "child-model", variant: "default" },
+          },
+        },
+      },
+    ])
+  })
+}
+
+test("F016 PASS3 blocked child submission preserves running work and its retained draft", async ({ page }) => {
+  const catalog = {
+    current: provider({
+      id: "child-model",
+      name: "Child model",
+      capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+      variants: { high: {} },
+    }),
+  }
+
+  const prompts: unknown[] = []
+  const interrupts: { path: string; resume: string | null }[] = []
+  page.on("request", (request) => {
+    if (request.method() !== "POST") return
+    const url = new URL(request.url())
+
+    if (url.pathname.endsWith("/interrupt"))
+      interrupts.push({ path: url.pathname, resume: url.searchParams.get("resume") })
+  })
+
+  const workspace = await mockWorkspace(page, {
+    name: "F016RunningChild",
+    provider: () => catalog.current,
+    sessions: [
+      { id: parentID, title: parentTitle },
+      {
+        id: childID,
+        parentID,
+        title: childTitle,
+        agent: "build",
+        model: { id: "child-model", providerID: "opencode", variant: "high" },
+      },
+    ],
+    sessionStatus: { [childID]: { type: "busy" } },
+    seed: { tabs: [parentID] },
+    onPrompt: (input) => void prompts.push(input),
+  })
+
+  await page.goto(sessionHref(childID))
+  const editor = page.locator('[data-component="composer-editor"]')
+  await expect(editor).toBeEditable()
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+  await editor.fill("Retain this child draft")
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "kept.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j4VQAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  })
+
+  const image = page
+    .locator('[data-component="composer-attachments"]')
+    .getByRole("img", { name: "kept.png", exact: true })
+
+  await expect(image).toBeVisible()
+  const source = await image.getAttribute("src")
+
+  if (!source) throw new Error("Missing attachment source")
+  catalog.current = provider({
+    id: "child-model",
+    name: "Child model",
+    capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+    variants: { low: {} },
+  })
+  await workspace.push([
+    {
+      id: "evt_f016_variant_removed",
+      created: T0 + 1,
+      type: "model.updated",
+      location: { directory: workspace.directory },
+      data: {},
+    },
+  ])
+  await expect(
+    page.getByRole("status").filter({ hasText: "This child session's selection is unavailable" }),
+  ).toBeVisible()
+  await expect(editor).not.toBeEditable()
+  await page.getByRole("button", { name: "Send", exact: true }).click()
+  await expect(page.getByText("Select an agent and model", { exact: true })).toBeVisible()
+  await expect(editor).toHaveText("Retain this child draft")
+  await expect(image).toHaveAttribute("src", source)
+  expect(prompts).toEqual([])
+  expect(interrupts).toEqual([])
+
+  await page.getByRole("button", { name: "Choose model variant", exact: true }).click()
+  await page.getByRole("menuitemradio", { name: "default", exact: true }).click()
+  await expect(editor).toBeEditable()
+  await expect(editor).toHaveText("Retain this child draft")
+  await expect(image).toHaveAttribute("src", source)
+  await page.getByRole("button", { name: "Send", exact: true }).click()
+  await expect.poll(() => prompts.length).toBe(1)
+  expect(prompts).toMatchObject([
+    {
+      sessionID: childID,
+      body: {
+        text: "Retain this child draft",
+        files: [{ name: "kept.png", uri: expect.stringMatching(/^data:image\/png;base64,/) }],
+        metadata: { agent: "build", model: { providerID: "opencode", modelID: "child-model", variant: "default" } },
+      },
+    },
+  ])
+  await expect(editor).toHaveText("")
+  await expect(image).toHaveCount(0)
+  expect(interrupts).toEqual([])
+  await editor.press("Enter")
+  await expect.poll(() => interrupts.length).toBe(1)
+  await page.getByRole("button", { name: "Stop", exact: true }).click()
+  await expect.poll(() => interrupts.length).toBe(2)
+  expect(interrupts).toEqual([
+    { path: `/api/session/${childID}/interrupt`, resume: "true" },
+    { path: `/api/session/${childID}/interrupt`, resume: "true" },
+  ])
+  expect(prompts).toHaveLength(1)
+})
+
+for (const row of [
+  { kind: "prompt", text: "Root prompt" },
+  { kind: "command", text: "/review Root command" },
+  { kind: "client command", text: "/btw Root side question" },
+] as const) {
+  test(`F016 PASS2 working root normalizes a removed variant for ${row.kind} without interrupting`, async ({
+    page,
+  }) => {
+    const prompts: unknown[] = []
+    const commands: unknown[] = []
+    const generations: unknown[] = []
+    const switches: unknown[] = []
+    const interrupts: string[] = []
+
+    page.on("request", (request) => {
+      if (request.method() !== "POST") return
+      const path = new URL(request.url()).pathname
+
+      if (path === `/api/session/${parentID}/model`) switches.push(request.postDataJSON())
+
+      if (path.endsWith("/interrupt")) interrupts.push(path)
+    })
+
+    const workspace = await mockWorkspace(page, {
+      name: "F016RootVariant",
+      provider: provider({ id: "root-model", name: "Root model", variants: { low: {} } }),
+      sessions: [
+        {
+          id: parentID,
+          title: parentTitle,
+          agent: "build",
+          model: { id: "root-model", providerID: "opencode", variant: "high" },
+        },
+      ],
+      sessionStatus: { [parentID]: { type: "busy" } },
+      commands: [{ name: "review", template: "Review" }],
+      onPrompt: (input) => void prompts.push(input),
+      onCommand: (input) => void commands.push(input),
+      generate: (input) => {
+        generations.push(input)
+
+        return { text: "Synthetic root side answer" }
+      },
+      seed: { tabs: [parentID] },
+    })
+
+    await page.goto(sessionHref(parentID))
+    const editor = page.locator('[data-component="composer-editor"]')
+    await expect(editor).toBeEditable()
+    await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+    await workspace.push([
+      {
+        id: "evt_f016_root_variant_ready",
+        type: "session.renamed",
+        created: T0 + 1,
+        durable: { aggregateID: parentID, seq: 1, version: 1 },
+        location: { directory: workspace.directory },
+        data: { sessionID: parentID, title: "Recorded root variant" },
+      },
+    ])
+    await expectSessionTitle(page, "Recorded root variant")
+    await expect(page.getByRole("button", { name: "Choose model variant", exact: true })).toHaveText("default")
+
+    await editor.fill(row.text)
+    await editor.press("Enter")
+    const dispatched = { prompt: prompts, command: commands, "client command": generations }[row.kind]
+
+    await expect
+      .poll(() => ({ dispatched: dispatched.length, interrupts: interrupts.length }))
+      .toEqual({
+        dispatched: 1,
+        interrupts: 0,
+      })
+    expect(switches).toEqual([{ model: { id: "root-model", providerID: "opencode", variant: "default" } }])
+
+    if (row.kind === "prompt")
+      expect(prompts).toMatchObject([
+        {
+          sessionID: parentID,
+          body: {
+            text: "Root prompt",
+            metadata: {
+              agent: "build",
+              model: { providerID: "opencode", modelID: "root-model", variant: "default" },
+            },
+          },
+        },
+      ])
+
+    if (row.kind === "command")
+      expect(commands).toMatchObject([{ sessionID: parentID, body: { name: "review", text: "Root command" } }])
+
+    if (row.kind === "client command") {
+      expect(generations).toMatchObject([
+        { sessionID: parentID, prompt: expect.stringContaining("Root side question") },
+      ])
+      await expect(page.locator('[data-slot="session-btw-panel"]')).toContainText("Synthetic root side answer")
+    }
+
+    expect(prompts).toHaveLength(row.kind === "prompt" ? 1 : 0)
+    expect(commands).toHaveLength(row.kind === "command" ? 1 : 0)
+    expect(generations).toHaveLength(row.kind === "client command" ? 1 : 0)
+    await expect(editor).toHaveText("")
+    await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+    expect(interrupts).toEqual([])
+  })
+}
+
+for (const variant of ["default", "high"] as const) {
+  test(`F016 fresh child history restores ${variant} through prompt and command`, async ({ page }) => {
+    const prompts: unknown[] = []
+    const commands: unknown[] = []
+    const switches: unknown[] = []
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === `/api/session/${childID}/model`)
+        switches.push(request.postDataJSON())
+    })
+    await mockWorkspace(page, {
+      name: "F016History",
+      provider: provider({ id: "child-model", name: "Child model", variants: { high: {} } }),
+      sessions: [
+        { id: parentID, title: parentTitle },
+        {
+          id: childID,
+          parentID,
+          title: childTitle,
+          agent: "build",
+          model: { id: "child-model", providerID: "opencode", variant: variant === "high" ? "default" : "high" },
+        },
+      ],
+      pageMessages: (id) => ({
+        items:
+          id === childID
+            ? [
+                {
+                  id: "msg_old",
+                  type: "user",
+                  time: { created: 1 },
+                  text: "Earlier",
+                  metadata: {
+                    agent: "build",
+                    model: { providerID: "opencode", modelID: "child-model", variant: "old" },
+                  },
+                },
+                {
+                  id: "msg_latest",
+                  type: "user",
+                  time: { created: 2 },
+                  text: "Latest",
+                  metadata: {
+                    agent: "build",
+                    model: { providerID: "opencode", modelID: "child-model", variant },
+                  },
+                },
+              ]
+            : [],
+      }),
+      commands: [{ name: "review", template: "Review" }],
+      onCommand: (input) => void commands.push(input),
+      onPrompt: (input) => void prompts.push(input),
+      seed: { tabs: [parentID] },
+    })
+    await page.goto(sessionHref(childID))
+    const editor = page.locator('[data-component="composer-editor"]')
+    await expect(editor).toBeEditable()
+    await expect(page.getByRole("button", { name: "Choose model variant", exact: true })).toHaveText(variant)
+    await editor.fill("/review Child command")
+    await editor.press("Enter")
+    await expect.poll(() => commands.length).toBe(1)
+    expect(commands).toMatchObject([{ sessionID: childID, body: { name: "review", text: "Child command" } }])
+    expect(switches).toContainEqual({ model: { id: "child-model", providerID: "opencode", variant } })
+    await editor.fill("Child prompt")
+    await editor.press("Enter")
+    await expect.poll(() => prompts.length).toBe(1)
+    expect(prompts).toMatchObject([
+      {
+        sessionID: childID,
+        body: {
+          metadata: {
+            agent: "build",
+            model: { providerID: "opencode", modelID: "child-model", variant },
+          },
+        },
+      },
+    ])
+  })
+}
+
+for (const history of ["default", "high"] as const) {
+  test(`F016 PASS1 acknowledged child overrides survive older ${history} history`, async ({ page }) => {
+    const prompts: unknown[] = []
+    const commands: unknown[] = []
+    const generations: unknown[] = []
+    const switches: unknown[] = []
+
+    const messages: SessionMessageInfo[] = [
+      {
+        id: "msg_history",
+        type: "user",
+        time: { created: 1 },
+        text: "Older selection",
+        metadata: { agent: "build", model: { providerID: "opencode", modelID: "child-model", variant: history } },
+      },
+    ]
+
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === `/api/session/${childID}/model`)
+        switches.push(request.postDataJSON())
+    })
+
+    const workspace = await mockWorkspace(page, {
+      name: "F016Acknowledgement",
+      provider: provider({ id: "child-model", name: "Child model", variants: { high: {} } }),
+      sessions: [
+        { id: parentID, title: parentTitle },
+        {
+          id: childID,
+          parentID,
+          title: childTitle,
+          agent: "build",
+          model: { id: "child-model", providerID: "opencode", variant: history },
+        },
+      ],
+      pageMessages: (id) => ({ items: id === childID ? messages : [] }),
+      message: (_, id) => messages.find((message) => message.id === id),
+      commands: [{ name: "review", template: "Review" }],
+      onCommand: (input) => void commands.push(input),
+      onPrompt: (input) => void prompts.push(input),
+      generate: (input) => {
+        generations.push(input)
+
+        return { text: "Synthetic side answer" }
+      },
+      seed: { tabs: [parentID] },
+    })
+
+    await page.goto(sessionHref(childID))
+    const editor = page.locator('[data-component="composer-editor"]')
+    const variant = page.getByRole("button", { name: "Choose model variant", exact: true })
+    await expect(editor).toBeEditable()
+    await expect(variant).toHaveText(history)
+
+    for (const [index, choice] of [history === "default" ? "high" : "default", history].entries()) {
+      await editor.hover()
+      await variant.click()
+      await page.getByRole("menuitemradio", { name: choice, exact: true }).click()
+      await editor.fill(`/btw Side question ${index}`)
+      await editor.press("Enter")
+      await expect.poll(() => generations.length).toBe(index + 1)
+      expect(switches.at(-1)).toEqual({ model: { id: "child-model", providerID: "opencode", variant: choice } })
+
+      const model = { id: "child-model", providerID: "opencode", variant: choice }
+      Object.assign(workspace.sessions.find((session) => session.id === childID)!, { model })
+      const eventID = `evt_f016_ack_${index}`
+      messages.push({
+        id: eventID.replace("evt_", "msg_"),
+        type: "model-switched",
+        model,
+        time: { created: index + 2 },
+      })
+      await workspace.push([
+        {
+          id: eventID,
+          created: index + 2,
+          type: "session.model.selected",
+          durable: { aggregateID: childID, seq: index + 1, version: 1 },
+          location: { directory: workspace.directory },
+          data: { sessionID: childID, model },
+        },
+      ])
+      await expect(page.locator('[data-slot="session-btw-panel"]')).toContainText("Synthetic side answer")
+      await expect(variant).toHaveText(choice)
+      await editor.fill(`/review Command ${index}`)
+      await editor.press("Enter")
+      await expect.poll(() => commands.length).toBe(index + 1)
+      expect(commands.at(-1)).toMatchObject({ sessionID: childID, body: { name: "review", text: `Command ${index}` } })
+      expect(switches.at(-1)).toEqual({ model })
+      await editor.fill(`Prompt ${index}`)
+      await editor.press("Enter")
+      await expect.poll(() => prompts.length).toBe(index + 1)
+      expect(prompts.at(-1)).toMatchObject({
+        sessionID: childID,
+        body: {
+          metadata: { agent: "build", model: { providerID: "opencode", modelID: "child-model", variant: choice } },
+        },
+      })
+    }
+  })
+}
+
+test("F016 explicit invalid Task identity never guesses a similarly titled child", async ({ page }) => {
+  await setupTimeline(page, {
+    sessions: [session(), session({ id: "ses_guess", parentID: sessionID, title: "Guess" })],
+    messages: [
+      userMessage(),
+      assistantMessage([
+        toolPart(
+          "prt_invalid_task",
+          "subagent",
+          "completed",
+          { description: "Guess", task_id: "ses_guess" },
+          {
+            metadata: { sessionID: "" },
+          },
+        ),
+      ]),
+    ],
+  })
+  const tool = page.locator('[data-timeline-part-id="prt_invalid_task"]')
+  await expect(tool.getByRole("button", { name: "Tool details", exact: true })).toBeVisible()
+  await expect(tool.getByRole("link")).toHaveCount(0)
+})
+
+for (const broken of ["missing", "cycle"] as const) {
+  test(`F016 ${broken} ancestry never creates a partial root tab or trail`, async ({ page }) => {
+    await mockWorkspace(page, {
+      name: "F016BrokenLineage",
+      sessions: [
+        { id: childID, parentID, title: childTitle },
+        ...(broken === "cycle" ? [{ id: parentID, parentID: childID, title: parentTitle }] : []),
+      ],
+      seed: { tabs: [] },
+    })
+    await page.goto(sessionHref(childID))
+    await expectSessionTitle(page, childTitle)
+    await expect(page.locator('[data-slot="session-title-ancestors"] button')).toHaveCount(0)
+    await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(0)
+  })
+}
+
+test("F016 child overrides survive reload without changing root or siblings", async ({ page }) => {
+  const prompts: unknown[] = []
+  await mockWorkspace(page, {
+    name: "F016Isolation",
+    provider: provider({ id: "child-model", name: "Child model", variants: { high: {} } }),
+    sessions: [
+      {
+        id: parentID,
+        title: parentTitle,
+        agent: "build",
+        model: { id: "child-model", providerID: "opencode", variant: "default" },
+      },
+      {
+        id: childID,
+        parentID,
+        title: childTitle,
+        agent: "build",
+        model: { id: "child-model", providerID: "opencode" },
+      },
+      {
+        id: grandchildID,
+        parentID,
+        title: grandchildTitle,
+        agent: "build",
+        model: { id: "child-model", providerID: "opencode" },
+      },
+    ],
+    seed: { tabs: [parentID] },
+    onPrompt: (input) => void prompts.push(input),
+  })
+  await page.goto(sessionHref(childID))
+  const editor = page.locator('[data-component="composer-editor"]')
+  const variant = page.getByRole("button", { name: "Choose model variant", exact: true })
+  await expect(editor).toBeEditable()
+  await editor.hover()
+  await variant.click()
+  await page.getByRole("menuitemradio", { name: "high", exact: true }).click()
+  await expect(variant).toHaveText("high")
+  await page.reload()
+  await expect(variant).toHaveText("high")
+  await page.locator(`[data-slot="session-title-parent"][data-session-id="${parentID}"]`).click()
+  await expectSessionTitle(page, parentTitle)
+  await expect(variant).toHaveText("default")
+  await page.goto(sessionHref(grandchildID))
+  await expect(editor).toBeEditable()
+  await expect(variant).toHaveText("default")
+  await page.goto(sessionHref(childID))
+  await expect(variant).toHaveText("high")
+  await editor.hover()
+  await variant.click()
+  await page.getByRole("menuitemradio", { name: "default", exact: true }).click()
+  await editor.fill("Only this child")
+  await editor.press("Enter")
+  await expect.poll(() => prompts.length).toBe(1)
+  expect(prompts).toMatchObject([{ sessionID: childID, body: { metadata: { model: { variant: "default" } } } }])
+  await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(1)
+})
+
+test("F016 parent title updates retain the deep child's root tab and route", async ({ page }) => {
+  const events: OpenCodeEvent[] = []
+  await setup(page, () => events.splice(0, 1), 1)
+  await page.goto(sessionHref(grandchildID))
+  await expectSessionTitle(page, grandchildTitle)
+  await expect(page.locator(`[data-slot="session-title-ancestors"] [data-session-id="${childID}"]`)).toHaveText(
+    childTitle,
+  )
+  events.push({
+    id: "evt_f016_parent_title",
+    created: 1700000004000,
+    type: "session.renamed",
+    durable: { aggregateID: childID, seq: 1, version: 1 },
+    location: { directory },
+    data: { sessionID: childID, title: "Renamed parent" },
+  })
+  await expect(page.locator(`[data-slot="session-title-ancestors"] [data-session-id="${childID}"]`)).toHaveText(
+    "Renamed parent",
+  )
+  await expect(page).toHaveURL(sessionHref(grandchildID))
+  await expectSessionTitle(page, grandchildTitle)
+  await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(1)
+  await page.getByRole("button", { name: "Home", exact: true }).click()
+  await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-link]')).toHaveAttribute(
+    "href",
+    sessionHref(grandchildID),
+  )
+})
+
+test("F016 current task metadata wins over old task ID", async ({ page }) => {
+  await setupTimeline(page, {
+    sessions: [
+      session(),
+      session({ id: childID, parentID: sessionID, title: childTitle }),
+      session({ id: "ses_old", parentID: sessionID, title: "Old task" }),
+    ],
+    messages: [
+      userMessage(),
+      assistantMessage([
+        toolPart(
+          "prt_current_task",
+          "subagent",
+          "completed",
+          { description: "Inspect", task_id: "ses_old" },
+          {
+            metadata: { sessionId: childID },
+          },
+        ),
+      ]),
+    ],
+  })
+  const card = page.locator('[data-timeline-part-id="prt_current_task"]')
+  await expect(card.getByRole("link")).toHaveAttribute("href", sessionHref(childID))
+  await card.getByRole("link").press("Enter")
+  await expect(page).toHaveURL(sessionHref(childID))
+})
+
+for (const activation of ["click", "modified", "auxiliary"] as const) {
+  test(`F016 unobserved task ID must pass fetched parent validation for ${activation}`, async ({ page }) => {
+    await setupTimeline(page, {
+      sessions: [session(), session({ id: "ses_foreign", parentID: "ses_other_root", title: "Foreign task" })],
+      messages: [
+        userMessage(),
+        assistantMessage([
+          toolPart("prt_foreign_task", "subagent", "completed", { description: "Inspect", task_id: "ses_foreign" }),
+        ]),
+      ],
+    })
+    const fetched = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/session/ses_foreign")
+    const link = page.locator('[data-timeline-part-id="prt_foreign_task"]').getByRole("link")
+
+    if (activation === "click") await link.click()
+
+    if (activation === "modified") await link.dispatchEvent("click", { button: 0, ctrlKey: true })
+
+    if (activation === "auxiliary") await link.dispatchEvent("auxclick", { button: 1 })
+    await fetched
+    await expect(page).toHaveURL(sessionHref(sessionID))
+    await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(1)
+  })
+}
+
+for (const pending of ["exact fetch", "native sync"] as const) {
+  for (const destination of ["route", "server"] as const) {
+    test(`F016 PASS1 pending ${pending} cannot retarget a changed ${destination} owner`, async ({ page }) => {
+      const otherID = "ses_owner_other"
+
+      const config = (remote: boolean) => ({
+        directory,
+        project: project({ id: projectID, directory }),
+        provider: provider(),
+        listedSessionIDs: [parentID, otherID],
+        sessions: [
+          session({ id: parentID, location: { directory }, title: remote ? "Remote parent" : parentTitle }),
+          session({ id: childID, location: { directory }, parentID, title: childTitle }),
+          session({ id: otherID, location: { directory }, title: "Selected elsewhere" }),
+        ],
+        pageMessages: (id: string) => ({ items: id === parentID ? parentMessages() : [] }),
+      })
+
+      const servers = await mockServers(page, { [SERVER]: config(false), [REMOTE_SERVER]: config(true) })
+      await seed(page, {
+        servers: [REMOTE_SERVER],
+        tabs: [parentID, otherID, { session: parentID, server: REMOTE_SERVER }],
+      })
+      await page.goto(sessionHref(pending === "native sync" ? childID : parentID))
+
+      if (pending === "native sync") {
+        await expectSessionTitle(page, childTitle)
+        await page.locator('[data-slot="session-title-parent"]').click()
+      }
+
+      await expectSessionTitle(page, parentTitle)
+      const held = await holdRoute(page, new RegExp(`^${SERVER}/api/session/${childID}(\\?|$)`), { method: "GET" })
+
+      try {
+        if (pending === "native sync") {
+          await servers[SERVER]!.transport.send({
+            id: "evt_owner_created",
+            type: "session.created",
+            created: 4,
+            durable: { aggregateID: childID, seq: 1, version: 1 },
+            location: { directory },
+            data: { sessionID: childID, parentID, projectID, location: { directory }, slug: childID, version: "2.2.5" },
+          })
+          await held.arrived
+        }
+
+        await page.locator('[data-timeline-part-id="call_subagent_0001"]').getByRole("link").click()
+        await held.arrived
+        await expect(page).toHaveURL(sessionHref(parentID))
+        const href = destination === "route" ? sessionHref(otherID) : sessionHref(parentID, REMOTE_SERVER)
+        await page.locator(`[data-titlebar-tab-link][href="${href}"]`).click()
+        await expect(page).toHaveURL(href)
+        await expectSessionTitle(page, destination === "route" ? "Selected elsewhere" : "Remote parent")
+
+        const completed = page.waitForResponse(
+          (response) =>
+            response.url().startsWith(`${SERVER}/api/session/${childID}`) &&
+            new URL(response.url()).pathname.endsWith(childID),
+        )
+
+        held.release()
+        await (await completed).finished()
+        await servers[destination === "route" ? SERVER : REMOTE_SERVER]!.transport.send({
+          id: "evt_owner_selected",
+          type: "session.renamed",
+          created: 5,
+          durable: { aggregateID: destination === "route" ? otherID : parentID, seq: 1, version: 1 },
+          location: { directory },
+          data: { sessionID: destination === "route" ? otherID : parentID, title: "Still selected" },
+        })
+        await expectSessionTitle(page, "Still selected")
+        await expect(page).toHaveURL(href)
+        await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(3)
+        await expect(
+          page.locator(`[data-titlebar-tab-link][href="${sessionHref(childID, REMOTE_SERVER)}"]`),
+        ).toHaveCount(0)
+      } finally {
+        held.release()
+      }
+    })
+  }
+}
+
+for (const failure of ["missing", "failed"] as const) {
+  test(`F016 PASS1 copied lineage cannot borrow another server's ${failure} root`, async ({ page }) => {
+    const messages: SessionMessageInfo[] = [
+      {
+        id: "msg_copied_task",
+        type: "assistant",
+        agent: "build",
+        model: { id: "test", providerID: "opencode" },
+        time: { created: 1, completed: 2 },
+        content: [
+          {
+            id: "call_copied_task",
+            type: "tool",
+            name: "subagent",
+            time: { created: 1, completed: 2 },
+            state: {
+              status: "completed",
+              input: { description: "Open copied child" },
+              content: [{ type: "text", text: "Done" }],
+              metadata: { sessionID: grandchildID },
+            },
+          },
+        ],
+      },
+    ]
+
+    const config = (remote: boolean) => ({
+      directory,
+      project: project({ id: projectID, directory }),
+      provider: provider(),
+      sessions: [
+        ...(!remote ? [session({ id: parentID, location: { directory }, title: "A root" })] : []),
+        session({ id: childID, parentID, location: { directory }, title: remote ? "B parent" : "A parent" }),
+        session({
+          id: grandchildID,
+          parentID: childID,
+          location: { directory },
+          title: remote ? "B child" : "A child",
+        }),
+      ],
+      pageMessages: (id: string) => ({ items: id === childID ? messages : [] }),
+    })
+
+    const servers = await mockServers(page, { [SERVER]: config(false), [REMOTE_SERVER]: config(true) })
+    await seed(page, { servers: [REMOTE_SERVER], tabs: [parentID, { session: childID, server: REMOTE_SERVER }] })
+    await page.goto(sessionHref(grandchildID))
+    await expectSessionTitle(page, "A child")
+    await expect(page.locator('[data-slot="session-title-ancestor"]')).toHaveText("A root")
+    await servers[REMOTE_SERVER]!.transport.waitForConnection()
+    {
+      const fetched = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).origin === REMOTE_SERVER &&
+          new URL(response.url()).pathname === `/api/session/${grandchildID}`,
+      )
+
+      await servers[REMOTE_SERVER]!.transport.send({
+        id: "evt_copied_created",
+        type: "session.created",
+        created: 3,
+        durable: { aggregateID: grandchildID, seq: 1, version: 1 },
+        location: { directory },
+        data: {
+          sessionID: grandchildID,
+          parentID: childID,
+          projectID,
+          location: { directory },
+          slug: grandchildID,
+          version: "2.2.5",
+        },
+      })
+      await (await fetched).finished()
+    }
+
+    const requested = Promise.withResolvers<void>()
+    const released = Promise.withResolvers<void>()
+    await page.route(new RegExp(`^${REMOTE_SERVER}/api/session/${parentID}(\\?|$)`), async (route) => {
+      if (route.request().method() !== "GET") return route.fallback()
+      requested.resolve()
+      await released.promise
+
+      if (failure === "failed")
+        return route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          headers: { "access-control-allow-origin": "*" },
+          body: JSON.stringify({ message: "Synthetic root failure" }),
+        })
+
+      return route.fallback()
+    })
+
+    try {
+      await page.locator(`[data-titlebar-tab-link][href="${sessionHref(childID, REMOTE_SERVER)}"]`).click()
+      await expectSessionTitle(page, "B parent")
+      await requested.promise
+      await page.locator('[data-timeline-part-id="call_copied_task"]').getByRole("link").click()
+      await expect(page).toHaveURL(sessionHref(grandchildID, REMOTE_SERVER))
+      await expectSessionTitle(page, "Open copied child")
+      const tabs = page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')
+      await expect(tabs).toHaveCount(2)
+      await expect(
+        tabs.locator(`[data-titlebar-tab-link][href="${sessionHref(parentID, REMOTE_SERVER)}"]`),
+      ).toHaveCount(0)
+
+      const completed = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).origin === REMOTE_SERVER &&
+          new URL(response.url()).pathname === `/api/session/${parentID}`,
+      )
+
+      released.resolve()
+      expect((await completed).status()).toBe(failure === "failed" ? 500 : 404)
+      await servers[REMOTE_SERVER]!.transport.send({
+        id: "evt_copied_retained",
+        type: "session.renamed",
+        created: 6,
+        durable: { aggregateID: childID, seq: 1, version: 1 },
+        location: { directory },
+        data: { sessionID: childID, title: "B retained owner" },
+      })
+      await expect(tabs.locator('[data-slot="tab-title"]', { hasText: "B retained owner" })).toBeVisible()
+      await expect(tabs).toHaveCount(2)
+      await expect(page).toHaveURL(sessionHref(grandchildID, REMOTE_SERVER))
+    } finally {
+      released.resolve()
+    }
+  })
+}
 
 test("navigates to a subagent child session missing from the session list", async ({ page }) => {
   await setup(page)
@@ -73,7 +1172,10 @@ test("keeps the parent title anchored when opening a subagent", async ({ page })
     // Measuring before then can read the detached heading, whose empty bounds put the start at 0.
     const card = page.locator(`a[href="${sessionHref(childID)}"]`)
     await expect(card).toBeVisible()
-    const start = await titleInlineStart(page.locator("[data-session-title]").getByRole("heading", { name: parentTitle }))
+
+    const start = await titleInlineStart(
+      page.locator("[data-session-title]").getByRole("heading", { name: parentTitle }),
+    )
 
     await card.click()
     await expectSessionTitle(page, taskDescription)
@@ -423,7 +1525,120 @@ test.describe("session ID links", () => {
     await expect(markdown.locator("code")).toHaveText(missing)
     await expectPath(page, sessionHref(sessionID))
   })
+
+  for (const existing of [false, true]) {
+    test(`F016 PASS1 child reference ${existing ? "reuses" : "creates"} only its root tab`, async ({ page }) => {
+      const rootID = "ses_reference_root"
+      const anchorID = "ses_reference_anchor"
+
+      const workspace = await mockWorkspace(page, {
+        name: "F016Reference",
+        sessions: [
+          { id: sessionID, title: "Reference source" },
+          { id: rootID, title: "Referenced root" },
+          { id: anchorID, title: "Order anchor" },
+          { id: target, parentID: rootID, title: "Referenced child" },
+        ],
+        pageMessages: (id) => ({
+          items:
+            id === sessionID
+              ? [
+                  {
+                    id: "msg_reference",
+                    type: "assistant",
+                    agent: "build",
+                    model: { id: "claude-opus-4-6", providerID: "opencode" },
+                    time: { created: 1, completed: 2 },
+                    content: [{ type: "text", id: "prt_reference", text: `Visit ${target}.` }],
+                  },
+                ]
+              : [],
+        }),
+        seed: { tabs: existing ? [sessionID, rootID, anchorID] : [sessionID, anchorID] },
+      })
+
+      await page.goto(sessionHref(sessionID))
+      await expectSessionTitle(page, "Reference source")
+      await workspace.push([
+        {
+          id: "evt_reference_created",
+          type: "session.created",
+          created: 3,
+          durable: { aggregateID: target, seq: 1, version: 1 },
+          location: { directory: workspace.directory },
+          data: {
+            sessionID: target,
+            parentID: rootID,
+            projectID: workspace.projectID,
+            location: { directory: workspace.directory },
+            slug: target,
+            version: "2.2.5",
+          },
+        },
+      ])
+
+      const reference = page
+        .locator('[data-component="markdown"]')
+        .getByRole("button", { name: "Referenced child", exact: true })
+
+      await expect(reference).toBeVisible()
+      await reference.press("Enter")
+      await expect(page).toHaveURL(sessionHref(target))
+      await expectSessionTitle(page, "Referenced child")
+      const tabs = page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')
+      await expect(tabs).toHaveCount(3)
+      await expect(tabs.locator('[data-slot="tab-title"]')).toHaveText(
+        existing
+          ? ["Reference source", "Referenced root", "Order anchor"]
+          : ["Reference source", "Order anchor", "Referenced root"],
+      )
+      await expect(tabs.filter({ has: page.locator('[data-titlebar-tab][data-active="true"]') })).toContainText(
+        "Referenced root",
+      )
+      await page.getByRole("button", { name: "Home", exact: true }).click()
+      await page.locator(`[data-titlebar-tab-link][href="${sessionHref(target)}"]`).click()
+      await expectSessionTitle(page, "Referenced child")
+      await page.reload()
+      await expectSessionTitle(page, "Referenced child")
+      await expect(tabs).toHaveCount(3)
+      await expect(tabs.locator('[data-slot="tab-title"]')).toHaveText(
+        existing
+          ? ["Reference source", "Referenced root", "Order anchor"]
+          : ["Reference source", "Order anchor", "Referenced root"],
+      )
+      await page.setViewportSize({ width: 390, height: 844 })
+      await expect(page.locator('[data-slot="mobile-tabs-trigger"]')).toContainText("3")
+    })
+  }
 })
+
+async function openDescendantSearch(page: Page, ingress: (typeof searchIngresses)[number], target: string) {
+  if (ingress === "palette") await page.keyboard.press("Control+k")
+
+  if (ingress === "sessions") {
+    await page.keyboard.press("Control+k")
+    await page.getByRole("dialog").getByRole("combobox").fill("Search sessions")
+    await page
+      .getByRole("dialog")
+      .getByRole("option", { name: /^Search sessions/ })
+      .click()
+    await expect(page.getByRole("dialog").getByRole("combobox")).toHaveAttribute("placeholder", "Search sessions")
+  }
+
+  if (ingress === "transcript") await page.keyboard.press("Control+Shift+f")
+  const dialog = page.getByRole("dialog")
+
+  const query =
+    ingress === "transcript"
+      ? dialog.getByRole("combobox", { name: "Search transcript content", exact: true })
+      : dialog.getByRole("combobox")
+
+  await query.fill(ingress === "transcript" ? "needle" : target)
+  const option = dialog.getByRole("option", { name: /Search descendant/ })
+  await expect(option).toBeVisible()
+
+  return { dialog, query, option }
+}
 
 async function setup(page: Page, events?: () => OpenCodeEvent[], nestedDepth: 0 | 1 | 2 = 0) {
   await mockWorkspace(page, {
@@ -439,35 +1654,11 @@ async function setup(page: Page, events?: () => OpenCodeEvent[], nestedDepth: 0 
         : []),
     ],
     pageMessages: (sessionID) => ({ items: sessionID === parentID ? parentMessages() : [] }),
+    listedSessionIDs: [parentID],
     events,
     eventRetry: events ? 16 : undefined,
     seed: { tabs: [parentID] },
   })
-  // The child session resolves by ID but is absent from the session list,
-  // matching a subagent session that has not been loaded into the list cache yet.
-  await page.route(
-    (url) => url.pathname === "/api/session" && url.port === serverPort,
-    (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        headers: { "access-control-allow-origin": "*" },
-        body: JSON.stringify({
-          data: [
-            currentSession({
-              id: parentID,
-              slug: parentID,
-              projectID,
-              directory,
-              title: parentTitle,
-              version: "dev",
-              time: { created: 1700000000000, updated: 1700000000000 },
-            }),
-          ],
-          cursor: {},
-        }),
-      }),
-  )
 }
 
 function titleInlineStart(title: Locator) {

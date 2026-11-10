@@ -6,8 +6,9 @@ import { createMemo, onCleanup, untrack, type ParentProps } from "solid-js"
 import { useProviders } from "@/providers/catalog/providers"
 import { LocalProvider } from "@/providers/models/selection"
 import type { ServerConnection } from "@/runtime/server/registry"
-import { sessionHref } from "@/shell/routes/session"
-import { useData } from "@/runtime/server/current"
+import { rootSession, sessionHref } from "@/shell/routes/session"
+import { useServer } from "@/runtime/server/current"
+import { useGlobal } from "@/runtime/server/runtime"
 import { useServerSDK } from "@/runtime/server/client"
 import { findSessionTab, useTabs } from "@/shell/tabs/tabs"
 import { readLocalImage } from "@/runtime/server/image"
@@ -15,6 +16,7 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { showToast } from "@/shell/notifications/toast"
 import { createTurnDiffCache } from "@/session/timeline/turn-diffs"
 import { useSettings } from "@/settings/model"
+import { useCurrentRoute } from "@/shell/state/layout"
 
 export function SessionUIProvider(
   props: ParentProps<{
@@ -24,12 +26,27 @@ export function SessionUIProvider(
 ) {
   const navigate = useNavigate()
   const params = useParams()
-  const data = useData()
+  const server = useServer()
+  const global = useGlobal()
+  const data = server.ctx.data
+  const currentRoute = useCurrentRoute()
   const serverSDK = useServerSDK()
   const tabs = useTabs()
   const language = useLanguage()
   const settings = useSettings()
   const directory = () => props.directory
+  let active = true
+  onCleanup(() => {
+    active = false
+  })
+
+  const owns = (owner: ReturnType<typeof currentRoute>) =>
+    active &&
+    owner === currentRoute() &&
+    owner.type === "session" &&
+    owner.server === props.server &&
+    owner.server === server.key &&
+    global.serverCtx(owner.server) === server.ctx
 
   const readImage = createMemo<ReadMarkdownImage>(() => {
     const dir = directory()
@@ -40,31 +57,80 @@ export function SessionUIProvider(
   const href = (sessionID: string) => sessionHref(props.server, sessionID)
 
   const navigateToSession = async (sessionID: string) => {
+    const owner = currentRoute()
+
+    if (owner.type !== "session" || !owns(owner)) return
+    const parentID = owner.sessionId
+
+    const session =
+      data.session.get(sessionID) ?? (await serverSDK.api.session.get({ sessionID }).catch(() => undefined))
+
+    if (
+      !owns(owner) ||
+      !session ||
+      session.id !== sessionID ||
+      session.id === parentID ||
+      session.parentID !== parentID ||
+      session.time.archived
+    )
+      return
+    data.session.remember(session)
+
     const tab = tabs.store.find(
       (item) =>
         item.type === "session" &&
-        item.server === props.server &&
-        (item.sessionId === params.id || item.routeSessionId === params.id),
+        item.server === owner.server &&
+        (item.sessionId === parentID || item.routeSessionId === parentID),
     )
 
-    if (tab?.type === "session") tabs.rememberSessionRoute(tab, sessionID, params.id)
+    if (tab?.type === "session") tabs.rememberSessionRoute(tab, sessionID, parentID)
     await data.session.sync(sessionID).catch(() => undefined)
-    navigate(href(sessionID))
+
+    if (!owns(owner)) return
+    navigate(sessionHref(owner.server, sessionID))
   }
 
   const openReferencedSession = async (sessionID: string) => {
+    const owner = currentRoute()
+
+    if (!owns(owner)) return
     // The transcript may mention a session from another server (or one that was deleted).
     // Resolve it on this server before touching tabs or the current route.
     const session = await serverSDK.api.session.get({ sessionID }).catch(() => undefined)
 
-    if (!session || session.time.archived) {
+    if (!owns(owner)) return
+
+    if (!session || session.id !== sessionID || session.time.archived) {
       showToast({ title: language.t("session.error.notFound") })
 
       return
     }
 
     data.session.remember(session)
-    tabs.select(tabs.addSessionTab({ server: props.server, sessionId: session.id }))
+
+    const root = await rootSession(session, async (id) => {
+      const cached = data.session.get(id)
+
+      if (cached) return cached
+      const ancestor = await serverSDK.api.session.get({ sessionID: id })
+
+      if (!owns(owner)) throw new Error("Session navigation owner changed")
+      data.session.remember(ancestor)
+
+      return ancestor
+    }).catch(() => undefined)
+
+    if (!root || !owns(owner)) return
+
+    const tab = tabs.addSessionTab({
+      server: server.key,
+      sessionId: root.id,
+      routeSessionId: session.parentID ? session.id : undefined,
+      routeParentId: session.parentID,
+    })
+
+    if (tab.type === "session") tabs.rememberSessionRoute(tab, session.id, session.parentID)
+    tabs.select(tab)
   }
 
   const sessionTitle = (id: string) => {

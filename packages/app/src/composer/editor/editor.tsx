@@ -292,6 +292,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
               data-component="composer-editor"
               role="textbox"
               aria-multiline="true"
+              aria-readonly={props.readOnly || props.disabled || undefined}
               aria-label={i18n.t("ui.promptInput.label")}
               aria-controls={state.popover.type === "history" ? suggestionsID : undefined}
               dir={state.mode === "normal" ? "auto" : "ltr"}

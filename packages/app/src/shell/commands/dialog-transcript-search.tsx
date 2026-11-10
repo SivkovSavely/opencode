@@ -10,9 +10,9 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { useGlobal } from "@/runtime/server/runtime"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { useLayout } from "@/shell/state/layout"
-import { useTabs } from "@/shell/tabs/tabs"
 import { sessionHref } from "@/shell/routes/session"
 import { uuid } from "@opencode/util/uuid"
+import { createSessionSearchOpener } from "./palette"
 import {
   createTranscriptPagination,
   localDateBounds,
@@ -33,7 +33,7 @@ export function DialogTranscriptSearch() {
   const global = useGlobal()
   const registry = useServers()
   const layout = useLayout()
-  const tabs = useTabs()
+  const openSession = createSessionSearchOpener()
   const navigate = useNavigate()
   const id = createUniqueId()
   const route = layout.route()
@@ -413,14 +413,15 @@ export function DialogTranscriptSearch() {
     const conn = registry.list.find((conn) => ServerConnection.key(conn) === result.server)
 
     if (!conn) return
-    global.ensureServerCtx(conn).projects.touch(result.hit.directory)
     const target = { messageID: result.hit.messageID, partID: result.hit.partID }
-    tabs.select(tabs.addSessionTab({ server: ServerConnection.key(conn), sessionId: result.hit.sessionID }))
-    navigate(
-      `${sessionHref(ServerConnection.key(conn), result.hit.sessionID)}#search:${encodeURIComponent(JSON.stringify(target))}`,
-      { state: { transcriptSearch: uuid() } },
+    void openSession(
+      { server: ServerConnection.key(conn), sessionID: result.hit.sessionID, directory: result.hit.directory },
+      () =>
+        navigate(
+          `${sessionHref(ServerConnection.key(conn), result.hit.sessionID)}#search:${encodeURIComponent(JSON.stringify(target))}`,
+          { state: { transcriptSearch: uuid() } },
+        ),
     )
-    dialog.close()
   }
 
   const visible = createMemo(() => {

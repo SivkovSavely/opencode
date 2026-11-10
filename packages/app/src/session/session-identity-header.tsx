@@ -469,9 +469,12 @@ export function SessionAncestorTrail(props: {
     const seen = new Set([props.sessionID])
     let id: string | undefined = props.parentID
 
-    while (id && !seen.has(id)) {
+    while (id) {
+      if (seen.has(id)) return []
       seen.add(id)
       const info = server.ctx.data.session.get(id)
+
+      if (!info) return []
       path.unshift({
         id,
         title:

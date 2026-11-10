@@ -38,6 +38,14 @@ test("new empty and invalid generations clear the previous candidate scan warnin
 test("legacy IME Enter 229 preserves the dialog, query, location and default action", async ({ page }) => {
   await openSession(page, {
     name: "TranscriptLegacyIME",
+    sessions: [
+      { id: "ses_transcriptlegacyime", title: "TranscriptLegacyIME" },
+      { id: "ses_search", title: "Closed historical session" },
+    ],
+    seed: { tabs: ["ses_transcriptlegacyime"] },
+    pageMessages: (id) => ({
+      items: id === "ses_search" ? [{ id: "msg_search", type: "user", text: "needle", time: { created: 1 } }] : [],
+    }),
     transcript: { search: () => transcriptPage([transcriptHit()]) },
   })
   await page.keyboard.press("Control+Shift+f")

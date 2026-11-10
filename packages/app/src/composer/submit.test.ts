@@ -76,16 +76,46 @@ function fresh(state: ComposerStateTarget, start: NewSessionComposerAdapter["sta
   return { kind: "new-session", state, ready: () => true, controls, working: () => false, submitted() {}, start }
 }
 
+test("F016 unavailable selection blocks client commands without clearing the draft", async () => {
+  const state = createMemoryComposerState({ prompt: "/btw question" }).capture()
+  const calls: string[] = []
+
+  const adapter = active(state, session({ calls }), () => ({
+    ...controls(),
+    agents: { ...controls().agents, current: "" },
+  }))
+
+  const submit = submitInput(
+    adapter,
+    {
+      missingSelection: () => void calls.push("missing"),
+      unqueueable() {},
+      failed: () => void calls.push("failed"),
+    },
+    "normal",
+    () => [],
+    [],
+    () => () => void calls.push("command"),
+  )
+
+  await submit.submit(new Event("submit"))
+  expect(calls).toEqual(["missing"])
+  expect(state.current()[0]).toMatchObject({ content: "/btw question" })
+})
+
 test("F015 Stop during preparation prevents a late successful start from dispatching", async () => {
   const state = createMemoryComposerState({ prompt: "do not dispatch" }).capture()
   const pending = Promise.withResolvers<void>()
   const entered = Promise.withResolvers<void>()
   const calls: string[] = []
+
   const adapter = fresh(state, async () => {
     entered.resolve()
     await pending.promise
+
     return { session: session({ calls }), cleanupReady: Promise.resolve() }
   })
+
   const submit = submitInput(adapter)
   const sending = submit.submit(new Event("submit"))
   await entered.promise
@@ -109,6 +139,7 @@ test("F015 captures destination before attachment hydration can change the visib
     getBlob: async () => {
       entered.resolve()
       await release.promise
+
       return new Blob(["fixture"], { type: "image/png" })
     },
   })
@@ -123,11 +154,14 @@ test("F015 captures destination before attachment hydration can change the visib
   )
   let directory = "/first"
   const files: string[] = []
+
   const adapter = fresh(state, async () => {
     throw new Error("uncaptured start")
   })
+
   adapter.capture = () => {
     const captured = directory
+
     return async () => ({
       session: {
         ...session({
@@ -142,6 +176,7 @@ test("F015 captures destination before attachment hydration can change the visib
       cleanupReady: Promise.resolve(),
     })
   }
+
   const submit = submitInput(adapter)
   const sending = submit.submit(new Event("submit"))
   await entered.promise
@@ -159,19 +194,24 @@ test("F015 preparation locks one draft without blocking another destination", as
   const release = Promise.withResolvers<void>()
   const ready = Promise.withResolvers<void>()
   const sent = Promise.withResolvers<void>()
+
   const submits = ["/first", "/second"].map((directory) => {
     const state = createMemoryComposerState({ prompt: directory }).capture()
+
     return submitInput(
       fresh(state, async () => {
         entered.push(directory)
+
         if (entered.length === 2) ready.resolve()
         await release.promise
+
         return {
           session: {
             ...session({
               calls: [],
               prompt: async () => {
                 dispatched.push(directory)
+
                 if (dispatched.length === 2) sent.resolve()
               },
             }),
@@ -182,6 +222,7 @@ test("F015 preparation locks one draft without blocking another destination", as
       }),
     )
   })
+
   const first = submits[0]!.submit(new Event("submit"))
   await submits[0]!.submit(new Event("submit"))
   const second = submits[1]!.submit(new Event("submit"))
@@ -303,6 +344,7 @@ describe("Composer submission", () => {
     const captured: SessionQueue.Payload[] = []
     const ctl = controls()
     ctl.model.selection = { ...selection, variant: { ...selection.variant, current: () => undefined } }
+
     const submit = submitInput(
       active(state, session({ calls: [] }), () => ctl),
       undefined,
@@ -319,6 +361,7 @@ describe("Composer submission", () => {
         success() {},
       },
     )
+
     await submit.submit(new Event("submit"))
     expect(captured).toMatchObject([{ model: { variant: "default" } }])
   })
@@ -334,6 +377,7 @@ describe("Composer submission", () => {
         putBlob: async () => "unused",
         getBlob: async () => {
           if (failed) throw new Error("blob driver unavailable")
+
           return new Blob(["fixture"], { type: "image/png" })
         },
       })
@@ -355,6 +399,7 @@ describe("Composer submission", () => {
       const errors: unknown[] = []
       const escaped: unknown[] = []
       const admitted = Promise.withResolvers<void>()
+
       const submit = submitInput(
         fresh(state, async () => ({
           session: session({
@@ -373,6 +418,7 @@ describe("Composer submission", () => {
           },
         },
       )
+
       await submit.submit(new Event("submit")).then(
         () => {},
         (error) => {
@@ -382,6 +428,7 @@ describe("Composer submission", () => {
       expect(state.current()).toHaveLength(2)
       expect(calls).toEqual([])
       failed = false
+
       if (changed) state.set([{ type: "text", content: "edited draft", start: 0, end: 12 }], 12)
       await submit.submit(new Event("submit"))
       await admitted.promise

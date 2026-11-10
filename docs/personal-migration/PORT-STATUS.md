@@ -1,6 +1,142 @@
 # Personal V1 to V2 port status
 
-## Current continuation - all remaining features, 2026-11-10
+## Current continuation - all remaining features, 2026-11-11
+
+F016/B27 is **verified for the documented supported baseline after parent integration**.
+All three independent reviews are exhausted. FINAL PASS3 corrections are tested and
+parent-accepted, **not independently re-reviewed**; no fourth review or clean final
+verdict is claimed. The complete [12S/35A/9D crosswalk](deep-subagent-navigation.md)
+retains native adaptations, source-only boundaries and platform limitations.
+
+Fresh parent post-correction checks in the active checkout passed: root
+`bun run check` 35/35 tasks (33 cached, 4.016s; SDK documentation zero problems,
+CLI catalog187), App owning52/0/169 assertions, Session UI347/0/947 assertions,
+and a fresh production-built browser selection90/90 using two workers/retries0.
+That selection includes the complete56-case navigation keeper, full18-case global
+transcript keeper and16 command-palette cases. It explicitly excludes only the
+five documented obsolete titlebar-search-control cases; no full shared-suite
+green claim follows. Build/lint diagnostics remain unsuppressed. Parent inspected
+the actual cached contents of all31 intended paths, including all three new files,
+and verified source hashes, canonical containment, generated stability and cleanup.
+
+Before/after benchmarks remain0/3/null; E2E typechecking retains13 outside
+diagnostics. All broader NOT GREEN results remain disclosed, with no performance
+neutrality, Windows/device, real-provider, restart, distributed, exactly-once,
+cutover or F020/F023/F031 certification. The local F016 commit is prepared with a
+separate `Behavior-Spec: F016` trailer. Work continues to F018/F019/F020 and every
+remaining available feature; F027 stays retired and missing F037-F039 are not
+invented. Parent integration artifacts are under `/tmp/opencode/f016-work/parent-*`.
+
+## Historical F016 writer checkpoints - 2026-11-10
+
+F016 is **IMPLEMENTED-UNVERIFIED / PENDING parent post-PASS3 canonical validation,
+actual cached inspection and integration. ALL3/3 reviews EXHAUSTED; final corrections
+tested, NOT independently re-reviewed. No fourth review or clean final verdict.**
+Final reviewer `ses_e38d7b718ffee293cR4u1MZg8s` completed all24 prior paths, the full
+1392-line keeper/native tab strip/full12S35A9D/end invariants and returned NEEDS
+CHANGES. Parent accepted three concrete defects. Their corrections now distinguish
+unavailable selection from blank Stop intent, resolve complete root ownership at
+all actual search-opening boundaries, and scope unavailable variant labels to
+children so root Default display matches outgoing Default. Working-child Send
+preserves text/image/running state without dispatch or interruption; intentional
+recovery and explicit/blank Stop still target the exact child. Home/session command
+palettes, Session search and transcript search retain exact descendant routes,
+transcript targets/state, order/focus/reload/mobile count without duplicate tabs.
+Missing/cycle/cancelled ancestry fails closed under native dialog/route/controller
+ownership. Search resolution stays read-only until native navigation; the shared
+legacy-IME keeper caught and now protects the eager-publication integration bug.
+Genuine pre-fix failures are separate from fixture mistakes in the raw evidence.
+
+Final production keeper56/56 normally and56/56 fully parallel, shared selected
+search cases34/34, six risk groups160/160 plus legacy-IME10/10 all use one immutable
+5550-file build atmax2workers/retries0. Actual Bun randomized owning cases520/520
+use seed1603; browser groups are shuffled externally with seed1603, no fabricated
+Playwright seed. Fresh App1087unit+305browser and separate Bun/official types pass.
+E2E13 outside-keeper diagnostics remain. The full shared39 run observed33pass/6fail;
+legacy-IME fixture/integration is corrected, but five obsolete titlebar Search
+sessions control cases remain explicitly excluded from final34, NOT claimed green.
+PASS3 before/after Home-controller benchmark0/3/null gives no metrics/neutrality;
+the before attempt follows earlier composer/search edits. All historical NOT GREENs
+remain. Scope31 retains all24 prior paths: five changed/19byte-identical, plus six
+necessary search-source owners and one owning shared fixture keeper. SessionUI,
+Client, public API/DB/dependency/generated surfaces remain unchanged. Exact31-path
+canonical/SHA/delta,13generated-byte,HEAD/index/cleanup and command evidence are in
+`/tmp/opencode/f016-work/pass3-*`; original/PASS1/PASS2/parent artifacts are preserved.
+The full [12S/35A/9D crosswalk](deep-subagent-navigation.md) keeps executed/native/
+source-only/platform limits distinct. Parent owns fresh canonical validation,
+actual cached inspection, acceptance/commit and continued all-feature work.
+Exclusive F016 writer stops without review, root canonical check, Git writes or F018.
+
+Historical PASS2 writer checkpoint:
+
+F016 is **IMPLEMENTED-UNVERIFIED / PENDING parent post-PASS2 canonical validation,
+FINAL review, actual cached inspection and integration; review2/3 used, one remains**.
+PASS2 reviewer `ses_e391926c1ffe2mTq23kVev1ipC` completed the full scope/native
+tab-strip/final invariants and returned NEEDS CHANGES, NOT a clean verdict:
+"[P2] Keep unavailable-variant rejection child-scoped" (`composer/submit.ts:559`).
+Parent freshly verified all23 PASS1 hashes, 13 generated outputs and empty index.
+Verified cause: the unconditional unavailable-variant guard rejected root native
+Default normalization; ordinary submission also interrupted an already-working
+root. The smallest typed fix exposes native optional parentID in the internal
+composer adapter and limits that rejection to active children. Root prompt,
+server-command and client-command behavior is restored without relaxing child
+read-only/intentional recovery or altering any of the four PASS1 corrections.
+Three genuine owning root reds (two unwanted interrupts) plus one existing child
+pass precede the fix; focused green4/4, full production keeper44/44 and shuffled
+risk40/40 use one immutable5550-file build, max2workers/retries0. Actual Bun
+randomized owning cases520/520 use seed1602; the browser driver shuffles groups
+with seed1602 but passes no fabricated Playwright seed flag. Fresh complete App
+1087unit+305browser and separate Bun/official types pass. E2E13 outside-keeper
+diagnostics and retained benchmark0/3/null remain NOT GREEN, with no performance
+or neutrality claim. Scope24 paths retains all23 prior paths: four changed,
+19 byte-identical, plus the existing internal adapter type. Shared E2E fixture,
+SessionUI, Client, public API and DB are unchanged in PASS2. Original and PASS1
+artifacts remain; current `/tmp/opencode/f016-work/pass2-*` evidence and the
+[12S/35A/9D crosswalk](deep-subagent-navigation.md) distinguish executed behavior,
+native/source-only adaptations and platform limits. Correction is owning-tested,
+NOT independently re-reviewed or parent-accepted. Parent owns fresh canonical
+validation, the one FINAL review, actual cached inspection, commit and continued
+all-feature work. The exclusive writer stops without F018 or Git writes.
+
+Historical PASS1 writer checkpoint:
+
+F016 is **IMPLEMENTED-UNVERIFIED / PENDING parent post-PASS1 canonical validation,
+review and integration; review1/3 used, two remain**. PASS1 reviewer
+`ses_e39a1f66cffe6Jyue1AdmsmeD3` returned NEEDS CHANGES and exhausted its step budget
+before completing native `tab-strip.tsx:281-652` and final canonical/hash recheck;
+this was incomplete, NOT a clean full-review certificate. Parent subsequently
+verified the original22 hashes and empty index. The exclusive writer read the
+remaining native caller range and corrected all four concrete findings: explicit
+child selection survives acknowledgement without new user history, session-ID
+references resolve root ownership before opening tabs, pending navigation checks
+full route/controller/mounted ownership before writes and after final sync, and
+retained titlebar values cannot borrow another server's copied lineage.
+Final built keeper41/41 normally and41/41 fully parallel;10PASS1 risk cases
+repeated10times=100/100 at2workers/retries0. Fresh App1087unit+305browser and
+SessionUI347 cases pass; separate affected Bun/official package types pass.
+E2E13 outside-keeper diagnostics and before/after benchmark0/3/null remain NOT GREEN.
+Scope23 paths adds only the existing shared E2E fixture owner. Corrections are
+owning-tested, NOT independently re-reviewed or parent-accepted. The complete
+[12S/35A/9D crosswalk](deep-subagent-navigation.md) distinguishes executed fixtures,
+native adaptations, source-only cross-feature checks and real-platform limits.
+Deep child prompting, exact local/history selections, visible unavailable/recovery
+states, typed Default prompt/command semantics, full ancestry/root-tab ownership
+and authoritative Task identity/downstream parent checks are implemented without
+new public API/DB/generation. Original keeper31/31 and F016 cases repeated51/51
+remain historical checkpoint evidence. Root canonical check and the two remaining
+independent reviews remain parent-owned.
+Raw commands, pre-fix reds, fixture corrections, package checks and byte manifests
+are under `/tmp/opencode/f016-work/pass1-*`; all original reports/manifests remain.
+The native-event red proof hit an outer deadline after seven genuine failures;
+the remaining two reference reds ran separately, and its identified private static
+server was stopped with cleanup proof. No unfamiliar/live process was touched.
+Before/after entry benchmark remains0/3/null;
+no metrics, performance neutrality or universal platform certification is claimed.
+
+F015's actual accepted commit is `76d3e1287785c533fec93086a6330c47f9babd3e`,
+`feat(core): isolate worktree discovery and captured execution`, `Behavior-Spec: F015`.
+This records the promised exact SHA without amending it or reopening its closed
+review budget. The older precommit continuation immediately below is historical.
 
 F015/B26 is **verified for the documented supported baseline after parent integration**.
 All3/3 independent reviews are exhausted. The final PASS3 corrections are tested and
@@ -175,7 +311,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F013 | verified | B24 | Session/Location-bound lazy MCP activation and model-facing isolation parent-accepted after final regressions and staged/generated review. Reviews3/3 exhausted, no clean final verdict; final correction tested, not independently re-reviewed. |
 | F014 | verified | B08/B25 | Native OAuth ownership, credential commit/logout and borrowed-Location revocation accepted after clean independent PASS2 and parent validation; explicit migration/platform limits remain in the crosswalk. |
 | F015 | verified | B26 | Native discovery, captured preparation and real execution isolation parent-accepted after final owning regressions, fresh canonical/package/browser checks and actual cached review. Reviews3/3 exhausted; final fixes tested, not independently re-reviewed. Full E/N/S limits retained. |
-| F016 | source-only    | -       | Deep child navigation, unavailable child model handling and explicit Default depend on F009/F036.                                     |
+| F016 | verified | B27 | Deep ancestry/root-owned tabs, exact child-local/history choices, visible unavailable recovery and authoritative Task identity parent-accepted after final owning regressions, fresh root/App/SessionUI/browser90 checks and actual cached31-path inspection. Reviews3/3 exhausted; final fixes tested, not independently re-reviewed/no clean final verdict. Full12S/35A/9D and explicit non-greens in deep-subagent-navigation.md. |
 | F017 | verified       | B15     | Shared directory order, safe migration, revision/ACK/lifecycle guards and bounded sibling discovery verified; review limits below. |
 | F018 | partial        | B07     | Persisted native Enter/newline preference implemented; real IME, interface switching and remaining command matrix unverified.         |
 | F019 | partial        | B09     | Native production destination recovery and remembered-kind assertions pass; loading/cache/session-retarget matrix remains open.      |

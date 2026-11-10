@@ -144,7 +144,7 @@ export function createActiveSessionRegion(input: {
   }
 
   const focus = () => {
-    if (!input.session.data.isChild()) promptRef?.focus()
+    promptRef?.focus()
   }
 
   const openParent = () => {
@@ -233,7 +233,7 @@ export function createActiveSessionRegion(input: {
 
     if (event.key.length !== 1 || event.key === "Unidentified" || ((event.ctrlKey || event.metaKey) && !paste)) return
 
-    if (state.blocked() || input.session.data.isChild() || !promptRef) return
+    if (state.blocked() || !promptRef) return
     promptRef.focus()
     setCursorPosition(promptRef, prompt.cursor() ?? promptLength(prompt.current()))
   }
@@ -301,6 +301,7 @@ export function createActiveSessionRegion(input: {
       ) === true,
     status: (sessionID, messageID) => {
       const strict = durable.state.snapshot?.items.find((item) => item.messageID === messageID)
+
       return strict
         ? strict.state === "pending" && strict.delivery === "steer"
           ? "steering"
@@ -312,11 +313,15 @@ export function createActiveSessionRegion(input: {
     queue: async ({ sessionID, messageID }) => {
       if (!(await durable.refresh()?.catch(() => undefined))) return notifyFailed()
       const strict = durable.state.snapshot?.items.find((item) => item.messageID === messageID)
+
       if (strict) {
         if (!(await durable.mutate({ action: "convert", id: strict.id, delivery: "queue" }))) notifyFailed()
+
         return
       }
+
       if (durable.owns(messageID)) return
+
       return server.api.session.inbox
         .update({ sessionID, inboxID: messageID, delivery: "queue" })
         .then(() => undefined, notifyFailed)
@@ -324,11 +329,15 @@ export function createActiveSessionRegion(input: {
     remove: async ({ sessionID, messageID }) => {
       if (!(await durable.refresh()?.catch(() => undefined))) return notifyFailed()
       const strict = durable.state.snapshot?.items.find((item) => item.messageID === messageID)
+
       if (strict) {
         if (!(await durable.mutate({ action: "delete", id: strict.id }))) notifyFailed()
+
         return
       }
+
       if (durable.owns(messageID)) return
+
       return server.api.session.inbox.cancel({ sessionID, inboxID: messageID }).then(() => undefined, notifyFailed)
     },
   }
@@ -453,6 +462,7 @@ export function ActiveSessionComposerRegion(props: {
   const server = useServerSDK()
   const language = useLanguage()
   const openRoute = useOpenSessionRoute()
+  const local = useLocal()
 
   // Only the server's LocationNotFoundError for the session's own Location replaces the composer.
   const missing = createMemo(() => {
@@ -627,11 +637,16 @@ export function ActiveSessionComposerRegion(props: {
             // The container for the composer's `cqw` caps: only the composer re-evaluates as a panel beside it
             // animates the chat's width.
             <div class="@container">
+              <Show when={local.session.unavailable()}>
+                <div role="status" class="px-3 py-2 text-13-regular text-v2-text-text-muted">
+                  {language.t("session.child.selectionUnavailable")}
+                </div>
+              </Show>
               <VoiceComposer session={props.session.data.info()}>
                 <Composer
                   model={props.model.composer}
                   borderUnderlay
-                  readOnly={props.model.queue.undoing()}
+                  readOnly={props.model.queue.undoing() || local.session.unavailable()}
                   suggestionBoundary={props.suggestionBoundary}
                 />
               </VoiceComposer>

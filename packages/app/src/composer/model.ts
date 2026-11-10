@@ -526,6 +526,9 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
         current: () =>
           adapter.controls().model.preview?.variant ??
           adapter.controls().model.selection.variant.current() ??
+          (adapter.kind === "active-session" && adapter.session().current()?.parentID
+            ? adapter.controls().model.selection.variant.selected()
+            : undefined) ??
           "default",
         onSelect: (value) => {
           if (adapter.controls().model.loading) return
@@ -575,10 +578,12 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
 
   createEffect(() => {
     if (controller.state.mode !== "normal" || controller.state.popover.type !== "command-inline") return
+
     const text = prompt
       .current()
       .map((part) => ("content" in part ? part.content : ""))
       .join("")
+
     if (QueueCommand.parse(text) !== undefined) controller.dispatch({ type: "popover.close" })
   })
 
@@ -622,6 +627,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
 
 function composerErrorMessage(language: ReturnType<typeof useLanguage>, cause: unknown) {
   if (cause instanceof Error && cause.message === "queue.unsupported") return language.t("queue.unsupported")
+
   if (Predicate.hasProperty(cause, "message") && Predicate.isString(cause.message)) return cause.message
 
   if (

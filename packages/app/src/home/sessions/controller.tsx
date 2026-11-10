@@ -70,15 +70,18 @@ export function createHomeSessionsController(home: HomeController) {
 
     const fetched = sessionLoad.isPending ? [] : (sessionLoad.data?.() ?? [])
     const known = ctx.data.session.list()
+
     const sessions = ctx.data.session.apply(
       bookmarks()
         ? [...new Map([...fetched, ...known].map((session) => [session.id, session])).values()]
         : mergeHomeSessionIndex(fetched, known),
     )
+
     if (bookmarks())
       return sessions.filter(
         (session) => session.experimental?.bookmarked && !session.parentID && session.time.archived === undefined,
       )
+
     return retainHomeSessions(sessions, HOME_SESSION_LIMIT, Date.now())
   })
 
@@ -147,27 +150,9 @@ export function createHomeSessionsController(home: HomeController) {
       onSelect: async () => {
         const conn = home.server.focused()
 
-        if (!conn) return
-        const ctx = home.server.focusedContext()
-
-        if (!ctx) return
+        if (!conn || !home.server.focusedContext()) return
         const { HomeCommandPalette } = await import("../start/command-palette")
-        void dialog.show(() => (
-          <HomeCommandPalette
-            server={conn}
-            onSelectSession={(entry) => {
-              if (!entry.sessionID || !entry.directory || !entry.server) return
-              const sessionID = entry.sessionID
-              const server = entry.server
-              const directory = entry.project?.worktree ?? entry.directory
-              ctx.projects.touch(directory)
-              void startTransition(() => {
-                const tab = tabs.addSessionTab({ server, sessionId: sessionID })
-                tabs.select(tab)
-              })
-            }}
-          />
-        ))
+        void dialog.show(() => <HomeCommandPalette server={conn} />)
       },
     },
   ])
@@ -299,10 +284,9 @@ export function createHomeSessionsController(home: HomeController) {
 
   function eligible(session: SessionInfo) {
     const current = home.server.focusedContext()?.data.session.apply([session])[0]
+
     return (
-      !!current &&
-      !current.time.archived &&
-      (!bookmarks() || (!current.parentID && !!current.experimental?.bookmarked))
+      !!current && !current.time.archived && (!bookmarks() || (!current.parentID && !!current.experimental?.bookmarked))
     )
   }
 
@@ -422,6 +406,7 @@ function animateHomeRowsUp(tops: Map<string | undefined, number>) {
   document.querySelectorAll<HTMLElement>(HOME_ROW_SELECTOR).forEach((row) => {
     const before = tops.get(row.dataset.sessionId)
     const delta = before === undefined ? 0 : before - row.getBoundingClientRect().top
+
     if (delta === 0) return
     row.animate([{ transform: `translateY(${delta}px)` }, { transform: "translateY(0)" }], {
       duration: 180,
@@ -443,8 +428,10 @@ function groupSessions(records: HomeSessionRecord[], language: ReturnType<typeof
   const now = new Date()
   const today = localDay(now)
   const yesterday = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))
+
   const day = (record: HomeSessionRecord) =>
     localDay(new Date(record.session.time.updated ?? record.session.time.created))
+
   const todaySessions = records.filter((record) => day(record) === today)
   const yesterdaySessions = records.filter((record) => day(record) === yesterday)
   const olderSessions = records.filter((record) => day(record) !== today && day(record) !== yesterday)

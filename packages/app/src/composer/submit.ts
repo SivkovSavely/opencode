@@ -78,13 +78,16 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     const prompt = clonePrompt(input.adapter.state.current())
     const text = submissionText(prompt)
     const context = structuredClone(unwrap(input.adapter.state.context.items()))
+
     const intent =
       input.mode() === "normal"
         ? QueueCommand.parse(text, prompt.some((part) => part.type !== "text") || context.length > 0)
         : undefined
+
     if (intent && intent.type !== "enqueue") {
       if (submitting.has(input.adapter.state)) return
       submitting.add(input.adapter.state)
+
       try {
         if (await input.queue?.manage(intent)) {
           if (JSON.stringify(input.adapter.state.current()) === JSON.stringify(prompt)) input.adapter.state.reset()
@@ -94,8 +97,10 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       } finally {
         submitting.delete(input.adapter.state)
       }
+
       return
     }
+
     const clientCommand = !intent && input.mode() === "normal" ? input.clientCommand?.(text) : undefined
 
     if (clientCommand) {
@@ -107,7 +112,13 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
         // following the same steer rule as server commands.
         const selection = currentSelection(input)
 
-        if (input.adapter.kind === "active-session" && selection && (input.delivery?.(false) ?? "steer") === "steer")
+        if (!selection) {
+          input.notify.missingSelection()
+
+          return
+        }
+
+        if (input.adapter.kind === "active-session" && (input.delivery?.(false) ?? "steer") === "steer")
           await applySelection(
             input.adapter.session(),
             selection,
@@ -137,6 +148,8 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     })
 
     const read = readSubmission(input, submission.prompt, submission.context, text, options?.alternate ?? false)
+
+    if (read === "unavailable") return
     const start = input.adapter.kind === "new-session" ? (input.adapter.capture?.() ?? input.adapter.start) : undefined
 
     // A cold Location lists its agents and models only after its plugins activate, so hold the send until then.
@@ -165,24 +178,30 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
               prompt.some((part) => part.type !== "text") || context.length > 0,
             )
         : undefined
+
     const queued =
       intent?.type === "enqueue" ? intent : explicit?.type === "enqueue" ? { ...explicit, front: false } : undefined
+
     if (queued && input.queue) {
       if (submitting.has(input.adapter.state)) return
       submitting.add(input.adapter.state)
       const controller = new AbortController()
       preparation = controller
+
       try {
         const captured = {
           ...read,
           selection: { ...structuredClone(read.selection), variant: read.selection.variant ?? "default" },
         }
+
         const comments = structuredClone(unwrap(input.comments.capture()))
+
         if (
           (queued.kind === "shell" || queued.kind === "compact") &&
           (context.length || prompt.some((part) => part.type !== "text"))
         )
           throw new Error("queue.unsupported")
+
         const started =
           input.adapter.kind === "active-session"
             ? { session: input.adapter.session(), cleanupReady: Promise.resolve(), complete: undefined }
@@ -190,7 +209,9 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
                 deferPromotion: true,
                 signal: controller.signal,
               })
+
         if (!started) return
+
         const payload = await buildQueuePayload({
           intent: queued,
           prompt,
@@ -199,14 +220,19 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
           directory: started.session.directory,
           original: text,
         })
+
         await started.cleanupReady
+
         if (controller.signal.aborted) return
         await input.queue.admit(started.session, payload, queued.front)
         const promoted = await started.complete?.()
+
         if (promoted === false) {
           input.queue.success(started.session)
+
           return
         }
+
         if (JSON.stringify(submission.target().current()) === JSON.stringify(prompt)) {
           submission.target().reset()
           context.forEach((item) => {
@@ -220,8 +246,10 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
             )
               submission.target().context.remove(item.key)
           })
+
           if (JSON.stringify(input.comments.capture()) === JSON.stringify(comments)) input.comments.clear()
         }
+
         input.queue.success(started.session)
       } catch (error) {
         input.notify.failed("prompt", error)
@@ -229,6 +257,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
         preparation = undefined
         submitting.delete(input.adapter.state)
       }
+
       return
     }
 
@@ -245,9 +274,11 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     submitting.add(input.adapter.state)
     const controller = new AbortController()
     preparation = controller
+
     try {
       const comments = input.comments.capture()
       const command = read.mode === "normal" ? findCommand(input.commands(), read.text) : undefined
+
       const value = {
         ...read,
         images: await Promise.all(
@@ -271,6 +302,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       const dispatch = value.mode === "normal" && !command ? dispatchPrompt(input, session, value) : undefined
       const owned = (await started.cleanupReady) !== false && (await started.complete?.()) !== false
       const restore = () => owned && restoreSubmission(input, submission, value, comments)
+
       if (owned) input.adapter.submitted()
 
       if (dispatch) {
@@ -287,9 +319,11 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
             )
               submission.target().context.remove(item.key)
           })
+
           if (JSON.stringify(input.comments.capture()) === JSON.stringify(comments)) input.comments.clear()
           clearSubmission(input, submission)
         }
+
         void dispatch.sending.then((result) => dispatch.settle(result, restore))
 
         return
@@ -378,6 +412,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       if (held()) return Promise.resolve(void setHeld(false))
 
       preparation?.abort()
+
       return input.adapter.interrupt?.() ?? Promise.resolve()
     },
   }
@@ -451,7 +486,7 @@ function readSubmission(
   context: ComposerSubmission["context"],
   text: string,
   alternate: boolean,
-): ComposerSubmission | "loading" | undefined {
+): ComposerSubmission | "loading" | "unavailable" | undefined {
   const mode = input.mode()
 
   if (mode === "shell" && !text.trim()) return
@@ -467,7 +502,7 @@ function readSubmission(
     if (input.adapter.controls().model.loading) return "loading"
     input.notify.missingSelection()
 
-    return
+    return "unavailable"
   }
 
   const retry = input.adapter.state.retry.current()
@@ -521,11 +556,21 @@ function currentSelection(input: ComposerSubmitInput): ComposerSelection | undef
   const agent = controls.agents.current
 
   if (!model || !agent) return
+  const selected = controls.model.selection.variant.selected()
+
+  if (
+    input.adapter.kind === "active-session" &&
+    input.adapter.session().current()?.parentID &&
+    selected != null &&
+    selected !== "default" &&
+    !controls.model.selection.variant.list().includes(selected)
+  )
+    return
 
   return {
     agent,
     model: { modelID: model.id, providerID: model.provider.id },
-    variant: controls.model.selection.variant.current(),
+    variant: controls.model.selection.variant.current() ?? (selected !== undefined ? "default" : undefined),
   }
 }
 

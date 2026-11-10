@@ -92,11 +92,19 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     const id = createMemo(() => params.id || undefined)
 
-    const list = createMemo(() =>
-      normalizeAgentList(data.location.agent.list({ directory: sdk().directory }) ?? []).filter(
-        (item) => item.mode !== "subagent" && !item.hidden,
-      ),
+    const durable = () => {
+      const session = id()
+
+      return session ? data.session.get(session) : undefined
+    }
+
+    const child = () => !!durable()?.parentID
+
+    const allAgents = createMemo(() =>
+      normalizeAgentList(data.location.agent.list({ directory: sdk().directory }) ?? []),
     )
+
+    const list = createMemo(() => allAgents().filter((item) => (child() || item.mode !== "subagent") && !item.hidden))
 
     createEffect(() => {
       if (serverSDK.connection.status() !== "connected") return
@@ -106,7 +114,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       void syncWhileBooting(() => data.location.agent.sync({ directory })).catch(() => undefined)
     })
 
-    const agentsVisible = createMemo(() => settings.visibility.customAgents() || hasCustomAgent(list()))
+    const agentsVisible = createMemo(() => child() || settings.visibility.customAgents() || hasCustomAgent(list()))
     const connected = createMemo(() => new Set(providers.connected().map((item) => item.id)))
 
     const [saved, setSaved, , savedReady] = persisted(
@@ -119,9 +127,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       current?: string
       draft?: State
       promoting?: State
+      history: Record<string, State | undefined>
     }>({
       current: list()[0]?.name,
       draft: undefined,
+      history: {},
     })
 
     const validModel = (model: ModelKey) => {
@@ -162,7 +172,9 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       if (!session) return store.draft ?? store.promoting
 
-      return saved.session[session] ?? handoff.get(handoffKey(serverSDK.scope, sdk().directory, session))
+      const explicit = saved.session[session] ?? handoff.get(handoffKey(serverSDK.scope, sdk().directory, session))
+
+      return child() && !explicit?.agent && !explicit?.model ? (store.history[session] ?? explicit) : explicit
     })
 
     createEffect(() => {
@@ -206,17 +218,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     const fallback = createMemo(() => firstModel(configuredModel, recentModel, defaultModel))
 
-    const durable = () => {
-      const session = id()
-
-      return session ? data.session.get(session) : undefined
-    }
-
     const agent = {
       list,
       visible: agentsVisible,
       selected: () => scope()?.agent,
       current() {
+        if (child()) return list().find((item) => item.name === (scope()?.agent ?? durable()?.agent))
+
         return pickAgent(scope()?.agent ?? durable()?.agent ?? (agentsVisible() ? store.current : "build"))
       },
       set(name: string | undefined) {
@@ -281,6 +289,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       const session = durable()
 
+      if (child())
+        return (
+          scope()?.model ??
+          (session?.model
+            ? {
+                providerID: session.model.providerID,
+                modelID: session.model.id,
+              }
+            : undefined)
+        )
+
       // Catalog availability must not replace a user's choice with a default on the next submission.
       return (
         scope()?.model ??
@@ -296,7 +315,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       if (!item) return
 
-      return models.find(item)
+      return !child() || validModel(item) ? models.find(item) : undefined
     })
 
     // What `key` and `selected` will resolve to once the Location's agents and config load, read from state already
@@ -336,6 +355,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     const selected = () => {
       const draft = scope()
+
+      if (child()) return draft?.model ? (draft.variant ?? null) : (durable()?.model?.variant ?? null)
 
       if (draft?.model && validModel(draft.model)) return draft.variant
       const session = durable()
@@ -410,6 +431,9 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       const draft = saved.session[sessionID]
 
       if (id() !== sessionID || !draft || !sameSelection(draft, expected)) return
+
+      // An acknowledgement need not create a user message (for example /btw), so older child history must not win.
+      if (session.parentID) return
       setSaved("session", sessionID, { agent: undefined, model: undefined, variant: undefined })
     }
 
@@ -506,7 +530,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
             if (!model) return
             write({ model: { providerID: model.provider.id, modelID: model.id }, variant: value ?? null })
-            models.variant.set({ providerID: model.provider.id, modelID: model.id }, value)
+
+            if (!child()) models.variant.set({ providerID: model.provider.id, modelID: model.id }, value)
           })
         },
         cycle() {
@@ -530,6 +555,16 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       agent,
       session: {
         ready: savedReady,
+        unavailable() {
+          if (!child()) return false
+          const value = selected()
+
+          return (
+            !agent.current() ||
+            !current() ||
+            (value != null && value !== "default" && !model.variant.list().includes(value))
+          )
+        },
         reset() {
           setStore({ draft: undefined, promoting: undefined })
         },
@@ -568,6 +603,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (!session) return
 
           if (msg.sessionID !== session) return
+
+          if (child()) {
+            setStore("history", session, { agent: msg.agent, model: msg.model, variant: msg.model.variant ?? null })
+
+            return
+          }
 
           if (durable()?.model) return
 

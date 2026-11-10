@@ -23,7 +23,10 @@ export async function rootSession<T extends SessionParent>(session: T, get: (ses
   while (current.parentID) {
     if (seen.has(current.parentID)) throw new Error(`Session parent cycle: ${current.parentID}`)
     seen.add(current.parentID)
-    current = await get(current.parentID)
+    const parent = await get(current.parentID)
+
+    if (parent.id !== current.parentID) throw new Error(`Session parent mismatch: ${current.parentID}`)
+    current = parent
   }
 
   return current

@@ -2,6 +2,14 @@ import { describe, expect, test } from "bun:test"
 import { resolveSessionComposerSelection } from "./selection"
 
 describe("resolveSessionComposerSelection", () => {
+  test.each(["default", "high"])("F016 child history restores %s ahead of recorded state", (variant) => {
+    expect(
+      resolveSessionComposerSelection(
+        { parentID: "ses_parent", agent: "explore", model: { id: "child", providerID: "opencode", variant: "old" } },
+        { agent: "explore", model: { modelID: "child", providerID: "opencode", variant } },
+      ),
+    ).toEqual({ agent: "explore", model: { modelID: "child", providerID: "opencode", variant } })
+  })
   test("prefers durable Session state over historical message metadata", () => {
     expect(
       resolveSessionComposerSelection(

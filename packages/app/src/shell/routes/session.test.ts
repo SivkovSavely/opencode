@@ -15,7 +15,16 @@ describe("session routes", () => {
     expect(() => requireServerKey("not-base64")).toThrow("Invalid server route")
   })
 
+  test("F016 rejects an ancestor response for a different identity", async () => {
+    await expect(
+      rootSession<{ id: string; parentID?: string }>({ id: "child", parentID: "parent" }, async () => ({
+        id: "foreign",
+      })),
+    ).rejects.toThrow("Session parent mismatch")
+  })
+
   test("resolves the root session", async () => {
+    // oxlint-disable-next-line anti-slop/no-known-value-widening -- sparse ancestor lookup is the fixture contract
     const sessions: Record<string, { id: string; parentID?: string }> = {
       child: { id: "child", parentID: "parent" },
       parent: { id: "parent", parentID: "root" },
@@ -34,6 +43,7 @@ describe("session routes", () => {
   })
 
   test("rejects a parent cycle", async () => {
+    // oxlint-disable-next-line anti-slop/no-known-value-widening -- sparse ancestor lookup is the fixture contract
     const sessions: Record<string, { id: string; parentID?: string }> = {
       child: { id: "child", parentID: "parent" },
       parent: { id: "parent", parentID: "child" },
