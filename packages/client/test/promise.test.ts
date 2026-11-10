@@ -145,7 +145,7 @@ test("nests a method under client.experimental exactly when its route is experim
       .filter((route) => route.experimentalRoute !== route.method.startsWith("experimental."))
       .map((route) => route.method),
   ).toEqual([])
-  // Pre-experimental paths kept as deprecated aliases until the next minor.
+  // Experimental paths also emitted as deprecated aliases by native codegen.
   expect(deprecated.toSorted()).toEqual([
     "config.update",
     "file.unwatch",
@@ -167,6 +167,7 @@ test("nests a method under client.experimental exactly when its route is experim
     "session.instructions.entry.put",
     "session.instructions.entry.remove",
     "session.log",
+    "session.retry",
     "session.skill",
     "session.stats",
     "session.wait",

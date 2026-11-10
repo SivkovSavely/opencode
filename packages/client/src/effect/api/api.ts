@@ -456,6 +456,9 @@ export interface SessionApi<E = never> {
   /** @deprecated Use `client.experimental.session.skill`. Removed in the next minor. */
   readonly skill: ExperimentalSessionSkillOperation<E>
 
+  /** @deprecated Use `client.experimental.session.retry`. Removed in the next minor. */
+  readonly retry: ExperimentalSessionRetryOperation<E>
+
   /** @deprecated Use `client.experimental.session.wait`. Removed in the next minor. */
   readonly wait: ExperimentalSessionWaitOperation<E>
 
@@ -573,6 +576,17 @@ export type ExperimentalSessionSkillOutput = void
 export type ExperimentalSessionSkillOperation<E = never> = (
   input: ExperimentalSessionSkillInput,
 ) => Effect.Effect<ExperimentalSessionSkillOutput, E>
+
+export type ExperimentalSessionRetryInput = {
+  readonly sessionID: Session.ID
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly attempt: number
+  readonly at: number
+}
+export type ExperimentalSessionRetryOutput = { readonly accepted: boolean }
+export type ExperimentalSessionRetryOperation<E = never> = (
+  input: ExperimentalSessionRetryInput,
+) => Effect.Effect<ExperimentalSessionRetryOutput, E>
 
 export type ExperimentalSessionWaitInput = { readonly sessionID: Session.ID }
 export type ExperimentalSessionWaitOutput = void
@@ -1438,6 +1452,7 @@ export interface ExperimentalSessionApi<E = never> {
   readonly import: ExperimentalSessionImportOperation<E>
   readonly export: ExperimentalSessionExportOperation<E>
   readonly skill: ExperimentalSessionSkillOperation<E>
+  readonly retry: ExperimentalSessionRetryOperation<E>
   readonly wait: ExperimentalSessionWaitOperation<E>
   readonly instructions: {
     readonly entry: {
@@ -3161,6 +3176,15 @@ export type SessionSkillOutput = ExperimentalSessionSkillOutput
 
 /** @deprecated Use `ExperimentalSessionSkillOperation`. Removed in the next minor. */
 export type SessionSkillOperation<E = never> = ExperimentalSessionSkillOperation<E>
+
+/** @deprecated Use `ExperimentalSessionRetryInput`. Removed in the next minor. */
+export type SessionRetryInput = ExperimentalSessionRetryInput
+
+/** @deprecated Use `ExperimentalSessionRetryOutput`. Removed in the next minor. */
+export type SessionRetryOutput = ExperimentalSessionRetryOutput
+
+/** @deprecated Use `ExperimentalSessionRetryOperation`. Removed in the next minor. */
+export type SessionRetryOperation<E = never> = ExperimentalSessionRetryOperation<E>
 
 /** @deprecated Use `ExperimentalSessionWaitInput`. Removed in the next minor. */
 export type SessionWaitInput = ExperimentalSessionWaitInput

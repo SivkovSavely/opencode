@@ -4025,6 +4025,15 @@ export type ExperimentalSessionSkillInput = {
 
 export type ExperimentalSessionSkillOutput = void
 
+export type ExperimentalSessionRetryInput = {
+  readonly sessionID: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly attempt: number
+  readonly at: number
+}
+
+export type ExperimentalSessionRetryOutput = { accepted: boolean }
+
 export type ExperimentalSessionWaitInput = { readonly sessionID: string }
 
 export type ExperimentalSessionWaitOutput = void
@@ -5293,6 +5302,12 @@ export type SessionSkillInput = ExperimentalSessionSkillInput
 
 /** @deprecated Use `ExperimentalSessionSkillOutput`. Removed in the next minor. */
 export type SessionSkillOutput = ExperimentalSessionSkillOutput
+
+/** @deprecated Use `ExperimentalSessionRetryInput`. Removed in the next minor. */
+export type SessionRetryInput = ExperimentalSessionRetryInput
+
+/** @deprecated Use `ExperimentalSessionRetryOutput`. Removed in the next minor. */
+export type SessionRetryOutput = ExperimentalSessionRetryOutput
 
 /** @deprecated Use `ExperimentalSessionWaitInput`. Removed in the next minor. */
 export type SessionWaitInput = ExperimentalSessionWaitInput

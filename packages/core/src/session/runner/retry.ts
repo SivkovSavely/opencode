@@ -85,16 +85,20 @@ export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID, execution?
       readonly assistantMessageID: SessionMessage.ID
       readonly error: SessionError.Error
     }) =>
-      wait(input.decision.delay, execution, (at) =>
-        bus
-          .publish(SessionEvent.RetryScheduled, {
-            sessionID,
-            assistantMessageID: input.assistantMessageID,
-            attempt: input.decision.attempt,
-            at,
-            error: input.error,
-          })
-          .pipe(Effect.asVoid),
+      wait(
+        input.decision.delay,
+        execution,
+        (at) =>
+          bus
+            .publish(SessionEvent.RetryScheduled, {
+              sessionID,
+              assistantMessageID: input.assistantMessageID,
+              attempt: input.decision.attempt,
+              at,
+              error: input.error,
+            })
+            .pipe(Effect.asVoid),
+        input.decision.attempt,
       )
     return { decide, wait: scheduled }
   })
@@ -104,10 +108,11 @@ export const wait = (
   delay: number,
   execution?: SessionRunner.Execution,
   publish: (at: number) => Effect.Effect<void> = () => Effect.void,
+  attempt?: number,
 ) =>
   Effect.gen(function* () {
     const at = Math.ceil((yield* Clock.currentTimeMillis) + delay)
-    yield* execution?.retry(at) ?? Effect.void
+    yield* execution?.retry(at, attempt) ?? Effect.void
     yield* publish(at)
     const remaining = Math.max(0, at - (yield* Clock.currentTimeMillis))
     yield* execution?.wait ? execution.wait(remaining) : Effect.sleep(Duration.millis(remaining))

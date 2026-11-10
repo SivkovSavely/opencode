@@ -51,6 +51,8 @@ export interface Interface {
   readonly resume: (sessionID: SessionSchema.ID) => Effect.Effect<void, SessionRunner.RunError>
   /** Registers newly recorded work. Repeated wakeups may coalesce. */
   readonly wake: (sessionID: SessionSchema.ID, user?: boolean) => Effect.Effect<void>
+  /** Releases only the matching locally owned scheduled model retry; never admits work. */
+  readonly retryNow: (sessionID: SessionSchema.ID, retry: { attempt: number; at: number }) => Effect.Effect<boolean>
   /**
    * Interrupt active work owned by this process. Idle interruption is a no-op. Resolves once
    * the interruption is accepted; cleanup settles asynchronously in the execution fiber.
@@ -134,6 +136,10 @@ export const layer = Layer.effect(
           if (link.mode === "foreground") yield* checkCycles(link.child_id, next)
       })
     const permits = new Map<SessionSchema.ID, SessionExecutionStore.Permit>()
+    const retries = new Map<
+      SessionSchema.ID,
+      { permit: SessionExecutionStore.Permit; attempt: number; at: number; wake: Deferred.Deferred<void> }
+    >()
     const pendingStarts = new Map<SessionSchema.ID, SessionExecutionStore.Record>()
     const recovering = new Set<SessionSchema.ID>()
     const completedRecovery = new Set<SessionSchema.ID>()
@@ -306,7 +312,19 @@ export const layer = Layer.effect(
           stepped,
           execution: {
             checkpoint,
-            wait,
+            wait: (milliseconds) =>
+              Effect.suspend(() => {
+                const retry = retries.get(sessionID)
+                if (!retry || retry.permit !== permit) return wait(milliseconds)
+                return Effect.raceFirst(wait(milliseconds), Deferred.await(retry.wake)).pipe(
+                  Effect.andThen(checkpoint),
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      if (retries.get(sessionID) === retry) retries.delete(sessionID)
+                    }),
+                  ),
+                )
+              }),
             recovery: isolated,
             retain: (assistantID, attemptID, callID, evidence) =>
               ownership.retain(permit, assistantID, attemptID, callID, evidence),
@@ -323,7 +341,13 @@ export const layer = Layer.effect(
               }
             }),
             progress: ownership.progress(permit).pipe(Effect.asVoid),
-            retry: (at) => ownership.retry(permit, at).pipe(Effect.flatMap((valid) => (valid ? Effect.void : lost()))),
+            retry: (at, attempt) =>
+              Effect.gen(function* () {
+                if (!(yield* ownership.retry(permit, at))) return yield* lost()
+                retries.delete(sessionID)
+                if (at !== null && attempt !== undefined)
+                  retries.set(sessionID, { permit, attempt, at, wake: Deferred.makeUnsafe<void>() })
+              }),
           },
         }),
       ).pipe(
@@ -425,6 +449,7 @@ export const layer = Layer.effect(
             Effect.ensuring(
               Effect.gen(function* () {
                 permits.delete(sessionID)
+                retries.delete(sessionID)
                 pendingStarts.delete(sessionID)
                 recovering.delete(sessionID)
                 completedRecovery.delete(sessionID)
@@ -706,6 +731,15 @@ export const layer = Layer.effect(
           Effect.andThen(coordinator.wake(sessionID)),
           Effect.ignore,
         ),
+      retryNow: Effect.fn("SessionExecution.retryNow")(function* (sessionID, input) {
+        const retry = retries.get(sessionID)
+        if (phase !== "running" || !retry || retry.attempt !== input.attempt || retry.at !== input.at) return false
+        if (permits.get(sessionID) !== retry.permit || !(yield* ownership.valid(retry.permit))) return false
+        const row = yield* ownership.read(sessionID)
+        if (row?.state !== "retry_wait" || row.retry_at !== input.at) return false
+        if (phase !== "running" || retries.get(sessionID) !== retry) return false
+        return yield* Deferred.succeed(retry.wake, undefined)
+      }),
       awaitIdle: coordinator.awaitIdle,
     })
   }),
@@ -758,6 +792,7 @@ export const noop = () =>
     isActive: () => Effect.succeed(false),
     resume: () => Effect.void,
     wake: () => Effect.void,
+    retryNow: () => Effect.succeed(false),
     interrupt: () => Effect.succeed(false),
     awaitIdle: () => Effect.void,
   })

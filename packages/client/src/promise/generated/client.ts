@@ -93,6 +93,8 @@ import type {
   ExperimentalSessionExportOutput,
   ExperimentalSessionSkillInput,
   ExperimentalSessionSkillOutput,
+  ExperimentalSessionRetryInput,
+  ExperimentalSessionRetryOutput,
   ExperimentalSessionWaitInput,
   ExperimentalSessionWaitOutput,
   ExperimentalSessionInstructionsEntryListInput,
@@ -1134,6 +1136,19 @@ export function make(options: ClientOptions) {
               successStatus: 204,
               declaredStatuses: [400, 401, 404],
               empty: true,
+            },
+            requestOptions,
+          ),
+        retry: (input: ExperimentalSessionRetryInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalSessionRetryOutput>(
+            {
+              method: "POST",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/retry`,
+              query: { location: input["location"] },
+              body: { attempt: input["attempt"], at: input["at"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
             },
             requestOptions,
           ),
@@ -2962,6 +2977,8 @@ export function make(options: ClientOptions) {
       export: client.experimental.session.export,
       /** @deprecated Use `client.experimental.session.skill`. Removed in the next minor. */
       skill: client.experimental.session.skill,
+      /** @deprecated Use `client.experimental.session.retry`. Removed in the next minor. */
+      retry: client.experimental.session.retry,
       /** @deprecated Use `client.experimental.session.wait`. Removed in the next minor. */
       wait: client.experimental.session.wait,
       /** @deprecated Use `client.experimental.session.instructions`. Removed in the next minor. */

@@ -169,6 +169,12 @@ export interface MockServerConfig {
   sessionStatus?: Resolvable<Record<string, { type: string }>>
   inbox?: unknown[] | (() => unknown[])
   onPrompt?: (input: { sessionID: string; body: Schema.JsonObject }) => void
+  onRetry?: (input: {
+    sessionID: string
+    directory: string
+    attempt: number
+    at: number
+  }) => { accepted: boolean } | Promise<{ accepted: boolean }>
   onCompact?: (input: { sessionID: string; body: Schema.JsonObject }) => void
   generate?: (input: { sessionID: string; prompt: string }) => { text: string } | Promise<{ text: string }>
   onInboxChange?: (input: { sessionID: string; inboxID: string; action: "cancel" | "steer" | "queue" }) => void
@@ -1502,6 +1508,21 @@ function mockHandlers(
         },
         // Like the server for an idle session: nothing was running to interrupt.
         sessionInterrupt: () => Effect.succeed({ interrupted: false }),
+        sessionRetry: (ctx) => {
+          const retry = config.onRetry
+
+          if (!retry) return unsupported("wake a retry", "onRetry")
+
+          return Effect.promise(() =>
+            Promise.resolve(
+              retry({
+                sessionID: ctx.params.sessionID,
+                directory: requestDirectory(config, ctx.request),
+                ...ctx.payload,
+              }),
+            ),
+          )
+        },
         // The mock runs no agent loop, so every session is already idle.
         sessionWait: () => noContent,
         sessionRevertStage: (ctx) => {
