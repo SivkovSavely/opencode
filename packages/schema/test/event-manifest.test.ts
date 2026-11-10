@@ -123,6 +123,7 @@ describe("public event manifest", () => {
         "session.moved.1",
         "session.renamed.1",
         "session.metadata.updated.1",
+        "session.experimental.mcp.activated.1",
         "session.permissions.1",
         "session.viewed.1",
         "session.archived.1",
@@ -173,6 +174,7 @@ describe("public event manifest", () => {
       ...SessionEvent.Definitions.filter((definition) => definition.durability === "durable"),
       SessionEvent.UsageRecorded,
       SessionEvent.MessageContentUpdated,
+      SessionEvent.McpActivated,
     ])
     expect(SessionEvent.UsageRecorded.durability).toBe("durable")
     expect(EventManifest.Durable.get("session.usage.recorded.1")).toBe(SessionEvent.UsageRecorded)
@@ -192,6 +194,15 @@ describe("public event manifest", () => {
       expect(EventManifest.Server.get(definition.type)).toBe(definition)
       expect(definition.durable).toBeUndefined()
     }
+  })
+
+  test("keeps the canonical MCP activation fact durable and internal", () => {
+    expect(SessionEvent.McpActivated.durability).toBe("durable")
+    expect(EventManifest.Durable.get("session.experimental.mcp.activated.1")).toBe(SessionEvent.McpActivated)
+    expect(SessionEvent.Definitions).not.toContain(SessionEvent.McpActivated)
+    expect(EventManifest.Definitions).not.toContain(SessionEvent.McpActivated)
+    expect(EventManifest.ServerDefinitions).not.toContain(SessionEvent.McpActivated)
+    expect(EventManifest.Latest.has("session.experimental.mcp.activated")).toBe(false)
   })
 
   test("uses the current Session skill event as durable version 1", () => {

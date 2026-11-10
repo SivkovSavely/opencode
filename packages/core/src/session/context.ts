@@ -121,6 +121,7 @@ const layer = Layer.effect(
     const machineInstructions = yield* MachineInstructions.Service
     const mcpInstructions = yield* McpInstructions.Service
     const mcpTools = yield* McpTool.Service
+    const mcp = yield* Mcp.Service
     const models = yield* SessionRunnerModel.Service
     const request = yield* SessionModelRequest.Service
     const envSecretInstructions = yield* EnvSecretInstructions.Service
@@ -273,8 +274,11 @@ const layer = Layer.effect(
           discovery: discovery.load(),
           skills: skillInstructions.load(policy),
           references: referenceInstructions.load(),
-          mcp: mcpInstructions.load(tools),
+          mcp: mcpInstructions.load(tools, sessionID),
           machines: machineInstructions.load(),
+          lazyMcp: tools.definitions.some((tool) => tool.name === "mcp_enable")
+            ? mcp.catalogue(policy)
+            : Effect.succeed([]),
           entries: entries.load(sessionID),
         },
         { concurrency: "unbounded" },
@@ -293,6 +297,25 @@ const layer = Layer.effect(
             !Permission.Policy.isActionDenied(policy, "subagent"),
           ),
           loaded.mcp,
+          Instructions.make({
+            key: Instructions.Key.make("core/experimental-mcp-catalogue"),
+            codec: Schema.String,
+            read: Effect.succeed(
+              loaded.lazyMcp.length === 0
+                ? Instructions.removed
+                : [
+                    "<experimental_mcp_catalogue>",
+                    "Configured disabled MCP servers. Use mcp_enable with the exact name to request activation for this Session; capabilities become available on the next step.",
+                    ...loaded.lazyMcp.map((server) => JSON.stringify(server)),
+                    "</experimental_mcp_catalogue>",
+                  ].join("\n"),
+            ),
+            render: {
+              initial: (value) => value,
+              changed: (_, value) => value,
+              removed: () => "The lazy MCP activation catalogue is no longer available.",
+            },
+          }),
           loaded.references,
           loaded.skills,
           loaded.machines,

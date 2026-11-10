@@ -34,7 +34,9 @@ export const Plugin = {
             Effect.gen(function* () {
               // Listing every server checks each server name so per-server rules still apply.
               const servers =
-                input.server === undefined ? (yield* mcp.servers()).map((server) => server.name) : [input.server]
+                input.server === undefined
+                  ? (yield* mcp.servers(context.sessionID)).map((server) => server.name)
+                  : [input.server]
               yield* permission.assert({
                 action: "opencode_list_mcp_resources",
                 resources: servers,
@@ -43,7 +45,9 @@ export const Plugin = {
                 ...Permission.invocation(context),
               })
               const catalog =
-                input.server === undefined ? yield* mcp.resourceCatalog() : yield* mcp.resources({ server: input.server })
+                input.server === undefined
+                  ? yield* mcp.resourceCatalog(context.sessionID)
+                  : yield* mcp.resources({ server: input.server, sessionID: context.sessionID })
               // MCP App views (`ui://`) are UI for the client to render, not content for the model.
               return {
                 output: {
@@ -69,6 +73,8 @@ export const Plugin = {
           output: Mcp.ResourceContent,
           execute: (input, context) =>
             Effect.gen(function* () {
+              if (input.uri.startsWith("ui://"))
+                return yield* new ToolFailure({ message: "MCP App views are not model resources" })
               yield* permission.assert({
                 action: "opencode_read_mcp_resource",
                 resources: [`${input.server}:${input.uri}`],
@@ -76,7 +82,7 @@ export const Plugin = {
                 metadata: { server: input.server, uri: input.uri },
                 ...Permission.invocation(context),
               })
-              const resource = yield* mcp.readResource(input)
+              const resource = yield* mcp.readResource({ ...input, sessionID: context.sessionID })
               if (!resource)
                 return yield* new ToolFailure({
                   message: `MCP server "${input.server}" is not connected or does not expose resources`,

@@ -94,6 +94,7 @@ export const key = (input: RemoteKey | LocalKey) => {
     execution: input.config.timeout?.execution ?? null,
   } satisfies Record<keyof Mcp.TimeoutConfig, Schema.Json>
   // `disabled` and `pool` decide whether this connection opens, not how it behaves.
+  // `experimental.description` stays out of the key: it only describes the server in the activation catalogue.
   const common = {
     type: input.config.type,
     timeout,
@@ -123,7 +124,7 @@ export const key = (input: RemoteKey | LocalKey) => {
       // A remote server's URL gains ?codemode=false unless Code Mode is off.
       codemode: input.config.codemode !== false,
       // Servers that use an identity are never pooled, so the key leaves it out and stays as it was.
-    } satisfies Record<Exclude<keyof Mcp.RemoteConfig, "identity"> | "credential", Schema.Json>)
+    } satisfies Record<Exclude<keyof Mcp.RemoteConfig, "identity" | "experimental"> | "credential", Schema.Json>)
   }
   // Only Locations on this host share local servers, so the execution plane is always the host.
   return canonicalJson({
@@ -136,7 +137,7 @@ export const key = (input: RemoteKey | LocalKey) => {
     environment: fingerprint(input.config.environment),
     // Decides how this Location exposes the tools, not how the connection behaves.
     codemode: null,
-  } satisfies Record<keyof Mcp.LocalConfig | "plane", Schema.Json>)
+  } satisfies Record<Exclude<keyof Mcp.LocalConfig, "experimental"> | "plane", Schema.Json>)
 }
 
 function fingerprint(secret: string | Readonly<Record<string, string>> | undefined) {

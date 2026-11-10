@@ -27063,6 +27063,15 @@
           "disabled": {
             "type": "boolean"
           },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
           "codemode": {
             "type": "boolean"
           },
@@ -27160,6 +27169,15 @@
           },
           "disabled": {
             "type": "boolean"
+          },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
           },
           "codemode": {
             "type": "boolean"
@@ -29936,6 +29954,9 @@
           },
           {
             "$ref": "#/components/schemas/session.message.content.updated"
+          },
+          {
+            "$ref": "#/components/schemas/session.experimental.mcp.activated"
           }
         ]
       },
@@ -37153,6 +37174,61 @@
               }
             },
             "required": ["sessionID"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "created", "type", "durable", "data"],
+        "additionalProperties": false
+      },
+      "session.experimental.mcp.activated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.experimental.mcp.activated"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "$ref": "#/components/schemas/Event.Seq"
+              },
+              "version": {
+                "$ref": "#/components/schemas/Event.VersionEncoded_c77c5abcb68d"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "server": {
+                "type": "string"
+              },
+              "identity": {
+                "type": "string"
+              }
+            },
+            "required": ["sessionID", "server", "identity"],
             "additionalProperties": false
           }
         },

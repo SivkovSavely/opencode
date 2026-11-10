@@ -77,6 +77,7 @@ import type { Environment } from "./environment/index.js"
 import { SessionCwd } from "./session/cwd.js"
 import { SessionEnvironment } from "./session/environment.js"
 import { InstructionEntry } from "./session/instruction-entry.js"
+import { McpActivation } from "./session/mcp-activation.js"
 
 // get project -> project.locations
 //
@@ -343,7 +344,7 @@ const layer = Layer.effect(
               agent: input.agent,
               // Children inherit metadata and permissions the way they inherit
               // location, so host policies that read them treat the family uniformly.
-              metadata: input.metadata ?? parent?.metadata,
+              metadata: McpActivation.strip(input.metadata ?? parent?.metadata),
               permissions: input.permissions ?? parent?.permissions,
               model: input.model,
             },

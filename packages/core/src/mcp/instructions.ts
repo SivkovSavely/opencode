@@ -8,6 +8,7 @@ import { McpTool } from "../tool/mcp.js"
 import { normalizedName } from "../tool/runtime.js"
 import { Mcp } from "./index.js"
 import { Instructions } from "../instructions/index.js"
+import type { Session } from "@opencode/schema/session"
 
 const Summary = Schema.Struct({
   server: Schema.String,
@@ -56,7 +57,10 @@ function catalogPaths(
 
 export interface Interface {
   /** Lists instructions for MCP servers that have at least one tool in the Session's tool snapshot. */
-  readonly load: (tools: Pick<Tool.Snapshot, "definitions" | "codeModeCatalog">) => Effect.Effect<Instructions.List>
+  readonly load: (
+    tools: Pick<Tool.Snapshot, "definitions" | "codeModeCatalog">,
+    sessionID?: Session.ID,
+  ) => Effect.Effect<Instructions.List>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpInstructions") {}
@@ -67,7 +71,7 @@ export const layer = Layer.effect(
     const mcp = yield* Mcp.Service
 
     return Service.of({
-      load: Effect.fn("McpInstructions.load")(function* (snapshot) {
+      load: Effect.fn("McpInstructions.load")(function* (snapshot, sessionID) {
         const source = (value: ReadonlyArray<Summary> | Instructions.Removed) =>
           Instructions.make<ReadonlyArray<Summary>>({
             key: Instructions.Key.make("core/mcp-guidance"),
@@ -79,7 +83,7 @@ export const layer = Layer.effect(
               removed: () => "MCP server instructions are no longer available.",
             },
           })
-        const [instructions, tools] = yield* Effect.all([mcp.instructions(), mcp.tools()], {
+        const [instructions, tools] = yield* Effect.all([mcp.instructions(sessionID), mcp.tools(sessionID)], {
           concurrency: "unbounded",
         })
         const direct = new Set(snapshot.definitions.map((tool) => tool.name))

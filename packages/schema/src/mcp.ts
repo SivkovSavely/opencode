@@ -31,6 +31,11 @@ export class LocalConfig extends Schema.Class<LocalConfig>("Mcp.LocalConfig")({
   }),
   environment: Schema.Record(Schema.String, Schema.String).pipe(optional),
   disabled: Schema.Boolean.pipe(optional),
+  experimental: Schema.Struct({
+    description: Schema.String.pipe(optional).annotate({
+      description: "Experimental: concise description for config-only lazy MCP discovery.",
+    }),
+  }).pipe(optional),
   codemode: Schema.Boolean.pipe(optional).annotate({
     description: "Expose this server's tools through Code Mode. Defaults to true.",
   }),
@@ -64,6 +69,11 @@ export class RemoteConfig extends Schema.Class<RemoteConfig>("Mcp.RemoteConfig")
       "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`, instead of the server's own OAuth. Requires the identities flag.",
   }),
   disabled: Schema.Boolean.pipe(optional),
+  experimental: Schema.Struct({
+    description: Schema.String.pipe(optional).annotate({
+      description: "Experimental: concise description for config-only lazy MCP discovery.",
+    }),
+  }).pipe(optional),
   codemode: Schema.Boolean.pipe(optional).annotate({
     description: "Expose this server's tools through Code Mode. Defaults to true.",
   }),

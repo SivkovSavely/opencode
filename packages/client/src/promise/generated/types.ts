@@ -2156,6 +2156,16 @@ export type SessionUsageRecorded = {
   data: { sessionID: SessionID; source: "title" | "compaction" | "generate"; cost: MoneyUSD; tokens: TokenUsageInfo }
 }
 
+export type SessionExperimentalMcpActivated = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.experimental.mcp.activated"
+  durable: { aggregateID: string; seq: EventSeq; version: 1 }
+  location?: LocationRef
+  data: { sessionID: SessionID; server: string; identity: string }
+}
+
 export type LocationShutdown = {
   id: EventID
   created: number
@@ -3082,6 +3092,7 @@ export type ConfigEntry =
                   cwd?: string
                   environment?: { [x: string]: string }
                   disabled?: boolean
+                  experimental?: { description?: string }
                   codemode?: boolean
                   timeout?: { startup?: number; catalog?: number; execution?: number }
                   protocol?: McpProtocol
@@ -3103,6 +3114,7 @@ export type ConfigEntry =
                     | false
                   identity?: string
                   disabled?: boolean
+                  experimental?: { description?: string }
                   codemode?: boolean
                   timeout?: { startup?: number; catalog?: number; execution?: number }
                   protocol?: McpProtocol
@@ -3641,6 +3653,7 @@ export type SessionEventDurable =
   | SessionRevertCommitted
   | SessionUsageRecorded
   | SessionMessageContentUpdated
+  | SessionExperimentalMcpActivated
 
 export type V2Event =
   | LocationShutdown
@@ -5014,6 +5027,7 @@ export type ExperimentalMcpAddInput = {
         readonly cwd?: string
         readonly environment?: { readonly [x: string]: string }
         readonly disabled?: boolean
+        readonly experimental?: { readonly description?: string }
         readonly codemode?: boolean
         readonly timeout?: { readonly startup?: number; readonly catalog?: number; readonly execution?: number }
         readonly protocol?: "legacy" | "auto" | "2026-07-28"
@@ -5035,6 +5049,7 @@ export type ExperimentalMcpAddInput = {
           | false
         readonly identity?: string
         readonly disabled?: boolean
+        readonly experimental?: { readonly description?: string }
         readonly codemode?: boolean
         readonly timeout?: { readonly startup?: number; readonly catalog?: number; readonly execution?: number }
         readonly protocol?: "legacy" | "auto" | "2026-07-28"

@@ -46,7 +46,7 @@ export const Plugin = {
                 metadata: {},
                 ...Permission.invocation(context),
               })
-              const events = yield* mcp.events(input.server)
+              const events = yield* mcp.events(input.server, context.sessionID)
               if (!events)
                 return yield* new ToolFailure({
                   message: `MCP server "${input.server}" is not connected or sends no events`,

@@ -149,12 +149,57 @@ export function site(url: string) {
 }
 
 export function evaluate(action: string, resource: string, ...rulesets: Permission.Ruleset[]): Permission.Rule {
-  return PermissionPolicy.evaluate(PermissionPolicy.fromRules(...rulesets), action, resource)
+  return evaluatePolicy(PermissionPolicy.fromRules(...rulesets), action, resource)
 }
 
 /** True when every resource for `action` is denied; trailing narrow denies preserve a blanket deny while any `allow` or `ask` keeps the action reachable. */
 export function isActionDenied(action: string, ...rulesets: Permission.Ruleset[]): boolean {
   return PermissionPolicy.isActionDenied(PermissionPolicy.fromRules(...rulesets), action)
+}
+
+export function evaluatePolicy(
+  policy: PermissionPolicy.Policy,
+  action: string,
+  resource: string,
+  options?: PermissionPolicy.EvaluateOptions,
+): Permission.Rule {
+  if (action !== "mcp_enable") return PermissionPolicy.evaluate(policy, action, resource, options)
+  // Bind exact-name rules for this resource before using the shared policy's precedence and fallback.
+  const marker = `=${resource}`
+  const literal = new WeakSet<object>()
+  const bindRules = <Rule extends { readonly resource: string }>(rules: ReadonlyArray<Rule>) =>
+    rules.flatMap((rule) => {
+      if (!rule.resource.startsWith("=")) return [rule]
+      if (rule.resource !== marker) return []
+      const bound = { ...rule, resource: "*" }
+      literal.add(bound)
+      return [bound]
+    })
+  const bind = (value: PermissionPolicy.Policy): PermissionPolicy.Policy => {
+    switch (value._tag) {
+      case "rules":
+        return { ...value, rules: bindRules(value.rules) }
+      case "override":
+        return { ...value, base: bind(value.base), next: bindRules(value.next) }
+      case "fallback":
+        return { ...value, base: bind(value.base), secondary: bind(value.secondary) }
+    }
+  }
+  const rule = PermissionPolicy.evaluate(bind(policy), action, resource)
+  return literal.has(rule) ? { ...rule, resource: marker } : rule
+}
+
+function evaluateAll(
+  policy: PermissionPolicy.Policy,
+  action: string,
+  resources: ReadonlyArray<string>,
+  options?: PermissionPolicy.EvaluateOptions,
+) {
+  if (action !== "mcp_enable") return PermissionPolicy.evaluateAll(policy, action, resources, options)
+  const effects = resources.map((resource) => evaluatePolicy(policy, action, resource).effect)
+  if (effects.includes("deny")) return "deny"
+  if (effects.includes("ask")) return "ask"
+  return "allow"
 }
 
 export interface Interface {
@@ -195,6 +240,8 @@ const layer = Layer.effect(
     const saved = yield* PermissionSaved.Service
     const hooks = yield* PluginHooks.Service
     const options = yield* evaluateOptions
+    const db = (yield* Database.Service).db
+    const readonlyNames = yield* ManagedAccess.Policy
     const pending = new Map<ID, Pending>()
     const parents = new Map<string, Tool.CallID>()
     let closed = false
@@ -248,13 +295,76 @@ const layer = Layer.effect(
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
       const statements = ManagedPolicy.statements(yield* config.entries())
       const base = yield* configured(input.sessionID, input.agent)
-      if (PermissionPolicy.evaluateAll(base, input.action, input.resources, options) === "deny")
+      const member = yield* ManagedTask.read(db, input.sessionID)
+      const profile = yield* ManagedProfile.Policy
+      const ceiling = yield* Effect.gen(function* () {
+        if (!member && !profile.enabled && !(yield* ManagedAccess.recorded(db, input.sessionID))) return undefined
+        const authorities = [...(member?.policy ?? [])]
+        let current = yield* sessions.get(input.sessionID)
+        const selected = input.agent ?? current?.agent
+        while (current) {
+          if (yield* ManagedAccess.recorded(db, current.id)) authorities.push(ManagedAccess.ceiling)
+          const agent = yield* agents.resolve(
+            current.id === input.sessionID ? (input.agent ?? current.agent) : current.agent,
+          )
+          authorities.push(agent?.permissions ?? missingAgentPermissions, current.permissions ?? [])
+          if (current.id === (member?.root_id ?? input.sessionID)) break
+          const link = yield* db
+            .select()
+            .from(SessionChildTable)
+            .where(and(eq(SessionChildTable.child_id, current.id), eq(SessionChildTable.current, true)))
+            .get()
+            .pipe(Effect.orDie)
+          const message = link ? yield* sessions.message(link.parent_message_id) : undefined
+          const caller =
+            message?.message.type === "assistant" ? yield* agents.resolve(message.message.agent) : undefined
+          authorities.push(caller?.permissions ?? missingAgentPermissions)
+          current = current.parentID ? yield* sessions.get(current.parentID) : undefined
+        }
+        if (!current) return { denied: true, asks: [] as string[] }
+        if (
+          yield* ManagedAccess.classify(db, input.sessionID, {
+            agent: selected,
+            parentID: member?.parent_id,
+            policies: authorities,
+          }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames))
+        )
+          authorities.push(ManagedAccess.ceiling)
+        const effects = authorities.flatMap((authority) =>
+          input.resources.flatMap((resource) =>
+            authority.some(
+              (rule) =>
+                Wildcard.match(input.action, rule.action) &&
+                (input.action === "mcp_enable" && rule.resource.startsWith("=")
+                  ? rule.resource === `=${resource}`
+                  : Wildcard.match(resource, rule.resource, PermissionPolicy.ignoresCase(input.action, resource, options))),
+            )
+              ? [
+                  {
+                    resource,
+                    effect: evaluatePolicy(PermissionPolicy.fromRules(authority), input.action, resource, options).effect,
+                  },
+                ]
+              : [],
+          ),
+        )
+        return {
+          denied: effects.some((item) => item.effect === "deny"),
+          asks: effects.filter((item) => item.effect === "ask").map((item) => item.resource),
+        }
+      })
+      if (ceiling?.denied || evaluateAll(base, input.action, input.resources, options) === "deny")
         return { effect: "deny" as const, policy: base }
       const policy = ManagedPolicy.toolPolicy(statements, input, options)
       if (policy?.effect === "deny") return { effect: "deny" as const, message: policy.message, policy: base }
       const saveDenied = ManagedPolicy.saveDenied(statements, input, options)
-      const effective = saveDenied ? base : PermissionPolicy.fallback(base, yield* savedPolicy())
-      const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources, options)
+      const approvals = saveDenied ? PermissionPolicy.empty : yield* savedPolicy()
+      const effective = PermissionPolicy.fallback(base, approvals)
+      const unapproved =
+        ceiling?.asks.some(
+          (resource) => evaluatePolicy(approvals, input.action, resource, options).effect !== "allow",
+        ) ?? false
+      const effect = unapproved ? "ask" : evaluateAll(effective, input.action, input.resources, options)
       const event = yield* hooks.trigger("permission", "evaluate", {
         sessionID: input.sessionID,
         agent: input.agent,
@@ -275,15 +385,17 @@ const layer = Layer.effect(
         }
       }
       const save = saveDenied ? undefined : input.save
-      if (event.effect !== "ask" || unattended === undefined)
-        return { effect: event.effect, message: event.message, policy: effective, save }
+      // A plugin or another authority's allow is not approval of an ancestor's ask.
+      const decision = unapproved && event.effect === "allow" ? "ask" : event.effect
+      if (decision !== "ask" || unattended === undefined)
+        return { effect: decision, message: event.message, policy: effective, save }
       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
       // rather than inheriting the pre-hook `allow` from `effective`.
       const settled =
         effect === "ask" ? PermissionPolicy.override(effective, unattended) : PermissionPolicy.fromRules(unattended)
       if (
         (effect === "ask" || input.resources.length > 0) &&
-        PermissionPolicy.evaluateAll(settled, input.action, input.resources, options) === "allow"
+        evaluateAll(settled, input.action, input.resources, options) === "allow"
       )
         return { effect: "allow" as const, policy: effective }
       return {
@@ -318,7 +430,7 @@ const layer = Layer.effect(
         save: result.save,
         metadata,
         source: row(input.source),
-        message: result.message,
+        ...(result.message === undefined ? {} : { message: result.message }),
       }
     }
 
@@ -360,7 +472,7 @@ const layer = Layer.effect(
               // Internal callers never supply a request ID, so a duplicate is a defect here, not caller input.
               Effect.catchTag("Permission.AlreadyExistsError", (error) => Effect.die(error)),
             )
-            return yield* restore(Deferred.await(item.deferred)).pipe(
+            yield* restore(Deferred.await(item.deferred)).pipe(
               // Deliberate defect tunnel: leaves wrap execution in blanket `mapError`, which
               // must not convert a user's decline into model-facing tool output. The decline
               // resurfaces as a typed failure at SessionModelRequest.executeTool. A decline
@@ -373,6 +485,15 @@ const layer = Layer.effect(
                 }),
               ),
             )
+            const profile = yield* ManagedProfile.Policy
+            if (
+              !profile.enabled &&
+              !(yield* ManagedTask.read(db, input.sessionID)) &&
+              !(yield* ManagedAccess.recorded(db, input.sessionID))
+            )
+              return
+            const current = yield* evaluateInput(input)
+            if (current.effect === "deny") return yield* blocked(input, current)
           }),
         )
       }),
@@ -493,6 +614,7 @@ export const node = makeLocationNode({
   deps: [
     Bus.node,
     Config.node,
+    Database.node,
     Environment.node,
     Location.node,
     Machines.node,

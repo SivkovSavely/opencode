@@ -11,6 +11,7 @@ import { Bus } from "../bus.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Model } from "@opencode/schema/model"
 import { SessionCwdStore } from "./cwd-store.js"
+import { McpActivation } from "./mcp-activation.js"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
@@ -196,7 +197,7 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
       title: forkTitle(parent.title ?? undefined),
       agent: parent.agent,
       model: parent.model,
-      metadata: parent.metadata,
+      metadata: McpActivation.strip(parent.metadata),
       permission: parent.permission,
       version: parent.version,
       cost: 0,
@@ -1003,7 +1004,7 @@ function projectSession(
             title: event.data.title,
             agent: event.data.agent,
             model: event.data.model,
-            metadata: SessionCwdStore.writeStored(event.data.metadata, undefined),
+            metadata: SessionCwdStore.writeStored(McpActivation.strip(event.data.metadata), undefined),
             permission: event.data.permissions,
             version: event.data.version,
             time_created: event.created,
@@ -1222,7 +1223,16 @@ function projectSession(
           .pipe(Effect.orDie)
         if (!current) return yield* Effect.die(new Error(`Session not found: ${event.data.sessionID}`))
         yield* setSession(db, event.data.sessionID, {
-          metadata: SessionCwdStore.writeStored(event.data.metadata, existing),
+          metadata: {
+            ...McpActivation.strip(current.metadata),
+            [McpActivation.key]: [
+              ...new Set([...McpActivation.names(current.metadata ?? undefined), event.data.server]),
+            ],
+            [McpActivation.identityKey]: {
+              ...McpActivation.identities(current.metadata ?? undefined),
+              [event.data.server]: event.data.identity,
+            },
+          },
           time_updated: event.created,
         })
       })

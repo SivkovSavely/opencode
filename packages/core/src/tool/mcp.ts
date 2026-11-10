@@ -18,7 +18,6 @@ import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
 import { ReadToolFileSystem } from "./read-filesystem.js"
 import { effectiveName, normalizedName } from "./runtime.js"
-
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 const decodeAppResult = Schema.decodeUnknownEffect(Mcp.AppCallResult)
 
@@ -59,6 +58,8 @@ export interface Interface {
     readonly name: string
     readonly args: Record<string, unknown>
   }) => Effect.Effect<Mcp.AppCallResult, AppRefusedError | SessionErrors.NotFoundError>
+  /** Request-local exclusions, resolved by raw identity before converting to public aliases. */
+  readonly visibility: (sessionID: Session.ID) => Effect.Effect<Readonly<Record<string, false>>>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpTool") {}
@@ -73,6 +74,7 @@ export const layer = Layer.effect(
     const toolOutput = yield* ToolOutput.Service
     const apps = yield* Flag.enabled("mcp_apps")
     const lock = Semaphore.makeUnsafe(1)
+    const executors = new WeakSet<object>()
     let discovered: Mcp.Tool[] = []
 
     // Register once after initial discovery; only subsequent updates need a debounced reload.
@@ -81,11 +83,18 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           discovered = yield* mcp.tools()
           yield* tools.transform((editor) => {
+            const counts = new Map<string, number>()
             for (const tool of discovered) {
+              const id = name(tool.server, tool.name)
+              counts.set(id, (counts.get(id) ?? 0) + 1)
+            }
+            for (const tool of discovered) {
+              // Withhold every ambiguous public name, including collisions with a hidden raw server.
+              if (counts.get(name(tool.server, tool.name)) !== 1) continue
               // MCP Apps: a tool the server shows only to its app is never offered to the model.
               if (apps && !appView(tool).visibility.includes("model")) continue
               const view = apps ? appView(tool).resourceUri : undefined
-              editor.add({
+              const registration: Parameters<Tool.Editor["add"]>[0] = {
                 name: tool.name,
                 options: {
                   namespace: namespace(tool.server),
@@ -102,6 +111,14 @@ export const layer = Layer.effect(
                 output: (tool.outputSchema ?? {}) as JsonSchema.JsonSchema,
                 execute: (input, context) =>
                   Effect.gen(function* () {
+                    // A snapshot can outlive the session's grant or the tool's model visibility.
+                    const current = (yield* mcp.tools(context.sessionID)).find(
+                      (item) => item.server === tool.server && item.name === tool.name,
+                    )
+                    if (!current || (apps && !appView(current).visibility.includes("model")))
+                      return yield* new ToolFailure({
+                        message: `MCP server "${tool.server}" is not activated for this Session or the tool is unavailable`,
+                      })
                     yield* permission.assert({
                       action: name(tool.server, tool.name),
                       resources: ["*"],
@@ -176,7 +193,9 @@ export const layer = Layer.effect(
                       return new ToolFailure({ message: `Unable to execute ${name(tool.server, tool.name)}`, error })
                     }),
                   ),
-              })
+              }
+              executors.add(registration.execute)
+              editor.add(registration)
             }
           })
         }),
@@ -184,7 +203,10 @@ export const layer = Layer.effect(
       .pipe(Effect.forkScoped)
     const reconcile = lock.withPermit(
       Effect.gen(function* () {
-        discovered = yield* mcp.tools()
+        const current = yield* mcp.tools()
+        // The MCP service keeps catalog entries stable until the connection lists again.
+        if (current.length === discovered.length && current.every((tool, index) => tool === discovered[index])) return
+        discovered = current
         yield* tools.reload()
       }),
     )
@@ -202,6 +224,11 @@ export const layer = Layer.effect(
       Stream.runForEach(() => reconcile),
       Effect.forkScoped({ startImmediately: true }),
     )
+    const flush = Effect.gen(function* () {
+      yield* Fiber.await(initial)
+      yield* mcp.awaitStartup()
+      yield* reconcile
+    })
     const refuse = (message: string) => new AppRefusedError({ message })
     // A view acts for the user, so a denial or decline goes back to it rather than ending a step as a tool call's does.
     const ask = (input: Permission.AssertInput) =>
@@ -221,6 +248,8 @@ export const layer = Layer.effect(
     return Service.of({
       appResource: Effect.fn("McpTool.appResource")(function* (input) {
         yield* enabled
+        if (!(yield* mcp.servers(input.sessionID)).some((server) => server.name === input.server))
+          return yield* new Mcp.NotFoundError({ server: Mcp.ServerName.make(input.server) })
         if (!input.uri.startsWith("ui://"))
           yield* ask({
             action: "opencode_read_mcp_resource",
@@ -230,14 +259,16 @@ export const layer = Layer.effect(
             sessionID: input.sessionID,
           })
         const content = yield* mcp
-          .readResource({ server: input.server, uri: input.uri })
+          .readResource(input)
           .pipe(Effect.mapError((error) => (error instanceof Mcp.NotFoundError ? error : refuse(error.message))))
         if (!content) return yield* refuse(`MCP server "${input.server}" offers no resources`)
         return content
       }),
       appCall: Effect.fn("McpTool.appCall")(function* (input) {
         yield* enabled
-        const tool = (yield* mcp.tools()).find((tool) => tool.server === input.server && tool.name === input.name)
+        const tool = (yield* mcp.tools(input.sessionID)).find(
+          (tool) => tool.server === input.server && tool.name === input.name,
+        )
         // An app reaches only its own server's tools that the server lets it call; the route takes the server the view came from.
         if (!tool || !appView(tool).visibility.includes("app"))
           return yield* refuse(`MCP server "${input.server}" has no tool "${input.name}" its app can call`)
@@ -248,6 +279,8 @@ export const layer = Layer.effect(
           metadata: { input: input.args, app: true },
           sessionID: input.sessionID,
         })
+        if (!(yield* mcp.tools(input.sessionID)).includes(tool))
+          return yield* refuse(`MCP tool "${input.name}" changed while awaiting permission`)
         return yield* mcp
           .callTool({ server: tool.server, name: tool.name, args: input.args, sessionID: input.sessionID })
           .pipe(
@@ -265,13 +298,21 @@ export const layer = Layer.effect(
             ),
           )
       }),
-      flush: Effect.gen(function* () {
-        yield* Fiber.await(initial)
-        yield* mcp.awaitStartup()
-        // Each catalog refresh creates new tool objects, so identity shows whether the registry is behind.
-        const current = yield* mcp.tools()
-        if (current.length !== discovered.length || current.some((tool, index) => tool !== discovered[index]))
-          yield* reconcile
+      flush,
+      visibility: Effect.fn("McpTool.visibility")(function* (sessionID) {
+        yield* flush
+        const visible = new Set((yield* mcp.tools(sessionID)).map((tool) => `${tool.server}\0${tool.name}`))
+        const hidden = discovered.filter((tool) => !visible.has(`${tool.server}\0${tool.name}`))
+        if (hidden.length === 0) return {}
+        // Native updates copy descriptors but retain executors; later add/execute overrides own their own visibility.
+        const owned = new Set(
+          (yield* tools.list()).filter((tool) => executors.has(tool.execute)).map((tool) => tool.id),
+        )
+        return Object.fromEntries(
+          hidden.flatMap((tool) =>
+            owned.has(name(tool.server, tool.name)) ? [[name(tool.server, tool.name), false as const]] : [],
+          ),
+        )
       }),
     })
   }),
