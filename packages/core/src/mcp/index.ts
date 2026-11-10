@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from "node:util"
 import {
   Clock,
   Context,
+  Deferred,
   Effect,
   Exit,
   Fiber,
@@ -18,6 +19,7 @@ import {
   Latch,
   Layer,
   Queue,
+  References,
   Result,
   Schedule,
   Schema,
@@ -175,6 +177,7 @@ type ServerEntry = {
   // Set when a remote server is registered as an OAuth integration; the credential lives in the global store.
   integrationID?: Integration.ID
   registration?: State.Registration
+  authorization?: { scope: Scope.Closeable; valid: boolean }
 }
 
 // Only a remote server whose config parsed can sign in.
@@ -323,6 +326,8 @@ export type Editor = {
 const cloneConfig = (config: Mcp.ServerConfig) => structuredClone(config) as Types.DeepMutable<Mcp.ServerConfig>
 
 export interface Interface extends State.Transformable<Editor> {
+  /** Revoke OAuth owners at logical shutdown, even while the Location graph remains borrowed. */
+  readonly closeAuthorization: Effect.Effect<void>
   readonly catalogue: (policy: Permission.Policy.Policy) => Effect.Effect<Array<{ name: string; description: string }>>
   readonly configuration: (
     server: ServerName | string,
@@ -577,6 +582,7 @@ export const layer = (options?: Options) =>
       const callbacks = yield* FiberSet.makeRuntime<never, void, never>()
 
       const entries = new Map<ServerName, ServerEntry>()
+      let authorizationClosed = false
       const attached = new Map<ServerName, AttachedEntry[]>()
       const visible = Effect.fnUntraced(function* (sessionID?: Session.ID) {
         if (sessionID === undefined) return new Set(entries.keys())
@@ -706,6 +712,12 @@ export const layer = (options?: Options) =>
 
       // Register every remote server as an OAuth integration so credentials live in the global store
       // rather than in committed config. Servers that connect anonymously simply never use the method.
+      const revokeAuthorization = Effect.fnUntraced(function* (entry: ServerEntry) {
+        const attempt = entry.authorization
+        if (!attempt) return
+        attempt.valid = false
+        yield* Scope.close(attempt.scope, Exit.void)
+      })
       const register = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
         const target = remoteTarget(entry)
         if (!target || target.config.oauth === false) return
@@ -725,6 +737,8 @@ export const layer = (options?: Options) =>
         // removed server for the lifetime of the layer.
         const scope = yield* Scope.fork(root)
         entry.registration = { dispose: Scope.close(scope, Exit.void) }
+        const current = () =>
+          !authorizationClosed && entries.get(name) === entry && isDeepStrictEqual(state.get().get(name), entry.config)
         yield* integration
           .transform((editor) => {
             editor.update(integrationID, (ref) => {
@@ -735,13 +749,72 @@ export const layer = (options?: Options) =>
               integrationID,
               method: { id: methodID, type: "oauth", label: name },
               authorize: () =>
-                Effect.gen(function* () {
-                  const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
-                  return yield* McpOAuth.authorize({ name, target, integrationID, methodID }).pipe(
-                    Effect.provideService(Credential.Service, credentials),
-                    Effect.provideService(FetchHttpClient.Fetch, fetch),
-                  )
-                }),
+                Effect.uninterruptibleMask((restore) =>
+                  Effect.gen(function* () {
+                    const caller = yield* Effect.scope
+                    const attempt = yield* Effect.suspend(() => {
+                      if (!current() || entry.authorization)
+                        return Effect.fail(new Error(`MCP authorization is already active or obsolete: ${name}`))
+                      const attempt = { scope: Scope.forkUnsafe(scope), valid: true }
+                      entry.authorization = attempt
+                      return Effect.succeed(attempt)
+                    }).pipe(locks.withLock(name))
+                    const revoked = yield* Deferred.make<never, Error>()
+                    const error = new Error("MCP authorization owner was revoked")
+                    const invalidate = () => {
+                      if (!attempt.valid) return false
+                      attempt.valid = false
+                      return true
+                    }
+                    const valid = () => attempt.valid && current()
+                    const close = Scope.close(attempt.scope, Exit.void)
+                    yield* Scope.addFinalizer(
+                      attempt.scope,
+                      Effect.sync(() => {
+                        invalidate()
+                        if (entry.authorization === attempt) entry.authorization = undefined
+                      }).pipe(Effect.andThen(Deferred.fail(revoked, error))),
+                    )
+                    yield* Scope.addFinalizer(caller, close)
+                    return yield* restore(
+                      Effect.gen(function* () {
+                        if (!valid()) return yield* Effect.fail(error)
+                        // Capture exactly the account reused by discovery. Deleting any other account is unrelated.
+                        const credential = yield* Effect.gen(function* () {
+                          const selected = (yield* credentials.list(integrationID)).at(-1)
+                          if (selected)
+                            yield* credentials.onRemove((id) => {
+                              if (id !== selected.id) return
+                              invalidate()
+                              return close
+                            })
+                          return selected
+                        }).pipe(Effect.provideService(References.PreventSchedulerYield, true))
+                        if (!valid()) return yield* Effect.fail(error)
+                        const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
+                        const authorization = yield* McpOAuth.authorize({
+                          name,
+                          target,
+                          credential,
+                          methodID,
+                        }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch))
+                        return {
+                          ...authorization,
+                          valid,
+                          revoke: invalidate,
+                          callback: Effect.raceFirst(authorization.callback, Deferred.await(revoked)),
+                        }
+                      }).pipe(
+                        Scope.provide(attempt.scope),
+                        Effect.forkIn(attempt.scope),
+                        Effect.flatMap(Fiber.join),
+                        Effect.timeout("10 minutes"),
+                      ),
+                    ).pipe(
+                      Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(attempt.scope, exit) : Effect.void)),
+                    )
+                  }),
+                ),
             })
           })
           .pipe(Scope.provide(scope))
@@ -999,6 +1072,7 @@ export const layer = (options?: Options) =>
         })
 
       const disposeServer = Effect.fnUntraced(function* (entry: ServerEntry) {
+        yield* revokeAuthorization(entry)
         advance(entry, { _tag: "Settled" })
         yield* entry.connection.stop
         if (entry.registration) yield* entry.registration.dispose
@@ -1177,13 +1251,14 @@ export const layer = (options?: Options) =>
       // OAuth login takes effect without a restart. Only fires for the integrations we registered.
       const reconnect = (integrationID: Integration.ID) =>
         Effect.gen(function* () {
+          if (authorizationClosed) return
           const match = Array.from(entries).find(([, entry]) => entry.integrationID === integrationID)
           if (!match) return
           const name = match[0]
           yield* Effect.gen(function* () {
             // add() or remove() may have replaced or deleted the entry while we waited for the lock.
             const entry = entries.get(name)
-            if (!entry || entry.integrationID !== integrationID) return
+            if (authorizationClosed || !entry || entry.integrationID !== integrationID) return
             if (disabled(entry.phase)) return
             yield* entry.connection.stop
             yield* entry.connection.start
@@ -1225,6 +1300,15 @@ export const layer = (options?: Options) =>
       })
 
       return Service.of({
+        closeAuthorization: Effect.suspend(() => {
+          authorizationClosed = true
+          // Revoke all guards before cleanup; persisting attempts may be waiting for SQL.
+          const pending = Array.from(entries.values())
+          pending.forEach((entry) => {
+            if (entry.authorization) entry.authorization.valid = false
+          })
+          return Effect.forEach(pending, revokeAuthorization, { discard: true })
+        }),
         transform: state.transform,
         reload: state.reload,
         catalogue: Effect.fn("MCP.catalogue")(function* (policy) {
@@ -1263,6 +1347,11 @@ export const layer = (options?: Options) =>
               if (current !== (expectedIdentity ?? current) || current !== identity(config, location))
                 return yield* new ConfigurationChangedError({ server: name })
               if (status(entry).status !== "connected") {
+                if (entry.authorization)
+                  return {
+                    status: { status: "needs_auth" as const, error: "Authorization is in progress" },
+                    identity: current,
+                  }
                 yield* entry.connection.stop
                 yield* entry.connection.start
               }
@@ -1304,6 +1393,7 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              yield* revokeAuthorization(entry)
               yield* entry.connection.stop
               advance(entry, { _tag: "Disabled" })
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
