@@ -1,7 +1,7 @@
 export * as Credential from "./credential.js"
 
 import { asc, desc, eq, type SQL } from "drizzle-orm"
-import { Cause, Clock, Context, Duration, Effect, Fiber, Layer, Schema } from "effect"
+import { Cause, Clock, Context, Duration, Effect, Fiber, Layer, References, Schema, Scope } from "effect"
 import { Credential } from "@opencode/schema/credential"
 import { CredentialLegacy } from "@opencode/schema/credential-legacy"
 import { Integration } from "@opencode/schema/integration"
@@ -40,6 +40,8 @@ export class Info extends Schema.Class<Info>("Credential.Info")({
   value: Value,
 }) {}
 
+type RemovalListener = (id: ID) => Effect.Effect<void> | void
+
 export interface Interface {
   /** Returns every stored credential. */
   readonly all: () => Effect.Effect<Info[]>
@@ -71,13 +73,20 @@ export interface Interface {
     readonly value: Value
     readonly label?: string
     readonly activate?: boolean
+    /** Runtime ownership, checked inside the transaction before any mutation and before commit. */
+    readonly valid?: () => boolean
   }) => Effect.Effect<Info>
   /** Selects a stored credential for its integration. */
   readonly activate: (id: ID) => Effect.Effect<void>
   /** Updates the label or secret value of a stored credential. */
   readonly update: (id: ID, updates: Partial<Pick<Info, "label" | "value">>) => Effect.Effect<void>
   /** Removes a stored credential. */
-  readonly remove: (id: ID) => Effect.Effect<void>
+  readonly remove: (
+    id: ID,
+    options?: { readonly before: (credential: Info) => Effect.Effect<void> } | { readonly reason: "refresh_rejected" },
+  ) => Effect.Effect<void>
+  /** Synchronously revokes matching owners before removal waits for cleanup or SQL. */
+  readonly onRemove: (listener: RemovalListener) => Effect.Effect<void, never, Scope.Scope>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Credential") {}
@@ -90,6 +99,7 @@ const layer = Layer.effect(
     const flock = yield* EffectFlock.Service
     const scope = yield* Effect.scope
     const pending = new Map<ID, Fiber.Fiber<OAuth | undefined, unknown>>()
+    const removals = new Set<RemovalListener>()
     // Rows written before v2.1 may carry the old key credential shape.
     const decode = Schema.decodeUnknownSync(CredentialLegacy.Value)
     const stored = (row: typeof CredentialTable.$inferSelect) => {
@@ -157,6 +167,16 @@ const layer = Layer.effect(
       )
 
     const service: Interface = Service.of({
+      onRemove: (listener) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            removals.add(listener)
+          }),
+          () =>
+            Effect.sync(() => {
+              removals.delete(listener)
+            }),
+        ).pipe(Effect.asVoid),
       refresh: Effect.fn("Credential.refresh")((id, input) =>
         lock(
           id,
@@ -198,6 +218,7 @@ const layer = Layer.effect(
         const activated = yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
+              if (input.valid && !input.valid()) return yield* Effect.die(new Error("Credential owner was revoked"))
               const current = yield* currentActive(tx, credential.integrationID)
               const activate = input.activate !== false || !current
               if (activate) yield* deactivateAll(tx, credential.integrationID)
@@ -214,10 +235,13 @@ const layer = Layer.effect(
                   active: activate,
                 })
                 .run()
+              if (input.valid && !input.valid()) return yield* Effect.die(new Error("Credential owner was revoked"))
               return activate
             }),
           )
           .pipe(
+            // SQLite does not suspend between the final check and commit. Waiting to acquire it still can.
+            Effect.provideService(References.PreventSchedulerYield, input.valid !== undefined),
             logFailure("credential create failed", {
               credentialID: credential.id,
               integrationID: credential.integrationID,
@@ -297,7 +321,15 @@ const layer = Layer.effect(
             { global: true },
           )
       }),
-      remove: Effect.fn("Credential.remove")(function* (id) {
+      remove: Effect.fn("Credential.remove")(function* (id, options) {
+        if (!options || "before" in options) {
+          const cleanup = Array.from(removals, (listener) => listener(id))
+          yield* Effect.forEach(cleanup, (close) => close ?? Effect.void, { discard: true })
+        }
+        if (options && "before" in options) {
+          const credential = yield* service.get(id)
+          if (credential) yield* options.before(credential)
+        }
         const removed = yield* db
           .transaction((tx) =>
             Effect.gen(function* () {

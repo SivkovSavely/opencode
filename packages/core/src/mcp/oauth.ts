@@ -349,6 +349,11 @@ const toCredential = (input: {
  * itself: it reads and refreshes only the selected row, and one made without a credential stays anonymous. A
  * connection never starts a login, so a token the server refuses and cannot be refreshed ends in needs_auth.
  */
+const forServer = (credential: Credential.Info | undefined, target: McpTarget.Remote) =>
+  credential?.value.type === "oauth" && credential.value.metadata?.serverUrl === target.config.url
+    ? credential.value
+    : undefined
+
 export const connectProvider = Effect.fnUntraced(function* (input: {
   readonly server: string
   readonly target: McpTarget.Remote
@@ -356,30 +361,34 @@ export const connectProvider = Effect.fnUntraced(function* (input: {
 }): Effect.fn.Return<AuthProvider, never, Credential.Service> {
   const found = input.credential
   // Without onUnauthorized the transport answers a 401 with UnauthorizedError.
-  if (found?.value.type !== "oauth") return { token: async () => undefined }
+  if (!found || !forServer(found, input.target)) return { token: async () => undefined }
   const id = found.id
   const credentials = yield* Credential.Service
   const fetchFn = yield* loggedFetch({ server: input.server })
   const run = Effect.runPromiseWith(yield* Effect.context())
-  const read = credentials.get(id).pipe(Effect.map((row) => (row?.value.type === "oauth" ? row.value : undefined)))
+  const matches = (value: Credential.OAuth) => value.metadata?.serverUrl === input.target.config.url
+  const read = credentials.get(id).pipe(Effect.map((row) => forServer(row, input.target)))
   // Only a refresh after a 401 signs out: one ahead of expiry that is rejected still sends the current token.
   const refresh = (
     stale: (current: Credential.OAuth, now: number) => boolean,
     options: { readonly signOut: boolean; readonly resourceMetadataUrl?: URL },
   ) =>
-    credentials.refresh(id, {
-      stale,
-      refresh: (current) =>
-        exchange({ target: input.target, fetchFn, current, resourceMetadataUrl: options.resourceMetadataUrl }).pipe(
-          Effect.tapError((error) =>
-            options.signOut && error instanceof RefreshRejected
-              ? Effect.logWarning("mcp oauth credential invalidated", { credentialID: id, reason: error.message }).pipe(
-                  Effect.andThen(credentials.remove(id)),
-                )
-              : Effect.void,
+    credentials
+      .refresh(id, {
+        stale: (current, now) => matches(current) && stale(current, now),
+        refresh: (current) =>
+          exchange({ target: input.target, fetchFn, current, resourceMetadataUrl: options.resourceMetadataUrl }).pipe(
+            Effect.tapError((error) =>
+              options.signOut && error instanceof RefreshRejected
+                ? Effect.logWarning("mcp oauth credential invalidated", {
+                    credentialID: id,
+                    reason: error.message,
+                  }).pipe(Effect.andThen(credentials.remove(id, { reason: "refresh_rejected" })))
+                : Effect.void,
+            ),
           ),
-        ),
-    })
+      })
+      .pipe(Effect.map((value) => (value && matches(value) ? value : undefined)))
   const due = (current: Credential.OAuth, now: number) => Credential.expiring(current, now, REFRESH_AHEAD)
   const refused = () => new UnauthorizedError(`MCP server "${input.target.config.url}" requires user authorization`)
   // The token last sent. A 401 refreshes only while the row still holds it: another connection or process may
@@ -550,7 +559,7 @@ const exchange = (input: {
 export const authorize = (input: {
   readonly name: string
   readonly target: McpTarget.Remote
-  readonly integrationID: Integration.ID
+  readonly credential: Credential.Info | undefined
   readonly methodID: Integration.MethodID
 }) =>
   Effect.gen(function* () {
@@ -558,13 +567,12 @@ export const authorize = (input: {
     const context = yield* Effect.context()
     const run = Effect.runPromiseWith(context)
     const runFork = Effect.runForkWith(context)
-    const credentials = yield* Credential.Service
-    const fetchFn = yield* loggedFetch({ server: input.name }).pipe(Effect.annotateLogs(fields))
+    const fetch = yield* loggedFetch({ server: input.name }).pipe(Effect.annotateLogs(fields))
     yield* Effect.logInfo("mcp oauth authorization started", fields)
     const oauth = input.target.config.oauth || undefined
     const store = memoryStore()
-    const previous = (yield* credentials.list(input.integrationID)).at(-1)?.value
-    const registeredClient = previous?.type === "oauth" ? clientFromCredential(previous) : undefined
+    const previous = forServer(input.credential, input.target)
+    const registeredClient = previous ? clientFromCredential(previous) : undefined
     const code = yield* Deferred.make<
       { code: string; iss: string | undefined; host?: string; response?: ServerResponse },
       Error
@@ -637,7 +645,7 @@ export const authorize = (input: {
     // The server's 401 names where its resource metadata lives and which scopes it wants; without it
     // discovery can only guess the well-known path, which not every server layout answers.
     const challenge = yield* Effect.tryPromise((signal) =>
-      fetchFn(input.target.url, {
+      fetch(input.target.url, {
         method: "POST",
         headers: {
           ...input.target.config.headers,
@@ -661,9 +669,13 @@ export const authorize = (input: {
     // CIMD needs the server to advertise it and accept public clients, and our published document only
     // lists the loopback redirect; a configured client_id always wins.
     const discovery = yield* Effect.tryPromise({
-      try: async () =>
-        (await configuredDiscovery({ target: input.target, fetchFn })) ??
-        discover(input.target.url, { resourceMetadataUrl, fetchFn }),
+      try: async (signal) => {
+        const fetchFn: FetchLike = (url, init) => fetch(url, { ...init, signal })
+        return (
+          (await configuredDiscovery({ target: input.target, fetchFn })) ??
+          discover(input.target.url, { resourceMetadataUrl, fetchFn })
+        )
+      },
       catch: (error) => (error instanceof Error ? error : new Error(String(error))),
     })
     const cimd =
@@ -728,7 +740,12 @@ export const authorize = (input: {
     })
 
     yield* Effect.tryPromise({
-      try: () => auth(oauthProvider, { serverUrl: input.target.url, scope: oauth?.scope ?? challenge.scope, fetchFn }),
+      try: (signal) =>
+        auth(oauthProvider, {
+          serverUrl: input.target.url,
+          scope: oauth?.scope ?? challenge.scope,
+          fetchFn: (url, init) => fetch(url, { ...init, signal }),
+        }),
       catch: (error) => (error instanceof Error ? error : new Error(String(error))),
     })
 
@@ -741,13 +758,13 @@ export const authorize = (input: {
         if (value.host === `localhost:${port}`) reached = "localhost"
         const respond = (error?: string) => OauthLoopback.answer(value.response, input.name, error)
         return Effect.tryPromise({
-          try: () =>
+          try: (signal) =>
             auth(oauthProvider, {
               serverUrl: input.target.url,
               authorizationCode: value.code,
               iss: value.iss,
               scope: oauth?.scope ?? challenge.scope,
-              fetchFn,
+              fetchFn: (url, init) => fetch(url, { ...init, signal }),
             }),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }).pipe(

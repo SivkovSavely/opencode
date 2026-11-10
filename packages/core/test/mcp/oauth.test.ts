@@ -189,6 +189,7 @@ const memoryCredentials = (initial: Credential.Info[] = []) => {
   const rows = new Map(initial.map((row) => [row.id, row]))
   const unused = () => Effect.die("unused credential method")
   return Credential.Service.of({
+    onRemove: unused,
     refresh: unused,
     all: unused,
     create: unused,
@@ -207,7 +208,10 @@ const memoryCredentials = (initial: Credential.Info[] = []) => {
 
 /** Starts a sign-in; the caller completes it through the loopback, a pasted URL, or not at all. */
 const signIn = (url: string, oauth?: ConfigMCP.OAuth, store = memoryCredentials()) =>
-  McpOAuth.authorize({ name: "test", target: target(remote(url, oauth)), integrationID, methodID }).pipe(
+  store.list(integrationID).pipe(
+    Effect.flatMap((rows) =>
+      McpOAuth.authorize({ name: "test", target: target(remote(url, oauth)), credential: rows.at(-1), methodID }),
+    ),
     Effect.map((authorization) => {
       const sent = new URL(authorization.url)
       // Where the browser lands after the user approves.
@@ -219,7 +223,6 @@ const signIn = (url: string, oauth?: ConfigMCP.OAuth, store = memoryCredentials(
       }
       return { authorization, sent, redirect }
     }),
-    Effect.provideService(Credential.Service, store),
   )
 
 type Server = ReturnType<typeof authServer>
@@ -270,7 +273,9 @@ const signIns: ReadonlyArray<{
           callback.searchParams.delete("code")
           if (error) callback.searchParams.set("error_description", error)
           expect((yield* Effect.promise(() => fetch(callback))).status).toBe(400)
-          expect((yield* Effect.flip(rejected.authorization.callback)).message).toBe(error ?? "Missing authorization code")
+          expect((yield* Effect.flip(rejected.authorization.callback)).message).toBe(
+            error ?? "Missing authorization code",
+          )
         }
         expect((yield* Effect.promise(() => fetch(waiting.redirect()))).status).toBe(200)
         expect((yield* waiting.authorization.callback).access).toBe("a2")
@@ -533,6 +538,23 @@ const signIns: ReadonlyArray<{
       }),
   },
   {
+    name: "does not reuse a registered client from an unsaved or different server URL",
+    run: (server) =>
+      Effect.gen(function* () {
+        for (const serverUrl of [undefined, `${server.origin}/old`]) {
+          const saved = credential({
+            url: server.url,
+            metadata: { serverUrl, client: { client_id: "old-client", issuer: server.origin } },
+          })
+          const store = memoryCredentials([saved])
+          const { sent } = yield* Effect.scoped(signIn(server.url, undefined, store))
+          expect(sent.searchParams.get("client_id")).toBe("registered")
+          expect(yield* store.get(id)).toEqual(saved)
+        }
+        expect(server.state.registrations).toHaveLength(2)
+      }),
+  },
+  {
     name: "signs in again on the port a registered client names, or registers again when it is taken (#62331)",
     run: (server) =>
       Effect.gen(function* () {
@@ -543,7 +565,7 @@ const signIns: ReadonlyArray<{
           client_id: "registered-before",
           redirect_uris: [`http://127.0.0.1:${port}/callback`, `http://localhost:${port}/callback`],
         }
-        const store = () => memoryCredentials([credential({ url: "unused", expires: 0, metadata: { client } })])
+        const store = () => memoryCredentials([credential({ url: server.url, expires: 0, metadata: { client } })])
         const port_ = (sent: URL) => new URL(sent.searchParams.get("redirect_uri") ?? "").port
         const reused = (yield* Effect.scoped(signIn(server.url, undefined, store()))).sent
         expect([port_(reused), reused.searchParams.get("client_id"), server.state.registrations]).toEqual([
@@ -598,9 +620,9 @@ const processes = async (
   const file = path.join(tmp.path, "opencode.db")
   const first = instance(file)
   const second = instance(file)
-  const row = credential({ url, expires: input.expires, metadata: input.metadata })
-  await first.runPromise(Credential.Service.use((credentials) => credentials.create(row)))
   const config = input.config ?? remote(url, { client_id: "client" })
+  const row = credential({ url: config.url, expires: input.expires, metadata: input.metadata })
+  await first.runPromise(Credential.Service.use((credentials) => credentials.create(row)))
   return {
     first,
     second,
@@ -925,6 +947,22 @@ describe("MCP OAuth refresh", () => {
     expect(failure(exit)).toBeInstanceOf(McpClient.NeedsAuthError)
     expect(server.state.paths.every((item) => item === "/mcp")).toBe(true)
   })
+
+  test.each([undefined, "http://127.0.0.1/old"])(
+    "refuses to present tokens without the exact configured URL: %s",
+    async (serverUrl) => {
+      const url = "http://127.0.0.1/mcp"
+      const saved = credential({ url, metadata: { serverUrl } })
+      const store = memoryCredentials([saved])
+      const provider = await Effect.runPromise(
+        McpOAuth.connectProvider({ server: "test", target: target(remote(url)), credential: saved }).pipe(
+          Effect.provideService(Credential.Service, store),
+        ),
+      )
+      expect(await provider.token()).toBeUndefined()
+      expect(await Effect.runPromise(store.get(id))).toEqual(saved)
+    },
+  )
 
   test("leaves tokens with time left, without a lifetime, or saved without discovery to the 401", async () => {
     const server = authServer()

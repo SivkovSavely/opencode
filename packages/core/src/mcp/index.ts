@@ -22,6 +22,7 @@ import {
   Layer,
   Option,
   Queue,
+  References,
   Result,
   Schedule,
   Schema,
@@ -155,6 +156,7 @@ type ServerEntry = {
   // The credential that authenticated this connection (null for anonymous, undefined before first selection).
   credentialID?: string | null
   registration?: State.Registration
+  authorization?: { scope: Scope.Closeable; valid: boolean }
 }
 
 // Where a server's credentials live: its identity's for a server that uses one, otherwise its own integration's.
@@ -235,6 +237,8 @@ export type Editor = {
 const cloneConfig = (config: Mcp.ServerConfig) => structuredClone(config) as Types.DeepMutable<Mcp.ServerConfig>
 
 export interface Interface extends State.Transformable<Editor> {
+  /** Revoke OAuth owners at logical shutdown, even while the Location graph remains borrowed. */
+  readonly closeAuthorization: Effect.Effect<void>
   readonly catalogue: (policy: Permission.Policy.Policy) => Effect.Effect<Array<{ name: string; description: string }>>
   readonly configuration: (
     server: ServerName | string,
@@ -512,6 +516,7 @@ export const layer = (options?: Options) =>
       fork(pool.maintenance)
 
       const entries = new Map<ServerName, ServerEntry>()
+      let authorizationClosed = false
       const attached = new Map<ServerName, AttachedEntry[]>()
       const visible = Effect.fnUntraced(function* (sessionID?: Session.ID) {
         if (sessionID === undefined) return new Set(entries.keys())
@@ -1502,6 +1507,15 @@ export const layer = (options?: Options) =>
       })
 
       return Service.of({
+        closeAuthorization: Effect.suspend(() => {
+          authorizationClosed = true
+          // Revoke all guards before cleanup; persisting attempts may be waiting for SQL.
+          const pending = Array.from(entries.values())
+          pending.forEach((entry) => {
+            if (entry.authorization) entry.authorization.valid = false
+          })
+          return Effect.forEach(pending, revokeAuthorization, { discard: true })
+        }),
         transform: state.transform,
         reload: state.reload,
         catalogue: Effect.fn("MCP.catalogue")(function* (policy) {
@@ -1540,6 +1554,11 @@ export const layer = (options?: Options) =>
               if (current !== (expectedIdentity ?? current) || current !== identity(config, location, identityOf(config)))
                 return yield* new ConfigurationChangedError({ server: name })
               if (status(entry).status !== "connected") {
+                if (entry.authorization)
+                  return {
+                    status: { status: "needs_auth" as const, error: "Authorization is in progress" },
+                    identity: current,
+                  }
                 yield* entry.connection.stop
                 yield* entry.connection.start
               }
@@ -1580,6 +1599,7 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              yield* revokeAuthorization(entry)
               yield* entry.connection.stop
               const toolsChanged = advance(entry, { _tag: "Disabled" })
               if (toolsChanged) yield* retainedChanged(name)

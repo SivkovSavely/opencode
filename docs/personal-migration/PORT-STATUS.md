@@ -2,6 +2,14 @@
 
 ## Current continuation - all remaining features, 2026-11-10
 
+Latest committed baseline: F013/B24 is committed as `b96b2affdfa03568963acb1aaf2b35f7d8bcf932`. The prepared-commit wording in the preceding checkpoint record below is historical, not the current Git state. F013's three independent reviews remain exhausted; final corrections were owning-tested and parent-accepted, NOT independently re-reviewed.
+
+F014/B25 is **verified for the documented supported baseline after parent integration**. Independent PASS2 `ses_e3b4a3f06ffeRr0apWK1zWGwNy` inspected all15 paths and the full16/40/8/5 crosswalk with no actionable findings; the review cycle closes after this clean second pass, without a third review. PASS1 `ses_e3b7789eaffe2QQtb9oXm3xwtj` found production logout bypass and borrowed-Location logical-shutdown gaps. Both were reproduced and corrected at the owning native boundaries, including actual authenticated credential DELETE and native Location-map invalidation regressions with held exchange/SQL/discovery and retained borrowers. Selected-account revocation preserves inactive-label reauth; local cleanup remains Location-owned. Parent post-correction canonical35/35, Core196/0/965 and Server8/0/57 validation passed, and parent inspected every actual staged path. The full [MCP OAuth contract crosswalk and native operating limits](mcp-oauth-isolation.md) supersede B08's callback-only open list without rewriting historical evidence. Original and PASS1 artifacts remain under `/tmp/opencode/f014-work`, with exact commands/exits in `commands.executed.log`. The authorized local commit is prepared with `Behavior-Spec: F014`; its exact SHA belongs in the next ledger update without amendment. Continue F015 and the remaining available features. All source work used `/home/savochek/ExternalProjects/opencode-v2.2.5`, branch `personal-v2.2.5`, released v2.2.5 baseline, not upstream dev.
+
+Known NOT GREEN remains unchanged: latest wholeCore **7546 pass / 32 skip / 11 fail**, occupied8080 GitLabOAuth; wholeServer **123 pass / 1 skip / 2 fail + cleanup ESRCH**, with no preF012 neutral baseline; wholeClient **304/1 runtime group**; composer **34/1 lifecycle**; AppE2E **13 audited**; palette **16/5 Search sessions vs Search transcripts**; entry baseline/comparison **0/3 no valid metrics**; old cache repeats **93/27, warm only and denied deletion**. No whole-suite fix or Windows/real OAuth/production/platform/external exactly-once certification is implied by focused Linux synthetic tests. F027 remains permanently retired.
+
+Additional PASS1 adjacent observation: Core nine-file run **275 pass / 1 fail / 1290 assertions**, `LocationServiceMap > isolates provider state by location`, expected tool list omits the existing F013 `mcp_enable` tool. No pre-PASS1 neutral runtime comparison was run, that assertion is not changed, and this is not a clean whole-Core result. Fresh focused results and separate repeat counts are recorded in the PASS1 report, not summed into a suite-pass claim.
+
 The owner restarted and explicitly requested **"Please continue working till the end."**, then reiterated **"Continue uninterrupted work."** The historical F009/F021 stop boundaries were fulfilled session handoffs, not feature retirement. All remaining independent feature work continues. F010/B21 is committed as `1a52a8ed464e95d85255fbc357f012ad3d1695cd`, `feat(core): add cooperative runtime lifecycle controls`, with `Behavior-Spec: F010`; its three-review budget is closed. F011/B22 is committed as `c04d8313f86b4371061c11387764174ddf39100e`, `feat(core): retain quota retries and execution-owned deadlines`, with `Behavior-Spec: F011`, after its compaction correction, clean independent PASS2 and parent integration; that two-pass review cycle is closed. F012/B23 is committed as `0096ccbfd8446dc921156528e88359ab62bbc0e7`, verified for the supported required baseline after clean independent PASS1 and parent integration; its one-pass review cycle is closed. F013/B24 is verified for the documented supported baseline after final owning regressions, fresh parent canonical/Core checks and actual staged-content/generated-artifact review. All3/3 independent reviews are exhausted; there is no clean final verdict or fourth review. The final empty-name correction is tested and parent-accepted, not independently re-reviewed. Its authorized local commit is prepared; F014 and remaining available features follow without a checkpoint-only stop. F009 is committed as `56c8bb36cfdb6e6f296a42056781fd2712779981`; its verified persistent handoff is `/home/savochek/.local/state/opencode-migration/handoffs/f009-20261109T090513Z.Exrb8TAf/README.md`.
 
 Current read-only V1 reference: `baf3cfccf0146a33ef100f3b28b9060c649d8869`. Three NEW follow-ups since the prior F009 reference are optional Skill invocation reason (`7280d476ce`), per-call Task model overrides (`d8f879b244`), and Codex usage/banked-reset commands (`9813952fa6`, integrated by `baf3cfccf0`). None changes F010. They are not assigned F037-F039 IDs. Those missing definitions remain a per-ID attachment gap, not a reason to stop F010. F027 stays permanently retired; no managed model lease/accounting/provider restriction or F024/F030 prerequisite is restored. Other managed specifications remain future scope with synthetic authority only.
@@ -110,7 +118,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F011 | verified | B22 | Typed429 policy and durable model/owned-compaction waits accepted after clean PASS2 and parent validation; bounded unowned/background capability remains explicit. |
 | F012 | verified | B23 | Attempt-bound native wake, generated authenticated API and active Web action accepted after clean PASS1 and parent validation; recovered deadlines remain timer-only. |
 | F013 | verified | B24 | Session/Location-bound lazy MCP activation and model-facing isolation parent-accepted after final regressions and staged/generated review. Reviews3/3 exhausted, no clean final verdict; final correction tested, not independently re-reviewed. |
-| F014 | partial        | B08     | Callback-state isolation fixed; replacement/commit ownership and account-scope decisions remain unverified.                            |
+| F014 | verified | B08/B25 | Native OAuth ownership, credential commit/logout and borrowed-Location revocation accepted after clean independent PASS2 and parent validation; explicit migration/platform limits remain in the crosswalk. |
 | F015 | source-only    | -       | Worktree backend exists; external discovery, request capture and actual execution isolation need assertions.                          |
 | F016 | source-only    | -       | Deep child navigation, unavailable child model handling and explicit Default depend on F009/F036.                                     |
 | F017 | verified       | B15     | Shared directory order, safe migration, revision/ACK/lifecycle guards and bounded sibling discovery verified; review limits below. |
@@ -3970,3 +3978,53 @@ No production migration or service operation is authorized. The conventional
 local commit is prepared with `Behavior-Spec: F013`; its exact SHA belongs in the
 next ledger update without amendment. Continue F014 and remaining available
 features, retaining permanent F027 retirement and the missing F037-F039 gap.
+
+## B25: native MCP OAuth ownership and credential isolation
+
+F014 is parent-accepted for the supported baseline, not universal OAuth parity,
+production migration or platform certification. PASS1 found two P2 gaps in actual
+logout and borrowed-Location replacement. Owning regressions reproduced both
+before correction. Independent PASS2 `ses_e3b4a3f06ffeRr0apWK1zWGwNy` inspected
+all15 paths, the complete16OAUTH/40A/8D/5O crosswalk and native callers, and returned
+PASS with no actionable findings. The two-pass cycle is closed; no third review
+is needed. Previous features' closed review budgets remain closed.
+
+The native implementation reserves per-registration ownership before discovery,
+keeps pending token state separate from canonical labeled accounts, validates
+exact saved endpoint identity, and checks ownership inside the credential SQL
+transaction. Disconnect/replacement/expiry/cancellation revoke captured owners.
+Actual global credential deletion revokes attempts using that selected account
+before SQL waits; deleting an inactive account preserves other-account reauth.
+Logical Location shutdown revokes ownership before deferred physical cleanup,
+so an old borrowed graph cannot commit into a replacement. Independent Locations
+and native multi-account activation semantics remain supported. Committed
+credentials survive later reconnect failure; browser exchange, SQL commit,
+client installation and F013 Session grants remain distinct outcomes.
+
+Parent post-correction validation ran serially through the complete private
+env-i harness `/tmp/opencode/f014-work/run`, with empty configuration, no model
+fetch/project/Claude imports, disabled telemetry and synthetic-loopback-only
+authority:
+
+| Parent label | Package and command | Actual result |
+| --- | --- | --- |
+| parent-root-pass2 | Root `bun run check` | exit0;35/35tasks,29cached,7.782s;2123 warnings/0 errors;SDK docs0problems;CLI catalog187 current |
+| parent-core-pass2 | Core `bun run script/test.ts test/mcp-oauth-isolation.test.ts test/mcp-oauth.test.ts test/integration.test.ts test/credential.test.ts test/credential-lock.test.ts test/mcp-activation.test.ts test/mcp.test.ts` | exit0;196pass/0fail/965assertions,7files,11.77s |
+| parent-server-pass2 | Server `bun test test/mcp-oauth-isolation.test.ts test/integration-policy.test.ts` | exit0;8pass/0fail/57assertions,2files,3.63s |
+
+Parent verified all15 source hashes/canonical paths and all13 unchanged generated
+artifacts, then read every actual cached diff, including the complete616-line
+Core test,417-line Server test and124-line operating/crosswalk document. No public
+Protocol/HttpApi or DB schema changed; no generation or migration was required.
+Only documentary acceptance changes after these tested/reviewed source bytes.
+The final index is checked again before the authorized local commit.
+
+Evidence: `/tmp/opencode/f014-work/{PARENT-PASS2-CHECKPOINT.md,PASS1-IMPLEMENTATION-REPORT.md,commands.executed.log,logs/parent-*-pass2.log,parent-staged-*.patch}`.
+Initial/PASS1 manifests, genuine reds, fixture failures and separate randomized
+repetitions remain retained. The adjacent275pass/1fail Location tool-list
+assertion has no neutrality baseline and is not weakened or claimed fixed.
+All earlier NOT GREEN, synthetic Linux, storage privacy, migration fallback,
+real-provider, process-crash and cross-process limitations remain explicit in
+the operating document. F027 stays permanently retired. Continue F015 and all
+remaining available work after the reviewed local commit; do not stop at this
+checkpoint.
