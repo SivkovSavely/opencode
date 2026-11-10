@@ -1535,16 +1535,22 @@ const layer = Layer.effect(
     })
 
     const worktreeList = Effect.fn("Git.worktree.list")(function* (repository: Repository) {
-      return (yield* worktreeRun("list", repository, ["worktree", "list", "--porcelain"]))
-        .split("\n")
-        .filter((line) => line.startsWith("worktree "))
-        .map(
-          (line, index) =>
+      // NUL porcelain preserves newlines, quotes and trailing spaces without Git's path quoting.
+      return (yield* worktreeRun("list", repository, ["worktree", "list", "--porcelain", "-z"]))
+        .split("\0\0")
+        .flatMap((record, index) => {
+          const fields = record.split("\0")
+          const directory = fields.find((field) => field.startsWith("worktree "))
+          if (!directory || fields.some((field) => field === "prunable" || field.startsWith("prunable "))) return []
+          return [
             new Worktree({
-              directory: AbsolutePath.make(resolvePath(repository.worktree, line.slice("worktree ".length).trim())),
+              directory: AbsolutePath.make(
+                path.resolve(repository.worktree, FSUtil.windowsPath(directory.slice("worktree ".length))),
+              ),
               kind: index === 0 ? "main" : "linked",
             }),
-        )
+          ]
+        })
     })
 
     return Service.of({

@@ -13,10 +13,12 @@ import {
   T0,
 } from "../utils/app"
 import { mockOpenCodeServer } from "../utils/mock-server"
+import { queueFixture } from "../utils/queue"
 import {
   newSessionLocation,
   newSessionWorktree,
   openDraft,
+  mockRemoteServer,
   openSession,
   openWorktreeDraft,
   type WorkspaceInput,
@@ -463,6 +465,526 @@ test("the worktree trigger opens the current project's worktree step", async ({ 
   await expect(view.editor).toBeFocused()
 })
 
+test("F015 an unsaved linked-context draft defaults to that checkout, not the primary", async ({ page }) => {
+  const root = "C:/OpenCode/LinkedDefault"
+  const linked = `${root}/.worktrees/current`
+  const locations: unknown[] = []
+  const view = await openDraft(page, {
+    name: "LinkedDefault",
+    directory: linked,
+    project: project({ id: "proj_linked_default", directory: root, sandboxes: [linked] }),
+    worktrees: () => [{ directory: root }, { directory: linked }],
+    seed: { settings: { workspaces: { defaultDestination: "local" } } },
+    onSessionCreate: (body) => {
+      locations.push(body.location)
+    },
+  })
+  await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(linked)
+  await view.editor.fill("Use this linked checkout")
+  await submit(page).click()
+  await expect.poll(() => locations).toEqual([{ directory: linked }])
+})
+
+test("F015 reopening the production picker discovers external changes without an event or reload", async ({ page }) => {
+  const root = "C:/OpenCode/ExternalDiscovery"
+  const inventory: WorktreeDirectory[] = [{ directory: root }]
+  const view = await openDraft(page, {
+    name: "ExternalDiscovery",
+    worktrees: () => inventory,
+    seed: { settings: { workspaces: { defaultDestination: "local" } } },
+  })
+  await newSessionWorktree(page).click()
+  const dialog = page.getByRole("dialog")
+  await expect(dialog.getByRole("option", { name: /^external / })).toHaveCount(0)
+  await dialog.getByRole("combobox").press("Escape")
+  await expect(dialog).toHaveCount(0)
+  inventory.push({ directory: `${root}/.worktrees/external` })
+  await newSessionWorktree(page).click()
+  await dialog.getByRole("option", { name: /^external / }).click()
+  await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(`${root}/.worktrees/external`)
+  await expect(view.editor).toBeEditable()
+})
+
+test("F015 a pending metadata context keeps the selected checkout through submission", async ({ page }) => {
+  const root = "C:/OpenCode/ContextInventory"
+  const linked = `${root}/.worktrees/selected`
+  const metadata = project({ id: "proj_context_inventory", directory: root })
+  const locations: unknown[] = []
+  const view = await openDraft(page, {
+    name: "ContextInventory",
+    project: metadata,
+    worktrees: () => [{ directory: root }, { directory: linked }],
+    onSessionCreate: (body) => {
+      locations.push(body.location)
+    },
+  })
+  await newSessionWorktree(page).click()
+  await page.getByRole("option", { name: /^selected / }).click()
+  const path = page.locator('[data-slot="new-session-location-path"]')
+  await expect(path).toHaveText(linked)
+  const inventory = await holdRoute(page, /\/api\/worktree\?/, { method: "GET" })
+  try {
+    await view.push([
+      {
+        id: "evt_context_inventory",
+        created: T0 + 1,
+        type: "project.updated",
+        data: { ...metadata, sandboxes: [`${root}/.worktrees/new-context`] },
+      },
+    ])
+    await inventory.arrived
+    await expect(path).toHaveText(linked)
+    await view.editor.fill("Keep the selected checkout while discovery is pending")
+    await submit(page).click()
+    await expect.poll(() => locations).toEqual([{ directory: linked }])
+  } finally {
+    inventory.release()
+  }
+})
+
+test("F015 a late drilled-project inventory cannot replace the current rendered picker", async ({ page }) => {
+  const root = "C:/OpenCode/PickerContext"
+  const other = "C:/OpenCode/PickerOther"
+  const projects = [
+    project({ id: "proj_picker_context", directory: root }),
+    project({ id: "proj_picker_other", directory: other }),
+  ]
+  await openDraft(page, {
+    name: "PickerContext",
+    project: projects[0],
+    projects: () => projects,
+    worktrees: (projectID) =>
+      projectID === "proj_picker_other"
+        ? [{ directory: other }, { directory: `${other}/.worktrees/other-only` }]
+        : [{ directory: root }],
+    seed: { usedProjects: { local: projects.map((item) => item.id) } },
+  })
+  const late = await holdRoute(page, /\/api\/worktree\?projectID=proj_picker_other/, { method: "GET" })
+  const dialog = page.getByRole("dialog")
+  try {
+    await newSessionLocation(page).click()
+    await dialog
+      .getByRole("option")
+      .filter({ hasText: other })
+      .getByRole("button", { name: "Worktrees", exact: true })
+      .click()
+    await late.arrived
+    await dialog.getByRole("button", { name: "Back to projects", exact: true }).click()
+    await dialog
+      .getByRole("option")
+      .filter({ hasText: root })
+      .getByRole("button", { name: "Worktrees", exact: true })
+      .click()
+    const main = dialog.getByRole("option").filter({ has: page.getByText(root, { exact: true }) })
+    await expect(main).toBeVisible()
+    const returned = page.waitForResponse(/\/api\/worktree\?projectID=proj_picker_other/)
+    late.release()
+    await returned
+    await expect(dialog.getByRole("option", { name: /^other-only / })).toHaveCount(0)
+    await main.click()
+    await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(root)
+  } finally {
+    late.release()
+  }
+})
+
+test("F015 acknowledged preparation reuses the Session only for the unchanged destination", async ({ page }) => {
+  const root = "C:/OpenCode/PreparedDestination"
+  const linked = `${root}/.worktrees/selected`
+  const queue = queueFixture("ses_unused_seed")
+  queue.controls.submitAnswer = { status: 503, body: { message: "Synthetic admission refusal" } }
+  const creates: { id: unknown; location: unknown }[] = []
+  const attempts: string[] = []
+  const view = await openDraft(page, {
+    name: "PreparedDestination",
+    worktrees: () => [{ directory: root }, { directory: linked }],
+    onSessionCreate: (body) => {
+      creates.push({ id: body.id, location: body.location })
+    },
+    queue: (input) => {
+      if (input.action === "submit") attempts.push(input.sessionID)
+      return queue.handle(input)
+    },
+  })
+  await view.editor.fill("/queue Retry this captured destination")
+  await view.editor.press("Enter")
+  await expect(page.getByText("Failed to send prompt", { exact: true })).toBeVisible()
+  await expect.poll(() => attempts.length).toBe(1)
+  await expect(view.editor).toHaveText("/queue Retry this captured destination")
+  await view.editor.press("Enter")
+  await expect.poll(() => attempts.length).toBe(2)
+  expect(creates).toHaveLength(1)
+  expect(attempts[1]).toBe(attempts[0])
+  const branch = await holdRoute(page, /\/api\/vcs\?/, { method: "GET" })
+  await newSessionWorktree(page).click()
+  await page.getByRole("option", { name: /^selected / }).click()
+  await branch.arrived
+  const arrived = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  queue.controls.beforeSubmit = () => {
+    arrived.resolve()
+    return release.promise
+  }
+  delete queue.controls.submitAnswer
+  try {
+    await view.editor.press("Enter")
+    await arrived.promise
+    const loaded = page.waitForResponse(/\/api\/vcs\?/)
+    branch.release()
+    await loaded
+    await expect(page.locator('[data-component="new-session"]').getByText("main", { exact: true })).toBeVisible()
+    release.resolve()
+  } finally {
+    branch.release()
+    release.resolve()
+  }
+  await expect.poll(() => queue.entries.length).toBe(1)
+  expect(creates).toEqual([
+    { id: attempts[0], location: { directory: root } },
+    { id: attempts[2], location: { directory: linked } },
+  ])
+  expect(attempts[2]).not.toBe(attempts[0])
+  await expectPath(page, sessionHref(attempts[2]!))
+})
+
+for (const cancel of [false, true])
+  test(
+    cancel
+      ? "F015 Stop cancels only the current preparation after a foreign late acknowledgement"
+      : "F015 a late ordinary Session acknowledgement cannot be reused by another destination",
+    async ({ page }) => {
+      const root = "C:/OpenCode/LateAcknowledgement"
+      const linked = `${root}/.worktrees/second`
+      const creates: { id: unknown; location: unknown }[] = []
+      const prompts: { sessionID: string; text: unknown }[] = []
+      const interrupts: string[] = []
+      page.on("request", (request) => {
+        const id = new URL(request.url()).pathname.match(/\/session\/([^/]+)\/interrupt$/)?.[1]
+        if (request.method() === "POST" && id) interrupts.push(id)
+      })
+      const view = await openDraft(page, {
+        name: "LateAcknowledgement",
+        worktrees: () => [{ directory: root }, { directory: linked }],
+        seed: { settings: { workspaces: { defaultDestination: "local" } } },
+        onSessionCreate: (body) => {
+          creates.push({ id: body.id, location: body.location })
+        },
+        onPrompt: (input) => {
+          prompts.push({ sessionID: input.sessionID, text: input.body.text })
+        },
+      })
+      const first = await holdRoute(page, /\/api\/fs\/list\?/, { method: "GET" })
+      const creation = await holdRoute(page, /\/api\/session(?:\?|$)/, { method: "POST" })
+      let second: Awaited<ReturnType<typeof holdRoute>> | undefined
+      try {
+        await view.editor.fill("Captured first destination")
+        await view.editor.press("Enter")
+        await first.arrived
+        await newSessionWorktree(page).click()
+        await page.getByRole("option", { name: /^second / }).click()
+        first.release()
+        await creation.arrived
+        await expect(submit(page)).toHaveAccessibleName("Send")
+        second = await holdRoute(page, /\/api\/fs\/list\?/, { method: "GET" })
+        await view.editor.fill("Captured second destination")
+        await view.editor.press("Enter")
+        await second.arrived
+        creation.release()
+        await expect.poll(() => prompts.length).toBe(1)
+        if (cancel) {
+          await view.editor.fill("")
+          await expect(submit(page)).toHaveAccessibleName("Stop")
+          await submit(page).click()
+          second.release()
+          await expect(submit(page)).toHaveAccessibleName("Send")
+          expect(interrupts).toEqual([])
+          expect(creates).toHaveLength(1)
+          expect(prompts).toEqual([{ sessionID: creates[0]!.id, text: "Captured first destination" }])
+          return
+        }
+        second.release()
+        await expect.poll(() => prompts.length).toBe(2)
+        expect(creates.map((item) => item.location)).toEqual([{ directory: root }, { directory: linked }])
+        expect(prompts).toEqual([
+          { sessionID: creates[0]!.id, text: "Captured first destination" },
+          { sessionID: creates[1]!.id, text: "Captured second destination" },
+        ])
+        expect(creates[1]!.id).not.toBe(creates[0]!.id)
+        expect(interrupts).toEqual([])
+      } finally {
+        first.release()
+        second?.release()
+        creation.release()
+      }
+    },
+  )
+
+for (const [mode, variant] of [
+  ["prompt", "high"],
+  ["prompt", "default"],
+  ["prompt", "unset"],
+  ["command", "high"],
+  ["shell", "high"],
+  ["queue", "high"],
+] as const) {
+  test(`F015 promotion preserves a newer explicit selection (${mode}/${variant})`, async ({ page }) => {
+    const prompts: unknown[] = []
+    const creates: unknown[] = []
+    const requests: { kind: string; body: unknown }[] = []
+    const queue = queueFixture("ses_f015_selection")
+    page.on("request", (request) => {
+      const kind = new URL(request.url()).pathname.match(/\/session\/[^/]+\/(prompt|command|shell)$/)?.[1]
+      if (request.method() === "POST" && kind) requests.push({ kind, body: request.postDataJSON() })
+    })
+    const view = await openDraft(page, {
+      name: "NewerSelection",
+      provider: provider({ id: "alpha", name: "Alpha" }, { id: "beta", name: "Beta", variants: { high: {} } }),
+      agents: ["build", "plan"].map((id) => ({
+        id,
+        name: id,
+        mode: "primary",
+        hidden: false,
+        request: { settings: {}, headers: {}, body: {} },
+        permissions: [],
+        ...(id === "plan" ? { model: { id: "beta", providerID: "opencode", variant: "high" } } : {}),
+      })),
+      commands: [{ name: "review", template: "Review" }],
+      onCommand: () => undefined,
+      queue: queue.handle,
+      seed: { settings: { general: { showCustomAgents: true }, workspaces: { defaultDestination: "local" } } },
+      onSessionCreate: (body) => {
+        creates.push(body)
+      },
+      onPrompt: ({ body }) => {
+        prompts.push(body)
+      },
+    })
+    const model = page.locator('[data-action="composer-model"]')
+    await model.click()
+    await page
+      .getByRole("dialog", { name: "Select model" })
+      .getByRole("button", { name: "Alpha Free", exact: true })
+      .click()
+    const available = await holdRoute(page, /\/api\/fs\/list\?/, { method: "GET" })
+    try {
+      if (mode === "shell") await view.editor.press("!")
+      await view.editor.fill(
+        mode === "command"
+          ? "/review First uses captured Alpha"
+          : mode === "queue"
+            ? "/queue First uses captured Alpha"
+            : "First uses captured Alpha",
+      )
+      await view.editor.press("Enter")
+      await available.arrived
+      if (mode === "shell") {
+        await view.editor.fill("")
+        await view.editor.press("Backspace")
+      }
+      await page.getByRole("button", { name: "Choose agent", exact: true }).click()
+      await page.getByRole("menuitemradio", { name: "plan", exact: true }).click()
+      await model.click()
+      await page
+        .getByRole("dialog", { name: "Select model" })
+        .getByRole("button", { name: "Beta Free", exact: true })
+        .click()
+      if (variant !== "unset") {
+        await view.editor.hover()
+        await page.getByRole("button", { name: "Choose model variant", exact: true }).click()
+        await page.getByRole("menuitemradio", { name: variant, exact: true }).click()
+      }
+      available.release()
+      if (mode === "queue") await expect.poll(() => queue.entries.length).toBe(1)
+      else await expect.poll(() => requests.length).toBe(1)
+      await expect(model).toHaveText("Beta")
+      await expect(page.getByRole("button", { name: "Choose model variant", exact: true })).toHaveText(
+        variant === "default" ? "default" : "high",
+      )
+      await expect(page.getByRole("button", { name: "Choose agent", exact: true })).toHaveText("plan")
+      await editor(page).fill("Next uses the newer selection")
+      await editor(page).press("Enter")
+      await expect.poll(() => prompts.length).toBe(mode === "prompt" ? 2 : 1)
+      expect(creates).toMatchObject([{ agent: "build", model: { id: "alpha", providerID: "opencode" } }])
+      if (mode === "prompt")
+        expect(prompts[0]).toMatchObject({
+          metadata: { agent: "build", model: { modelID: "alpha", providerID: "opencode" } },
+          text: "First uses captured Alpha",
+        })
+      if (mode === "command")
+        expect(requests[0]).toMatchObject({
+          kind: "command",
+          body: { name: "review", text: "First uses captured Alpha" },
+        })
+      if (mode === "shell")
+        expect(requests[0]).toMatchObject({ kind: "shell", body: { command: "First uses captured Alpha" } })
+      if (mode === "queue")
+        expect(queue.entries[0]).toMatchObject({
+          payload: { agent: "build", model: { id: "alpha", providerID: "opencode", variant: "default" } },
+        })
+      expect(prompts.at(-1)).toMatchObject({
+        metadata: {
+          agent: "plan",
+          model: { modelID: "beta", providerID: "opencode", ...(variant === "default" ? {} : { variant: "high" }) },
+        },
+        text: "Next uses the newer selection",
+      })
+      expect(prompts.at(-1)).toHaveProperty("metadata.model", {
+        modelID: "beta",
+        providerID: "opencode",
+        ...(variant === "default" ? {} : { variant: "high" }),
+      })
+      if (mode === "prompt" && variant === "high") {
+        await page.getByRole("button", { name: "Choose agent", exact: true }).click()
+        await page.getByRole("menuitemradio", { name: "build", exact: true }).click()
+        await expect(model).toHaveText("Alpha")
+        await page.getByRole("button", { name: "Choose agent", exact: true }).click()
+        await page.getByRole("menuitemradio", { name: "plan", exact: true }).click()
+        await expect(model).toHaveText("Beta")
+        await expect(page.getByRole("button", { name: "Choose model variant", exact: true })).toHaveText("high")
+      }
+    } finally {
+      available.release()
+    }
+  })
+}
+
+test("F015 ordinary preparation transfers newer same-context text without resending it", async ({ page }) => {
+  const prompts: unknown[] = []
+  const view = await openDraft(page, {
+    name: "OrdinaryNewerEdit",
+    seed: { settings: { workspaces: { defaultDestination: "local" } } },
+    onPrompt: (input) => {
+      prompts.push(input.body.text)
+    },
+  })
+  const available = await holdRoute(page, /\/api\/fs\/list\?/, { method: "GET" })
+  try {
+    await view.editor.fill("Send only this original text")
+    await view.editor.press("Enter")
+    await available.arrived
+    await view.editor.fill("Keep this newer follow-up unsent")
+    available.release()
+    await expect.poll(() => prompts).toEqual(["Send only this original text"])
+    await expect(editor(page)).toHaveText("Keep this newer follow-up unsent")
+  } finally {
+    available.release()
+  }
+})
+
+for (const mode of ["prompt", "command", "shell"] as const) {
+  test(`F015 stale ordinary ${mode} completion preserves the remounted draft`, async ({ page }) => {
+    const remote = "http://f015-stale.test:4096"
+    const remoteRoot = "/remote/f015-stale"
+    const foreign: unknown[] = []
+    await mockRemoteServer(page, {
+      server: remote,
+      name: "f015-stale",
+      directory: remoteRoot,
+      project: project({ id: "proj_f015_stale", directory: remoteRoot, name: "StaleRemote" }),
+      provider: provider({ id: "test", name: "Test", capabilities: { input: ["text", "image"], output: ["text"] } }),
+      onFileWrite: () => undefined,
+      onSessionCreate: (body) => {
+        foreign.push(body)
+      },
+      onPrompt: (body) => {
+        foreign.push(body)
+      },
+    })
+    const requests: { server: string; path: string; body: unknown }[] = []
+    const creates: { id: unknown; location: unknown }[] = []
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        /\/api\/session\/[^/]+\/(prompt|command|shell)$/.test(new URL(request.url()).pathname)
+      )
+        requests.push({
+          server: new URL(request.url()).origin,
+          path: new URL(request.url()).pathname,
+          body: request.postDataJSON(),
+        })
+    })
+    const view = await openDraft(page, {
+      name: "StaleOrdinary",
+      seed: { settings: { workspaces: { defaultDestination: "local" } } },
+      commands: [
+        { name: "review", description: "Review synthetic files", template: "Review $ARGUMENTS", source: "command" },
+      ],
+      onCommand: () => {
+        throw new Error("Synthetic captured command failure")
+      },
+      onSessionCreate: (body) => {
+        creates.push({ id: body.id, location: body.location })
+      },
+    })
+    const available = await holdRoute(page, /\/api\/fs\/list\?/, { method: "GET" })
+    try {
+      if (mode === "shell") await view.editor.press("!")
+      await view.editor.fill(mode === "command" ? "/review captured" : "Captured on the original server")
+      await view.editor.press("Enter")
+      await available.arrived
+      await newSessionLocation(page).click()
+      await page
+        .getByRole("dialog")
+        .getByRole("option", { name: /^Other projects/ })
+        .click()
+      await page
+        .getByRole("dialog")
+        .getByRole("option")
+        .filter({ hasText: remoteRoot })
+        .getByRole("button", { name: "Worktrees", exact: true })
+        .click()
+      await page
+        .getByRole("dialog")
+        .getByRole("option")
+        .filter({ has: page.getByText(remoteRoot, { exact: true }) })
+        .click()
+      await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(remoteRoot)
+      await expect(editor(page)).toBeEditable()
+      if (mode === "shell") {
+        await editor(page).fill("")
+        await editor(page).press("Backspace")
+      }
+      await expect(page.getByRole("button", { name: "Add images and files", exact: true })).toBeEnabled()
+      await editor(page).fill("Keep newer text on the second server")
+      await page.locator('input[type="file"]').setInputFiles({
+        name: "newer-context.png",
+        mimeType: "image/png",
+        buffer: Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j4VQAAAAASUVORK5CYII=",
+          "base64",
+        ),
+      })
+      const attachment = page
+        .locator('[data-component="composer-attachments"]')
+        .getByRole("img", { name: "newer-context.png", exact: true })
+      await expect(attachment).toBeVisible()
+      const newer = await editor(page).innerText()
+      available.release()
+      await expect.poll(() => requests.length).toBe(1)
+      if (mode === "command") await expect(page.getByText("Failed to send command", { exact: true })).toBeVisible()
+      await expectPath(page, draftHref(view.draftID))
+      await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(remoteRoot)
+      await expect(editor(page)).toHaveJSProperty("innerText", newer)
+      await expect(attachment).toBeVisible()
+      await expect(page.getByRole("button", { name: "Test", exact: true })).toBeVisible()
+      expect(foreign).toEqual([])
+      expect(creates).toEqual([{ id: expect.any(String), location: { directory: view.directory } }])
+      expect(requests[0]!.server).toBe(new URL(page.url()).origin)
+      expect(requests[0]!.path).toContain(`/session/${String(creates[0]!.id)}/`)
+      expect(requests[0]!.body).toMatchObject(
+        mode === "command"
+          ? { name: "review", text: "captured" }
+          : mode === "shell"
+            ? { command: "Captured on the original server" }
+            : { text: "Captured on the original server" },
+      )
+      expect(requests[0]!.path).toMatch(new RegExp(`/${mode === "prompt" ? "prompt" : mode}$`))
+    } finally {
+      available.release()
+    }
+  })
+}
+
 test("the workspace selector recovers after inventory removal and submits to Local", async ({ page }) => {
   const root = "C:/OpenCode/InventoryRecovery"
   const removed = `${root}/.worktrees/removed`
@@ -813,7 +1335,8 @@ test("a pending worktree session shows immediately, keeps its draft, and hands o
   await expect(label).toHaveText("Session")
 
   await draftFollowUp(page)
-  await expect(submit(page)).toBeDisabled()
+  await expect(submit(page)).toBeEnabled()
+  await expect(submit(page)).toHaveAccessibleName("Stop")
   await editor(page).press("Enter")
   await editor(page).press("ControlOrMeta+Enter")
   await page.locator('[data-component="composer"]').dispatchEvent("submit")
@@ -996,6 +1519,117 @@ for (const row of [
     expect(mock.creates).toEqual([])
   })
 }
+
+test("F015 Stop prevents late preparation dispatch and removes only its acknowledged new worktree", async ({
+  page,
+}) => {
+  const removals: unknown[] = []
+  const mock = await openWorktreeDraft(page, {
+    ...pendingDraft,
+    onWorktreeRemove: (input) => {
+      removals.push(input)
+    },
+  })
+  await submitPending(page, mock)
+  await submit(page).click()
+  mock.worktree.resolve({ status: 200, json: { directory: workspace } })
+  await expectPath(page, draftHref(draftID))
+  await expect(editor(page)).toHaveText(text)
+  await expect.poll(() => removals).toEqual([{ projectID, directory: workspace, force: false }])
+  expect(mock.creates).toEqual([])
+  expect(mock.prompts).toEqual([])
+})
+
+test("F015 Stop after prompt acknowledgement interrupts only the admitted Session without replay", async ({ page }) => {
+  const interrupts: string[] = []
+  page.on("request", (request) => {
+    const match = new URL(request.url()).pathname.match(/^\/api\/session\/([^/]+)\/interrupt$/)
+    if (request.method() === "POST" && match) interrupts.push(match[1]!)
+  })
+  const mock = await openWorktreeDraft(page, pendingDraft)
+  const pending = await submitPending(page, mock)
+  const acknowledged = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === `/api/session/${pending.sessionID}/prompt` && response.ok(),
+  )
+  mock.worktree.resolve({ status: 200, json: { directory: workspace } })
+  await acknowledged
+  await expect(pending.shimmer).toHaveCount(0)
+  await expect(editor(page)).toHaveText("")
+  await mock.push([
+    {
+      id: "evt_f015_admitted_running",
+      created: T0 + 1,
+      type: "session.execution.started",
+      durable: { aggregateID: pending.sessionID, seq: 1, version: 1 },
+      data: { sessionID: pending.sessionID },
+    } as OpenCodeEvent,
+  ])
+  await expect(submit(page)).toHaveAccessibleName("Stop")
+  await submit(page).click()
+  await expect.poll(() => interrupts).toEqual([pending.sessionID])
+  expect(mock.prompts).toEqual([
+    { sessionID: pending.sessionID, body: expect.objectContaining({ id: pending.messageID, text }) },
+  ])
+  expect(mock.creates).toHaveLength(1)
+})
+
+test("F015 pending preparation stays on its original server after the draft switches server", async ({ page }) => {
+  const remote = "http://f015-other.test:4096"
+  const remoteRoot = "/remote/f015-other"
+  const foreign: unknown[] = []
+  await mockRemoteServer(page, {
+    server: remote,
+    name: "f015-other",
+    directory: remoteRoot,
+    project: project({ id: "proj_f015_other", directory: remoteRoot, name: "OtherProject" }),
+    provider: provider(),
+    onSessionCreate: (input) => {
+      foreign.push(input)
+    },
+    onPrompt: (input) => {
+      foreign.push(input)
+    },
+  })
+  const queue = queueFixture("ses_unused_seed")
+  const admissions: { server: string; sessionID: string }[] = []
+  const mock = await openWorktreeDraft(page, {
+    ...pendingDraft,
+    queue: (input) => {
+      if (input.action === "submit") admissions.push({ server: SERVER, sessionID: input.sessionID })
+      return queue.handle(input)
+    },
+  })
+  await editor(page).fill("/queue Captured on the first server")
+  await editor(page).press("Enter")
+  await expect.poll(() => mock.worktreeRequests.length).toBe(1)
+  await newSessionLocation(page).click()
+  await page
+    .getByRole("dialog")
+    .getByRole("option", { name: /^Other projects/ })
+    .click()
+  await page
+    .getByRole("dialog")
+    .getByRole("option")
+    .filter({ hasText: remoteRoot })
+    .getByRole("button", { name: "Worktrees", exact: true })
+    .click()
+  await page
+    .getByRole("dialog")
+    .getByRole("option")
+    .filter({ has: page.getByText(remoteRoot, { exact: true }) })
+    .click()
+  await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(remoteRoot)
+  await expect(editor(page)).toBeEditable()
+  await editor(page).fill("Keep the second-server draft")
+  mock.worktree.resolve({ status: 200, json: { directory: workspace } })
+  await expect.poll(() => admissions.length).toBe(1)
+  expect(mock.creates).toHaveLength(1)
+  expect(mock.creates[0]).toMatchObject({ id: admissions[0]!.sessionID, location: { directory: workspace } })
+  expect(foreign).toEqual([])
+  await expectPath(page, draftHref(draftID))
+  await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(remoteRoot)
+  await expect(editor(page)).toHaveText("Keep the second-server draft")
+})
 
 test("retains the draft and reuses the created workspace after session creation fails", async ({ page }) => {
   const mock = await openWorktreeDraft(page, { ...pendingDraft, onSessionCreate: failFirstCreate })
@@ -1437,7 +2071,8 @@ async function submitPending(page: Page, mock: Awaited<ReturnType<typeof openWor
   const shimmer = preparing.getByRole("status").locator('[data-component="text-shimmer"]')
   await expect(preparing.getByRole("heading", { level: 1 })).toHaveText("Session")
   await expect(editor(page)).toBeEditable()
-  await expect(submit(page)).toBeDisabled()
+  await expect(submit(page)).toBeEnabled()
+  await expect(submit(page)).toHaveAccessibleName("Stop")
   await expect(preparing.locator('[data-component="user-message"]')).toHaveCount(1)
   await expect(message.locator('[data-slot="user-message-text"]')).toHaveText(prompt)
   await expect(message).toHaveAttribute("data-timeline-part-id", /^.+:text:0$/)

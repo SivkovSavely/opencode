@@ -68,6 +68,7 @@ type ComposerSubmitInput = {
 export function createComposerSubmit(input: ComposerSubmitInput) {
   const owner = getOwner()
   const [held, setHeld] = createSignal(false)
+  let preparation: AbortController | undefined
 
   const submit = async (event: globalThis.Event, options?: { alternate?: boolean }): Promise<void> => {
     event.preventDefault()
@@ -136,6 +137,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     })
 
     const read = readSubmission(input, submission.prompt, submission.context, text, options?.alternate ?? false)
+    const start = input.adapter.kind === "new-session" ? (input.adapter.capture?.() ?? input.adapter.start) : undefined
 
     // A cold Location lists its agents and models only after its plugins activate, so hold the send until then.
     if (read === "loading") {
@@ -168,6 +170,8 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     if (queued && input.queue) {
       if (submitting.has(input.adapter.state)) return
       submitting.add(input.adapter.state)
+      const controller = new AbortController()
+      preparation = controller
       try {
         const captured = {
           ...read,
@@ -182,8 +186,9 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
         const started =
           input.adapter.kind === "active-session"
             ? { session: input.adapter.session(), cleanupReady: Promise.resolve(), complete: undefined }
-            : await input.adapter.start(captured.selection, submission, handoffMessage(captured), {
+            : await start?.(captured.selection, submission, handoffMessage(captured), {
                 deferPromotion: true,
+                signal: controller.signal,
               })
         if (!started) return
         const payload = await buildQueuePayload({
@@ -195,6 +200,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
           original: text,
         })
         await started.cleanupReady
+        if (controller.signal.aborted) return
         await input.queue.admit(started.session, payload, queued.front)
         const promoted = await started.complete?.()
         if (promoted === false) {
@@ -220,6 +226,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       } catch (error) {
         input.notify.failed("prompt", error)
       } finally {
+        preparation = undefined
         submitting.delete(input.adapter.state)
       }
       return
@@ -236,6 +243,8 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
     // Images restored from a draft or history carry ids only; the optimistic message shows their URLs.
     submitting.add(input.adapter.state)
+    const controller = new AbortController()
+    preparation = controller
     try {
       const comments = input.comments.capture()
       const command = read.mode === "normal" ? findCommand(input.commands(), read.text) : undefined
@@ -252,43 +261,51 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       const started =
         input.adapter.kind === "active-session"
           ? { session: input.adapter.session(), cleanupReady: Promise.resolve() }
-          : await input.adapter.start(value.selection, submission, handoffMessage(value))
+          : await start?.(value.selection, submission, handoffMessage(value), { signal: controller.signal })
 
-      if (!started) return
+      if (!started || controller.signal.aborted) return
       const session = started.session
 
       input.addToHistory(value.prompt, value.mode)
       input.resetHistory()
-      const restore = () => restoreSubmission(input, submission, value, comments)
+      const dispatch = value.mode === "normal" && !command ? dispatchPrompt(input, session, value) : undefined
+      const owned = (await started.cleanupReady) !== false && (await started.complete?.()) !== false
+      const restore = () => owned && restoreSubmission(input, submission, value, comments)
+      if (owned) input.adapter.submitted()
 
-      if (value.mode === "normal" && !command) {
-        const dispatch = dispatchPrompt(input, session, value)
-
-        await started.cleanupReady
-        await started.complete?.()
-        input.adapter.submitted()
+      if (dispatch) {
         // Like the TUI, sent context goes with the prompt rather than riding along on the next one.
-        submission.context.forEach((item) => submission.target().context.remove(item.key))
-        input.comments.clear()
-        clearSubmission(input, submission)
+        if (owned) {
+          submission.context.forEach((item) => {
+            if (
+              JSON.stringify(
+                submission
+                  .target()
+                  .context.items()
+                  .find((current) => current.key === item.key),
+              ) === JSON.stringify(item)
+            )
+              submission.target().context.remove(item.key)
+          })
+          if (JSON.stringify(input.comments.capture()) === JSON.stringify(comments)) input.comments.clear()
+          clearSubmission(input, submission)
+        }
         void dispatch.sending.then((result) => dispatch.settle(result, restore))
 
         return
       }
 
-      await started.cleanupReady
-      await started.complete?.()
-      input.adapter.submitted()
+      if (controller.signal.aborted) return
 
       if (value.mode === "shell") {
-        clearSubmission(input, submission)
+        if (owned) clearSubmission(input, submission)
         void sendShell(session, value).catch((error) => failSubmission(input, session, "shell", error, restore))
 
         return
       }
 
       if (command) {
-        clearSubmission(input, submission)
+        if (owned) clearSubmission(input, submission)
         void sendCommand(session, value, command, input.adapter.controls().model.selection.trackSessionCommit).catch(
           (error) => failSubmission(input, session, "command", error, restore, value.id),
         )
@@ -298,6 +315,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     } catch (error) {
       input.notify.failed(read.mode === "shell" ? "shell" : "prompt", error)
     } finally {
+      preparation = undefined
       submitting.delete(input.adapter.state)
     }
   }
@@ -359,7 +377,8 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       // Stopping a held send cancels it and leaves the prompt in the composer.
       if (held()) return Promise.resolve(void setHeld(false))
 
-      return input.adapter.kind === "active-session" ? input.adapter.interrupt() : Promise.resolve()
+      preparation?.abort()
+      return input.adapter.interrupt?.() ?? Promise.resolve()
     },
   }
 }

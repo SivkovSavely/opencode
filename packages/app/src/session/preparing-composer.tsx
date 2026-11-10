@@ -19,7 +19,7 @@ export function PreparingComposer(props: { pending: PendingSession }) {
     },
     view: {
       draftOnly: true,
-      submit: { stopping: () => false, onSubmit() {}, onStop() {} },
+      submit: { stopping: () => !!props.pending.cancel, onSubmit() {}, onStop: () => props.pending.cancel?.() },
     },
   })
 

@@ -279,11 +279,20 @@ const layer = Layer.effect(
       const stored = yield* ops.list(input.projectID)
       const checked = yield* Effect.forEach(
         stored,
-        (item) => fs.isDir(item.directory).pipe(Effect.map((exists) => ({ ...item, exists }))),
+        (item) =>
+          canonical(fs, item.directory).pipe(
+            Effect.map((resolved) => ({ ...item, resolved, exists: true })),
+            Effect.catchTag("Worktree.DirectoryUnavailableError", () =>
+              Effect.succeed({ ...item, resolved: item.directory, exists: false }),
+            ),
+          ),
         { concurrency: "unbounded" },
       )
       const strategies = Array.from(settings.strategies.values()).toReversed()
       const discovered = new Map<AbsolutePath, StoredInput>()
+      for (const item of checked) {
+        if (item.exists) discovered.set(item.resolved, { directory: item.resolved, strategy: item.strategy })
+      }
       // Unowned rows are checkout/discovery roots. Managed children are enumerated by their backend.
       const roots = new Set([
         row.worktree,
@@ -312,7 +321,9 @@ const layer = Layer.effect(
           }
         }
       }
-      const removed = checked.filter((item) => !item.exists).map((item) => item.directory)
+      const removed = checked
+        .filter((item) => !item.exists || item.directory !== item.resolved)
+        .map((item) => item.directory)
       const changes = yield* db
         .transaction((tx) =>
           Effect.all({

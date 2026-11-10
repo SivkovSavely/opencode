@@ -25,6 +25,8 @@ import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { useGlobal } from "@/runtime/server/runtime"
 import { useCommand } from "@/shell/commands/command"
 import { workspaceSelectionDirectories } from "@/workspaces/paths"
+import { discoverWorktrees, worktreeDiscoveryKey } from "@/workspaces/discovery"
+import { useWorkspaceLocation } from "@/workspaces/location"
 import "@/shell/commands/dialog.css"
 import "@/shell/palette-menu.css"
 import "./dialog.css"
@@ -75,6 +77,11 @@ function NewSessionLocationDialog(props: {
   const global = useGlobal()
   const servers = useServers()
   const serverSDK = useServerSDK()
+  const location = useWorkspaceLocation()
+  const discoveryDirectory = (project: PromptProject) =>
+    project.id === props.project.selected()?.id && connection(project) === serverSDK.server
+      ? location().directory
+      : project.worktree
 
   const [store, setStore] = createStore<{
     drilled?: PromptProject
@@ -104,25 +111,36 @@ function NewSessionLocationDialog(props: {
   }
 
   const [listed, listedActions] = createResource(
-    () => store.drilled,
-    async (project) => ({
-      projectID: project.id,
-      items:
-        (await context(project)
-          ?.sdk.api.worktree.list({ projectID: project.id! })
-          .catch(() => undefined)) ??
-        project.worktrees ??
-        [],
-    }),
+    () => {
+      const project = store.drilled
+      const sdk = project && context(project)?.sdk
+      return project && sdk && project.vcs === "git"
+        ? {
+            project,
+            api: sdk.api,
+            key: worktreeDiscoveryKey({ scope: sdk.scope, directory: discoveryDirectory(project), project }),
+          }
+        : undefined
+    },
+    async (source) => {
+      const pending = discoverWorktrees(source.api, source.key, source.project.id!)
+      if (props.project.isSelected(source.project)) props.workspace.project.refresh()
+      return { key: source.key, api: source.api, items: await pending }
+    },
   )
 
   // `latest` only skips Suspense once the resource has resolved at least once. Before that it behaves like a plain
   // read, which suspends the dialog and makes it flash on the first drill into a project.
   const listedItems = (project: PromptProject) => {
-    if (listed.state !== "ready" && listed.state !== "refreshing") return project.worktrees ?? []
+    if (listed.state !== "ready" && listed.state !== "refreshing") return
     const loaded = listed.latest
 
-    return loaded?.projectID === project.id ? loaded.items : (project.worktrees ?? [])
+    const sdk = context(project)?.sdk
+    return sdk &&
+      loaded?.api === sdk.api &&
+      loaded.key === worktreeDiscoveryKey({ scope: sdk.scope, directory: discoveryDirectory(project), project })
+      ? loaded.items
+      : undefined
   }
 
   onCleanup(

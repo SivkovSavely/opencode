@@ -30,6 +30,7 @@ export type DraftTab = typeof TabStorage.Draft.Type
 export type Tab = typeof TabStorage.Tab.Type
 
 export type PendingSession = {
+  cancel?: () => void
   draft: DraftTab
   message: SessionMessageUser
   selection: ComposerSelection
@@ -322,7 +323,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       prepareSession(
         draftID: string,
         session: Omit<SessionTab, "type">,
-        preview: { message: SessionMessageUser; selection: ComposerSelection },
+        preview: { message: SessionMessageUser; selection: ComposerSelection; cancel?: () => void },
       ) {
         // Snapshot the draft before replacing its store entry; keep its composer alive for rollback.
         const draft = { ...actions.draft(draftID) }

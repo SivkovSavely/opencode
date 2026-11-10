@@ -10,6 +10,8 @@ import { Database } from "@opencode/core/database/database"
 import { Project } from "@opencode/core/project"
 import { ProjectSchema } from "@opencode/core/project/schema"
 import { ProjectTable } from "@opencode/core/project/sql"
+import { Worktree } from "@opencode/schema/worktree"
+import { WorktreeTable } from "@opencode/core/worktree/sql"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Hash } from "@opencode/util/hash"
 import { initGit } from "./fixture/git"
@@ -216,6 +218,40 @@ describe("Project archiving", () => {
       expect(updates).toEqual([archived!, restored!])
     }),
   )
+
+  for (const strategy of [undefined, "git"] as const)
+    it.live(`F015 sweep never promotes a surviving linked checkout (${strategy ?? "unowned"})`, () =>
+      Effect.gen(function* () {
+        const tmp = yield* Effect.acquireRelease(
+          Effect.promise(() => tmpdir()),
+          (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+        )
+        const main = path.join(tmp.path, "primary")
+        const linked = path.join(tmp.path, "linked")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(main)
+          await initRepo(main, { commit: true })
+          await $`git worktree add --detach ${linked} HEAD`.cwd(main).quiet()
+        })
+        const project = yield* Project.Service
+        const initial = yield* project.resolve(abs(main))
+        yield* project.resolve(abs(linked))
+        if (strategy) {
+          const db = (yield* Database.Service).db
+          yield* db
+            .update(WorktreeTable)
+            .set({ strategy: Worktree.StrategyID.make(strategy) })
+            .run()
+        }
+        yield* idle()
+        yield* Effect.promise(() => fs.rm(main, { recursive: true }))
+        yield* project.sweep()
+        const info = (yield* project.list()).find((item) => item.id === initial.id)
+        expect(info?.canonical).toBe(abs(main))
+        expect(info?.time.archived).toBeUndefined()
+        expect(yield* Effect.promise(() => fs.stat(linked).then((item) => item.isDirectory()))).toBe(true)
+      }),
+    )
 
   it.live("moves the canonical directory to a surviving clone instead of archiving", () =>
     Effect.gen(function* () {

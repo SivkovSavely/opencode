@@ -45,9 +45,7 @@ export type MockSession = { id: string } & Record<string, unknown>
 export type MockMcpStatus = { status: string; error?: string }
 
 export type MockFileContent =
-  | string
-  | { type?: string; content: string; encoding?: string; mimeType?: string }
-  | undefined
+  string | { type?: string; content: string; encoding?: string; mimeType?: string } | undefined
 
 export interface MockServerConfig {
   runtime?: (action: "status" | RuntimeLifecycle.Action) => RuntimeLifecycle.Status | Promise<RuntimeLifecycle.Status>
@@ -149,7 +147,7 @@ export interface MockServerConfig {
   plugins?: Resolvable<unknown[]>
   skills?: Resolvable<unknown[]>
   // Replaces the `/api/worktree` inventory, which defaults to the directory plus project sandboxes.
-  worktrees?: Resolvable<unknown[]>
+  worktrees?: unknown[] | ((projectID: string) => unknown[])
   // Without them, creating or removing a worktree answers 501 MockUnsupported. `onWorktreeCreate` may hold the request
   // and return the answer; by default it creates `<directory>/<name>`. A created directory joins the project's sandboxes.
   onWorktreeCreate?: (input: Schema.Json) => void | MockAnswer | Promise<void | MockAnswer>
@@ -160,6 +158,7 @@ export interface MockServerConfig {
   createdSessionTitle?: string
   // Slash commands served by `/api/command`.
   commands?: Resolvable<unknown[]>
+  agents?: Resolvable<unknown[]>
   // Records POST /api/session/:id/command (204). Without it, commands answer 501 MockUnsupported.
   onCommand?: (input: { sessionID: string; body: unknown }) => void
   fileList?: (path: string) => unknown[] | Promise<unknown[]>
@@ -590,6 +589,7 @@ function retryableDelivery(cause: unknown) {
 
 // Every directory this server's configuration names: its own, project and inventory worktrees, and session locations.
 function ownedDirectories(config: MockServerConfig) {
+  const worktrees = config.worktrees
   const projects = [config.project, ...(config.projects ? resolve(config.projects) : [])].flatMap((item) =>
     Option.toArray(decodeProject(item)),
   )
@@ -598,7 +598,12 @@ function ownedDirectories(config: MockServerConfig) {
     [
       config.directory,
       ...projects.flatMap((item) => [item.worktree, item.canonical, ...(item.sandboxes ?? [])]),
-      ...(config.worktrees ? resolve(config.worktrees) : []).filter(Predicate.isObject).map((item) => item.directory),
+      ...(typeof worktrees === "function"
+        ? projects.flatMap((project) => (project.id ? worktrees(project.id) : []))
+        : (worktrees ?? [])
+      )
+        .filter(Predicate.isObject)
+        .map((item) => item.directory),
       ...config.sessions.map((session) =>
         Predicate.isObject(session.location) ? session.location.directory : session.directory,
       ),
@@ -926,16 +931,18 @@ function mockHandlers(
         agent: (ctx) =>
           Effect.succeed({
             location: location(config, requestDirectory(config, ctx.request)),
-            data: [
-              {
-                id: "build",
-                name: "Build",
-                mode: "primary",
-                hidden: false,
-                request: { settings: {}, headers: {}, body: {} },
-                permissions: [],
-              },
-            ],
+            data: config.agents
+              ? resolve(config.agents)
+              : [
+                  {
+                    id: "build",
+                    name: "Build",
+                    mode: "primary",
+                    hidden: false,
+                    request: { settings: {}, headers: {}, body: {} },
+                    permissions: [],
+                  },
+                ],
           }),
         provider: () =>
           Effect.succeed({ location: location(config), data: currentProviders(resolve(config.provider)) }),
@@ -1044,9 +1051,10 @@ function mockHandlers(
         websearchProviders: () => Effect.succeed({ location: location(config), data: [] }),
         // No scenario signs in to an OpenCode Console workspace, so none has usage limits.
         usageLimits: () => Effect.succeed({ location: location(config), data: null }),
-        worktreeList: () =>
+        worktreeList: (ctx) =>
           Effect.sync(() => {
-            if (config.worktrees) return resolve(config.worktrees)
+            if (config.worktrees)
+              return typeof config.worktrees === "function" ? config.worktrees(ctx.query.projectID) : config.worktrees
 
             return [
               { directory: config.directory },

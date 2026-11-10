@@ -2,7 +2,62 @@
 
 ## Current continuation - all remaining features, 2026-11-10
 
-Latest committed baseline: F013/B24 is committed as `b96b2affdfa03568963acb1aaf2b35f7d8bcf932`. The prepared-commit wording in the preceding checkpoint record below is historical, not the current Git state. F013's three independent reviews remain exhausted; final corrections were owning-tested and parent-accepted, NOT independently re-reviewed.
+F015/B26 is **verified for the documented supported baseline after parent integration**.
+All3/3 independent reviews are exhausted. The final PASS3 corrections are tested and
+parent-accepted, NOT independently re-reviewed; no fourth review or clean final verdict
+is claimed. Parent inspected every actual cached path, including all three new files,
+and retained the complete [18W/50A/8D/5O crosswalk](worktree-isolation.md).
+Fresh post-correction parent validation passed: root35/35 (27cached,11.071s,
+SDK documentation0problems,catalog187), Core137/0/620 across4 files, Server9/0/115
+across2 files, randomized App201/0/714 across5 files with seed150034/three repeats,
+and the freshly built production keeper56/0 (one actual worker, maximum2,retries0).
+Exact commands/exits and unsuppressed diagnostics are retained under
+`/tmp/opencode/f015-work`, with `logs/parent-{root,core,server,app,browser}-final.log`.
+All31 intended paths, canonical targets, index/worktree bytes and unchanged13
+generated outputs were checked. No public API/DB/dependency change required generation.
+Known NOT GREEN results, source-only matrix entries and Linux/platform limits remain
+explicit; focused greens do not establish a neutral baseline or performance claim.
+The authorized local commit is prepared with separate `Behavior-Spec: F015`;
+its exact SHA belongs in the next ledger update without amendment. Continue F016
+and all remaining available features, preserving F027 retirement and the genuine
+missing F037-F039 definitions rather than stopping at this checkpoint.
+
+Historical final writer checkpoint: **implemented-unverified; all3/3 independent reviews exhausted;
+final PASS3 corrections tested NOT independently re-reviewed, PENDING parent canonical
+validation and integration acceptance. No fourth review or clean final verdict.**
+Reviewer `ses_e3a2aec46ffeg7w5EPvuPKm513` found Stop crossing late-admission ownership,
+unowned linked trees eligible for primary replacement, and a hidden cleanup residual
+path. All three have genuine owning red/green proof. Captured-operation interruption,
+native Git primary metadata verification and shared residual messages correct them.
+Final built keeper56/0; risky Stop/late-ack cases x3=9/0 at2workers/retries0;
+focused App201/0/714; Core137/0/620 plus sweep/clone repeats9/0/24; separate App/Core
+Bun and official types pass. Scope31 paths adds only existing Core project owner test;
+Server bytes unchanged, generated13 HEAD-identical, index empty. Prettier29paths pass;
+lint200warnings/0errors and E2E13 outside-keeper diagnostics remain disclosed.
+Full crosswalk and `/tmp/opencode/f015-work/pass3-*` artifacts preserve all earlier
+evidence and limitations. No writer root check, further review, Git write or next feature.
+
+Historical PASS2 checkpoint: **implemented-unverified, PASS2 correction owning-tested,
+PENDING parent post-PASS2 canonical validation and final independent review;2/3 used,
+not accepted, no clean final verdict**. PASS2 `ses_e3a667296ffeZBeB05AZWuFX7q` found
+newer draft agent/model/variant intent lost during captured submission promotion.
+Explicit-state handoff now preserves later composer choice without retargeting the
+original request or replacing unchanged captured intent with incidental fallback.
+Final production keeper55/0, six-case matrix x3=18/0 at two workers/retries0, focused
+App201/0/714 and separate App Bun/official types pass. Exact scope30 paths includes
+one read-only explicit-agent accessor; generated13 remain HEAD-identical. PASS2
+step-limit/incomplete final audit and parent reverified pre-correction29 hashes are
+recorded in the full crosswalk. Only one review remains; parent owns it and root
+validation/integration. New artifacts use `/tmp/opencode/f015-work/pass2-*`; all older
+evidence is retained. No writer review/root check/stage/commit/next feature.
+
+Historical PASS1 and PASS2 checkpoints below are superseded by parent acceptance above.
+
+Latest committed baseline: F014/B25 is committed as `1c3260a560c3e30b0cde1759f06e77d8fbe14519`, after accepted clean independent PASS2 and parent integration. Its review cycle is closed at two passes, with no third pass. The prepared-commit wording below is historical, not the current Git state; no amendment occurred. F013/B24 remains committed as `b96b2affdfa03568963acb1aaf2b35f7d8bcf932`; its three independent reviews remain exhausted and final corrections were owning-tested and parent-accepted, NOT independently re-reviewed.
+
+F015/B26 is **implemented-unverified, PASS1 corrections owning-tested, PENDING parent post-PASS1 canonical validation and further independent review; 1/3 used, not accepted**. Independent PASS1 `ses_e3ab81e3cffeHFVMIUEB8vnIs0` requested destination acknowledgement fencing, ordinary stale-composer ownership, terminal CR/LF identity and native conflicting-query proof. All were reproduced/corrected in the same29 intended paths. Final built keeper49/0, thirteen risk cases repeated three times39/0 at two workers/retries0, focused randomized App195/0/708, Core106/0/512, Server9/0/115 and separate affected-package Bun/official types pass. Prettier checks27 intended code/test paths; focused lint178warnings/0errors and13 E2E type diagnostics outside changed keeper/harness remain explicit. Full [18W/50A/8D/5O crosswalk](worktree-isolation.md) retains native/source/platform limits. Original/intake artifacts are preserved; new `/tmp/opencode/f015-work/pass1-*` evidence includes exact red classifications, manifests, hashes and cleanup. No root check, review invocation, stage/commit/history operation or next feature by this writer. Parent continues validation/review/integration and all remaining available features after acceptance.
+
+Historical pre-review intake evidence: parent root35/35 (27cached,12.872s,2192warnings/0errors,catalog187), Core105/0/504 and Server9/0/115 preceded intake corrections; writer intake built44/0, risk24/0, focusedApp195/0/708 and separate types passed. Those results do not certify the later PASS1 corrections. Normal App1083/0 and accidental repeated3442/2 media-ref diagnostics remain distinct, with no neutral-baseline claim or unrelated repair. Blocked benchmarks and all older NOT GREEN results remain unchanged below.
 
 F014/B25 is **verified for the documented supported baseline after parent integration**. Independent PASS2 `ses_e3b4a3f06ffeRr0apWK1zWGwNy` inspected all15 paths and the full16/40/8/5 crosswalk with no actionable findings; the review cycle closes after this clean second pass, without a third review. PASS1 `ses_e3b7789eaffe2QQtb9oXm3xwtj` found production logout bypass and borrowed-Location logical-shutdown gaps. Both were reproduced and corrected at the owning native boundaries, including actual authenticated credential DELETE and native Location-map invalidation regressions with held exchange/SQL/discovery and retained borrowers. Selected-account revocation preserves inactive-label reauth; local cleanup remains Location-owned. Parent post-correction canonical35/35, Core196/0/965 and Server8/0/57 validation passed, and parent inspected every actual staged path. The full [MCP OAuth contract crosswalk and native operating limits](mcp-oauth-isolation.md) supersede B08's callback-only open list without rewriting historical evidence. Original and PASS1 artifacts remain under `/tmp/opencode/f014-work`, with exact commands/exits in `commands.executed.log`. The authorized local commit is prepared with `Behavior-Spec: F014`; its exact SHA belongs in the next ledger update without amendment. Continue F015 and the remaining available features. All source work used `/home/savochek/ExternalProjects/opencode-v2.2.5`, branch `personal-v2.2.5`, released v2.2.5 baseline, not upstream dev.
 
@@ -119,7 +174,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F012 | verified | B23 | Attempt-bound native wake, generated authenticated API and active Web action accepted after clean PASS1 and parent validation; recovered deadlines remain timer-only. |
 | F013 | verified | B24 | Session/Location-bound lazy MCP activation and model-facing isolation parent-accepted after final regressions and staged/generated review. Reviews3/3 exhausted, no clean final verdict; final correction tested, not independently re-reviewed. |
 | F014 | verified | B08/B25 | Native OAuth ownership, credential commit/logout and borrowed-Location revocation accepted after clean independent PASS2 and parent validation; explicit migration/platform limits remain in the crosswalk. |
-| F015 | source-only    | -       | Worktree backend exists; external discovery, request capture and actual execution isolation need assertions.                          |
+| F015 | verified | B26 | Native discovery, captured preparation and real execution isolation parent-accepted after final owning regressions, fresh canonical/package/browser checks and actual cached review. Reviews3/3 exhausted; final fixes tested, not independently re-reviewed. Full E/N/S limits retained. |
 | F016 | source-only    | -       | Deep child navigation, unavailable child model handling and explicit Default depend on F009/F036.                                     |
 | F017 | verified       | B15     | Shared directory order, safe migration, revision/ACK/lifecycle guards and bounded sibling discovery verified; review limits below. |
 | F018 | partial        | B07     | Persisted native Enter/newline preference implemented; real IME, interface switching and remaining command matrix unverified.         |
@@ -4028,3 +4083,180 @@ real-provider, process-crash and cross-process limitations remain explicit in
 the operating document. F027 stays permanently retired. Continue F015 and all
 remaining available work after the reviewed local commit; do not stop at this
 checkpoint.
+
+## B26: native worktree discovery and execution isolation
+
+Parent integration: **verified for the documented supported baseline**, after inspecting
+all31 actual cached paths and every new file. Final fixes retain operation-local Stop,
+destination-keyed acknowledgement fencing, live-draft and newer-selection ownership,
+literal Git path identity, independent primary-checkout classification and residual
+cleanup diagnostics. All3/3 independent reviews remain exhausted; the final corrections
+are tested and parent-accepted, NOT independently re-reviewed. There is no clean final
+verdict or fourth review.
+
+Fresh parent commands used the private `env -i` harness and package-local runners:
+root `bun run check`35/35 (27cached,11.071s,SDK documentation0problems,catalog187);
+Core project/worktree/Git/Task137/0/620; Server Session/worktree9/0/115;
+App controller/submit/create/discovery/selection201/0/714, seed150034/three repeats;
+and a fresh production build plus complete new-session keeper56/0, maximum2 workers,
+one actual worker, retries0. Exact argv/cwd/exits and visible warnings are in
+`/tmp/opencode/f015-work/commands.executed.log` and `logs/parent-*-final.log`.
+All31 intended source targets and index bytes were checked, with13 generated outputs
+unchanged from HEAD. Writer proof and all historical failures below are preserved;
+there is no universal platform, real-provider, benchmark, F020, F023 or F031 claim.
+The local `Behavior-Spec: F015` commit is prepared; continue F016 afterward.
+
+Historical FINAL PASS3 writer state: all3/3 independent reviews exhausted; reviewer
+`ses_e3a2aec46ffeg7w5EPvuPKm513` returned NEEDS CHANGES. Final corrections are tested,
+NOT independently re-reviewed, pending parent canonical validation/integration
+acceptance; no fourth review or clean final verdict. Stop now uses the latest
+captured operation's API/admission closure, installed before hydration, so B abort
+cannot interrupt late-admitted A. Project sweep verifies native Git primary
+metadata independently of deletion ownership, retaining linked-tree protection,
+valid clone failover and conservative unresolved-candidate behavior. Shared cleanup
+errors include their actual residual path and preserve cause; missing-location's
+existing message renderer benefits without another UI implementation.
+
+All three owning regressions failed before fixes. Final built keeper56/0, focused
+browser repeats9/0 (2workers/retries0), App201/0/714, Core137/0/620 across4 files and
+sweep/clone repeats9/0/24 pass. Separate App/Core Bun and official checks pass.
+Prettier29codepaths pass; focused lint200warnings/0errors; E2E13 outside-keeper
+diagnostics remain explicit. Exact31-path scope adds only existing Core project
+test owner; pass3 manifests/hashes/commands/cleanup and full18W/50A/8D/5O crosswalk
+are retained. Server byte-unchanged evidence and all earlier NOT GREEN/retirement/
+platform limits remain unchanged. No root check/review/Git write/next feature by writer.
+The PASS2/PASS1 and initial checkpoints below are historical, not current review status.
+
+Current PASS2 correction state: review2/3 used, NEEDS CHANGES selection finding
+corrected and owning-tested, pending parent canonical/final review, not accepted.
+Six production table cases preserve original build/Alpha request intent while later
+plan/Beta real/default/unset variant choices survive promotion and drive the next
+prompt; agent-specific model memory, command, shell and deferred queue are exercised.
+No-edit captured handoff/native command-override precedence stays unchanged; no
+preparing-only editable controls or managed endpoint semantics were invented.
+Full keeper55/0, new risky repeats18/0 at2workers/retries0, focusedApp201/0/714,
+App Bun/official types pass. Formatting28 paths passes; lint196warnings/0errors and
+outside-keeper E2E13 diagnostics remain explicit. Core/Server unchanged-byte owning
+evidence is retained, not rerun. Exact30-path artifacts and all source/generated
+hashes accompany the pass2 report. One new path adds a read-only explicit-agent
+accessor, no public API/DB/dependency changes. Reviewer step-limit audit caveat and
+parent's subsequent pre-correction hash verification are retained in the crosswalk.
+
+The following PASS1 checkpoint is historical, superseded by PASS2 above.
+
+Current PASS1 correction state: independent review1/3 used, NEEDS CHANGES findings
+corrected and owning-tested, pending parent canonical validation/further review,
+not accepted. Reviewer `ses_e3ab81e3cffeHFVMIUEB8vnIs0` found late ordinary Session
+acknowledgement crossing destination caches, stale ordinary completion clearing or
+restoring over remounted drafts, and terminal CR/LF Git identity loss; the native
+HTTP query fixture also needed correction. Real production red/green tests now
+cover all three findings plus newer same-context follow-ups and original-server
+prompt/command/shell dispatch. Operation-local preparation objects fence every
+reuse and late acknowledgement; actual promotion ownership gates cleanup/restore;
+NUL path resolution no longer uses newline-output trimming. The server keeper
+now sends native `location[directory]` plus the conflicting header, not ignored
+legacy bare `directory`.
+
+Final PASS1 full built keeper49/0; thirteen risk cases x3=39/0, two workers/retries0;
+focused randomized App195/0/708, Core106/0/512, Server9/0/115; all three affected
+packages pass Bun and official types. Prettier checks27 code/test paths; focused
+lint178warnings/0errors and13 outside-keeper E2E type diagnostics are not hidden.
+Earlier shell fixture48/1 runs and an externally timed-out wrong-route fixture
+remain classified separately from genuine product reds. Only the verified owned
+static-server PID from that timeout was terminated; final process/port proof is
+retained. Exact29-path PASS1 manifests and full crosswalk are supplied; no new
+source paths, API/schema/dependency changes, reviews or root check by this writer.
+
+The initial and pre-review intake history below remains unchanged; its review0/3
+and pending-root wording describes those earlier checkpoints, not current state.
+
+F015 implementation used only the verified active checkout
+`/home/savochek/ExternalProjects/opencode-v2.2.5`, common Git directory
+`/home/savochek/ExternalProjects/opencode/.git`, branch `personal-v2.2.5`,
+starting HEAD `1c3260a560c3e30b0cde1759f06e77d8fbe14519`, initially clean.
+F014's accepted SHA is recorded here without amendment; its two-pass review cycle
+and all earlier closed/exhausted review budgets remain closed.
+
+Core now parses literal Git NUL porcelain, excludes prunable/unreadable entries,
+canonically merges valid registered directories and external trees, and never
+grants new destructive strategy authority merely through discovery or Project
+resolution. The real production picker refreshes on open and shares context-keyed
+in-flight discovery with its controller. Empty success and same-context failure
+retention are distinct. Current linked default, explicit primary fallback and
+missing-at-submit refusal are deliberate native destination semantics.
+
+The composer captures its destination/API before attachment awaits, keeps native
+per-draft submission locks, retains acknowledged preparation for compatible retry,
+waits for native checkout/start-command completion and destination bootstrap,
+exposes Stop in the actual pending composer and suppresses late dispatch. Cleanup
+uses only an acknowledged newly created native resource, never forced deletion;
+failed cleanup reports its residual path. Unacknowledged creation/start failures
+are ambiguous residuals, not permission to delete or invent readiness. Native
+persisted Session/Instance routing stays the sole execution owner. Task reuse now
+rejects directory/workspace/project mismatch before switching or admission.
+
+The [operating document](worktree-isolation.md) contains all18W/50A/8D/5O rows,
+exact test-name references, intentional native differences, source-only guard
+boundaries and platform limits. Important execution proof uses two real disposable
+Git worktrees, conflicting HTTP query/header directories, a controlled fake
+provider and actual native read/write/edit/glob/grep/shell plus concurrent native
+patch effects. This is not fake metadata, a second runner or a process.chdir shim.
+
+Initial writer validation: Core105/0/504 (3 files); Server9/0/115 (2 files, then a final
+equivalent rerun recorded in the report); whole App unit1083/0/3210 and browser
+unit305/0/2372; production-built new-session keeper39/0, retries0, one actual worker
+under a maximum2 configuration. Both Bun and official affected-package typechecks
+pass; final commands/exits and source manifests are in the report. Targeted lint
+reports0 errors/106 spacing warnings across25 files, not a warning-free claim.
+No Protocol/HttpApi/DB/dependency changes required generation; current/HEAD generated
+hashes are retained. Root canonical and independent review are deliberately not
+writer-owned. Status remains **implemented-unverified, PENDING parent canonical
+and review0/3**, not verified acceptance.
+
+Bounded parent intake then reproduced three real rendered defects before correction:
+in-place metadata discovery could fall back to Main using another source's retained
+resource state, and late preparation from server A could promote a draft remounted
+on B because disposed memos retained A's values. Current-source inventory guards
+and a live tab server/directory promotion guard correct them. Repetition then exposed
+read-only branch metadata changing the destination key during admission, preventing
+promotion of an acknowledged Session. A held `/api/vcs` response reproduced that
+failure deterministically before the screen was changed to pass the draft's explicit
+branch choice instead of its asynchronously resolved display label. Five production
+keeper cases cover pending identity, late results, same-destination acknowledged
+Session reuse versus changed destination, post-ack exact Session Stop/no replay,
+and actual A/B provider/remount completion with newer draft preservation. Separate
+source proof explains native stable per-server SDK/Data/MCP and active Stop ownership,
+without expanding into F020 endpoint replacement. No independent review was used.
+
+Post-correction validation: full built keeper44/0 after the final code/harness
+correction, including the final explicit-branch-choice change; risk repeats24/0,
+two workers/retries0; randomized focused App195/0/708
+across4 files, seed150034; normal whole App1083/0/3210; fresh Core105/0/504 and
+Server9/0/115. Separate App/Core/Server Bun and official typechecks pass. Prettier
+write/check covers only27 intended code/test files. Final focused lint is159warnings/0errors
+across27 files, not a clean-warning claim; Prettier does not implement the custom
+readable-spacing rule. Intake E2E typecheck still reports13 errors outside changed
+keeper/harness. The broader repeated App command reported3442pass/2fail/10326assertions
+across140 scheduled file entries (the script's whole136 plus four explicit entries);
+the media-ref test fails on repeats2/3. This diagnostic is retained separately and
+not called a neutral pre-F015 baseline. Original evidence is retained; intake-prefixed
+report, commands, exact29-path manifest and hashes are under the same private directory.
+The pre-final repeated keeper's23/1 branch race and deterministic red remain in the
+append-only logs; post-correction full44/0 and repeated24/0 do not erase them. A malformed
+focused seed/repeat invocation ran65/0 with an automatic seed, followed by the correctly
+spelled explicit seed150034/three-repeat command195/0/708.
+Parent's earlier root35/35/Core105/Server9 checks predate these corrections; final
+post-correction root validation, first independent review and integration remain
+parent-owned. Status is still implemented-unverified, review0/3.
+
+Genuine pre-fix Git unusual-path red and the first production-picker stale-controller
+failure are retained. Other intermediate failures were changed ownership assertions,
+test fixture/compiler diagnostics or old disabled-preparation expectations, not
+invented inherited baselines. A fresh entry benchmark diagnostic is0/3 with null
+metrics; historical baseline/comparison0/3 remains unchanged, and there is no valid
+pre-F015 performance comparison. Fresh e2e typecheck diagnostics are outside the
+changed keeper and are recorded separately, without a neutral-baseline claim.
+All earlier NOT GREEN results, cache deletion denial, synthetic Linux and public
+workspace/adapter/OS/real-provider limits remain explicit. F027 is permanently
+retired; F037-F039 remain unavailable. F023 harness audit, F020 reconnect and F031
+containment are not claimed complete. No production state or live service was used.
