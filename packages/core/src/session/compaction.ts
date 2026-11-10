@@ -36,6 +36,7 @@ import { SessionHistory } from "./history.js"
 import type { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
+import type { SessionRunner } from "./runner/index.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
@@ -78,7 +79,11 @@ export type Outcome =
   | { readonly status: "failed"; readonly error: SessionError.Error }
 
 export interface Interface extends State.Transformable<Editor> {
-  readonly compact: (trigger: Trigger, admit?: Effect.Effect<void>) => Effect.Effect<Outcome>
+  readonly compact: (
+    trigger: Trigger,
+    admit?: Effect.Effect<void>,
+    execution?: SessionRunner.Execution,
+  ) => Effect.Effect<Outcome>
   /**
    * Starts a background summary when the context nears the threshold. Never waits for it. Loads `context` only when
    * background summaries are on. `estimate`, when given, is `estimatePrompt` of the loaded context.
@@ -314,6 +319,7 @@ export const layer = Layer.effect(
     const compact = Effect.fn("SessionCompaction.compact")(function* (
       trigger: Trigger,
       admit = Effect.void,
+      execution?: SessionRunner.Execution,
     ): Effect.fn.Return<Outcome> {
       const settings = state.get()
       const context = trigger.context
@@ -353,8 +359,8 @@ export const layer = Layer.effect(
         const compaction = swapped
           ? Effect.succeed(swapped)
           : native
-            ? compactNatively(selected, budget, settings.keep)
-            : summarize(selected, budget, settings.keep)
+            ? compactNatively(selected, budget, settings.keep, execution)
+            : summarize(selected, budget, settings.keep, undefined, execution)
         return yield* compaction.pipe(
           Effect.matchEffect({
             onSuccess: (result) => publish(selected, result),
@@ -528,6 +534,7 @@ export const layer = Layer.effect(
       budget: number,
       keep: number,
       background?: Background,
+      execution?: SessionRunner.Execution,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       const messages = background?.messages ?? context.messages
@@ -603,6 +610,7 @@ export const layer = Layer.effect(
           text: trigger.reason === "overflow",
         },
         background,
+        execution,
       )
       if (!keepID) return result
       // A compaction hook may choose its own kept range.
@@ -625,6 +633,7 @@ export const layer = Layer.effect(
       trigger: Trigger,
       budget: number,
       keep: number,
+      execution?: SessionRunner.Execution,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       if (!context.messages.some(SessionRecentText.messageToText)) return yield* Effect.fail(NOTHING_TO_COMPACT)
@@ -658,7 +667,7 @@ export const layer = Layer.effect(
         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
       }
 
-      return yield* deliver(trigger, prepared, budget, send)
+      return yield* deliver(trigger, prepared, budget, send, undefined, undefined, execution)
     })
 
     /**
@@ -689,6 +698,7 @@ export const layer = Layer.effect(
         history: prepared.request,
       },
       background?: Background,
+      execution?: SessionRunner.Execution,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       if (prepared.event.result) {
@@ -696,7 +706,9 @@ export const layer = Layer.effect(
         return yield* fromHook(context, prepared.event.result, background)
       }
 
-      const policy = yield* SessionRunnerRetry.policy(context.session.id)
+      // Background summaries have lifecycle-only admission and can outlive a Session permit.
+      const owner = background || !execution?.wait ? undefined : execution
+      const policy = yield* SessionRunnerRetry.policy(context.session.id, owner ? undefined : { bounded: true })
       let rejections = 0
       let rejected: number | undefined
       let asText = shrink.text ?? false
@@ -730,6 +742,8 @@ export const layer = Layer.effect(
         }
 
         const size = request === prepared.request ? measured : undefined
+        yield* owner?.guard.pipe(Effect.orDie) ?? Effect.void
+        yield* owner?.checkpoint ?? Effect.void
         const attempt = yield* Effect.result(send(request, size))
         if (Result.isSuccess(attempt)) return attempt.success
         const cause = attempt.failure
@@ -764,7 +778,7 @@ export const layer = Layer.effect(
           retry: SessionRunnerRetry.isRetryable(cause),
         })
         if (!decision.retry) return yield* Effect.fail<Failure>({ error })
-        yield* Effect.sleep(decision.delay)
+        yield* SessionRunnerRetry.wait(decision.delay, owner).pipe(Effect.orDie)
       }
     })
 
@@ -1019,8 +1033,10 @@ export const layer = Layer.effect(
       transform: state.transform,
       reload: state.reload,
       // A manual compaction settles through its `/compact` inbox item, which the runner owns.
-      compact: (trigger, admit) =>
-        compact(trigger, admit).pipe(Effect.ensuring(Effect.sync(() => spent.delete(trigger.context.session.id)))),
+      compact: (trigger, admit, execution) =>
+        compact(trigger, admit, execution).pipe(
+          Effect.ensuring(Effect.sync(() => spent.delete(trigger.context.session.id))),
+        ),
       precompute,
     })
   }),

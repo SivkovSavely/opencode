@@ -454,7 +454,6 @@ describe("ChatGPTPlugin", () => {
       })
       yield* addPlugin()
       const hooks = yield* PluginHooks.Service
-      const decide = yield* SessionRunnerRetry.policy(Session.ID.make("ses_sharing_errors"))
       const cases = [
         ["subscription_sharing_user_not_eligible", false],
         ["subscription_sharing_unsupported_capability", false],
@@ -466,6 +465,7 @@ describe("ChatGPTPlugin", () => {
         ["subscription_sharing_user_unavailable", true],
       ] as const
       for (const [code, retry] of cases) {
+        const decide = yield* SessionRunnerRetry.policy(Session.ID.make("ses_sharing_errors"))
         const cause = new AIError({
           reason: classifyProviderFailure({
             message: "Request failed",

@@ -167,18 +167,22 @@ const layer = Layer.effect(
                     })
                     // Preview updates without admitting them after the already-delivered compaction marker.
                     const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, model.ref)
-                    return yield* compaction.compact({
-                      reason: "manual",
-                      inputID,
-                      context: {
-                        session: selected.session,
-                        agent: selected.agent,
-                        tools: selected.tools,
-                        model,
-                        initial: history.initial,
-                        messages: history.messages,
+                    return yield* compaction.compact(
+                      {
+                        reason: "manual",
+                        inputID,
+                        context: {
+                          session: selected.session,
+                          agent: selected.agent,
+                          tools: selected.tools,
+                          model,
+                          initial: history.initial,
+                          messages: history.messages,
+                        },
                       },
-                    })
+                      undefined,
+                      input.execution,
+                    )
                   }).pipe(
                     Effect.catch((error) =>
                       bus.publish(SessionEvent.Compaction.Failed, {
@@ -214,6 +218,7 @@ const layer = Layer.effect(
                         sessionID,
                         at._tag === "Continue" || pending._tag === "Promote" ? "steer" : promotable,
                         controlGuard,
+                        input.execution,
                       )
                       .pipe(Effect.mapError(queueError)),
                   )
@@ -230,7 +235,7 @@ const layer = Layer.effect(
                 }
                 while (true) {
                   const steer = yield* restore(
-                    queue.boundary(sessionID, "steer", controlGuard).pipe(Effect.mapError(queueError)),
+                    queue.boundary(sessionID, "steer", controlGuard, input.execution).pipe(Effect.mapError(queueError)),
                   )
                   if (!steer.delivered) break
                 }
@@ -340,7 +345,7 @@ const layer = Layer.effect(
         const loaded = initial ?? (yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load)))
         initial = undefined
         const estimate = SessionCompaction.estimatePrompt(loaded)
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate }, admit)
+        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate }, admit, execution)
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
           assistantMessageID = SessionMessage.ID.create()
@@ -431,7 +436,7 @@ const layer = Layer.effect(
             recoverOverflow: Effect.suspend(() =>
               recoverOverflow
                 ? compaction
-                    .compact({ reason: "overflow", context: loaded, estimate }, admit)
+                    .compact({ reason: "overflow", context: loaded, estimate }, admit, execution)
                     .pipe(Effect.map((result) => result.status === "completed"))
                 : Effect.succeed(false),
             ),

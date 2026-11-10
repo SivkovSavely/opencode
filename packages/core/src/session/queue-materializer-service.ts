@@ -7,6 +7,7 @@ import type { SessionQueuePrepared } from "./queue-prepared.js"
 import type { SessionQueueStore } from "./queue-store.js"
 import type { SessionSchema } from "./schema.js"
 import type { Bus } from "../bus.js"
+import type { SessionRunner } from "./runner/index.js"
 
 export interface Interface {
   readonly prepare: (input: {
@@ -22,6 +23,7 @@ export interface Interface {
     ) => Effect.Effect<void, SessionQueueStore.Error>
     readonly done: Effect.Effect<void, SessionQueueStore.Error>
     readonly guard: Effect.Effect<void, SessionQueueStore.Error>
+    readonly execution?: SessionRunner.Execution
   }) => Effect.Effect<void, unknown>
 }
 

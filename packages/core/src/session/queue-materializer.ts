@@ -286,12 +286,16 @@ const layer = Layer.effect(
                     agent: selected.agent.id,
                   })
                   const history = yield* SessionHistory.preview(db, session.id, selected.instructions, model.ref)
-                  return yield* compaction.compact({
-                    reason: "manual",
-                    inputID: input.messageID,
-                    captured: true,
-                    context: { ...selected, model, initial: history.initial, messages: history.messages },
-                  })
+                  return yield* compaction.compact(
+                    {
+                      reason: "manual",
+                      inputID: input.messageID,
+                      captured: true,
+                      context: { ...selected, model, initial: history.initial, messages: history.messages },
+                    },
+                    undefined,
+                    input.execution,
+                  )
                 }),
               ).pipe(Effect.exit)
               if (Exit.isSuccess(exit)) return exit.value

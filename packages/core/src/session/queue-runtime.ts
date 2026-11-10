@@ -21,6 +21,7 @@ import { SessionInboxTable, SessionMessageTable, SessionTable } from "./sql.js"
 import { SessionStore } from "./store.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { SessionQueueMigration } from "./queue-migration.js"
+import type { SessionRunner } from "./runner/index.js"
 
 type Scope = SessionQueueStore.Scope
 type Fence = { readonly owner: string; readonly intent: string }
@@ -56,6 +57,7 @@ export interface Interface {
     sessionID: SessionSchema.ID,
     mode: SessionInbox.Promotable,
     admit?: Effect.Effect<void>,
+    execution?: SessionRunner.Execution,
   ) => Effect.Effect<{ readonly prompt: boolean; readonly delivered: boolean }, SessionQueueStore.Error>
   readonly begin: (sessionID: SessionSchema.ID, recovery?: boolean) => Effect.Effect<void>
   readonly end: (sessionID: SessionSchema.ID, failed: boolean) => Effect.Effect<void>
@@ -366,6 +368,7 @@ const layer = Layer.effect(
       sessionID,
       mode,
       checkpoint = Effect.void,
+      execution,
     ) {
       const scope = yield* scopeFor(sessionID)
       const current = state(sessionID)
@@ -411,6 +414,7 @@ const layer = Layer.effect(
           sessionID,
           messageID: nativeID,
           prepared,
+          execution,
           guard,
           commit: (publication) =>
             Effect.gen(function* () {
