@@ -9,7 +9,7 @@ export const NEW_SESSION_WORKTREE_TIMEOUT_MS = 11 * 60_000
 // Preparing waits for running MCP toggles (60 s each), then lists the servers, toggles them and lists them again.
 export const NEW_SESSION_MCP_TIMEOUT_MS = 2 * 60_000
 
-// Creating a Session is one small request. The prompt is sent only after it, so a create that lands later is empty.
+// Checking the destination and creating the Session both precede sending its first prompt.
 export const NEW_SESSION_CREATE_TIMEOUT_MS = 30_000
 
 export type NewSessionWorkspace =
@@ -66,6 +66,7 @@ export type NewSessionStartEvent =
   | { readonly type: "mcp.failed"; readonly attempt: number; readonly message?: string }
   | { readonly type: "session.created"; readonly attempt: number; readonly deferPromotion?: boolean }
   | { readonly type: "session.failed"; readonly attempt: number; readonly message: string }
+  | { readonly type: "cancel"; readonly attempt: number }
   | { readonly type: "timed-out"; readonly attempt: number; readonly phase: ActiveState["type"] }
   | { readonly type: "dispose" }
 
@@ -146,6 +147,8 @@ export function transitionNewSessionStart(
 
   if (!isNewSessionStartActive(state) || event.attempt !== state.attempt) return unchanged(state)
 
+  if (event.type === "cancel") return rollback(state)
+
   // A phase's timer only ends that phase; a later phase of the same attempt has its own.
   if (event.type === "timed-out") {
     if (event.phase !== state.type) return unchanged(state)
@@ -185,6 +188,7 @@ export type NewSessionStartView = {
   // The pending session screen's status line.
   readonly status: "session.new.worktree.creating" | "session.new.starting"
   readonly preparingMcp: boolean
+  readonly cancellable: boolean
   // Where the Session will run. The project root stands in until the new worktree exists.
   readonly directory: string | undefined
 }
@@ -193,6 +197,7 @@ export function viewNewSessionStart(state: NewSessionStartState): NewSessionStar
   return {
     status: state.type === "worktree" ? "session.new.worktree.creating" : "session.new.starting",
     preparingMcp: state.type === "mcp",
+    cancellable: isNewSessionStartActive(state),
     directory:
       state.type === "worktree"
         ? state.projectDirectory

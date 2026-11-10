@@ -1,5 +1,6 @@
 import { expect } from "bun:test"
 import { App } from "@opencode/core/app"
+import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { llmClient } from "@opencode/core/effect/app-node-platform"
@@ -11,10 +12,11 @@ import { ModelsDev } from "@opencode/core/models-dev"
 import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { Session } from "@opencode/core/session"
+import { Tool } from "@opencode/core/tool"
+import { executeTool, toolIdentity } from "../../core/test/lib/tool"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import { Agent } from "@opencode/schema/agent"
 import { Location } from "@opencode/schema/location"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -28,7 +30,173 @@ import { TestLLM } from "../../ai/src/testing"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
+import { initRepo } from "../../core/test/fixture/git"
+import { $ } from "bun"
+import fs from "fs/promises"
+import path from "path"
 import { createEmbeddedRoutes } from "../src/routes"
+
+it.live(
+  "F015 persisted worktree routes interleaved HTTP prompts and real relative tools",
+  () =>
+    Effect.gen(function* () {
+      const root = yield* tmpdirScoped()
+      yield* Effect.promise(() => initRepo(root.path))
+      const trees = ["a", "b"].map((id) => ({ id, directory: path.join(root.path, id) }))
+      yield* Effect.promise(async () => {
+        for (const tree of trees) {
+          await $`git worktree add --detach ${tree.directory} HEAD`.cwd(root.path).quiet()
+          await Bun.write(path.join(tree.directory, "sentinel.txt"), `sentinel-${tree.id}\n`)
+        }
+        await Bun.write(path.join(root.path, "sentinel.txt"), "primary\n")
+      })
+      const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.testLayer()))
+      const steps = new Map<string, number>()
+      yield* llm.serve((request) => {
+        if (!request.tools?.some((tool) => tool.name === "read")) return TestLLM.text("Synthetic title", "title")
+        const tree = trees.find((tree) => JSON.stringify(request).includes(`F015-${tree.id}`))
+        if (!tree) throw new Error("Unidentified synthetic F015 request")
+        const step = steps.get(tree.id) ?? 0
+        steps.set(tree.id, step + 1)
+        const calls = [
+          ["read", { path: "sentinel.txt" }],
+          ["write", { path: "written.txt", content: `written-${tree.id}\n` }],
+          ["edit", { path: "sentinel.txt", oldString: `sentinel-${tree.id}`, newString: `edited-${tree.id}` }],
+          ["glob", { pattern: "*.txt" }],
+          ["grep", { pattern: `edited-${tree.id}`, include: "sentinel.txt" }],
+          [
+            "shell",
+            {
+              command:
+                "bun -e \"await Bun.write('cwd.txt', process.cwd()); await Bun.write('shell-marker.txt', 'shell'); console.log(process.cwd())\"",
+            },
+          ],
+        ] as const
+        const call = calls[step]
+        return call
+          ? TestLLM.toolCall(`f015-${tree.id}-${step}`, call[0], call[1])
+          : TestLLM.text(`finished-${tree.id}`, tree.id)
+      })
+      const model = SessionRunnerModel.resolved(
+        LanguageModel.make({ id: "f015", provider: "test", route: OpenAIChat.route }),
+        {
+          capabilities: { tools: true, input: ["text"], output: ["text"] },
+          cost: [],
+          limit: { context: 200_000, output: 8_192 },
+        },
+      )
+      const context = yield* Layer.build(
+        createEmbeddedRoutes({}, [
+          Global.node.replace(tempGlobalLayer),
+          ModelsDev.node.replace(ModelsDev.configured({ fetch: false })),
+          Watcher.node.replace(Watcher.configured({ enabled: false })),
+          llmClient.replace(Layer.succeed(LLMClient.Service, llm)),
+          SessionRunnerModel.node.replace(
+            Layer.succeed(SessionRunnerModel.Service, {
+              select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+              resolve: () => Effect.succeed(model),
+            }),
+          ),
+        ]).pipe(Layer.provide(HttpServer.layerServices)),
+      )
+      const sessions = Context.get(context, Session.Service)
+      const instances = Context.get(context, Instance.Service)
+      const handler = Context.get(context, HttpRouter.HttpRouter)
+        .asHttpEffect()
+        .pipe(HttpEffect.toWebHandlerWith(context))
+      const created = yield* Effect.forEach(trees, (tree) =>
+        sessions.create({
+          location: Location.Ref.make({ directory: AbsolutePath.make(tree.directory) }),
+          agent: Agent.ID.make("build"),
+          model: model.ref,
+        }),
+      )
+      yield* Effect.forEach(created, (session) =>
+        Effect.gen(function* () {
+          const plugins = yield* Plugin.Service
+          yield* plugins.awaitActivation
+          const agents = yield* Agent.Service
+          yield* agents.transform((editor) =>
+            editor.update(Agent.ID.make("build"), (agent) => {
+              agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+            }),
+          )
+        }).pipe(instances.provide(session)),
+      )
+      yield* Effect.forEach(created, (session, index) =>
+        Effect.gen(function* () {
+          const foreign = trees[index === 0 ? 1 : 0]!
+          const response = yield* Effect.promise(() =>
+            handler(
+              new Request(
+                `http://opencode.local/api/session/${session.id}/prompt?location[directory]=${encodeURIComponent(foreign.directory)}`,
+                {
+                  method: "POST",
+                  headers: { "content-type": "application/json", "x-opencode-directory": foreign.directory },
+                  body: JSON.stringify({ text: `F015-${trees[index]!.id}`, resume: false }),
+                },
+              ),
+            ),
+          )
+          expect(response.status).toBe(200)
+        }),
+      )
+      yield* Effect.all(
+        created.map((session) => sessions.resume(session.id)),
+        { concurrency: "unbounded" },
+      )
+      yield* Effect.forEach(
+        created,
+        (session, index) =>
+          Effect.gen(function* () {
+            const tools = yield* Tool.Service
+            expect(
+              yield* executeTool(tools, {
+                sessionID: session.id,
+                ...toolIdentity,
+                call: {
+                  type: "tool-call",
+                  id: `patch-${index}`,
+                  name: "patch",
+                  input: {
+                    patchText: `*** Begin Patch\n*** Add File: patched.txt\n+patched-${trees[index]!.id}\n*** End Patch`,
+                  },
+                },
+              }),
+            ).toMatchObject({ status: "completed" })
+          }).pipe(instances.provide(session)),
+        { concurrency: "unbounded" },
+      )
+      for (const tree of trees) {
+        expect(yield* Effect.promise(() => Bun.file(path.join(tree.directory, "sentinel.txt")).text())).toBe(
+          `edited-${tree.id}\n`,
+        )
+        expect(yield* Effect.promise(() => Bun.file(path.join(tree.directory, "written.txt")).text())).toBe(
+          `written-${tree.id}\n`,
+        )
+        expect(yield* Effect.promise(() => Bun.file(path.join(tree.directory, "patched.txt")).text())).toBe(
+          `patched-${tree.id}\n`,
+        )
+        expect((yield* Effect.promise(() => Bun.file(path.join(tree.directory, "cwd.txt")).text())).trim()).toBe(
+          tree.directory,
+        )
+        expect(yield* Effect.promise(() => Bun.file(path.join(tree.directory, "shell-marker.txt")).text())).toBe(
+          "shell",
+        )
+      }
+      expect(yield* Effect.promise(() => Bun.file(path.join(root.path, "sentinel.txt")).text())).toBe("primary\n")
+      expect(yield* Effect.promise(() => fs.readdir(root.path))).not.toContain("written.txt")
+      for (const session of created) {
+        const messages = yield* sessions.messages({ sessionID: session.id })
+        expect(JSON.stringify(messages)).not.toContain('"status":"error"')
+        expect(JSON.stringify(messages)).toContain("finished-")
+        expect(JSON.stringify(messages)).toContain(session.location.directory)
+        expect((yield* sessions.get(session.id)).location).toEqual(session.location)
+      }
+      expect(Array.from(steps.values())).toEqual([7, 7])
+    }),
+  30_000,
+)
 
 it.live(
   "isolates same-directory Session tools, hooks, commands, and HTTP requests through one selector",

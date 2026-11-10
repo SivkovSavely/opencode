@@ -78,6 +78,123 @@ function fresh(state: ComposerStateTarget, start: NewSessionComposerAdapter["sta
   return { kind: "new-session", state, ready: () => true, controls, working: () => false, submitted() {}, start }
 }
 
+test("F015 Stop during preparation prevents a late successful start from dispatching", async () => {
+  const state = createMemoryComposerState({ prompt: "do not dispatch" }).capture()
+  const pending = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<void>()
+  const calls: string[] = []
+  const adapter = fresh(state, async () => {
+    entered.resolve()
+    await pending.promise
+    return { session: session({ calls }), cleanupReady: Promise.resolve() }
+  })
+  const submit = submitInput(adapter)
+  const sending = submit.submit(new Event("submit"))
+  await entered.promise
+  await submit.stop()
+  pending.resolve()
+  await sending
+  expect(calls).toEqual([])
+  expect(state.current()[0]).toMatchObject({ content: "do not dispatch" })
+})
+
+test("F015 captures destination before attachment hydration can change the visible context", async () => {
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const admitted = Promise.withResolvers<void>()
+  const id = `media:${"b".repeat(64)}`
+  const key = "composer-f015-capture"
+  setMediaBlobLoader(key, async () => {
+    entered.resolve()
+    await release.promise
+    return "data:image/png;base64,YQ=="
+  })
+  const state = createMemoryComposerState({ prompt: "read " }).capture()
+  state.set(
+    [
+      ...state.current(),
+      { type: "file", path: "same.txt", content: "@same.txt", start: 5, end: 14 },
+      { type: "image", id, filename: "fixture.png", mime: "image/png", blob: { id, url: "" } },
+    ],
+    14,
+  )
+  let directory = "/first"
+  const files: string[] = []
+  const adapter = fresh(state, async () => {
+    throw new Error("uncaptured start")
+  })
+  adapter.capture = () => {
+    const captured = directory
+    return async () => ({
+      session: {
+        ...session({
+          calls: [],
+          prompt: async (input) => {
+            files.push(...(input.files ?? []).map((file) => file.uri))
+            admitted.resolve()
+          },
+        }),
+        directory: captured,
+      },
+      cleanupReady: Promise.resolve(),
+    })
+  }
+  const submit = submitInput(adapter)
+  try {
+    const sending = submit.submit(new Event("submit"))
+    await entered.promise
+    directory = "/second"
+    release.resolve()
+    await sending
+    await admitted.promise
+    expect(files).toContain("file:///first/same.txt")
+    expect(files).not.toContain("file:///second/same.txt")
+  } finally {
+    release.resolve()
+    setMediaBlobLoader(key, undefined)
+  }
+})
+
+test("F015 preparation locks one draft without blocking another destination", async () => {
+  const entered: string[] = []
+  const dispatched: string[] = []
+  const release = Promise.withResolvers<void>()
+  const ready = Promise.withResolvers<void>()
+  const sent = Promise.withResolvers<void>()
+  const submits = ["/first", "/second"].map((directory) => {
+    const state = createMemoryComposerState({ prompt: directory }).capture()
+    return submitInput(
+      fresh(state, async () => {
+        entered.push(directory)
+        if (entered.length === 2) ready.resolve()
+        await release.promise
+        return {
+          session: {
+            ...session({
+              calls: [],
+              prompt: async () => {
+                dispatched.push(directory)
+                if (dispatched.length === 2) sent.resolve()
+              },
+            }),
+            directory,
+          },
+          cleanupReady: Promise.resolve(),
+        }
+      }),
+    )
+  })
+  const first = submits[0]!.submit(new Event("submit"))
+  await submits[0]!.submit(new Event("submit"))
+  const second = submits[1]!.submit(new Event("submit"))
+  await ready.promise
+  expect(entered).toEqual(["/first", "/second"])
+  expect(dispatched).toEqual([])
+  release.resolve()
+  await Promise.all([first, second, sent.promise])
+  expect(dispatched.toSorted()).toEqual(["/first", "/second"])
+})
+
 function submitInput(
   adapter: ActiveComposerAdapter | NewSessionComposerAdapter,
   notify: Parameters<typeof createComposerSubmit>[0]["notify"] = {
@@ -1492,6 +1609,30 @@ describe("Composer submission", () => {
     expect(promoted.quoteSource.state.sources[key]).toEqual(source)
     // A recovered follow-up changes the payload, so it is not a retry of the failed admission.
     expect(promoted.retry.current()).toBeUndefined()
+  })
+
+  test("keeps a newer quote and its source when the captured first prompt is sent", async () => {
+    const draft = createMemoryComposerState({ prompt: "first prompt" }).capture()
+    const quote = { type: "quote" as const, commentID: "quote-id", text: "passage" }
+    draft.context.add(quote)
+    const key = draft.context.items()[0]!.key
+    draft.quoteSource.add(key, [{ partID: "old", revealID: "message", start: 0, end: 7, text: "passage" }])
+
+    const promoted = createMemoryComposerState().capture()
+    const latest = [{ partID: "new", revealID: "message", start: 8, end: 15, text: "passage" }]
+    promoted.context.add({ ...quote, comment: "a newer note" })
+    promoted.quoteSource.add(key, latest)
+
+    const calls: string[] = []
+    const adapter = fresh(draft, async (_selection, submission) => {
+      submission.retarget(promoted, { preserveDraft: true })
+      return { session: session({ calls }), cleanupReady: Promise.resolve() }
+    })
+
+    await submitInput(adapter).submit(new Event("submit"))
+
+    expect(promoted.context.items().find((item) => item.key === key)?.comment).toBe("a newer note")
+    expect(promoted.quoteSource.state.sources[key]?.[0]?.partID).toBe(latest[0]!.partID)
   })
 
   test("does not restore a failed prompt over one typed after the composer cleared", async () => {

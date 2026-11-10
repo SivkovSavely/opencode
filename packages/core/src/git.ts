@@ -221,8 +221,20 @@ const layer = Layer.effect(
       if (!dotgit) return undefined
 
       const cwd = path.dirname(dotgit)
-      const result = yield* run(cwd, proc, ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"])
-      const [gitDir, commonDir, topLevel] = result.text.split(/\r?\n/)
+      const args = ["--git-dir", "--git-common-dir", "--show-toplevel"]
+      const result = yield* run(cwd, proc, ["rev-parse", ...args])
+      if (!result.text) return undefined
+      const newline = process.platform === "win32" ? /\r?\n$/ : /\n$/
+      const fields = result.text.replace(newline, "").split(process.platform === "win32" ? /\r?\n/ : "\n")
+      // rev-parse has no NUL path mode. If line boundaries are ambiguous, read one path at a time.
+      const [gitDir, commonDir, topLevel] =
+        result.exitCode === 0 && fields.length === args.length
+          ? fields
+          : yield* Effect.forEach(args, (arg) =>
+              run(cwd, proc, ["rev-parse", arg]).pipe(
+                Effect.map((item) => (item.exitCode === 0 ? item.text.replace(newline, "") : undefined)),
+              ),
+            )
       if (!gitDir || !commonDir) return undefined
 
       return new Repository({
@@ -1507,16 +1519,20 @@ const layer = Layer.effect(
     })
 
     const worktreeList = Effect.fn("Git.worktree.list")(function* (repository: Repository) {
-      return (yield* worktreeRun("list", repository, ["worktree", "list", "--porcelain"]))
-        .split("\n")
-        .filter((line) => line.startsWith("worktree "))
-        .map(
-          (line, index) =>
+      // NUL porcelain preserves newlines, quotes and trailing spaces without Git's path quoting.
+      return (yield* worktreeRun("list", repository, ["worktree", "list", "--porcelain", "-z"]))
+        .split("\0\0")
+        .flatMap((record, index) => {
+          const fields = record.split("\0")
+          const directory = fields.find((field) => field.startsWith("worktree "))
+          if (!directory || fields.some((field) => field === "prunable" || field.startsWith("prunable "))) return []
+          return [
             new Worktree({
-              directory: AbsolutePath.make(resolvePath(repository.worktree, line.slice("worktree ".length).trim())),
+              directory: AbsolutePath.make(resolvePath(repository.worktree, directory.slice("worktree ".length))),
               kind: index === 0 ? "main" : "linked",
             }),
-        )
+          ]
+        })
     })
 
     return Service.of({
@@ -1673,9 +1689,5 @@ function uniqueSuffix() {
 }
 
 function resolvePath(cwd: string, value: string) {
-  const trimmed = value.replace(/[\r\n]+$/, "")
-  if (!trimmed) return cwd
-  const normalized = FSUtil.windowsPath(trimmed)
-  if (path.isAbsolute(normalized)) return path.normalize(normalized)
-  return path.resolve(cwd, normalized)
+  return path.resolve(cwd, FSUtil.windowsPath(value))
 }

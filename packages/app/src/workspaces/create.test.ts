@@ -5,6 +5,103 @@ import { createRoot } from "solid-js"
 import { createWorktree } from "./create"
 
 describe("worktree creation", () => {
+  test("F015 waits for destination bootstrap after the checkout response", async () => {
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const project = { id: "proj_ready", directory: "/primary", canonical: "/primary" }
+    const api = OpenCode.make({
+      baseUrl: "http://fixture.invalid",
+      fetch: Object.assign(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init)
+          if (request.method === "POST") return Response.json({ directory: "/ready" })
+          entered.resolve()
+          await release.promise
+          return Response.json({ directory: "/ready", project })
+        },
+        { preconnect() {} },
+      ),
+    })
+    await createRoot(async (dispose) => {
+      const data = createData({
+        api: () => api,
+        directory: "/primary",
+        event: { on: () => () => {}, listen: () => () => {} },
+      })
+      let completed = false
+      try {
+        const result = createWorktree({ api, data, directory: "/primary", project }).then((directory) => {
+          completed = true
+          return directory
+        })
+        await entered.promise
+        expect(completed).toBe(false)
+        expect(data.location.info({ directory: "/ready" })).toBeUndefined()
+        release.resolve()
+        expect(await result).toBe("/ready")
+        expect(data.location.info({ directory: "/ready" })?.project.id).toBe(project.id)
+      } finally {
+        release.resolve()
+        dispose()
+      }
+    })
+  })
+
+  test.each(["cancel", "bootstrap", "cleanup"])(
+    "F015 acknowledged creation handles %s without deleting an existing selection",
+    async (failure) => {
+      const controller = new AbortController()
+      const requests: Request[] = []
+      const project = { id: "proj_owned", directory: "/primary", canonical: "/primary" }
+      const api = OpenCode.make({
+        baseUrl: "http://fixture.invalid",
+        fetch: Object.assign(
+          async (input: RequestInfo | URL, init?: RequestInit) => {
+            const request = new Request(input, init)
+            requests.push(request)
+            if (request.method === "POST") {
+              if (failure === "cancel") controller.abort()
+              return Response.json({ directory: "/owned-created" })
+            }
+            if (request.method === "DELETE")
+              return failure === "cleanup"
+                ? Response.json({ message: "dirty checkout" }, { status: 500 })
+                : new Response(null, { status: 204 })
+            return failure === "cancel"
+              ? Response.json({ directory: "/owned-created", project })
+              : Response.json({ message: "bootstrap failed" }, { status: 500 })
+          },
+          { preconnect() {} },
+        ),
+      })
+      await createRoot(async (dispose) => {
+        const data = createData({
+          api: () => api,
+          directory: "/primary",
+          event: { on: () => () => {}, listen: () => () => {} },
+        })
+        try {
+          const result = createWorktree({ api, data, directory: "/primary", project, signal: controller.signal })
+          if (failure === "cancel") expect(await result).toBeUndefined()
+          if (failure === "bootstrap") await expect(result).rejects.toBeDefined()
+          if (failure === "cleanup")
+            await expect(result).rejects.toMatchObject({
+              directory: "/owned-created",
+              message: expect.stringContaining("/owned-created"),
+              cause: {
+                initialization: { reason: "UnexpectedStatus", cause: { status: 500 } },
+                cleanup: { reason: "UnexpectedStatus", cause: { status: 500 } },
+              },
+            })
+          expect(requests.map((request) => request.method)).toEqual(["POST", "GET", "DELETE"])
+          expect(await requests[2].json()).toEqual({ projectID: project.id, directory: "/owned-created", force: false })
+        } finally {
+          dispose()
+        }
+      })
+    },
+  )
+
   test.each(
     [
       { name: "clone", directory: "/copies/repo", root: "/copies/repo", canonical: "/copies/repo" },
@@ -112,6 +209,42 @@ describe("worktree creation", () => {
           cause: { status: 503 },
         })
         expect(requests.map((request) => request.method)).toEqual(["GET"])
+      } finally {
+        dispose()
+      }
+    })
+  })
+
+  test("Stop during project lookup prevents checkout creation", async () => {
+    const stop = new AbortController()
+    const methods: string[] = []
+    const api = OpenCode.make({
+      baseUrl: "http://fixture.invalid",
+      fetch: Object.assign(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init)
+          methods.push(request.method)
+          if (request.method === "POST") return Response.json({ directory: "/unexpected" })
+          if (request.method === "DELETE") return new Response(null, { status: 204 })
+          stop.abort()
+          return Response.json({
+            directory: "/primary",
+            project: { id: "proj_stop", directory: "/primary", canonical: "/primary" },
+          })
+        },
+        { preconnect() {} },
+      ),
+    })
+
+    await createRoot(async (dispose) => {
+      const data = createData({
+        api: () => api,
+        directory: "/primary",
+        event: { on: () => () => {}, listen: () => () => {} },
+      })
+      try {
+        expect(await createWorktree({ api, data, directory: "/primary", signal: stop.signal })).toBeUndefined()
+        expect(methods).toEqual(["GET"])
       } finally {
         dispose()
       }

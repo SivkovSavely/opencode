@@ -1,6 +1,6 @@
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { QueueCommand } from "@opencode/schema/queue-command"
-import type { ComposerDelivery, ComposerSelection, ComposerSession } from "./adapter"
+import type { ComposerDelivery, ComposerSelection, ComposerSession, NewSessionComposerAdapter } from "./adapter"
 import { parseSlashCommand } from "./client-slash-command"
 import type { PromptHistoryComment } from "./history/entry"
 import { isAttachment } from "./prompt-parts"
@@ -69,7 +69,7 @@ export type ComposerSubmitState =
   // A client command or one attached comment runs; neither takes the draft, but the composer submits nothing else
   // meanwhile. A comment is a prompt, so it waits on the gate as one does.
   | { type: "running"; attempt: number; gate: SendGate; done: SubmitDone }
-  | { type: "queueing"; attempt: number; done: SubmitDone }
+  | { type: "queueing"; attempt: number; preparing?: boolean; done: SubmitDone }
   // Image attachments resolve and, for a new Session, the Session starts. Nothing is sent yet. `cleared` is the
   // composer a shown hold already cleared.
   | {
@@ -78,6 +78,7 @@ export type ComposerSubmitState =
       draft: CapturedDraft
       value: ComposerSubmission
       kind: SubmissionKind
+      start?: NewSessionComposerAdapter["start"]
       comments: PromptHistoryComment[]
       cleared: Prompt | undefined
       done: SubmitDone
@@ -118,6 +119,7 @@ export type SubmitSnapshot = {
   comments: PromptHistoryComment[]
   /** The active Session, whose timeline can show a held prompt; a new-session draft has none yet. */
   session: ComposerSession | undefined
+  start?: NewSessionComposerAdapter["start"]
 }
 
 export type CommentSnapshot = {
@@ -145,17 +147,18 @@ export type ComposerSubmitEvent =
       commands: readonly { name: string }[] | undefined
     }
   | { type: "run.settled"; attempt: number; sent: boolean }
+  | { type: "queue.admitting"; attempt: number }
   | {
       type: "session.started"
       attempt: number
       images: ImageAttachmentPart[]
       session: ComposerSession
-      ready: Promise<void>
+      ready: Promise<void | boolean>
       complete?: () => Promise<void | boolean>
     }
   | { type: "session.retargeted"; attempt: number; target: ComposerStateTarget; preserveDraft: boolean }
   | { type: "submit.aborted"; attempt: number }
-  | { type: "handoff.ready"; attempt: number; prompt: PromptSend | undefined }
+  | { type: "handoff.ready"; attempt: number; prompt: PromptSend | undefined; owned?: boolean }
   /** What the send of `attempt` waited for is ready, or timed out: its request may leave. */
   | { type: "gate.settled"; attempt: number }
 
@@ -169,7 +172,14 @@ export type ComposerSubmitEffect =
    * already gave up for it comes back.
    */
   | { type: "send.cancel"; attempt: number }
-  | { type: "submit.retry"; alternate: boolean; first?: boolean; done: SubmitDone }
+  | { type: "preparation.cancel"; attempt: number }
+  | {
+      type: "submit.retry"
+      alternate: boolean
+      first?: boolean
+      start?: NewSessionComposerAdapter["start"]
+      done: SubmitDone
+    }
   /** Shows a held prompt in its Session's timeline and clears the composer it came from. */
   | { type: "hold.show"; attempt: number; session: ComposerSession; snapshot: SubmitSnapshot }
   /** Removes a cancelled held prompt from the timeline and returns it to the composer it left. */
@@ -197,7 +207,13 @@ export type ComposerSubmitEffect =
       session: ComposerSession
       value: ComposerSubmission
     }
-  | { type: "session.start"; attempt: number; target: ComposerStateTarget; value: ComposerSubmission }
+  | {
+      type: "session.start"
+      attempt: number
+      target: ComposerStateTarget
+      value: ComposerSubmission
+      start?: NewSessionComposerAdapter["start"]
+    }
   | {
       type: "draft.retarget"
       target: ComposerStateTarget
@@ -214,7 +230,7 @@ export type ComposerSubmitEffect =
       sendFirst: boolean
       /** The send waits on the gate: the driver starts it and reports `gate.settled`. */
       gated: boolean
-      ready: Promise<void>
+      ready: Promise<void | boolean>
       complete?: () => Promise<void | boolean>
     }
   | {
@@ -226,6 +242,7 @@ export type ComposerSubmitEffect =
       comments: PromptHistoryComment[]
       session: ComposerSession
       prompt: PromptSend | undefined
+      owned?: boolean
       /** Set when a shown hold already cleared the composer, which may hold a new draft by now. */
       cleared: Prompt | undefined
     }
@@ -288,6 +305,7 @@ export function transitionComposerSubmit(
             type: "submit.retry",
             alternate: state.snapshot.alternate,
             first: state.snapshot.first,
+            start: state.snapshot.start,
             done: state.done,
           },
         ],
@@ -310,6 +328,11 @@ export function transitionComposerSubmit(
 
     return settle(state, event.sent, [])
   }
+
+  if (event.type === "queue.admitting")
+    return current(state, "queueing", event.attempt) && state.preparing
+      ? { state: { ...state, preparing: false }, effects: [] }
+      : unchanged(state)
 
   if (event.type === "session.started") {
     if (!current(state, "preparing", event.attempt)) return unchanged(state)
@@ -366,6 +389,7 @@ export function transitionComposerSubmit(
     comments: state.comments,
     session: state.session,
     prompt: event.prompt,
+    owned: event.owned,
     cleared: state.cleared,
   }
 
@@ -380,7 +404,7 @@ export function transitionComposerSubmit(
 export function composerSubmitView(state: ComposerSubmitState) {
   return {
     // Stop and Escape cancel the send rather than interrupt the Session.
-    held: state.type === "held" || state.type === "sending",
+    held: state.type === "held" || state.type === "sending" || isPreparingNewSession(state),
     busy:
       state.type === "held" ||
       state.type === "preparing" ||
@@ -401,6 +425,8 @@ export function composerSubmitTarget(state: ComposerSubmitState, attempt: number
 function stop(state: ComposerSubmitState): ComposerSubmitTransition {
   if (state.type === "held") return cancelHold(state, [])
 
+  if (isPreparingNewSession(state)) return { state, effects: [{ type: "preparation.cancel", attempt: state.attempt }] }
+
   // The composer still has its draft, or gets it back from the send that fails as cancelled.
   if (state.type === "sending" || (state.type === "handing-off" && state.gate === "pending"))
     return settle(state, false, [{ type: "send.cancel", attempt: state.attempt }])
@@ -410,6 +436,10 @@ function stop(state: ComposerSubmitState): ComposerSubmitTransition {
     return { state, effects: [{ type: "send.cancel", attempt: state.attempt }] }
 
   return { state, effects: [{ type: "interrupt" }] }
+}
+
+function isPreparingNewSession(state: ComposerSubmitState) {
+  return (state.type === "preparing" && !!state.start) || (state.type === "queueing" && !!state.preparing)
 }
 
 function submit(state: ComposerSubmitState, snapshot: SubmitSnapshot, done: SubmitDone): ComposerSubmitTransition {
@@ -450,7 +480,7 @@ function submit(state: ComposerSubmitState, snapshot: SubmitSnapshot, done: Subm
 
   if (queue)
     return {
-      state: { type: "queueing", attempt, done },
+      state: { type: "queueing", attempt, done, preparing: !!snapshot.start },
       effects: [{ type: "queue.run", attempt, snapshot, intent: queue, selection: snapshot.selection }],
     }
 
@@ -498,11 +528,12 @@ function prepare(
       draft: snapshot.draft,
       value,
       kind,
+      start: snapshot.start,
       comments: snapshot.comments,
       cleared,
       done,
     },
-    effects: [{ type: "session.start", attempt, target: snapshot.draft.target, value }],
+    effects: [{ type: "session.start", attempt, target: snapshot.draft.target, value, start: snapshot.start }],
   }
 }
 

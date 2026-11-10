@@ -143,6 +143,102 @@ function stored(projectID: Project.ID) {
 }
 
 describe("Worktree", () => {
+  it.live("F015 refresh unions registered directories with canonical external trees of identical basename", () =>
+    Effect.gen(function* () {
+      const input = yield* setup()
+      const worktree = yield* fixtureWorktree()
+      const first = abs(path.join(input.root.path, "one", "same"))
+      const second = abs(path.join(input.root.path, "two", "same"))
+      const registered = abs(path.join(input.root.path, "registered"))
+      const alias = abs(path.join(input.root.path, "alias"))
+      const file = abs(path.join(input.root.path, "ordinary-file"))
+      yield* Effect.promise(async () => {
+        await fs.mkdir(registered)
+        await fs.writeFile(file, "not a directory")
+        await $`git worktree add --detach ${first} HEAD`.cwd(input.root.path).quiet()
+        await $`git worktree add --detach ${second} HEAD`.cwd(input.root.path).quiet()
+        await fs.symlink(first, alias, process.platform === "win32" ? "junction" : "dir")
+      })
+      yield* input.db
+        .insert(WorktreeTable)
+        .values([
+          { project_id: input.projectID, directory: registered },
+          { project_id: input.projectID, directory: alias },
+          { project_id: input.projectID, directory: file },
+        ])
+        .run()
+        .pipe(Effect.orDie)
+      yield* worktree.refresh()
+      const directories = (yield* worktree.list()).map((item) => item.directory)
+      expect(directories.toSorted()).toEqual([input.sourceDirectory, first, second, registered].toSorted())
+      expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("not a directory")
+      expect(yield* Effect.promise(() => fs.realpath(alias))).toBe(first)
+      // POSIX mode bits cannot model an unreadable directory on Windows or for root.
+      if (process.platform === "win32" || process.getuid?.() === 0) return
+      yield* Effect.acquireRelease(
+        Effect.promise(() => fs.chmod(registered, 0)),
+        () => Effect.promise(() => fs.chmod(registered, 0o700)),
+      )
+      yield* worktree.refresh()
+      expect((yield* worktree.list()).map((item) => item.directory)).not.toContain(registered)
+    }),
+  )
+
+  // Quotes, newlines and trailing spaces are valid POSIX names, not Windows filenames.
+  ;(process.platform === "win32" ? it.live.skip : it.live)(
+    "discovers literal unusual paths without granting external deletion authority",
+    () =>
+      Effect.gen(function* () {
+        const input = yield* setup()
+        const worktree = yield* fixtureWorktree()
+        const target = abs(path.join(input.root.path, 'external "quoted"\n checkout '))
+        yield* Effect.promise(() => $`git worktree add --detach ${target} HEAD`.cwd(input.root.path).quiet())
+        yield* worktree.refresh()
+        expect(yield* worktree.list()).toContainEqual({ directory: target, strategy: undefined })
+        const error = yield* worktree.remove({ directory: target, force: true }).pipe(Effect.flip)
+        expect(error).toBeInstanceOf(Worktree.InvalidDirectoryError)
+        expect(yield* Effect.promise(() => fs.readFile(path.join(target, ".git"), "utf8"))).toContain("gitdir:")
+      }),
+  )
+
+  // Terminal CR/LF are valid POSIX filename bytes, forbidden by Windows filename rules.
+  ;(process.platform === "win32" ? it.live.skip : it.live)(
+    "F015 preserves terminal CR and LF without substituting stripped sibling paths",
+    () =>
+      Effect.gen(function* () {
+        const input = yield* setup()
+        const worktree = yield* fixtureWorktree()
+        const targets = ["terminal-lf\n", "terminal-cr\r"].map((name) => abs(path.join(input.root.path, name)))
+        yield* Effect.promise(async () => {
+          for (const target of targets) {
+            await $`git worktree add --detach ${target} HEAD`.cwd(input.root.path).quiet()
+            await fs.mkdir(target.replace(/[\r\n]+$/, ""))
+            await fs.writeFile(path.join(target, "identity.txt"), target)
+            await fs.writeFile(path.join(target.replace(/[\r\n]+$/, ""), "identity.txt"), "not a worktree")
+          }
+        })
+        const git = yield* Git.Service
+        const repository = yield* git.repo.discover(input.sourceDirectory)
+        if (!repository) throw new Error("Repository not found")
+        const listed = yield* git.worktree.list(repository)
+        yield* worktree.refresh()
+        const discovered = yield* worktree.list()
+        const projects = yield* Project.Service
+        const primary = yield* projects.resolve(input.sourceDirectory, { persist: false })
+        for (const target of targets) {
+          expect(listed.map((item) => item.directory)).toContain(target)
+          expect(discovered).toContainEqual({ directory: target, strategy: undefined })
+          expect(discovered.map((item) => item.directory)).not.toContain(target.replace(/[\r\n]+$/, ""))
+          expect(yield* Effect.promise(() => fs.readFile(path.join(target, "identity.txt"), "utf8"))).toBe(target)
+          expect(yield* projects.resolve(target, { persist: false })).toMatchObject({
+            id: primary.id,
+            directory: target,
+            canonical: input.sourceDirectory,
+          })
+        }
+      }),
+  )
+
   projectIt.live("tracks canonical and linked worktrees when a project resolves", () =>
     Effect.gen(function* () {
       const root = yield* tmpdirScoped()
@@ -157,7 +253,7 @@ describe("Worktree", () => {
       expect(yield* stored(resolved.id)).toEqual(
         [
           { directory: abs(yield* Effect.promise(() => fs.realpath(root.path))), strategy: null },
-          { directory: abs(yield* Effect.promise(() => fs.realpath(linked))), strategy: "git" },
+          { directory: abs(yield* Effect.promise(() => fs.realpath(linked))), strategy: null },
         ].toSorted((a, b) => a.directory.localeCompare(b.directory)),
       )
     }),
@@ -249,6 +345,27 @@ describe("Worktree", () => {
       expect(yield* Effect.promise(() => Bun.file(path.join(created.directory, ".git")).exists())).toBe(true)
       yield* worktree.remove({ directory: created.directory, force: false })
       yield* worktree.remove({ directory: duplicate.directory, force: false })
+    }),
+  )
+
+  it.live("F015 a failed start command leaves an owned discoverable checkout, not a successful ready result", () =>
+    Effect.gen(function* () {
+      const input = yield* setup()
+      const worktree = yield* fixtureWorktree()
+      yield* input.db
+        .update(ProjectTable)
+        .set({ commands: { start: 'bun -e "process.exit(17)"' } })
+        .where(eq(ProjectTable.id, input.projectID))
+        .run()
+        .pipe(Effect.orDie)
+      const error = yield* worktree.create({ directory: input.sourceDirectory, name: "failed-start" }).pipe(Effect.flip)
+      expect(error).toMatchObject({ _tag: "AppProcessError", exitCode: 17 })
+      const directory = abs(path.join(input.sourceDirectory, "failed-start"))
+      yield* worktree.refresh()
+      expect(yield* worktree.list()).toContainEqual({ directory, strategy: Worktree.StrategyID.make("git") })
+      expect(yield* Effect.promise(() => fs.readFile(path.join(directory, ".git"), "utf8"))).toContain("gitdir:")
+      yield* worktree.remove({ directory, force: false })
+      expect(yield* Effect.promise(() => Bun.file(path.join(directory, ".git")).exists())).toBe(false)
     }),
   )
 
@@ -465,6 +582,31 @@ describe("Worktree", () => {
     }),
   )
 
+  it.live("refresh does not transfer ownership when an owned path is replaced by a symlink", () =>
+    Effect.gen(function* () {
+      const input = yield* setup()
+      const worktrees = yield* fixtureWorktree()
+      const directory = abs(path.join(input.sourceDirectory, "managed"))
+      const target = abs(path.join(input.sourceDirectory, "external"))
+      yield* worktrees.create({ directory: input.sourceDirectory, name: "managed" })
+      yield* Effect.promise(async () => {
+        await $`git worktree remove ${directory}`.cwd(input.sourceDirectory).quiet()
+        await $`git worktree add --detach ${target} HEAD`.cwd(input.sourceDirectory).quiet()
+        await fs.symlink(target, directory, process.platform === "win32" ? "junction" : "dir")
+      })
+
+      yield* worktrees.refresh()
+
+      expect(yield* stored(input.projectID)).toEqual([
+        { directory: input.sourceDirectory, strategy: null },
+        { directory: target, strategy: null },
+      ])
+      expect(yield* worktrees.remove({ directory: target, force: true }).pipe(Effect.flip)).toBeInstanceOf(
+        Worktree.InvalidDirectoryError,
+      )
+    }),
+  )
+
   it.live("adds a numeric suffix when a worktree directory already exists", () =>
     Effect.gen(function* () {
       const input = yield* setup()
@@ -560,10 +702,7 @@ describe("Worktree", () => {
       yield* Effect.promise(() => $`git worktree add --detach ${unchanged} HEAD`.cwd(input.root.path).quiet())
       yield* input.db
         .insert(WorktreeTable)
-        .values([
-          { project_id: input.projectID, directory: target },
-          { project_id: input.projectID, directory: unchanged, strategy: Worktree.StrategyID.make("git") },
-        ])
+        .values([{ project_id: input.projectID, directory: unchanged, strategy: Worktree.StrategyID.make("git") }])
         .run()
         .pipe(Effect.orDie)
       const fiber = yield* bus
@@ -578,7 +717,7 @@ describe("Worktree", () => {
       expect(yield* stored(input.projectID)).toEqual(
         [
           { directory: input.sourceDirectory, strategy: null },
-          { directory: discovered, strategy: "git" },
+          { directory: discovered, strategy: null },
           { directory: existing, strategy: "git" },
         ].toSorted((a, b) => a.directory.localeCompare(b.directory)),
       )
@@ -610,7 +749,7 @@ describe("Worktree", () => {
         expect(yield* stored(input.projectID)).toEqual(
           [
             { directory: input.sourceDirectory, strategy: null },
-            { directory: discovered, strategy: "git" },
+            { directory: discovered, strategy: null },
           ].toSorted((a, b) => a.directory.localeCompare(b.directory)),
         )
       }),
@@ -756,7 +895,7 @@ describe("Worktree", () => {
       const resolved = yield* projects.resolve(linked)
       const error = yield* worktrees.remove({ directory: linked, force: true }).pipe(Effect.flip)
       expect(error).toBeInstanceOf(Worktree.InvalidDirectoryError)
-      expect(yield* stored(resolved.id)).toContainEqual({ directory: linked, strategy: "git" })
+      expect(yield* stored(resolved.id)).toContainEqual({ directory: linked, strategy: null })
       expect(yield* Effect.promise(() => fs.stat(linked).then((item) => item.isDirectory()))).toBe(true)
     }),
   )
@@ -806,15 +945,16 @@ describe("Worktree", () => {
       )
       expect(yield* worktrees.list()).not.toContainEqual({ directory, strategy: "discovered-copy" })
       expect(sources).toEqual([])
+      yield* input.db.insert(WorktreeTable).values({ project_id: input.projectID, directory }).run().pipe(Effect.orDie)
       yield* worktrees.refresh()
       expect(yield* worktrees.list()).toContainEqual({ directory, strategy: "discovered-copy" })
-      expect(sources).toEqual([input.sourceDirectory])
+      expect(sources).toEqual([input.sourceDirectory, directory])
       expect(yield* stored(input.projectID)).toContainEqual({ directory, strategy: "discovered-copy" })
       yield* Effect.promise(() => fs.rmdir(directory))
       expect(yield* worktrees.list()).toContainEqual({ directory, strategy: "discovered-copy" })
       yield* worktrees.refresh()
       expect(yield* worktrees.list()).not.toContainEqual({ directory, strategy: "discovered-copy" })
-      expect(sources).toEqual([input.sourceDirectory, input.sourceDirectory])
+      expect(sources).toEqual([input.sourceDirectory, directory, input.sourceDirectory])
     }),
   )
 
@@ -833,7 +973,7 @@ describe("Worktree", () => {
       const target = abs(path.join(input.root.path, "external"))
       yield* Effect.promise(() => $`git worktree add --detach ${target} HEAD`.cwd(input.root.path).quiet())
       yield* worktrees.refresh()
-      expect(yield* worktrees.list()).toContainEqual({ directory: target, strategy: "git" })
+      expect(yield* worktrees.list()).toContainEqual({ directory: target, strategy: undefined })
     }),
   )
 

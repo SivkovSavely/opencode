@@ -2,6 +2,7 @@ import { describe, expect } from "bun:test"
 import { $ } from "bun"
 import fs from "fs/promises"
 import path from "path"
+import { and, eq } from "drizzle-orm"
 import { Effect, Layer, Stream } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -10,6 +11,8 @@ import { Database } from "@opencode/core/database/database"
 import { Project } from "@opencode/core/project"
 import { ProjectSchema } from "@opencode/core/project/schema"
 import { ProjectTable } from "@opencode/core/project/sql"
+import { Worktree } from "@opencode/schema/worktree"
+import { WorktreeTable } from "@opencode/core/worktree/sql"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Hash } from "@opencode/util/hash"
 import { initGit } from "./fixture/git"
@@ -213,6 +216,39 @@ describe("Project archiving", () => {
       expect(updates).toEqual([archived!, restored!])
     }),
   )
+
+  for (const strategy of [undefined, "git"] as const)
+    it.live(`F015 sweep never promotes a surviving linked checkout (${strategy ?? "unowned"})`, () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped()
+        const main = path.join(tmp.path, "primary")
+        const linked = path.join(tmp.path, "linked")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(main)
+          await initRepo(main, { commit: true })
+          await $`git worktree add --detach ${linked} HEAD`.cwd(main).quiet()
+        })
+        const project = yield* Project.Service
+        const initial = yield* project.resolve(abs(main))
+        const resolved = yield* project.resolve(abs(linked))
+        expect(resolved.id).toBe(initial.id)
+        if (strategy) {
+          const db = (yield* Database.Service).db
+          yield* db
+            .update(WorktreeTable)
+            .set({ strategy: Worktree.StrategyID.make(strategy) })
+            .where(and(eq(WorktreeTable.project_id, resolved.id), eq(WorktreeTable.directory, resolved.directory)))
+            .run()
+        }
+        yield* idle()
+        yield* Effect.promise(() => fs.rm(main, { recursive: true }))
+        yield* project.sweep()
+        const info = (yield* project.list()).find((item) => item.id === initial.id)
+        expect(info?.canonical).toBe(initial.canonical)
+        expect(info?.time.archived).toBeUndefined()
+        expect(yield* Effect.promise(() => fs.stat(linked).then((item) => item.isDirectory()))).toBe(true)
+      }),
+    )
 
   it.live("moves the canonical directory to a surviving clone instead of archiving", () =>
     Effect.gen(function* () {

@@ -1,8 +1,9 @@
 import { Predicate } from "effect"
 import { base64Encode } from "@opencode/util/encode"
 import { Session } from "@opencode/schema/session"
-import { createMemo, createSignal, onCleanup, startTransition, untrack } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, startTransition, untrack } from "solid-js"
 import type { ComposerSession, NewSessionComposerAdapter } from "@/composer/adapter"
+import { serializePrompt } from "@/composer/prompt-parts"
 import { useComposerState } from "@/composer/persistence"
 import { createComposerControls, createComposerModelSelection } from "@/composer/selection"
 import { createComposerProjectControls } from "./project/controller"
@@ -11,7 +12,8 @@ import { useLocal } from "@/providers/models/selection"
 import { useData, useServer } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
 import { useTabs } from "@/shell/tabs/tabs"
-import { createWorktree } from "@/workspaces/create"
+import { createWorktree, WorktreeCleanupError } from "@/workspaces/create"
+import { useWorkspaceLocation } from "@/workspaces/location"
 import { showToast } from "@/shell/notifications/toast"
 import type { DraftMcpControls } from "./mcp"
 import {
@@ -27,11 +29,19 @@ import {
 // The phase each request runs in, which its timer ends.
 const PHASES = { "worktree.create": "worktree", "mcp.prepare": "mcp", "session.create": "session" } as const
 
+type PreparedSession = {
+  destination: string
+  api: ReturnType<typeof useServerSDK>["api"]
+  id?: Session.ID
+  directory?: string
+}
+
 // Lives in the draft's tab memory, so an attempt outlives the draft screen that the pending tab replaces.
 export function createNewSessionStartStore() {
   const [state, setState] = createSignal(createNewSessionStartState())
   // Only one attempt is active at a time, and one that has settled runs no further effects.
   let runner: { attempt: number; run: (effect: NewSessionStartEffect) => Promise<void> } | undefined
+  let prepared: PreparedSession | undefined
 
   const commit = (result: NewSessionStartTransition) => {
     setState(result.state)
@@ -55,14 +65,29 @@ export function createNewSessionStartStore() {
   return {
     view: createMemo(() => viewNewSessionStart(state())),
     dispatch,
+    preparation: {
+      forDestination(destination: string, api: PreparedSession["api"], owned: boolean): PreparedSession {
+        if (!owned) return { destination, api }
+        const record = prepared?.destination === destination && prepared.api === api ? prepared : { destination, api }
+        prepared = record
+        return record
+      },
+      invalidate(destination: string, api: PreparedSession["api"]) {
+        if (prepared && (prepared.destination !== destination || prepared.api !== api)) prepared = undefined
+      },
+      forget(record: PreparedSession) {
+        if (prepared === record) prepared = undefined
+      },
+    },
     // Opens the attempt's runner, which shows the pending tab, only when the machine accepts the start.
     start(
       event: Extract<NewSessionStartEvent, { type: "start" }>,
       open: (attempt: number) => (effect: NewSessionStartEffect) => Promise<void>,
     ) {
-      const result = transitionNewSessionStart(untrack(state), event)
+      const current = untrack(state)
+      const result = transitionNewSessionStart(current, event)
 
-      if (!isNewSessionStartActive(result.state)) return false
+      if (result.state === current || !isNewSessionStartActive(result.state)) return false
       runner = { attempt: result.state.attempt, run: open(result.state.attempt) }
       commit(result)
 
@@ -91,43 +116,77 @@ export function createNewSessionComposerAdapter(props: {
   const server = useServer()
   const serverSDK = useServerSDK()
   const tabs = useTabs()
+  const location = useWorkspaceLocation()
   const language = useLanguage()
   const model = createComposerModelSelection({ agent: () => local.agent.current() })
   const controls = createComposerControls({ model })
-  let prepared: { destination: string; id: Session.ID; directory: string } | undefined
+  const liveDraft = () => tabs.store.find((tab) => tab.type === "draft" && tab.draftID === props.draftID)
+  const ownsPlacement = () => {
+    const draft = liveDraft()
+    return draft?.type === "draft" && draft.server === server.key && draft.directory === location().ref.directory
+  }
+  const destination = (worktree = props.worktree(), branch = props.branch()) =>
+    JSON.stringify([serverSDK.scope, location().ref.directory, props.root(), worktree, branch])
 
-  const adapter: NewSessionComposerAdapter = {
-    kind: "new-session",
-    state,
-    ready: prompt.ready,
-    controls,
-    working: () => false,
-    submitted: props.submitted,
-    start(selection, submission, message, options) {
-      const projectDirectory = props.root()
-      const worktree = props.worktree()
-      const branch = props.branch()
-      const defer = options?.deferPromotion ?? false
-      const destination = () => JSON.stringify([props.root(), props.worktree(), props.branch()])
-      const requested = destination()
-      if (prepared?.destination !== requested || !defer) prepared = undefined
-      const existing = prepared
-      const directory = worktree === "main" ? projectDirectory : worktree
-      const sessionID = existing?.id ?? Session.ID.create()
+  createEffect(() => {
+    if (ownsPlacement()) props.start.preparation.invalidate(destination(), serverSDK.api)
+  })
+
+  const capture = (): NewSessionComposerAdapter["start"] => {
+    const api = serverSDK.api
+    const scope = serverSDK.scope
+    const currentLocation = location().ref
+    const projectDirectory = props.root()
+    const project = location().current?.project ?? data.location.info({ directory: projectDirectory })?.project
+    const worktree = props.worktree()
+    const branch = props.branch()
+    const mcp = props.mcp.capture()
+    const draftContent = () =>
+      JSON.stringify([serializePrompt(state.current()), state.context.items(), state.mode.current()])
+    const content = draftContent()
+    const draftSelection = () => JSON.stringify([local.agent.selected(), state.model.current()])
+    const selected = draftSelection()
+    const requested = destination(worktree, branch)
+    // Disposed route accessors retain their old values. The live tab must still name this placement.
+    const stillCurrent = () => ownsPlacement() && serverSDK.api === api && destination() === requested
+    const createdSession = (id: Session.ID, directory: string): ComposerSession => ({
+      id,
+      directory,
+      handoff: server.ctx.handoff.forSession(id),
+      api: api.session,
+      file: api.file,
+      data,
+      current: () => data.session.get(id),
+      admitted: (messageID) => data.session.input.has(id, messageID) || !!data.session.message.get(id, messageID),
+    })
+
+    return async (selection, submission, message, options) => {
+      const signal = options?.signal
+      if (signal?.aborted) return
+      // If metadata was still loading at send, resolve Main on the captured server and route, not the current screen.
+      const sourceProject =
+        project ??
+        (worktree === "main" ? (await api.location.get({ location: currentLocation }, { signal })).project : undefined)
+      if (signal?.aborted) return
+      // Late results update only this captured record, never the current cache for a different destination.
+      const owned = stillCurrent()
+      const existing = props.start.preparation.forDestination(requested, api, owned)
+      const defer = options?.deferPromotion || !owned
+      const directory =
+        existing.directory ?? (worktree === "main" ? (sourceProject?.canonical ?? projectDirectory) : worktree)
+      const sessionID = existing.id ?? Session.ID.create()
       const settled = Promise.withResolvers<Started>()
 
       const promote = (id: Session.ID, directory: string, copyDraft: boolean) =>
         startTransition(() => {
+          const edited = draftSelection() !== selected
           local.session.promote(directory, id, {
-            agent: selection.agent,
-            model: selection.model,
-            variant: selection.variant,
+            agent: edited ? (local.agent.current()?.name ?? selection.agent) : selection.agent,
+            model: edited ? (model.key() ?? selection.model) : selection.model,
+            variant: edited ? model.variant.current() : selection.variant,
             choices: model.remembered(),
           })
-          const target = prompt.capture(
-            { dir: base64Encode(directory), id },
-            { server: server.key, scope: serverSDK.scope },
-          )
+          const target = prompt.capture({ dir: base64Encode(directory), id }, { server: server.key, scope })
           if (copyDraft) {
             target.set(state.current(), state.cursor())
             target.mode.set(state.mode.current())
@@ -141,57 +200,54 @@ export function createNewSessionComposerAdapter(props: {
 
       const deferred = (id: Session.ID, directory: string): NonNullable<Started> => ({
         session: createdSession(id, directory),
-        cleanupReady: Promise.resolve(),
+        cleanupReady: Promise.resolve(!!options?.deferPromotion),
         async complete() {
-          if (
-            !tabs.store.some((tab) => tab.type === "draft" && tab.draftID === props.draftID) ||
-            requested !== destination()
-          )
-            return false
+          if (signal?.aborted || !stillCurrent()) return false
           const pending = tabs.prepareSession(
             props.draftID,
             { server: server.key, sessionId: id },
             {
               message,
               selection,
-              view: () => ({ status: "session.new.starting", directory, preparingMcp: false }),
+              view: () => ({ status: "session.new.starting", directory, preparingMcp: false, cancellable: false }),
             },
           )
           await pending.ready
           await promote(id, directory, true)
           await pending.complete(submission.target())
-          prepared = undefined
+          props.start.preparation.forget(existing)
           return true
         },
       })
-
-      if (existing) return Promise.resolve(deferred(existing.id, existing.directory))
 
       const accepted = props.start.start(
         {
           type: "start",
           sessionID,
           workspace:
-            worktree === "create" ? { type: "new", projectDirectory, branch } : { type: "existing", directory },
-          mcp: props.mcp.capture(),
-          toggling: worktree !== "create" && props.mcp.toggling(directory),
+            directory === "create" ? { type: "new", projectDirectory, branch } : { type: "existing", directory },
+          mcp,
+          toggling: directory !== "create" && props.mcp.toggling(directory),
         },
         (attempt) => {
+          const cancel = () => props.start.dispatch({ type: "cancel", attempt })
+          signal?.addEventListener("abort", cancel, { once: true })
           const pending = defer
             ? undefined
             : tabs.prepareSession(
                 props.draftID,
                 { server: server.key, sessionId: sessionID },
-                { message, selection, view: props.start.view },
+                { message, selection, view: props.start.view, cancel },
               )
 
-          // Aborted when the attempt ends: MCP preparation stops between steps and a late Session create is undone.
+          // A checkout already acknowledged and bootstrapped can be retried; an in-flight one cleans up on Stop.
           const ended = new AbortController()
           let timer: ReturnType<typeof setTimeout> | undefined
 
           const end = () => {
             clearTimeout(timer)
             ended.abort()
+            signal?.removeEventListener("abort", cancel)
           }
 
           return async (effect) => {
@@ -218,20 +274,29 @@ export function createNewSessionComposerAdapter(props: {
 
             await pending?.ready
 
-            // The worktree request is not aborted: cutting it off can stop the project's setup script midway. A
-            // worktree it creates after the attempt ended stays, and shows up in the worktree list.
             if (effect.type === "worktree.create") {
               if (ended.signal.aborted) return
               props.start.dispatch(
                 await createWorktree({
-                  api: serverSDK.api,
+                  api,
                   data,
                   directory: effect.projectDirectory,
-                  project: data.location.info({ directory: effect.projectDirectory })?.project,
+                  project: sourceProject,
                   branch: effect.branch,
+                  signal: ended.signal,
                 }).then(
-                  (directory) => ({ type: "worktree.created", attempt, directory }) as const,
-                  (error) => ({ type: "worktree.failed", attempt, message: errorMessage(language, error) }) as const,
+                  (directory) => {
+                    if (!directory) return { type: "cancel", attempt } as const
+                    existing.directory = directory
+                    return { type: "worktree.created", attempt, directory } as const
+                  },
+                  (error) => {
+                    const message = errorMessage(language, error)
+                    // This is the one late error the user must see: an owned checkout remains on disk.
+                    if (ended.signal.aborted && error instanceof WorktreeCleanupError)
+                      showToast({ title: language.t("prompt.toast.worktreeCreateFailed.title"), description: message })
+                    return { type: "worktree.failed", attempt, message } as const
+                  },
                 ),
               )
 
@@ -252,9 +317,12 @@ export function createNewSessionComposerAdapter(props: {
 
             if (effect.type === "session.create") {
               if (ended.signal.aborted) return
-              props.start.dispatch(
-                await data.session
-                  .create({
+              try {
+                // A selected checkout can disappear after discovery. Never let a failed check fall back to Main.
+                await api.file.list({ location: { directory: effect.directory }, path: "." })
+                if (ended.signal.aborted) return
+                if (!existing.id) {
+                  await data.session.create({
                     id: effect.sessionID,
                     agent: selection.agent,
                     model: {
@@ -263,32 +331,39 @@ export function createNewSessionComposerAdapter(props: {
                       variant: selection.variant,
                     },
                     location: { directory: effect.directory },
-                  })
-                  .request.then(
-                    () => {
-                      // The attempt ended first, so the prompt was never sent and the Session is still empty.
-                      if (ended.signal.aborted) void data.session.remove(effect.sessionID).catch(() => undefined)
+                  }).request
 
-                      return { type: "session.created", attempt, deferPromotion: defer } as const
-                    },
-                    (error) => ({ type: "session.failed", attempt, message: errorMessage(language, error) }) as const,
-                  ),
-              )
+                  // Only this attempt's fresh create is ours to undo. A prepared retry never enters this branch.
+                  if (ended.signal.aborted) {
+                    void data.session.remove(effect.sessionID).catch(() => undefined)
+
+                    return
+                  }
+
+                  existing.id = effect.sessionID
+                  existing.directory = effect.directory
+                }
+                props.start.dispatch({ type: "session.created", attempt, deferPromotion: defer })
+              } catch (error) {
+                props.start.dispatch({ type: "session.failed", attempt, message: errorMessage(language, error) })
+              }
 
               return
             }
 
             if (effect.type === "session.promote") {
               if (!pending) {
-                prepared = { destination: requested, id: effect.sessionID, directory: effect.directory }
                 settled.resolve(deferred(effect.sessionID, effect.directory))
 
                 return
               }
 
               settled.resolve({
-                cleanupReady: promote(effect.sessionID, effect.directory, false),
-                complete: () => pending.complete(submission.target()),
+                cleanupReady: promote(effect.sessionID, effect.directory, draftContent() !== content),
+                async complete() {
+                  await pending.complete(submission.target())
+                  props.start.preparation.forget(existing)
+                },
                 session: createdSession(effect.sessionID, effect.directory),
               })
 
@@ -310,9 +385,17 @@ export function createNewSessionComposerAdapter(props: {
               await data.project.sync().catch(() => undefined)
             }
 
+            if (effect.worktree && (pending || stillCurrent())) {
+              existing.destination = JSON.stringify([
+                scope,
+                currentLocation.directory,
+                projectDirectory,
+                effect.worktree.directory,
+                undefined,
+              ])
+              if (!pending) tabs.updateDraft(props.draftID, { worktree: effect.worktree.directory, branch: undefined })
+            }
             if (pending) await pending.rollback(effect.worktree?.directory)
-            if (!pending && effect.worktree && requested === destination())
-              tabs.updateDraft(props.draftID, { worktree: effect.worktree.directory, branch: undefined })
 
             if (effect.worktree) props.mcp.remember(effect.worktree.directory, effect.worktree.mcp)
             settled.resolve(undefined)
@@ -320,22 +403,22 @@ export function createNewSessionComposerAdapter(props: {
         },
       )
 
-      if (!accepted) return Promise.resolve(undefined)
+      if (!accepted) return
 
       return settled.promise
-    },
+    }
   }
 
-  const createdSession = (id: Session.ID, directory: string): ComposerSession => ({
-    id,
-    directory,
-    handoff: server.ctx.handoff.forSession(id),
-    api: serverSDK.api.session,
-    file: serverSDK.api.file,
-    data,
-    current: () => data.session.get(id),
-    admitted: (messageID) => data.session.input.has(id, messageID) || !!data.session.message.get(id, messageID),
-  })
+  const adapter: NewSessionComposerAdapter = {
+    kind: "new-session",
+    state,
+    ready: prompt.ready,
+    controls,
+    working: () => false,
+    submitted: props.submitted,
+    capture,
+    start: (...args) => capture()(...args),
+  }
 
   return {
     adapter,
@@ -346,6 +429,8 @@ export function createNewSessionComposerAdapter(props: {
 }
 
 function errorMessage(language: ReturnType<typeof useLanguage>, cause: unknown) {
+  if (cause instanceof WorktreeCleanupError)
+    return language.t("prompt.toast.worktreeCleanupFailed.description", { directory: cause.directory })
   if (Predicate.hasProperty(cause, "message") && Predicate.isString(cause.message)) return cause.message
 
   if (

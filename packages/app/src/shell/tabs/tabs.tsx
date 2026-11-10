@@ -57,6 +57,7 @@ export type DraftTab = typeof TabStorage.Draft.Type
 export type Tab = typeof TabStorage.Tab.Type
 
 export type PendingSession = {
+  cancel?: () => void
   draft: DraftTab
   message: SessionMessageUser
   selection: ComposerSelection

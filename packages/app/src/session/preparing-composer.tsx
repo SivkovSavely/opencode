@@ -19,7 +19,11 @@ export function PreparingComposer(props: { sessionID: string; pending: PendingSe
     onEditor: setElement,
     view: {
       draftOnly: true,
-      submit: { stopping: () => false, onSubmit() {}, onStop() {} },
+      submit: {
+        stopping: () => !!props.pending.cancel && !!props.pending.view().cancellable,
+        onSubmit() {},
+        onStop: () => props.pending.cancel?.(),
+      },
     },
   })
 

@@ -6,6 +6,7 @@ import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import path from "path"
 import { Money } from "@opencode/schema/money"
+import { Workspace } from "@opencode/schema/workspace"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -1863,6 +1864,39 @@ describe("SubagentTool", () => {
               message: `Session ${unrelated.id} is not a child of the current session`,
             },
           })
+          const moved = yield* sessions.create({
+            parentID: parent.id,
+            agent: Agent.ID.make("fallback"),
+            model: parentModel,
+          })
+          const foreign = yield* Effect.acquireRelease(
+            Effect.promise(() => tmpdir()),
+            (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+          )
+          const database = yield* Database.Service
+          yield* database.db
+            .update(SessionTable)
+            .set({ directory: AbsolutePath.make(foreign.path) })
+            .where(eq(SessionTable.id, moved.id))
+            .run()
+            .pipe(Effect.orDie)
+          expect(yield* call(moved.id, "call-moved-child")).toMatchObject({
+            status: "error",
+            error: { message: `Session ${moved.id} does not share the current parent's location` },
+          })
+          expect((yield* sessions.get(moved.id)).agent).toBe(Agent.ID.make("fallback"))
+          expect(yield* sessions.inbox(moved.id)).toEqual([])
+          yield* database.db
+            .update(SessionTable)
+            .set({ directory: parent.location.directory, workspace_id: Workspace.ID.make("wrk_foreign") })
+            .where(eq(SessionTable.id, moved.id))
+            .run()
+            .pipe(Effect.orDie)
+          expect(yield* call(moved.id, "call-foreign-workspace")).toMatchObject({
+            status: "error",
+            error: { message: `Session ${moved.id} does not share the current parent's location` },
+          })
+          expect(yield* sessions.inbox(moved.id)).toEqual([])
           expect(yield* call(switched.id, "call-switched-child")).toMatchObject({
             status: "completed",
             output: { status: "running" },

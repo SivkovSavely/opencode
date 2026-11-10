@@ -139,13 +139,15 @@ export type ComposerSubmissionHandle = {
 
 export type NewSessionComposerAdapter = ComposerAdapterBase & {
   kind: "new-session"
+  capture?: () => NewSessionComposerAdapter["start"]
   start: (
     selection: ComposerSelection,
     submission: ComposerSubmissionHandle,
     message: SessionMessageUser,
-    options?: { deferPromotion: boolean },
+    options?: { deferPromotion?: boolean; signal?: AbortSignal },
   ) => Promise<
-    { session: ComposerSession; cleanupReady: Promise<void>; complete?: () => Promise<void | boolean> } | undefined
+    | { session: ComposerSession; cleanupReady: Promise<void | boolean>; complete?: () => Promise<void | boolean> }
+    | undefined
   >
 }
 

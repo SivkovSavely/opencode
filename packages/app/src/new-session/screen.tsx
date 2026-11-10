@@ -33,11 +33,17 @@ export default function NewSessionPage(props: { draftId: string }) {
     },
   })
 
-  const start = tabs.state(tabs.draft(props.draftId), "new-session-start", createNewSessionStartStore)
+  const draft = tabs.draft(props.draftId)
+  const start = tabs.state(
+    draft,
+    JSON.stringify(["new-session-start", draft.server, draft.directory]),
+    createNewSessionStartStore,
+  )
 
   const mcp = createDraftMcpControls({
     draftID: props.draftId,
     worktree: workspace.selection.value,
+    root: workspace.project.root,
     preparing: () => start.view().preparingMcp,
   })
 
@@ -45,7 +51,7 @@ export default function NewSessionPage(props: { draftId: string }) {
     draftID: props.draftId,
     worktree: workspace.selection.value,
     root: workspace.project.root,
-    branch: workspace.bar.branch,
+    branch: () => draftTab()?.branch,
     submitted: workspace.selection.remember,
     mcp,
     start,

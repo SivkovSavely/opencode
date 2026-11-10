@@ -13,12 +13,12 @@ export function workspaceDirectories(project: WorkspaceProject) {
   return (project.sandboxes ?? []).filter((directory) => !sameDirectory(project.worktree, directory))
 }
 
-/** Every non-root directory a new session can run in, from the server inventory and the project's cached lists. */
-export function workspaceSelectionDirectories(project: WorkspaceProject, listed: readonly WorktreeDirectory[]) {
+/** The current inventory replaces cached aliases, including when it is empty. */
+export function workspaceSelectionDirectories(project: WorkspaceProject, listed?: readonly WorktreeDirectory[]) {
   return [
-    ...listed.map((item) => item.directory),
-    ...(project.worktrees ?? []).map((item) => item.directory),
-    ...(project.sandboxes ?? []),
+    ...(listed
+      ? listed.map((item) => item.directory)
+      : [...(project.worktrees ?? []).map((item) => item.directory), ...(project.sandboxes ?? [])]),
   ]
     .filter((directory) => !sameDirectory(project.worktree, directory))
     .filter((directory, index, items) => items.findIndex((item) => sameDirectory(item, directory)) === index)
