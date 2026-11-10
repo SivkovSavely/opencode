@@ -6,6 +6,8 @@ import { ModelRetry } from "@opencode/core/model-retry"
 import { toSessionError } from "@opencode/core/session/to-session-error"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
+import { Agent } from "@opencode/schema/agent"
+import { SessionSchema } from "@opencode/core/session/schema"
 import {
   AI,
   ai,
@@ -1046,6 +1048,41 @@ const apiCallError = (input: Partial<ConstructorParameters<typeof APICallError>[
     responseHeaders: { authorization: "Bearer secret-token" },
     ...input,
   })
+
+it.effect("retains SDK-vetoed 429 quota evidence through twelve native adapter calls and session decisions", () =>
+  Effect.gen(function* () {
+    const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_sdk_quota"))
+    const body = '{"error":{"type":"usage_limit_reached","message":"Quota exhausted","resets_in_seconds":1436}}'
+    for (let index = 0; index < 12; index++) {
+      const error = yield* streamFailure(
+        apiCallError({
+          statusCode: 429,
+          isRetryable: false,
+          responseBody: body,
+          responseHeaders: {
+            "X-Should-Retry": "false",
+            "X-Codex-Secondary-Used-Percent": "100",
+            "X-Codex-Secondary-Reset-After-Seconds": "604800",
+          },
+        }),
+      )
+      expect(error.reason.http?.status).toBe(429)
+      expect(error.reason.body).toBe(body)
+      expect(error.reason.http?.headers["x-codex-secondary-reset-after-seconds"]).toBe("604800")
+      expect(SessionRunnerRetry.isRetryable(error)).toBe(false)
+      expect(
+        yield* policy({
+          cause: error,
+          error: toSessionError(error),
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ providerID: Provider.ID.make("not-openai"), id: Model.ID.make("fixture") }),
+          hook: () => Effect.void,
+          retry: false,
+        }),
+      ).toEqual({ retry: true, attempt: index + 2, delay: 604_801_000 })
+    }
+  }),
+)
 
 it.effect("derives status and code when the AI SDK error message is empty", () =>
   Effect.gen(function* () {

@@ -1,10 +1,14 @@
 import { describe, expect } from "bun:test"
 import { eq, sql } from "drizzle-orm"
-import { Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Clock, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Queue, Schema, Stream } from "effect"
+import { HttpClient, HttpClientResponse } from "effect/http"
 import { TestClock } from "effect/testing"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
-import { AIError, InvalidRequestError, LanguageModel, LLMEvent } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, LanguageModel, LLMClient, LLMEvent } from "@opencode/ai/effect"
+import type { LLMClientService } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { OpenAI } from "@opencode/ai/providers"
+import { RequestExecutor } from "@opencode/ai/route"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -17,6 +21,7 @@ import { Instance } from "@opencode/core/instance/service"
 import { InstructionBuiltIns } from "@opencode/core/instructions/builtins"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { Instructions } from "@opencode/core/instructions/index"
+import { Job } from "@opencode/core/job"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -36,6 +41,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
+import { SessionStore } from "@opencode/core/session/store"
 import { EventTable } from "@opencode/core/event/sql"
 import { SessionRevert } from "@opencode/core/session/revert"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
@@ -66,6 +72,7 @@ class QueueBusFixture extends Context.Service<
     afterTransaction: Effect.Effect<void>
     beforeContext: Effect.Effect<void>
     beforeSelect: Effect.Effect<void>
+    nativeCompaction: boolean
   }
 >()("test/QueueBus") {}
 const queueBusLayer = Layer.sync(QueueBusFixture, () => ({
@@ -73,6 +80,7 @@ const queueBusLayer = Layer.sync(QueueBusFixture, () => ({
   afterTransaction: Effect.void,
   beforeContext: Effect.void,
   beforeSelect: Effect.void,
+  nativeCompaction: false,
 }))
 const queueBusNode = Node.makeGlobalNode({
   service: QueueBusFixture,
@@ -138,13 +146,83 @@ const fakeShellNode = Node.makeLocationNode({ service: Shell.Service, layer: fak
 const providerID = Provider.ID.make("queue-fixture")
 const ref = { providerID, id: Model.ID.make("captured"), variant: Model.VariantID.make("low") }
 const llm = TestLLM.testLayer({ fallback: TestLLM.text("complete", "answer") })
-const layer = () =>
+const nativeCompaction = OpenAI.configure({ apiKey: "fixture", baseURL: "https://compaction.fixture" }).responses(
+  "fixture",
+)
+class CompactionHTTP extends Context.Service<
+  CompactionHTTP,
+  {
+    readonly requests: string[]
+    readonly responses: Response[]
+    inputTokens: number
+    beforeRequest: Effect.Effect<void>
+  }
+>()("test/CompactionHTTP") {}
+const compactionHTTP = Layer.sync(CompactionHTTP, () => ({
+  requests: [],
+  responses: [],
+  inputTokens: 100,
+  beforeRequest: Effect.void,
+}))
+const compactionClient = LLMClient.layer.pipe(
+  Layer.provide(
+    RequestExecutor.layer.pipe(
+      Layer.provide(
+        Layer.effect(
+          HttpClient.HttpClient,
+          Effect.gen(function* () {
+            const fixture = yield* CompactionHTTP
+            return HttpClient.make((request) =>
+              Effect.gen(function* () {
+                fixture.requests.push(request.url)
+                yield* fixture.beforeRequest
+                return HttpClientResponse.fromWeb(
+                  request,
+                  fixture.responses.shift() ??
+                    (request.url.endsWith("/compact")
+                      ? Response.json({
+                          id: "compact_fixture",
+                          object: "response.compaction",
+                          output: [{ type: "compaction", id: "cmp_fixture", encrypted_content: "opaque" }],
+                          usage: { input_tokens: 20, output_tokens: 4, total_tokens: 24 },
+                        })
+                      : new Response(
+                          `data: ${JSON.stringify({
+                            id: "chat_fixture",
+                            choices: [
+                              {
+                                index: 0,
+                                delta: { role: "assistant", content: compactionSummary },
+                                finish_reason: "stop",
+                              },
+                            ],
+                            usage: {
+                              prompt_tokens: fixture.inputTokens,
+                              completion_tokens: 10,
+                              total_tokens: fixture.inputTokens + 10,
+                            },
+                          })}\n\ndata: [DONE]\n\n`,
+                          { headers: { "content-type": "text/event-stream" } },
+                        )),
+                )
+              }),
+            )
+          }),
+        ),
+      ),
+    ),
+  ),
+  Layer.provide(compactionHTTP),
+)
+const layer = (client: Layer.Layer<LLMClientService> = llm) =>
   AppNodeBuilder.build(
     LayerNode.group([
       Session.node,
       SessionQueueRuntime.node,
       SessionExecution.node,
       SessionInbox.node,
+      SessionStore.node,
+      Job.node,
       Database.node,
       Bus.node,
       Instance.node,
@@ -178,7 +256,7 @@ const layer = () =>
           ).pipe(Layer.provide(layer), Layer.provide(queueBusLayer)),
         ),
       ),
-      LayerNodePlatform.llmClient.replace(llm),
+      LayerNodePlatform.llmClient.replace(client),
       Config.node.replace(
         Config.testLayer([
           Schema.decodeUnknownSync(Document)({
@@ -246,19 +324,27 @@ const layer = () =>
                 resolve: (session) =>
                   Effect.succeed(
                     SessionRunnerModel.resolved(
-                      LanguageModel.make({
-                        id: session.model?.id ?? ref.id,
-                        provider: session.model?.providerID ?? providerID,
-                        route: OpenAIChat.route.with({
-                          temperature:
-                            session.model?.variant === "low" ? 0.1 : session.model?.variant === "high" ? 0.9 : 0.5,
-                        }),
-                      }),
+                      probe.nativeCompaction
+                        ? LanguageModel.update(nativeCompaction, {
+                            id: session.model?.id ?? ref.id,
+                            route: nativeCompaction.route.with({
+                              compact: { endpoint: nativeCompaction.route.compact.endpoint },
+                            }),
+                          })
+                        : LanguageModel.make({
+                            id: session.model?.id ?? ref.id,
+                            provider: session.model?.providerID ?? providerID,
+                            route: OpenAIChat.route.with({
+                              temperature:
+                                session.model?.variant === "low" ? 0.1 : session.model?.variant === "high" ? 0.9 : 0.5,
+                            }),
+                          }),
                       {
                         capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
                         cost: [],
                         limit: { context: 200_000, output: 1000 },
                         variant: session.model?.variant,
+                        ...(probe.nativeCompaction ? { compaction: { type: "native" as const } } : {}),
                       },
                     ),
                   ),
@@ -272,6 +358,19 @@ const layer = () =>
 const it = testEffect(layer().pipe(Layer.provideMerge(llm)))
 const compactionSummary =
   "## Objective\n- Preserve input.\n\n## Requirements\n- Synthetic fixture.\n\n## Decisions\n- Keep pending steers.\n\n## Work State\n\n### Completed\n- Prior history.\n\n### Active\n- Pending input.\n\n### Blocked\n- None.\n\n## Next Move\n- Execute input.\n\n## Relevant Files\n- None.\n\n## Important Context\n- Disposable fixture."
+const quotaResponse = () =>
+  Response.json(
+    { error: { type: "usage_limit_reached", message: "Quota exhausted", resets_in_seconds: 1436 } },
+    {
+      status: 429,
+      headers: {
+        "x-codex-secondary-used-percent": "100",
+        "x-codex-secondary-reset-after-seconds": "604800",
+        "retry-after": "604800",
+        "x-should-retry": "false",
+      },
+    },
+  )
 const setup = Effect.gen(function* () {
   const directory = yield* tmpdirScoped()
   const sessions = yield* Session.Service
@@ -359,6 +458,451 @@ it.effect("a captured queue-to-steer prompt keeps its native admission creation 
     ])
   }),
 )
+
+const compactionIt = testEffect(layer(compactionClient).pipe(Layer.provideMerge(compactionHTTP)))
+for (const reason of ["manual", "queued", "queued-stop", "queued-steer", "auto", "overflow", "native"] as const)
+  compactionIt.effect(`owned ${reason} compaction quota persists its deadline until drain or Stop`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const http = yield* CompactionHTTP
+      const execution = yield* SessionExecution.Service
+      const database = yield* Database.Service
+      const instances = yield* Instance.Service
+      const probe = yield* QueueBusFixture
+      const ownership = yield* SessionExecutionStore.make(database.db)
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.transform((editor) => editor.configure({ background: false })),
+      ).pipe(instances.provide(fixture.session))
+      http.inputTokens = reason === "auto" ? 180_000 : 100
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "History to retain", resume: false })
+      yield* execution.resume(fixture.session.id)
+      expect(http.requests).toHaveLength(1)
+      probe.nativeCompaction = reason === "native"
+      if (reason === "overflow")
+        http.responses.push(
+          Response.json(
+            { error: { code: "context_length_exceeded", message: "Context is too long" } },
+            { status: 400 },
+          ),
+        )
+      http.responses.push(quotaResponse())
+      const selected = yield* Deferred.make<void>()
+      const preparing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      if (reason === "queued-steer") {
+        let first = true
+        probe.beforeSelect = Effect.suspend(() => {
+          if (!first) return Effect.void
+          first = false
+          return Deferred.succeed(preparing, undefined).pipe(Effect.andThen(Deferred.await(release)))
+        })
+      }
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.gen(function* () {
+            expect(event.error.status).toBe(429)
+            expect(event.decision).toEqual({ retry: true, delay: 604_801_000 })
+            yield* Deferred.succeed(selected, undefined)
+          }),
+        )
+      }).pipe(instances.provide(fixture.session))
+      yield* execution.configureRuntime(true)
+      if (reason === "manual" || reason === "native") yield* fixture.sessions.compact({ sessionID: fixture.session.id })
+      if (reason === "queued" || reason === "queued-stop")
+        yield* fixture.queue.submit(
+          fixture.scope,
+          { id: "owned-quota-compact", payload: { kind: "compact", agent: Agent.ID.make("build"), model: ref } },
+          { wake: false },
+        )
+      if (reason === "queued-steer")
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "queued-prompt-before-compact",
+            payload: { kind: "prompt", text: "Queued prompt", agent: Agent.ID.make("build"), model: ref },
+          },
+          { wake: false },
+        )
+      if (reason === "auto" || reason === "overflow")
+        yield* fixture.sessions.prompt({
+          sessionID: fixture.session.id,
+          text: "Continue after compaction",
+          resume: false,
+        })
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      if (reason === "queued-steer") {
+        yield* Deferred.await(preparing)
+        // Seed the durable late steer without competing for the prompt's active preparation claim.
+        yield* SessionQueueStore.make(database.db).submit(fixture.scope, {
+          id: "compact-after-queued-prompt",
+          delivery: "steer",
+          payload: { kind: "compact", agent: Agent.ID.make("build"), model: ref },
+        })
+        yield* Deferred.succeed(release, undefined)
+      }
+      yield* Deferred.await(selected).pipe(
+        Effect.raceFirst(
+          Fiber.join(work).pipe(Effect.andThen(Effect.die("Compaction ended before selecting a quota retry"))),
+        ),
+      )
+      yield* TestClock.adjust(0)
+      const current = yield* ownership.read(fixture.session.id)
+      expect(current).toMatchObject({ state: "retry_wait", retry_at: 604_801_000, desired_active: true })
+      const requests = http.requests.length
+      if (reason === "native") expect(http.requests.at(-1)).toEndWith("/responses/compact")
+      if (reason === "queued-stop") {
+        expect(yield* execution.interrupt(fixture.session.id)).toBe(true)
+        yield* Fiber.await(work)
+        yield* execution.awaitIdle(fixture.session.id)
+        expect(yield* ownership.read(fixture.session.id)).toMatchObject({
+          state: "cancelled",
+          retry_at: null,
+          desired_active: false,
+        })
+        expect(
+          (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).filter(
+            (message) => message.type === "compaction",
+          ),
+        ).toMatchObject([{ reason: "manual", status: "failed", error: { type: "aborted" } }])
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+          blocked: true,
+          items: [{ id: "owned-quota-compact", state: "delivered", effect: "uncertain" }],
+        })
+        yield* TestClock.adjust(604_801_000)
+        expect(http.requests).toHaveLength(requests)
+        return
+      }
+      yield* execution.requestRuntime("restart")
+      yield* execution.awaitRuntimeStop
+      yield* Fiber.await(work)
+      expect(yield* Clock.currentTimeMillis).toBe(0)
+      expect(http.requests).toHaveLength(requests)
+      expect(yield* ownership.read(fixture.session.id)).toMatchObject({
+        id: current?.id,
+        owner: current?.owner,
+        fence: current?.fence,
+        state: "parked",
+        retry_at: 604_801_000,
+        desired_active: true,
+      })
+      expect(
+        (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).some(
+          (message) => message.type === "user" && message.text === "History to retain",
+        ),
+      ).toBe(true)
+    }),
+  )
+
+for (const boundary of ["expiry", "scheduling", "successor", "recovery-future", "recovery-expired"] as const)
+  compactionIt.effect(`owned compaction quota preserves exact wait semantics at ${boundary}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const http = yield* CompactionHTTP
+      const execution = yield* SessionExecution.Service
+      const database = yield* Database.Service
+      const instances = yield* Instance.Service
+      const ownership = yield* SessionExecutionStore.make(database.db)
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "History to retain", resume: false })
+      yield* execution.resume(fixture.session.id)
+      http.responses.push(quotaResponse())
+      const selected = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.gen(function* () {
+            expect(event.decision).toEqual({ retry: true, delay: 604_801_000 })
+            yield* Deferred.succeed(selected, undefined)
+            if (boundary === "scheduling") yield* Deferred.await(release)
+          }),
+        )
+      }).pipe(instances.provide(fixture.session))
+      yield* execution.configureRuntime(true)
+      yield* fixture.sessions.compact({ sessionID: fixture.session.id })
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      yield* Deferred.await(selected).pipe(
+        Effect.raceFirst(Fiber.join(work).pipe(Effect.andThen(Effect.die("Compaction ended before quota decision")))),
+      )
+      if (boundary === "scheduling") {
+        yield* execution.requestRuntime("restart")
+        yield* Deferred.succeed(release, undefined)
+      }
+      yield* TestClock.adjust(0)
+      const current = yield* ownership.read(fixture.session.id)
+      if (!current) return yield* Effect.die("Missing compaction execution")
+      expect(current.retry_at).toBe(604_801_000)
+      expect(http.requests).toHaveLength(2)
+      if (boundary === "successor") {
+        yield* database.db
+          .update(SessionExecutionTable)
+          .set({ owner: "successor", fence: current.fence + 1, retry_at: 604_805_321 })
+          .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+        yield* TestClock.adjust(604_801_000)
+        yield* Fiber.await(work)
+        expect(http.requests).toHaveLength(2)
+        expect(yield* ownership.read(fixture.session.id)).toEqual({
+          ...current,
+          owner: "successor",
+          fence: current.fence + 1,
+          retry_at: 604_805_321,
+        })
+        return
+      }
+      http.beforeRequest = Effect.gen(function* () {
+        expect(yield* ownership.read(fixture.session.id)).toMatchObject({ state: "active", retry_at: null })
+      })
+      if (boundary === "expiry") {
+        yield* TestClock.adjust(604_800_999)
+        expect(http.requests).toHaveLength(2)
+        yield* TestClock.adjust(1)
+        yield* Fiber.join(work)
+        expect(yield* ownership.read(fixture.session.id)).toMatchObject({
+          id: current.id,
+          owner: current.owner,
+          fence: current.fence,
+          state: "completed",
+          retry_at: null,
+        })
+        expect(http.requests).toHaveLength(3)
+        return
+      }
+      if (boundary !== "scheduling") yield* execution.requestRuntime("restart")
+      yield* execution.awaitRuntimeStop
+      yield* Fiber.await(work)
+      expect(yield* Clock.currentTimeMillis).toBe(0)
+      expect(yield* ownership.read(fixture.session.id)).toMatchObject({
+        id: current.id,
+        owner: current.owner,
+        fence: current.fence,
+        state: "parked",
+        retry_at: 604_801_000,
+      })
+      if (boundary === "scheduling") return
+      yield* TestClock.adjust(boundary === "recovery-future" ? 604_800_000 : 604_801_001)
+      const replacement = Context.get(yield* Layer.build(Layer.fresh(SessionExecution.layer)), SessionExecution.Service)
+      const recovered = yield* replacement.recover(fixture.session.id).pipe(Effect.forkChild)
+      yield* replacement.awaitPrepared(fixture.session.id)
+      if (boundary === "recovery-future") {
+        yield* TestClock.adjust(999)
+        expect(http.requests).toHaveLength(2)
+        expect((yield* ownership.read(fixture.session.id))?.retry_at).toBe(604_801_000)
+        yield* TestClock.adjust(1)
+      }
+      yield* Fiber.join(recovered)
+      expect(http.requests.length).toBeGreaterThan(2)
+      expect(yield* ownership.read(fixture.session.id)).toMatchObject({
+        state: "completed",
+        retry_at: null,
+        crash_attempts: 0,
+        preparation_attempts: 0,
+      })
+    }),
+  )
+
+for (const background of [false, true])
+  compactionIt.effect(
+    `unowned compaction keeps ten bounded waits without an expired permit (background=${background})`,
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const http = yield* CompactionHTTP
+        const execution = yield* SessionExecution.Service
+        const database = yield* Database.Service
+        const instances = yield* Instance.Service
+        const ownership = yield* SessionExecutionStore.make(database.db)
+        yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "History to retain", resume: false })
+        yield* execution.resume(fixture.session.id)
+        const prepared = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const retries = yield* Queue.make<number>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* Effect.gen(function* () {
+          const hooks = yield* PluginHooks.Service
+          const compaction = yield* SessionCompaction.Service
+          yield* compaction.transform((editor) => editor.configure({ keep: 0, background }))
+          yield* hooks.register("session", "model.request", (event) =>
+            event.kind === "compaction"
+              ? Deferred.succeed(prepared, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.asVoid)
+              : Effect.void,
+          )
+          yield* hooks.register("session", "retry", (event) =>
+            Effect.gen(function* () {
+              expect(event.error.status).toBe(429)
+              event.decision = { retry: true, delay: 604_801_000 }
+              yield* Queue.offer(retries, event.attempt)
+            }),
+          )
+        }).pipe(instances.provide(fixture.session))
+        const foreground = background
+          ? Effect.gen(function* () {
+              http.inputTokens = 150_000
+              yield* fixture.sessions.prompt({
+                sessionID: fixture.session.id,
+                text: "Approach the compaction threshold",
+                resume: false,
+              })
+              yield* execution.resume(fixture.session.id)
+            })
+          : Effect.gen(function* () {
+              const contexts = yield* SessionContext.Service
+              const compaction = yield* SessionCompaction.Service
+              const selected = yield* contexts.select(fixture.session.id)
+              return yield* compaction.compact({ reason: "overflow", context: yield* contexts.load(selected) })
+            }).pipe(instances.provide(fixture.session))
+        const work = yield* foreground.pipe(Effect.forkChild)
+        yield* Deferred.await(prepared)
+        if (background) yield* Fiber.join(work)
+        const completed = yield* ownership.read(fixture.session.id)
+        expect(completed).toMatchObject({ state: "completed", retry_at: null })
+        expect(yield* execution.runtimeStatus).toMatchObject({ active: 0 })
+        const before = http.requests.length
+        http.responses.push(...Array.from({ length: 11 }, quotaResponse))
+        yield* Deferred.succeed(release, undefined)
+        for (let attempt = 2; attempt <= 11; attempt++) {
+          expect(yield* Queue.take(retries)).toBe(attempt)
+          yield* TestClock.adjust(899_999)
+          expect(http.requests).toHaveLength(before + attempt - 1)
+          expect(yield* ownership.read(fixture.session.id)).toEqual(completed)
+          yield* TestClock.adjust(1)
+        }
+        if (!background) expect(yield* Fiber.join(work)).toMatchObject({ status: "failed", error: { status: 429 } })
+        yield* TestClock.adjust(900_000)
+        expect(http.requests).toHaveLength(before + 11)
+        expect(yield* ownership.read(fixture.session.id)).toEqual(completed)
+        expect(yield* execution.runtimeStatus).toMatchObject({ phase: "running", active: 0 })
+      }),
+  )
+
+for (const boundary of ["waiting", "scheduling", "preparation", "cancelled", "successor"] as const)
+  it.effect(`quota retry retains its deadline and cannot dispatch after ${boundary}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const execution = yield* SessionExecution.Service
+      const database = yield* Database.Service
+      const client = yield* TestLLM.Test
+      const instances = yield* Instance.Service
+      const bus = yield* Bus.Service
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const published = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      const deadline = 604_801_000
+      const ownership = yield* SessionExecutionStore.make(database.db)
+      yield* bus.subscribe(SessionEvent.RetryScheduled).pipe(
+        Stream.filter((event) => event.data.sessionID === fixture.session.id),
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            expect(event.data).toMatchObject({ attempt: 2, at: deadline, error: { status: 429 } })
+            expect(yield* ownership.read(fixture.session.id)).toMatchObject({
+              state: "retry_wait",
+              desired_active: true,
+              retry_at: event.data.at,
+            })
+            yield* Deferred.succeed(published, undefined)
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        if (boundary === "scheduling")
+          yield* hooks.register("session", "retry", () =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          )
+        if (boundary === "preparation") {
+          let preparations = 0
+          yield* hooks.register("session", "model.request", () =>
+            Effect.gen(function* () {
+              preparations++
+              if (preparations !== 2) return
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+            }),
+          )
+        }
+      }).pipe(instances.provide(fixture.session))
+      yield* client.push(
+        Stream.fail(
+          RequestExecutor.httpFailure({
+            message: "Quota exhausted",
+            url: "https://provider.test/chat",
+            status: 429,
+            responseBody: '{"error":{"type":"usage_limit_reached","resets_in_seconds":1436}}',
+            responseHeaders: {
+              "x-should-retry": "false",
+              "x-codex-secondary-used-percent": "100",
+              "x-codex-secondary-reset-after-seconds": "604800",
+            },
+          }),
+        ),
+      )
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Wait through quota", resume: false })
+      yield* fixture.queue.submit(
+        fixture.scope,
+        {
+          id: "quota-backlog",
+          payload: { kind: "shell", agent: Agent.ID.make("build"), model: ref, command: "never-spawn" },
+        },
+        { wake: false },
+      )
+      yield* execution.configureRuntime(true)
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      if (boundary === "scheduling") {
+        yield* Deferred.await(entered)
+        yield* execution.requestRuntime("restart")
+        yield* Deferred.succeed(release, undefined)
+      }
+      yield* Deferred.await(published).pipe(
+        Effect.raceFirst(Fiber.join(work).pipe(Effect.andThen(Effect.die("Execution ended before retry publication")))),
+      )
+      const active = yield* ownership.read(fixture.session.id)
+      if (!active) return yield* Effect.die("Missing quota execution")
+      if (boundary === "preparation") {
+        yield* TestClock.adjust(deadline)
+        yield* Deferred.await(entered)
+        yield* execution.requestRuntime("restart")
+        yield* Deferred.succeed(release, undefined)
+      }
+      if (boundary === "waiting") {
+        yield* TestClock.adjust(60_000)
+        expect(yield* client.requests()).toHaveLength(1)
+        yield* execution.requestRuntime("restart")
+      }
+      if (boundary === "cancelled") {
+        expect(yield* execution.interrupt(fixture.session.id)).toBe(true)
+        yield* execution.awaitIdle(fixture.session.id)
+      }
+      if (boundary === "successor")
+        yield* database.db
+          .update(SessionExecutionTable)
+          .set({ owner: "successor-owner", fence: active.fence + 1, retry_at: deadline + 4321 })
+          .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+      if (boundary === "cancelled" || boundary === "successor") yield* TestClock.adjust(deadline)
+      yield* Fiber.await(work)
+      yield* execution.awaitIdle(fixture.session.id)
+      if (boundary !== "cancelled" && boundary !== "successor") yield* execution.awaitRuntimeStop
+      expect(yield* client.requests()).toHaveLength(1)
+      expect((yield* ShellFixture).commands).toEqual([])
+      expect((yield* fixture.queue.snapshot(fixture.scope)).items).toMatchObject([
+        { id: "quota-backlog", state: "pending" },
+      ])
+      expect(yield* ownership.read(fixture.session.id)).toMatchObject(
+        boundary === "successor"
+          ? { ...active, owner: "successor-owner", fence: active.fence + 1, retry_at: deadline + 4321 }
+          : {
+              id: active.id,
+              owner: active.owner,
+              fence: active.fence,
+              state: boundary === "cancelled" ? "cancelled" : "parked",
+              desired_active: boundary !== "cancelled",
+              retry_at: boundary === "cancelled" || boundary === "preparation" ? null : deadline,
+            },
+      )
+    }),
+  )
 
 it.effect("runtime drain remains incomplete when protected queue deferral cannot persist", () =>
   Effect.gen(function* () {

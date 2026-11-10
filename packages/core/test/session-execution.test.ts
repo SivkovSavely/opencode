@@ -3301,6 +3301,86 @@ it.effect("retained retry deadlines wait only their remainder outside both recov
   }),
 )
 
+it.effect("expired quota deadline dispatches immediately without a restarted relative wait", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const id = Session.ID.make("ses_expired_quota_deadline")
+    yield* seedSessions(database, [id], { time_suspended: 1 })
+    yield* database.db.update(SessionExecutionTable).set({ retry_at: 604_801_000 })
+    yield* TestClock.adjust(604_801_001)
+    const scope = yield* Scope.make()
+    yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+    let dispatches = 0
+    const context = yield* buildExecution(scope, () =>
+      Effect.sync(() => {
+        dispatches++
+      }),
+    )
+    const recovery = yield* Context.get(context, SessionExecution.Service).recover(id).pipe(Effect.forkChild)
+    yield* Fiber.join(recovery)
+    expect(dispatches).toBe(1)
+    expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({
+      state: "completed",
+      retry_at: null,
+      crash_attempts: 0,
+      preparation_attempts: 0,
+    })
+  }),
+)
+
+it.effect("second drain preserves a recovered quota deadline and the third runtime waits only its remainder", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const id = Session.ID.make("ses_twice_parked_quota")
+    yield* seedSessions(database, [id], { time_suspended: 1 })
+    yield* database.db.update(SessionExecutionTable).set({ retry_at: 604_801_000 })
+    yield* TestClock.adjust(604_800_000)
+    const scope = yield* Scope.make()
+    yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+    let dispatches = 0
+    const context = yield* buildExecution(scope, () =>
+      Effect.sync(() => {
+        dispatches++
+      }),
+    )
+    const execution = Context.get(context, SessionExecution.Service)
+    yield* execution.configureRuntime(true)
+    const recovery = yield* execution.recover(id).pipe(Effect.forkChild)
+    yield* execution.awaitPrepared(id)
+    yield* TestClock.adjust(400)
+    yield* execution.requestRuntime("restart")
+    yield* execution.awaitRuntimeStop
+    yield* Fiber.await(recovery)
+    const ownership = yield* SessionExecutionStore.make(database.db)
+    const parked = yield* ownership.read(id)
+    expect(parked).toMatchObject({ state: "parked", retry_at: 604_801_000, desired_active: true })
+    expect(dispatches).toBe(0)
+    yield* Scope.close(scope, Exit.void)
+    const replacementScope = yield* Scope.make()
+    yield* Effect.addFinalizer(() => Scope.close(replacementScope, Exit.void))
+    const replacement = yield* buildExecution(replacementScope, () =>
+      Effect.sync(() => {
+        dispatches++
+      }),
+    )
+    const next = Context.get(replacement, SessionExecution.Service)
+    const resumed = yield* next.recover(id).pipe(Effect.forkChild)
+    yield* next.awaitPrepared(id)
+    yield* TestClock.adjust(599)
+    expect(dispatches).toBe(0)
+    expect(yield* ownership.read(id)).toMatchObject({ retry_at: 604_801_000 })
+    yield* TestClock.adjust(1)
+    yield* Fiber.join(resumed)
+    expect(dispatches).toBe(1)
+    expect(yield* ownership.read(id)).toMatchObject({
+      state: "completed",
+      retry_at: null,
+      crash_attempts: 0,
+      preparation_attempts: 0,
+    })
+  }),
+)
+
 it.effect("Stop during recovery repair invalidates intent and joins repair cleanup before idle", () =>
   Effect.gen(function* () {
     const sessionID = Session.ID.make("ses_repair_stop")

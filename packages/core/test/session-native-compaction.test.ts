@@ -81,7 +81,7 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
             Deferred.doneUnsafe(blocked, Effect.void)
             return hanging.promise
           }
-          // Persistent failures opt out of retries so the schedule's backoff stays out of these tests.
+          // A session hook below vetoes persistent failures; SDK vetoes alone do not stop genuine 429s.
           if (state.failure || state.flaky) {
             const retry = state.flaky
             state.flaky = false
@@ -176,6 +176,11 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
   )
   yield* hooks.register("session", "http.request", (event) =>
     Effect.sync(() => event.request.headers.set("x-http-hook", event.kind)),
+  )
+  yield* hooks.register("session", "retry", (event) =>
+    Effect.sync(() => {
+      if (state.failure) event.decision = { retry: false }
+    }),
   )
   const prompt = Effect.fnUntraced(function* (text: string, synthetic = false) {
     const id = SessionMessage.ID.create()

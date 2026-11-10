@@ -400,7 +400,6 @@ describe("ChatGPTPlugin", () => {
       })
       yield* addPlugin()
       const hooks = yield* PluginHooks.Service
-      const decide = yield* SessionRunnerRetry.policy(Session.ID.make("ses_sharing_errors"))
       const cases = [
         ["subscription_sharing_user_not_eligible", false],
         ["subscription_sharing_unsupported_capability", false],
@@ -414,6 +413,7 @@ describe("ChatGPTPlugin", () => {
       for (const [code, retry] of cases) {
         // The AI package classifies `*_unavailable` codes as provider failures and leaves the rest unknown.
         const Reason = code.endsWith("_unavailable") ? ProviderInternalError : UnknownProviderError
+        const decide = yield* SessionRunnerRetry.policy(Session.ID.make("ses_sharing_errors"))
         const cause = new AIError({
           reason: new Reason({
             message: "Request failed",
