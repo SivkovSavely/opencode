@@ -37,6 +37,7 @@ const memoryCredentials = (initial: Credential.Info[]) => {
   const rows = new Map(initial.map((row) => [row.id, row]))
   const unused = () => Effect.die("unused credential method")
   const service = Credential.Service.of({
+    onRemove: unused,
     lock: unused,
     all: unused,
     create: unused,
@@ -118,6 +119,24 @@ const authorize = (redirect_uri?: string) =>
   )
 
 describe("MCP OAuth", () => {
+  test.each([undefined, "http://127.0.0.1/old"])(
+    "refuses canonical credentials without the exact configured URL: %s",
+    async (serverUrl) => {
+      const row = credential({
+        access: "synthetic-old",
+        refresh: "synthetic-refresh",
+        url: authServer.url.href,
+        expires: 0,
+      })
+      const store = memoryCredentials([
+        new Credential.Info({ ...row, value: { ...row.value, metadata: serverUrl ? { serverUrl } : {} } }),
+      ])
+      const provider = await connectProvider(remote(authServer.url.href), store)
+      expect(await provider.tokens()).toBeUndefined()
+      expect(store.rows.size).toBe(1)
+    },
+  )
+
   test("completes interactive authorization through the loopback callback", async () => {
     const tokenRequests: URLSearchParams[] = []
     const server = Bun.serve({
@@ -167,7 +186,12 @@ describe("MCP OAuth", () => {
       async fetch(request) {
         if (request.method !== "POST" || new URL(request.url).pathname !== "/token")
           return new Response(null, { status: 404 })
-        return Response.json({ access_token: "access", token_type: "Bearer", refresh_token: "refresh", expires_in: 3600 })
+        return Response.json({
+          access_token: "access",
+          token_type: "Bearer",
+          refresh_token: "refresh",
+          expires_in: 3600,
+        })
       },
     })
 
@@ -198,10 +222,7 @@ describe("MCP OAuth", () => {
       fetch(request) {
         if (request.method !== "POST" || new URL(request.url).pathname !== "/token")
           return new Response(null, { status: 404 })
-        return Response.json(
-          { error: "invalid_client", error_description: "bad_client_secret" },
-          { status: 400 },
-        )
+        return Response.json({ error: "invalid_client", error_description: "bad_client_secret" }, { status: 400 })
       },
     })
 
@@ -666,7 +687,10 @@ describe("MCP OAuth", () => {
       const previous = credential({ access: "a", refresh: "r", url: server.url.href })
       const client = { client_id: "registered", issuer: server.url.origin }
       const store = memoryCredentials([
-        new Credential.Info({ ...previous, value: { ...previous.value, metadata: { client } } }),
+        new Credential.Info({
+          ...previous,
+          value: { ...previous.value, metadata: { ...previous.value.metadata, client } },
+        }),
       ])
       const { url } = await Effect.runPromise(Effect.scoped(start(server, undefined, store))).finally(() =>
         server.stop(true),

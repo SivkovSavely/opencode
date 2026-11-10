@@ -902,6 +902,7 @@ describe("Config", () => {
             layer: Layer.succeed(
               Credential.Service,
               Credential.Service.of({
+                onRemove: () => Effect.die("unused Credential.onRemove"),
                 lock: () => Effect.die("unused Credential.lock"),
                 all: () => Effect.die("unused Credential.all"),
                 list: () =>
@@ -1152,6 +1153,7 @@ describe("Config", () => {
             layer: Layer.succeed(
               Credential.Service,
               Credential.Service.of({
+                onRemove: () => Effect.die("unused Credential.onRemove"),
                 lock: () => Effect.die("unused Credential.lock"),
                 all: () => Effect.die("unused Credential.all"),
                 list: () =>

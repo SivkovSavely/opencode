@@ -72,6 +72,7 @@ export const registerIntegrationPolicy = Effect.fn(function* (input: {
     Effect.provideService(
       Credential.Service,
       Credential.Service.of({
+        onRemove: () => Effect.die("unused Credential.onRemove"),
         all: () => Effect.succeed([]),
         list: () => Effect.succeed([]),
         get: () => Effect.succeed(undefined),

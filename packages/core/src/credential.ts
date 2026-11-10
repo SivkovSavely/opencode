@@ -1,7 +1,7 @@
 export * as Credential from "./credential.js"
 
 import { asc, desc, eq } from "drizzle-orm"
-import { Cause, Context, Effect, Fiber, Layer, Schema } from "effect"
+import { Cause, Context, Effect, Fiber, Layer, References, Schema, Scope } from "effect"
 import { Credential } from "@opencode/schema/credential"
 import { CredentialLegacy } from "@opencode/schema/credential-legacy"
 import { Integration } from "@opencode/schema/integration"
@@ -58,6 +58,8 @@ export interface Interface {
     readonly value: Value
     readonly label?: string
     readonly activate?: boolean
+    /** Runtime ownership, checked inside the transaction before any mutation and before commit. */
+    readonly valid?: () => boolean
   }) => Effect.Effect<Info>
   /** Selects a stored credential for its integration. */
   readonly activate: (id: ID) => Effect.Effect<void>
@@ -65,6 +67,8 @@ export interface Interface {
   readonly update: (id: ID, updates: Partial<Pick<Info, "label" | "value">>) => Effect.Effect<void>
   /** Removes a stored credential. */
   readonly remove: (id: ID) => Effect.Effect<void>
+  /** Scoped runtime owners can revoke work before removal waits for the database. */
+  readonly onRemove: (listener: (id: ID) => Effect.Effect<void>) => Effect.Effect<void, never, Scope.Scope>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Credential") {}
@@ -77,6 +81,7 @@ const layer = Layer.effect(
     const flock = yield* EffectFlock.Service
     const scope = yield* Effect.scope
     const pending = new Map<ID, Fiber.Fiber<OAuth | undefined, unknown>>()
+    const removals = new Set<(id: ID) => Effect.Effect<void>>()
     // Rows written before v2.1 may carry the old key credential shape.
     const decode = Schema.decodeUnknownSync(CredentialLegacy.Value)
     const stored = (row: typeof CredentialTable.$inferSelect) => {
@@ -95,6 +100,16 @@ const layer = Layer.effect(
       })
 
     return Service.of({
+      onRemove: (listener) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            removals.add(listener)
+          }),
+          () =>
+            Effect.sync(() => {
+              removals.delete(listener)
+            }),
+        ).pipe(Effect.asVoid),
       lock: Effect.fn("Credential.lock")((id, operation) =>
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
@@ -143,6 +158,7 @@ const layer = Layer.effect(
         const activated = yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
+              if (input.valid && !input.valid()) return yield* Effect.die(new Error("Credential owner was revoked"))
               const current = yield* tx
                 .select({ id: CredentialTable.id, active: CredentialTable.active })
                 .from(CredentialTable)
@@ -169,10 +185,14 @@ const layer = Layer.effect(
                   active: activate,
                 })
                 .run()
+              if (input.valid && !input.valid()) return yield* Effect.die(new Error("Credential owner was revoked"))
               return activate
             }),
           )
           .pipe(
+            // SQLite statements are synchronous once acquired. Do not scheduler-yield between the
+            // final ownership check and COMMIT; waiting for the transaction remains asynchronous.
+            Effect.provideService(References.PreventSchedulerYield, true),
             Effect.onError((cause) =>
               Effect.logError("credential create failed", {
                 credentialID: credential.id,
@@ -284,6 +304,7 @@ const layer = Layer.effect(
           yield* bus.publish(Event.Updated, {}, { global: true })
       }),
       remove: Effect.fn("Credential.remove")(function* (id) {
+        yield* Effect.forEach(Array.from(removals), (listener) => listener(id), { discard: true })
         const removed = yield* db
           .transaction((tx) =>
             Effect.gen(function* () {

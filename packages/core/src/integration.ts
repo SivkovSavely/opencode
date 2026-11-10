@@ -61,6 +61,9 @@ export type OAuthAuthorization = {
   readonly url: string
   readonly instructions: string
   readonly expiresAt?: number
+  /** Optional registration ownership; ordinary Integration accounts remain independent. */
+  readonly valid?: () => boolean
+  readonly revoke?: () => void
 } & (
   | {
       readonly mode: "auto"
@@ -78,6 +81,8 @@ export interface OAuthImplementation {
   readonly authorize: (answer: Form.Answer) => Effect.Effect<OAuthAuthorization, unknown, Scope.Scope>
   readonly refresh?: (credential: Credential.OAuth) => Effect.Effect<Credential.OAuth, unknown>
   readonly label?: (credential: Credential.OAuth) => string | undefined
+  /** Invalidates this registration's pending authorization before explicit credential removal. */
+  readonly revoke?: Effect.Effect<void>
 }
 
 export interface KeyImplementation {
@@ -477,6 +482,7 @@ const layer = Layer.effect(
             integrationID: attempt.integrationID,
             label: attempt.label ?? implementation?.label?.(exit.value),
             value: exit.value,
+            valid: attempt.authorization.valid,
           })
         }).pipe(Effect.asVoid, Effect.exit)
         const settledAt = yield* Clock.currentTimeMillis
@@ -494,7 +500,7 @@ const layer = Layer.effect(
               time: attempt.time,
               removeAt: settledAt + terminalRetention,
             }
-        // Persisting attempts cannot be cancelled, expired, or claimed again.
+        // The transaction guard decides whether revocation preceded the canonical commit.
         yield* SynchronizedRef.update(attempts, (current) => new Map(current).set(attemptID, terminal))
         yield* persistence
       }).pipe(Effect.ensuring(close(attempt.scope)))
@@ -552,6 +558,17 @@ const layer = Layer.effect(
         const next = new Map(current)
         const closed: { attemptID: AttemptID; integrationID: ID; scope: Scope.Closeable }[] = []
         for (const [id, attempt] of current) {
+          if (
+            attempt.status === "pending" &&
+            attempt.persisting &&
+            attempt.time.expires <= now &&
+            attempt.authorization.revoke
+          ) {
+            attempt.authorization.revoke()
+            next.set(id, { ...attempt, authorization: { ...attempt.authorization, revoke: undefined } })
+            closed.push({ attemptID: id, integrationID: attempt.integrationID, scope: attempt.scope })
+            continue
+          }
           if (attempt.status === "pending" && !attempt.persisting && attempt.time.expires <= now) {
             closed.push({ attemptID: id, integrationID: attempt.integrationID, scope: attempt.scope })
             next.set(id, {
@@ -604,57 +621,68 @@ const layer = Layer.effect(
     yield* scrub().pipe(Effect.repeat(Schedule.spaced(scrubInterval)), Effect.forkIn(scope))
     yield* scrubCommands().pipe(Effect.repeat(Schedule.spaced(scrubInterval)), Effect.forkIn(scope))
 
-    const connectOAuth = Effect.fn("Integration.oauth.connect")(function* (input: {
-      readonly integrationID: ID
-      readonly methodID: MethodID
-      readonly answer?: Form.Answer
-      readonly label?: string
-    }) {
-      const method = state.get().integrations.get(input.integrationID)?.implementations.get(input.methodID)
-      if (!method) {
-        return yield* Effect.die(new Error(`OAuth method not found: ${input.integrationID}/${input.methodID}`))
-      }
-      const answer = input.answer ?? {}
-      if (method.method.form) {
-        const invalid = Form.validateFields(method.method.form) ?? Form.validateAnswer(method.method.form, answer)
-        if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
-      }
-      const attemptScope = yield* Scope.fork(scope)
-      const authorization = yield* authorize(method.authorize(answer)).pipe(
-        Scope.provide(attemptScope),
-        Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(attemptScope, exit) : Effect.void)),
-      )
-      const id = AttemptID.create()
-      const created = yield* Clock.currentTimeMillis
-      const time = { created, expires: authorization.expiresAt ?? created + attemptLifetime }
-      yield* SynchronizedRef.update(attempts, (current) =>
-        new Map(current).set(id, {
-          status: "pending",
-          completing: authorization.mode === "auto",
-          persisting: false,
-          authorization,
-          integrationID: input.integrationID,
-          methodID: input.methodID,
-          label: input.label,
-          scope: attemptScope,
-          time,
-        }),
-      )
-      if (authorization.mode === "auto") {
-        yield* authorization.callback.pipe(
-          Effect.exit,
-          Effect.flatMap((exit) => settle(id, exit)),
-          Effect.forkIn(attemptScope, { startImmediately: true }),
-        )
-      }
-      return new Attempt({
-        attemptID: id,
-        url: authorization.url,
-        instructions: authorization.instructions,
-        mode: authorization.mode,
-        time,
-      })
-    })
+    const connectOAuth = Effect.fn("Integration.oauth.connect")(
+      (input: {
+        readonly integrationID: ID
+        readonly methodID: MethodID
+        readonly answer?: Form.Answer
+        readonly label?: string
+      }) =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const method = state.get().integrations.get(input.integrationID)?.implementations.get(input.methodID)
+            if (!method) {
+              return yield* Effect.die(new Error(`OAuth method not found: ${input.integrationID}/${input.methodID}`))
+            }
+            const answer = input.answer ?? {}
+            if (method.method.form) {
+              const invalid = Form.validateFields(method.method.form) ?? Form.validateAnswer(method.method.form, answer)
+              if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
+            }
+            const attemptScope = yield* Scope.fork(scope)
+            const authorization = yield* restore(
+              authorize(method.authorize(answer)).pipe(
+                Effect.timeout(Duration.millis(attemptLifetime)),
+                Effect.mapError((cause) =>
+                  cause instanceof AuthorizationError ? cause : new AuthorizationError({ cause }),
+                ),
+                Scope.provide(attemptScope),
+                Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(attemptScope, exit) : Effect.void)),
+              ),
+            )
+            const id = AttemptID.create()
+            const created = yield* Clock.currentTimeMillis
+            const time = { created, expires: authorization.expiresAt ?? created + attemptLifetime }
+            yield* SynchronizedRef.update(attempts, (current) =>
+              new Map(current).set(id, {
+                status: "pending",
+                completing: authorization.mode === "auto",
+                persisting: false,
+                authorization,
+                integrationID: input.integrationID,
+                methodID: input.methodID,
+                label: input.label,
+                scope: attemptScope,
+                time,
+              }),
+            )
+            if (authorization.mode === "auto") {
+              yield* authorization.callback.pipe(
+                Effect.exit,
+                Effect.flatMap((exit) => settle(id, exit)),
+                Effect.forkIn(attemptScope, { startImmediately: true }),
+              )
+            }
+            return new Attempt({
+              attemptID: id,
+              url: authorization.url,
+              instructions: authorization.instructions,
+              mode: authorization.mode,
+              time,
+            })
+          }),
+        ),
+    )
 
     const connectCommand = Effect.fn("Integration.command.connect")(function* (input: {
       readonly integrationID: ID
@@ -825,7 +853,17 @@ const layer = Layer.effect(
         update: Effect.fn("Integration.connection.update")((credentialID, updates) =>
           credentials.update(credentialID, updates),
         ),
-        remove: Effect.fn("Integration.connection.remove")((credentialID) => credentials.remove(credentialID)),
+        remove: Effect.fn("Integration.connection.remove")(function* (credentialID) {
+          const credential = yield* credentials.get(credentialID)
+          if (credential) {
+            const implementations =
+              state.get().integrations.get(credential.integrationID)?.implementations.values() ?? []
+            yield* Effect.forEach(implementations, (implementation) => implementation.revoke ?? Effect.void, {
+              discard: true,
+            })
+          }
+          yield* credentials.remove(credentialID)
+        }),
         status: Effect.fn("Integration.connection.status")(function* (input) {
           const key = statusKey(input.integrationID, input.connection)
           if (Equal.equals(statuses.get(key), input.status)) return
@@ -870,8 +908,15 @@ const layer = Layer.effect(
         cancel: Effect.fn("Integration.oauth.cancel")(function* (input) {
           const attempt = yield* SynchronizedRef.modify(attempts, (current) => {
             const match = current.get(input.attemptID)
-            if (!match || match.integrationID !== input.integrationID || match.status !== "pending" || match.persisting)
+            if (
+              !match ||
+              match.integrationID !== input.integrationID ||
+              match.status !== "pending" ||
+              (match.persisting && !match.authorization.revoke)
+            )
               return [undefined, current]
+            match.authorization.revoke?.()
+            if (match.persisting) return [match, current]
             const next = new Map(current)
             next.delete(input.attemptID)
             return [match, next]
@@ -882,7 +927,7 @@ const layer = Layer.effect(
             attemptID: input.attemptID,
             reason: "cancelled",
           })
-          yield* Scope.close(attempt.scope, Exit.void)
+          yield* attempt.persisting ? close(attempt.scope) : Scope.close(attempt.scope, Exit.void)
         }),
       },
       command: {
