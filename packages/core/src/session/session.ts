@@ -34,6 +34,7 @@ import { SessionSkill } from "./skill.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
+import { McpActivation } from "./mcp-activation.js"
 
 const bookmarkLocks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
 
@@ -103,7 +104,7 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { metadata: SessionSchema.Metadata },
   ) {
     yield* get(sessionID)
-    yield* bus.publish(SessionEvent.MetadataUpdated, { sessionID, metadata: input.metadata })
+    yield* bus.publish(SessionEvent.MetadataUpdated, { sessionID, metadata: McpActivation.strip(input.metadata) ?? {} })
   })
   const setPermissions = Effect.fn("Session.setPermissions")(function* (
     sessionID: SessionSchema.ID,

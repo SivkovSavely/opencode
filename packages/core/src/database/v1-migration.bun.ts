@@ -9,6 +9,8 @@ import { SessionQueueMigration } from "../session/queue-migration.js"
 import { SessionQueueImportTable } from "../session/queue.sql.js"
 import { SessionStored } from "../session/stored.js"
 import { SessionV1 } from "@opencode/schema/session-v1"
+import { Durable } from "@opencode/schema/durable-event-manifest"
+import { McpActivation } from "../session/mcp-activation.js"
 import { SessionMessage } from "../session/message.js"
 import { SessionSchema } from "../session/schema.js"
 import { KVTable } from "../kv/sql.js"
@@ -635,10 +637,27 @@ export function run(
         yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
+              // Legacy and native events can share a table. Retain known facts for existing target aggregates.
+              const eventTypes = (aggregate: string) =>
+                sql.join(
+                  [...Durable].flatMap(([type, definition]) =>
+                    definition.durable?.aggregate === aggregate ? [sql`${type}`] : [],
+                  ),
+                  sql`, `,
+                )
               while (true) {
                 yield* tx.run(sql`
                     DELETE FROM event
-                    WHERE rowid IN (SELECT rowid FROM event LIMIT ${EVENT_DELETE_BATCH_SIZE})
+                    WHERE rowid IN (
+                      SELECT rowid FROM event
+                      WHERE NOT (
+                        (event.type IN (${eventTypes("sessionID")})
+                          AND EXISTS (SELECT 1 FROM session_v2 WHERE id = event.aggregate_id))
+                        OR (event.type IN (${eventTypes("projectID")})
+                          AND EXISTS (SELECT 1 FROM project WHERE id = event.aggregate_id))
+                      )
+                      LIMIT ${EVENT_DELETE_BATCH_SIZE}
+                    )
                   `)
                 const deleted = (yield* tx.get<{ value: number }>(sql`SELECT changes() AS value`))?.value ?? 0
                 if (deleted < EVENT_DELETE_BATCH_SIZE) break
@@ -768,7 +787,8 @@ export function run(
                   )
                   SELECT
                     id, ${projectID}, workspace_id, parent_id, slug, ${directory}, path, title, version, share_url,
-                    summary_additions, summary_deletions, summary_files, summary_diffs, metadata, cost,
+                    summary_additions, summary_deletions, summary_files, summary_diffs,
+                    ${importedMetadata(sql`metadata`)}, cost,
                     tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
                     revert, NULL, agent, model, time_created, time_updated, time_compacting, time_archived, ${bookmarkColumn ? sql`bookmarked` : sql`0`}
                   FROM session
@@ -882,7 +902,12 @@ export function run(
                 .values({ aggregate_id: next.id, seq: transformed.watermark })
                 .onConflictDoUpdate({
                   target: EventSequenceTable.aggregate_id,
-                  set: { seq: transformed.watermark, owner_id: null },
+                  set: {
+                    seq: sql`CASE WHEN EXISTS (SELECT 1 FROM event WHERE aggregate_id = ${next.id})
+                      THEN max(${EventSequenceTable.seq}, ${transformed.watermark}) ELSE ${transformed.watermark} END`,
+                    owner_id: sql`CASE WHEN EXISTS (SELECT 1 FROM event WHERE aggregate_id = ${next.id})
+                      THEN ${EventSequenceTable.owner_id} ELSE NULL END`,
+                  },
                 })
                 .run()
             }),
@@ -1054,7 +1079,7 @@ function importNextDatabase(
                   ${session.fork_session_id}, ${session.fork_boundary}, ${session.slug}, ${session.directory},
                   ${session.path}, ${session.title}, ${session.version}, ${session.share_url},
                   ${session.summary_additions}, ${session.summary_deletions}, ${session.summary_files},
-                  ${session.summary_diffs}, ${session.metadata}, ${session.cost}, ${session.tokens_input},
+                  ${session.summary_diffs}, ${importedMetadata(sql`${session.metadata}`)}, ${session.cost}, ${session.tokens_input},
                   ${session.tokens_output}, ${session.tokens_reasoning}, ${session.tokens_cache_read},
                   ${session.tokens_cache_write}, ${session.revert}, ${session.permission}, ${session.agent},
                   ${session.model}, ${session.time_created}, ${session.time_updated}, ${session.time_compacting},
@@ -1092,6 +1117,12 @@ function importNextDatabase(
       source.run("COMMIT")
     }),
   )
+}
+
+function importedMetadata(metadata: ReturnType<typeof sql>) {
+  return sql`CASE WHEN json_valid(${metadata}) THEN json_remove(${metadata},
+    ${`$."${McpActivation.key}"`}, ${`$."${McpActivation.legacyKey}"`}, ${`$."${McpActivation.identityKey}"`})
+    ELSE ${metadata} END`
 }
 
 function requireTextEvents(source: SQLiteDatabase) {

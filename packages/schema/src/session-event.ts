@@ -116,6 +116,13 @@ export const MetadataUpdated = Event.durable({
 })
 export type MetadataUpdated = typeof MetadataUpdated.Type
 
+// Internal grant fact, not a user-writable metadata replacement or public API operation.
+export const McpActivated = Event.durable({
+  type: "session.experimental.mcp.activated",
+  ...options,
+  schema: { ...Base, server: Schema.String, identity: Schema.String },
+})
+
 export const Permissions = Event.durable({
   type: "session.permissions",
   ...options,
@@ -730,6 +737,7 @@ export const DurableDefinitions = Event.inventory(
   ...Definitions.filter((definition) => definition.durability === "durable"),
   UsageRecorded,
   MessageContentUpdated,
+  McpActivated,
 )
 export const EphemeralDefinitions = Event.inventory(
   ...Definitions.filter((definition) => definition.durability === "ephemeral"),

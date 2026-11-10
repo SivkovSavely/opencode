@@ -1,5 +1,7 @@
 export * as SessionTransfer from "./transfer.js"
 
+import { McpActivation } from "./mcp-activation.js"
+
 import { SessionTransfer } from "@opencode/schema/session-transfer"
 import { Tool } from "@opencode/schema/tool"
 import { Skill } from "@opencode/schema/skill"
@@ -118,7 +120,7 @@ const layer = Layer.effect(
               title: input.data.info.title,
               agent: input.data.info.agent,
               model: input.data.info.model,
-              metadata: input.data.info.metadata,
+              metadata: McpActivation.strip(input.data.info.metadata),
               permissions: input.data.info.permissions,
             },
             {

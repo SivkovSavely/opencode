@@ -80,6 +80,7 @@ export const Plugin = define({
               const result = yield* mcp.prompt({
                 server: prompt.server,
                 name: prompt.name,
+                sessionID: input.sessionID,
                 args: Object.fromEntries(
                   (prompt.arguments ?? []).map((argument, index) => [argument.name, args[index] ?? ""]),
                 ),
@@ -111,6 +112,7 @@ export const Plugin = define({
                 .prompt({
                   server: prompt.server,
                   name: prompt.name,
+                  sessionID: input.sessionID,
                   // Optional arguments the user left out are omitted, not sent as empty strings.
                   args: Object.fromEntries(
                     declared.flatMap((argument, index) => {

@@ -1222,6 +1222,40 @@ describe("V1Migration database workflow", () => {
     )
   })
 
+  test("retains durable target events and their watermark while clearing old events", async () => {
+    await database(
+      Effect.gen(function* () {
+        const { db } = yield* Database.Service
+        yield* db.run(sql`INSERT INTO project (id, worktree, time_created, time_updated, sandboxes)
+          VALUES ('global', '/fixture', 1, 1, '[]')`)
+        yield* db.run(sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+          VALUES ('ses_target', 'global', 'old', '', 'Old', '1', 1, 1)`)
+        yield* db.run(sql`INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated, metadata)
+          VALUES ('ses_target', 'global', 'target', '', 'Target', '2', 1, 2,
+            '{"keep":true,"opencode.mcp.activated.v1":["docs"],"opencode.mcp.identities.v1":{"docs":"target-proof"}}')`)
+        yield* db.run(
+          sql`INSERT INTO event_sequence (aggregate_id, seq, owner_id) VALUES ('ses_target', 13, 'target-owner')`,
+        )
+        const grant = '{"sessionID":"ses_target","server":"docs","identity":"target-proof"}'
+        yield* db.run(sql`INSERT INTO event (id, aggregate_id, seq, created, type, data) VALUES
+          ('event_old', 'ses_target', 4, 1, 'message.updated.1', '{}'),
+          ('event_activation', 'ses_target', 11, 2, 'session.experimental.mcp.activated.1', ${grant})`)
+        expect(yield* V1Migration.run()).toEqual({ status: "completed" })
+        expect(yield* db.all(sql`SELECT id, seq, data FROM event`)).toEqual([
+          { id: "event_activation", seq: 11, data: grant },
+        ])
+        expect(yield* db.get(sql`SELECT seq, owner_id FROM event_sequence WHERE aggregate_id = 'ses_target'`)).toEqual({
+          seq: 13,
+          owner_id: "target-owner",
+        })
+        expect(yield* db.get(sql`SELECT metadata FROM session_v2 WHERE id = 'ses_target'`)).toEqual({
+          metadata:
+            '{"keep":true,"opencode.mcp.activated.v1":["docs"],"opencode.mcp.identities.v1":{"docs":"target-proof"}}',
+        })
+      }),
+    )
+  })
+
   test.each(encodedEventPayloads())("refuses $name target events before clearing history", async (payload) => {
     await database(
       Effect.gen(function* () {
@@ -1372,6 +1406,14 @@ describe("V1Migration database workflow", () => {
     `)
     source.run("ALTER TABLE session ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0")
     source.run("UPDATE session SET bookmarked = 1, time_archived = 4 WHERE id = 'ses_next'")
+    source.query("UPDATE session SET metadata = ? WHERE id = 'ses_next'").run(
+      JSON.stringify({
+        keep: true,
+        "opencode.mcp.activated.v1": ["unverified"],
+        "opencode.mcp.activated": ["legacy"],
+        "opencode.mcp.identities.v1": { unverified: "forged" },
+      }),
+    )
     source.run("UPDATE session SET bookmarked = 1 WHERE id = 'ses_existing'")
     source.run(`CREATE TABLE runtime_execution (id text PRIMARY KEY, session_id text NOT NULL, state text NOT NULL,
       desired_active integer, fence integer, recovery_attempts integer, recovery_preparation_attempts integer,
@@ -1480,10 +1522,11 @@ describe("V1Migration database workflow", () => {
         expect(yield* V1Migration.status()).toEqual({
           status: "completed",
         })
-        expect(yield* db.get(sql`SELECT title, agent, model FROM session_v2 WHERE id = 'ses_next'`)).toEqual({
+        expect(yield* db.get(sql`SELECT title, agent, model, metadata FROM session_v2 WHERE id = 'ses_next'`)).toEqual({
           title: "Imported",
           agent: "build",
           model: '{"id":"model","providerID":"provider"}',
+          metadata: '{"keep":true}',
         })
         expect(
           yield* db
@@ -1732,7 +1775,7 @@ describe("V1Migration database workflow", () => {
     )
   })
 
-  test("prefers retained durable history containing apostrophes and checkpoints completion", async () => {
+  test("prefers retained durable history, withholds unverified MCP grants and checkpoints completion", async () => {
     await database(
       Effect.gen(function* () {
         const { db } = yield* Database.Service
@@ -1745,7 +1788,7 @@ describe("V1Migration database workflow", () => {
           time_compacting, time_archived
         ) VALUES (
           'ses_test', 'global', 'test', '/tmp/test', 'Test', '1', 99, 99, 99, 99, 99, 99, '{}', 'preserved',
-          '{"id":"selected","providerID":"selected-provider","variant":"selected-variant"}', '{"keep":true}',
+          '{"id":"selected","providerID":"selected-provider","variant":"selected-variant"}', '{"keep":true,"opencode.mcp.activated.v1":["docs"],"opencode.mcp.activated":["legacy"],"opencode.mcp.identities.v1":{"docs":"unverified"}}',
           1, 2, 3, 4
         )`)
         const source = user("msg_000000000040aaaaaaaaaaaaaa")

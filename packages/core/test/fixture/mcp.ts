@@ -9,6 +9,9 @@ import { location } from "./location"
 export const emptyMcp = Mcp.Service.of({
   transform: () => Effect.succeed({ dispose: Effect.void }),
   reload: () => Effect.void,
+  catalogue: () => Effect.succeed([]),
+  configuration: () => Effect.die("unused mcp.configuration"),
+  ensureConnected: () => Effect.die("unused mcp.ensureConnected"),
   servers: () => Effect.succeed([]),
   add: () => Effect.die("unused mcp.add"),
   connect: () => Effect.die("unused mcp.connect"),

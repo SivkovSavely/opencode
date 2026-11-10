@@ -109,12 +109,49 @@ export function site(url: string) {
 }
 
 export function evaluate(action: string, resource: string, ...rulesets: Permission.Ruleset[]): Permission.Rule {
-  return PermissionPolicy.evaluate(PermissionPolicy.fromRules(...rulesets), action, resource)
+  return evaluatePolicy(PermissionPolicy.fromRules(...rulesets), action, resource)
 }
 
 /** True when every resource for `action` is denied; trailing narrow denies preserve a blanket deny while any `allow` or `ask` keeps the action reachable. */
 export function isActionDenied(action: string, ...rulesets: Permission.Ruleset[]): boolean {
   return PermissionPolicy.isActionDenied(PermissionPolicy.fromRules(...rulesets), action)
+}
+
+export function evaluatePolicy(policy: PermissionPolicy.Policy, action: string, resource: string): Permission.Rule {
+  if (action !== "mcp_enable") return PermissionPolicy.evaluate(policy, action, resource)
+  // Bind exact-name rules for this resource before using the shared policy's precedence and fallback.
+  const marker = `=${resource}`
+  const literal = new WeakSet<object>()
+  const bindRules = <Rule extends { readonly resource: string }>(rules: ReadonlyArray<Rule>) =>
+    rules.flatMap((rule) => {
+      if (!rule.resource.startsWith("=")) return [rule]
+      if (rule.resource !== marker) return []
+      const bound = { ...rule, resource: "*" }
+      literal.add(bound)
+      return [bound]
+    })
+  const bind = (value: PermissionPolicy.Policy): PermissionPolicy.Policy => {
+    switch (value._tag) {
+      case "rules":
+        return { ...value, rules: bindRules(value.rules) }
+      case "override":
+        return { ...value, base: bind(value.base), next: bindRules(value.next) }
+      case "restrict":
+        return { ...value, base: bind(value.base), denies: bindRules(value.denies) }
+      case "fallback":
+        return { ...value, base: bind(value.base), secondary: bind(value.secondary) }
+    }
+  }
+  const rule = PermissionPolicy.evaluate(bind(policy), action, resource)
+  return literal.has(rule) ? { ...rule, resource: marker } : rule
+}
+
+function evaluateAll(policy: PermissionPolicy.Policy, action: string, resources: ReadonlyArray<string>) {
+  if (action !== "mcp_enable") return PermissionPolicy.evaluateAll(policy, action, resources)
+  const effects = resources.map((resource) => evaluatePolicy(policy, action, resource).effect)
+  if (effects.includes("deny")) return "deny"
+  if (effects.includes("ask")) return "ask"
+  return "allow"
 }
 
 export function merge(...rulesets: Permission.Ruleset[]): Permission.Ruleset {
@@ -209,10 +246,9 @@ const layer = Layer.effect(
 
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
       const base = yield* configured(input.sessionID, input.agent)
-      if (PermissionPolicy.evaluateAll(base, input.action, input.resources) === "deny")
-        return { effect: "deny" as const, policy: base }
+      if (evaluateAll(base, input.action, input.resources) === "deny") return { effect: "deny" as const, policy: base }
       const effective = PermissionPolicy.fallback(base, yield* savedPolicy())
-      const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources)
+      const effect = evaluateAll(effective, input.action, input.resources)
       const event = yield* hooks.trigger("permission", "evaluate", {
         sessionID: input.sessionID,
         agent: input.agent,
@@ -231,7 +267,7 @@ const layer = Layer.effect(
         effect === "ask" ? PermissionPolicy.override(effective, unattended) : PermissionPolicy.fromRules(unattended)
       if (
         (effect === "ask" || input.resources.length > 0) &&
-        PermissionPolicy.evaluateAll(settled, input.action, input.resources) === "allow"
+        evaluateAll(settled, input.action, input.resources) === "allow"
       )
         return { effect: "allow" as const, policy: effective }
       return {
