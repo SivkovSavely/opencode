@@ -1,11 +1,14 @@
 import { useDialog, useDialogLayer } from "@opencode/ui/context/dialog"
-import { startTransition } from "solid-js"
 import { useGlobal } from "@/runtime/server/runtime"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { isServerFailed } from "@/runtime/server/health-machine"
-import { useTabs } from "@/shell/tabs/tabs"
-import { createKnownServerSessions, createServerSessionEntries, type CommandPaletteEntry } from "./palette"
+import {
+  createKnownServerSessions,
+  createServerSessionEntries,
+  createSessionSearchOpener,
+  type CommandPaletteEntry,
+} from "./palette"
 import { CommandPaletteView } from "./dialog"
 
 const RECENT_LIMIT = 10
@@ -15,7 +18,7 @@ export function DialogSessionSearch() {
   const layer = useDialogLayer()
   const global = useGlobal()
   const language = useLanguage()
-  const tabs = useTabs()
+  const openSession = createSessionSearchOpener()
   const registry = useServers()
 
   const servers = registry.visible.filter((conn) => !isServerFailed(global.servers.health[ServerConnection.key(conn)]))
@@ -74,15 +77,12 @@ export function DialogSessionSearch() {
   }
 
   const select = (item: CommandPaletteEntry | undefined) => {
-    if (dialog.closing || !item?.sessionID || !item.server) return
-
-    const { server, sessionID } = item
-    const directory = item.project?.worktree ?? item.directory
-
-    dialog.close(layer?.id)
-
-    if (directory) global.serverCtx(server)?.projects.touch(directory)
-    void startTransition(() => tabs.select(tabs.addSessionTab({ server, sessionId: sessionID })))
+    if (!item?.sessionID || !item.server) return
+    void openSession({
+      server: item.server,
+      sessionID: item.sessionID,
+      directory: item.project?.worktree ?? item.directory,
+    })
   }
 
   // Each server is its own source, so a slow or failing server never holds back or hides another's sessions.

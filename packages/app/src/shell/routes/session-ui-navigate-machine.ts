@@ -1,10 +1,12 @@
 import type { SessionInfo } from "@opencode/client/promise"
 import type { ServerConnection } from "@/runtime/server/registry"
+import type { LayoutRoute } from "@/shell/state/layout"
 
 /** The screen that asked to open a session: a result lands only while the user is still there. */
 export type SessionNavigateOrigin = {
   readonly server: ServerConnection.Key
   readonly sessionID: string | undefined
+  readonly route?: LayoutRoute
 }
 
 /**
@@ -27,8 +29,9 @@ export type SessionUINavigateEvent =
   | { readonly type: "child.requested"; readonly origin: SessionNavigateOrigin; readonly targetSessionID: string }
   /** The sync settled, either way: the session route shows the child, or its error, from there. */
   | { readonly type: "child.synced"; readonly attempt: number }
+  | { readonly type: "child.rejected"; readonly attempt: number }
   | { readonly type: "referenced.requested"; readonly origin: SessionNavigateOrigin; readonly targetSessionID: string }
-  | { readonly type: "referenced.resolved"; readonly attempt: number; readonly session: SessionInfo }
+  | { readonly type: "referenced.resolved"; readonly attempt: number; readonly session: SessionInfo; readonly rootID: string }
   | { readonly type: "referenced.missing"; readonly attempt: number }
   | { readonly type: "referenced.failed"; readonly attempt: number; readonly cause: unknown }
   | { readonly type: "origin.changed"; readonly origin: SessionNavigateOrigin }
@@ -39,7 +42,7 @@ export type SessionUINavigateEffect =
   | { readonly type: "child.navigate"; readonly origin: SessionNavigateOrigin; readonly targetSessionID: string }
   | { readonly type: "referenced.lookup"; readonly attempt: number; readonly targetSessionID: string }
   | { readonly type: "referenced.abort"; readonly attempt: number }
-  | { readonly type: "referenced.open"; readonly server: ServerConnection.Key; readonly session: SessionInfo }
+  | { readonly type: "referenced.open"; readonly server: ServerConnection.Key; readonly session: SessionInfo; readonly rootID: string }
   | { readonly type: "toast.not-found" }
   | { readonly type: "toast.request-failed"; readonly cause: unknown }
 
@@ -98,6 +101,9 @@ export function transitionSessionUINavigate(
 
   const idle: SessionUINavigateState = { status: "idle", attempt: state.attempt }
 
+  if (event.type === "child.rejected")
+    return state.kind === "child" ? { state: idle, effects: NO_EFFECTS } : { state, effects: NO_EFFECTS }
+
   if (event.type === "child.synced")
     return state.kind === "child"
       ? {
@@ -109,7 +115,10 @@ export function transitionSessionUINavigate(
   if (state.kind !== "referenced") return { state, effects: NO_EFFECTS }
 
   if (event.type === "referenced.resolved")
-    return { state: idle, effects: [{ type: "referenced.open", server: state.origin.server, session: event.session }] }
+    return {
+      state: idle,
+      effects: [{ type: "referenced.open", server: state.origin.server, session: event.session, rootID: event.rootID }],
+    }
 
   if (event.type === "referenced.missing") return { state: idle, effects: [{ type: "toast.not-found" }] }
 
@@ -117,7 +126,7 @@ export function transitionSessionUINavigate(
 }
 
 function sameOrigin(a: SessionNavigateOrigin, b: SessionNavigateOrigin) {
-  return a.server === b.server && a.sessionID === b.sessionID
+  return a.server === b.server && a.sessionID === b.sessionID && a.route === b.route
 }
 
 function abort(state: SessionUINavigateState): readonly SessionUINavigateEffect[] {

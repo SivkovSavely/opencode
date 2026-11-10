@@ -282,4 +282,8 @@ describe("cached root", () => {
   ])("$sessionID resolves to $root", ({ sessionID, root }) => {
     expect(cachedRootID(sessionID, (id) => sessions.get(id))).toBe(root)
   })
+
+  test("rejects an ancestor returned under a different identity", () => {
+    expect(cachedRootID("ses_child", (id) => id === "ses_child" ? sessions.get(id) : { id: "ses_other" })).toBeUndefined()
+  })
 })

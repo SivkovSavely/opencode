@@ -503,17 +503,21 @@ export function SessionAncestorTrail(props: {
     const seen = new Set([props.sessionID])
     let id: string | undefined = props.parentID
 
-    while (id && !seen.has(id)) {
+    while (id) {
+      if (seen.has(id)) return []
       seen.add(id)
       const info = server.ctx.data.session.get(id)
+
+      if (info?.id !== id) return []
       path.unshift({
         id,
         title:
-          sessionTitle(info?.title ?? (id === props.parentID ? props.parentTitle : undefined)) ??
+          sessionTitle(info.title) ??
+          (id === props.parentID ? props.parentTitle : undefined) ??
           language.t("session.tab.session"),
         direct: id === props.parentID,
       })
-      id = info?.parentID
+      id = info.parentID
     }
 
     return path
@@ -545,7 +549,7 @@ export function SessionAncestorTrail(props: {
           )}
         </For>
       </div>
-      <Show when={props.trailing}>
+      <Show when={props.trailing && ancestors().length > 0}>
         <SessionHeaderSeparator gap={8} before={6} after={4} />
       </Show>
     </div>

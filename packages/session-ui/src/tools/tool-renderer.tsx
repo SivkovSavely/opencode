@@ -27,7 +27,7 @@ import { createResizeObserver } from "@solid-primitives/resize-observer"
 import { Effect, Option, Schema } from "effect"
 import { createTwoFilesPatch, diffLines } from "diff"
 import { Dynamic } from "solid-js/web"
-import { type SessionSummary, useData } from "../context"
+import { useData } from "../context"
 import { useFileComponent } from "@opencode/ui/context/file"
 import { type UiI18n, useI18n } from "@opencode/ui/context/i18n"
 import { BasicTool, GenericTool } from "../components/basic-tool"
@@ -96,6 +96,7 @@ import { LinkedText } from "../components/linked-text"
 import { ToolResultImages, type ToolImage } from "./tool-result-images"
 import { formatTimestamp } from "../message/timestamp"
 import { RawToolDetails } from "../components/raw-tool-details"
+import { taskSession } from "./task-session"
 
 export function toolTimestamp(tool: SessionMessageAssistantTool, locale: string) {
   if (tool.state.status === "streaming") return ""
@@ -301,19 +302,6 @@ export function sessionLink(id: string | undefined, href?: (id: string) => strin
   if (!id) return undefined
 
   return href?.(id)
-}
-
-function taskSession(
-  description: string | undefined,
-  parentID: string | undefined,
-  sessions: SessionSummary[] | undefined,
-) {
-  if (!parentID) return undefined
-
-  return (sessions ?? [])
-    .filter((session) => session.parentID === parentID && !session.time?.archived)
-    .filter((session) => (description ? session.title?.startsWith(description) : true))
-    .sort((a, b) => (b.time.created ?? 0) - (a.time.created ?? 0))[0]?.id
 }
 
 export function ExaOutput(props: { output?: string }) {
@@ -1754,7 +1742,12 @@ export function ToolDisplay(
   const taskId = createMemo(() => {
     if (props.tool !== "subagent") return undefined
 
-    return toolMetadata(props.metadata).sessionID || undefined
+    return taskSession({
+      metadata: props.metadata ?? {},
+      args: props.input ?? {},
+      parentID: data.sessionID,
+      sessions: data.store.session,
+    })
   })
 
   const taskHref = createMemo(() => sessionLink(taskId(), data.sessionHref))
@@ -1778,6 +1771,16 @@ export function ToolDisplay(
           data-timeline-part-id={id}
           data-transcript-message-id={props.ownerMessageID}
           data-timestamped={props.timestamp ? "true" : undefined}
+          onAuxClick={(event) => {
+            const id = taskId()
+
+            if (event.button !== 1 || !id || !data.navigateToSession) return
+
+            if (!(event.target instanceof Element) || event.target.closest("a")?.getAttribute("href") !== taskHref())
+              return
+            event.preventDefault()
+            data.navigateToSession(id)
+          }}
         >
           <Switch>
             <Match when={stopped()}>
@@ -1820,7 +1823,7 @@ export function ToolDisplay(
                     onSubtitleClick={(event) => {
                       if (!data.navigateToSession) return
 
-                      if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+                      if (event.button !== 0) return
                       const id = taskId()
 
                       if (!id) return
@@ -2192,8 +2195,13 @@ ToolRegistry.register({
     const input = createMemo(() => toolInput(props.input))
     const metadata = createMemo(() => toolMetadata(props.metadata))
 
-    const childSessionId = createMemo(
-      () => metadata().sessionID || taskSession(input().description, data.sessionID, data.store.session),
+    const childSessionId = createMemo(() =>
+      taskSession({
+        metadata: props.metadata ?? {},
+        args: props.input ?? {},
+        parentID: data.sessionID,
+        sessions: data.store.session,
+      }),
     )
 
     const title = createMemo(() => taskAgentName(input().agent, data.store.agent) ?? i18n.t("ui.tool.agent.default"))
@@ -2225,7 +2233,7 @@ ToolRegistry.register({
     const navigate = (event: MouseEvent) => {
       if (!data.navigateToSession) return
 
-      if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+      if (event.button !== 0) return
       event.preventDefault()
       open()
     }

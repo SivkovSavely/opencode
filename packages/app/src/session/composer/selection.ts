@@ -1,5 +1,6 @@
+/* oxlint-disable anti-slop/no-unsafe-dictionary-type, anti-slop/no-runtime-typeof -- This is the owning boundary for open user-message metadata; validate it once before restoring typed selection. */
 export function resolveSessionComposerSelection(
-  info: { agent?: string; model?: { id: string; providerID: string; variant?: string } } | undefined,
+  info: { parentID?: string; agent?: string; model?: { id: string; providerID: string; variant?: string } } | undefined,
   metadata: Record<string, unknown> | undefined,
 ) {
   const model = metadata?.model
@@ -18,6 +19,12 @@ export function resolveSessionComposerSelection(
           variant: "variant" in model && typeof model.variant === "string" ? model.variant : undefined,
         }
       : undefined
+
+  if (info?.parentID && historical)
+    return {
+      agent: typeof metadata?.agent === "string" ? metadata.agent : info.agent,
+      model: historical,
+    }
 
   return {
     agent: info?.agent ?? (typeof metadata?.agent === "string" ? metadata.agent : undefined),

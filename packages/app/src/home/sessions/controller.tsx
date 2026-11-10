@@ -21,6 +21,8 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection } from "@/runtime/server/registry"
 import { mergeRootSessionIndex } from "@/runtime/server/session-index"
 import { useGlobal } from "@/runtime/server/runtime"
+import { rootSession } from "@/shell/routes/session"
+import { useCurrentRoute } from "@/shell/state/layout"
 import { sessionHasOpenTab, useTabs } from "@/shell/tabs/tabs"
 import { errorMessage } from "@/shell/layout/helpers"
 import { useSessionTabAvatarState } from "@/shell/layout/project-avatar-state"
@@ -78,6 +80,9 @@ export function createHomeSessionsController(home: HomeController) {
   const platform = usePlatform()
   const queryClient = useQueryClient()
   const global = useGlobal()
+  const currentRoute = useCurrentRoute()
+  let openLookup: AbortController | undefined
+  onCleanup(() => openLookup?.abort())
   const bookmarks = () => !!home.selection.value().bookmarks
 
   const projectDirectories = createMemo(() => {
@@ -358,27 +363,9 @@ export function createHomeSessionsController(home: HomeController) {
       onSelect: async () => {
         const conn = home.server.focused()
 
-        if (!conn) return
-        const ctx = home.server.focusedContext()
-
-        if (!ctx) return
+        if (!conn || !home.server.focusedContext()) return
         const { HomeCommandPalette } = await import("../start/command-palette")
-        void dialog.show(() => (
-          <HomeCommandPalette
-            server={conn}
-            onSelectSession={(entry) => {
-              if (!entry.sessionID || !entry.directory || !entry.server) return
-              const sessionID = entry.sessionID
-              const server = entry.server
-              const directory = entry.project?.worktree ?? entry.directory
-              ctx.projects.touch(directory)
-              void startTransition(() => {
-                const tab = tabs.addSessionTab({ server, sessionId: sessionID })
-                tabs.select(tab)
-              })
-            }}
-          />
-        ))
+        void dialog.show(() => <HomeCommandPalette server={conn} />)
       },
     },
   ])
@@ -534,6 +521,7 @@ export function createHomeSessionsController(home: HomeController) {
 
   function eligible(session: SessionInfo) {
     const current = home.server.focusedContext()?.data.session.apply([session])[0]
+
     return (
       !!current &&
       current.time.archived === undefined &&
@@ -583,6 +571,7 @@ export function createHomeSessionsController(home: HomeController) {
       },
       create: home.project.openNewSession,
       open: (session: SessionInfo, options?: OpenSessionOptions) => {
+        openLookup?.abort()
         const project = homeProjectForSession(session, home.project.list())
         const conn = home.server.focused()
 
@@ -592,19 +581,39 @@ export function createHomeSessionsController(home: HomeController) {
         const ctx = home.server.focusedContext()
 
         if (!ctx) return
+        const owner = currentRoute()
+        const selection = home.selection.value()
+        const controller = new AbortController()
+        openLookup = controller
 
-        if (!options?.background) void ctx.data.session.message.sync(session.id).catch(() => undefined)
-        // Commit cache/project changes with navigation instead of rebuilding
-        // the outgoing Home list before leaving it.
-        void startTransition(() => {
-          const tab = tabs.addSessionTab({ server: connKey, sessionId: session.id })
+        const owns = () =>
+          !controller.signal.aborted &&
+          currentRoute() === owner &&
+          home.selection.value() === selection &&
+          home.server.focusedContext() === ctx
+        const open = (root: SessionInfo) => {
+          if (!owns()) return
 
-          if (!options?.background) tabs.select(tab)
-          // Keep the canonical record's server times: the list row may carry a local send bump.
-          ctx.data.session.remember(ctx.data.session.get(session.id) ?? session)
+          if (!options?.background) void ctx.data.session.message.sync(session.id).catch(() => undefined)
+          // Commit cache/project changes with navigation instead of rebuilding the outgoing Home list.
+          void startTransition(() => {
+            if (!owns()) return
 
-          if (!options?.background) ctx.projects.touch(directory)
-        })
+            if (options?.background) tabs.addSessionRoute(connKey, root.id, session)
+            else tabs.selectSessionRoute(connKey, root.id, session)
+            // Keep the canonical record's server times: the list row may carry a local send bump.
+            ctx.data.session.remember(ctx.data.session.get(session.id) ?? session)
+
+            if (!options?.background) ctx.projects.touch(directory)
+          })
+        }
+
+        if (!session.parentID) return open(session)
+        void rootSession(session, (sessionID) =>
+          Promise.resolve(
+            ctx.data.session.get(sessionID) ?? ctx.sdk.api.session.get({ sessionID }, { signal: controller.signal }),
+          ),
+        ).then(open, () => undefined)
       },
       archive: async (session: SessionInfo) => {
         const conn = home.server.focused()

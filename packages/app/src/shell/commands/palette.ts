@@ -5,10 +5,10 @@ import { useDialog } from "@opencode/ui/context/dialog"
 import { createMemo, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
 import { commandPaletteOptions, useCommand, type CommandOption } from "@/shell/commands/command"
 import { useFile } from "@/workspaces/files/model"
-import type { ServerCtx } from "@/runtime/server/runtime"
+import { useGlobal, type ServerCtx } from "@/runtime/server/runtime"
 import { useServer } from "@/runtime/server/current"
 import { useLanguage } from "@/runtime/i18n/language"
-import type { LocalProject } from "@/shell/state/layout"
+import { useCurrentRoute, type LocalProject } from "@/shell/state/layout"
 import { ServerConnection } from "@/runtime/server/registry"
 import { useServerSDK } from "@/runtime/server/client"
 import { useTabs } from "@/shell/tabs/tabs"
@@ -18,6 +18,7 @@ import { mergeRootSessionIndex } from "@/runtime/server/session-index"
 import { usePluginHost } from "@/runtime/plugin/host"
 import { usePluginAttachment } from "@/runtime/plugin/host-apis"
 import { looksLikeSessionID } from "@/session/search"
+import { rootSession } from "@/shell/routes/session"
 import { createSettingsPaletteEntries } from "@/settings/palette"
 import type { SettingsSearchResult } from "@/settings/search-results"
 import {
@@ -136,7 +137,7 @@ export function createCommandPaletteModel(props: { filesOnly?: () => boolean; on
   const dialog = useDialog()
   const serverSDK = useServerSDK()
   const serverCtx = useServer().ctx
-  const appTabs = useTabs()
+  const openSession = createSessionSearchOpener()
   const attachment = usePluginAttachment()
   const openFile = createCommandPaletteFileOpener(props.onOpenFile)
   const settings = createSettingsPaletteEntries()
@@ -210,26 +211,22 @@ export function createCommandPaletteModel(props: { filesOnly?: () => boolean; on
   const select = (item: CommandPaletteEntry | undefined) => {
     if (!item) return
     preview.select(item)
-    dialog.close()
 
-    if (item.type === "command") {
-      void item.option?.onSelect?.("palette")
+    if (item.type === "session") {
+      if (!item.sessionID || !item.server) return
+      void openSession({
+        server: item.server,
+        sessionID: item.sessionID,
+        directory: item.project?.worktree ?? item.directory,
+      })
 
       return
     }
 
-    if (item.type === "session") {
-      if (!item.sessionID || !item.server) return
-      const directory = item.project?.worktree ?? item.directory
+    dialog.close()
 
-      if (directory) serverCtx.projects.touch(directory)
-
-      const tab = appTabs.addSessionTab({
-        server: item.server,
-        sessionId: item.sessionID,
-      })
-
-      appTabs.select(tab)
+    if (item.type === "command") {
+      void item.option?.onSelect?.("palette")
 
       return
     }
@@ -252,6 +249,60 @@ export function createCommandPaletteModel(props: { filesOnly?: () => boolean; on
     highlight: preview.highlight,
     select,
     close: () => dialog.close(),
+  }
+}
+
+export function createSessionSearchOpener() {
+  const global = useGlobal()
+  const tabs = useTabs()
+  const dialog = useDialog()
+  const currentRoute = useCurrentRoute()
+  let lookup: AbortController | undefined
+  onCleanup(() => lookup?.abort())
+
+  return async (input: {
+    server: ServerConnection.Key
+    sessionID: string
+    directory?: string
+    destination?: Parameters<typeof tabs.select>[1]
+  }) => {
+    const ctx = global.serverCtx(input.server)
+    const opening = dialog.active
+
+    if (!ctx || !opening || dialog.closing) return
+    const owner = currentRoute()
+    lookup?.abort()
+    const controller = new AbortController()
+    lookup = controller
+
+    const owns = () =>
+      !controller.signal.aborted &&
+      dialog.active?.id === opening.id &&
+      currentRoute() === owner &&
+      global.serverCtx(input.server) === ctx
+
+    // Publishing a destination here can rebind the active composer before navigation.
+    const get = async (id: string) => {
+      const cached = ctx.data.session.get(id)
+
+      const session = cached ?? (await ctx.sdk.api.session.get({ sessionID: id }, { signal: controller.signal }))
+
+      if (!owns() || session.id !== id) throw new Error("Session search owner or identity changed")
+
+      return session
+    }
+
+    const session = await get(input.sessionID).catch(() => undefined)
+
+    if (!session || !owns()) return
+    const root = await rootSession(session, get).catch(() => undefined)
+
+    if (!root || !owns()) return
+
+    if (input.directory) ctx.projects.touch(input.directory)
+
+    tabs.selectSessionRoute(input.server, root.id, session, input.destination)
+    dialog.close(opening.id)
   }
 }
 

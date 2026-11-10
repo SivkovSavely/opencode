@@ -9,15 +9,13 @@ import {
   createKnownServerSessions,
   createPaletteHighlight,
   createServerSessionEntries,
+  createSessionSearchOpener,
   type CommandPaletteEntry,
 } from "@/shell/commands/palette"
 import { CommandPaletteView, matchesCommandPaletteEntry } from "@/shell/commands/dialog"
 import { createSettingsPaletteEntries } from "@/settings/palette"
 
-export function HomeCommandPalette(props: {
-  server: ServerConnection.Any
-  onSelectSession: (entry: CommandPaletteEntry) => void
-}) {
+export function HomeCommandPalette(props: { server: ServerConnection.Any }) {
   const command = useCommand()
   const dialog = useDialog()
   const global = useGlobal()
@@ -25,6 +23,7 @@ export function HomeCommandPalette(props: {
   // A server that rejects our credentials lists no sessions; commands and settings still work.
   const server = () => global.serverCtx(ServerConnection.key(props.server))
   const preview = createPaletteHighlight()
+  const openSession = createSessionSearchOpener()
   const settings = createSettingsPaletteEntries()
 
   const commandEntries = createMemo(() => {
@@ -52,6 +51,18 @@ export function HomeCommandPalette(props: {
   const select = (item: CommandPaletteEntry | undefined) => {
     if (!item) return
     preview.select(item)
+
+    if (item.type === "session") {
+      if (!item.sessionID || !item.server) return
+      void openSession({
+        server: item.server,
+        sessionID: item.sessionID,
+        directory: item.project?.worktree ?? item.directory,
+      })
+
+      return
+    }
+
     dialog.close()
 
     if (item.type === "command") {
@@ -59,8 +70,6 @@ export function HomeCommandPalette(props: {
 
       return
     }
-
-    if (item.type === "session") props.onSelectSession(item)
 
     if (item.type === "setting") settings.select(item)
   }

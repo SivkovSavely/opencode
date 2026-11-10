@@ -103,6 +103,7 @@ export type ComposerSession = {
   }
   current: Accessor<
     | {
+        parentID?: string
         agent?: string
         model?: { id: string; providerID: string; variant?: string }
         revert?: { messageID: string }

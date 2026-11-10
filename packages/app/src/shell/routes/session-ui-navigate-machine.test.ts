@@ -65,7 +65,7 @@ test.each<[string, SessionUINavigateEvent]>([
   const [, abort, lateLink] = replay([
     { type: "referenced.requested", origin: parent, targetSessionID: linked.id },
     leave,
-    { type: "referenced.resolved", attempt: 1, session: linked },
+    { type: "referenced.resolved", attempt: 1, session: linked, rootID: "ses_root" },
   ])
 
   expect(left?.effects).toEqual([])
@@ -109,11 +109,11 @@ test("a newer link aborts the older lookup", () => {
 
 test("a link opens a found session, says not found for a missing one, and reports a failed request", () => {
   const requested: SessionUINavigateEvent = { type: "referenced.requested", origin: parent, targetSessionID: linked.id }
-  const [, opened] = replay([requested, { type: "referenced.resolved", attempt: 1, session: linked }])
+  const [, opened] = replay([requested, { type: "referenced.resolved", attempt: 1, session: linked, rootID: "ses_root" }])
   const [, missing] = replay([requested, { type: "referenced.missing", attempt: 1 }])
   const [, failed] = replay([requested, { type: "referenced.failed", attempt: 1, cause: "500" }])
 
-  expect(opened?.effects).toEqual([{ type: "referenced.open", server, session: linked }])
+  expect(opened?.effects).toEqual([{ type: "referenced.open", server, session: linked, rootID: "ses_root" }])
   expect(missing?.effects).toEqual([{ type: "toast.not-found" }])
   expect(failed?.effects).toEqual([{ type: "toast.request-failed", cause: "500" }])
   expect([opened, missing, failed].map((step) => step?.state)).toEqual([

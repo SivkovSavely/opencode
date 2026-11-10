@@ -35,7 +35,7 @@ export function SessionComposerRegion(props: {
     const question = controller.state.questionRequest()
     const elicitation = controller.state.elicitationRequest()
     const permission = controller.state.permissionRequest()
-    const composer = controller.showComposer() && !controller.child() && !controller.state.blocked()
+    const composer = controller.showComposer() && !controller.state.blocked()
 
     return { key: composer ? "composer" : "docks", websearch, question, elicitation, permission, composer }
   })

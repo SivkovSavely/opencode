@@ -101,14 +101,17 @@ export function transitionRouteTab(state: RouteTabState, event: RouteTabEvent): 
 /** Walks the cached ancestors to the root. Returns nothing while an ancestor is missing or the chain loops. */
 export function cachedRootID(sessionID: string, get: (sessionID: string) => RouteSession | undefined) {
   const seen = new Set<string>()
-  let current = get(sessionID)
+  let id = sessionID
 
-  while (current) {
+  while (!seen.has(id)) {
+    const current = get(id)
+
+    if (!current || current.id !== id) return
+
     if (!current.parentID) return current.id
 
-    if (seen.has(current.id)) return
-    seen.add(current.id)
-    current = get(current.parentID)
+    seen.add(id)
+    id = current.parentID
   }
 }
 

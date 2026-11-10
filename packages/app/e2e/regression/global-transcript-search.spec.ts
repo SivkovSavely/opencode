@@ -36,15 +36,26 @@ test("new empty and invalid generations clear the previous candidate scan warnin
 })
 
 test("legacy IME Enter 229 preserves the dialog, query, location and default action", async ({ page }) => {
+  const directory = "C:/OpenCode/TranscriptLegacyIME"
+  const hit = transcriptHit({ directory, projectPath: directory, projectID: "proj_transcriptlegacyime" })
   await openSession(page, {
     name: "TranscriptLegacyIME",
-    transcript: { search: () => transcriptPage([transcriptHit()]) },
+    sessions: [
+      { id: "ses_transcriptlegacyime", title: "TranscriptLegacyIME" },
+      { id: hit.sessionID, title: hit.title },
+    ],
+    seed: { tabs: ["ses_transcriptlegacyime"] },
+    pageMessages: (id) => ({
+      items: id === hit.sessionID ? [{ id: hit.messageID, type: "user", text: hit.excerpt, time: { created: 1 } }] : [],
+    }),
+    transcript: { search: () => transcriptPage([hit]) },
   })
   await page.keyboard.press("Control+Shift+f")
   const dialog = page.getByRole("dialog", { name: "Search transcripts" })
   const query = dialog.getByRole("combobox", { name: "Search transcript content" })
   await query.fill("needle")
-  await expect(dialog.getByRole("option", { name: /Closed historical session/ })).toBeVisible()
+  const results = dialog.getByRole("listbox", { name: "Transcript results", exact: true })
+  await expect(results.getByRole("option", { selected: true })).toContainText(hit.title)
   const location = page.url()
 
   const event = await query.evaluate((element) => {
@@ -73,7 +84,9 @@ test("legacy IME Enter 229 preserves the dialog, query, location and default act
   await expect(page).toHaveURL(location)
   await query.press("Enter")
   await expect(dialog).toHaveCount(0)
-  await expect(page).toHaveURL(/#search:/)
+  const target = encodeURIComponent(JSON.stringify({ messageID: hit.messageID, partID: hit.partID }))
+  await expect(page).toHaveURL(`${sessionHref(hit.sessionID)}#search:${target}`)
+  await expect(page.locator(`[data-timeline-part-id="${hit.partID}"]`)).toHaveClass(/transcript-target-highlight/)
 })
 
 test("outer transcript dialog and fixed controls stay fully in short and narrow viewports", async ({ page }) => {
@@ -674,7 +687,7 @@ test("a global tool target opens the New timeline's event group and highlights o
               status: "completed" as const,
               input: { command: `echo ${name}`, background: true },
               metadata: {},
-              content: [],
+              content: [{ type: "text" as const, text: name }],
             },
           })),
         },

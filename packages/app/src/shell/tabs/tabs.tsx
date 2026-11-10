@@ -5,7 +5,7 @@ import { produce } from "solid-js/store"
 import { Persist, persisted, removePersisted, draftPersistedKeys } from "@/runtime/persistence/storage"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { usePluginServers } from "@/runtime/plugin/servers"
-import { createEffect, createSignal, getOwner, onCleanup, startTransition, untrack, type Accessor } from "solid-js"
+import { batch, createEffect, createSignal, getOwner, onCleanup, startTransition, untrack, type Accessor } from "solid-js"
 import type { NewSessionStartView } from "@/new-session/machine"
 import { useLocation, useNavigate } from "@solidjs/router"
 import { usePlatform } from "@/runtime/platform/platform"
@@ -840,6 +840,28 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
         setInfo(key, next)
       },
       select: navigateTab,
+      addSessionRoute(server: ServerConnection.Key, rootID: string, session: { id: string; parentID?: string }) {
+        return actions.addSessionTab({
+          server,
+          sessionId: rootID,
+          routeSessionId: session.parentID ? session.id : undefined,
+          routeParentId: session.parentID,
+        })
+      },
+      /** Selects a verified route on its root tab, in this window's tab scope. */
+      selectSessionRoute(
+        server: ServerConnection.Key,
+        rootID: string,
+        session: { id: string; parentID?: string },
+        destination?: Parameters<typeof navigateTab>[1],
+      ) {
+        batch(() => {
+          const tab = actions.addSessionRoute(server, rootID, session)
+
+          actions.rememberSessionRoute(tab, session.id, session.parentID)
+          navigateTab({ ...tab, routeSessionId: session.id }, destination)
+        })
+      },
       remember(tab: Tab) {
         preview.activate(tab)
         const key = tabKey(tab)

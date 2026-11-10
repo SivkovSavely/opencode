@@ -1,6 +1,7 @@
 import type { SessionUserActions } from "@opencode/session-ui/message"
 import type { ShellOutputInput } from "@opencode/client/promise"
 import { getFilename, sameDirectory } from "@opencode/util/path"
+import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { isScrollKeyTarget, scrollKey, scrollKeyOwner } from "@opencode/ui/scroll-view"
 import { makeEventListener } from "@solid-primitives/event-listener"
@@ -85,11 +86,10 @@ export function createActiveSessionRegion(input: {
       () => {
         const message = input.timeline.lastUserMessage()
         const info = input.session.data.info()
-        const selection = resolveSessionComposerSelection(info, message?.metadata)
 
-        if (info && selection.agent && selection.model) {
-          local.session.restore({ sessionID: info.id, agent: selection.agent, model: selection.model })
-        }
+        if (!info) return
+        const selection = resolveSessionComposerSelection(info, message?.metadata)
+        local.session.restore({ sessionID: info.id, ...selection })
       },
     ),
   )
@@ -231,7 +231,7 @@ export function createActiveSessionRegion(input: {
 
     if (event.key.length !== 1 || event.key === "Unidentified" || ((event.ctrlKey || event.metaKey) && !paste)) return
 
-    if (state.blocked() || input.session.data.isChild() || !promptRef) return
+    if (state.blocked() || local.model.child()?.unavailable || !promptRef) return
     promptRef.focus()
     setCursorPosition(promptRef, prompt.cursor() ?? promptLength(prompt.current()))
   }
@@ -354,7 +354,7 @@ export function createActiveSessionRegion(input: {
     protectMessageJump: input.timeline.actions.protectMessageJump,
     revert,
     focusInput: () => {
-      if (promptRef && !input.session.data.isChild()) promptRef.focus()
+      if (promptRef && !local.model.child()?.unavailable) promptRef.focus({ preventScroll: true })
     },
     model: () => {
       const selection = controls().model.selection
@@ -422,8 +422,7 @@ export function createActiveSessionRegion(input: {
     },
     quote: {
       source: () => prompt.capture().quoteSource,
-      // A child session has no composer to quote into, and a shell command takes no quotes.
-      available: () => !input.session.data.isChild() && prompt.capture().mode.current() !== "shell",
+      available: () => !local.model.child()?.unavailable && prompt.capture().mode.current() !== "shell",
       add: (text: string, source: QuoteSource, anchor?: ComposerQuoteAnchor) => {
         const item = { type: "quote" as const, text, commentID: uuid() }
         prompt.context.add(item)
@@ -638,6 +637,8 @@ export function ActiveSessionComposerRegion(props: {
   }
 
   const freeLimit = useFreeLimit(() => props.model.composer.model.paid)
+  const selection = () => props.model.composer.model.selection
+  const unavailable = () => selection().child?.()?.unavailable ?? false
 
   return (
     <SessionComposerRegion
@@ -693,7 +694,7 @@ export function ActiveSessionComposerRegion(props: {
             // animates the chat's width.
             <div class="@container">
               <Show
-                when={!freeLimit.active()}
+                when={!freeLimit.active() || unavailable()}
                 fallback={
                   <SessionFreeLimitPanel
                     resetAt={freeLimit.resetAt()}
@@ -701,11 +702,23 @@ export function ActiveSessionComposerRegion(props: {
                   />
                 }
               >
+                <Show when={unavailable() && !props.model.composer.model.loading}>
+                  <div class="flex items-center justify-between gap-2 px-3 py-2">
+                    <div role="status" class="text-13-regular text-v2-text-text-muted">
+                      {language.t("session.child.selectionUnavailable")}
+                    </div>
+                    <Show when={props.session.data.working() && !props.model.composer.view.submit.stopping()}>
+                      <Button type="button" variant="ghost-faint" size="small" onClick={props.model.composer.stop}>
+                        {language.t("ui.promptInput.stop")}
+                      </Button>
+                    </Show>
+                  </div>
+                </Show>
                 <VoiceComposer session={props.session.data.info()}>
                   <Composer
                     model={props.model.composer}
                     borderUnderlay
-                    readOnly={props.model.queue.undoing()}
+                    readOnly={props.model.queue.undoing() || unavailable()}
                     suggestionBoundary={props.suggestionBoundary}
                   />
                 </VoiceComposer>

@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
+import type { SessionInfo } from "@opencode/client/promise"
 import { useLayout } from "@/shell/state/layout"
 import { useGlobal } from "@/runtime/server/runtime"
 import { tabKey, useTabs } from "@/shell/tabs/tabs"
@@ -42,6 +43,17 @@ export function createRouteTabSync() {
     return global.serverCtx(route.server)?.data.session.get(route.sessionId)
   })
 
+  const rootID = createMemo(() => {
+    const route = layout.route()
+
+    if (route.type !== "session") return
+
+    if (preparing()) return route.sessionId
+    const ctx = global.serverCtx(route.server)
+
+    return ctx && cachedRootID(route.sessionId, ctx.data.session.get)
+  })
+
   const currentTab = createMemo(() => {
     const route = layout.route()
 
@@ -49,15 +61,20 @@ export function createRouteTabSync() {
       return tabs.store.find((item) => item.type === "draft" && item.draftID === route.draftID)
 
     if (route.type !== "session") return
+    const root = rootID()
+
+    if (root) {
+      const tab = tabs.sessionTab(route.server, root)
+
+      return tab?.type === "session" && tab.sessionId === root ? tab : undefined
+    }
+
+    // Keep an explicitly selected root/descendant route while its cache fills, never infer an intermediate root.
     const direct = tabs.sessionTab(route.server, route.sessionId)
 
-    if (direct) return direct
-    const parentID = session()?.parentID
-
-    if (!parentID) return
-    const ancestor = global.serverCtx(route.server)?.data.session.root(route.sessionId)
-
-    return (ancestor ? tabs.sessionTab(route.server, ancestor) : undefined) ?? tabs.sessionTab(route.server, parentID)
+    return direct?.type === "session" && (!session()?.parentID || direct.routeSessionId === route.sessionId)
+      ? direct
+      : undefined
   })
 
   // Home's project selection is shared across windows; this window's last project can differ.
@@ -124,29 +141,47 @@ export function createRouteTabSync() {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), RESOLVE_TIMEOUT_MS)
     lookups.set(attempt, { controller, timer })
+    const ctx = global.serverCtx(target.server)
+    const owner = layout.route()
+    const owns = () =>
+      lookups.get(attempt)?.controller === controller &&
+      layout.route() === owner &&
+      global.serverCtx(target.server) === ctx
 
     const lookup = async () => {
-      const ctx = global.serverCtx(target.server)
-
       if (!ctx) throw new Error("Server is not connected")
+      const fetched: SessionInfo[] = []
 
       const fetch = async (sessionID: string) => {
         const info = await ctx.sdk.api.session.get({ sessionID }, { signal: controller.signal })
-        ctx.data.session.remember(info)
+
+        if (!owns() || controller.signal.aborted) throw new Error("Route lookup lost its owner")
+        fetched.push(info)
 
         return info
       }
 
-      // The routed session is always refreshed; its ancestors come from the cache when they are there.
-      const info = await fetch(target.sessionID).catch(() => ctx.data.session.get(target.sessionID))
+      // The routed session is always refreshed; only a request failure falls back to its cached record.
+      const read = await ctx.sdk.api.session
+        .get({ sessionID: target.sessionID }, { signal: controller.signal })
+        .catch(() => undefined)
 
-      if (!info) throw new Error("Session not found")
+      const info = read ?? ctx.data.session.get(target.sessionID)
 
-      return rootSession(info, (sessionID) => {
+      if (info?.id !== target.sessionID) throw new Error(`Session identity mismatch: ${target.sessionID}`)
+
+      if (read) fetched.push(read)
+
+      const root = await rootSession(info, (sessionID) => {
         const cached = ctx.data.session.get(sessionID)
 
         return cached ? Promise.resolve(cached) : fetch(sessionID)
       })
+
+      if (!owns() || controller.signal.aborted) throw new Error("Route lookup lost its owner")
+      batch(() => fetched.forEach(ctx.data.session.remember))
+
+      return root
     }
 
     // A stale or aborted attempt's result is rejected by the machine.
@@ -156,9 +191,11 @@ export function createRouteTabSync() {
         () => ({ type: "resolve.failed", attempt, target }) as const,
       )
       .then((event) => {
+        const owned = owns()
         clearTimeout(timer)
         lookups.delete(attempt)
-        dispatch(event)
+
+        if (owned) dispatch(event)
       })
   }
 
@@ -176,12 +213,7 @@ export function createRouteTabSync() {
         recentKey: tabs.recentKey(),
         pending: preparing(),
         session: session(),
-        rootID:
-          route.type !== "session"
-            ? undefined
-            : preparing()
-              ? route.sessionId
-              : ctx && cachedRootID(route.sessionId, (id) => ctx.data.session.get(id)),
+        rootID: rootID(),
         serverReady: !!ctx,
         addsTabs: settings.appearance.tabLayout() !== "inbox",
       },

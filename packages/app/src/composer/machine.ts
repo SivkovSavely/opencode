@@ -184,7 +184,14 @@ export type ComposerSubmitEffect =
   | { type: "hold.show"; attempt: number; session: ComposerSession; snapshot: SubmitSnapshot }
   /** Removes a cancelled held prompt from the timeline and returns it to the composer it left. */
   | { type: "hold.cancel"; session: ComposerSession; snapshot: SubmitSnapshot; cleared: Prompt | undefined }
-  | { type: "command.run"; attempt: number; prompt: Prompt; run: () => void | Promise<void> }
+  | {
+      type: "command.run"
+      attempt: number
+      prompt: Prompt
+      session: ComposerSession | undefined
+      selection: ComposerSelection
+      run: () => void | Promise<void>
+    }
   | {
       type: "queue.run"
       attempt: number
@@ -453,12 +460,6 @@ function submit(state: ComposerSubmitState, snapshot: SubmitSnapshot, done: Subm
       effects: [{ type: "queue.run", attempt, snapshot, intent: queue }],
     }
 
-  if (snapshot.mode === "normal" && snapshot.clientCommand)
-    return {
-      state: { type: "running", attempt, gate: "none", done },
-      effects: [{ type: "command.run", attempt, prompt: snapshot.draft.prompt, run: snapshot.clientCommand }],
-    }
-
   // Like the TUI, a blank Enter never interrupts; only Stop, Escape and Ctrl+G do.
   if (!queue && blank(snapshot)) return { state, effects: [{ type: "done", done, sent: false }] }
 
@@ -477,6 +478,21 @@ function submit(state: ComposerSubmitState, snapshot: SubmitSnapshot, done: Subm
 
     return { state, effects: [{ type: "notify.missing-selection" }, { type: "done", done, sent: false }] }
   }
+
+  if (snapshot.mode === "normal" && snapshot.clientCommand)
+    return {
+      state: { type: "running", attempt, gate: "none", done },
+      effects: [
+        {
+          type: "command.run",
+          attempt,
+          prompt: snapshot.draft.prompt,
+          session: snapshot.session,
+          selection: snapshot.selection,
+          run: snapshot.clientCommand,
+        },
+      ],
+    }
 
   if (queue)
     return {
