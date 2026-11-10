@@ -2,7 +2,7 @@
 
 ## Current continuation - all remaining features, 2026-11-10
 
-The owner restarted and explicitly requested **"Please continue working till the end."**, then reiterated **"Continue uninterrupted work."** The historical F009/F021 stop boundaries were fulfilled session handoffs, not feature retirement. All remaining independent feature work continues. F010/B21 is committed as `1a52a8ed464e95d85255fbc357f012ad3d1695cd`, `feat(core): add cooperative runtime lifecycle controls`, with `Behavior-Spec: F010`; its three-review budget is closed. F011/B22 is verified for the supported required baseline after its compaction correction, clean independent PASS2 and parent integration. Its review cycle is closed after two passes; the local commit is prepared. Parent next continues F012 and the remaining available specifications without a checkpoint-only stop. F009 is committed as `56c8bb36cfdb6e6f296a42056781fd2712779981`; its verified persistent handoff is `/home/savochek/.local/state/opencode-migration/handoffs/f009-20261109T090513Z.Exrb8TAf/README.md`.
+The owner restarted and explicitly requested **"Please continue working till the end."**, then reiterated **"Continue uninterrupted work."** The historical F009/F021 stop boundaries were fulfilled session handoffs, not feature retirement. All remaining independent feature work continues. F010/B21 is committed as `1a52a8ed464e95d85255fbc357f012ad3d1695cd`, `feat(core): add cooperative runtime lifecycle controls`, with `Behavior-Spec: F010`; its three-review budget is closed. F011/B22 is committed as `c04d8313f86b4371061c11387764174ddf39100e`, `feat(core): retain quota retries and execution-owned deadlines`, with `Behavior-Spec: F011`, after its compaction correction, clean independent PASS2 and parent integration; that two-pass review cycle is closed. F012/B23 is verified for the supported required baseline after clean independent PASS1 and parent integration. Its review cycle is closed after one pass; the authorized local commit is prepared. F013 and all remaining available features follow without a checkpoint-only stop. F009 is committed as `56c8bb36cfdb6e6f296a42056781fd2712779981`; its verified persistent handoff is `/home/savochek/.local/state/opencode-migration/handoffs/f009-20261109T090513Z.Exrb8TAf/README.md`.
 
 Current read-only V1 reference: `baf3cfccf0146a33ef100f3b28b9060c649d8869`. Three NEW follow-ups since the prior F009 reference are optional Skill invocation reason (`7280d476ce`), per-call Task model overrides (`d8f879b244`), and Codex usage/banked-reset commands (`9813952fa6`, integrated by `baf3cfccf0`). None changes F010. They are not assigned F037-F039 IDs. Those missing definitions remain a per-ID attachment gap, not a reason to stop F010. F027 stays permanently retired; no managed model lease/accounting/provider restriction or F024/F030 prerequisite is restored. Other managed specifications remain future scope with synthetic authority only.
 
@@ -108,7 +108,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F009 | verified               | B20     | Committed 56c8bb36; supported baseline parent-accepted, final corrections NOT independently re-reviewed; all 3 passes exhausted.                                                |
 | F010 | verified               | B21     | Native lifecycle/UI/cache supported baseline parent-accepted after final regressions and canonical check; all3 reviews exhausted, final corrections NOT independently re-reviewed, no clean verdict. |
 | F011 | verified | B22 | Typed429 policy and durable model/owned-compaction waits accepted after clean PASS2 and parent validation; bounded unowned/background capability remains explicit. |
-| F012 | source-only    | -       | Attempt/deadline-bound one-shot manual wake and UI races depend on F009-F011.                                                         |
+| F012 | verified | B23 | Attempt-bound native wake, generated authenticated API and active Web action accepted after clean PASS1 and parent validation; recovered deadlines remain timer-only. |
 | F013 | source-only    | -       | Location-scoped MCP connection is not a durable session grant across every model-facing lookup.                                       |
 | F014 | partial        | B08     | Callback-state isolation fixed; replacement/commit ownership and account-scope decisions remain unverified.                            |
 | F015 | source-only    | -       | Worktree backend exists; external discovery, request capture and actual execution isolation need assertions.                          |
@@ -3573,6 +3573,106 @@ Parent verified containment, explicitly staged the exact14 intended files and re
 all actual cached contents. Final documentary acceptance edits are separately
 reviewed from index blobs. No functional source changed after validation; no public
 or database schema changed, so native API/database generation is not required.
-The authorized conventional local commit is prepared with `Behavior-Spec: F011`;
-its exact SHA belongs in the next ledger update without amendment. F012 and the
-remaining available features follow immediately, with F027 permanently retired.
+The authorized local commit is `c04d8313f86b4371061c11387764174ddf39100e`,
+`feat(core): retain quota retries and execution-owned deadlines`, with
+`Behavior-Spec: F011`. F012 and the remaining available features follow, with
+F027 permanently retired.
+
+## B23 - F012 manual Retry Now
+
+Status: **verified for the supported required baseline after clean independent
+PASS1 and parent integration**. Reviewer `ses_e3c7f2d5effemzucZXZkdZTR9R` inspected
+all25 paths, the complete crosswalk, relevant callers and retained evidence,
+returned PASS with no actionable findings, and made no changes. The review cycle
+is CLOSED after one of at most three passes; no additional pass is needed. Parent
+integration uses `/home/savochek/ExternalProjects/opencode-v2.2.5`, common Git
+directory `/home/savochek/ExternalProjects/opencode/.git`, branch
+`personal-v2.2.5`, with F011 commit `c04d8313f86b4371061c11387764174ddf39100e`
+as its base. The exclusive writer did not stage, commit or start F013.
+
+The existing process-global SessionExecution owns a local, one-shot
+Session/attempt/absolute-deadline wake attached to its current permit. The existing
+wait races timer, manual signal and drain, then uses the native checkpoint,
+ownership guard and fenced transition. A stale, duplicate, absent, cancelled,
+locally unowned or draining wait returns false without admitting work. No new
+processor, scheduler, durable wake flag, event or database migration is introduced.
+F011 attempt/budget/deadline behavior and F010 Stop/drain precedence remain intact.
+Foreground compaction does not acquire a Web model-retry wake capability.
+
+The authenticated experimental operation is
+`POST /api/experimental/session/:sessionID/retry`, identifier
+`experimental.session.retry`, returning `{accepted:boolean}`. Protocol OpenAPI,
+native Promise/Effect clients and CLI catalog are generated; the catalog now has
+187 operations. Repeated generation is byte-identical across all six artifacts;
+all 186 previous operations/catalog entries and 388 previous schemas are
+structurally unchanged. Native codegen also emits its usual deprecated SDK alias;
+no legacy protocol discriminator or manual generated edit was added.
+
+The production Web timeline captures its native scoped SDK, Session, directory and
+exact tuple synchronously. Only the active retry row receives the action.
+Server/Session/attempt/deadline generation guards cover success, failure and
+finalization, including old A resolving true after accepted B. False acknowledgments
+unlock without false feedback, relevant failures are visible, and the one-second
+clamped countdown never wakes work. The native composer draft, image bytes,
+session context and transcript survive clicking and server navigation. English
+LTR desktop and narrow English RTL are exercised with the real timeline components.
+
+Recovered future deadlines deliberately remain timer-only: a persisted deadline
+does not imply a recreated wake handle and is not shortened or erased. TUI,
+new numeric validation, automatic probing and managed-model restrictions are not
+added. F027 stays retired. Lost-ack UI recovery timing, restart manual wake, real
+devices/Windows and provider-attempt continuity across OS process death are not
+certified.
+
+Owning evidence: Core266/0fail (2,514 assertions), randomized manual80/0fail,
+authenticated native HTTP/provider20/0fail repetitions, Server owning6/0fail,
+component40/0fail repetitions and built Web10/0fail repetitions, with browser
+workers at most2 and retries0. Separate Bun and official package typechecks pass
+for Core, Server, Protocol, Client, CLI, SessionUI, UI and App. Protocol10,
+SessionUI337, UI318, App unit1,073 and browser-runtime305 tests pass. Focused lint
+reports19 existing harness warnings/0errors; focused Effect-pattern scan passes.
+
+Broader checks remain **not green**: final whole Core7,546pass/32skip/11fail,
+all occupied fixed-port8080 GitLab OAuth; whole Server123pass/1skip/2fail plus
+one unhandled ESRCH error (unmodified missing-folder404/200 and persistent-PTY
+timeout; no pre-F012 Server baseline was executed, so neutrality is not claimed);
+whole Client304pass/1fail (old group snapshot omits existing `runtime`);
+whole composer34pass/1fail (old slash-command list omits existing lifecycle
+commands); App E2E types retain13 audited diagnostics. Baseline and comparison
+entry benchmarks both fail all3 cases with no valid timing metrics. Warm component
+evidence does not establish a cold optimizer run; the inherited cache-deletion
+denial is not bypassed. Historical command-palette16/5 and cache-repeat limitations
+remain disclosed, not reclassified as passing or fixed incidentally.
+
+Complete explicit 16-contract/36-acceptance/7-diagnostic/4-decision crosswalk,
+genuine reds, unsuccessful fixture iterations and limits:
+`/tmp/opencode/f012-work/IMPLEMENTATION-REPORT.md`. Exact actual cwd/argv/exits and
+emitted counters are in `commands.executed.log`; the narrative is `commands.md`.
+`changed-paths.txt`, `source-sha256.txt`, `canonical-paths.txt`, `final-checkout.txt`
+and `owned-cleanup.txt` retain the writer-era scope, containment, HEAD/index and
+owned-fixture cleanup evidence. Parent integration records are separate from those
+pre-integration snapshots. No live service, user database, account, provider,
+production WorkQueue or separate-checkout implementation occurred. This evidence
+does not certify fleet/cutover, exactly-once execution or F020 reconnect behavior.
+
+Parent independently ran the canonical root check:35/35tasks,0cached,
+Turbo15.377s,2,123 unsuppressed warnings/0errors (`logs/parent-root-pass1.log`).
+The package-local native selection independently passed266/0fail,2,514assertions,
+five files (`logs/parent-core-pass1.log`); the authenticated HTTP/provider owner
+passed2/0fail,20assertions (`logs/parent-http-pass1.log`). Both runtime checks used
+the complete private environment and disposable native services. ROOT compression
+preceded independent review. These checks do not erase the disclosed whole-suite
+failures or establish a missing baseline.
+
+Parent verified actual target containment, explicitly staged exactly25 intended
+paths, and reviewed all1,786 lines of their complete actual cached diffs, including
+both new tests and all six generated artifacts. Every staged blob matched the
+writer's recorded SHA256 before the documentary integration update. Native
+structural comparison confirms only `experimental.session.retry` is new: all186
+prior operations/catalog entries and388 schemas are unchanged, with187 total
+operations and no new schema (`logs/parent-staged-structure.log`). No functional
+source changed during parent integration. Final documentary edits are separately
+reviewed from index blobs, followed by a fresh canonical check and final hash/scope
+verification. The authorized conventional local commit is prepared with
+`Behavior-Spec: F012`; its exact SHA belongs in the next ledger update without
+amendment. F013 and the remaining available features follow, with F027 retired.

@@ -4378,6 +4378,15 @@ export type ExperimentalSessionSkillInput = {
 
 export type ExperimentalSessionSkillOutput = void
 
+export type ExperimentalSessionRetryInput = {
+  readonly sessionID: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly attempt: number
+  readonly at: number
+}
+
+export type ExperimentalSessionRetryOutput = { accepted: boolean }
+
 export type ExperimentalSessionWaitInput = { readonly sessionID: string }
 
 export type ExperimentalSessionWaitOutput = void

@@ -47,7 +47,7 @@ export interface Execution {
   readonly ready: Effect.Effect<void, StepFailedError>
   readonly prepare: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E | StepFailedError>
   readonly progress: Effect.Effect<void>
-  readonly retry: (at: number | null) => Effect.Effect<void, StepFailedError>
+  readonly retry: (at: number | null, attempt?: number) => Effect.Effect<void, StepFailedError>
 }
 
 export type DrainResult = Data.TaggedEnum<{

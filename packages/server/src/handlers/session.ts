@@ -1,5 +1,6 @@
 import { Instance } from "@opencode/core/instance/service"
 import { Session } from "@opencode/core/session"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionStats } from "@opencode/core/session/stats"
 import { SessionTitle } from "@opencode/core/session/title"
 import { SessionTransfer } from "@opencode/core/session/transfer"
@@ -37,6 +38,7 @@ function missingForm(id: Form.ID) {
 export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handlers) =>
   Effect.gen(function* () {
     const session = yield* Session.Service
+    const execution = yield* SessionExecution.Service
     const transfer = yield* SessionTransfer.Service
     const instructions = yield* InstructionEntry.Service
     const instances = yield* Instance.Service
@@ -641,6 +643,13 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
           return session
             .log({ sessionID: ctx.params.sessionID, after: ctx.query.after, follow: ctx.query.follow })
             .pipe(Stream.orDie)
+        }),
+      )
+      .handle(
+        "session.retry",
+        Effect.fn(function* (ctx) {
+          yield* requireSession(ctx.params.sessionID)
+          return { accepted: yield* execution.retryNow(ctx.params.sessionID, ctx.payload) }
         }),
       )
       .handle(

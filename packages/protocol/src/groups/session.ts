@@ -40,6 +40,7 @@ import { EventLog } from "@opencode/schema/event-log"
 import { FileDiff } from "@opencode/schema/file-diff"
 import { Form } from "@opencode/schema/form"
 import { PublicSessionMessage } from "./message.js"
+import { LocationQuery } from "./location.js"
 
 const SessionActive = Schema.Struct({
   type: Schema.Literal("running"),
@@ -528,6 +529,22 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           summary: "Compact session",
           description:
             "Queue a summary of the session's history. Steers by default: it runs before the next model call, ahead of queued messages.",
+        }),
+      ),
+    )
+    .add(
+      HttpApiEndpoint.post("session.retry", "/api/experimental/session/:sessionID/retry", {
+        params: { sessionID: Session.ID },
+        query: LocationQuery,
+        payload: Schema.Struct({ attempt: Schema.Number, at: Schema.Number }),
+        success: Schema.Struct({ accepted: Schema.Boolean }),
+        error: SessionNotFoundError,
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.session.retry",
+          summary: "Retry now",
+          description:
+            "Experimental: may change without compatibility guarantees. Release the matching locally owned scheduled retry wait without admitting new work.",
         }),
       ),
     )

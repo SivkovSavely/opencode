@@ -585,6 +585,17 @@ export type ExperimentalSessionSkillOperation<E = never> = (
   input: ExperimentalSessionSkillInput,
 ) => Effect.Effect<ExperimentalSessionSkillOutput, E>
 
+export type ExperimentalSessionRetryInput = {
+  readonly sessionID: Session.ID
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly attempt: number
+  readonly at: number
+}
+export type ExperimentalSessionRetryOutput = { readonly accepted: boolean }
+export type ExperimentalSessionRetryOperation<E = never> = (
+  input: ExperimentalSessionRetryInput,
+) => Effect.Effect<ExperimentalSessionRetryOutput, E>
+
 export type ExperimentalSessionWaitInput = { readonly sessionID: Session.ID }
 export type ExperimentalSessionWaitOutput = void
 export type ExperimentalSessionWaitOperation<E = never> = (
@@ -1460,6 +1471,7 @@ export interface ExperimentalSessionApi<E = never> {
   readonly import: ExperimentalSessionImportOperation<E>
   readonly export: ExperimentalSessionExportOperation<E>
   readonly skill: ExperimentalSessionSkillOperation<E>
+  readonly retry: ExperimentalSessionRetryOperation<E>
   readonly wait: ExperimentalSessionWaitOperation<E>
   readonly instructions: {
     readonly entry: {

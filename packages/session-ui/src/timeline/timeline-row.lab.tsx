@@ -4,7 +4,7 @@ import type {
   SessionMessageInfo,
   SessionMessageUser,
 } from "@opencode/client/promise"
-import { createEffect, createMemo, For, onCleanup, onMount } from "solid-js"
+import { createEffect, createMemo, For, onCleanup, onMount, Show } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { createStore } from "solid-js/store"
 import type { SessionDocument } from "../document"
@@ -330,6 +330,124 @@ export const ProviderRetry = {
     />
   ),
 }
+
+function ManualRetryStory() {
+  const [state, setState] = createStore({
+    server: "server-a",
+    session: CURRENT_SESSION_ID,
+    attempt: 3,
+    at: Date.now() + 10_000,
+    mismatch: false,
+    idle: false,
+    capable: true,
+    mounted: true,
+    requests: Array<{ attempt: number; at: number; key: string; settled: boolean }>(),
+  })
+
+  const pending = new Map<number, { resolve: (accepted: boolean) => void; reject: (error: Error) => void }>()
+
+  const document = createMemo(() => ({
+    ...retryDocument,
+    sessionID: state.session,
+    status: state.idle
+      ? { type: "idle" as const }
+      : {
+          type: "retry" as const,
+          attempt: state.attempt,
+          next: state.at + (state.mismatch ? 1 : 0),
+          message: "Fixture quota wait",
+        },
+    messages: [
+      ...retryDocument.messages.map((message) => ({
+        ...message,
+        id: `${message.id}_historical`,
+        time: { ...message.time, created: message.time.created - 10_000, completed: message.time.created - 9000 },
+      })),
+      ...retryDocument.messages.map((message) =>
+        message.type !== "assistant" || !message.retry
+          ? message
+          : {
+              ...message,
+              retry: {
+                ...message.retry,
+                attempt: state.attempt,
+                at: state.at,
+                error: { ...message.retry.error, message: "Fixture quota wait" },
+              },
+            },
+      ),
+    ],
+  }))
+
+  const retry = (tuple: { attempt: number; at: number }) => {
+    const index = state.requests.length
+    setState("requests", [...state.requests, { ...tuple, key: `${state.server}/${state.session}`, settled: false }])
+
+    return new Promise<boolean>((resolve, reject) => pending.set(index, { resolve, reject }))
+  }
+
+  const settle = (index: number, result: boolean | Error) => {
+    const request = pending.get(index)
+
+    if (!request) return
+    pending.delete(index)
+    setState("requests", index, "settled", true)
+
+    if (result instanceof Error) return request.reject(result)
+    request.resolve(result)
+  }
+
+  return (
+    <section class="mx-auto flex w-full max-w-[720px] flex-col gap-4 p-4">
+      <div class="flex flex-wrap gap-3">
+        <button onClick={() => setState("attempt", (value) => value + 1)}>Next attempt</button>
+        <button onClick={() => setState("at", (value) => value + 123)}>Next deadline</button>
+        <button onClick={() => setState("mismatch", (value) => !value)}>Toggle deadline mismatch</button>
+        <button onClick={() => setState("server", (value) => (value === "server-a" ? "server-b" : "server-a"))}>
+          Switch server
+        </button>
+        <button
+          onClick={() =>
+            setState("session", (value) => (value === CURRENT_SESSION_ID ? "session-other" : CURRENT_SESSION_ID))
+          }
+        >
+          Switch session
+        </button>
+        <button onClick={() => setState("idle", (value) => !value)}>Toggle idle</button>
+        <button onClick={() => setState("capable", (value) => !value)}>Toggle capability</button>
+        <button onClick={() => setState("mounted", (value) => !value)}>Toggle mount</button>
+      </div>
+      <output aria-label="Request count">{state.requests.length}</output>
+      <For each={state.requests}>
+        {(request, index) => (
+          <div class="flex flex-wrap gap-3">
+            <output aria-label={`Request ${index() + 1}`}>{JSON.stringify(request)}</output>
+            <button disabled={request.settled} onClick={() => settle(index(), true)}>
+              Accept {index() + 1}
+            </button>
+            <button disabled={request.settled} onClick={() => settle(index(), false)}>
+              No-op {index() + 1}
+            </button>
+            <button disabled={request.settled} onClick={() => settle(index(), new Error("Synthetic unavailable"))}>
+              Fail {index() + 1}
+            </button>
+          </div>
+        )}
+      </For>
+      <CurrentSessionProviders document={document()}>
+        <Show when={state.mounted}>
+          <SessionTimeline
+            document={document()}
+            retryKey={`${state.server}/${state.session}`}
+            onRetry={state.capable ? retry : undefined}
+          />
+        </Show>
+      </CurrentSessionProviders>
+    </section>
+  )
+}
+
+export const ManualRetry = { render: () => <ManualRetryStory /> }
 
 const noticeUser = { id: "msg_notice_user", type: "user", text: "Run it", time: { created: STORY_TIME } } as const
 

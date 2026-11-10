@@ -345,6 +345,16 @@ function MessageTimelineView(
     foldUserMessages: settings.general.foldUserMessages,
     sessionID: () => sessionID()!,
     status: sessionStatus,
+    retryKey: () => `${server.key}/${sessionID()}`,
+    onRetry: (retry: { attempt: number; at: number }) => {
+      const id = sessionID()
+
+      if (!id) return Promise.resolve(false)
+      const api = server.ctx.sdk.api
+      const request = { sessionID: id, location: { directory: sessionDirectory() }, ...retry }
+
+      return api.experimental.session.retry(request).then((response) => response.accepted)
+    },
     projection,
     presentation: (message: SessionMessageUser) => {
       const value = readPromptPresentation(message.metadata)

@@ -99,6 +99,8 @@ import type {
   ExperimentalSessionExportOutput,
   ExperimentalSessionSkillInput,
   ExperimentalSessionSkillOutput,
+  ExperimentalSessionRetryInput,
+  ExperimentalSessionRetryOutput,
   ExperimentalSessionWaitInput,
   ExperimentalSessionWaitOutput,
   ExperimentalSessionInstructionsEntryListInput,
@@ -906,6 +908,15 @@ const EndpointExperimentalSessionSkill = (raw: RawClient["server.session"]) => (
     }).pipe(Effect.mapError(mapClientError)),
   )
 
+const EndpointExperimentalSessionRetry = (raw: RawClient["server.session"]) => (input: ExperimentalSessionRetryInput) =>
+  preserveEffect<ExperimentalSessionRetryOutput>()(
+    raw["session.retry"]({
+      params: { sessionID: input["sessionID"] },
+      query: { location: input["location"] },
+      payload: { attempt: input["attempt"], at: input["at"] },
+    }).pipe(Effect.mapError(mapClientError)),
+  )
+
 const EndpointExperimentalSessionWait = (raw: RawClient["server.session"]) => (input: ExperimentalSessionWaitInput) =>
   preserveEffect<ExperimentalSessionWaitOutput>()(
     raw["session.wait"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
@@ -955,6 +966,7 @@ const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
   import: EndpointExperimentalSessionImport(raw),
   export: EndpointExperimentalSessionExport(raw),
   skill: EndpointExperimentalSessionSkill(raw),
+  retry: EndpointExperimentalSessionRetry(raw),
   wait: EndpointExperimentalSessionWait(raw),
   instructions: {
     entry: {

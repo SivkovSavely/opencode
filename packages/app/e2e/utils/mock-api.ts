@@ -589,6 +589,14 @@ const Group = HttpApiGroup.make("mock")
     }),
   )
   .add(
+    HttpApiEndpoint.post("sessionRetry", "/api/experimental/session/:sessionID/retry", {
+      params: SessionParams,
+      payload: Schema.Struct({ attempt: Schema.Number, at: Schema.Number }),
+      success: Schema.Struct({ accepted: Schema.Boolean }),
+      error: Unsupported,
+    }),
+  )
+  .add(
     HttpApiEndpoint.post("sessionWait", "/api/experimental/session/:sessionID/wait", {
       params: SessionParams,
       success: NoContent,
