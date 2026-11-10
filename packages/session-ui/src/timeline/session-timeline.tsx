@@ -13,6 +13,8 @@ export type SessionTimelineProps = {
   document: SessionDocument
   presentation?: Record<string, SessionUserPresentation | undefined>
   actions?: SessionUserActions
+  retryKey?: string
+  onRetry?: (retry: { attempt: number; at: number }) => Promise<boolean>
   reasoningMode?: ReasoningMode
   shellToolDefaultOpen?: boolean
   editToolDefaultOpen?: boolean
@@ -40,6 +42,10 @@ export function SessionTimeline(props: SessionTimelineProps) {
   const renderer = createSessionTimelineRowRenderer({
     sessionID: () => props.document.sessionID,
     status: () => props.document.status,
+    retryKey: () => props.retryKey ?? props.document.sessionID,
+    get onRetry() {
+      return props.onRetry
+    },
     projection,
     presentation: (message) => props.presentation?.[message.id],
     actions: props.actions,

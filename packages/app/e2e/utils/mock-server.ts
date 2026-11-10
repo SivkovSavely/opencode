@@ -187,6 +187,12 @@ export interface MockServerConfig {
   sessionStatus?: Resolvable<Record<string, { type: string }>>
   inbox?: unknown[] | (() => unknown[])
   onPrompt?: (input: { sessionID: string; body: Schema.JsonObject }) => void
+  onRetry?: (input: {
+    sessionID: string
+    directory: string
+    attempt: number
+    at: number
+  }) => { accepted: boolean } | Promise<{ accepted: boolean }>
   onCompact?: (input: { sessionID: string; body: Schema.JsonObject }) => void
   // POST /api/session/:id/fork creates `<id>_fork` in the same directory. The hook may hold the request, or return an
   // answer to replace the response.
@@ -1729,6 +1735,21 @@ function mockHandlers(
           Effect.succeed({
             interrupted: resolve(config.sessionStatus ?? {})[ctx.params.sessionID]?.type === "running",
           }),
+        sessionRetry: (ctx) => {
+          const retry = config.onRetry
+
+          if (!retry) return unsupported("wake a retry", "onRetry")
+
+          return Effect.promise(() =>
+            Promise.resolve(
+              retry({
+                sessionID: ctx.params.sessionID,
+                directory: requestDirectory(config, ctx.request),
+                ...ctx.payload,
+              }),
+            ),
+          )
+        },
         // The mock runs no agent loop, so every session is already idle.
         sessionWait: () => noContent,
         sessionRevertStage: (ctx) => {

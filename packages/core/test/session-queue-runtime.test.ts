@@ -776,6 +776,169 @@ for (const background of [false, true])
       }),
   )
 
+for (const outcome of ["success", "terminal"] as const)
+  it.effect(`manual retry wakes the existing quota chain through ${outcome}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const execution = yield* SessionExecution.Service
+      const client = yield* TestLLM.Test
+      const bus = yield* Bus.Service
+      const database = yield* Database.Service
+      const ownership = yield* SessionExecutionStore.make(database.db)
+      const scheduled = yield* Queue.unbounded<{ attempt: number; at: number }>()
+      yield* bus.subscribe(SessionEvent.RetryScheduled).pipe(
+        Stream.filter((event) => event.data.sessionID === fixture.session.id),
+        Stream.runForEach((event) => Queue.offer(scheduled, event.data)),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const quota = Stream.fail(
+        RequestExecutor.httpFailure({
+          message: "Quota exhausted",
+          url: "https://provider.test/chat",
+          status: 429,
+          responseBody: '{"error":{"type":"usage_limit_reached","resets_in_seconds":604800}}',
+        }),
+      )
+      yield* client.push(
+        quota,
+        quota,
+        outcome === "success"
+          ? TestLLM.text("Finished after manual retries", "manual-answer")
+          : Stream.fail(
+              RequestExecutor.httpFailure({
+                message: "Invalid request",
+                url: "https://provider.test/chat",
+                status: 400,
+              }),
+            ),
+      )
+      expect(yield* execution.retryNow(fixture.session.id, { attempt: 2, at: 604_801_000 })).toBe(false)
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "Keep this input", resume: false })
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      const first = yield* Queue.take(scheduled)
+      expect(first).toMatchObject({ attempt: 2, at: 604_801_000 })
+      const active = yield* ownership.read(fixture.session.id)
+      expect(yield* execution.retryNow(fixture.session.id, { ...first, attempt: 3 })).toBe(false)
+      expect(yield* execution.retryNow(fixture.session.id, { ...first, at: first.at + 1 })).toBe(false)
+      expect(yield* execution.retryNow(fixture.session.id, { attempt: -0.5, at: Number.MAX_VALUE })).toBe(false)
+      expect(
+        (yield* Effect.all(
+          [execution.retryNow(fixture.session.id, first), execution.retryNow(fixture.session.id, first)],
+          {
+            concurrency: 2,
+          },
+        )).filter(Boolean),
+      ).toEqual([true])
+      const second = yield* Queue.take(scheduled)
+      expect(second).toMatchObject({ attempt: 3, at: 604_801_000 })
+      expect(yield* client.requests()).toHaveLength(2)
+      expect(yield* ownership.read(fixture.session.id)).toMatchObject({
+        id: active?.id,
+        owner: active?.owner,
+        fence: active?.fence,
+        state: "retry_wait",
+        retry_at: second.at,
+      })
+      expect(yield* execution.retryNow(fixture.session.id, first)).toBe(false)
+      expect(yield* execution.retryNow(fixture.session.id, second)).toBe(true)
+      expect(yield* execution.retryNow(fixture.session.id, second)).toBe(false)
+      yield* Fiber.await(work)
+      yield* execution.awaitIdle(fixture.session.id)
+      expect(yield* client.requests()).toHaveLength(3)
+      expect(yield* Clock.currentTimeMillis).toBe(0)
+      expect(yield* ownership.read(fixture.session.id)).toMatchObject({
+        id: active?.id,
+        fence: active?.fence,
+        state: outcome === "success" ? "completed" : "failed",
+        retry_at: null,
+      })
+      const messages = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
+      expect(messages.filter((message) => message.type === "user")).toMatchObject([{ text: "Keep this input" }])
+      expect(messages.flatMap((message) => (message.type === "assistant" ? message.content : []))).toMatchObject(
+        outcome === "success" ? [{ type: "text", text: "Finished after manual retries" }] : [],
+      )
+      expect(yield* execution.retryNow(fixture.session.id, second)).toBe(false)
+    }),
+  )
+
+for (const boundary of ["stop", "drain", "draining", "successor", "timer", "cancelled"] as const)
+  it.effect(`manual retry preserves ${boundary} precedence`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const execution = yield* SessionExecution.Service
+      const client = yield* TestLLM.Test
+      const bus = yield* Bus.Service
+      const database = yield* Database.Service
+      const ownership = yield* SessionExecutionStore.make(database.db)
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      // Hold after the durable commit, but before the runner can start waiting.
+      const unsubscribe = yield* bus.listen((event) =>
+        event.type === SessionEvent.RetryScheduled.type
+          ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+          : Effect.void,
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
+      yield* client.push(
+        Stream.fail(
+          RequestExecutor.httpFailure({
+            message: "Quota exhausted",
+            url: "https://provider.test/chat",
+            status: 429,
+            responseHeaders: { "retry-after": "604800" },
+          }),
+        ),
+      )
+      yield* execution.configureRuntime(true)
+      yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "One execution only", resume: false })
+      const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild)
+      yield* Deferred.await(entered)
+      const active = yield* ownership.read(fixture.session.id)
+      if (!active) return yield* Effect.die("Missing manual retry execution")
+      const tuple = { attempt: 2, at: 604_800_000 }
+      expect(active).toMatchObject({ state: "retry_wait", retry_at: tuple.at })
+      if (boundary === "cancelled")
+        yield* database.db
+          .update(SessionExecutionTable)
+          .set({ desired_active: false, retry_at: null })
+          .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+      if (boundary === "draining") yield* execution.requestRuntime("restart")
+      expect(yield* execution.retryNow(fixture.session.id, tuple)).toBe(
+        boundary !== "cancelled" && boundary !== "draining",
+      )
+      if (boundary === "stop") expect(yield* execution.interrupt(fixture.session.id)).toBe(true)
+      if (boundary === "drain") {
+        yield* execution.requestRuntime("restart")
+        expect(yield* execution.retryNow(fixture.session.id, tuple)).toBe(false)
+      }
+      if (boundary === "successor")
+        yield* database.db
+          .update(SessionExecutionTable)
+          .set({ owner: "manual-successor", fence: active.fence + 1, retry_at: tuple.at + 17 })
+          .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+      if (boundary === "timer" || boundary === "cancelled") yield* TestClock.adjust(tuple.at)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.await(work)
+      yield* execution.awaitIdle(fixture.session.id)
+      if (boundary === "drain" || boundary === "draining") yield* execution.awaitRuntimeStop
+      expect(yield* execution.retryNow(fixture.session.id, tuple)).toBe(false)
+      expect(yield* client.requests()).toHaveLength(boundary === "timer" ? 2 : 1)
+      expect(yield* ownership.read(fixture.session.id)).toMatchObject(
+        boundary === "successor"
+          ? { owner: "manual-successor", fence: active.fence + 1, retry_at: tuple.at + 17 }
+          : {
+              state:
+                boundary === "timer"
+                  ? "completed"
+                  : boundary === "drain" || boundary === "draining"
+                    ? "parked"
+                    : "cancelled",
+            },
+      )
+    }),
+  )
+
 for (const boundary of ["waiting", "scheduling", "preparation", "cancelled", "successor"] as const)
   it.effect(`quota retry retains its deadline and cannot dispatch after ${boundary}`, () =>
     Effect.gen(function* () {

@@ -1,13 +1,23 @@
-import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, on, onCleanup, Show } from "solid-js"
+import { createStore } from "solid-js/store"
 import type { SessionStatus } from "@opencode/client/promise"
 import { useI18n } from "@opencode/ui/context/i18n"
 import { Card } from "@opencode/ui/card"
 import { Icon } from "@opencode/ui/icon"
 import { TextShimmer } from "@opencode/ui/text-shimmer"
 import { Tooltip } from "@opencode/ui/tooltip"
+import { Button } from "@opencode/ui/button"
 import { SessionErrorMessage } from "./session-error"
 
-export function SessionRetry(props: { status: SessionStatus; show?: boolean }) {
+export type SessionRetryProps = {
+  status: SessionStatus
+  sessionStatus: SessionStatus
+  show?: boolean
+  retryKey?: string
+  onRetry?: (retry: { attempt: number; at: number }) => Promise<boolean>
+}
+
+export function SessionRetry(props: SessionRetryProps) {
   const i18n = useI18n()
 
   const retry = createMemo(() => {
@@ -16,7 +26,54 @@ export function SessionRetry(props: { status: SessionStatus; show?: boolean }) {
     return props.status
   })
 
-  const [seconds, setSeconds] = createSignal(0)
+  const [state, setState] = createStore({
+    seconds: 0,
+    generation: Symbol(),
+    pending: false,
+    accepted: false,
+    error: false,
+  })
+
+  const key = createMemo(() => {
+    const current = retry()
+
+    if (!current || !props.onRetry || props.show === false) return
+    const active = props.sessionStatus
+
+    // The App reports a busy session and the assistant row supplies its raw retry tuple.
+    if (active.type === "idle") return
+    if (active.type === "retry" && (active.attempt !== current.attempt || active.next !== current.next)) return
+
+    return JSON.stringify([props.retryKey, current.attempt, current.next])
+  })
+
+  const generation = createMemo(() => (key() ? Symbol(key()) : undefined))
+  const blocked = () => state.generation === generation() && (state.pending || state.accepted)
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+  })
+
+  const activate = async () => {
+    const current = retry()
+    const owner = generation()
+    const request = props.onRetry
+
+    if (!current || !owner || !request || blocked()) return
+    setState({ generation: owner, pending: true, accepted: false, error: false })
+    const relevant = () => !disposed && generation() === owner && state.generation === owner
+
+    try {
+      const accepted = await request({ attempt: current.attempt, at: current.next })
+
+      if (relevant()) setState("accepted", accepted)
+    } catch {
+      if (relevant()) setState("error", true)
+    } finally {
+      if (relevant()) setState("pending", false)
+    }
+  }
+
   createEffect(
     on(retry, (current) => {
       if (!current) return
@@ -24,8 +81,8 @@ export function SessionRetry(props: { status: SessionStatus; show?: boolean }) {
       const update = () => {
         const next = retry()?.next
 
-        if (!next) return
-        setSeconds(Math.round((next - Date.now()) / 1000))
+        if (next === undefined) return
+        setState("seconds", Math.max(0, Math.round((next - Date.now()) / 1000)))
       }
 
       update()
@@ -52,7 +109,7 @@ export function SessionRetry(props: { status: SessionStatus; show?: boolean }) {
     const current = retry()
 
     if (!current) return ""
-    const count = Math.max(0, seconds())
+    const count = state.seconds
 
     if (count > 0) return i18n.plural("ui.sessionTurn.retry.attemptWaiting", count, { attempt: current.attempt })
 
@@ -82,6 +139,23 @@ export function SessionRetry(props: { status: SessionStatus; show?: boolean }) {
                     <TextShimmer text={line()} active />
                   </div>
                 )}
+              </Show>
+              <Show when={generation()}>
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="small"
+                  class="mt-2 max-w-full"
+                  disabled={blocked()}
+                  onClick={activate}
+                >
+                  {i18n.t("ui.sessionTurn.retry.now")}
+                </Button>
+              </Show>
+              <Show when={state.generation === generation() && state.error}>
+                <div role="alert" class="mt-2 text-v2-state-fg-danger">
+                  {i18n.t("ui.sessionTurn.retry.failed")}
+                </div>
               </Show>
             </div>
           </div>

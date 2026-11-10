@@ -27560,6 +27560,99 @@
       "transport": "sse"
     },
     {
+      "operationId": "experimental.session.retry",
+      "command": [
+        "experimental",
+        "session",
+        "retry"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/session/{sessionID}/retry",
+      "summary": "Retry now",
+      "description": "Experimental: may change without compatibility guarantees. Release the matching locally owned scheduled retry wait without admitting new work.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "location",
+          "in": "query",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "directory": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absolute path of the directory."
+              }
+            },
+            "additionalProperties": false
+          },
+          "required": false,
+          "description": "Location to run the request in, sent as location[directory]. Omit to use the server's default location."
+        }
+      ],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "attempt": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "string",
+                      "enum": [
+                        "Infinity",
+                        "-Infinity",
+                        "NaN"
+                      ]
+                    }
+                  ]
+                },
+                "at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "string",
+                      "enum": [
+                        "Infinity",
+                        "-Infinity",
+                        "NaN"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "attempt",
+                "at"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": true
+      },
+      "transport": "http"
+    },
+    {
       "operationId": "experimental.session.skill",
       "command": [
         "experimental",

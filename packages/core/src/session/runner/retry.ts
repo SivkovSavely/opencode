@@ -102,7 +102,7 @@ export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID, execution?
               at,
               error: input.error,
             },
-            { commit: () => execution?.retry(at) ?? Effect.void },
+            { commit: () => execution?.retry(at, input.decision.attempt) ?? Effect.void },
           )
           .pipe(Effect.asVoid),
       )

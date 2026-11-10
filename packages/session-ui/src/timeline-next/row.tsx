@@ -103,6 +103,8 @@ export type SessionUserPresentation = {
 export function createNextTimelineRowRenderer(input: {
   sessionID: Accessor<string>
   status: Accessor<SessionStatus>
+  retryKey?: Accessor<string>
+  onRetry?: (retry: { attempt: number; at: number }) => Promise<boolean>
   projection: Projection
   presentation: (message: SessionMessageUser) => SessionUserPresentation | undefined
   actions?: SessionUserActions
@@ -1585,6 +1587,9 @@ export function createNextTimelineRowRenderer(input: {
             <SessionRetry
               status={{ type: "retry", attempt: current().attempt, message: current().message, next: current().next }}
               show={input.projection.activeMessageID() === current().userMessageID}
+              sessionStatus={input.status()}
+              retryKey={input.retryKey?.() ?? input.sessionID()}
+              onRetry={input.onRetry}
             />
           </div>
         </Frame>

@@ -93,6 +93,8 @@ import type {
   ExperimentalSessionExportOutput,
   ExperimentalSessionSkillInput,
   ExperimentalSessionSkillOutput,
+  ExperimentalSessionRetryInput,
+  ExperimentalSessionRetryOutput,
   ExperimentalSessionWaitInput,
   ExperimentalSessionWaitOutput,
   ExperimentalSessionContextUsageInput,
@@ -1214,6 +1216,19 @@ export function make(options: ClientOptions) {
               successStatus: 204,
               declaredStatuses: [400, 401, 404, 409, 502],
               empty: true,
+            },
+            requestOptions,
+          ),
+        retry: (input: ExperimentalSessionRetryInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalSessionRetryOutput>(
+            {
+              method: "POST",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/retry`,
+              query: { location: input["location"] },
+              body: { attempt: input["attempt"], at: input["at"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
             },
             requestOptions,
           ),

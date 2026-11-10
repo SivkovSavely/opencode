@@ -1,7 +1,18 @@
 import { expect, test, type Locator, type Page } from "@playwright/test"
-import { NO_PROVIDER, SERVER, T0, expectPath, holdRoute, pageMessagesFrom, provider, sessionHref } from "../utils/app"
-import { mockWorkspace, openDraft, openSession } from "../utils/workspace"
+import {
+  NO_PROVIDER,
+  REMOTE_SERVER,
+  SERVER,
+  T0,
+  expectPath,
+  holdRoute,
+  pageMessagesFrom,
+  provider,
+  sessionHref,
+} from "../utils/app"
+import { mockRemoteServer, mockWorkspace, openDraft, openSession } from "../utils/workspace"
 import { mockPluginsActivating, type MockServerConfig } from "../utils/mock-server"
+import { assistantMessage, userMessage, userText } from "../utils/timeline"
 
 test.use({ permissions: ["clipboard-read", "clipboard-write"] })
 
@@ -42,6 +53,109 @@ test("the composer shows its caret, never a focus ring, however focus arrives", 
   await expect(view.editor).toBeFocused()
   await expect(frame).toHaveCSS("outline-style", "none")
 })
+
+for (const newTimeline of [false, true]) {
+  test(`Retry Now preserves the complete draft and captured session across servers (${newTimeline ? "New" : "current"} timeline)`, async ({
+    page,
+  }) => {
+    const id = "ses_manual_retry_composer"
+    const directory = "C:/OpenCode/Retry # & draft"
+    const tuple = { attempt: 3, at: T0 + 604_800_137 }
+    const requests: Parameters<NonNullable<MockServerConfig["onRetry"]>>[0][] = []
+    const prompts: unknown[] = []
+    const answer = Promise.withResolvers<{ accepted: boolean }>()
+    await mockRemoteServer(page, {
+      name: "Retry other server",
+      sessions: [{ id: "ses_retry_remote", title: "Other server", directory: "/remote/project" }],
+    })
+
+    const view = await openSession(page, {
+      name: "RetryDraft",
+      sessions: [
+        { id, title: "Retry draft", directory },
+        { id: "ses_0123456789retrycontextabcd", title: "Retry context" },
+      ],
+      seed: {
+        settings: { general: { newTimeline } },
+        tabs: [id, { session: "ses_retry_remote", server: REMOTE_SERVER }],
+      },
+      pageMessages: pageMessagesFrom({
+        [id]: [
+          userMessage([userText("Existing request")]),
+          {
+            ...assistantMessage([], { completed: false }),
+            retry: { ...tuple, error: { type: "ProviderRateLimitError", message: "Fixture long quota wait" } },
+          },
+        ],
+      }),
+      sessionStatus: { [id]: { type: "running" } },
+      findFiles: () => [],
+      onFileWrite: () => undefined,
+      onPrompt: (input) => void prompts.push(input),
+      onRetry: (input) => {
+        requests.push(input)
+
+        return answer.promise
+      },
+    })
+
+    const retry = page.getByRole("button", { name: "Retry Now", exact: true })
+    const row = page.locator('[data-timeline-row="Retry"][data-timeline="next"]').filter({ has: retry })
+    await expect(retry).toBeVisible()
+    await expect(row).toHaveCount(newTimeline ? 1 : 0)
+    await view.editor.fill("Keep draft @Retry")
+    await page
+      .locator('[data-component="composer-suggestions"]')
+      .getByRole("button", { name: /Retry context/ })
+      .click()
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "diagram.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j4VQAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    })
+
+    const image = page
+      .locator('[data-component="composer-attachments"]')
+      .getByRole("img", { name: "diagram.png", exact: true })
+
+    await expect(image).toBeVisible()
+    const draft = await view.editor.innerText()
+
+    const imageContent = () =>
+      image.evaluate(async (element: HTMLImageElement) =>
+        Array.from(new Uint8Array(await (await fetch(element.src)).arrayBuffer())),
+      )
+
+    const content = await imageContent()
+    const response = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === `/api/experimental/session/${id}/retry`,
+    )
+    await retry.click()
+    await expect.poll(() => requests.length).toBe(1)
+    expect(requests).toEqual([{ sessionID: id, directory, ...tuple }])
+    await expect(view.editor).toHaveJSProperty("innerText", draft)
+    await expect(view.editor.locator('[data-mention="session"]')).toHaveText("@Retry context")
+    expect(await imageContent()).toEqual(content)
+    await expect(page.locator('[data-timeline-row="UserMessage"]')).toHaveCount(1)
+    await page.locator("[data-titlebar-tab-link]").filter({ hasText: "Other server" }).click()
+    await expect(page.locator('[data-titlebar-tab-slot][data-active="true"]')).toContainText("Other server")
+    answer.resolve({ accepted: true })
+    expect((await response).ok()).toBe(true)
+    await page.locator("[data-titlebar-tab-link]").filter({ hasText: "Retry draft" }).click()
+    await expect(view.editor).toHaveJSProperty("innerText", draft)
+    await expect(view.editor.locator('[data-mention="session"]')).toHaveText("@Retry context")
+    await expect(image).toBeVisible()
+    expect(await imageContent()).toEqual(content)
+    await expect(page.locator('[data-timeline-row="UserMessage"]')).toHaveCount(1)
+    expect(requests).toHaveLength(1)
+    expect(prompts).toEqual([])
+  })
+}
 
 for (const row of [
   { name: "default session", enterNewline: false, newline: "Shift+Enter", submit: "Enter" },
