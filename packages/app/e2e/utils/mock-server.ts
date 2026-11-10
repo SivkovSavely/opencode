@@ -165,8 +165,9 @@ export interface MockServerConfig {
   onIntegrationOAuthCancel?: (attemptID: string) => void
   plugins?: Resolvable<unknown[]>
   skills?: Resolvable<unknown[]>
-  // Replaces the `/api/worktree` inventory, which defaults to the directory plus project sandboxes.
-  worktrees?: Resolvable<unknown[]>
+  // Replaces the `/api/worktree` inventory for the requested project.
+  worktrees?: unknown[] | ((projectID: string) => unknown[])
+  onWorktreeRefresh?: (projectID: string) => void
   // Without them, creating or removing a worktree answers 501 MockUnsupported. `onWorktreeCreate` may hold the request
   // and return the answer; by default it creates `<directory>/<name>`. A created directory joins the project's sandboxes.
   onWorktreeCreate?: (input: Schema.Json) => void | MockAnswer | Promise<void | MockAnswer>
@@ -178,6 +179,7 @@ export interface MockServerConfig {
   createdSessionTitle?: string
   // Slash commands served by `/api/command`.
   commands?: unknown[] | ((directory: string) => unknown[])
+  agents?: Resolvable<unknown[]>
   // Records POST /api/session/:id/command (204). Without it, commands answer 501 MockUnsupported.
   onCommand?: (input: { sessionID: string; body: unknown }) => void
   fileList?: (path: string) => unknown[] | Promise<unknown[]>
@@ -610,6 +612,7 @@ function retryableDelivery(cause: unknown) {
 
 // Every directory this server's configuration names: its own, project and inventory worktrees, and session locations.
 function ownedDirectories(config: MockServerConfig) {
+  const worktrees = config.worktrees
   const projects = [config.project, ...(config.projects ? resolve(config.projects) : [])].flatMap((item) =>
     Option.toArray(decodeProject(item)),
   )
@@ -618,7 +621,12 @@ function ownedDirectories(config: MockServerConfig) {
     [
       config.directory,
       ...projects.flatMap((item) => [item.worktree, item.canonical, ...(item.sandboxes ?? [])]),
-      ...(config.worktrees ? resolve(config.worktrees) : []).filter(Predicate.isObject).map((item) => item.directory),
+      ...(typeof worktrees === "function"
+        ? [...new Set(projects.flatMap((project) => (project.id ? [project.id] : [])))].flatMap(worktrees)
+        : (worktrees ?? [])
+      )
+        .filter(Predicate.isObject)
+        .map((item) => item.directory),
       ...config.sessions.map((session) =>
         Predicate.isObject(session.location) ? session.location.directory : session.directory,
       ),
@@ -1001,19 +1009,21 @@ function mockHandlers(
         // `beforeAgentsResponse` holds the Location's agent list, as a cold Location does while its plugins activate.
         agent: (ctx) =>
           Effect.promise(async () => config.beforeAgentsResponse?.()).pipe(
-            Effect.as({
+            Effect.map(() => ({
               location: location(config, requestDirectory(config, ctx.request)),
-              data: [
-                {
-                  id: "build",
-                  name: "Build",
-                  mode: "primary",
-                  hidden: false,
-                  request: { settings: {}, headers: {}, body: {} },
-                  permissions: [],
-                },
-              ],
-            }),
+              data: config.agents
+                ? resolve(config.agents)
+                : [
+                    {
+                      id: "build",
+                      name: "Build",
+                      mode: "primary",
+                      hidden: false,
+                      request: { settings: {}, headers: {}, body: {} },
+                      permissions: [],
+                    },
+                  ],
+            })),
           ),
         provider: () =>
           Effect.succeed({ location: location(config), data: currentProviders(resolve(config.provider)) }),
@@ -1213,13 +1223,18 @@ function mockHandlers(
 
             return noContent
           }),
-        worktreeList: () =>
+        worktreeList: (ctx) =>
           Effect.sync(() => {
-            if (config.worktrees) return resolve(config.worktrees)
+            if (config.worktrees)
+              return typeof config.worktrees === "function" ? config.worktrees(ctx.query.projectID) : config.worktrees
+
+            const project = (config.projects ? resolve(config.projects) : [])
+              .flatMap((item) => Option.toArray(decodeProject(item)))
+              .find((item) => item.id === ctx.query.projectID) ?? projectSeed(config)
 
             return [
-              { directory: config.directory },
-              ...(projectSeed(config)?.sandboxes ?? []).map((directory) => ({
+              { directory: project?.canonical ?? project?.worktree ?? config.directory },
+              ...(project?.sandboxes ?? []).map((directory) => ({
                 directory,
                 strategy: "git",
               })),
@@ -1232,8 +1247,9 @@ function mockHandlers(
 
           return Effect.promise(async () => remove(ctx.payload)).pipe(Effect.andThen(noContent))
         },
-        // Discovery against a static inventory changes nothing, and the app refreshes whenever worktree settings open.
-        worktreeRefresh: () => noContent,
+        // A static inventory is unchanged, but tests can publish newly discovered entries here.
+        worktreeRefresh: (ctx) =>
+          Effect.sync(() => config.onWorktreeRefresh?.(ctx.payload.projectID)).pipe(Effect.andThen(noContent)),
         location: (ctx) =>
           Effect.sync(() => {
             const requested = new URL(ctx.request.url, "http://localhost").searchParams.get("location[directory]")
@@ -1817,13 +1833,12 @@ function location(config: MockServerConfig, directory = config.directory) {
       ),
     )
 
-  const root = listed ? (listed.canonical ?? listed.worktree) : undefined
-
-  if (listed && root) return { directory, project: { id: listed.id, directory: root, canonical: root } }
+  const project = listed ?? projectSeed(config)
+  const root = project?.worktree ?? config.directory
 
   return {
     directory,
-    project: { id: projectSeed(config)?.id, directory: config.directory, canonical: config.directory },
+    project: { id: project?.id, directory: root, canonical: project?.canonical ?? root },
   }
 }
 

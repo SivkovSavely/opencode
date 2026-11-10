@@ -198,6 +198,15 @@ test("each phase's time limit ends only that phase", () => {
   expect(transitionNewSessionStart(started, { type: "timed-out", attempt: 1, phase: "session" }).state).toBe(started)
 })
 
+test("F015 Stop rolls back the current preparation and ignores its late acknowledgement", () => {
+  const session = replay([start(fresh), { type: "worktree.created", attempt: 1, directory: "/wt" }]).state
+  const stop = { type: "cancel", attempt: 1 } as const
+  expect(transitionNewSessionStart(session, { ...stop, attempt: 2 }).state).toBe(session)
+  const cancelled = transitionNewSessionStart(session, stop)
+  expect(cancelled.effects).toEqual([{ type: "tab.rollback", attempt: 1, worktree: { directory: "/wt", mcp: {} } }])
+  expect(transitionNewSessionStart(cancelled.state, { type: "session.created", attempt: 1 }).effects).toEqual([])
+})
+
 // Before, MCP preparation showed its own error even for an attempt that had already ended.
 test("an MCP failure with a reason toasts through the machine, and nothing toasts once disposed", () => {
   const preparing = replay([start(main, { figma: true })]).state
@@ -335,10 +344,10 @@ test("the view names worktree creation, shows MCP preparation only during those 
       createNewSessionStartState(),
     ].map(viewNewSessionStart),
   ).toEqual([
-    { status: "session.new.worktree.creating", preparingMcp: false, directory: "/repo" },
-    { status: "session.new.starting", preparingMcp: true, directory: "/wt" },
-    { status: "session.new.starting", preparingMcp: false, directory: "/repo" },
-    { status: "session.new.starting", preparingMcp: false, directory: "/wt" },
-    { status: "session.new.starting", preparingMcp: false, directory: undefined },
+    { status: "session.new.worktree.creating", preparingMcp: false, cancellable: true, directory: "/repo" },
+    { status: "session.new.starting", preparingMcp: true, cancellable: true, directory: "/wt" },
+    { status: "session.new.starting", preparingMcp: false, cancellable: true, directory: "/repo" },
+    { status: "session.new.starting", preparingMcp: false, cancellable: false, directory: "/wt" },
+    { status: "session.new.starting", preparingMcp: false, cancellable: false, directory: undefined },
   ])
 })

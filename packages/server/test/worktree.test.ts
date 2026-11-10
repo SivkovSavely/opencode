@@ -70,25 +70,21 @@ live("refresh discovers both clones while list alone never discovers external wo
       expect(await api.worktree.list({ projectID })).toHaveLength(2)
       await api.worktree.refresh({ projectID })
       expect(await api.worktree.list({ projectID })).toEqual(
-        expect.arrayContaining([
-          { directory: first },
-          { directory: second },
-          { directory: a, strategy: "git" },
-          { directory: b, strategy: "git" },
-        ]),
+        expect.arrayContaining([{ directory: first }, { directory: second }, { directory: a }, { directory: b }]),
       )
       await fs.rm(second, { recursive: true })
       await $`git worktree remove ${a}`.cwd(first).quiet()
+      await expect(api.file.list({ location: { directory: a }, path: "." })).rejects.toBeDefined()
       await api.worktree.refresh({ projectID })
       const rows = await api.worktree.list({ projectID })
-      expect(rows).not.toContainEqual({ directory: a, strategy: "git" })
+      expect(rows).not.toContainEqual({ directory: a })
       expect(rows).not.toContainEqual({ directory: second })
-      expect(rows).toContainEqual({ directory: b, strategy: "git" })
+      expect(rows).toContainEqual({ directory: b })
     })
   }),
 )
 
-live("remove loads canonical strategies and enforces project ownership", () =>
+live("F015 resolving an external tree does not authorize removal even within its project", () =>
   Effect.gen(function* () {
     const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-worktree-remove-")))
     const directory = path.join(tmp.path, "repo")
@@ -112,9 +108,13 @@ live("remove loads canonical strategies and enforces project ownership", () =>
         api.worktree.remove({ projectID: foreign.projectID, directory: linked, force: true }),
       ).rejects.toMatchObject({ _tag: "WorktreeError", name: "WorktreeError" })
       expect(await fs.stat(linked).then((stat) => stat.isDirectory())).toBe(true)
-      await api.worktree.remove({ projectID: session.projectID, directory: linked, force: false })
-      expect(await api.debug.location.list()).toContainEqual({ directory })
-      expect(await api.worktree.list({ projectID: session.projectID })).toEqual([{ directory }])
+      await expect(
+        api.worktree.remove({ projectID: session.projectID, directory: linked, force: false }),
+      ).rejects.toMatchObject({ _tag: "WorktreeError" })
+      expect(await fs.stat(linked).then((stat) => stat.isDirectory())).toBe(true)
+      expect(await api.worktree.list({ projectID: session.projectID })).toEqual(
+        expect.arrayContaining([{ directory }, { directory: linked }]),
+      )
     })
   }),
 )

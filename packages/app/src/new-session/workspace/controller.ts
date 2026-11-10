@@ -8,9 +8,9 @@ import { useTabs } from "@/shell/tabs/tabs"
 import { ServerConnection } from "@/runtime/server/registry"
 import { normalizeProjectInfo } from "@/runtime/server/global-sync/utils"
 import { sameDirectory } from "@opencode/util/path"
+import { discoverWorktrees, worktreeDiscoveryKey } from "@/workspaces/discovery"
 import {
   isWorkspaceDirectory,
-  isWorkspaceSelection,
   workspaceDefaultSelection,
   workspaceSelectionDestination,
   workspaceSelectionDirectories,
@@ -85,17 +85,21 @@ export function createNewSessionWorkspaceController(input: {
     () => {
       const project = currentProject()
 
-      return project ? { projectID: project.id, directory: project.worktree } : undefined
+      return project && project.vcs === "git"
+        ? {
+            projectID: project.id,
+            key: worktreeDiscoveryKey({ scope: serverSDK.scope, directory: sdk().ref.directory, project }),
+            api: serverSDK.api,
+          }
+        : undefined
     },
     undefined,
-    { equals: (a, b) => a?.projectID === b?.projectID && a?.directory === b?.directory },
+    { equals: (a, b) => a?.key === b?.key && a?.api === b?.api },
   )
 
   const [worktrees, worktreeActions] = createResource(worktreeSource, async (source) => ({
-    projectID: source.projectID,
-    items: await serverSDK.api.worktree
-      .list({ projectID: source.projectID })
-      .catch(() => (currentProject()?.id === source.projectID ? currentProject()?.worktrees : undefined) ?? []),
+    source,
+    items: await discoverWorktrees(source.api, source.key, source.projectID),
   }))
 
   onCleanup(
@@ -108,16 +112,18 @@ export function createNewSessionWorkspaceController(input: {
   // behaves like a plain read, which holds the transition that opens the New Session tab until
   // the worktree list returns.
   const worktreesLoaded = () => worktrees.state === "ready" || worktrees.state === "refreshing"
+  const worktreeInventory = createMemo(() => {
+    const loaded = worktreesLoaded() ? worktrees.latest : undefined
+
+    return loaded?.source === worktreeSource() ? loaded?.items : undefined
+  })
 
   const worktreeItems = createMemo(() => {
     const project = currentProject()
 
     if (!project) return []
 
-    if (!worktreesLoaded()) return project.worktrees
-    const loaded = worktrees.latest
-
-    return loaded?.projectID === project.id ? loaded.items : project.worktrees
+    return worktreeInventory() ?? project.worktrees
   })
 
   const worktreeDirectories = createMemo(() => {
@@ -125,7 +131,7 @@ export function createNewSessionWorkspaceController(input: {
 
     if (!project) return []
 
-    return workspaceSelectionDirectories(project, worktreeItems())
+    return workspaceSelectionDirectories(project, worktreeInventory())
   })
 
   const managedWorktrees = createMemo(() => {
@@ -155,19 +161,21 @@ export function createNewSessionWorkspaceController(input: {
 
     if (!project) return
 
-    if (isWorkspaceSelection(project, worktree)) return worktree
+    if (worktree === "main" || worktree === "create" || sameDirectory(project.worktree, worktree)) return worktree
 
     // A saved choice may only exist in the server inventory. Keep it until the list can confirm it,
     // otherwise the selector falls back to Local while loading and a submit would target the wrong directory.
-    if (!worktreesLoaded()) return worktree
+    if (worktreeInventory() === undefined) return worktree
 
-    return worktreeDirectories().some((item) => sameDirectory(item, worktree)) ? worktree : undefined
+    return worktreeDirectories().some((item) => sameDirectory(item, worktree)) ? worktree : "main"
   })
 
   const fallback = createMemo(() => {
     const project = currentProject()
 
     if (!project) return "main"
+
+    if (!sameDirectory(project.worktree, sdk().directory)) return sdk().directory
 
     return workspaceDefaultSelection(
       settings.workspaces.defaultDestination(),
@@ -271,7 +279,7 @@ export function createNewSessionWorkspaceController(input: {
 
         if (current === "main" || !project) return false
 
-        if (isWorkspaceDirectory(project, current) || !worktreesLoaded()) return true
+        if (isWorkspaceDirectory(project, current) || worktreeInventory() === undefined) return true
 
         return worktreeDirectories().some((item) => sameDirectory(item, current))
       }),
@@ -285,6 +293,9 @@ export function createNewSessionWorkspaceController(input: {
       cycle: () => select(cycleNewSessionWorktree({ current: value(), existing: existing() })),
     },
     project: {
+      refresh: () => {
+        void worktreeActions.refetch()
+      },
       root: projectRoot,
       workspaces: worktreeDirectories,
       managed: managedWorktrees,

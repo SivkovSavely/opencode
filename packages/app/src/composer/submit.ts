@@ -21,6 +21,7 @@ import type {
   ComposerSelection,
   ComposerSession,
   ComposerSubmissionHandle,
+  NewSessionComposerAdapter,
 } from "./adapter"
 import { buildPromptRequest, commentMentions, noteComment, quoteComment } from "./request"
 import { getDirectory, getFilename } from "@opencode/util/path"
@@ -154,6 +155,19 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
   // The gate of each send that still waits on it, by attempt.
   const gates = new Map<number, Gate>()
+  const preparations = new Map<number, AbortController>()
+
+  const prepare = async <T>(attempt: number, run: (signal: AbortSignal) => Promise<T>) => {
+    const controller = new AbortController()
+    preparations.set(attempt, controller)
+    try {
+      return await run(controller.signal)
+    } catch (error) {
+      if (!controller.signal.aborted) throw error
+    } finally {
+      preparations.delete(attempt)
+    }
+  }
 
   // Starts what the send of `attempt` waits for, and tells the machine when it is ready. A send cancelled meanwhile
   // fails as `CANCELLED` and its late result is one the machine ignores.
@@ -196,6 +210,8 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
   const run = (effect: ComposerSubmitEffect) => {
     if (effect.type === "done") return effect.done(effect.sent)
 
+    if (effect.type === "preparation.cancel") return preparations.get(effect.attempt)?.abort()
+
     if (effect.type === "send.cancel") {
       const gate = gates.get(effect.attempt)
 
@@ -221,7 +237,11 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     }
 
     if (effect.type === "submit.retry")
-      return dispatch({ type: "submit", snapshot: snapshot(input, effect.alternate, effect.first), done: effect.done })
+      return dispatch({
+        type: "submit",
+        snapshot: snapshot(input, effect.alternate, effect.first, effect.start),
+        done: effect.done,
+      })
 
     if (effect.type === "hold.show") {
       input.adapter.beforeSubmit?.()
@@ -274,8 +294,10 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       const queue = input.queue
       if (!queue) return dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
 
-      void runQueue(input, queue, effect).then(
-        (sent) => dispatch({ type: "run.settled", attempt: effect.attempt, sent }),
+      void prepare(effect.attempt, (signal) =>
+        runQueue(input, queue, effect, signal, () => dispatch({ type: "queue.admitting", attempt: effect.attempt })),
+      ).then(
+        (sent) => dispatch({ type: "run.settled", attempt: effect.attempt, sent: sent ?? false }),
         (error) => {
           input.notify.failed(effect.intent.type === "enqueue" ? "prompt" : "command", error)
           dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
@@ -314,16 +336,24 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
     if (effect.type === "session.start") {
       input.adapter.beforeSubmit?.()
-      void startSession(input, effect.value, {
-        target: () => composerSubmitTarget(state(), effect.attempt) ?? effect.target,
-        retarget: (target, options) =>
-          dispatch({
-            type: "session.retargeted",
-            attempt: effect.attempt,
-            target,
-            preserveDraft: options?.preserveDraft ?? false,
-          }),
-      }).then(
+      void prepare(effect.attempt, (signal) =>
+        startSession(
+          input,
+          effect.value,
+          {
+            target: () => composerSubmitTarget(state(), effect.attempt) ?? effect.target,
+            retarget: (target, options) =>
+              dispatch({
+                type: "session.retargeted",
+                attempt: effect.attempt,
+                target,
+                preserveDraft: options?.preserveDraft ?? false,
+              }),
+          },
+          effect.start,
+          signal,
+        ),
+      ).then(
         (started) =>
           dispatch(
             started
@@ -348,7 +378,9 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
     if (effect.type === "draft.retarget") {
       effect.context.forEach((item) => effect.target.context.add(item))
-      effect.sources.forEach((item) => effect.target.quoteSource.add(item.key, item.source))
+      effect.sources.forEach((item) => {
+        if (!effect.target.quoteSource.state.sources[item.key]) effect.target.quoteSource.add(item.key, item.source)
+      })
 
       return
     }
@@ -365,12 +397,12 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       const prompt = effect.sendFirst ? dispatchPrompt(input, effect.session, effect.value, gate) : undefined
 
       void effect.ready
-        .then(() => effect.complete?.())
+        .then(async (ready) => ready !== false && (await effect.complete?.()) !== false)
         .then(
-          () => dispatch({ type: "handoff.ready", attempt: effect.attempt, prompt }),
+          (owned) => dispatch({ type: "handoff.ready", attempt: effect.attempt, prompt, owned }),
           (error) => {
             dispatch({ type: "submit.aborted", attempt: effect.attempt })
-            throw error
+            input.notify.failed(effect.value.mode === "shell" ? "shell" : "prompt", error)
           },
         )
 
@@ -458,7 +490,12 @@ function cloneContextItem(item: ComposerSubmission["context"][number]): Composer
   return { ...item, selection: item.selection ? { ...item.selection } : undefined }
 }
 
-function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false): SubmitSnapshot {
+function snapshot(
+  input: ComposerSubmitInput,
+  alternate: boolean,
+  first = false,
+  captured?: NewSessionComposerAdapter["start"],
+): SubmitSnapshot {
   const target = input.adapter.state
   const prompt = clonePrompt(target.current())
   const text = submissionText(prompt)
@@ -510,6 +547,8 @@ function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false)
     queue: intent ?? (explicit?.type === "enqueue" ? { ...explicit, front: false } : explicit),
     comments: input.comments.capture(),
     session: input.adapter.kind === "active-session" ? input.adapter.session() : undefined,
+    start:
+      input.adapter.kind === "new-session" ? (captured ?? input.adapter.capture?.() ?? input.adapter.start) : undefined,
   }
 }
 
@@ -517,6 +556,8 @@ async function runQueue(
   input: ComposerSubmitInput,
   queue: NonNullable<ComposerSubmitInput["queue"]>,
   effect: Extract<ComposerSubmitEffect, { type: "queue.run" }>,
+  signal: AbortSignal,
+  admitting: () => void,
 ) {
   const snapshot = effect.snapshot
   const draft = snapshot.draft
@@ -550,8 +591,8 @@ async function runQueue(
   let target = draft.initial
   const started = snapshot.session
     ? { session: snapshot.session, cleanupReady: Promise.resolve(), complete: undefined }
-    : input.adapter.kind === "new-session"
-      ? await input.adapter.start(
+    : snapshot.start
+      ? await snapshot.start(
           selection,
           {
             target: () => target,
@@ -561,10 +602,10 @@ async function runQueue(
             },
           },
           handoffMessage({ id: snapshot.id, prompt: draft.prompt, context: draft.context, images: [], selection }),
-          { deferPromotion: true },
+          { deferPromotion: true, signal },
         )
       : undefined
-  if (!started) return false
+  if (!started || signal.aborted) return false
 
   const payload = await buildQueuePayload({
     intent: effect.intent,
@@ -575,7 +616,9 @@ async function runQueue(
     directory: started.session.directory,
     original: snapshot.text,
   })
-  await started.cleanupReady
+  if ((await started.cleanupReady) === false) return false
+  if (signal.aborted) return false
+  admitting()
   await queue.admit(started.session, payload, effect.intent.front)
   if (started.complete) await started.complete()
   else clear(draft.initial)
@@ -602,6 +645,8 @@ async function startSession(
   input: ComposerSubmitInput,
   submission: ComposerSubmission,
   handle: ComposerSubmissionHandle,
+  start: NewSessionComposerAdapter["start"] | undefined,
+  signal: AbortSignal,
 ) {
   // Images restored from a draft or history carry ids only; the optimistic message shows their URLs.
   const images = await Promise.all(
@@ -613,9 +658,10 @@ async function startSession(
 
   if (input.adapter.kind === "active-session")
     return { images, session: input.adapter.session(), cleanupReady: Promise.resolve(), complete: undefined }
-  const started = await input.adapter.start(submission.selection, handle, handoffMessage({ ...submission, images }))
+  if (signal.aborted) return
+  const started = await start?.(submission.selection, handle, handoffMessage({ ...submission, images }), { signal })
 
-  return started && { ...started, images }
+  return started && !signal.aborted ? { ...started, images } : undefined
 }
 
 // The composer clears its captured draft once the Session's composer is ready; then the send settles. A shown hold
@@ -626,7 +672,10 @@ function clearSubmission(
   gate: Gate | undefined,
 ) {
   const held = effect.cleared
-  const clear = held ? undefined : clearComposer(input, effect.draft, effect.kind.type)
+  const clear =
+    held || effect.owned === false
+      ? undefined
+      : clearComposer(input, effect.draft, effect.kind.type, effect.value.mode, effect.comments)
 
   // A held prompt cleared the composer at Enter, so what it goes back to is read only once the send fails. A
   // cancelled send comes back as a cancelled hold does: in front of a draft typed since, not dropped for it.
@@ -661,7 +710,13 @@ function clearSubmission(
 
 // Returns the cleared composer, which a failed send restores only while it is unchanged, and any follow-up already
 // typed into a promoted new-session composer.
-function clearComposer(input: ComposerSubmitInput, draft: CapturedDraft, kind: SubmissionKind["type"]) {
+function clearComposer(
+  input: ComposerSubmitInput,
+  draft: CapturedDraft,
+  kind: SubmissionKind["type"],
+  mode?: ComposerSubmission["mode"],
+  comments?: PromptHistoryComment[],
+) {
   const target = draft.target
   input.adapter.submitted()
 
@@ -683,12 +738,14 @@ function clearComposer(input: ComposerSubmitInput, draft: CapturedDraft, kind: S
     })
   }
 
-  if (draft.initial !== target) draft.initial.reset()
+  const unchanged = (composer: CapturedDraft["target"]) =>
+    JSON.stringify(serializePrompt(composer.current())) === JSON.stringify(serializePrompt(draft.prompt)) &&
+    (!mode || composer.mode.current() === mode)
+  if (draft.initial !== target && unchanged(draft.initial)) draft.initial.reset()
 
   // A preparing session may already have an unsent follow-up in its promoted composer.
   const following =
-    draft.initial !== target &&
-    draft.preserveDraft &&
+    (draft.initial !== target ? draft.preserveDraft : input.adapter.kind === "new-session" && !unchanged(target)) &&
     target.current().some((part) => isAttachment(part) || part.content.length > 0)
       ? clonePrompt(target.current())
       : undefined
@@ -697,7 +754,7 @@ function clearComposer(input: ComposerSubmitInput, draft: CapturedDraft, kind: S
   const cleared = target.current()
   // The ID went with this send; a failure arms it again for this payload when it restores the draft.
   target.retry.clear()
-  target.mode.set("normal")
+  if (!following) target.mode.set("normal")
   input.closePopover()
 
   if (window.matchMedia("(max-width: 767px)").matches) input.editor()?.blur()

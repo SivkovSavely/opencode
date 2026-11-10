@@ -186,14 +186,13 @@ const layer = Layer.effect(
         )
       }
       if (!project.vcs) return project
-      const directories: Array<{ projectID: ID; directory: AbsolutePath; strategy?: Worktree.StrategyID }> = [
+      const directories = [
         { projectID: project.id, directory: project.canonical },
       ]
       if (project.directory !== project.canonical)
         directories.push({
           projectID: project.id,
           directory: project.directory,
-          strategy: project.vcs.type === "git" ? Worktree.StrategyID.make("git") : undefined,
         })
       // A missing directory row means this directory's resolution is a new durable
       // fact. The row insert commits atomically with the event, so a crash between
@@ -249,7 +248,7 @@ const layer = Layer.effect(
               commit: () =>
                 db
                   .insert(WorktreeTable)
-                  .values({ project_id: item.projectID, directory: item.directory, strategy: item.strategy })
+                  .values({ project_id: item.projectID, directory: item.directory })
                   .onConflictDoNothing()
                   .run()
                   .pipe(Effect.orDie, Effect.asVoid),
@@ -492,7 +491,7 @@ const layer = Layer.effect(
         lt(ProjectTable.time_active, cutoff),
       )
       const projects = yield* db
-        .select({ id: ProjectTable.id, canonical: ProjectTable.worktree })
+        .select({ id: ProjectTable.id, canonical: ProjectTable.worktree, vcs: ProjectTable.vcs })
         .from(ProjectTable)
         .where(and(idle, ne(ProjectTable.id, ID.global)))
         .all()
@@ -508,8 +507,20 @@ const layer = Layer.effect(
             (item) => item.project_id === project.id && item.directory !== project.canonical,
           )
           const surviving = yield* Effect.filter(known, (item) => exists(item.directory))
-          // Linked worktrees carry a strategy; only another main checkout can become the canonical directory.
-          const main = surviving.find((item) => !item.strategy)
+          // Deletion ownership is not checkout identity: externally discovered linked trees are unowned.
+          const mains = yield* Effect.filter(
+            surviving.filter((item) => !item.strategy),
+            (item) => {
+              if (project.vcs !== "git") return Effect.succeed(true)
+              return git.repo.discover(item.directory).pipe(
+                Effect.map(
+                  (repo) => !!repo && repo.worktree === item.directory && repo.gitDirectory === repo.commonDirectory,
+                ),
+                Effect.orElseSucceed(() => false),
+              )
+            },
+          )
+          const main = mains[0]
           if (!main && surviving.length) return
           const row = yield* db
             .update(ProjectTable)

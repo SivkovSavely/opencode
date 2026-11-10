@@ -122,6 +122,15 @@ export const Plugin = {
                 return yield* new ToolFailure({
                   message: `Session ${existing.id} is not a child of the current session`,
                 })
+              if (
+                existing !== undefined &&
+                (existing.location.directory !== parent.location.directory ||
+                  existing.location.workspaceID !== parent.location.workspaceID ||
+                  existing.projectID !== parent.projectID)
+              )
+                return yield* new ToolFailure({
+                  message: `Session ${existing.id} does not share the current parent's location`,
+                })
               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
               // Continuing with a different agent switches the child, mirroring create semantics
               // where an explicit model wins over the agent's configured model, which wins over the inherited one.

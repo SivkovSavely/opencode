@@ -434,6 +434,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const agent = {
       list,
       visible: agentsVisible,
+      selected: () => scope()?.agent,
       current() {
         return pickAgent(scope()?.agent ?? durable()?.agent ?? (agentsVisible() ? list()[0]?.name : "build"))
       },

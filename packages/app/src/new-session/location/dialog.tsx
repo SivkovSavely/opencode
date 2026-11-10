@@ -25,6 +25,8 @@ import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { useGlobal } from "@/runtime/server/runtime"
 import { useCommand } from "@/shell/commands/command"
 import { workspaceSelectionDirectories } from "@/workspaces/paths"
+import { discoverWorktrees, worktreeDiscoveryKey } from "@/workspaces/discovery"
+import { useWorkspaceLocation } from "@/workspaces/location"
 import "@/shell/commands/dialog.css"
 import "@/shell/palette-menu.css"
 import "./dialog.css"
@@ -47,6 +49,7 @@ export function useNewSessionLocationDialog(input: {
   onDone: () => void
 }) {
   const dialog = useDialog()
+  const location = useWorkspaceLocation()
 
   /** Pass `project` to open straight on that project's worktree step; stepping back still reaches the projects. */
   return (options?: { project?: PromptProject; onWorkspace?: (value: string) => void }) => {
@@ -54,6 +57,8 @@ export function useNewSessionLocationDialog(input: {
       () => (
         <NewSessionLocationDialog
           project={input.project}
+          workspace={input.workspace}
+          directory={() => location().ref.directory}
           drilled={options?.project}
           current={(project) => (input.project.isSelected(project) ? input.workspace.selection.value() : undefined)}
           onWorkspace={(project, value) => {
@@ -89,6 +94,8 @@ export function useWorktreeDialog() {
 function NewSessionLocationDialog(props: {
   /** Absent when the dialog only lists the drilled project's worktrees. */
   project?: PromptProjectController
+  workspace?: NewSessionWorkspaceController
+  directory?: () => string
   drilled?: PromptProject
   /** The project's chosen destination, marked with a check. */
   current?: (project: PromptProject) => string | undefined
@@ -101,10 +108,13 @@ function NewSessionLocationDialog(props: {
   const global = useGlobal()
   const servers = useServers()
   const serverSDK = useServerSDK()
-
   const [step, setStep] = createSignal(createLocationDialogState(props.drilled, !props.project))
   const view = createMemo(() => locationDialogView(step()))
-  const drilled = createMemo(() => view().drilled)
+  const drilled = createMemo(() => {
+    const selected = view().drilled
+    if (!selected) return
+    return props.project?.projects().find((item) => projectEntryID(item) === projectEntryID(selected)) ?? selected
+  })
 
   const currentDestination = createMemo(() => {
     const project = drilled()
@@ -127,30 +137,50 @@ function NewSessionLocationDialog(props: {
     return target ? global.serverCtx(ServerConnection.key(target)) : undefined
   }
 
-  const [listed, listedActions] = createResource(drilled, async (project) => ({
-    projectID: project.id,
-    items:
-      (await context(project)
-        ?.sdk.api.worktree.list({ projectID: project.id! })
-        .catch(() => undefined)) ??
-      project.worktrees ??
-      [],
-  }))
+  const discoverySource = createMemo(
+    () => {
+      const project = drilled()
+      const sdk = project && context(project)?.sdk
+      if (!project?.id || !sdk || project.vcs !== "git") return
+      const selected = sdk.server === serverSDK.server && !!props.project?.isSelected(project)
+      const directory = (selected && props.directory?.()) || project.worktree
+
+      return {
+        projectID: project.id,
+        selected,
+        sdk,
+        api: sdk.api,
+        key: worktreeDiscoveryKey({ scope: sdk.scope, directory, project }),
+      }
+    },
+    undefined,
+    { equals: (a, b) => a?.key === b?.key && a?.api === b?.api && a?.selected === b?.selected },
+  )
+  const [listed, listedActions] = createResource(discoverySource, async (source) => {
+    const pending = discoverWorktrees(source.api, source.key, source.projectID)
+    if (source.selected) props.workspace?.project.refresh()
+    return { source, items: await pending }
+  })
 
   // `latest` only skips Suspense once the resource has resolved at least once. Before that it behaves like a plain
   // read, which suspends the dialog and makes it flash on the first drill into a project.
-  const listedItems = (project: PromptProject) => {
-    if (listed.state !== "ready" && listed.state !== "refreshing") return project.worktrees ?? []
+  const listedItems = () => {
+    if (listed.state !== "ready" && listed.state !== "refreshing") return
     const loaded = listed.latest
 
-    return loaded?.projectID === project.id ? loaded.items : (project.worktrees ?? [])
+    return loaded?.source === discoverySource() ? loaded?.items : undefined
   }
 
-  onCleanup(
-    serverSDK.event.listen((event) => {
-      if (event.type === "worktree.updated" && event.data.projectID === drilled()?.id) void listedActions.refetch()
-    }),
-  )
+  createEffect(() => {
+    const source = discoverySource()
+    if (!source) return
+
+    onCleanup(
+      source.sdk.event.listen((event) => {
+        if (event.type === "worktree.updated" && event.data.projectID === source.projectID) void listedActions.refetch()
+      }),
+    )
+  })
 
   const matches = (...values: (string | undefined)[]) => {
     const query = step().query.trim().toLowerCase()
@@ -207,7 +237,7 @@ function NewSessionLocationDialog(props: {
     const project = drilled()
 
     if (!project) return []
-    const directories = workspaceSelectionDirectories(project, listedItems(project))
+    const directories = workspaceSelectionDirectories(project, listedItems())
 
     return [
       { id: "main", type: "workspace" as const, project, value: "main", directory: project.worktree },

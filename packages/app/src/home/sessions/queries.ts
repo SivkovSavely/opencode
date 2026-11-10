@@ -110,7 +110,7 @@ export function homeSessionsQuery(
 }
 
 export function projectSessionDirectories(project: LocalProject) {
-  return [project.worktree, ...workspaceSelectionDirectories(project, [])]
+  return [project.worktree, ...workspaceSelectionDirectories(project)]
 }
 
 export async function lookupHomeSession(ctx: ServerCtx, sessionID: string, signal?: AbortSignal) {

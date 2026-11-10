@@ -12,5 +12,8 @@ export class DirectoryUnavailableError extends Schema.TaggedError<DirectoryUnava
 export const canonical = Effect.fnUntraced(function* (fs: FSUtil.Interface, input: AbsolutePath) {
   const resolved = AbsolutePath.make(yield* fs.resolve(input))
   if (!(yield* fs.isDir(resolved))) return yield* new DirectoryUnavailableError({ directory: input })
+  yield* fs
+    .readDirectoryEntries(resolved)
+    .pipe(Effect.mapError(() => new DirectoryUnavailableError({ directory: input })))
   return resolved
 })
