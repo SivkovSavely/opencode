@@ -269,12 +269,16 @@ const layer = Layer.effect(
           const selected = yield* context.select(session.id, prepared.selection)
           const model = yield* context.resolveModel(selected.session)
           const history = yield* SessionHistory.preview(db, session.id, selected.instructions, model.ref)
-          const result = yield* compaction.compact({
-            reason: "manual",
-            inputID: input.messageID,
-            captured: true,
-            context: { ...selected, model, initial: history.initial, messages: history.messages },
-          })
+          const result = yield* compaction.compact(
+            {
+              reason: "manual",
+              inputID: input.messageID,
+              captured: true,
+              context: { ...selected, model, initial: history.initial, messages: history.messages },
+            },
+            undefined,
+            input.execution,
+          )
           yield* input.done
           if (result.status === "failed")
             return yield* new SessionQueueStore.Error({

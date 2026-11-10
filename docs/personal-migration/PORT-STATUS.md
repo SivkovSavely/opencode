@@ -2,13 +2,13 @@
 
 ## Current continuation - all remaining features, 2026-11-10
 
-The owner restarted and explicitly requested **"Please continue working till the end."**, then reiterated **"Continue uninterrupted work."** The historical F009/F021 stop boundaries were fulfilled session handoffs, not feature retirement. All remaining independent feature work continues. Parent integrates F010/B21, makes its authorized local commit, then continues F011/F012 and the remaining available specifications without a checkpoint-only stop. F009 is committed as `56c8bb36cfdb6e6f296a42056781fd2712779981`; its verified persistent handoff is `/home/savochek/.local/state/opencode-migration/handoffs/f009-20261109T090513Z.Exrb8TAf/README.md`.
+The owner restarted and explicitly requested **"Please continue working till the end."**, then reiterated **"Continue uninterrupted work."** The historical F009/F021 stop boundaries were fulfilled session handoffs, not feature retirement. All remaining independent feature work continues. F010/B21 is committed as `1a52a8ed464e95d85255fbc357f012ad3d1695cd`, `feat(core): add cooperative runtime lifecycle controls`, with `Behavior-Spec: F010`; its three-review budget is closed. F011/B22 is verified for the supported required baseline after its compaction correction, clean independent PASS2 and parent integration. Its review cycle is closed after two passes; the local commit is prepared. Parent next continues F012 and the remaining available specifications without a checkpoint-only stop. F009 is committed as `56c8bb36cfdb6e6f296a42056781fd2712779981`; its verified persistent handoff is `/home/savochek/.local/state/opencode-migration/handoffs/f009-20261109T090513Z.Exrb8TAf/README.md`.
 
 Current read-only V1 reference: `baf3cfccf0146a33ef100f3b28b9060c649d8869`. Three NEW follow-ups since the prior F009 reference are optional Skill invocation reason (`7280d476ce`), per-call Task model overrides (`d8f879b244`), and Codex usage/banked-reset commands (`9813952fa6`, integrated by `baf3cfccf0`). None changes F010. They are not assigned F037-F039 IDs. Those missing definitions remain a per-ID attachment gap, not a reason to stop F010. F027 stays permanently retired; no managed model lease/accounting/provider restriction or F024/F030 prerequisite is restored. Other managed specifications remain future scope with synthetic authority only.
 
 ### B21: safe native runtime lifecycle
 
-Status: **verified for the supported required baseline after final parent integration**. All THREE F010 independent reviews are EXHAUSTED; no fourth review. FINAL PASS3 (`ses_e3dafaa58ffeUm3UnmzrSxls35`) inspected all46 then-intended paths and returned NEEDS CHANGES. Its final corrections are regression-tested and parent-accepted, NOT independently re-reviewed; no clean PASS verdict is claimed. Integration uses `/home/savochek/ExternalProjects/opencode-v2.2.5`, common Git directory `/home/savochek/ExternalProjects/opencode/.git`, branch `personal-v2.2.5`. Parent reviewed all50 actual cached paths, including every new file and all six generated artifacts. The post-correction canonical root check passed35/35tasks,29cached,12.457s,2,123 unsuppressed warnings/0 errors (`/tmp/opencode/f010-work/logs/parent-root-final.log`). Parent independently reran the16-file Core owning/adjacent selection:559pass/0fail/2,820assertions (`logs/parent-core-final.log`). A final check after restoring one unrelated localization-formatting hunk passed35/35tasks,33cached,4.335s (`logs/parent-root-commit.log`); its compiled JavaScript is unchanged. All183 prior API operations and387 prior schemas remain structurally unchanged; the native catalog adds only three runtime operations and one schema, and all six staged generated hashes match native generation (`logs/parent-staged-structure.log`). The authorized local commit is prepared; its exact SHA belongs in the next ledger update, without amendment. No live service action or production access occurred.
+Status: **verified for the supported required baseline after final parent integration**. All THREE F010 independent reviews are EXHAUSTED; no fourth review. FINAL PASS3 (`ses_e3dafaa58ffeUm3UnmzrSxls35`) inspected all46 then-intended paths and returned NEEDS CHANGES. Its final corrections are regression-tested and parent-accepted, NOT independently re-reviewed; no clean PASS verdict is claimed. Integration uses `/home/savochek/ExternalProjects/opencode-v2.2.5`, common Git directory `/home/savochek/ExternalProjects/opencode/.git`, branch `personal-v2.2.5`. Parent reviewed all50 actual cached paths, including every new file and all six generated artifacts. The post-correction canonical root check passed35/35tasks,29cached,12.457s,2,123 unsuppressed warnings/0 errors (`/tmp/opencode/f010-work/logs/parent-root-final.log`). Parent independently reran the16-file Core owning/adjacent selection:559pass/0fail/2,820assertions (`logs/parent-core-final.log`). A final check after restoring one unrelated localization-formatting hunk passed35/35tasks,33cached,4.335s (`logs/parent-root-commit.log`); its compiled JavaScript is unchanged. All183 prior API operations and387 prior schemas remain structurally unchanged; the native catalog adds only three runtime operations and one schema, and all six staged generated hashes match native generation (`logs/parent-staged-structure.log`). The authorized local commit is `1a52a8ed464e95d85255fbc357f012ad3d1695cd`, `feat(core): add cooperative runtime lifecycle controls`, with parsed trailer `Behavior-Spec: F010`. No amendment, live service action or production access occurred.
 
 Native implementation covers process-wide first-action-wins status/control, safe step/control checkpoints, drain-aware absolute retry waits, runtime admission distinct from inbox storage, fail-closed protected settlement, authenticated experimental Protocol/SDK/API catalog, CLI listener/signal/supervisor ordering, Web and full-screen TUI confirmations, and ownership-specific initializer cache lifetime. It retains F009's persisted database lineage and fresh owner identity without re-keying or adopting foreign executions. Native config hot reload remains event-driven rather than restoring V1's global cache-disposal mechanism; explicit Location reload/disposal is separate and propagates failure. See [runtime lifecycle operations](runtime-lifecycle.md) for the selected mapping and supported limits.
 
@@ -107,7 +107,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F008 | verified | B19 | Full-screen queue, native receipt acknowledgement and immutable ordering accepted; committed as 2cbd8a8d; three reviews exhausted. |
 | F009 | verified               | B20     | Committed 56c8bb36; supported baseline parent-accepted, final corrections NOT independently re-reviewed; all 3 passes exhausted.                                                |
 | F010 | verified               | B21     | Native lifecycle/UI/cache supported baseline parent-accepted after final regressions and canonical check; all3 reviews exhausted, final corrections NOT independently re-reviewed, no clean verdict. |
-| F011 | source-only    | -       | Native bounded retry differs from repeated typed-429 policy; parser/deadline/recovery tests needed.                                   |
+| F011 | verified | B22 | Typed429 policy and durable model/owned-compaction waits accepted after clean PASS2 and parent validation; bounded unowned/background capability remains explicit. |
 | F012 | source-only    | -       | Attempt/deadline-bound one-shot manual wake and UI races depend on F009-F011.                                                         |
 | F013 | source-only    | -       | Location-scoped MCP connection is not a durable session grant across every model-facing lookup.                                       |
 | F014 | partial        | B08     | Callback-state isolation fixed; replacement/commit ownership and account-scope decisions remain unverified.                            |
@@ -3321,3 +3321,258 @@ API catalog and source checks passed in the complete private environment, with n
 overlapping heavy validation. No fourth independent review or new feature was run.
 Historical full-Core failures, other retained diagnostics and finite platform/crash
 window limits remain not green; these checks do not erase them.
+
+## B22 - F011 automatic quota retries and absolute deadlines
+
+Status: **verified for the supported required baseline after parent integration**, 2026-11-10.
+Authority is the complete 264-line `specs/F011-quota-retry-deadlines.md` from the
+November 4 kickoff collection: 14 contracts, 44 acceptance cases, eight diagnostics
+and four decisions. PASS1 returned **NEEDS CHANGES**; its correction was owning-tested
+and independently reviewed in clean **PASS2**. The review cycle is closed after
+two of the maximum three passes; no third pass is required after a clean verdict.
+Parent canonical, owning validation and actual cached review are recorded below.
+Parent's pre-correction root check passed35/35tasks/29cached/6.766s/2,123warnings0errors
+(`logs/parent-root-pass1.log`), not proof of these fixes. F010 remains accepted at exact commit
+`1a52a8ed464e95d85255fbc357f012ad3d1695cd`; its closed review budget is not reopened.
+
+### Native Architecture And Scope
+
+Six internal production files change: session `runner/retry.ts`, `compaction.ts`,
+`runner/llm.ts`, `queue-runtime.ts`, `queue-materializer-service.ts` and
+`queue-materializer.ts`. The execution-aware session policy no longer inherits
+the exhausted native ten-retry base schedule.
+Real typed HTTP429 continues without a fixed outer count, independent of provider
+identity and SDK retryability. Other eligible failures receive five additional
+retries using the same chain count; transport timeout remains capped at three.
+Context overflow stays separate. `ModelRetry`, paid/not-run one-shot policy, AI
+overall timeout, execution fencing, lifecycle and provider admission are unchanged.
+An explicit session plugin veto still applies; a hook cannot extend exhausted
+ordinary/timeout budgets. Execution-owned compaction now uses the same durable wait;
+unowned/background compaction deliberately retains native bounded timing below.
+
+The policy reads the status/body/headers retained by real native AI normalization.
+Typed429 plus parsed `error.type=usage_limit_reached` selects the maximum valid
+body/exhausted-bucket reset plus one second. Then come case-insensitive whole-value
+`retry-after-ms`, numeric seconds and future HTTP date. No usable hint selects
+2/4/8/16/30-second positive-25%-jitter fallback, saturating before exponent overflow.
+Ordinary zero is accepted; quota zero is one second. Recognized hints may be short
+or multi-day, capped only at 2,147,483,647 ms, with no segmented wait or new minimum.
+
+The native retry event and single wait remain: save the same absolute integer-ms
+deadline before publication, subtract publication time, then use either the
+execution wait or the default sleep, never both. Native execution checkpoints,
+owner/fence guards, park/recover and cancellation remain the sole runtime owner.
+No second runner, provider loop, quota probe, fallback, token refresh, DB migration,
+public Schema/Protocol/HttpApi or generated-client change was added. Generation is
+therefore not applicable; the F010 catalog baseline remains 186 operations/388
+schemas, not a new generation claim. F012 manual wake is untouched. F027 remains
+permanently retired, with no leases/accounting/provider restrictions.
+
+PASS1 found that shared compaction delivery inherited the extended policy but
+still slept plainly: no saved retry_at and no drain signal during multi-day waits.
+The fix extracts the existing wait as `SessionRunnerRetry.wait`, retaining one
+absolute deadline/remaining wait/checkpoint/guard/fenced clear. Model RetryScheduled
+publication remains its callback; compaction uses its existing hook/status and
+durable execution row, without inventing an assistant event or public schema.
+Manual/auto/overflow/native compaction and both queue boundaries, including steers
+after a queued prompt, forward the exact captured execution. The concrete lost
+deadline/unwakeable sleep was reproduced; an inevitable post-drain provider call
+was not assumed because F010 provider admission already gates dispatch.
+
+Compaction lacking an execution-owned wait uses existing native ten retries and
+15-minute maximum hints, also clamping hook delay. Background precompute keeps
+cached lifecycle-only admission, not an expired Session permit. Its finite waits
+are not claimed durable or instantly drain-wakeable; an owned caller awaiting an
+already-running background precompute keeps that native bounded behavior. No
+conversation owner/global background tracking is invented. Context shrinking,
+template correction, ordinary history and paid/not-run/global10 protections remain.
+
+### Executed Evidence Key
+
+Paths below are under `packages/core/test/` unless stated otherwise. All evidence
+is local, synthetic-provider and disposable-store evidence, not production parity.
+
+| Key | Executed Owner And Meaning |
+| --- | --- |
+| E1 | `session-runner-retry.test.ts`:65 policy/normalization/table tests, deterministic randomness, shared counts, malformed hints/dates/arithmetic and explicit bounded-compaction hook cap. |
+| E2 | `session-runner.test.ts`: two actual native `LLMClient`/HTTP-response/runner chains, fourteen consecutive typed429s each followed by success or actual500; fifteen physical HTTP and fifteen outer calls per fixture, fourteen hooks/events. Includes multi-day exhausted bucket, SDK veto, non-OpenAI identity and repeated zero hints. |
+| E3 | `aisdk.test.ts`: twelve actual native SDK adapter failures preserve SDK-vetoed status429, body and headers into the session decision, selecting 604,801,000 ms each time. AI full suite separately executes production error-retention fixtures. |
+| E4 | `session-runner.test.ts`: custom/default caller-clock single wait with 400-ms slow status publication; Go guidance retained; partial stream/tool settlement and shared continuation budget; success clears retry. |
+| E5 | `session-queue-runtime.test.ts`: actual execution/runner/Bus/database at waiting, scheduling-after-drain, post-deadline asynchronous preparation, explicit Stop and successor-owner/fence boundaries. Saved deadline precedes event; pending shell backlog never dispatches. |
+| E6 | `session-execution.test.ts`: future deadline remainder outside recovery permits, expired multi-day deadline immediate, second drain retains same deadline and third fresh runtime waits only remainder; recovery counters remain separate. Fresh layers over one disposable database, not provider-attempt continuity across an OS process restart. |
+| E7 | `generate.test.ts`, native shared-policy assertions and adjacent execution/provider-attempt/child/compaction/queue suites: finite native ten/three and paid/not-run/uncertain-delivery safeguards plus unchanged native lifecycle/ownership admission. |
+| E8 | Historical pre-PASS1 full AI suite:1,990pass/28skip/0fail, real production parser fixtures/overall timeout, controlled transports/cassettes. AI production unchanged; not rerun for this internal Core correction. |
+| E9 | PASS1 actual native HTTP compaction coverage:13 cases for manual/queued/queued-steer/auto/overflow/native drain, expiry/scheduling/successor/future and expired recovery, and bounded unowned/background after original permit completes. Saved604,801,000 deadline, exact local owner/fence, history retained, no post-drain physical request, clear before next request; fresh runtime layers/same disposable store, no OS attempt-continuity claim. |
+
+### Contract Disposition
+
+`Executed` means the supported local assertion ran; source-only qualifications do
+not imply an unexecuted platform or migration scenario passed.
+
+| Contract | Disposition And Evidence |
+| --- | --- |
+| T-01 | Executed E1-E3: genuine429 exceeds five and ten; no provider/SDK gate. |
+| T-02 | Executed E1/E2/E7: ordinary five, mixed-chain exhaustion, text-only finite, auth/input and separate overflow. |
+| T-03 | Executed E1-E3: largest valid exhausted reset, independent rejection and actual parser retention. |
+| T-04 | Executed E1/E2/E4: quota/ms/seconds/date precedence, short/zero/long hints, casing and invalids. |
+| T-05 | Executed E1: deterministic zero/max jitter and 1,100 later capped decisions. |
+| T-06 | Executed E2/E4/E5: useful typed error/guidance, attempt and absolute deadline agree before waiting. Native optional action uses existing error category/guidance, not a new public field. |
+| T-07 | Executed E4: exactly one intentional interval with either native wait owner, including slow publication. |
+| T-08 | Executed E2/E5: no model or queued-shell probe before deadline; source inspection finds no new usage polling/fallback/refresh. Manual wake not in F011. |
+| T-09 | Executed E5/E7/E9: obsolete model/owned-compaction waiter cannot dispatch or clear successor; lifecycle rechecked after asynchronous preparation. |
+| T-10 | Executed E5/E9: model/owned-compaction drain during wait or before scheduling parks exact deadline without expiry/new provider work; history/backlog retained. Unowned/background capability remains finite native, not durable ownership. |
+| T-11 | Executed E6/E9: future remainder, expired immediate, repeat drain and actual parked-compaction recovery. Provider attempt sequence across OS restart is source-only/non-guaranteed. |
+| T-12 | Executed E1/E2/E4/E5/E7: Stop prevents timer revival, success clears retry, terminal/overflow/partial-tool paths retain native semantics. |
+| T-13 | Executed E1: malformed/extreme values bounded, fallback and timer caps distinct; no segmented-window claim. |
+| T-14 | Executed E1-E3/E7/E9, historical E8: owned-session policy crosses native exhaustion; unowned/background compaction explicitly native ten/15min, no expired permit; global timeout/paid safety unchanged. |
+
+### Acceptance Crosswalk
+
+All 44 supported acceptance dispositions are explicit. Manual-wake assertions in
+A36/A41 remain F012, not silently implemented by these timer/ownership tests.
+
+| Acceptance | Executed Observation |
+| --- | --- |
+| A-01 | E1-E3: SDK/native veto does not stop genuine typed429. |
+| A-02 | E2: fourteen actual consecutive normalized429s, fourteen schedules and fifteenth physical call. |
+| A-03 | E2/E3: fake/non-OpenAI provider identity. |
+| A-04 | E1/E4: five additional ordinary retries, sixth decision terminal; runner ordinary exhaustion covered. |
+| A-05 | E1/E2: twelve/fourteen429s followed by ordinary failure receive no fresh budget. |
+| A-06 | E1: status-less text429 remains five-retry finite. |
+| A-07 | E1/E7: overflow excluded; native compaction keepers preserved. |
+| A-08 | E1/E7: auth/input not promoted to indefinite; existing plugin customization stays explicit. |
+| A-09 | E1: body1436 selects1,437,000 ms. |
+| A-10 | E1: exhausted primary1437 selects1,438,000 ms. |
+| A-11 | E1-E3/E5/E9: exhausted secondary604800 selects604,801,000 ms, including actual HTTP model and owned-compaction waits. |
+| A-12 | E1: 80%-used longer bucket ignored. |
+| A-13 | E1: invalid bucket does not discard valid body. |
+| A-14 | E1: invalid body reset does not discard valid exhausted bucket. |
+| A-15 | E1: header-only/unrelated type/malformed JSON do not activate quota timing. |
+| A-16 | E1: quota-looking body on actual normalized500 does not activate specialized path. |
+| A-17 | E1/E2: controlling quota reset wins over shorter millisecond hint. |
+| A-18 | E1: attempt-four1500-ms hint stays1500. |
+| A-19 | E1: millisecond hint wins over seconds. |
+| A-20 | E1-E3: mixed-case headers retained and selected. |
+| A-21 | E1:1.0001 seconds becomes1001 ms once. |
+| A-22 | E1: future HTTP date uses positive remainder on caller clock. |
+| A-23 | E1: past/malformed HTTP dates use bounded fallback. |
+| A-24 | E1: empty/whitespace/null/bool/negative/nonfinite/prefix garbage rejected independently. |
+| A-25 | E1/E2: ordinary zero is accepted, including three consecutive immediate realHTTP retries. |
+| A-26 | E1/E2: recognized quota zero gets1000 ms. |
+| A-27 | E1: zero-jitter2000/4000/8000/16000/30000/30000. |
+| A-28 | E1: maximum test jitter2500/20000. |
+| A-29 | E1: unrelated headers across1,100 later decisions stay30000. |
+| A-30 | E1/E2/E4: one-hour ordinary and multi-day quota hints exceed old15-minute cap. |
+| A-31 | E1: oversized ms/seconds/quota hints cap2,147,483,647 safely. |
+| A-32 | E4/E5: saved deadline before status, native attempt/message/guidance retained, absolute at agrees. |
+| A-33 | E4: custom wait owns remaining600 after400 publication, total1000 not2000. |
+| A-34 | E4: default sleep likewise total1000. |
+| A-35 | E2/E5: no extra physical/model/shell dispatch while long deadline remains. No real usage endpoint queried. |
+| A-36 | E5/E9: cancellation/replacement prevents old timer dispatch/clear, including owned-compaction successor fence; manual wake deferred to F012. |
+| A-37 | E5/E9: model/owned-compaction drain completes without quota expiry or virtual-time jump, exact parked deadline, no fresh provider/backlog dispatch. |
+| A-38 | E5/E9: drain before model/owned-compaction scheduling still persists/parks selected deadline. |
+| A-39 | E6/E9: future remainder/expired-immediate recovery, including actual compaction deadline999+1 or no fresh wait; fresh layers/same disposable store, no OS attempt continuity. |
+| A-40 | E6: second drain preserves deadline; third runtime waits599+1-ms remainder. |
+| A-41 | E5: explicit Stop clears desired activity/deadline and expired old timer cannot revive; F012 wake not tested. |
+| A-42 | E2/E4: success resumes and removes authoritative retry state. |
+| A-43 | E2: always-retry hook is called beyond ten, not an unexhausted hook-only proof. |
+| A-44 | E1/E7/E8: transport-three/global-ten/overall-timeout and physical paid/not-run safeguards remain finite. |
+
+### Diagnostics And Decisions
+
+| Diagnostic | Disposition |
+| --- | --- |
+| D-01 | Executed E2/E3/E9 and historical E8 through actual native parsers/adapters/compaction HTTP, not synthetic final errors alone. |
+| D-02 | Executed E1/E4: HTTP-date remainder changes after caller-clock advance; slow publication consumes400 of1000. Arbitrary host clock jumps during real process suspension NOT RUN. |
+| D-03 | Executed E1/E2: three immediate normalized zero-hint retries; no positive-minimum or polling-rate claim. |
+| D-04 | Executed E1:1,100 later decisions remain finite; deterministic random0/1. |
+| D-05 | Executed E6/E9 for model/owned-compaction deadline continuity across fresh runtime layers. Attempt label/mixed budget persistence source-only and NOT promised; real quota-chain OS restart NOT RUN. |
+| D-06 | Executed E4/E7: partial text/reasoning and completed local-tool result retained into continuation, including quota failure; no global/external exactly-once claim. |
+| D-07 | Executed E1: quota beyond timer cap deliberately clamps; no full arbitrary-window or segmented-wait guarantee. |
+| D-08 | Executed E1/E2/E7/E9: session five/indefinite versus global ten/three and native bounded-compaction ten/15min, including hook cap, shared template budget and paid safeguards. |
+| O-01 | Exact execution-aware session five/30s; unowned/background compaction deliberately native ten/15min including hook cap. Unrelated global ten/three unchanged. Executed E1/E2/E7/E9. |
+| O-02 | Retain ordinary zero and timer cap; no invented minimum or segmented wait. Executed E1/E2. |
+| O-03 | Retain owned deadline, not durable provider attempt/budget. Recovery counters independent; E6/E9 executed, attempt non-persistence source-only. Unowned/background has no Session deadline owner. |
+| O-04 | Keep native partial/tool continuation and paid/not-run boundaries; E4/E7 executed without claiming external deduplication. |
+
+### Validation And Handoff
+
+All runtime/format/type commands used the complete private `env -i` wrapper
+`/tmp/opencode/f011-work/run`, with isolated HOME/USERPROFILE/APPDATA/LOCALAPPDATA,
+XDG config/data/cache/state, TMPDIR/TMP/TEMP and test home, empty config, both project
+config disables, disabled model fetching/Claude import/telemetry, DO_NOT_TRACK and
+CI. Heavy suites ran serially; package typechecks used native scripts, separately
+for Bun and official TypeScript. No root test/raw compiler invocation, optimizer
+cache deletion, browser, real credentials, provider/account/WorkQueue call or live
+database/service operation occurred.
+
+| Historical Pre-Correction Result | Actual Evidence Under `/tmp/opencode/f011-work/logs/` |
+| --- | --- |
+| Genuine RED then GREEN | `red-policy.log`:4pass/57fail before production change; `green-policy.log`:61pass/0fail after. PASS1 addition brings policy owner to65 tests. |
+| PASS | `core-adjacent-final.log`:700pass/0fail,4,637 assertions,20 files,26.52s. Exact file list/argv in `commands.executed.log`. |
+| PASS | `core-randomized-ten.log`:5,320pass/0fail,37,270 assertions, seven suites randomized seed110111 with10 repeats,187.86s. Latest independent ChatGPT fixture correction: `chatgpt-randomized-ten.log`,220pass/0fail,1,240 assertions, seed110112/10 repeats. |
+| PASS | `ai-full.log`:1,990pass/28skip/0fail,8,584 assertions,2,018 tests/154 files,6.19s. |
+| PASS | `core-lint-final.log`:all eight source/test paths,0 warnings/errors; `core-typecheck-bun-final.log`:1,932 files/two projects, no errors; `core-typecheck-official-final.log`:official package script exit0. |
+| NOT GREEN | `core-full-final.log`:7,524pass/32skip/11fail,99,995 assertions,7,567 tests/316 files,139.41s. All11 failures are unchanged GitLab OAuth fixed-port8080 fixture conflicts. No occupying process was stopped or unrelated OAuth test altered. Earlier `core-full.log`:7,523pass/32skip/12fail also contained the corrected independent-case ChatGPT policy fixture error. |
+
+| Current PASS1 Correction Evidence | Result |
+| --- | --- |
+| Genuine RED | `pass1-red-compaction-normalized.log`:0pass/6fail/21assertions before correction, actual native HTTP foreground/native compaction missing retry_at plus bounded-hook cap. `pass1-red-compaction-queued-steer-owned.log`:0pass/1fail/3assertions before second queue-boundary forwarding. |
+| PASS | `pass1-core-adjacent-final.log`:744pass/0fail,4,877assertions,22 actual files,27.77s. Compaction/config/history/messages, queue, execution, original policy/runner/SDK/generate/paid keepers. |
+| PASS | `pass1-randomized-ten.log`:320pass/0fail,2,680assertions, four files, seed110113/10 repeats,23.16s. All14 correction cases plus single wait/background admission/template/native/paid protections. |
+| PASS | `pass1-lint-final.log`:13 source/test paths,0warnings/errors. `pass1-format-check.log`:seven corrected paths; unrelated original long-line formatting retained in llm/runner test. |
+| PASS | `pass1-core-bun-final.log`:1,932files/two projects/noerrors/2.23s; `pass1-core-official-final.log`:official native package script exit0. |
+
+The full Core/AI rows above are historical PRE these corrections, not rerun or
+claimed current. This internal Core blast radius has the22-file/rerun coverage;
+parent authorized no unnecessary full repeat. PASS1 authoring/setup failures are
+preserved separately: initial malformed native endpoint, User.content assertion,
+late steer Runtime.submit preparation conflict, test namespace typing and an old
+unowned fixture expecting session five instead of retained native ten. No failed
+OAuth fixture was weakened/skipped and no port8080 listener was killed. At that
+writer handoff no clean review or post-correction parent canonical was claimed;
+the subsequent parent results below supersede that pending state.
+
+All unsuccessful authoring/setup attempts remain in the actual command log and
+`commands.md`, distinct from genuine pre-fix reds: old count/timing expectations,
+wrong initial Effect Stream API, missing required fixture message/URL, zero-delay
+snapshot race, test table/Bus type errors and persistent-compaction SDK-veto fixture
+assumptions. The timed-out missing-URL run is recorded as a tool timeout, not a
+fabricated exit code. No historic not-green evidence is erased: prior Core7,374/
+32/12, audited App13 E2E types, blocked entry benchmark and draft cache diagnostics
+remain historical failures, not superseded by a focused green run.
+
+Complete disposition/evidence and exact failure names:
+`/tmp/opencode/f011-work/IMPLEMENTATION-REPORT.md`; actual cwd/argv/exits:
+`commands.executed.log`; command/result narrative: `commands.md`; exact intended
+path/hash/containment/final checkout evidence: `changed-paths.txt`,
+`source-sha256.txt`, `canonical-paths.txt`, `final-checkout.txt`. Writer handoff scope was
+fourteen unstaged tracked files (six production, seven tests, this ledger), no generated
+or new repository files. HEAD was unchanged and index empty at writer handoff. Scoped
+fixtures are closed; no owned validation process is intentionally left running.
+Final manifests/probes are recorded after documentary edits. Writer stops without
+staging/commit/reviews/F012. No supported F011 implementation gap is known. The
+disclosed full-suite environment and process/Windows/provider-attempt/external-effect
+limits remain; this is not a completed-migration claim.
+
+### Parent Integration And Review Closure
+
+Independent PASS2 (`ses_e3cfe61f1ffej7kruIil3VLk2Q`) inspected all14 manifested
+diffs and relevant native callers, reported no actionable findings and returned
+**PASS**. It did not rerun tests or reopen F010. The bounded-native behavior of
+unowned/background compaction remains an explicit supported capability boundary.
+
+After the correction, parent canonical `bun run check` passed35/35tasks,29cached,
+8.638s,2,123 unsuppressed warnings/0errors (`logs/parent-root-pass2.log`). Parent then
+independently reran the complete22-file owning/adjacent selection:744pass/0fail,
+4,877assertions,29.56s (`logs/parent-core-final.log`). Both ran serially through the
+private wrapper. These focused passes do not erase the historical full-Core OAuth
+port conflicts or other retained non-green diagnostics.
+
+Parent verified containment, explicitly staged the exact14 intended files and read
+all actual cached contents. Final documentary acceptance edits are separately
+reviewed from index blobs. No functional source changed after validation; no public
+or database schema changed, so native API/database generation is not required.
+The authorized conventional local commit is prepared with `Behavior-Spec: F011`;
+its exact SHA belongs in the next ledger update without amendment. F012 and the
+remaining available features follow immediately, with F027 permanently retired.
