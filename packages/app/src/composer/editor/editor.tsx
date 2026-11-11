@@ -364,6 +364,9 @@ export function ComposerEditor(props: ComposerEditorProps) {
                 )
               }}
               onKeyDown={(event) => {
+                // Safari can deliver the confirming Enter after compositionend, marked only by keyCode 229.
+                if (event.key === "Enter" && (event.isComposing || event.keyCode === 229)) return
+
                 // A touch keyboard's Return only ever adds a line, even over suggestions; the touch bar sends. iOS
                 // also reports Shift on Return whenever autocapitalization arms it, which used to flip Return
                 // between sending and a newline. Only a hardware keyboard (an iPad's) has Cmd or Ctrl, and
@@ -386,9 +389,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
                   return
                 }
 
-                // Safari delivers the Enter that confirms an IME candidate after compositionend, so only its
-                // keyCode 229 shows it belongs to the composition.
-                if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+                if (event.key === "Enter") {
                   const submit = mod || event.altKey ? !event.shiftKey : event.shiftKey === !!props.enterNewline
 
                   if (!submit) {
