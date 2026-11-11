@@ -43,6 +43,32 @@ import { diffImageFixture } from "../../fixture/diff-image"
 const temporary = await tmpdir()
 afterAll(() => temporary[Symbol.asyncDispose]())
 
+test.each([80, 160])("explains safety-skipped patches without claiming unchanged at %i columns", async (width) => {
+  const viewer = await renderDiffViewer(
+    [
+      {
+        file: "large.txt",
+        status: "modified",
+        additions: 12001,
+        deletions: 12000,
+        patch: "",
+        experimental: { patchSkipped: ["size", "churn"] },
+      },
+    ],
+    { width, height: 24 },
+  )
+  try {
+    const frame = viewer.app.captureCharFrame()
+    expect(frame).toContain("Patch omitted by the safety limit")
+    expect(frame).toContain("size, churn")
+    expect(frame).toContain("large.txt")
+    expect(frame).not.toContain("No patch available")
+    expect(findDiffs(viewer.app.renderer.root)).toHaveLength(0)
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
 test("closing the diff viewer returns to the route it opened from", async () => {
   const viewer = await renderDiffViewer([])
   try {

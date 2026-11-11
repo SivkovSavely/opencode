@@ -4,6 +4,8 @@ import { CurrentSessionProviders } from "../storybook/current-session-story"
 import { editThenTestDocument, reviewDiffs } from "../storybook/current-session-fixtures"
 import { File } from "./file"
 import { SessionReview, type SessionReviewComment } from "./session-review"
+import type { FileDiffInfo } from "@opencode/client/promise"
+import { SessionReviewFilePreviewV2 } from "../v2/components/session-review-file-preview-v2"
 
 function ReviewStory(props: { split?: boolean }) {
   return (
@@ -43,13 +45,41 @@ export const Split = {
   render: () => <ReviewStory split />,
 }
 
+export const SafetySkipped = {
+  args: { preview: false, reason: "size", binary: false },
+  render: (args: { preview: boolean; reason: string; binary: boolean }) => {
+    const diff: FileDiffInfo = {
+      file: "generated/large.txt",
+      patch: "",
+      status: "modified",
+      additions: args.binary ? 0 : 12_001,
+      deletions: args.binary ? 0 : 12_000,
+      experimental: {
+        patchSkipped: args.reason === "both" ? ["size", "churn"] : [args.reason === "churn" ? "churn" : "size"],
+      },
+    }
+
+    return (
+      <CurrentSessionProviders document={editThenTestDocument}>
+        <div class="h-screen overflow-auto bg-background-base">
+          {args.preview ? (
+            <SessionReviewFilePreviewV2 file={diff.file} diff={diff} diffStyle="unified" />
+          ) : (
+            <SessionReview title="Changes in this Session" diffs={[diff]} open={[diff.file]} />
+          )}
+        </div>
+      </CurrentSessionProviders>
+    )
+  },
+}
+
 export const UnifiedDark = {
   globals: { theme: "dark" },
   render: () => <ReviewStory />,
 }
 
 function InteractiveCommentsStory() {
-  const [state, setState] = createStore({ comments: [] as SessionReviewComment[] })
+  const [state, setState] = createStore<{ comments: SessionReviewComment[] }>({ comments: [] })
   const file = "src/review.ts"
 
   const diffs = [

@@ -2,6 +2,7 @@ export * as ServerProcess from "./process"
 
 import { NodeHttpServer } from "@effect/platform-node"
 import { Bus } from "@opencode/core/bus"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { Schedule } from "@opencode/core/schedule"
@@ -55,6 +56,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
 ) {
   const password = options.password
   if (!password) return yield* Effect.fail(new Error("Missing server password"))
+  yield* HangDiagnostics.scoped(options.app?.version ?? "unknown")
   const hostname = options.hostname ?? "127.0.0.1"
   const port = Option.fromNullishOr(options.port)
   const shutdown = yield* Latch.make()

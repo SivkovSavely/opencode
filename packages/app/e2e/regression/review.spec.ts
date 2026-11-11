@@ -1,4 +1,4 @@
-import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
+import type { FileDiffInfo, OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
 import { expect, test, type Locator, type Page } from "@playwright/test"
 import { base64Encode } from "@opencode/util/encode"
 import { SERVER, holdRoute, project, provider, session } from "../utils/app"
@@ -980,7 +980,9 @@ test("Markdown and DOCX sheets stay aligned when switching at wide and narrow pr
     await expect(markdown.getByRole("heading", { name: "Document spacing", exact: true })).toBeVisible()
     await expect.poll(() => edges(markdown)).toEqual(reference)
     await expect.poll(() => toolbar.boundingBox()).toEqual(header)
-    expect(await canvas!.evaluate((element) => element.isConnected && Number(element.getAttribute("width")) > 0)).toBe(true)
+    expect(await canvas!.evaluate((element) => element.isConnected && Number(element.getAttribute("width")) > 0)).toBe(
+      true,
+    )
     await panel.getByRole("tab", { name: "other.docx", exact: true }).click()
     await expect(word).toHaveAttribute("data-e2e-probe", "other-warm")
     await panel.getByRole("tab", { name: "notes.md", exact: true }).click()
@@ -1518,6 +1520,107 @@ test("restores review state and the side-panel tab per session", async ({ page }
   await expect(panel.getByRole("tab", { name: "README.md", exact: true })).toHaveCount(0)
   await expect(review).toHaveAttribute("aria-selected", "true")
   await expectSessionTitle(page, "Alpha review state")
+})
+
+test("safety-skipped turn patches never load details, while unmarked legacy patches still do", async ({ page }) => {
+  const requests: { sessionID: string; context?: number }[] = []
+  const reads: string[] = []
+
+  const skipped: FileDiffInfo[] = [
+    {
+      file: "a-large.txt",
+      status: "modified",
+      additions: 12_001,
+      deletions: 12_000,
+      patch: "",
+      experimental: { patchSkipped: ["size"] },
+    },
+    {
+      file: "b-churn.txt",
+      status: "modified",
+      additions: 10_001,
+      deletions: 10_000,
+      patch: "",
+      experimental: { patchSkipped: ["churn"] },
+    },
+  ]
+
+  await openSession(page, {
+    name: "ReviewSafetySkipped",
+    vcsDiff: [fileDiff("working.ts")],
+    sessionDiff: (input) => {
+      requests.push(input)
+      const legacy = fileDiff("c-legacy.ts")
+
+      return [...skipped, input.context === 3 ? legacy : { ...legacy, patch: "" }]
+    },
+    fileContent: (path) => {
+      reads.push(path)
+
+      return "must not reconstruct skipped content"
+    },
+  })
+  const panel = page.locator("#review-panel")
+  const file = panel.locator('[data-slot="session-review-v2-file-name"]')
+  const notice = panel.getByText("Patch omitted by the safety limit", { exact: true })
+
+  const chooseMode = async (current: string, next: string) => {
+    await panel.getByRole("button", { name: current, exact: true }).click()
+    await page.getByRole("option", { name: next, exact: true }).click()
+  }
+
+  await page.getByRole("button", { name: "Toggle review", exact: true }).click()
+  await openReviewLauncher(panel)
+  await chooseMode("Git changes", "Last turn changes")
+  await expect(file).toHaveText("a-large.txt")
+  await expect(notice).toBeVisible()
+  await expect(
+    panel.locator('[data-slot="session-review-v2-file-diff"]').getByText("+12001", { exact: true }),
+  ).toBeVisible()
+  await expect(
+    panel.locator('[data-slot="session-review-v2-file-diff"]').getByText("-12000", { exact: true }),
+  ).toBeVisible()
+  await expect(panel.getByRole("button", { name: "Render anyway", exact: true })).toHaveCount(0)
+  expect(requests).toEqual([{ sessionID: "ses_reviewsafetyskipped", context: undefined }])
+
+  await panel.getByRole("treeitem", { name: "b-churn.txt", exact: true }).click()
+  await expect(file).toHaveText("b-churn.txt")
+  await expect(notice).toBeVisible()
+  expect(requests).toHaveLength(1)
+
+  // Returning to the turn refreshes its version while the review panel remains mounted.
+  await chooseMode("Last turn changes", "Git changes")
+  await expect(file).toHaveText("working.ts")
+
+  const refreshed = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname.endsWith("/diff") &&
+      new URL(response.url()).pathname.includes("/session/") &&
+      !new URL(response.url()).searchParams.has("context"),
+  )
+
+  await chooseMode("Git changes", "Last turn changes")
+  expect((await refreshed).status()).toBe(200)
+  await expect(file).toHaveText("b-churn.txt")
+  await expect(notice).toBeVisible()
+  expect(requests).toEqual(
+    Array.from({ length: 2 }, () => ({ sessionID: "ses_reviewsafetyskipped", context: undefined })),
+  )
+
+  const loaded = page.waitForResponse((response) => new URL(response.url()).searchParams.get("context") === "3")
+  await panel.getByRole("treeitem", { name: "c-legacy.ts", exact: true }).click()
+  expect((await loaded).status()).toBe(200)
+  await expect(file).toHaveText("c-legacy.ts")
+  await expect(panel.locator('[data-line][data-line-type="change-addition"]')).toHaveText(
+    "export const value = 'after'",
+  )
+  await expect(notice).toHaveCount(0)
+  expect(requests).toEqual([
+    { sessionID: "ses_reviewsafetyskipped", context: undefined },
+    { sessionID: "ses_reviewsafetyskipped", context: undefined },
+    { sessionID: "ses_reviewsafetyskipped", context: 3 },
+  ])
+  expect(reads).toEqual([])
 })
 
 test("shows and restores last turn changes from the session diff", async ({ page }) => {

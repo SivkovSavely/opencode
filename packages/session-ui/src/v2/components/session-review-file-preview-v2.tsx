@@ -12,6 +12,7 @@ import { createEffect, createMemo, onCleanup, Show, untrack } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Dynamic } from "solid-js/web"
 import { normalize, text, type ViewDiff } from "../../components/session-diff"
+import { PatchSkipped } from "../../components/patch-skipped"
 import type {
   SessionReviewComment,
   SessionReviewCommentActions,
@@ -107,10 +108,14 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
   let scrollRef: HTMLDivElement | undefined
   let focusToken = 0
 
-  const [store, setStore] = createStore({
-    selection: null as SelectedLineRange | null,
-    commenting: null as SelectedLineRange | null,
-    opened: null as string | null,
+  const [store, setStore] = createStore<{
+    selection: SelectedLineRange | null
+    commenting: SelectedLineRange | null
+    opened: string | null
+  }>({
+    selection: null,
+    commenting: null,
+    opened: null,
   })
 
   const view = createMemo(() => ({
@@ -290,15 +295,17 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
         }}
         data-slot="session-review-v2-diff-scroll"
       >
-        <Show
-          when={diffCanRender() || mediaKind()}
-          fallback={
-            <div data-slot="session-review-v2-empty">
-              <span class="text-12-regular text-text-weak">{i18n.t("ui.fileMedia.binary.title")}</span>
-            </div>
-          }
-        >
-          {diffViewer()}
+        <Show when={!view().patchSkipped?.length} fallback={<PatchSkipped reasons={view().patchSkipped} />}>
+          <Show
+            when={diffCanRender() || mediaKind()}
+            fallback={
+              <div data-slot="session-review-v2-empty">
+                <span class="text-12-regular text-text-weak">{i18n.t("ui.fileMedia.binary.title")}</span>
+              </div>
+            }
+          >
+            {diffViewer()}
+          </Show>
         </Show>
       </div>
     </>

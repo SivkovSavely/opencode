@@ -17,6 +17,8 @@ export function filterRenderableDiff(value: FileDiffInfo): value is RenderDiff {
 }
 
 export function reviewDiffNeedsLoad(diff: RenderDiff) {
+  if (diff.experimental?.patchSkipped?.length) return false
+
   if (diff.additions === 0 && diff.deletions === 0) return false
 
   return !diff.patch || !/^@@ /m.test(diff.patch)

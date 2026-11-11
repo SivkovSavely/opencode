@@ -1,4 +1,5 @@
 import { Accordion } from "@opencode/ui/accordion"
+import { PatchSkipped } from "./patch-skipped"
 import { Button } from "@opencode/ui/button"
 import { Menu } from "@opencode/ui/menu"
 import { SegmentedControl, SegmentedControlItem } from "@opencode/ui/segmented-control"
@@ -421,7 +422,8 @@ export const SessionReview = (props: SessionReviewProps) => {
                     const diff = () => itemsMap()[file]
 
                     // binary files have empty diffs that we can't render
-                    const diffCanRender = () => diff().additions !== 0 || diff().deletions !== 0
+                    const diffCanRender = () =>
+                      !!diff().patchSkipped?.length || diff().additions !== 0 || diff().deletions !== 0
 
                     const expanded = createMemo(() => open().includes(file))
                     const mounted = createMemo(() => expanded() && (!!store.visible[file] || pinned(file)))
@@ -643,6 +645,9 @@ export const SessionReview = (props: SessionReviewProps) => {
                           >
                             <Show when={expanded()}>
                               <Switch>
+                                <Match when={diff().patchSkipped?.length}>
+                                  <PatchSkipped reasons={diff().patchSkipped} />
+                                </Match>
                                 <Match when={!mounted() && !tooLarge()}>
                                   <div
                                     data-slot="session-review-diff-placeholder"

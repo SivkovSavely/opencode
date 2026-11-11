@@ -27,6 +27,11 @@ const source = {
   "ui.sessionReview.largeDiff.title": "Diff too large to render",
   "ui.sessionReview.largeDiff.meta": "Limit: {{limit}} changed lines. Current: {{current}} changed lines.",
   "ui.sessionReview.largeDiff.renderAnyway": "Render anyway",
+  "ui.sessionReview.patchSkipped.title": "Patch omitted by the safety limit",
+  "ui.sessionReview.patchSkipped.size": "At least one side of the file exceeds 2 MiB.",
+  "ui.sessionReview.patchSkipped.churn": "The file has more than 20,000 changed lines.",
+  "ui.sessionReview.patchSkipped.changed":
+    "The file is changed. Its status and change counts are retained; the patch is unavailable.",
   "ui.sessionReviewV2.expandMode": "Expand or collapse diff",
   "ui.sessionReviewV2.filterFiles": "Filter files",
   "ui.sessionReviewV2.toggleSidebar": "Toggle file tree",

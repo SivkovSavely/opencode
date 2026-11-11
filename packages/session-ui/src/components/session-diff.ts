@@ -11,11 +11,12 @@ type LegacyDiff = {
   additions: number
   deletions: number
   status?: "added" | "deleted" | "modified"
+  experimental?: FileDiffInfo["experimental"]
 }
 
 type ReviewDiff = (PresentationFileDiff & { file: string }) | FileDiffInfo | LegacyDiff
 
-export type DiffSource = Pick<LegacyDiff, "file" | "patch" | "before" | "after">
+export type DiffSource = Pick<LegacyDiff, "file" | "patch" | "before" | "after" | "experimental">
 
 export type ViewDiff = {
   file: string
@@ -23,6 +24,7 @@ export type ViewDiff = {
   deletions: number
   status?: "added" | "deleted" | "modified"
   fileDiff: FileDiffMetadata
+  patchSkipped?: NonNullable<FileDiffInfo["experimental"]>["patchSkipped"]
 }
 
 const diffCacheLimit = 16
@@ -30,6 +32,8 @@ const diffCacheLimit = 16
 const fileDiffCache = new Map<string, FileDiffMetadata>()
 
 export function resolveFileDiff(diff: DiffSource) {
+  if (diff.experimental?.patchSkipped?.length) return emptyFileDiff(diff.file)
+
   // Untyped persisted payloads may carry `patch: null`; those render from their contents.
   if (diff.patch != null) return fileDiffFromPatch(diff.file, diff.patch)
 
@@ -42,6 +46,7 @@ export function normalize(diff: ReviewDiff): ViewDiff {
     additions: diff.additions,
     deletions: diff.deletions,
     status: diff.status,
+    patchSkipped: diff.experimental?.patchSkipped,
     fileDiff: resolveFileDiff(diff),
   }
 }

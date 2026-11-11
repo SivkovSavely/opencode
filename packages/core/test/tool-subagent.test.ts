@@ -14,6 +14,7 @@ import { Global } from "@opencode/util/global"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { Config } from "@opencode/core/config"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
@@ -1289,6 +1290,7 @@ describe("SubagentTool", () => {
 
   completionIt.live("parent Stop interrupts an executing recovered child and prevents late settlement or restart", () =>
     Effect.gen(function* () {
+      HangDiagnostics.diagnostics.sample()
       const graph = yield* recoveryGraph(2)
       const requests = yield* CompletionRequests
       const entered = yield* Deferred.make<void>()
@@ -1311,6 +1313,27 @@ describe("SubagentTool", () => {
       expect(yield* graph.children.settle(link)).toBe(false)
       expect(Exit.isFailure(yield* Effect.exit(execution.recover(graph.root.id)))).toBe(true)
       expect(requests.items).toHaveLength(1)
+      if (HangDiagnostics.diagnostics.enabled) {
+        const markers = HangDiagnostics.diagnostics.sample().markers
+        expect(markers).toContainEqual(
+          expect.objectContaining({
+            kind: "task.stop.requested",
+            parentID: graph.root.id,
+            childID: link.child_id,
+            promptID: link.prompt_id,
+            callID: link.parent_call_id,
+          }),
+        )
+        expect(markers).toContainEqual(
+          expect.objectContaining({
+            kind: "execution.settled",
+            sessionID: link.child_id,
+            state: "cancelled",
+            cause: "user",
+          }),
+        )
+        expect(markers.some((row) => row.sessionID === link.child_id && row.outcome === "succeeded")).toBe(false)
+      }
     }),
   )
 
@@ -1337,6 +1360,7 @@ describe("SubagentTool", () => {
     ).pipe(
       Effect.flatMap((dir) =>
         Effect.gen(function* () {
+          HangDiagnostics.diagnostics.sample()
           const sessions = yield* Session.Service
           const parent = yield* sessions.create({
             location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
@@ -1449,6 +1473,22 @@ describe("SubagentTool", () => {
           )
           expect(yield* jobs.pendingBackground).toEqual([])
           expect((yield* CompletionRequests).items).toHaveLength(2)
+          if (HangDiagnostics.diagnostics.enabled) {
+            const markers = HangDiagnostics.diagnostics.sample().markers
+            const admitted = markers.filter((row) => row.kind === "notification.admitted" && row.parentID === parent.id)
+            expect(admitted).toHaveLength(1)
+            expect(admitted[0]).toMatchObject({
+              childID: outputSessionID(result.metadata),
+              messageID: marker.notificationID,
+            })
+            expect(markers).toContainEqual(
+              expect.objectContaining({
+                kind: "notification.parent.settled",
+                sessionID: parent.id,
+                messageID: marker.notificationID,
+              }),
+            )
+          }
         }),
       ),
     ),

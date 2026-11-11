@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { Credential } from "@opencode/schema/credential"
 import { Event } from "@opencode/schema/event"
 import { IntegrationID } from "@opencode/schema/integration-id"
-import { Deferred, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Option, Scheduler, Schema, Stream } from "effect"
 import { it } from "../../core/test/lib/effect"
 import { EventFeed } from "../src/event-feed"
 
@@ -39,6 +40,91 @@ function makeSource() {
 }
 
 describe("EventFeed", () => {
+  it.effect("releases subscriber accounting when cancelled at the automatic registration yield", () =>
+    Effect.gen(function* () {
+      HangDiagnostics.diagnostics.sample()
+      let yielded = false
+      let encodes = 0
+      const markers: Record<string, unknown>[] = []
+      const dispatcher = new Scheduler.MixedScheduler("sync")
+      const scheduler: Scheduler.Scheduler = {
+        executionMode: "sync",
+        makeDispatcher: () => dispatcher.makeDispatcher(),
+        shouldYield: () => {
+          if (yielded) return false
+          const sample = HangDiagnostics.diagnostics.sample()
+          markers.push(...sample.markers)
+          // Pause before the next primitive after native registration, not after acquisition returns.
+          yielded = sample.subscribers.active > 0
+          return yielded
+        },
+      }
+      const source = makeSource()
+      const feed = yield* EventFeed.make(source.observe, {
+        encode: (event) => {
+          encodes++
+          return event.type
+        },
+      })
+      const subscriber = yield* feed
+        .subscribe()
+        .pipe(
+          Effect.flatMap(Stream.runDrain),
+          Effect.scoped,
+          Effect.provideService(Scheduler.Scheduler, scheduler),
+          Effect.forkChild({ startImmediately: true }),
+        )
+      yield* Fiber.interrupt(subscriber)
+      const exit = yield* Fiber.await(subscriber)
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      yield* source.publish(event("after-cancellation"))
+      expect(encodes).toBe(0)
+      const sample = HangDiagnostics.diagnostics.sample()
+      expect(sample.subscribers).toMatchObject({ active: 0, tracked: 0 })
+      if (!HangDiagnostics.diagnostics.enabled) return
+      expect(yielded).toBe(true)
+      markers.push(...sample.markers)
+      expect(markers.filter((row) => row.kind === "subscriber.connect")).toHaveLength(1)
+      expect(markers.filter((row) => row.kind === "subscriber.disconnect")).toHaveLength(1)
+    }),
+  )
+  ;(HangDiagnostics.diagnostics.enabled ? it.effect : it.effect.skip)(
+    "accounts shared encoding and per-subscriber queue transfers without payloads",
+    () =>
+      Effect.gen(function* () {
+        HangDiagnostics.diagnostics.sample()
+        const source = makeSource()
+        const feed = yield* EventFeed.make(source.observe)
+        const first = yield* feed.subscribe()
+        const second = yield* feed.subscribe()
+        const payload = { ...event("diagnostic"), metadata: { private: "DO_NOT_RECORD_" + "\u00e9".repeat(140_000) } }
+        yield* source.publish(payload)
+        const offered = HangDiagnostics.diagnostics.sample()
+        const frame = EventFeed.frame(payload)
+        expect(offered.events).toMatchObject({
+          publications: 0,
+          encodes: 1,
+          offers: 2,
+          drains: 0,
+          encodedChars: frame.length,
+          encodedBytes: Buffer.byteLength(frame),
+          offeredBytes: 2 * Buffer.byteLength(frame),
+        })
+        expect(offered.subscribers).toMatchObject({ active: 2, tracked: 2 })
+        expect(
+          offered.subscribers.details.map((value) => [value.offers, value.drains, value.backlog, value.maxBacklog]),
+        ).toEqual([
+          [1, 0, 1, 1],
+          [1, 0, 1, 1],
+        ])
+        expect(offered.markers.some((value) => value.kind === "sse.size")).toBe(true)
+        expect(JSON.stringify(offered)).not.toContain("DO_NOT_RECORD_")
+        expect(Array.from(yield* first.pipe(Stream.take(1), Stream.runCollect))).toEqual([frame])
+        expect(Array.from(yield* second.pipe(Stream.take(1), Stream.runCollect))).toEqual([frame])
+        expect(HangDiagnostics.diagnostics.sample().events.drains).toBe(2)
+      }),
+  )
+
   test("preserves the public SSE frame encoding", () => {
     const payload = event("wire")
     expect(EventFeed.frame(payload)).toBe(`data: ${JSON.stringify(payload)}\n\n`)

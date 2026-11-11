@@ -23,7 +23,7 @@ import {
 
 type PermissionEvent = Extract<OpenCodeEvent, { type: "permission.asked" }>
 type Tool = { readonly id: string; readonly name: string; readonly input: ToolInput }
-type Preview = ReturnType<typeof diff>
+type Preview = ReturnType<typeof diff> | ReturnType<typeof skipped>
 
 type Input = {
   readonly client: OpenCodeClient
@@ -92,6 +92,7 @@ export const withCompletedDiffs = Effect.fnUntraced(function* (
     (file) =>
       Effect.gen(function* () {
         const path = absolutePath(file.file, cwd)
+        if (file.experimental?.patchSkipped?.length) return [skipped(file)]
         const newText = file.status === "deleted" ? "" : yield* Effect.tryPromise(() => Bun.file(path).text())
         if (file.status === "added") return [diff(path, null, newText)]
         const recorded = parsePatch(file.patch)[0]
@@ -126,13 +127,18 @@ const permissionPreviews = Effect.fnUntraced(function* (
   metadata: ToolInput | undefined,
   cwd: string,
 ) {
-  if (canonicalName(toolName) === "patch") return yield* patchPreviews(input, cwd)
   const files = Option.getOrElse(decodeFiles(metadata?.files), () => [])
+  if (canonicalName(toolName) === "patch") {
+    const omitted = files.filter((file) => file.experimental?.patchSkipped?.length)
+    const previews = yield* patchPreviews(input, cwd, new Set(omitted.map((file) => absolutePath(file.file, cwd))))
+    return [...previews, ...omitted.map(skipped)]
+  }
   const previews = yield* Effect.forEach(
     files,
     (file) =>
       Effect.gen(function* () {
         const path = absolutePath(file.file, cwd)
+        if (file.experimental?.patchSkipped?.length) return [skipped(file)]
         const oldText = file.status === "added" ? null : yield* Effect.tryPromise(() => Bun.file(path).text())
         const newText = yield* Effect.try(() => applyPatch(oldText ?? "", file.patch))
         return newText === false ? [] : [diff(path, oldText, newText)]
@@ -142,9 +148,13 @@ const permissionPreviews = Effect.fnUntraced(function* (
   return previews.flat()
 })
 
-function patchPreviews(input: ToolInput, cwd: string) {
+function patchPreviews(input: ToolInput, cwd: string, omitted: ReadonlySet<string>) {
   return Effect.forEach(
-    patchHunks(input),
+    patchHunks(input).filter(
+      (hunk) =>
+        !omitted.has(absolutePath(hunk.path, cwd)) &&
+        !(hunk.type === "update" && hunk.movePath && omitted.has(absolutePath(hunk.movePath, cwd))),
+    ),
     (hunk) =>
       Effect.gen(function* () {
         const path = absolutePath(hunk.path, cwd)
@@ -165,6 +175,16 @@ function diff(path: string, oldText: string | null, newText: string) {
   return { type: "diff" as const, path, oldText, newText }
 }
 
+function skipped(file: FileDiff.Info) {
+  return {
+    type: "content" as const,
+    content: {
+      type: "text" as const,
+      text: `${file.file}: Patch omitted by the safety limit (${file.experimental?.patchSkipped?.join(", ")}). ${file.status}, +${file.additions} -${file.deletions}. This is not an unchanged file.`,
+    },
+  }
+}
+
 function permissionTitle(toolName: string, input: ToolInput, previews: ReadonlyArray<Preview>) {
   if (previews.length > 1) return `${previews.length} files`
   switch (canonicalName(toolName)) {
@@ -181,7 +201,7 @@ function permissionTitle(toolName: string, input: ToolInput, previews: ReadonlyA
     case "edit":
     case "write":
     case "patch":
-      return filePath(input) ?? previews[0]?.path
+      return filePath(input) ?? (previews[0] && "path" in previews[0] ? previews[0].path : undefined)
     default:
       return undefined
   }

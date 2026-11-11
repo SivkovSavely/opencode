@@ -11,6 +11,10 @@ export const Info = Schema.Struct({
   status: Schema.Literals(["added", "deleted", "modified"]),
   /** Marks the entry a folder listing adds for itself when it stopped before showing or checking every entry. */
   more: Schema.Literal(true).pipe(optional),
+  experimental: Schema.Struct({
+    /** Experimental: patch omitted by the input safety guard, not an unchanged file. */
+    patchSkipped: Schema.NonEmptyArray(Schema.Literals(["size", "churn"])).pipe(optional),
+  }).pipe(optional),
 }).annotate({ identifier: "FileDiff.Info" })
 export interface Info extends Schema.Schema.Type<typeof Info> {}
 

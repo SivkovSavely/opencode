@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test"
-import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
+import type { FileDiffInfo, OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
 import { Permission } from "@opencode/schema/permission"
 import { Model } from "@opencode/schema/model"
 import { TranscriptSearch } from "@opencode/schema/transcript-search"
@@ -110,6 +110,8 @@ export interface MockServerConfig {
   // Initializes the mock project's VCS; without a handler this mutation answers 501.
   onVcsInit?: (input: { directory: string; provider?: string }) => void
   vcsDiff?: unknown[] | ((input: { mode?: string }) => unknown[])
+  // Last-turn diffs, including bounded-context detail requests. Without a handler this answers 501.
+  sessionDiff?: (input: { sessionID: string; context?: number }) => FileDiffInfo[]
   // Benchmark latency only. Tests hold message pages with `beforeMessagesResponse`.
   messageDelay?: number
   beforeMessagesResponse?: (input: { sessionID: string; before?: string }) => Promise<void>
@@ -1386,6 +1388,13 @@ function mockHandlers(
                 })
               : Effect.fail(new MockNotFound({ message: "Session not found" }))
           }),
+        sessionDiff: (ctx) => {
+          const diff = config.sessionDiff
+
+          if (!diff) return unsupported("read session diffs", "sessionDiff")
+
+          return Effect.sync(() => ({ data: diff({ sessionID: ctx.params.sessionID, context: ctx.query.context }) }))
+        },
         sessionRemove: () => noContent,
         sessionShell: () => noContent,
         sessionView: () => noContent,

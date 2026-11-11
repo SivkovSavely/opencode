@@ -14,6 +14,7 @@ import { SessionStore } from "./store.js"
 import { Bus } from "../bus.js"
 import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
+import { HangDiagnostics } from "../hang-diagnostics.js"
 
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
 
@@ -68,7 +69,16 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         if (input.source === "queue")
           yield* SessionInbox.promoteExact(db, bus, input.parent_id, input.parent_message_id, Effect.void)
-        return yield* children.register(input)
+        const link = yield* children.register(input)
+        if (link)
+          HangDiagnostics.diagnostics.mark("task.prepared", {
+            parentID: link.parent_id,
+            childID: link.child_id,
+            promptID: link.prompt_id,
+            messageID: link.parent_message_id,
+            callID: link.parent_call_id,
+          })
+        return link
       }),
     interrupt: (recovery) =>
       Effect.gen(function* () {
@@ -93,6 +103,12 @@ const make = Effect.gen(function* () {
         yield* sessions.interrupt(recovery.childSessionID).pipe(Effect.orDie)
         yield* execution.awaitIdle(recovery.childSessionID)
         yield* jobs.cancel(id(recovery))
+        HangDiagnostics.diagnostics.mark("task.stop.settled", {
+          parentID: recovery.parentSessionID,
+          childID: recovery.childSessionID,
+          promptID: recovery.promptID,
+          state: "cancelled",
+        })
       }),
     start: (recovery: Recovery) =>
       jobs

@@ -6,6 +6,7 @@ import type { Session } from "../session.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionChild } from "./child.js"
 import type { SessionExecution } from "./execution.js"
+import { HangDiagnostics } from "../hang-diagnostics.js"
 
 export const NO_TEXT = "Subagent completed without a text response."
 
@@ -44,6 +45,12 @@ export const deliver = Effect.fnUntraced(function* (
     text: `<subagent sessionID="${recovery.childSessionID}" state="${input.status}" description="${recovery.description}">\n${text}\n</subagent>`,
     metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
   })
+  HangDiagnostics.diagnostics.mark("notification.admitted", {
+    parentID: recovery.parentSessionID,
+    childID: recovery.childSessionID,
+    messageID: input.notificationID,
+    state: input.status,
+  })
   if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
 })
 
@@ -60,6 +67,13 @@ export const deliverLinked = Effect.fnUntraced(function* (
   yield* execution.awaitIdle(link.child_id)
   const verified = yield* children.result(link)
   if (!verified) return
+  HangDiagnostics.diagnostics.mark("task.result.verified", {
+    parentID: link.parent_id,
+    childID: link.child_id,
+    promptID: link.prompt_id,
+    callID: link.parent_call_id,
+    state: verified.status,
+  })
   const outcome =
     terminal?.status === "cancelled" ? { status: "cancelled" as const, error: "Subagent cancelled" } : verified
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -96,6 +110,13 @@ export const deliverLinked = Effect.fnUntraced(function* (
         Effect.exit,
       )
     if (Exit.isSuccess(delivered) && delivered.value) {
+      HangDiagnostics.diagnostics.mark("notification.admitted", {
+        parentID: link.parent_id,
+        childID: link.child_id,
+        promptID: link.prompt_id,
+        messageID: link.notification_id,
+        callID: link.parent_call_id,
+      })
       yield* jobs.completeBackground(link.notification_id)
       yield* execution.notify(link.parent_id, link.notification_id)
       return

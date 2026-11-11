@@ -21,6 +21,7 @@ import { SessionMessage } from "./message.js"
 import { SessionRecovery } from "@opencode/schema/session-recovery"
 import { ExecutionRecovery } from "./execution/recovery.js"
 import { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
+import { HangDiagnostics } from "../hang-diagnostics.js"
 
 export interface Interface {
   readonly runtimeStatus: Effect.Effect<RuntimeLifecycle.Status>
@@ -91,10 +92,34 @@ export const layer = Layer.effect(
     const queue = yield* SessionQueueRuntime.Service
     const db = (yield* Database.Service).db
     const ownership = yield* SessionExecutionStore.make(db)
+    const evidence = (
+      kind: string,
+      permit: SessionExecutionStore.Permit,
+      fields: Parameters<typeof HangDiagnostics.diagnostics.mark>[1] = {},
+    ) =>
+      HangDiagnostics.diagnostics.mark(kind, {
+        ...fields,
+        sessionID: permit.session_id,
+        executionID: permit.id,
+        instance: permit.owner,
+        lineage: permit.lineage,
+        fence: permit.fence,
+      })
     let phase: RuntimeLifecycle.Status["phase"] = "running"
     let action: RuntimeLifecycle.Action | undefined
     let available = false
     let restartSupported = false
+    HangDiagnostics.diagnostics.mark("runtime.phase", { phase, instance: ownership.owner, lineage: ownership.lineage })
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() =>
+        HangDiagnostics.diagnostics.mark("runtime.scope.closed", {
+          phase,
+          action,
+          instance: ownership.owner,
+          lineage: ownership.lineage,
+        }),
+      ),
+    )
     const draining = Deferred.makeUnsafe<void>()
     const stopped = Deferred.makeUnsafe<void>()
     const failedSettlements = new Set<SessionSchema.ID>()
@@ -189,7 +214,13 @@ export const layer = Layer.effect(
         },
       })
     const requireOwned = (permit: SessionExecutionStore.Permit) =>
-      ownership.valid(permit).pipe(Effect.flatMap((valid) => (valid ? Effect.void : lost())))
+      ownership.valid(permit).pipe(
+        Effect.flatMap((valid) => {
+          if (valid) return Effect.void
+          evidence("execution.fence.rejected", permit)
+          return lost()
+        }),
+      )
     const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
       effect.pipe(
         Effect.tapCause((cause) =>
@@ -219,6 +250,11 @@ export const layer = Layer.effect(
         const previous = yield* ownership.read(sessionID)
         if (previous && !pendingStarts.has(sessionID)) pendingStarts.set(sessionID, previous)
         recovering.add(sessionID)
+        HangDiagnostics.diagnostics.mark("recovery.requested", {
+          sessionID,
+          instance: ownership.owner,
+          lineage: ownership.lineage,
+        })
         yield* coordinator.run(sessionID)
       })
     const drain = Effect.fnUntraced(function* (
@@ -278,6 +314,13 @@ export const layer = Layer.effect(
             }
             if (!(yield* children.settle(link, requireOwned(permit).pipe(Effect.orDie))))
               return yield* dependencyError("Could not verify the result for the current foreground child prompt")
+            evidence("task.settled", permit, {
+              parentID: link.parent_id,
+              childID: link.child_id,
+              promptID: link.prompt_id,
+              messageID: link.parent_message_id,
+              callID: link.parent_call_id,
+            })
           }).pipe(Effect.ensuring(openGate(link.child_id)))
         }
       }
@@ -295,6 +338,7 @@ export const layer = Layer.effect(
             if (Exit.isSuccess(result)) {
               yield* requireOwned(permit)
               if (!(yield* ownership.prepared(permit))) return yield* lost()
+              evidence("execution.prepared", permit)
               yield* openGate(sessionID)
               return result.value
             }
@@ -316,11 +360,18 @@ export const layer = Layer.effect(
               Effect.suspend(() => {
                 const retry = retries.get(sessionID)
                 if (!retry || retry.permit !== permit) return wait(milliseconds)
+                evidence("retry.wait", permit, { at: retry.at, attempt: retry.attempt, phase })
                 return Effect.raceFirst(wait(milliseconds), Deferred.await(retry.wake)).pipe(
                   Effect.andThen(checkpoint),
                   Effect.ensuring(
                     Effect.sync(() => {
                       if (retries.get(sessionID) === retry) retries.delete(sessionID)
+                      evidence("retry.wait.ended", permit, {
+                        at: retry.at,
+                        attempt: retry.attempt,
+                        phase,
+                        cause: phase === "running" ? "deadline-or-wake" : "runtime-drain",
+                      })
                     }),
                   ),
                 )
@@ -335,6 +386,7 @@ export const layer = Layer.effect(
               yield* requireOwned(permit)
               const row = yield* ownership.read(sessionID)
               if (row?.retry_at !== null && row?.retry_at !== undefined) {
+                evidence("retry.retained.wait", permit, { at: row.retry_at, phase })
                 yield* wait(Math.max(0, row.retry_at - (yield* Clock.currentTimeMillis)))
                 yield* requireOwned(permit)
                 if (!(yield* ownership.retry(permit, null))) return yield* lost()
@@ -344,6 +396,7 @@ export const layer = Layer.effect(
             retry: (at, attempt) =>
               Effect.gen(function* () {
                 if (!(yield* ownership.retry(permit, at))) return yield* lost()
+                evidence(at === null ? "retry.cleared" : "retry.parked", permit, { at, attempt, phase })
                 retries.delete(sessionID)
                 if (at !== null && attempt !== undefined)
                   retries.set(sessionID, { permit, attempt, at, wake: Deferred.makeUnsafe<void>() })
@@ -392,6 +445,7 @@ export const layer = Layer.effect(
             { sessionID },
             { commit: () => requireOwned(permit).pipe(Effect.andThen(store.claim(sessionID)), Effect.orDie) },
           )
+          evidence("execution.started", permit)
         }),
       drain: (sessionID, force, promotable) => drain(sessionID, force, undefined, promotable),
       // One terminal observation per busy period, covering every coalesced drain.
@@ -409,8 +463,10 @@ export const layer = Layer.effect(
               return
             }
             const current = yield* ownership.read(sessionID)
-            if (current?.owner !== permit.owner || current.fence !== permit.fence || current.id !== permit.id)
+            if (current?.owner !== permit.owner || current.fence !== permit.fence || current.id !== permit.id) {
+              evidence("execution.settlement.rejected", permit)
               return yield* Effect.die(new Error("Execution settlement fence lost"))
+            }
             const outcome = !current.desired_active
               ? { type: "interrupted" as const, reason: "user" as const }
               : terminal(exit, reason)
@@ -418,6 +474,7 @@ export const layer = Layer.effect(
             if (current.state === "recovery_needed") return
             if (outcome.type === "succeeded") {
               yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID }, settleOnCommit(permit, "completed"))
+              evidence("execution.settled", permit, { state: "completed", outcome: "succeeded" })
               return
             }
             if (outcome.type === "interrupted") {
@@ -428,6 +485,11 @@ export const layer = Layer.effect(
                 { sessionID, reason: outcome.reason },
                 settleOnCommit(permit, outcome.reason === "shutdown" ? "parked" : "cancelled"),
               )
+              evidence("execution.settled", permit, {
+                state: outcome.reason === "shutdown" ? "parked" : "cancelled",
+                outcome: "interrupted",
+                cause: outcome.reason,
+              })
               return
             }
             yield* bus.publish(
@@ -445,6 +507,16 @@ export const layer = Layer.effect(
                     : "failed",
               ),
             )
+            evidence("execution.settled", permit, {
+              outcome: "failed",
+              cause: outcome.error.type,
+              state:
+                outcome.error.type === "execution.dependency-deferred"
+                  ? "parked"
+                  : recovering.has(sessionID)
+                    ? "recovery_needed"
+                    : "failed",
+            })
           }).pipe(
             Effect.ensuring(
               Effect.gen(function* () {
@@ -459,7 +531,17 @@ export const layer = Layer.effect(
                 yield* releaseChildGates(sessionID, new Set(), Exit.isSuccess(exit))
               }),
             ),
-            Effect.tapCause(() => Effect.sync(() => failedSettlements.add(sessionID))),
+            Effect.tapCause(() =>
+              Effect.sync(() => {
+                failedSettlements.add(sessionID)
+                HangDiagnostics.diagnostics.mark("execution.settlement.failed", {
+                  sessionID,
+                  phase,
+                  instance: ownership.owner,
+                  lineage: ownership.lineage,
+                })
+              }),
+            ),
           ),
         ),
     })
@@ -480,6 +562,13 @@ export const layer = Layer.effect(
           const permit = permits.get(link.child_id)
           if (permit) {
             if (!(yield* ownership.cancel(permit))) continue
+            HangDiagnostics.diagnostics.mark("task.stop.requested", {
+              parentID: sessionID,
+              childID: link.child_id,
+              promptID: link.prompt_id,
+              messageID: link.parent_message_id,
+              callID: link.parent_call_id,
+            })
             yield* queue.stop(link.child_id)
             yield* coordinator.interrupt(link.child_id, "user")
           } else if (record.state !== "completed" || !(yield* children.result(link))) continue
@@ -507,6 +596,11 @@ export const layer = Layer.effect(
         Effect.sync(() => {
           available = true
           restartSupported = supported
+          HangDiagnostics.diagnostics.mark("runtime.configured", {
+            phase,
+            instance: ownership.owner,
+            lineage: ownership.lineage,
+          })
         }),
       awaitRuntimeStop: Deferred.await(stopped),
       requestRuntime: (requested) =>
@@ -520,6 +614,12 @@ export const layer = Layer.effect(
               if (phase !== "running") return yield* runtimeStatus
               phase = "draining"
               action = requested
+              HangDiagnostics.diagnostics.mark("runtime.phase", {
+                phase,
+                action,
+                instance: ownership.owner,
+                lineage: ownership.lineage,
+              })
               yield* Deferred.succeed(draining, undefined)
               yield* Effect.logInfo("runtime safe drain requested", {
                 action,
@@ -531,14 +631,33 @@ export const layer = Layer.effect(
                   const active = yield* coordinator.active
                   yield* Effect.forEach(active, coordinator.awaitIdle, { concurrency: "unbounded", discard: true })
                   if (failedSettlements.size > 0) {
+                    HangDiagnostics.diagnostics.mark("runtime.drain.blocked", {
+                      phase,
+                      action,
+                      count: failedSettlements.size,
+                      instance: ownership.owner,
+                      lineage: ownership.lineage,
+                    })
                     yield* Effect.logError("runtime drain blocked by failed execution settlement", {
                       count: failedSettlements.size,
                     })
                     return
                   }
                   phase = "quiescent"
+                  HangDiagnostics.diagnostics.mark("runtime.phase", {
+                    phase,
+                    action,
+                    instance: ownership.owner,
+                    lineage: ownership.lineage,
+                  })
                   yield* Effect.yieldNow
                   phase = "stopping"
+                  HangDiagnostics.diagnostics.mark("runtime.phase", {
+                    phase,
+                    action,
+                    instance: ownership.owner,
+                    lineage: ownership.lineage,
+                  })
                   yield* Deferred.succeed(stopped, undefined)
                 }),
               )
@@ -562,6 +681,7 @@ export const layer = Layer.effect(
                   message: "Local execution or cleanup is still active",
                 })
               const permit = yield* recoveryControl.authorize(input)
+              evidence("recovery.authorized", permit, { state: "admitted" })
               permits.set(input.scope.sessionID, permit)
               recovering.add(input.scope.sessionID)
               if (!gates.has(input.scope.sessionID)) gates.set(input.scope.sessionID, Deferred.makeUnsafe<void>())
@@ -601,6 +721,12 @@ export const layer = Layer.effect(
               if (!pending || pending.sessionID !== sessionID || pending.type !== "synthetic") return false
               notices.set(sessionID, messageID)
               yield* coordinator.run(sessionID)
+              HangDiagnostics.diagnostics.mark("notification.parent.settled", {
+                sessionID,
+                messageID,
+                instance: ownership.owner,
+                lineage: ownership.lineage,
+              })
               return true
             }),
           )
@@ -632,6 +758,13 @@ export const layer = Layer.effect(
               .pipe(Effect.orDie)
             if (!(yield* children.validate(link))) return false
             yield* ownership.prepareChild(link.child_id)
+            HangDiagnostics.diagnostics.mark("task.recovery.admitted", {
+              parentID: link.parent_id,
+              childID: link.child_id,
+              promptID: link.prompt_id,
+              messageID: link.parent_message_id,
+              callID: link.parent_call_id,
+            })
             childPrompts.set(link.child_id, link.prompt_id)
             yield* runRecovery(link.child_id)
             return (yield* children.result(link)) !== undefined
@@ -649,6 +782,11 @@ export const layer = Layer.effect(
         ),
       prepareRecovery: Effect.gen(function* () {
         const ids = yield* ownership.roots()
+        HangDiagnostics.diagnostics.mark("recovery.roots", {
+          count: ids.length,
+          instance: ownership.owner,
+          lineage: ownership.lineage,
+        })
         for (const sessionID of yield* ownership.roots(true)) {
           const session = yield* store.get(sessionID)
           if (session?.parentID) {
@@ -683,6 +821,7 @@ export const layer = Layer.effect(
       isActive: coordinator.isActive,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
+          HangDiagnostics.diagnostics.mark("stop.requested", { sessionID, phase, cause: "user" })
           // Queue preparation has its own local fenced claims, even while the runner is idle.
           yield* queue.stop(sessionID)
           const active = yield* coordinator.isActive(sessionID)
@@ -698,6 +837,7 @@ export const layer = Layer.effect(
             yield* children.cancel(sessionID)
           }
           const interrupted = active ? yield* coordinator.interrupt(sessionID, "user") : false
+          HangDiagnostics.diagnostics.mark("stop.acknowledged", { sessionID, accepted: interrupted, phase })
           if (!options?.resume) return interrupted
           // Resume steering input and between-turn control work from the interrupted
           // intent. Queued next-turn prompts stay parked: a steer-scoped drain never
@@ -726,6 +866,11 @@ export const layer = Layer.effect(
           Effect.andThen(
             Effect.sync(() => {
               if (user) userIntents.add(sessionID)
+              HangDiagnostics.diagnostics.mark("execution.wake.requested", {
+                sessionID,
+                phase,
+                cause: user ? "user" : "advisory",
+              })
             }),
           ),
           Effect.andThen(coordinator.wake(sessionID)),
@@ -738,7 +883,9 @@ export const layer = Layer.effect(
         const row = yield* ownership.read(sessionID)
         if (row?.state !== "retry_wait" || row.retry_at !== input.at) return false
         if (phase !== "running" || retries.get(sessionID) !== retry) return false
-        return yield* Deferred.succeed(retry.wake, undefined)
+        const accepted = yield* Deferred.succeed(retry.wake, undefined)
+        evidence("retry.wake.acknowledged", retry.permit, { attempt: input.attempt, at: input.at, accepted, phase })
+        return accepted
       }),
       awaitIdle: coordinator.awaitIdle,
     })
