@@ -336,6 +336,126 @@ for (const behavior of ["queue"] as const) {
   })
 }
 
+for (const enterNewline of [false, true]) {
+  test(`Enter/newline preserves exact queue-command admission and native modifier delivery (${enterNewline})`, async ({
+    page,
+  }) => {
+    const mock = createQueueMock(["Waiting follow-up"])
+    const { durable, prompts } = mock
+    const requests: unknown[] = []
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/experimental/queue")
+        requests.push(request.postDataJSON())
+    })
+
+    const view = await openSession(page, {
+      name: "EnterQueue",
+      sessions: [{ id: sessionID, title: "Enter queue", model: { providerID: "opencode", id: "queue-model" } }],
+      provider: provider({ id: "queue-model", name: "Queue Model" }),
+      sessionStatus: () => ({ [sessionID]: { type: "running" } }),
+      seed: { settings: { general: { enterNewline } } },
+      inbox: () => mock.rows.map((row) => ({ ...row, payload: { ...row.payload } })),
+      queue: durable.handle,
+      onPrompt: mock.onPrompt,
+      onInboxChange: mock.onInboxChange,
+      events: mock.events,
+    })
+
+    const rows = page.locator('[data-component="session-queue-row"] [data-action="session-queue-edit"]')
+    const submit = enterNewline ? "Shift+Enter" : "Enter"
+    const newline = enterNewline ? "Enter" : "Shift+Enter"
+
+    await view.editor.fill("/queue hello")
+    await expect(page.locator('[data-component="composer-suggestions"]')).toBeHidden()
+    await view.editor.press(submit)
+    await expect.poll(() => durable.submits.length).toBe(1)
+    await expect(view.editor).toBeEmpty()
+    expect(durable.submits[0]?.payload).toMatchObject({ kind: "prompt", text: "hello" })
+    await view.editor.fill("/queue hello")
+    await view.editor.press(newline)
+    await view.editor.pressSequentially("world")
+    await expect(view.editor).toHaveJSProperty("innerText", "/queue hello\nworld")
+    expect(requests).toHaveLength(1)
+    expect(prompts).toEqual([])
+    await view.editor.press(submit)
+    await expect.poll(() => durable.submits.length).toBe(2)
+    await expect(view.editor).toBeEmpty()
+
+    for (const key of ["Control", "Alt", "Meta"]) {
+      await view.editor.fill(`${key} draft`)
+      await view.editor.press(`${key}+Shift+Enter`)
+      // The browser may add a newline, but Shift with a delivery modifier must not submit.
+      await expect(view.editor).toHaveText(`${key} draft`)
+      expect(requests).toHaveLength(2)
+      expect(prompts).toEqual([])
+    }
+
+    await expect(rows).toHaveText(["Waiting follow-up"])
+    await view.editor.fill("Alt exact delivery")
+    const hint = page.locator('[data-action="composer-alternate-delivery"]')
+    await expect(hint).toContainText("Queue")
+    await expect(hint).toContainText("Ctrl")
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled()
+    await view.editor.press("Alt+Enter")
+    await expect(rows).toHaveText(["Alt exact delivery", "Waiting follow-up"])
+    await expect(view.editor).toBeEmpty()
+
+    // Queue-first admits the draft once, then replays the inbox in order before cancelling the originals.
+    await expect.poll(() => mock.changes.length).toBe(2)
+    expect(prompts.map(({ id, text, delivery, resume }) => ({ id, text, delivery, resume }))).toEqual([
+      { id: expect.stringMatching(/^msg_/), text: "Alt exact delivery", delivery: "queue", resume: undefined },
+      { id: expect.stringMatching(/^msg_/), text: "Alt exact delivery", delivery: "queue", resume: false },
+      { id: expect.stringMatching(/^msg_/), text: "Waiting follow-up", delivery: "queue", resume: false },
+    ])
+    expect(new Set(prompts.map((prompt) => prompt.id)).size).toBe(3)
+    expect(mock.log).toEqual([
+      "prompt:queue",
+      "prompt:queue",
+      "prompt:queue",
+      "cancel:inb_seed_1",
+      `cancel:${prompts[0]?.id}`,
+    ])
+    expect(mock.rows.map((row) => row.id)).toEqual([prompts[1]?.id, prompts[2]?.id])
+    expect(requests).toHaveLength(2)
+
+    for (const { key, text } of [
+      { key: "Control", text: "Control exact delivery" },
+      { key: "Meta", text: "Meta exact delivery" },
+      { key: "Control+Alt", text: "Control wins over Alt" },
+    ]) {
+      await view.editor.fill(text)
+      await view.editor.press(`${key}+Enter`)
+      await expect(view.editor).toBeEmpty()
+    }
+
+    expect(requests).toMatchObject(
+      ["hello", "hello\nworld", "Control exact delivery", "Meta exact delivery", "Control wins over Alt"].map(
+        (text) => ({
+          scope: { sessionID, directory: view.directory, projectID: view.projectID },
+          input: {
+            id: expect.stringMatching(/^web-queue-msg_/),
+            front: false,
+            delivery: "queue",
+            payload: {
+              kind: "prompt",
+              text,
+              agent: "build",
+              model: { providerID: "opencode", id: "queue-model", variant: "default" },
+            },
+          },
+        }),
+      ),
+    )
+    expect(
+      durable.entries.map((entry) => ({ id: entry.id, sessionID: entry.sessionID, payload: entry.payload })),
+    ).toEqual(durable.submits.map((input) => ({ id: input.id, sessionID, payload: input.payload })))
+    expect(new Set(durable.submits.map((input) => input.id)).size).toBe(5)
+    expect(prompts).toHaveLength(3)
+    expect(mock.changes).toHaveLength(2)
+    await expect(rows).toHaveText(["Alt exact delivery", "Waiting follow-up"])
+  })
+}
+
 for (const failure of ["malformed", "wrong-session", "rejected"] as const) {
   test(`F007 ${failure} admission retains the draft, retries its identity and does not report success early`, async ({
     page,

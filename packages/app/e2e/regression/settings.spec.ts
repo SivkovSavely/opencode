@@ -1,9 +1,16 @@
 import { expect, test, type Page } from "@playwright/test"
 import type { ConfigEntry, OpenCodeEvent, SessionMessageInfo, WorktreeDirectory } from "@opencode/client/promise"
-import { NO_PROVIDER, REMOTE_SERVER, SERVER, holdRoute, project, seed, session } from "../utils/app"
-import { mockMissingLocation, mockOpenCodeServer } from "../utils/mock-server"
-import { mockRemoteServer, mockWorkspace, openSession, openSettings, type WorkspaceInput } from "../utils/workspace"
+import { NO_PROVIDER, REMOTE_SERVER, SERVER, holdRoute, project, seed, session, sessionHref } from "../utils/app"
 import { CONSOLE_URL, consoleGateway, consoleSignIn } from "../utils/console"
+import { mockMissingLocation, mockOpenCodeServer, type MockServerConfig } from "../utils/mock-server"
+import {
+  mockRemoteServer,
+  mockWorkspace,
+  openDraft,
+  openSession,
+  openSettings,
+  type WorkspaceInput,
+} from "../utils/workspace"
 import { recordNotifications } from "../utils/notifications"
 import { installSseTransport } from "../utils/sse-transport"
 import { APP_READY_TIMEOUT } from "../utils/waits"
@@ -178,6 +185,108 @@ test("Enter/newline preference defaults off and persists both switch states acro
   await expect(toggle).not.toBeChecked()
   await page.reload()
   await expect(toggle).not.toBeChecked()
+})
+
+test("Enter/newline changes reactively across native draft, session and narrow layouts without server config writes", async ({
+  page,
+}) => {
+  const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0][] = []
+  const writes: string[] = []
+  page.on("request", (request) => {
+    if (request.method() !== "GET" && /\/api\/(?:global\/)?config(?:\/|$)/.test(new URL(request.url()).pathname))
+      writes.push(request.url())
+  })
+
+  const view = await openDraft(page, {
+    name: "EnterReactive",
+    onPrompt: (input) => void prompts.push(input),
+  })
+
+  const settings = page.getByTestId("settings-screen")
+  const toggle = settings.getByRole("switch", { name: "Enter adds a new line", exact: true })
+  const layout = settings.getByRole("group", { name: "Interface layout", exact: true })
+
+  await view.editor.fill("draft")
+  await view.editor.press("Shift+Enter")
+  await view.editor.pressSequentially("default")
+  await expect(view.editor).toHaveJSProperty("innerText", "draft\ndefault")
+  expect(prompts).toEqual([])
+  await page.keyboard.press("Control+,")
+  await expect(layout.getByRole("radio", { name: "Top tabs", exact: true })).toBeChecked()
+  await expect(toggle).not.toBeChecked()
+  await toggle.press("Space")
+  await expect(toggle).toBeChecked()
+  await settings.getByRole("button", { name: "Back to app", exact: true }).click()
+  await view.editor.press("Enter")
+  await view.editor.pressSequentially("enabled")
+  await expect(view.editor).toHaveJSProperty("innerText", "draft\ndefault\nenabled")
+  expect(prompts).toEqual([])
+  await page.keyboard.press("Control+,")
+  await layout.getByText("Side tabs", { exact: true }).click()
+  await expect(layout.getByRole("radio", { name: "Side tabs", exact: true })).toBeChecked()
+  await expect(toggle).toBeChecked()
+  await settings.getByRole("button", { name: "Back to app", exact: true }).click()
+  await view.editor.press("Enter")
+  await view.editor.pressSequentially("side")
+  await expect(view.editor).toHaveJSProperty("innerText", "draft\ndefault\nenabled\nside")
+  await page.keyboard.press("Control+,")
+  await toggle.press("Space")
+  await expect(toggle).not.toBeChecked()
+  await settings.getByRole("button", { name: "Back to app", exact: true }).click()
+  await view.editor.press("Shift+Enter")
+  await view.editor.pressSequentially("side default")
+  await expect(view.editor).toHaveJSProperty("innerText", "draft\ndefault\nenabled\nside\nside default")
+  expect(prompts).toEqual([])
+  await page.keyboard.press("Control+,")
+  await toggle.press("Space")
+  await expect(toggle).toBeChecked()
+  await settings.getByRole("button", { name: "Back to app", exact: true }).click()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await view.editor.press("Enter")
+  await view.editor.pressSequentially("narrow")
+  await expect(view.editor).toHaveJSProperty("innerText", "draft\ndefault\nenabled\nside\nside default\nnarrow")
+  expect(prompts).toEqual([])
+  await view.editor.press("Shift+Enter")
+  await expect.poll(() => prompts.length).toBe(1)
+  const promotedSessionID = prompts[0]!.sessionID
+  await expect(page).toHaveURL(sessionHref(promotedSessionID))
+  await expect(view.editor).toBeEmpty()
+  expect(prompts[0]?.body.text).toBe("draft\ndefault\nenabled\nside\nside default\nnarrow")
+
+  await page.reload()
+  await expect(view.editor).toBeEditable()
+  await view.editor.fill("active")
+  await view.editor.press("Enter")
+  await view.editor.pressSequentially("session")
+  await expect(view.editor).toHaveJSProperty("innerText", "active\nsession")
+  expect(prompts).toHaveLength(1)
+  await view.editor.press("Shift+Enter")
+  await expect.poll(() => prompts.length).toBe(2)
+  await expect(view.editor).toBeEmpty()
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.keyboard.press("Control+,")
+  await expect(layout.getByRole("radio", { name: "Side tabs", exact: true })).toBeChecked()
+  await layout.getByText("Top tabs", { exact: true }).click()
+  await expect(layout.getByRole("radio", { name: "Top tabs", exact: true })).toBeChecked()
+  await expect(toggle).toBeChecked()
+  await toggle.press("Space")
+  await expect(toggle).not.toBeChecked()
+  await settings.getByRole("button", { name: "Back to app", exact: true }).click()
+  await view.editor.fill("default again")
+  await view.editor.press("Shift+Enter")
+  await view.editor.pressSequentially("ready")
+  await expect(view.editor).toHaveJSProperty("innerText", "default again\nready")
+  expect(prompts).toHaveLength(2)
+  await view.editor.press("Enter")
+  await expect.poll(() => prompts.length).toBe(3)
+  await expect(view.editor).toBeEmpty()
+  expect(prompts.map((prompt) => prompt.sessionID)).toEqual([promotedSessionID, promotedSessionID, promotedSessionID])
+  expect(prompts.map((prompt) => prompt.body.text)).toEqual([
+    "draft\ndefault\nenabled\nside\nside default\nnarrow",
+    "active\nsession",
+    "default again\nready",
+  ])
+  expect(writes).toEqual([])
 })
 
 test("Questions settings default independently of old Permissions settings and survive reload", async ({ page }) => {

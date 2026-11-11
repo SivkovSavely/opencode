@@ -175,6 +175,7 @@ for (const row of [
     await expect.poll(() => view.editor.innerText()).toMatch(/^\n+$/)
     await view.editor.press(`${modifier}+z`)
     await expect(view.editor).toBeEmpty()
+    expect(prompts).toEqual([])
     await view.editor.fill("beforeafter")
     await view.editor.dispatchEvent("keydown", { key: "Enter", code: "Enter", isComposing: true, keyCode: 229 })
     await expect(view.editor).toHaveText("beforeafter")
@@ -197,6 +198,7 @@ for (const row of [
     if (!row.enterNewline) await page.keyboard.up("Shift")
 
     await expect(view.editor).toHaveJSProperty("innerText", "before\n\n\nafter")
+    expect(prompts).toEqual([])
     await view.editor.dispatchEvent("keydown", {
       key: "Enter",
       code: "Enter",
@@ -208,8 +210,163 @@ for (const row of [
     await expect.poll(() => prompts.length).toBe(1)
     expect(prompts[0]?.text).toBe("before\n\n\nafter")
     await expect(view.editor).toBeEmpty()
+    await view.editor.fill("A held submit must leave this draft alone")
+    await view.editor.dispatchEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      shiftKey: row.enterNewline,
+      repeat: true,
+    })
+    await expect(view.editor).toHaveText("A held submit must leave this draft alone")
+    expect(prompts).toHaveLength(1)
+  })
+
+  test(`Enter/newline composition keeps the final text without submitting (${row.name})`, async ({ page }) => {
+    const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0]["body"][] = []
+
+    const view = await (row.enterNewline ? openDraft : openSession)(page, {
+      name: "EnterComposition",
+      seed: { settings: { general: { enterNewline: row.enterNewline } } },
+      onPrompt: (input) => void prompts.push(input.body),
+    })
+
+    const cdp = await page.context().newCDPSession(page)
+
+    try {
+      await view.editor.fill("prefix ")
+      // Chromium emits compositionstart/update/input/end; this is not a physical IME certification.
+      await cdp.send("Input.imeSetComposition", { text: "にほ", selectionStart: 2, selectionEnd: 2 })
+      await expect(view.editor).toHaveText("prefix にほ")
+      await cdp.send("Input.imeSetComposition", { text: "日本", selectionStart: 2, selectionEnd: 2 })
+
+      for (const shiftKey of [row.enterNewline, !row.enterNewline]) {
+        for (const signal of [
+          { isComposing: true, keyCode: 13 },
+          { isComposing: false, keyCode: 229 },
+        ]) {
+          await view.editor.dispatchEvent("keydown", { key: "Enter", code: "Enter", shiftKey, ...signal })
+          await expect(view.editor).toHaveText("prefix 日本")
+          expect(prompts).toEqual([])
+        }
+      }
+
+      await cdp.send("Input.insertText", { text: "日本" })
+      await view.editor.pressSequentially("語")
+      await expect(view.editor).toHaveText("prefix 日本語")
+      expect(prompts).toEqual([])
+      await view.editor.press(row.submit)
+      await expect.poll(() => prompts.map((prompt) => prompt.text)).toEqual(["prefix 日本語"])
+      await expect(view.editor).toBeEmpty()
+    } finally {
+      await cdp.detach()
+    }
+  })
+
+  test(`Enter/newline leaves a claimed key to the file plugin (${row.name})`, async ({ page }) => {
+    const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0]["body"][] = []
+
+    const view = await openSession(page, {
+      name: "EnterPluginPrecedence",
+      seed: {
+        settings: {
+          general: { enterNewline: row.enterNewline },
+          keybinds: { "file.browse": row.newline.toLowerCase() },
+        },
+      },
+      onPrompt: (input) => void prompts.push(input.body),
+    })
+
+    await view.editor.fill("Keep this plugin-intercepted draft")
+    await view.editor.press(row.newline)
+    await expect(page.getByRole("combobox", { name: "Filter files", exact: true })).toBeFocused()
+    await expect(view.editor).toHaveText("Keep this plugin-intercepted draft")
+    expect(prompts).toEqual([])
+    await view.editor.press(row.submit)
+    await expect.poll(() => prompts.map((prompt) => prompt.text)).toEqual(["Keep this plugin-intercepted draft"])
+  })
+
+  test(`Enter/newline shell editing submits one exact multiline command (${row.name})`, async ({ page }) => {
+    const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0][] = []
+
+    const view = await openSession(page, {
+      name: "EnterShell",
+      seed: { settings: { general: { enterNewline: row.enterNewline } } },
+      onPrompt: (input) => void prompts.push(input),
+    })
+
+    const shells: unknown[] = []
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === `/api/session/${view.session.id}/shell`)
+        shells.push(request.postDataJSON())
+    })
+    await view.editor.pressSequentially("!")
+    await expect(page.getByRole("button", { name: /^Exit/ })).toBeVisible()
+    await view.editor.fill("echo beforeecho after")
+
+    for (const _ of "echo after") await view.editor.press("ArrowLeft")
+
+    await view.editor.press(row.newline)
+    await expect(view.editor).toHaveJSProperty("innerText", "echo before\necho after")
+    await view.editor.dispatchEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      shiftKey: row.enterNewline,
+      repeat: true,
+    })
+    await expect(view.editor).toHaveJSProperty("innerText", "echo before\necho after")
+    expect(shells).toEqual([])
+    expect(prompts).toEqual([])
+    await view.editor.press(row.submit)
+    await expect
+      .poll(() => shells)
+      .toEqual([{ id: expect.stringMatching(/^msg_/), command: "echo before\necho after" }])
+    await expect(view.editor).toBeEmpty()
+    expect(prompts).toEqual([])
   })
 }
+
+test("composition confirmation does not accept an active composer suggestion", async ({ page }) => {
+  const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0]["body"][] = []
+  const target = "ses_0123456789compositionabcde"
+
+  const view = await openSession(page, {
+    name: "CompositionSuggestion",
+    sessions: [
+      { id: "ses_composition_source", title: "Source" },
+      { id: target, title: "Composition context" },
+    ],
+    findFiles: () => [],
+    onPrompt: (input) => void prompts.push(input.body),
+  })
+
+  await view.editor.fill("Compare @Composition")
+  const suggestions = page.locator('[data-component="composer-suggestions"]')
+  const active = suggestions.locator(`[data-suggestion-id="session:${target}"][data-active]`)
+  await expect(active).toContainText("Composition context")
+
+  for (const signal of [
+    { isComposing: true, keyCode: 13 },
+    { isComposing: false, keyCode: 229 },
+  ]) {
+    const unclaimed = await view.editor.evaluate(
+      (element, init) =>
+        element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init })),
+      signal,
+    )
+
+    expect(unclaimed).toBe(true)
+    await expect(view.editor.locator("[data-mention]")).toHaveCount(0)
+    await expect(view.editor).toHaveText("Compare @Composition")
+    await expect(active).toBeVisible()
+    expect(prompts).toEqual([])
+  }
+
+  await view.editor.press("Enter")
+  await expect(view.editor.locator('[data-mention="session"]')).toHaveText("@Composition context")
+  expect(prompts).toEqual([])
+  await view.editor.press("Enter")
+  await expect.poll(() => prompts.map((prompt) => prompt.text)).toEqual([`Compare @session:${target} `])
+})
 
 test("unselected model and skill lookalikes remain literal prompt text", async ({ page }) => {
   const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0]["body"][] = []
