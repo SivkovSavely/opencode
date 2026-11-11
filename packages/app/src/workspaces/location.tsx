@@ -45,7 +45,7 @@ const context = createSimpleContext({
       if (serverSDK.connection.status() !== "connected") return
       // Generic sync failures do not prove the directory is missing; only the server's typed
       // LocationNotFoundError does, and retrying it cannot succeed until the folder changes.
-      void retry(() => (stale ? Promise.resolve() : data.location.sync(location)), {
+      void retry(() => (stale ? Promise.resolve() : server.ctx.sync.location(location)), {
         retryIf: (error) => !stale && !isLocationNotFoundError(error),
       }).catch((error) => {
         if (stale || !isLocationNotFoundError(error)) return

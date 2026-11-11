@@ -1,7 +1,7 @@
 import type { Config, Path, Project, ProviderAuthResponse } from "@/runtime/server/types"
 import { showToast } from "@/shell/notifications/toast"
 import { getFilename } from "@opencode/util/path"
-import { getOwner, onCleanup, untrack } from "solid-js"
+import { createEffect, getOwner, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLanguage } from "@/runtime/i18n/language"
 import { type ServerSDK } from "./client"
@@ -27,6 +27,7 @@ import { toggleMcp } from "./global-sync/mcp"
 import { createConnectionSync, reconnectOrder } from "./server-sync/connection"
 import { usePlatform } from "@/runtime/platform/platform"
 import type { Data } from "@opencode/client/solid"
+import type { LocationRef } from "@opencode/client/promise"
 import { createWorktreeInventory, withWorktreeInventory, worktreeInventoryViewKey } from "@/workspaces/inventory"
 
 type GlobalStore = {
@@ -62,6 +63,7 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
   if (!owner) throw new Error("ServerSync must be created within owner")
 
   const booting = new Map<string, Promise<void>>()
+  let disposed = false
   const queryOptionsApi = makeQueryOptionsApi(serverSDK.scope, () => serverSDK.api)
   const connected = () => serverSDK.connection.status() === "connected"
 
@@ -122,18 +124,30 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
         scope: serverSDK.scope,
         setGlobalStore,
         queryClient,
+      }).catch((err) => {
+        if (!disposed && connected())
+          showToast({
+            variant: "error",
+            title: language.t("common.requestFailed"),
+            description: formatServerError(err, language.t),
+            persistent: true,
+            actions: [{ label: language.t("common.retry"), onClick: () => void bootstrap.refetch() }],
+          })
+        throw err
       })
 
       return Date.now()
     },
     enabled: connected(),
+    retry: false,
   }))
 
-  const paused = () => untrack(() => globalStore.reload) !== undefined
+  const paused = () => !connected() || globalStore.reload === "pending" || bootstrap.isFetching
 
   const queue = createRefreshQueue({
     paused,
     key: directoryKey,
+    priority: (directory) => children.pinned(directoryKey(directory)),
     bootstrap: () => queryClient.fetchQuery({ queryKey: [serverSDK.scope, "bootstrap"] }),
     bootstrapInstance,
   })
@@ -146,8 +160,7 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
     isBooting: (directory) => booting.has(directory),
     isLoadingSessions: () => false,
     onBootstrap: (directory) => {
-      if (!connected()) return
-      void bootstrapInstance(directory)
+      queue.push(directory)
     },
     onMcp: (directory) => {
       void Promise.all([
@@ -204,33 +217,47 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
 
     children.pin(key)
 
-    const promise = Promise.resolve().then(async () => {
-      const child = children.ensureChild(directory)
-      await Promise.all([
-        data.location.sync({ directory }),
-        bootstrapDirectory({
-          directory,
-          scope: serverSDK.scope,
-          mcp: children.mcp(key),
-          global: {
-            config: globalStore.config,
-            path: globalStore.path,
-            project: globalStore.project,
-          },
-          api: serverSDK.api,
-          store: child[0],
-          setStore: child[1],
-          translate: language.t,
-          queryClient,
-        }),
-      ])
-    })
+    const promise = Promise.resolve()
+      .then(async () => {
+        const child = children.ensureChild(directory)
+        const results = await Promise.allSettled([
+          data.location.sync({ directory }),
+          bootstrapDirectory({
+            directory,
+            scope: serverSDK.scope,
+            mcp: children.mcp(key),
+            global: {
+              config: globalStore.config,
+              path: globalStore.path,
+              project: globalStore.project,
+            },
+            api: serverSDK.api,
+            store: child[0],
+            setStore: child[1],
+            translate: language.t,
+            queryClient,
+          }),
+        ])
+        const failed = results.find((result) => result.status === "rejected")
+        if (failed?.status === "rejected") throw failed.reason
+      })
+      .catch((err) => {
+        if (disposed || !connected()) return
+        showToast({
+          variant: "error",
+          title: language.t("toast.project.reloadFailed.title", { project: getFilename(directory) }),
+          description: formatServerError(err, language.t),
+          persistent: true,
+          actions: [{ label: language.t("common.retry"), onClick: () => queue.push(directory) }],
+        })
+        throw err
+      })
+      .finally(() => {
+        booting.delete(key)
+        children.unpin(key)
+      })
 
     booting.set(key, promise)
-    void promise.finally(() => {
-      booting.delete(key)
-      children.unpin(key)
-    })
 
     return promise
   }
@@ -295,6 +322,7 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
 
   onCleanup(unsub)
   onCleanup(() => {
+    disposed = true
     queue.dispose()
   })
   onCleanup(() => {
@@ -326,10 +354,19 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
     },
   }))
 
+  createEffect(() => {
+    if (!paused()) queue.resume()
+  })
+
   return {
     data: globalStore,
     set: setGlobalStore,
     child: children.child,
+    async location(location: LocationRef) {
+      children.child(location.directory)
+      const result = await queue.push(location.directory)
+      if (result.status === "rejected") throw result.reason
+    },
     disableMcp: children.disableMcp,
     // bootstrap,
     updateConfig: updateConfigMutation.mutateAsync,

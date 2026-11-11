@@ -1,12 +1,9 @@
 import type { Config, Path, Project, ProviderAuthResponse } from "@/runtime/server/types"
 import type { LocationGetInput, LocationGetOutput, ProjectListOutput } from "@opencode/client/promise"
-import { showToast } from "@/shell/notifications/toast"
-import { getFilename } from "@opencode/util/path"
 import { retry } from "@opencode/util/retry"
 import { reconcile, type SetStoreFunction, type Store } from "solid-js/store"
 import type { State } from "./types"
 import { normalizeProjectInfo } from "./utils"
-import { formatServerError } from "@/runtime/server/errors"
 import { QueryClient, queryOptions } from "@tanstack/solid-query"
 import type { ServerScope } from "@/runtime/server/scope"
 import { withWorktreeInventory, worktreeInventoryKey } from "@/workspaces/inventory"
@@ -115,7 +112,8 @@ export async function bootstrapGlobal(input: {
       }),
   ]
 
-  await runAll(slow)
+  const failed = errors(await runAll(slow))
+  if (failed.length > 0) throw failed[0]
 }
 
 function projectID(directory: string, projects: Project[]) {
@@ -185,15 +183,7 @@ export async function bootstrapDirectory(input: {
   await waitForPaint()
   const slowErrs = errors(await runAll(slow))
 
-  if (slowErrs.length > 0) {
-    console.error("Failed to finish bootstrap instance", slowErrs[0])
-    const project = getFilename(input.directory)
-    showToast({
-      variant: "error",
-      title: input.translate("toast.project.reloadFailed.title", { project }),
-      description: formatServerError(slowErrs[0], input.translate),
-    })
-  }
+  if (slowErrs.length > 0) throw slowErrs[0]
 
   if (loading && slowErrs.length === 0) input.setStore("status", "complete")
 }

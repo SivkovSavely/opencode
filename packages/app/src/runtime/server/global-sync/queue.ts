@@ -3,23 +3,27 @@ type QueueInput = {
   bootstrap: () => Promise<void>
   bootstrapInstance: (directory: string) => Promise<void> | void
   key?: (directory: string) => string
+  priority?: (directory: string) => boolean
 }
 
+type DirectoryRefresh = { directory: string } & ReturnType<typeof Promise.withResolvers<PromiseSettledResult<void>>>
+
 export function createRefreshQueue(input: QueueInput) {
-  const queued = new Map<string, string>()
+  const queued = new Map<string, DirectoryRefresh>()
   let root = false
   let running = false
+  let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
 
   const key = input.key ?? ((directory: string) => directory)
 
-  const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
-
   const take = (count: number) => {
-    if (queued.size === 0) return [] as string[]
-    const items: string[] = []
+    const items: DirectoryRefresh[] = []
 
-    for (const [id, directory] of queued) {
+    const ordered = [...queued].toSorted(
+      (a, b) => Number(!!input.priority?.(b[1].directory)) - Number(!!input.priority?.(a[1].directory)),
+    )
+    for (const [id, directory] of ordered) {
       queued.delete(id)
       items.push(directory)
 
@@ -30,7 +34,7 @@ export function createRefreshQueue(input: QueueInput) {
   }
 
   const schedule = () => {
-    if (timer) return
+    if (disposed || running || timer !== undefined || input.paused() || (!root && !queued.size)) return
     timer = setTimeout(() => {
       timer = undefined
       void drain()
@@ -38,14 +42,22 @@ export function createRefreshQueue(input: QueueInput) {
   }
 
   const push = (directory: string) => {
-    if (!directory) return
-    queued.set(key(directory), directory)
-
-    if (input.paused()) return
+    if (disposed || !directory)
+      return Promise.resolve<PromiseSettledResult<void>>({ status: "fulfilled", value: undefined })
+    const id = key(directory)
+    const pending = queued.get(id)
+    if (pending) {
+      pending.directory = directory
+      return pending.promise
+    }
+    const item = { directory, ...Promise.withResolvers<PromiseSettledResult<void>>() }
+    queued.set(id, item)
     schedule()
+    return item.promise
   }
 
   const refresh = () => {
+    if (disposed) return
     root = true
 
     if (input.paused()) return
@@ -53,45 +65,48 @@ export function createRefreshQueue(input: QueueInput) {
   }
 
   async function drain() {
-    if (running) return
+    if (disposed || running || input.paused()) return
     running = true
 
     try {
-      while (true) {
-        if (input.paused()) return
-
-        if (root) {
-          root = false
-          await input.bootstrap()
-          await tick()
-          continue
-        }
-
-        const dirs = take(2)
-
-        if (dirs.length === 0) return
-        await Promise.all(dirs.map((dir) => input.bootstrapInstance(dir)))
-        await tick()
+      if (root) {
+        root = false
+        await input.bootstrap()
+        return
       }
+
+      // A failed read must not release a slot while its batchmate is still running.
+      await Promise.all(
+        take(2).map((item) =>
+          Promise.resolve()
+            .then(() => input.bootstrapInstance(item.directory))
+            .then(
+              () => item.resolve({ status: "fulfilled", value: undefined }),
+              (reason) => item.resolve({ status: "rejected", reason }),
+            ),
+        ),
+      )
     } finally {
       running = false
-
-      // oxlint-disable-next-line no-unsafe-finally -- intentional: early return skips schedule() when paused
-      if (input.paused()) return
-
-      if (root || queued.size) schedule()
+      schedule()
     }
   }
 
   return {
     push,
     refresh,
+    resume: schedule,
     clear(directory: string) {
-      queued.delete(key(directory))
+      const id = key(directory)
+      queued.get(id)?.resolve({ status: "fulfilled", value: undefined })
+      queued.delete(id)
     },
     dispose() {
-      if (!timer) return
-      clearTimeout(timer)
+      disposed = true
+      root = false
+      queued.forEach((item) => item.resolve({ status: "fulfilled", value: undefined }))
+      queued.clear()
+      if (timer !== undefined) clearTimeout(timer)
       timer = undefined
     },
   }

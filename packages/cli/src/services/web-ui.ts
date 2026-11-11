@@ -24,7 +24,16 @@ export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
         url.pathname === "/openapi.json"
       )
         return yield* api.pipe(
-          Effect.catchIf(isRouteNotFound, () => Effect.succeed(HttpServerResponse.empty({ status: 404 }))),
+          Effect.catchIf(isRouteNotFound, () =>
+            Effect.succeed(
+              url.pathname === "/api" || url.pathname.startsWith("/api/")
+                ? HttpServerResponse.jsonUnsafe(
+                    { _tag: "NotFoundError", message: "API route not found" },
+                    { status: 404 },
+                  )
+                : HttpServerResponse.empty({ status: 404 }),
+            ),
+          ),
         )
       return yield* assets.pipe(Effect.flatMap((loaded) => serveUI(request, url, loaded.files, loaded.brotli)))
     })
