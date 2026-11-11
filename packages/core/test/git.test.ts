@@ -2,9 +2,10 @@ import { describe, expect } from "bun:test"
 import { $ } from "bun"
 import fs from "fs/promises"
 import path from "path"
-import { Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Fiber, Scheduler } from "effect"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Git } from "@opencode/core/git"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { VcsPatch } from "@opencode/core/vcs/patch"
 import { branch, commit, initGit, initRepo, read, withRemote } from "./fixture/git"
@@ -271,6 +272,11 @@ describe("Git trees", () => {
       ])
       const skipped = ["added.txt", "deleted.txt", "grown.txt", "shrunk.txt", "utf-above.txt"]
       skipped.forEach((file) => expect(diffs.find((entry) => entry.file === file)?.patch.length).toBe(0))
+      skipped.forEach((file) =>
+        expect(diffs.find((entry) => entry.file === file)).toMatchObject({
+          experimental: { patchSkipped: ["size"] },
+        }),
+      )
       expect(diffs.find((entry) => entry.file === "exact.txt")?.patch.length).toBeGreaterThan(limit / 2)
       expect(diffs.find((entry) => entry.file === "z-normal.txt")?.patch).toContain("-before\n+after\n")
       const commands = (yield* Effect.promise(() => fs.readFile(trace, "utf8")))
@@ -330,6 +336,8 @@ describe("Git trees", () => {
       ])
       expect(diffs[0]?.patch.length).toBe(0)
       expect(diffs[1]?.patch.length).toBe(0)
+      expect(diffs[0]).toMatchObject({ experimental: { patchSkipped: ["churn"] } })
+      expect(diffs[1]).toMatchObject({ experimental: { patchSkipped: ["churn"] } })
       expect(diffs[2]?.patch).toContain("-before\n")
       expect(diffs[2]?.patch).toContain("+after\n")
       expect(diffs[3]?.patch).toContain("-before\n+after\n")
@@ -582,6 +590,7 @@ describe("Git trees", () => {
           RelativePath.make(file),
         )
 
+        HangDiagnostics.diagnostics.sample()
         const diffs = yield* git.tree.diff({ repository, from: before, to: after, paths })
         expect(diffs.map((item) => [item.file, item.status, item.additions, item.deletions])).toEqual([
           ["changed.txt", "modified", 1, 1],
@@ -593,10 +602,123 @@ describe("Git trees", () => {
         expect(diffs[0]?.patch).toContain("-before\n+after\n")
         expect(diffs[2]?.patch).toContain("+first\n")
         expect(diffs[4]?.patch).toContain("-removed\n")
+        if (HangDiagnostics.diagnostics.enabled) {
+          const sample = HangDiagnostics.diagnostics.sample()
+          const started = sample.markers.find((row) => row.kind === "diff.start")
+          expect(started).toBeDefined()
+          expect(sample.markers.filter((row) => row.kind === "diff.batch").length).toBeGreaterThan(1)
+          expect(sample.markers.every((row) => row.id === started?.id)).toBe(true)
+          expect(sample.markers.at(-1)).toMatchObject({
+            kind: "diff.end",
+            outcome: "completed",
+            files: 5,
+            skippedFiles: 0,
+          })
+          expect(sample.diffs.active).toBe(0)
+        }
         expect(yield* git.tree.diff({ repository, from: before, to: after, paths: missing })).toEqual([])
         expect(yield* git.tree.write(repository)).toBe(after)
       }),
     { timeout: 60_000 },
+  )
+
+  it.live("releases diff accounting when cancelled at the automatic registration yield", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(root.path))
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) return yield* Effect.die("Missing repository")
+      const tree = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+      HangDiagnostics.diagnostics.sample()
+      let yielded = false
+      const markers: Record<string, unknown>[] = []
+      const dispatcher = new Scheduler.MixedScheduler("sync")
+      const scheduler: Scheduler.Scheduler = {
+        executionMode: "sync",
+        makeDispatcher: () => dispatcher.makeDispatcher(),
+        shouldYield: () => {
+          if (yielded) return false
+          const sample = HangDiagnostics.diagnostics.sample()
+          markers.push(...sample.markers)
+          // Cancel at registration even when the caller's normal operation budget is large.
+          yielded = sample.diffs.active > 0
+          return yielded
+        },
+      }
+      const diff = yield* git.tree
+        .diff({ repository, from: tree, to: tree })
+        .pipe(Effect.provideService(Scheduler.Scheduler, scheduler), Effect.forkChild({ startImmediately: true }))
+      yield* Fiber.interrupt(diff)
+      const exit = yield* Fiber.await(diff)
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      const sample = HangDiagnostics.diagnostics.sample()
+      expect(sample.diffs.active).toBe(0)
+      if (!HangDiagnostics.diagnostics.enabled) return
+      expect(yielded).toBe(true)
+      markers.push(...sample.markers)
+      const started = markers.filter((row) => row.kind === "diff.start")
+      expect(started).toHaveLength(1)
+      expect(markers.filter((row) => row.kind === "diff.end")).toEqual([
+        expect.objectContaining({ id: started[0]?.id, outcome: "aborted" }),
+      ])
+    }),
+  )
+
+  it.live("reports both skip causes and native failed or interrupted diff endings without completion claims", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(root.path))
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) return yield* Effect.die("Missing repository")
+      const before = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+      yield* Effect.promise(() => Bun.write(path.join(root.path, "both.txt"), ("x".repeat(110) + "\n").repeat(20_001)))
+      const after = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+      HangDiagnostics.diagnostics.sample()
+      expect(yield* git.tree.diff({ repository, from: before, to: after })).toEqual([
+        {
+          file: "both.txt",
+          status: "added",
+          additions: 20_001,
+          deletions: 0,
+          patch: "",
+          experimental: { patchSkipped: ["size", "churn"] },
+        },
+      ])
+      const skipped = HangDiagnostics.diagnostics.sample()
+      if (HangDiagnostics.diagnostics.enabled)
+        expect(skipped.markers.at(-1)).toMatchObject({
+          kind: "diff.end",
+          outcome: "completed",
+          files: 1,
+          skippedFiles: 1,
+          skippedBytes: 111 * 20_001,
+        })
+      expect(
+        Exit.isFailure(
+          yield* git.tree.diff({ repository, from: Git.TreeID.make("f".repeat(40)), to: after }).pipe(Effect.exit),
+        ),
+      ).toBe(true)
+      const failed = HangDiagnostics.diagnostics.sample()
+      if (HangDiagnostics.diagnostics.enabled)
+        expect(failed.markers.at(-1)).toMatchObject({ kind: "diff.end", outcome: "failed" })
+      const work = yield* git.tree
+        .diff({ repository, from: before, to: after })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Fiber.interrupt(work)
+      expect(Exit.isFailure(yield* Fiber.await(work))).toBe(true)
+      const aborted = HangDiagnostics.diagnostics.sample()
+      if (HangDiagnostics.diagnostics.enabled)
+        expect(aborted.markers.at(-1)).toMatchObject({ kind: "diff.end", outcome: "aborted" })
+      expect(aborted.diffs.active).toBe(0)
+    }),
   )
 
   it.live("captures, compares, previews, and restores scoped trees", () =>

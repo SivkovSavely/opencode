@@ -77,6 +77,7 @@ export type FileDiffInfo = {
   deletions: number
   status: "added" | "deleted" | "modified"
   more?: true
+  experimental?: { patchSkipped?: ["size" | "churn", ...Array<"size" | "churn">] }
 }
 
 export type SessionsCursor = string
@@ -4369,6 +4370,7 @@ export type ExperimentalSessionImportInput = {
         readonly deletions: number
         readonly status: "added" | "deleted" | "modified"
         readonly more?: true
+        readonly experimental?: { readonly patchSkipped?: readonly ["size" | "churn", ...Array<"size" | "churn">] }
       }>
     }
     readonly location: { readonly directory: string }

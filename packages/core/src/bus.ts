@@ -16,6 +16,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionLegacy } from "@opencode/schema/session-legacy"
 import type { SessionID } from "@opencode/schema/session-id"
 import { AbsolutePath } from "@opencode/schema/schema"
+import { HangDiagnostics } from "./hang-diagnostics.js"
 
 export type Subscriber<D extends Event.Definition = Event.Definition> = (event: Event.Payload<D>) => Effect.Effect<void>
 export type Unsubscribe = Effect.Effect<void>
@@ -508,6 +509,7 @@ export function configured(options?: Options) {
 
         function notify(event: Event.Payload, isolateListeners: boolean) {
           return Effect.gen(function* () {
+            HangDiagnostics.diagnostics.publish(event.type)
             yield* Effect.forEach(
               listeners,
               (listener) => (isolateListeners ? observe(event, listener) : listener(event)),

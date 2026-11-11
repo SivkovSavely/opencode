@@ -1,8 +1,119 @@
 import { expect } from "bun:test"
-import { Effect } from "effect"
+import path from "node:path"
+import { existsSync } from "node:fs"
+import { Effect, Schema } from "effect"
 import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
+import { Global } from "@opencode/util/global"
 import { it } from "../../core/test/lib/effect"
 import { ServerProcess } from "../src/process"
+it.live("keeps native HTTP SSE stream IDs and records private fanout only when enabled", () =>
+  Effect.gen(function* () {
+    HangDiagnostics.diagnostics.sample()
+    const directory = path.join(Global.Path.log, "hang-diagnostics")
+    const files = () =>
+      existsSync(directory) ? Array.from(new Bun.Glob("*.jsonl").scanSync({ cwd: directory, absolute: true })) : []
+    const before = new Set(files())
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* ServerProcess.start<never, never>({
+          hostname: "127.0.0.1",
+          port: 0,
+          password: "F022_SYNTHETIC_AUTH_SECRET",
+          app: { version: "f022-native-test" },
+          database: { path: ":memory:" },
+          config: { project: false, claude: false, content: "{}" },
+          models: { fetch: false },
+          fs: { filewatcher: false },
+          fetch: () => {
+            throw new Error("Unexpected outbound request")
+          },
+        })
+        const subscribe = Effect.acquireRelease(
+          Effect.promise(async () => {
+            const response = await fetch(new URL("/api/event", HttpServer.formatAddress(server.address)), {
+              headers: { authorization: `Basic ${btoa("opencode:F022_SYNTHETIC_AUTH_SECRET")}` },
+            })
+            expect(response.status).toBe(200)
+            if (!response.body) throw new Error("Event response has no body")
+            return response.body.getReader()
+          }),
+          (reader) => Effect.promise(() => reader.cancel()),
+        )
+        const first = yield* subscribe
+        const second = yield* subscribe
+        const connected = yield* Effect.promise(() =>
+          Promise.all([readUntil(first, "server.connected"), readUntil(second, "server.connected")]),
+        )
+        const streams = connected.map((text) => /"stream":"([0-9a-f-]{36})"/u.exec(text)?.[1])
+        expect(streams).toEqual([expect.any(String), expect.any(String)])
+        expect(new Set(streams).size).toBe(2)
+        yield* server.updateAvailable("F022_PAYLOAD_SECRET_" + "\u00e9".repeat(140_000))
+        yield* Effect.promise(() =>
+          Promise.all([
+            readUntil(first, "installation.update-available"),
+            readUntil(second, "installation.update-available"),
+          ]),
+        )
+      }),
+    )
+    const created = files().filter((file) => !before.has(file))
+    if (!HangDiagnostics.diagnostics.enabled) {
+      expect(created).toHaveLength(0)
+      return
+    }
+    expect(created).toHaveLength(1)
+    const text = yield* Effect.promise(() => Bun.file(created[0]).text())
+    expect(text).not.toContain("F022_PAYLOAD_SECRET_")
+    expect(text).not.toContain("F022_SYNTHETIC_AUTH_SECRET")
+    expect(text).not.toContain(btoa("opencode:F022_SYNTHETIC_AUTH_SECRET"))
+    const decode = Schema.decodeUnknownSync(
+      Schema.fromJsonString(
+        Schema.Struct({
+          kind: Schema.String,
+          events: Schema.optionalKey(
+            Schema.Struct({
+              types: Schema.Array(
+                Schema.Struct({
+                  type: Schema.String,
+                  publications: Schema.Number,
+                  encodes: Schema.Number,
+                  offers: Schema.Number,
+                  drains: Schema.Number,
+                  encodedChars: Schema.Number,
+                  encodedBytes: Schema.Number,
+                }),
+              ),
+            }),
+          ),
+          subscribers: Schema.optionalKey(
+            Schema.Struct({ active: Schema.Number, connected: Schema.Number, disconnected: Schema.Number }),
+          ),
+        }),
+      ),
+    )
+    const rows = text
+      .trim()
+      .split("\n")
+      .map((line) => decode(line))
+    const updates = rows
+      .flatMap((row) => row.events?.types ?? [])
+      .filter((row) => row.type === "installation.update-available")
+    expect(updates.reduce((count, row) => count + row.publications, 0)).toBe(1)
+    expect(updates.reduce((count, row) => count + row.encodes, 0)).toBe(1)
+    expect(updates.reduce((count, row) => count + row.offers, 0)).toBe(2)
+    expect(updates.reduce((count, row) => count + row.drains, 0)).toBe(2)
+    expect(updates.reduce((count, row) => count + row.encodedBytes - row.encodedChars, 0)).toBe(140_000)
+    const connected = rows.flatMap((row) => row.events?.types ?? []).filter((row) => row.type === "server.connected")
+    expect(connected.reduce((count, row) => count + row.publications, 0)).toBe(0)
+    expect(connected.reduce((count, row) => count + row.encodes, 0)).toBe(2)
+    expect(connected.reduce((count, row) => count + row.offers, 0)).toBe(2)
+    expect(connected.reduce((count, row) => count + row.drains, 0)).toBe(2)
+    expect(rows.reduce((count, row) => count + (row.subscribers?.connected ?? 0), 0)).toBe(2)
+    expect(rows.reduce((count, row) => count + (row.subscribers?.disconnected ?? 0), 0)).toBe(2)
+    expect(rows.at(-1)).toMatchObject({ kind: "shutdown", subscribers: { active: 0 } })
+  }),
+)
 
 it.live("authenticates API requests behind the frontend transform while allowing browser preflight", () =>
   Effect.gen(function* () {
@@ -230,10 +341,13 @@ it.live("pairing links sign in browsers with a cookie and API clients with a tok
 )
 
 async function readUntil(reader: ReadableStreamDefaultReader<Uint8Array>, expected: string) {
+  const decoder = new TextDecoder()
+  let text = ""
   while (true) {
     const next = await reader.read()
     if (next.done) throw new Error(`Event stream ended before ${expected}`)
-    if (new TextDecoder().decode(next.value).includes(expected)) return
+    text += decoder.decode(next.value, { stream: true })
+    if (text.includes(expected) && text.endsWith("\n\n")) return text
   }
 }
 

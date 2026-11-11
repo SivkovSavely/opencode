@@ -2,8 +2,10 @@ import assert from "node:assert/strict"
 import { Deferred, Effect, Exit, Fiber, References, Scope } from "effect"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
 import { SqlClient } from "effect/sql"
+import { DatabaseDiagnostics } from "@opencode/core/database/diagnostics"
 import { sqliteLayer } from "@opencode/core/database/sqlite.node"
 
+assert.equal(process.versions.bun, undefined)
 await Effect.runPromise(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient
@@ -14,9 +16,7 @@ await Effect.runPromise(
           yield* Effect.yieldNow
           const owner = yield* Effect.gen(function* () {
             for (let i = 0; i < padding; i++) yield* Effect.sync(() => undefined)
-            yield* kind === "query"
-              ? sql`SELECT 1`
-              : sql.reserve
+            yield* kind === "query" ? sql`SELECT 1` : sql.reserve
             yield* Effect.never
           }).pipe(
             Effect.scoped,
@@ -40,10 +40,20 @@ await Effect.runPromise(
       Effect.forkChild({ startImmediately: true }),
     )
     yield* Deferred.await(entered)
+    const snapshot = DatabaseDiagnostics.diagnostics.snapshot
+    const queued = snapshot()
+    if (queued.enabled) {
+      assert.equal(queued.clients[0]?.backend, "sqlite-node")
+      assert.equal(queued.clients[0]?.owner?.mode, "reservation")
+      assert.equal(queued.clients[0]?.waiting, 1)
+    } else {
+      assert.deepEqual(queued.clients, [])
+    }
     const cancellation = yield* Fiber.interrupt(waiter).pipe(Effect.forkChild({ startImmediately: true }))
     yield* Effect.addFinalizer(() => Scope.close(holder, Exit.void))
     yield* Effect.yieldNow
     assert.notEqual(cancellation.pollUnsafe(), undefined)
+    if (queued.enabled) assert.equal(snapshot().clients[0]?.waiting, 0)
     yield* Scope.close(holder, Exit.void)
 
     yield* sql`PRAGMA foreign_keys = ON`
@@ -58,4 +68,5 @@ await Effect.runPromise(
     assert.deepEqual(yield* sql`SELECT 1 AS value`.values.pipe(Effect.timeout("2 seconds")), [[1]])
   }).pipe(Effect.provide(sqliteLayer({ filename: ":memory:", disableWAL: true })), Effect.scoped),
 )
+assert.equal(DatabaseDiagnostics.diagnostics.snapshot().active, 0)
 console.log("Node SQLite contention checks passed")

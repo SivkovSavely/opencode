@@ -449,6 +449,14 @@ const Group = HttpApiGroup.make("mock")
     }),
   )
   .add(
+    HttpApiEndpoint.get("sessionDiff", "/api/session/:sessionID/diff", {
+      params: SessionParams,
+      query: { context: Schema.optional(Schema.NumberFromString) },
+      success: Json,
+      error: Unsupported,
+    }),
+  )
+  .add(
     HttpApiEndpoint.delete("sessionRemove", "/api/session/:sessionID", {
       params: SessionParams,
       success: NoContent,

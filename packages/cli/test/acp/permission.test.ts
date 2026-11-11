@@ -15,6 +15,7 @@ import {
   succeeded,
   toolCalled,
   toolStarted,
+  toolSucceeded,
   turn,
   type Wire,
 } from "./wire-fixture"
@@ -181,6 +182,62 @@ describe("acp permissions over the wire", () => {
 })
 
 describe("acp edit previews over the wire", () => {
+  test("shows skipped permission and completed patches as omissions without reading the missing file", async () => {
+    await using dir = await tmpdir()
+    const files = [
+      {
+        file: "missing-large.txt",
+        patch: "",
+        status: "modified",
+        additions: 12001,
+        deletions: 12000,
+        experimental: { patchSkipped: ["size", "churn"] },
+      },
+    ]
+    await using acp = await startWire({
+      onPrompt: ({ sessionID, id }) =>
+        turn(
+          sessionID,
+          id,
+          toolStarted(sessionID, "call_skipped", "edit"),
+          toolCalled(sessionID, "call_skipped", { path: "missing-large.txt" }),
+          permissionAsked(sessionID, "perm_skipped", {
+            action: "edit",
+            metadata: { files },
+            source: { type: "tool", messageID: "msg_edit", id: "call_skipped" },
+          }),
+          toolSucceeded(sessionID, "call_skipped", { files }, "File changed"),
+        ),
+      permission: allowOnce,
+    })
+    await acp.initialize()
+    const session = await acp.newSession(dir.path)
+    expect(await acp.prompt(session.sessionId, "hello")).toMatchObject({ stopReason: "end_turn" })
+    const notice = {
+      type: "content" as const,
+      content: {
+        type: "text" as const,
+        text: "missing-large.txt: Patch omitted by the safety limit (size, churn). modified, +12001 -12000. This is not an unchanged file.",
+      },
+    }
+    expect(acp.permissions[0]?.toolCall.content).toEqual([notice])
+    expect(
+      acp.updates
+        .map((item) => item.update)
+        .some(
+          (update) =>
+            update.sessionUpdate === "tool_call_update" &&
+            update.content?.some(
+              (content) =>
+                content.type === "content" &&
+                content.content.type === "text" &&
+                content.content.text === notice.content.text,
+            ),
+        ),
+    ).toBe(true)
+    expect(decisions(acp)).toEqual([["perm_skipped", "once"]])
+  })
+
   test("previews added files as new and deleted files as empty", async () => {
     await using dir = await tmpdir()
     await Promise.all(
@@ -305,4 +362,3 @@ function question(sessionID: string, id: string) {
 function decisions(acp: Wire) {
   return acp.server.replies.map((reply) => [reply.requestID, reply.decision])
 }
-

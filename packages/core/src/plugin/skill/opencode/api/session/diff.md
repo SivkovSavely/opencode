@@ -13,4 +13,4 @@ Returns: `{ data: FileDiff.Info[] }`
 
 ## Types
 
-- `FileDiff.Info`: `{ file: string; patch: string; additions: number; deletions: number; status: "added" | "deleted" | "modified"; more?: true }`
+- `FileDiff.Info`: `{ file: string; patch: string; additions: number; deletions: number; status: "added" | "deleted" | "modified"; more?: true; experimental?: { patchSkipped } }`

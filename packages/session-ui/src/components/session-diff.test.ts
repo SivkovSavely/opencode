@@ -6,6 +6,26 @@ import { completePatchContents, normalize, resolveFileDiff, text } from "./sessi
 const header = "diff --git a/a.ts b/a.ts\nindex 1a2b3c4..5d6e7f8 100644\n--- a/a.ts\n+++ b/a.ts\n"
 
 describe("session diff", () => {
+  test.each([undefined, `${header}@@ -1 +1 @@\n-old\n+new\n`])(
+    "does not recover an omitted diff from contents or a supplied patch",
+    (patch) => {
+      const view = normalize({
+        file: "a.ts",
+        status: "modified",
+        additions: 12_001,
+        deletions: 12_000,
+        experimental: { patchSkipped: ["size", "churn"] },
+        before: "old\n",
+        after: "new\n",
+        patch,
+      })
+
+      expect(view.fileDiff.hunks).toEqual([])
+      expect(text(view, "deletions")).toBe("")
+      expect(text(view, "additions")).toBe("")
+    },
+  )
+
   test.each([
     ["carriage return", "\r"],
     ["line separator", "\u2028"],

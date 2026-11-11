@@ -18,6 +18,8 @@ export function filterRenderableDiff(value: FileDiffInfo): value is RenderDiff {
 }
 
 export function reviewDiffNeedsLoad(diff: RenderDiff) {
+  if (diff.experimental?.patchSkipped?.length) return false
+
   if (diff.additions === 0 && diff.deletions === 0) return false
 
   // The preview shows images and audio from the file itself, never from a patch.

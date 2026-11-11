@@ -5,6 +5,8 @@ import { editThenTestDocument, reviewDiffs } from "../storybook/current-session-
 import { File } from "./file"
 import { Button } from "@opencode/ui/button"
 import { SessionReview, type SessionReviewComment, type SessionReviewFocus } from "./session-review"
+import type { FileDiffInfo } from "@opencode/client/promise"
+import { SessionReviewFilePreviewV2 } from "../v2/components/session-review-file-preview-v2"
 
 type ReviewArgs = { split: boolean; empty: boolean; disableLineNumbers: boolean; overflow: "wrap" | "scroll" }
 
@@ -49,6 +51,40 @@ export const Unified = {
 export const Split = {
   ...Unified,
   args: { ...Unified.args, split: true },
+}
+
+export const SafetySkipped = {
+  args: { preview: false, reason: "size", binary: false },
+  render: (args: { preview: boolean; reason: string; binary: boolean }) => {
+    const diff: FileDiffInfo = {
+      file: "generated/large.txt",
+      patch: "",
+      status: "modified",
+      additions: args.binary ? 0 : 12_001,
+      deletions: args.binary ? 0 : 12_000,
+      experimental: {
+        patchSkipped: args.reason === "both" ? ["size", "churn"] : [args.reason === "churn" ? "churn" : "size"],
+      },
+    }
+    const [state, setState] = createStore({ open: [diff.file] })
+
+    return (
+      <CurrentSessionProviders document={editThenTestDocument}>
+        <div class="h-screen overflow-auto bg-background-base">
+          {args.preview ? (
+            <SessionReviewFilePreviewV2 file={diff.file} diff={diff} diffStyle="unified" />
+          ) : (
+            <SessionReview
+              title="Changes in this Session"
+              diffs={[diff]}
+              open={state.open}
+              onOpenChange={(open) => setState("open", open)}
+            />
+          )}
+        </div>
+      </CurrentSessionProviders>
+    )
+  },
 }
 
 export const UnifiedDark = {

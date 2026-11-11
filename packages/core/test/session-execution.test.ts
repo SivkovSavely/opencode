@@ -6,6 +6,7 @@ import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { Agent } from "@opencode/core/agent"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
@@ -85,6 +86,7 @@ describe("SessionExecution lifecycle", () => {
       Effect.gen(function* () {
         const database = yield* Database.Service
         const id = Session.ID.make(`ses_drain_${failure}_failure`)
+        HangDiagnostics.diagnostics.sample()
         yield* seedSessions(database, [id])
         const entered = yield* Deferred.make<void>()
         const release = yield* Deferred.make<void>()
@@ -116,6 +118,22 @@ describe("SessionExecution lifecycle", () => {
           desired_active: true,
           ...(failure === "fence" ? { fence: 99, owner: "successor" } : {}),
         })
+        if (HangDiagnostics.diagnostics.enabled) {
+          const markers = HangDiagnostics.diagnostics.sample().markers
+          expect(markers.some((row) => row.kind === "execution.settlement.failed" && row.sessionID === id)).toBe(true)
+          expect(markers.some((row) => row.kind === "execution.settled" && row.sessionID === id)).toBe(false)
+          if (failure === "fence")
+            expect(
+              markers.some(
+                (row) =>
+                  row.kind === "execution.settlement.rejected" &&
+                  row.sessionID === id &&
+                  typeof row.fence === "number" &&
+                  typeof row.instance === "string" &&
+                  typeof row.lineage === "string",
+              ),
+            ).toBe(true)
+        }
       }),
     )
   }
@@ -265,6 +283,7 @@ describe("SessionExecution lifecycle", () => {
     Effect.gen(function* () {
       const database = yield* Database.Service
       const id = Session.ID.make("ses_safe_retry_drain")
+      HangDiagnostics.diagnostics.sample()
       yield* seedSessions(database, [id])
       const entered = yield* Deferred.make<void>()
       const scope = yield* Scope.make()
@@ -290,6 +309,17 @@ describe("SessionExecution lifecycle", () => {
         state: "parked",
         retry_at: 86400000,
       })
+      if (HangDiagnostics.diagnostics.enabled) {
+        const markers = HangDiagnostics.diagnostics.sample().markers
+        expect(markers).toContainEqual(expect.objectContaining({ kind: "retry.parked", sessionID: id, at: 86400000 }))
+        expect(markers).toContainEqual(
+          expect.objectContaining({ kind: "runtime.phase", phase: "draining", action: "restart" }),
+        )
+        expect(markers).toContainEqual(
+          expect.objectContaining({ kind: "execution.settled", sessionID: id, state: "parked", cause: "shutdown" }),
+        )
+        expect(markers.some((row) => row.sessionID === id && row.outcome === "succeeded")).toBe(false)
+      }
     }),
   )
   it.effect("authorized pre-start recovery parks on drain without another warning or provider probe", () =>

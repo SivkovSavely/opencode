@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test"
-import type { OpenCodeEvent, AutomationInfo, SessionMessageInfo } from "@opencode/client/promise"
+import type { OpenCodeEvent, AutomationInfo, FileDiffInfo, SessionMessageInfo } from "@opencode/client/promise"
 import { Permission } from "@opencode/schema/permission"
 import { artifactKind, artifactMime } from "@opencode/util/artifact"
 import { Model } from "@opencode/schema/model"
@@ -114,6 +114,10 @@ export interface MockServerConfig {
   // `directory` is the requested `location[directory]`, such as an untracked folder the review opened.
   /** `context` is the patch's lines of context, sent when the review asks for a large file's full patch. */
   vcsDiff?: unknown[] | ((input: { mode?: string; directory: string; context?: string }) => unknown[])
+
+  // Last-turn diffs, including bounded-context detail requests. Without a handler this answers 501.
+  sessionDiff?: (input: { sessionID: string; context?: number }) => FileDiffInfo[]
+
   beforeMessagesResponse?: (input: { sessionID: string; before?: string }) => Promise<void>
   beforeAgentsResponse?: () => Promise<void>
   onMessages?: (input: { sessionID: string; before?: string; phase: "start" | "end" }) => void
@@ -1551,6 +1555,13 @@ function mockHandlers(
                 })
               : Effect.fail(new MockNotFound({ message: "Session not found" }))
           }),
+        sessionDiff: (ctx) => {
+          const diff = config.sessionDiff
+
+          if (!diff) return unsupported("read session diffs", "sessionDiff")
+
+          return Effect.sync(() => ({ data: diff({ sessionID: ctx.params.sessionID, context: ctx.query.context }) }))
+        },
         sessionRemove: () => noContent,
         sessionShell: () => noContent,
         sessionView: (ctx) =>

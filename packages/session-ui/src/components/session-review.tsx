@@ -43,6 +43,7 @@ import { createReviewFocusDriver } from "./review-focus-driver"
 import { reviewFocusPinnedFile } from "./review-focus-machine"
 import type { LineCommentEditorProps } from "./line-comment"
 import { normalize, text, type ViewDiff } from "./session-diff"
+import { PatchSkipped } from "./patch-skipped"
 import {
   createSessionReviewState,
   DISPOSED_SESSION_REVIEW_EVENT,
@@ -324,7 +325,7 @@ export const SessionReview = (props: SessionReviewProps) => {
       files().filter((file) => {
         const diff = itemsMap()[file]
 
-        return diff !== undefined && (diff.additions !== 0 || diff.deletions !== 0)
+        return diff !== undefined && (!!diff.patchSkipped?.length || diff.additions !== 0 || diff.deletions !== 0)
       }),
     )
   }
@@ -349,7 +350,7 @@ export const SessionReview = (props: SessionReviewProps) => {
       if (!hasDiffs()) return true
       const diff = itemsMap()[target.file]
 
-      return diff !== undefined && (diff.additions !== 0 || diff.deletions !== 0)
+      return diff !== undefined && !diff.patchSkipped?.length && (diff.additions !== 0 || diff.deletions !== 0)
     },
     root: () => scroll,
     findComment: (file, commentId) => {
@@ -458,10 +459,11 @@ export const SessionReview = (props: SessionReviewProps) => {
                   {(file) => {
                     const diff = () => itemsMap()[file]
 
-                    // binary files have empty diffs that we can't render
+                    const skipped = () => !!diff().patchSkipped?.length
                     const diffCanRender = () => diff().additions !== 0 || diff().deletions !== 0
+                    const canExpand = () => skipped() || diffCanRender()
 
-                    const expanded = createMemo(() => selectSessionReviewExpanded(reviewState(), file, diffCanRender()))
+                    const expanded = createMemo(() => selectSessionReviewExpanded(reviewState(), file, canExpand()))
 
                     const comments = createMemo(() => grouped().get(file) ?? [])
                     const commentedLines = createMemo(() => comments().map((c) => c.selection))
@@ -563,14 +565,17 @@ export const SessionReview = (props: SessionReviewProps) => {
                             <span data-slot="session-review-change" data-type="removed">
                               {i18n.t("ui.sessionReview.change.removed")}
                             </span>
-                            <Show when={summary}>
+                            <Show when={summary || skipped()}>
                               <DiffChanges appearance="standard" changes={diff()} />
                             </Show>
                           </Match>
-                          <Match when={!!mediaKind()}>
+                          <Match when={skipped() || !!mediaKind()}>
                             <span data-slot="session-review-change" data-type="modified">
                               {i18n.t("ui.sessionReview.change.modified")}
                             </span>
+                            <Show when={skipped()}>
+                              <DiffChanges appearance="standard" changes={diff()} />
+                            </Show>
                           </Match>
                           <Match when={true}>
                             <DiffChanges appearance="standard" changes={diff()} />
@@ -581,14 +586,14 @@ export const SessionReview = (props: SessionReviewProps) => {
 
                     return (
                       <Accordion.Item
-                        value={diffCanRender() ? file : null!}
+                        value={canExpand() ? file : null!}
                         id={diffId(file)}
                         data-file={file}
                         data-slot="session-review-accordion-item"
                         data-selected={props.focusedFile === file ? "" : undefined}
                       >
                         <StickyAccordionHeader>
-                          <Accordion.Trigger disabled={!diffCanRender()} class="cursor-default">
+                          <Accordion.Trigger disabled={!canExpand()} class="cursor-default">
                             <div data-slot="session-review-trigger-content">
                               <div data-slot="session-review-file-info">
                                 <FileIcon node={{ path: file, type: "file" }} />
@@ -615,8 +620,8 @@ export const SessionReview = (props: SessionReviewProps) => {
                                 </div>
                               </div>
                               <div data-slot="session-review-trigger-actions">
-                                <Show when={!props.changeSummary || !diffCanRender()}>{changes()}</Show>
-                                <Show when={diffCanRender()}>
+                                <Show when={!props.changeSummary || !canExpand()}>{changes()}</Show>
+                                <Show when={canExpand()}>
                                   <span data-slot="session-review-diff-chevron">
                                     <Icon name="chevron-down" />
                                   </span>
@@ -653,6 +658,9 @@ export const SessionReview = (props: SessionReviewProps) => {
                           >
                             <Show when={expanded()}>
                               <Switch>
+                                <Match when={skipped()}>
+                                  <PatchSkipped reasons={diff().patchSkipped} />
+                                </Match>
                                 <Match when={body() === "placeholder"}>
                                   <div
                                     data-slot="session-review-diff-placeholder"
