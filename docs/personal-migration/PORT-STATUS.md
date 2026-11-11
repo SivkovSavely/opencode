@@ -1,5 +1,49 @@
 # Personal V1 to V2 port status
 
+## Current F023 parent integration - 2026-11-12
+
+F023 is **verified for the documented supported native baseline after parent
+integration**. Independent PASS1 reported no actionable findings; stop after this
+clean pass, 1/3 used. Its unchanged-line and native-caller tracing limits remain
+explicit, not a claim of exhaustive independent inspection. The [native operating guide and complete
+5B/7T/39A/11D crosswalk](build-install-validation.md) cover the accepted helper,
+live private ELF replacement, actual compiled 2.2.5 provenance, an isolated
+production-App/native-backend worktree harness, pidfd identity-safe cleanup and
+recovery, and SDK pre-import profile/model-discovery safeguards. Existing B02/B03/B05
+foundations remain intact; this is the remaining full F023 implementation, not a
+reopening of accepted F015/F020 behavior.
+
+Writer and parent evidence is under `/tmp/opencode/f023-work`, including exact commands,
+raw failed attempts, immutable production asset manifests, the full crosswalk,
+source/canonical/generated comparisons and owned-process/listener disposal.
+Parent inspected all25 actual cached paths, including all18 new files. Only the
+two acceptance documents changed after runtime validation and independent review;
+the23 source/test paths retain their reviewed bytes. Parent also traced native
+ServerFetch startup, SDK host scoping and OwnedFetch close/drain behavior. Actual
+local commit metadata and final integrity proof are recorded in
+`PARENT-FINAL-INTEGRATION.md`. No installed/live service, real profile/provider or
+production migration authority was used.
+
+Fresh parent checks: root35/35 tasks, all uncached22.3s; CLI37/0/184assert;
+SDK41/0/629assert; Script5/0/13assert; App1094unit/0 plus305browser/0; four
+separate official package compiler checks; changed-file lint zero problems and
+shell syntax pass. The fresh production-built native browser run passed3/0 with
+ONE actual worker (maximum2), retries0. Actual native HUP/INT/TERM/KILL workflows
+passed4/4 with expected exits129/130/143/137, closed owned listeners and removed
+private roots after strict cleanup/recovery. Fresh retained-artifact verification
+confirmed ELF/mode/hash/both version flags; it was not another build or install.
+All25 source hashes,13 actual generated files and49 metadata comparisons passed;
+no known private operational roots or live scoped candidates remained. Retained
+writer repetitions and the actual native build are separately attributed, not
+claimed as parent reruns.
+
+Accepted F022 local commit: `9f75c18b8280c2ce571d54aba905661f08e9ad46`.
+F032 remains partial. All earlier known non-greens, E2E13, entry before/after0/3/null
+and unchanged predicates remain explicit; no performance-neutrality, platform,
+distributed/external-exactly-once, F025/F031 or cutover claim follows. F027 stays
+retired and missing F037-F039 definitions are not invented. Historical sections
+below are preserved.
+
 ## Current F022 parent integration - 2026-11-11
 
 F022 is **verified for the documented supported native baseline after parent

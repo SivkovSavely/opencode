@@ -31,6 +31,7 @@ const touchScroll = /mobile-timeline-scroll\.spec\.ts/
 export default defineConfig({
   testDir: "./e2e",
   testIgnore: [
+    "fullstack/**",
     "service-worker/**",
     process.env.OPENCODE_PERFORMANCE === "1" ? "performance/**/*.test.ts" : "performance/**",
   ],

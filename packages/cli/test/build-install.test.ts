@@ -4,6 +4,7 @@ import path from "node:path"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { isolatedEnv } from "./fixture/environment"
 import pkg from "../package.json"
+import type { Subprocess } from "bun"
 
 const root = path.resolve(import.meta.dir, "../../..")
 const fixture = { root: "", version: "" }
@@ -24,7 +25,12 @@ describe.skipIf(process.platform !== "linux" || process.arch !== "x64")("local b
     await Bun.write(
       path.join(fixture.root, "main.ts"),
       `if (process.env.OPENCODE_FIXTURE_VERSION_EXIT) process.exit(29)
-console.log((process.env.OPENCODE_FIXTURE_VERSION ?? ${JSON.stringify(`opencode v${fixture.version}`)}) + (process.env.OPENCODE_FIXTURE_VERSION_SUFFIX ?? ""))`,
+const version = process.env.OPENCODE_FIXTURE_VERSION ?? ${JSON.stringify(`opencode v${fixture.version}`)}
+if (process.argv[2] === "--hold") {
+  console.log("READY " + version)
+  await Bun.stdin.text()
+  console.log("RESUMED " + version)
+} else console.log(version + (process.env.OPENCODE_FIXTURE_VERSION_SUFFIX ?? ""))`,
     )
     const built = await Bun.build({
       entrypoints: [path.join(fixture.root, "main.ts")],
@@ -155,9 +161,67 @@ console.log((process.env.OPENCODE_FIXTURE_VERSION ?? ${JSON.stringify(`opencode 
     ])
     expect({ stdout, stderr, code }).toEqual({ stdout: `opencode v${fixture.version}\n`, stderr: "", code: 0 })
   })
+
+  test("upgrading a running ELF replaces only the pathname, never its old file image", async () => {
+    await using directory = await tmpdir()
+    const oldBytes = Buffer.from(await Bun.file(path.join(fixture.root, "opencode")).bytes())
+    const offset = oldBytes.indexOf(`opencode v${fixture.version}`)
+    expect(offset).toBeGreaterThan(0)
+    const oldVersion = "opencode v0.0.0+00000000"
+    expect(oldVersion.length).toBe(`opencode v${fixture.version}`.length)
+    oldBytes.write(oldVersion, offset)
+    const state: { child?: Subprocess<"pipe", "pipe", "pipe">; inode?: number } = {}
+    try {
+      const result = await run(directory.path, [], {}, async (destination) => {
+        await Bun.write(destination, oldBytes)
+        await fs.chmod(destination, 0o755)
+        state.inode = (await fs.stat(destination)).ino
+        state.child = Bun.spawn([destination, "--hold"], {
+          cwd: directory.path,
+          env: isolatedEnv(directory.path),
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        const reader = state.child.stdout.getReader()
+        const ready = await reader.read()
+        expect(new TextDecoder().decode(ready.value)).toBe(`READY ${oldVersion}\n`)
+        reader.releaseLock()
+      })
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" })
+      if (!state.child || state.inode === undefined) throw new Error("Live ELF fixture did not start")
+      expect((await fs.stat(result.destination)).ino).not.toBe(state.inode)
+      const executable = `/proc/${state.child.pid}/exe`
+      expect((await fs.stat(executable)).ino).toBe(state.inode)
+      expect(Buffer.from(await fs.readFile(executable)).equals(oldBytes)).toBe(true)
+      expect(await fs.readlink(executable)).toBe(`${result.destination} (deleted)`)
+      state.child.stdin.end()
+      const resumed: Uint8Array[] = []
+      for await (const chunk of state.child.stdout) resumed.push(chunk)
+      expect(Buffer.concat(resumed).toString()).toBe(`RESUMED ${oldVersion}\n`)
+      expect(await new Response(state.child.stderr).text()).toBe("")
+      expect(await state.child.exited).toBe(0)
+      const installed = Bun.spawn([result.destination, "--version"], {
+        env: isolatedEnv(directory.path),
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      expect(await new Response(installed.stdout).text()).toBe(`opencode v${fixture.version}\n`)
+      expect(await new Response(installed.stderr).text()).toBe("")
+      expect(await installed.exited).toBe(0)
+    } finally {
+      state.child?.stdin.end()
+      await state.child?.exited
+    }
+  })
 })
 
-async function run(directory: string, args: readonly string[] = [], env: Record<string, string | undefined> = {}) {
+async function run(
+  directory: string,
+  args: readonly string[] = [],
+  env: Record<string, string | undefined> = {},
+  beforeBuild?: (destination: string) => Promise<void>,
+) {
   const tools = path.join(directory, "tools")
   const destination = path.join(directory, ".local/bin/opencode-fork")
   await fs.mkdir(tools)
@@ -217,6 +281,7 @@ exec /usr/bin/mv "$@"
 `,
   )
   await Promise.all(["bun", "install", "mv"].map((name) => fs.chmod(path.join(tools, name), 0o755)))
+  await beforeBuild?.(destination)
   const child = Bun.spawn(["bash", path.join(root, "build-and-install.sh"), ...args], {
     cwd: directory,
     env: isolatedEnv(directory, {
