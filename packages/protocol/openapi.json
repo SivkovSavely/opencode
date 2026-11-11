@@ -23875,6 +23875,26 @@
           "more": {
             "type": "boolean",
             "enum": [true]
+          },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "patchSkipped": {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "string",
+                    "enum": ["size", "churn"]
+                  }
+                ],
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "enum": ["size", "churn"]
+                }
+              }
+            },
+            "additionalProperties": false
           }
         },
         "required": ["file", "patch", "additions", "deletions", "status"],

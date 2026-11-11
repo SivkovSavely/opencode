@@ -1,3 +1,5 @@
+import type { FileDiffInfo } from "@opencode/client/promise"
+
 export type PresentationFileDiff = {
   file?: string
   patch?: string
@@ -6,6 +8,7 @@ export type PresentationFileDiff = {
   additions: number
   deletions: number
   status?: "added" | "deleted" | "modified"
+  experimental?: FileDiffInfo["experimental"]
 }
 
 export type PresentationFileContent = {

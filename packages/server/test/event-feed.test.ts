@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { Credential } from "@opencode/schema/credential"
 import { Event } from "@opencode/schema/event"
 import { IntegrationID } from "@opencode/schema/integration-id"
-import { Deferred, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Option, Scheduler, Schema, Stream } from "effect"
 import { it } from "../../core/test/lib/effect"
 import { EventFeed } from "../src/event-feed"
 
@@ -39,6 +40,97 @@ function makeSource() {
 }
 
 describe("EventFeed", () => {
+  it.effect("releases subscriber accounting when cancelled at the automatic registration yield", () =>
+    Effect.gen(function* () {
+      HangDiagnostics.diagnostics.sample()
+      let yielded = false
+      let encodes = 0
+      const markers: Record<string, unknown>[] = []
+      const dispatcher = new Scheduler.MixedScheduler("sync")
+      const scheduler: Scheduler.Scheduler = {
+        executionMode: "sync",
+        makeDispatcher: () => dispatcher.makeDispatcher(),
+        shouldYield: () => {
+          if (yielded) return false
+          const sample = HangDiagnostics.diagnostics.sample()
+          markers.push(...sample.markers)
+          // Pause before the next primitive after native registration, not after acquisition returns.
+          yielded = sample.subscribers.active > 0
+          return yielded
+        },
+      }
+      const source = makeSource()
+      const feed = yield* EventFeed.make(source.observe, {
+        encode: (event) => {
+          encodes++
+          return event.type
+        },
+      })
+      const subscriber = yield* feed.subscribe().pipe(
+        Effect.flatMap((subscription) => Stream.runDrain(subscription.events)),
+        Effect.scoped,
+        Effect.provideService(Scheduler.Scheduler, scheduler),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* Fiber.interrupt(subscriber)
+      const exit = yield* Fiber.await(subscriber)
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      yield* source.publish(event("after-cancellation"))
+      expect(encodes).toBe(0)
+      const sample = HangDiagnostics.diagnostics.sample()
+      expect(sample.subscribers).toMatchObject({ active: 0, tracked: 0 })
+      if (!HangDiagnostics.diagnostics.enabled) return
+      expect(yielded).toBe(true)
+      markers.push(...sample.markers)
+      expect(markers.filter((row) => row.kind === "subscriber.connect")).toHaveLength(1)
+      expect(markers.filter((row) => row.kind === "subscriber.disconnect")).toHaveLength(1)
+    }),
+  )
+  ;(HangDiagnostics.diagnostics.enabled ? it.effect : it.effect.skip)(
+    "accounts shared encoding and per-subscriber queue transfers without payloads",
+    () =>
+      Effect.gen(function* () {
+        HangDiagnostics.diagnostics.sample()
+        const source = makeSource()
+        const feed = yield* EventFeed.make(source.observe)
+        const first = (yield* feed.subscribe()).events
+        const second = (yield* feed.subscribe()).events
+        yield* feed.subscribe(["test.nonmatching"])
+        const payload = { ...event("diagnostic"), metadata: { private: "DO_NOT_RECORD_" + "\u00e9".repeat(140_000) } }
+        yield* source.publish(payload)
+        const offered = HangDiagnostics.diagnostics.sample()
+        const frame = EventFeed.frame(payload)
+        expect(offered.events).toMatchObject({
+          publications: 0,
+          encodes: 1,
+          offers: 2,
+          drains: 0,
+          encodedChars: frame.length,
+          encodedBytes: Buffer.byteLength(frame),
+          offeredBytes: 2 * Buffer.byteLength(frame),
+        })
+        expect(offered.subscribers).toMatchObject({ active: 3, tracked: 3 })
+        expect(
+          offered.subscribers.details.map((value) => [value.offers, value.drains, value.backlog, value.maxBacklog]),
+        ).toEqual([
+          [1, 0, 1, 1],
+          [1, 0, 1, 1],
+          [0, 0, 0, 0],
+        ])
+        expect(offered.markers.some((value) => value.kind === "sse.size")).toBe(true)
+        expect(JSON.stringify(offered)).not.toContain("DO_NOT_RECORD_")
+        expect(Array.from(yield* first.pipe(Stream.take(1), Stream.runCollect))).toEqual([frame])
+        expect(Array.from(yield* second.pipe(Stream.take(1), Stream.runCollect))).toEqual([frame])
+        const drained = HangDiagnostics.diagnostics.sample()
+        expect(drained.events).toMatchObject({ drains: 2, drainedBytes: 2 * Buffer.byteLength(frame) })
+        expect(drained.subscribers.details.map((value) => [value.backlog, value.maxBacklog])).toEqual([
+          [0, 1],
+          [0, 1],
+          [0, 0],
+        ])
+      }),
+  )
+
   test("preserves the public SSE frame encoding", () => {
     const payload = event("wire")
     expect(EventFeed.frame(payload)).toBe(`data: ${JSON.stringify(payload)}\n\n`)
@@ -172,6 +264,40 @@ describe("EventFeed", () => {
       expect(Array.from(yield* stream.pipe(Stream.take(1), Stream.runCollect))).toEqual([Agent.Event.Updated.type])
     }),
   )
+  ;(HangDiagnostics.diagnostics.enabled ? it.effect : it.effect.skip)(
+    "records backlog threshold and exactly one disconnect per overflow or encoding failure",
+    () =>
+      Effect.gen(function* () {
+        const diagnostics = HangDiagnostics.diagnostics
+        diagnostics.sample()
+        const source = makeSource()
+        const feed = yield* EventFeed.make(source.observe, {
+          capacity: 16,
+          encode: (payload) => {
+            if (payload.id === Event.ID.make("evt_bad")) throw new Error("invalid event")
+            return payload.id
+          },
+        })
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* feed.subscribe()
+            for (let index = 0; index < 17; index++) yield* source.publish(event(String(index)))
+            yield* feed.subscribe()
+            yield* source.publish(event("bad"))
+          }),
+        )
+        const sample = diagnostics.sample()
+        expect(sample.events).toMatchObject({ encodes: 17, offers: 16, drains: 0 })
+        expect(sample.subscribers).toMatchObject({ active: 0, tracked: 0, connected: 2, disconnected: 2 })
+        expect(sample.markers.filter((row) => row.kind === "subscriber.backlog")).toEqual([
+          expect.objectContaining({ backlog: 16, backlogKind: "queue", thresholds: [16] }),
+        ])
+        expect(sample.markers.filter((row) => row.kind === "subscriber.disconnect").map((row) => row.cause)).toEqual([
+          "overflow",
+          "encoding",
+        ])
+      }),
+  )
 
   it.effect("disconnects current subscribers after an encoding failure and continues for later subscribers", () =>
     Effect.gen(function* () {
@@ -202,6 +328,8 @@ describe("EventFeed", () => {
 
 it.live("each stream gets its own ID, and a failing extension never fails it", () =>
   Effect.gen(function* () {
+    const diagnostics = HangDiagnostics.diagnostics
+    diagnostics.sample()
     const source = makeSource()
     const opened: Array<{ stream: string; send: Parameters<EventFeed.Extension["open"]>[1] }> = []
     const feed = yield* EventFeed.make(source.observe, {
@@ -210,7 +338,7 @@ it.live("each stream gets its own ID, and a failing extension never fails it", (
         { open: (stream, send) => Effect.sync(() => void opened.push({ stream, send })) },
       ],
     })
-    const first = yield* feed.subscribe()
+    const first = yield* feed.subscribe(["test.extensions-only"])
     const second = yield* feed.subscribe()
     expect(opened.map((item) => item.stream)).toEqual([first.id, second.id])
     expect(first.id).not.toBe(second.id)
@@ -218,13 +346,18 @@ it.live("each stream gets its own ID, and a failing extension never fails it", (
     const cyclic: Record<string, unknown> = {}
     cyclic.self = cyclic
     const send = opened[0]?.send
-    if (send) yield* send({ ...event("bad"), data: cyclic })
+    if (!send) return yield* Effect.die(new Error("Missing extension sender"))
+    yield* send({ ...event("bad"), data: cyclic })
+    yield* send(event("direct"))
     yield* source.publish(event("ok"))
-    const [frame] = yield* first.events.pipe(
-      Stream.take(1),
-      Stream.runCollect,
-      Effect.map((frames) => Array.from(frames)),
-    )
-    expect(frame && JSON.parse(frame.slice("data: ".length)).id).toBe("evt_ok")
+    expect(yield* first.events.pipe(Stream.take(1), Stream.runCollect)).toEqual([
+      expect.stringContaining('"id":"evt_direct"'),
+    ])
+    expect(yield* second.events.pipe(Stream.take(1), Stream.runCollect)).toEqual([
+      expect.stringContaining('"id":"evt_ok"'),
+    ])
+    const sample = diagnostics.sample()
+    if (diagnostics.enabled) expect(sample.events).toMatchObject({ publications: 0, encodes: 2, offers: 2, drains: 2 })
+    if (!diagnostics.enabled) expect(sample.events).toMatchObject({ publications: 0, encodes: 0, offers: 0, drains: 0 })
   }),
 )

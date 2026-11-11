@@ -9,6 +9,7 @@ import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
 import type { SessionChild } from "./child.js"
 import type { SessionExecution } from "./execution.js"
+import { HangDiagnostics } from "../hang-diagnostics.js"
 
 export const NO_TEXT = "Subagent completed without a text response."
 
@@ -94,6 +95,12 @@ export const deliver = Effect.fnUntraced(function* <E>(
     ),
     metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
   })
+  HangDiagnostics.diagnostics.mark("notification.admitted", {
+    parentID: recovery.parentSessionID,
+    childID: recovery.childSessionID,
+    messageID: input.notificationID,
+    state: input.status,
+  })
   if (input.notificationID) yield* jobs.completeBackground(input.notificationID, recovery.parentSessionID)
 })
 
@@ -123,31 +130,43 @@ export const deliverLinked = Effect.fnUntraced(function* (
     }
     const outcome = yield* readOutcome
     if (!outcome) return
+    // Cancellation above checks the current prompt, but does not verify a child result.
+    if (terminal?.status !== "cancelled")
+      HangDiagnostics.diagnostics.mark("task.result.verified", {
+        parentID: link.parent_id,
+        childID: link.child_id,
+        promptID: link.prompt_id,
+        messageID: link.parent_message_id,
+        callID: link.parent_call_id,
+        state: outcome.status,
+      })
     if (!(yield* children.claim(link))) return
     const body = outcome.status === "completed" ? outcome.output : outcome.error
     const state = outcome.status === "completed" && outstanding?.length ? "running" : outcome.status
     const delivered = yield* children
-      .deliver(link, (commit) =>
-        sessions.synthetic({
-          commit,
-          id: link.notification_id,
-          sessionID: link.parent_id,
-          resume: false,
-          description: link.description,
-          text: BackgroundResult.render(
-            `kind="subagent" sessionID="${link.child_id}" state="${state}" description="${link.description}"`,
-            formatBody(body, link.child_id, outstanding),
-          ),
-          metadata: {
-            source: "subagent",
-            childID: link.child_id,
-            agent: link.agent,
-            promptID: link.prompt_id,
-            parentMessageID: link.parent_message_id,
-            parentCallID: link.parent_call_id,
-            state: outcome.status,
-          },
-        }),
+      .deliver(
+        link,
+        (commit) =>
+          sessions.synthetic({
+            commit,
+            id: link.notification_id,
+            sessionID: link.parent_id,
+            resume: false,
+            description: link.description,
+            text: BackgroundResult.render(
+              `kind="subagent" sessionID="${link.child_id}" state="${state}" description="${link.description}"`,
+              formatBody(body, link.child_id, outstanding),
+            ),
+            metadata: {
+              source: "subagent",
+              childID: link.child_id,
+              agent: link.agent,
+              promptID: link.prompt_id,
+              parentMessageID: link.parent_message_id,
+              parentCallID: link.parent_call_id,
+              state: outcome.status,
+            },
+          }),
         readOutcome.pipe(
           Effect.map(
             (current) =>
@@ -161,6 +180,14 @@ export const deliverLinked = Effect.fnUntraced(function* (
         Effect.exit,
       )
     if (Exit.isSuccess(delivered) && delivered.value) {
+      HangDiagnostics.diagnostics.mark("notification.admitted", {
+        parentID: link.parent_id,
+        childID: link.child_id,
+        promptID: link.prompt_id,
+        messageID: link.notification_id,
+        callID: link.parent_call_id,
+        state: outcome.status,
+      })
       yield* jobs.completeBackground(link.notification_id)
       yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
       return

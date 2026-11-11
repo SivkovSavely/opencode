@@ -3,6 +3,7 @@ export * as ServerFetch from "./fetch"
 import { Context, Effect, flow, Layer } from "effect"
 import { HttpEffect, HttpMiddleware, HttpRouter, HttpServer } from "effect/http"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { type CorsOptions, isAllowedCorsOrigin } from "./cors"
 import { RequestSite } from "./request-site"
@@ -23,6 +24,7 @@ export const makeWithContext = Effect.fn("ServerFetch.makeWithContext")(function
   options: ServerOptions = {},
   boot: BootOptions = {},
 ) {
+  yield* HangDiagnostics.scoped(options.app?.version ?? "unknown")
   const context = yield* build(createRoutes(options, () => [], boot.overrides ?? []))
   const handler = yield* serve(context, middleware(options))
   return { handler, context }

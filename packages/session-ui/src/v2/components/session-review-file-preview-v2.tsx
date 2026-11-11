@@ -8,9 +8,10 @@ import { mediaKindFromPath } from "../../pierre/media"
 import { previewSelectedLines } from "../../pierre/selection-bridge"
 import type { FileDiffInfo } from "@opencode/client/promise"
 import type { PresentationFileContent, PresentationFileDiff } from "../../file-presentation"
-import { children, createMemo, Show, type JSX } from "solid-js"
+import { children, createMemo, Match, Show, Switch, type JSX } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { normalize, text, type ViewDiff } from "../../components/session-diff"
+import { PatchSkipped } from "../../components/patch-skipped"
 import type {
   SessionReviewComment,
   SessionReviewCommentActions,
@@ -115,6 +116,7 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
   }))
 
   const diffCanRender = createMemo(() => view().additions !== 0 || view().deletions !== 0)
+  const skipped = () => !!view().patchSkipped?.length
   const mediaKind = createMemo(() => mediaKindFromPath(props.file))
   const comments = createMemo(() => (props.comments ?? []).filter((comment) => comment.file === props.file))
   const commentedLines = createMemo(() => comments().map((comment) => comment.selection))
@@ -162,7 +164,7 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
   const focus = createReviewFocusDriver({
     focusedComment: () => props.focusedComment,
     // A focus on another file has no comment here; settle it so it cannot hijack a later diff refresh.
-    isAvailable: (target) => target.file === props.file && (diffCanRender() || !!mediaKind()),
+    isAvailable: (target) => target.file === props.file && !skipped() && (diffCanRender() || !!mediaKind()),
     root: () => scrollRef,
     findComment: (_, commentId) => {
       const anchor = scrollRef?.querySelector(`[data-comment-id="${CSS.escape(commentId)}"]`)
@@ -243,23 +245,21 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
         }}
         data-slot="session-review-v2-diff-scroll"
       >
-        <Show
-          when={placeholder()}
+        <Switch
           fallback={
-            <Show
-              when={diffCanRender() || mediaKind()}
-              fallback={
-                <div data-slot="session-review-v2-empty">
-                  <span class="text-12-regular text-text-weak">{i18n.t("ui.fileMedia.binary.title")}</span>
-                </div>
-              }
-            >
-              {diffViewer()}
-            </Show>
+            <div data-slot="session-review-v2-empty">
+              <span class="text-12-regular text-text-weak">{i18n.t("ui.fileMedia.binary.title")}</span>
+            </div>
           }
         >
-          <div data-slot="session-review-v2-empty">{placeholder()}</div>
-        </Show>
+          <Match when={skipped()}>
+            <PatchSkipped reasons={view().patchSkipped} />
+          </Match>
+          <Match when={placeholder()}>
+            <div data-slot="session-review-v2-empty">{placeholder()}</div>
+          </Match>
+          <Match when={diffCanRender() || mediaKind()}>{diffViewer()}</Match>
+        </Switch>
       </div>
     </>
   )

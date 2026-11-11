@@ -62,6 +62,7 @@ export type DiffFile = {
   readonly additions: number
   readonly deletions: number
   readonly status: "added" | "deleted" | "modified"
+  readonly experimental?: FileDiffInfo["experimental"]
 }
 
 const normalizeDiffs = (diffs: readonly FileDiffInfo[]): DiffFile[] =>
@@ -71,6 +72,7 @@ const normalizeDiffs = (diffs: readonly FileDiffInfo[]): DiffFile[] =>
     additions: item.additions,
     deletions: item.deletions,
     status: item.status,
+    experimental: item.experimental,
   }))
 
 function storedView(value: unknown): DiffView | undefined {
@@ -1075,6 +1077,19 @@ export function DiffViewerContent(props: {
                                   </box>
                                 }
                               >
+                                <Match when={entry.file.experimental?.patchSkipped?.length}>
+                                  <box
+                                    width="100%"
+                                    flexShrink={0}
+                                    paddingLeft={compact() ? 2 : 1}
+                                    paddingRight={1}
+                                    paddingBottom={1}
+                                  >
+                                    <text fg={theme.text.muted}>
+                                      {`Patch omitted by the safety limit (${entry.file.experimental?.patchSkipped?.join(", ")}).\nThe file is changed; its status and counts are retained.`}
+                                    </text>
+                                  </box>
+                                </Match>
                                 <Match
                                   when={
                                     mode() !== "committed" &&

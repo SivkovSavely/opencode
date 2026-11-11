@@ -5,6 +5,7 @@ import { Node } from "@opencode/util/effect/app-node"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
+import { HangDiagnostics } from "../hang-diagnostics.js"
 import { Job } from "../job.js"
 import { Session } from "../session.js"
 import { SessionBackground } from "./background.js"
@@ -50,7 +51,9 @@ export function start(
       // Only an explicit caller cancel releases the child's claim. A server shutdown
       // interrupts this job but must leave the child resumable on the next start.
       Effect.onInterrupt(() =>
-        jobs.isCancelled(childID).pipe(Effect.flatMap((cancelled) => (cancelled ? execution.interrupt(childID) : Effect.void))),
+        jobs
+          .isCancelled(childID)
+          .pipe(Effect.flatMap((cancelled) => (cancelled ? execution.interrupt(childID) : Effect.void))),
       ),
       Effect.as(""),
     ),
@@ -77,7 +80,16 @@ const make = Effect.gen(function* () {
         yield* SessionInbox.promoteExact(db, bus, input.parent_id, input.parent_message_id, Effect.void).pipe(
           Effect.provideService(SessionInbox.Service, inbox),
         )
-      return yield* children.register(input)
+      const link = yield* children.register(input)
+      if (link)
+        HangDiagnostics.diagnostics.mark("task.prepared", {
+          parentID: link.parent_id,
+          childID: link.child_id,
+          promptID: link.prompt_id,
+          messageID: link.parent_message_id,
+          callID: link.parent_call_id,
+        })
+      return link
     }),
     start: Effect.fn("SubagentJob.start")(function* (recovery) {
       if (!recovery.promptID) return yield* start(jobs, execution, recovery)
@@ -117,6 +129,16 @@ const make = Effect.gen(function* () {
           yield* jobs.completeBackground(link.notification_id)
           return
         }
+        // This records the linked job outcome after idle, not a child execution commit.
+        if (terminal.status === "cancelled")
+          HangDiagnostics.diagnostics.mark("task.stop.settled", {
+            parentID: link.parent_id,
+            childID,
+            promptID: link.prompt_id,
+            messageID: link.parent_message_id,
+            callID: link.parent_call_id,
+            state: terminal.status,
+          })
         const outstanding = yield* SessionBackground.outstanding(jobs, store, childID, yield* execution.active)
         yield* SubagentCompletion.deliverLinked(children, execution, sessions, jobs, link, terminal, outstanding)
       }).pipe(

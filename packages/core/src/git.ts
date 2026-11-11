@@ -12,6 +12,7 @@ import { FileDiff } from "@opencode/schema/file-diff"
 import { KeyedMutex } from "./effect/keyed-mutex.js"
 import { VcsPatch } from "./vcs/patch.js"
 import { gitExecutable } from "./util/git-executable.js"
+import { HangDiagnostics } from "./hang-diagnostics.js"
 
 export class Repository extends Schema.Class<Repository>("Git.Repository")({
   worktree: AbsolutePath,
@@ -991,22 +992,43 @@ const layer = Layer.effect(
       paths?: readonly RelativePath[]
       maxTotalPatchBytes?: number
     }) {
-      if (input.paths?.length === 0) return []
-      const groups = input.paths ? pathGroups(input.paths) : [undefined]
-      const diffs: FileDiff.Info[] = []
-      let patchBudget = input.maxTotalPatchBytes ?? VcsPatch.MAX_TOTAL_PATCH_BYTES
-      for (const paths of groups) {
-        const group = yield* diffGroup({ ...input, paths }, patchBudget)
-        diffs.push(...group.diffs)
-        patchBudget = group.truncated ? 0 : patchBudget - group.patchBytes
-      }
-      return diffs
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() =>
+          HangDiagnostics.diagnostics.diffStart({
+            directory: input.repository.worktree,
+            from: input.from,
+            to: input.to,
+            paths: input.paths?.length,
+          }),
+        ),
+        (diagnostic) =>
+          Effect.gen(function* () {
+            if (input.paths?.length === 0) return []
+            const groups = input.paths ? pathGroups(input.paths) : [undefined]
+            const diffs: FileDiff.Info[] = []
+            let patchBudget = input.maxTotalPatchBytes ?? VcsPatch.MAX_TOTAL_PATCH_BYTES
+            for (const paths of groups) {
+              const group = yield* diffGroup({ ...input, paths }, patchBudget, diagnostic)
+              diffs.push(...group.diffs)
+              patchBudget = group.truncated ? 0 : patchBudget - group.patchBytes
+            }
+            return diffs
+          }),
+        (diagnostic, exit) =>
+          Effect.sync(() =>
+            diagnostic?.end(
+              Exit.isSuccess(exit) ? "completed" : Cause.hasInterruptsOnly(exit.cause) ? "aborted" : "failed",
+            ),
+          ),
+      )
     })
 
     const diffGroup = Effect.fnUntraced(function* (
       input: { repository: Repository; from: TreeID; to: TreeID; context?: number; paths?: readonly RelativePath[] },
       patchBudget: number,
+      diagnostic: ReturnType<typeof HangDiagnostics.diagnostics.diffStart>,
     ) {
+      const started = diagnostic ? performance.now() : 0
       const args = ["--no-renames", input.from, input.to, "--", ...(input.paths ?? [])]
       const [names, numbers] = yield* Effect.all(
         [
@@ -1071,16 +1093,20 @@ const layer = Layer.effect(
                 return [object, Number(size)] as const
               }),
       )
-      const skipped = new Set(
-        files
-          .filter((entry) => {
-            const stat = stats.get(entry.file)
-            return (
-              entry.blobs.some((object) => (sizes.get(object) ?? 0) > maximumFullDiffFileBytes) ||
-              (stat?.additions ?? 0) + (stat?.deletions ?? 0) > maximumFullDiffChurn
-            )
-          })
-          .map((entry) => entry.file),
+      const skipped = new Map(
+        files.flatMap((entry) => {
+          const stat = stats.get(entry.file)
+          const large = entry.blobs.some((object) => (sizes.get(object) ?? 0) > maximumFullDiffFileBytes)
+          const churn = (stat?.additions ?? 0) + (stat?.deletions ?? 0) > maximumFullDiffChurn
+          const reasons: ["size" | "churn", ...("size" | "churn")[]] | undefined = large
+            ? churn
+              ? ["size", "churn"]
+              : ["size"]
+            : churn
+              ? ["churn"]
+              : undefined
+          return reasons ? [[entry.file, reasons] as const] : []
+        }),
       )
       // A file on one side can be a directory on the other. Isolate its patch so a
       // recursive literal pathspec cannot pull a skipped descendant back into Git's patch work.
@@ -1125,14 +1151,38 @@ const layer = Layer.effect(
         patchBytes += Buffer.byteLength(patch.text)
         truncated = patch.truncated
       }
+      if (diagnostic) {
+        const durationMs = performance.now() - started
+        diagnostic.batch({
+          files: files.length,
+          inputBytes: files.reduce(
+            (sum, entry) => sum + entry.blobs.reduce((sum, object) => sum + (sizes.get(object) ?? 0), 0),
+            0,
+          ),
+          patchBytes,
+          durationMs,
+          truncated,
+        })
+        files.forEach((entry) =>
+          diagnostic.file({
+            file: entry.file,
+            inputBytes: entry.blobs.reduce((sum, object) => sum + (sizes.get(object) ?? 0), 0),
+            patchBytes: Buffer.byteLength(patches.get(entry.file) ?? ""),
+            durationMs,
+            reasons: skipped.get(entry.file) ?? [],
+          }),
+        )
+      }
       return {
         diffs: files.map((entry) => {
           const stat = stats.get(entry.file)
+          const reasons = skipped.get(entry.file)
           return {
             file: entry.file,
             status: entry.status,
             additions: stat?.additions ?? 0,
             deletions: stat?.deletions ?? 0,
+            ...(reasons ? { experimental: { patchSkipped: reasons } } : {}),
             patch:
               stat?.binary || skipped.has(entry.file)
                 ? ""

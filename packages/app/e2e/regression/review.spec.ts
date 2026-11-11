@@ -1,4 +1,4 @@
-import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
+import type { FileDiffInfo, OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
 import { expect, test, type Locator, type Page } from "@playwright/test"
 import { base64Encode } from "@opencode/util/encode"
 import { SERVER, holdRoute, project, provider, session } from "../utils/app"
@@ -1883,6 +1883,103 @@ test("restores review state and the side-panel tab per session", async ({ page }
   await expect(panel.getByRole("tab", { name: "README.md", exact: true })).toHaveCount(0)
   await expect(review).toHaveAttribute("aria-selected", "true")
   await expectSessionTitle(page, "Alpha review state")
+})
+
+test("safety-skipped turn patches never load details, while unmarked legacy patches still do", async ({ page }) => {
+  const requests: { sessionID: string; context?: number }[] = []
+  const reads: string[] = []
+
+  const skipped: FileDiffInfo[] = [
+    {
+      file: "a-large.txt",
+      status: "modified",
+      additions: 12_001,
+      deletions: 12_000,
+      patch: "",
+      experimental: { patchSkipped: ["size"] },
+    },
+    {
+      file: "b-churn.txt",
+      status: "modified",
+      additions: 10_001,
+      deletions: 10_000,
+      patch: "",
+      experimental: { patchSkipped: ["churn"] },
+    },
+  ]
+
+  const { session: target } = await openSession(page, {
+    name: "ReviewSafetySkipped",
+    vcsDiff: [fileDiff("working.ts")],
+    sessionDiff: (input) => {
+      requests.push(input)
+      const legacy = fileDiff("c-legacy.ts")
+
+      return [...skipped, input.context === 3 ? legacy : { ...legacy, patch: "" }]
+    },
+    fileContent: (path) => {
+      reads.push(path)
+
+      return "must not reconstruct skipped content"
+    },
+  })
+  const panel = page.locator("#review-panel")
+  const file = panel.locator('[data-slot="session-review-v2-file-name"]')
+  const notice = panel.getByText("Patch omitted by the safety limit", { exact: true })
+  const summary = { sessionID: target.id, context: undefined }
+  const waitForDiff = (context: string | null) =>
+    page.waitForResponse((response) => {
+      const url = new URL(response.url())
+
+      return url.pathname === `/api/session/${target.id}/diff` && url.searchParams.get("context") === context
+    })
+
+  const chooseMode = async (current: string, next: string) => {
+    await panel.getByRole("button", { name: current, exact: true }).click()
+    await page.getByRole("option", { name: next, exact: true }).click()
+  }
+
+  await page.getByRole("button", { name: "Toggle review", exact: true }).click()
+  await openReviewLauncher(panel)
+  await chooseMode("Git changes", "Last turn changes")
+  await expect(file).toHaveText("a-large.txt")
+  await expect(notice).toBeVisible()
+  await expect(
+    panel.locator('[data-slot="session-review-v2-file-diff"]').getByText("+12001", { exact: true }),
+  ).toBeVisible()
+  await expect(
+    panel.locator('[data-slot="session-review-v2-file-diff"]').getByText("-12000", { exact: true }),
+  ).toBeVisible()
+  await expect(panel.getByRole("button", { name: "Render anyway", exact: true })).toHaveCount(0)
+  expect(requests).toEqual([summary])
+
+  await panel.getByRole("treeitem", { name: "b-churn.txt", exact: true }).click()
+  await expect(file).toHaveText("b-churn.txt")
+  await expect(notice).toBeVisible()
+  expect(requests).toHaveLength(1)
+
+  // Returning to the turn refreshes its version while the review panel remains mounted.
+  await chooseMode("Last turn changes", "Git changes")
+  await expect(file).toHaveText("working.ts")
+
+  const refreshed = waitForDiff(null)
+
+  await chooseMode("Git changes", "Last turn changes")
+  expect((await refreshed).status()).toBe(200)
+  await expect(file).toHaveText("b-churn.txt")
+  await expect(notice).toBeVisible()
+  expect(requests).toEqual([summary, summary])
+
+  const loaded = waitForDiff("3")
+  await panel.getByRole("treeitem", { name: "c-legacy.ts", exact: true }).click()
+  expect((await loaded).status()).toBe(200)
+  await expect(file).toHaveText("c-legacy.ts")
+  await expect(panel.locator('[data-line][data-line-type="change-addition"]')).toHaveText(
+    "export const value = 'after'",
+  )
+  await expect(notice).toHaveCount(0)
+  expect(requests).toEqual([summary, summary, { sessionID: target.id, context: 3 }])
+  expect(reads).toEqual([])
 })
 
 test("shows and restores last turn changes from the session diff", async ({ page }) => {
