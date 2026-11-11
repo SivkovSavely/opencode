@@ -13,6 +13,126 @@ import {
 } from "../utils/app"
 import { mockServers, type MockServerConfig } from "../utils/mock-server"
 import { expectSessionTitle } from "../utils/waits"
+import { openNativeSession, startTranscriptServer } from "../utils/transcript"
+
+test("F020 native process restart rehydrates the same mounted page without refreshing", async ({ page }, testInfo) => {
+  await using backend = await startTranscriptServer({ modelName: "F020 Before" })
+  const requests: string[] = []
+  page.on("request", (request) => {
+    const url = new URL(request.url())
+    if (url.origin === backend.origin) requests.push(url.pathname)
+  })
+  const view = await openNativeSession(page, backend)
+  await expectSessionTitle(page, "F020 native session")
+  await expect(page.locator('[data-timeline-row="UserMessage"]')).toContainText("F020 original native prompt")
+  await expect(page.locator('[data-action="composer-model"]')).toContainText("F020 Before")
+  const draft = "Keep  this exact\nF020 draft  "
+  await view.editor.fill(draft)
+  await expect(view.editor).toHaveJSProperty("innerText", draft)
+  await page.evaluate(() => {
+    const marker = document.createElement("meta")
+    marker.name = "f020-page-identity"
+    marker.content = "same-document"
+    document.head.append(marker)
+  })
+  const firstPID = backend.pid()
+  const before = requests.length
+  await backend.stop()
+  await expect(page.locator('[data-action="composer-submit"]')).toBeDisabled()
+  await view.editor.press("Enter")
+  await expect(view.editor).toHaveJSProperty("innerText", draft)
+  await expect(page.locator('[data-timeline-row="UserMessage"]')).toHaveCount(1)
+  expect(requests.slice(before)).not.toContain(`/api/session/${view.session.id}/prompt`)
+
+  await backend.restart({
+    modelName: "F020 After",
+    prepare: {
+      sessionID: view.session.id,
+      title: "F020 recovered native session",
+      text: "F020 missed while offline",
+      running: true,
+    },
+  })
+  expect(backend.pid()).not.toBe(firstPID)
+  await expectSessionTitle(page, "F020 recovered native session")
+  await expect(page.locator('[data-timeline-row="UserMessage"]')).toHaveCount(2)
+  await expect(
+    page.locator('[data-timeline-row="UserMessage"]').filter({ hasText: "F020 missed while offline" }),
+  ).toBeVisible()
+  await expect(page.locator('[data-action="composer-model"]')).toContainText("F020 After")
+  await expect(page.locator('[data-action="composer-submit"]')).toBeEnabled()
+  await expect(view.editor).toHaveJSProperty("innerText", draft)
+  const active = await view.api.session.active()
+  expect(Object.hasOwn(active, view.session.id)).toBe(true)
+  await view.editor.fill("")
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible()
+  await page.getByRole("button", { name: "Stop", exact: true }).click()
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0)
+  await view.api.experimental.session.wait({ sessionID: view.session.id })
+  expect(Object.hasOwn(await view.api.session.active(), view.session.id)).toBe(false)
+  await view.editor.fill(draft)
+  await expect(page.locator('meta[name="f020-page-identity"]')).toHaveAttribute("content", "same-document")
+  await expect(page.locator('[data-titlebar-tab-slot][data-active="true"]')).toContainText(
+    "F020 recovered native session",
+  )
+  await page.getByRole("button", { name: "More options", exact: true }).click()
+  await expect(page.getByRole("menuitem", { name: /Manage queue/ })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await page.locator('[data-action="composer-model"]').click()
+  await expect(page.getByRole("dialog").getByText("F020 After", { exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  const recovered = requests.slice(before)
+  expect(recovered).toContain("/api/session/active")
+  expect(recovered).toContain("/api/provider")
+  expect(recovered).toContain("/api/model")
+  expect(recovered).toContain("/api/location")
+  expect(requests.filter((path) => !path.startsWith("/api/"))).toEqual([])
+  await testInfo.attach("native-process-restart", {
+    body: JSON.stringify({ origin: backend.origin, firstPID, secondPID: backend.pid(), active, recovered }),
+    contentType: "application/json",
+  })
+})
+
+test("F020 a failed native reconnect bootstrap keeps content and offers an in-page retry", async ({ page }) => {
+  await using backend = await startTranscriptServer({ modelName: "F020 Before" })
+  const view = await openNativeSession(page, backend)
+  await expectSessionTitle(page, "F020 native session")
+  await expect(page.locator('[data-timeline-row="UserMessage"]')).toContainText("F020 original native prompt")
+  await expect(page.locator('[data-action="composer-model"]')).toContainText("F020 Before")
+  await view.editor.fill("Keep draft through failed bootstrap")
+  await backend.stop()
+  await expect(page.locator('[data-action="composer-submit"]')).toBeDisabled()
+  // The unscoped Location read is owned by the global bootstrap. A scoped read also serves the mounted Location.
+  const locationURL = `${backend.origin}/api/location`
+  const appOrigin = new URL(page.url()).origin
+  let recovering = false
+  await page.route(locationURL, (route) => {
+    if (route.request().method() !== "GET" || recovering) return route.fallback()
+    return route.fulfill({
+      status: 503,
+      headers: { "access-control-allow-origin": appOrigin },
+      json: { _tag: "ServiceUnavailableError", message: "F020 transient bootstrap failure" },
+    })
+  })
+  await backend.restart({ modelName: "F020 After" })
+  const toast = page
+    .locator('[data-testid^="toast-v2-"]')
+    .filter({ hasText: `Failed to reload ${backend.origin}` })
+    .filter({ hasText: "F020 transient bootstrap failure" })
+  await expect(toast).toBeVisible()
+  await expect(page.locator('[data-timeline-row="UserMessage"]')).toContainText("F020 original native prompt")
+  await expect(view.editor).toHaveText("Keep draft through failed bootstrap")
+  const retried = page.waitForResponse(
+    (response) => response.url() === locationURL && response.request().method() === "GET" && response.ok(),
+  )
+  recovering = true
+  await toast.getByRole("button", { name: "Try again", exact: true }).click()
+  await retried
+  await expect(toast).toHaveCount(0)
+  await expect(page.locator('[data-action="composer-model"]')).toContainText("F020 After")
+  await expect(page.locator('[data-action="composer-submit"]')).toBeEnabled()
+  await expect(view.editor).toHaveText("Keep draft through failed bootstrap")
+})
 
 const directoryA = "C:/server-a"
 

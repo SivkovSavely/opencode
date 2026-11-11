@@ -1,5 +1,37 @@
 # Personal V1 to V2 port status
 
+## Current F020 parent integration - 2026-11-11
+
+F020 is **verified for the documented supported native baseline after parent
+integration**. The complete [14P/34A/9D crosswalk](web-reconnect.md) records the
+authorized V2-only retirement, bounded native refresh scheduler, retryable
+bootstrap errors, honest disconnected Send and authenticated JSON API fallback.
+Independent PASS1 found no actionable defects; stop after this clean pass, 1/3
+used. The parent inspected all 15 actual cached paths, including the new crosswalk.
+Only these two acceptance documents changed after runtime validation and review;
+the 13 source/test paths retain their reviewed bytes. No legacy probes were added.
+
+Fresh serial parent validation in private profiles: root `bun run check`, 35/35
+tasks; App `bun run test`, 1094 unit/3233 assertions plus305 browser/2372 assertions;
+CLI native Web UI routing, 3/0/103 assertions; fresh production-built five-keeper
+selection, 152/0 with two actual workers and retries0. Exactly four disclosed
+failed expectations were excluded, not a full156 green or neutrality claim.
+Writer evidence separately retains all three real-native cases repeated ten times,
+30/0, with immutable production assets. The actual same-document backend restart
+recovers active status/timeline/model/menu/composer/navigation; response loss after
+durable admission retries one logical ID and preserves another server's newer draft.
+
+Full keeper107/4, CLI406/9skip/3fail, Server131/1skip/2fail plus cleanup error,
+Client304/1, E2E13 and entry-before/after0/3/null remain NOT GREEN. No expectation
+was weakened and no unproved neutrality or performance claim is asserted.
+Configured UI proxy A-26 is source-only/unavailable in this release, not invented.
+All 13 generated artifacts remain byte-identical to HEAD; no public API/schema,
+database or dependency change. Final parent logs, cached inspection, actual local
+commit metadata and integrity proof are under `/tmp/opencode/f020-work`.
+F019's accepted local commit remains `07683badb322f3c4a0d9f7f8670a2c920fbb4c6a`;
+all earlier histories below remain unchanged. All-feature continuation remains
+active, with F027 retired and missing F037-F039 definitions not invented.
+
 ## Current F019 parent integration - 2026-11-11
 
 F019 is **verified for the documented supported native baseline after parent
@@ -443,7 +475,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F017 | verified       | B15     | Shared directory order, safe migration, revision/ACK/lifecycle guards and bounded sibling discovery verified; review limits below. |
 | F018 | verified | B07 / completion | Complete native9E/20A/6D crosswalk parent-accepted after root35/35, App1087+305, fresh selected browser157/0 and actual staged six-path inspection. Independent PASS1 clean, stop after1/3. Physical IME/mobile limits, three disclosed keeper failures, E2E13 and benchmark0/3/null remain explicit in enter-newline.md. |
 | F019 | verified | B09 / completion | Native selector/loading/recovery/cycling/destination-scope baseline parent-accepted after root35/35, owning44/0, App1087+305 and fresh selected browser60/0. Independent PASS1 clean, stop after1/3. Full8W/16A/6D and explicit synthetic/cache/non-green limits remain in workspace-bar.md. |
-| F020 | planned                | -       | V2-only deployment may retire legacy protocol probes/compatibility per full spec; still validate reconnect, honest admission, draft/generation isolation and bounded bootstrap. |
+| F020 | verified | completion | [14P/34A/9D native crosswalk](web-reconnect.md); V1 negotiation retired; real same-page backend restart, bootstrap retry and durable response-loss admission verified. Parent root35/35, App1094+305, routing3/0 and fresh selected browser152/0; actual cached15 inspected. Independent PASS1 clean, stop after1/3. Four keeper exclusions, broader non-greens and unavailable UI proxy remain explicit. |
 | F021 | verified       | B16 | Offline generated API CLI, authorized workspace dispatch and raw 2xx SDK integration verified; review and platform limits below. |
 | F022 | partial        | B03     | Native pre-patch input-size/churn guard implemented; opt-in diagnostics and explicit UI skip semantics remain unimplemented.          |
 | F023 | partial        | B05     | Linux x64 build/artifact staging implemented; running-ELF upgrade, fullstack and SDK cleanup matrices remain unverified.              |

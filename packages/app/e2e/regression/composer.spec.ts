@@ -13,8 +13,82 @@ import {
 import { mockRemoteServer, mockWorkspace, openDraft, openSession } from "../utils/workspace"
 import { mockPluginsActivating, type MockServerConfig } from "../utils/mock-server"
 import { assistantMessage, userMessage, userText } from "../utils/timeline"
+import { openNativeSession, startTranscriptServer } from "../utils/transcript"
+import { OpenCode, type SessionPromptInput, type SessionPromptOutput } from "@opencode/client/promise"
 
 test.use({ permissions: ["clipboard-read", "clipboard-write"] })
+
+test("F020 native admission survives a lost response without duplicating input or overwriting another server draft", async ({
+  page,
+}, testInfo) => {
+  await using backend = await startTranscriptServer({ modelName: "F020 Original" })
+  await using other = await startTranscriptServer({ modelName: "F020 Other" })
+  const otherAPI = OpenCode.make({
+    baseUrl: other.origin,
+    headers: { authorization: `Basic ${btoa("opencode:synthetic-f002")}` },
+  })
+  const otherSession = await otherAPI.session.create({
+    title: "F020 other server",
+    agent: "build",
+    model: { providerID: "f020", id: "native" },
+    location: { directory: other.directory },
+  })
+  const view = await openNativeSession(page, backend, { backend: other, sessionID: otherSession.id })
+  const admitted = Promise.withResolvers<SessionPromptOutput>()
+  const release = Promise.withResolvers<void>()
+  const retried = Promise.withResolvers<void>()
+  const attempts: SessionPromptInput[] = []
+  await page.route(`${backend.origin}/api/session/${view.session.id}/prompt`, async (route) => {
+    attempts.push(route.request().postDataJSON())
+    const response = await route.fetch({ maxRetries: 0 })
+    expect(response.ok()).toBe(true)
+    if (attempts.length === 1) {
+      const receipt: { data: SessionPromptOutput } = await response.json()
+      admitted.resolve(receipt.data)
+      await release.promise
+      return route.abort("connectionreset")
+    }
+    await route.fulfill({ response })
+    retried.resolve()
+  })
+  const text = "F020 admitted before the response disappeared"
+  await view.editor.fill(text)
+  await page.getByRole("button", { name: "Send", exact: true }).click()
+  const receipt = await admitted.promise
+  const draft = "New server draft  \nnot the old submission"
+  try {
+    expect(receipt).toMatchObject({ sessionID: view.session.id, type: "user", payload: { text } })
+    await view.api.experimental.session.wait({ sessionID: view.session.id })
+    const durable = await view.api.session.message.get({ sessionID: view.session.id, messageID: receipt.id })
+    expect(durable).toMatchObject({ id: receipt.id, type: "user", text })
+    await page.locator(`a[data-titlebar-tab-link][href="${sessionHref(otherSession.id, other.origin)}"]`).click()
+    await expectPath(page, sessionHref(otherSession.id, other.origin))
+    await expect(page.getByRole("heading", { name: "F020 other server", exact: true })).toBeVisible()
+    await expect(page.locator('[data-action="composer-model"]')).toContainText("F020 Other")
+    await view.editor.fill(draft)
+    await expect(view.editor).toHaveJSProperty("innerText", draft)
+  } finally {
+    release.resolve()
+  }
+  await retried.promise
+  await expect(view.editor).toHaveJSProperty("innerText", draft)
+  await expect(page.locator('[data-action="composer-model"]')).toContainText("F020 Other")
+  expect(attempts).toHaveLength(2)
+  expect(attempts.map((attempt) => attempt.id)).toEqual([receipt.id, receipt.id])
+  expect(attempts.map((attempt) => attempt.text)).toEqual([text, text])
+  expect((await otherAPI.message.list({ sessionID: otherSession.id })).data).toEqual([])
+  expect(await view.api.session.inbox.list({ sessionID: view.session.id })).toEqual([])
+  const messages = (await view.api.message.list({ sessionID: view.session.id })).data
+  expect(messages.filter((message) => message.type === "user" && message.text === text)).toHaveLength(1)
+  await page.locator(`a[data-titlebar-tab-link][href="${sessionHref(view.session.id, backend.origin)}"]`).click()
+  await expectPath(page, sessionHref(view.session.id, backend.origin))
+  await expect(page.locator('[data-timeline-row="UserMessage"]').filter({ hasText: text })).toHaveCount(1)
+  await expect(view.editor).toBeEmpty()
+  await testInfo.attach("native-durable-response-loss", {
+    contentType: "application/json",
+    body: JSON.stringify({ originalOrigin: backend.origin, selectedOrigin: other.origin, receipt, attempts }),
+  })
+})
 
 test("the composer shows its caret, never a focus ring, however focus arrives", async ({ page }) => {
   const view = await openSession(page, { name: "ComposerKeyboardFocus" })
@@ -1766,6 +1840,8 @@ test("lists slash commands in their built-in order", async ({ page }) => {
     "/reload",
     "/agent",
     "/btw",
+    "/restart-server",
+    "/shutdown-server",
   ])
 })
 

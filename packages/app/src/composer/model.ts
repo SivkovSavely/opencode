@@ -55,8 +55,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
   const data = useData()
   const server = useServer()
 
-  const available = () =>
-    server.conn.type !== "plugin" || !server.conn.managed || server.ctx.sdk.connection.status() === "connected"
+  const available = () => server.ctx.sdk.connection.status() === "connected"
   const childSelection = () => adapter.controls().model.selection.child?.()
 
   const files = useFile()
