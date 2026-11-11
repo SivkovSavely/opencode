@@ -10,7 +10,8 @@ test("Promise host uses the embedded router", async () => {
   await mkdir(config)
   const opencode = await OpenCode.create({
     events: { persist: true },
-    config: { directory: config, project: false, content: "{}" },
+    config: { directory: config, project: false, claude: false, content: "{}" },
+    models: { fetch: false },
   })
 
   try {
@@ -38,7 +39,10 @@ test("Promise event streams support cancellation", async () => {
   const config = join(directory.path, "config")
   await mkdir(config)
   {
-    await using opencode = await OpenCode.create({ config: { directory: config, project: false, content: "{}" } })
+    await using opencode = await OpenCode.create({
+      config: { directory: config, project: false, claude: false, content: "{}" },
+      models: { fetch: false },
+    })
     const controller = new AbortController()
     const events = opencode.events.subscribe({ signal: controller.signal })[Symbol.asyncIterator]()
     expect(await events.next()).toMatchObject({ value: { type: "server.connected" }, done: false })
@@ -54,7 +58,10 @@ test("closing cancels active Promise event streams", async () => {
   await using directory = await tmpdir("opencode-promise-stream-close-")
   const config = join(directory.path, "config")
   await mkdir(config)
-  const opencode = await OpenCode.create({ config: { directory: config, project: false, content: "{}" } })
+  const opencode = await OpenCode.create({
+    config: { directory: config, project: false, claude: false, content: "{}" },
+    models: { fetch: false },
+  })
   const events = opencode.events.subscribe()[Symbol.asyncIterator]()
   expect(await events.next()).toMatchObject({ value: { type: "server.connected" }, done: false })
   // Closing rejects the read before close resolves, so the handler has to be attached first.
