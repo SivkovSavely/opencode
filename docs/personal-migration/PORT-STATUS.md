@@ -1,6 +1,69 @@
 # Personal V1 to V2 port status
 
-## Current continuation - all remaining features, 2026-11-11
+## Current F018 parent integration - 2026-11-11
+
+F018 is **verified for the documented supported baseline after parent integration**.
+Independent PASS1 inspected all six paths, the complete9E/20A/6D authority and
+native callers, and returned PASS with no actionable findings. Review stops after
+this clean pass,1/3 used; no further F018 review is requested.
+
+Fresh parent checks passed: root35/35 tasks, complete App1087 unit plus305 browser
+tests, and a fresh production-built157-case composer/settings/queue selection with
+two actual workers and retries0. The three disclosed failed keeper expectations
+were explicitly excluded, not repaired or declared neutral. The parent inspected
+all six actual staged contents, including the complete new crosswalk. No runtime
+source or test changed after those checks or the independent review.
+
+Physical IME/mobile limits, E2E13, full keeper157/3, benchmark0/3/null and all older
+NOT GREEN results remain explicit in [enter-newline.md](enter-newline.md). No
+performance, platform, restart, cutover or unrelated-feature certificate follows.
+Final local commit and integrity evidence is recorded under
+`/tmp/opencode/f018-work/PARENT-FINAL-INTEGRATION.md`. The following writer
+checkpoint is historical. The parent continues F019/F020 and all remaining
+available features without a checkpoint stop; F027 remains retired and missing
+F037-F039 definitions are not invented.
+
+## Historical F018 writer checkpoint - 2026-11-11
+
+F018 is **IMPLEMENTED-UNVERIFIED / PENDING parent canonical validation,
+independent reviews0/3 and integration**. The complete
+[9E/20A/6D operating crosswalk](enter-newline.md) records executed native behavior,
+the shared-composer/Top tabs/Side tabs adaptation, source-only hint/localization
+evidence and physical IME/mobile limitations. No supported native contract is
+intentionally deferred; synthetic Chromium composition is not physical
+Japanese/Chinese/Korean IME or virtual-keyboard certification.
+
+The reproduced confirming-Enter bug submitted text or accepted a suggestion when
+`isComposing` was false but `keyCode` remained229. One early shared-editor guard
+now leaves either composition signal to the browser before suggestion handling.
+The existing settings.v3 preference, native modifier delivery, queue receipts,
+shell path, captured selection and execution ownership remain unchanged.
+Three genuine pre-fix failures became3/3 green; final13 cases repeated10 times
+passed130/130, fully parallel with two workers/retries0 and an unchanged5550-file
+production asset manifest. Complete App1087 unit and305 browser tests plus separate
+Bun/official package typechecks pass. The full three-keeper run is **157pass/3fail**:
+two existing model-switch expectations observe native Default, and the old slash
+list omits two lifecycle commands. These are disclosed, not weakened or claimed
+pre-F018-neutral. E2E typechecking retains13 outside-addition diagnostics.
+
+The prescribed entry benchmark ran before production changes and afterward:
+both0/3, all metrics null, with the missing Home trigger and stable-timeline
+predicate failures retained. No timings or performance-neutrality claim follows.
+Root `bun run check`, independent reviews, parent acceptance and any commit remain
+parent-owned. Raw commands, failures, immutable assets, exact manifests and cleanup
+evidence are under `/tmp/opencode/f018-work`; see `IMPLEMENTATION-REPORT.md`.
+
+F016's actual accepted local commit is
+`0edd72c2526dc3c5d46ee41a72cd8b42568d5e94`,
+`feat(app): preserve deep child navigation and selection`, with separate
+`Behavior-Spec: F016` trailer. Its parent postcommit record is
+`/tmp/opencode/f016-work/PARENT-FINAL-INTEGRATION.md`; all3 F016 reviews remain
+exhausted, final corrections tested and parent-accepted but NOT independently
+re-reviewed. No prior review budget is reopened. F027 remains retired, F037-F039
+remain genuinely absent, and F019 is not part of this writer's scope. The parent
+continues the owner's uninterrupted all-remaining-feature task after this handoff.
+
+## Historical F016 parent integration - 2026-11-11
 
 F016/B27 is **verified for the documented supported baseline after parent integration**.
 All three independent reviews are exhausted. FINAL PASS3 corrections are tested and
@@ -313,7 +376,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F015 | verified | B26 | Native discovery, captured preparation and real execution isolation parent-accepted after final owning regressions, fresh canonical/package/browser checks and actual cached review. Reviews3/3 exhausted; final fixes tested, not independently re-reviewed. Full E/N/S limits retained. |
 | F016 | verified | B27 | Deep ancestry/root-owned tabs, exact child-local/history choices, visible unavailable recovery and authoritative Task identity parent-accepted after final owning regressions, fresh root/App/SessionUI/browser90 checks and actual cached31-path inspection. Reviews3/3 exhausted; final fixes tested, not independently re-reviewed/no clean final verdict. Full12S/35A/9D and explicit non-greens in deep-subagent-navigation.md. |
 | F017 | verified       | B15     | Shared directory order, safe migration, revision/ACK/lifecycle guards and bounded sibling discovery verified; review limits below. |
-| F018 | partial        | B07     | Persisted native Enter/newline preference implemented; real IME, interface switching and remaining command matrix unverified.         |
+| F018 | verified | B07 / completion | Complete native9E/20A/6D crosswalk parent-accepted after root35/35, App1087+305, fresh selected browser157/0 and actual staged six-path inspection. Independent PASS1 clean, stop after1/3. Physical IME/mobile limits, three disclosed keeper failures, E2E13 and benchmark0/3/null remain explicit in enter-newline.md. |
 | F019 | partial        | B09     | Native production destination recovery and remembered-kind assertions pass; loading/cache/session-retarget matrix remains open.      |
 | F020 | planned                | -       | V2-only deployment may retire legacy protocol probes/compatibility per full spec; still validate reconnect, honest admission, draft/generation isolation and bounded bootstrap. |
 | F021 | verified       | B16 | Offline generated API CLI, authorized workspace dispatch and raw 2xx SDK integration verified; review and platform limits below. |
@@ -547,6 +610,10 @@ The shell tool previously spawned its process before publishing initial progress
 Review pass 1: PASS, no actionable findings; stop after this clean pass. Static review did not rerun validation. B06 does not prove the entire create-to-Job handoff/start-failure matrix or bounded output drain, and makes no claim about historical hangs or safe recovery/replay of an unfinished shell. No public Schema, Protocol or HttpApi surface changed; generated clients are untouched.
 
 ## B07: persisted native Enter/newline preference
+
+Historical B07 checkpoint, preserved below. The current full F018 continuation is
+[documented separately](enter-newline.md); B07's partial acceptance and review do
+not certify the later completion or consume its separate independent review.
 
 Commit: `246feb0830f2500e6f30a9ad29c850916bc66d91` (`feat(app): restore Enter newline preference`), full body, parsed `Behavior-Spec: F018` trailer, ten intended paths and clean post-commit status verified. Validation passed for the selected assertions below, with separate benchmark/E2E-typecheck failures recorded explicitly. Frozen F018 reference: `75ca2a5cfd7e2e03f05d0540eed51c96c2275bf3`; relevant V1 settings and English copy were inspected through Git objects, not executed.
 

@@ -320,6 +320,9 @@ export function ComposerEditor(props: ComposerEditorProps) {
                 )
               }}
               onKeyDown={(event) => {
+                // Some IMEs clear isComposing before their confirming Enter (keyCode 229).
+                if (event.key === "Enter" && (event.isComposing || event.keyCode === 229)) return
+
                 // Capture the opening footprint before the controller applies its first history preview.
                 const height =
                   state.popover.type === "closed" && event.shiftKey && event.key === "ArrowUp"
@@ -340,7 +343,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
                   return
                 }
 
-                if (event.key === "Enter" && !event.isComposing) {
+                if (event.key === "Enter") {
                   const submit = mod || event.altKey ? !event.shiftKey : event.shiftKey === !!props.enterNewline
 
                   if (!submit) {

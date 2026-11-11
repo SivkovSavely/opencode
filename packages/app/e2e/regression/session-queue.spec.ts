@@ -268,6 +268,96 @@ test("F007 ignores obsolete follow-up preference: Enter steers and Mod+Enter exp
   await expect(view.input).toHaveText("")
 })
 
+for (const enterNewline of [false, true]) {
+  test(`Enter/newline preserves exact queue-command admission and native modifier delivery (${enterNewline})`, async ({
+    page,
+  }) => {
+    const durable = queueFixture(sessionID)
+    const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0][] = []
+    const requests: unknown[] = []
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/experimental/queue")
+        requests.push(request.postDataJSON())
+    })
+
+    const view = await openSession(page, {
+      name: "EnterQueue",
+      sessions: [{ id: sessionID, title: "Enter queue", model: { providerID: "opencode", id: "queue-model" } }],
+      provider: provider({ id: "queue-model", name: "Queue Model" }),
+      sessionStatus: { [sessionID]: { type: "running" } },
+      seed: { settings: { general: { enterNewline } } },
+      queue: durable.handle,
+      onPrompt: (input) => void prompts.push(input),
+    })
+
+    await view.editor.fill("/queue hello")
+    await expect(page.locator('[data-component="composer-suggestions"]')).toBeHidden()
+    await view.editor.press(enterNewline ? "Shift+Enter" : "Enter")
+    await expect.poll(() => durable.submits.length).toBe(1)
+    await expect(view.editor).toBeEmpty()
+    expect(durable.submits[0]?.payload).toMatchObject({ kind: "prompt", text: "hello" })
+    await view.editor.fill("/queue hello")
+    await view.editor.press(enterNewline ? "Enter" : "Shift+Enter")
+    await view.editor.pressSequentially("world")
+    await expect(view.editor).toHaveJSProperty("innerText", "/queue hello\nworld")
+    expect(requests).toHaveLength(1)
+    expect(prompts).toEqual([])
+    await view.editor.press(enterNewline ? "Shift+Enter" : "Enter")
+    await expect.poll(() => durable.submits.length).toBe(2)
+    await expect(view.editor).toBeEmpty()
+    expect(durable.submits[1]).toMatchObject({
+      id: expect.stringMatching(/^web-queue-msg_/),
+      delivery: "queue",
+      payload: {
+        kind: "prompt",
+        text: "hello\nworld",
+        agent: "build",
+        model: { providerID: "opencode", id: "queue-model" },
+      },
+    })
+
+    for (const modifier of [
+      { key: "Control", queued: 2, prompted: 0 },
+      { key: "Alt", queued: 3, prompted: 0 },
+      { key: "Meta", queued: 3, prompted: 1 },
+    ]) {
+      await view.editor.fill(`${modifier.key} draft`)
+      await view.editor.press(`${modifier.key}+Shift+Enter`)
+      await expect.poll(() => view.editor.innerText()).toMatch(new RegExp(`^${modifier.key} draft\\n*$`))
+      expect(requests).toHaveLength(modifier.queued)
+      expect(prompts).toHaveLength(modifier.prompted)
+      await view.editor.fill(`${modifier.key} exact delivery`)
+      const hint = page.locator('[data-action="composer-alternate-delivery"]')
+      await expect(hint).toContainText("Queue")
+      await expect(hint).toContainText("Ctrl")
+      await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled()
+      await view.editor.press(`${modifier.key}+Enter`)
+      await expect(view.editor).toBeEmpty()
+      await expect.poll(() => requests.length + prompts.length).toBe(modifier.queued + modifier.prompted + 1)
+    }
+
+    expect(durable.submits.map((input) => input.payload)).toMatchObject([
+      { kind: "prompt", text: "hello" },
+      { kind: "prompt", text: "hello\nworld" },
+      { kind: "prompt", text: "Control exact delivery" },
+      { kind: "prompt", text: "Meta exact delivery" },
+    ])
+    expect(requests).toEqual(
+      durable.submits.map((input) => ({
+        scope: { sessionID, directory: view.directory, projectID: view.projectID },
+        input,
+      })),
+    )
+    expect(durable.entries.map((entry) => ({ id: entry.id, sessionID: entry.sessionID, text: entry.payload }))).toEqual(
+      durable.submits.map((input) => ({ id: input.id, sessionID, text: input.payload })),
+    )
+    expect(new Set(durable.submits.map((input) => input.id)).size).toBe(4)
+    expect(
+      prompts.map((input) => ({ sessionID: input.sessionID, text: input.body.text, delivery: input.body.delivery })),
+    ).toEqual([{ sessionID, text: "Alt exact delivery", delivery: "steer" }])
+  })
+}
+
 for (const failure of ["malformed", "wrong-session", "rejected"] as const) {
   test(`F007 ${failure} admission retains the draft, retries its identity and does not report success early`, async ({
     page,
