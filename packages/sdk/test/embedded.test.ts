@@ -18,6 +18,7 @@ import { Deferred, Effect, Fiber, Latch, Layer, Option, Schedule, Stream } from 
 import { testEffect } from "../../core/test/lib/effect"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import type { OpenCodeEvent } from "../src/effect"
+import type { CreateOptions, EmbedOptions } from "../src/effect/opencode"
 
 const it = testEffect(Layer.empty)
 type Sdk = typeof import("../src/effect")
@@ -49,6 +50,16 @@ const loaded = <A, E, R>(name: string, read: Effect.Effect<A, E, R>, ready: (val
     Effect.andThen(read),
   )
 
+function createEmbedded<R = never>(fixture: Fixture, options: CreateOptions<R> = {}, embed?: EmbedOptions) {
+  const isolated = {
+    ...options,
+    models: { ...options.models, fetch: false },
+    config: { directory: fixture.directory, project: false, claude: false, ...options.config },
+    fs: { ...options.fs, filewatcher: false },
+  }
+  return embed ? EffectSdk.create(isolated, embed) : fixture.sdk.OpenCode.create(isolated)
+}
+
 for (const selection of ["explicit", "default"] as const) {
   it.live(`generate.text uses configured providers with ${selection} model selection`, () =>
     withEmbedded("opencode-embedded-generate-", (fixture) =>
@@ -56,7 +67,8 @@ for (const selection of ["explicit", "default"] as const) {
         const llm = yield* TestLLM.Test.pipe(
           Effect.provide(TestLLM.testLayer({ fallback: TestLLM.text("ready", "answer") })),
         )
-        const opencode = yield* EffectSdk.create(
+        const opencode = yield* createEmbedded(
+          fixture,
           {
             config: {
               directory: fixture.directory,
@@ -135,7 +147,8 @@ it.live("seeds host plugins from CreateOptions and loads delayed model plugins w
             })
           }).pipe(Effect.orDie),
       })
-      const opencode = yield* EffectSdk.create(
+      const opencode = yield* createEmbedded(
+        fixture,
         {
           config: {
             directory: fixture.directory,
@@ -221,7 +234,7 @@ it.live(
   () =>
     withEmbedded("opencode-embedded-", (fixture) =>
       Effect.gen(function* () {
-        const opencode = yield* fixture.sdk.OpenCode.create({ events: { persist: true } })
+        const opencode = yield* createEmbedded(fixture, { events: { persist: true } })
         const id = sessionID(fixture)
         const model = fixture.sdk.Model.Ref.make({
           id: fixture.sdk.Model.ID.make("embedded"),
@@ -337,7 +350,7 @@ it.live(
 it.live("embedded client exposes plugin-backed web search", () =>
   withEmbedded("opencode-embedded-websearch-", (fixture) =>
     Effect.gen(function* () {
-      const opencode = yield* fixture.sdk.OpenCode.create()
+      const opencode = yield* createEmbedded(fixture)
       const providerID = fixture.sdk.WebSearch.ID.make("embedded-websearch")
       yield* opencode.plugin({
         id: `embedded-websearch-${crypto.randomUUID()}`,
@@ -376,7 +389,7 @@ it.live(
   () =>
     withEmbedded("opencode-embedded-events-", (fixture) =>
       Effect.gen(function* () {
-        const opencode = yield* fixture.sdk.OpenCode.create()
+        const opencode = yield* createEmbedded(fixture)
         const id = sessionID(fixture)
         const connected = yield* Latch.make(false)
         const prompted = yield* Deferred.make<Extract<OpenCodeEvent, { type: "session.inbox.delivered" }>>()
@@ -410,8 +423,8 @@ it.live(
   () =>
     withEmbedded("opencode-embedded-hosts-", (fixture) =>
       Effect.gen(function* () {
-        const first = yield* fixture.sdk.OpenCode.create()
-        const second = yield* fixture.sdk.OpenCode.create()
+        const first = yield* createEmbedded(fixture)
+        const second = yield* createEmbedded(fixture)
         const id = sessionID(fixture)
         const firstReady = yield* Latch.make(false)
         const secondReady = yield* Latch.make(false)
@@ -446,7 +459,11 @@ it.live("embedded client is available as a Layer service", () =>
       const opencode = yield* fixture.sdk.OpenCode.Service
       const created = yield* opencode.sessions.create({ id, location: location(fixture) })
       expect(created.id).toBe(id)
-    }).pipe(Effect.provide(fixture.sdk.OpenCode.layer()))
+    }).pipe(
+      Effect.provide(
+        fixture.sdk.OpenCode.layer({ models: { fetch: false }, config: { project: false, claude: false } }),
+      ),
+    )
   }),
 )
 
@@ -469,7 +486,7 @@ it.live("configures workspace providers through the SDK facade", () =>
           return Effect.void
         },
       })
-      const opencode = yield* fixture.sdk.OpenCode.create({ workspaceProviders: { fake: driver } })
+      const opencode = yield* createEmbedded(fixture, { workspaceProviders: { fake: driver } })
       const requestedID = fixture.sdk.Workspace.ID.create()
       const workspaceID = yield* opencode.workspace.create({ id: requestedID, provider: "fake" })
 
@@ -541,7 +558,8 @@ const workspaceModelScenario = (fixture: Fixture, policy: "eager" | "lazy") =>
     })
     const configDirectory = path.join(fixture.directory, "config")
     yield* Effect.promise(() => fs.mkdir(configDirectory))
-    const opencode = yield* EffectSdk.create(
+    const opencode = yield* createEmbedded(
+      fixture,
       {
         config: { directory: configDirectory, project: false, content: "{}" },
         workspaceProviders: { fake: driver },
@@ -643,7 +661,8 @@ it.live(
         })
         const configDirectory = path.join(fixture.directory, "config")
         yield* Effect.promise(() => fs.mkdir(configDirectory))
-        const opencode = yield* EffectSdk.create(
+        const opencode = yield* createEmbedded(
+          fixture,
           {
             config: { directory: configDirectory, project: false, content: "{}" },
             workspaceProviders: { fake: driver },
@@ -687,7 +706,7 @@ it.live(
 it.live("preserves unknown workspace provider errors", () =>
   withEmbedded("opencode-embedded-workspace-provider-", (fixture) =>
     Effect.gen(function* () {
-      const opencode = yield* fixture.sdk.OpenCode.create()
+      const opencode = yield* createEmbedded(fixture)
       const error = yield* opencode.workspace.create({ provider: "missing" }).pipe(Effect.flip)
       expect(error).toEqual(new WorkspaceDriver.ProviderNotFound({ provider: "missing" }))
     }),

@@ -23,6 +23,7 @@ test.each([
 
   expect(result.exitCode).toBe(0)
   const config = JSON.parse(result.stdout.toString())
+  expect(config.testIgnore).toContain("fullstack/**")
   expect(config.use.baseURL).toBe("http://127.0.0.1:4321")
   expect(config.webServer.url).toBe(config.use.baseURL)
   expect(config.webServer.command).toBe(

@@ -30,8 +30,8 @@ const touchScroll = /mobile-timeline-scroll\.spec\.ts/
 
 export default defineConfig({
   testDir: "./e2e",
-  // Each has its own config and script: test:service-worker and test:stability.
-  testIgnore: ["service-worker/**", "stability/**"],
+  // Each has its own config and script.
+  testIgnore: ["fullstack/**", "service-worker/**", "stability/**"],
   outputDir: "./e2e/test-results",
   timeout: 60_000,
   expect: {

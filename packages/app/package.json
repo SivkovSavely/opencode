@@ -27,6 +27,8 @@
     "test:e2e": "playwright test",
     "test:e2e:built": "PLAYWRIGHT_BUILD=1 playwright test",
     "test:e2e:local": "playwright test",
+    "test:e2e:worktree": "bash e2e/fullstack/run.sh",
+    "test:e2e:worktree:recover": "bun ../script/src/isolated-run.ts recover",
     "test:components": "playwright test --config playwright.components.config.ts",
     "test:components:ui": "playwright test --config playwright.components.config.ts --ui",
     "test:e2e:ui": "playwright test --ui",
