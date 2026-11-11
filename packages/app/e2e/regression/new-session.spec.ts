@@ -17,6 +17,7 @@ import { mockOpenCodeServer } from "../utils/mock-server"
 import { queueFixture } from "../utils/queue"
 import {
   mockRemoteServer,
+  mockWorkspace,
   newSessionBaseBranch,
   newSessionLocation,
   newSessionWorktree,
@@ -49,7 +50,10 @@ const submit = (page: Page) => page.locator('[data-action="composer-submit"]')
 const locationPath = (page: Page) => page.locator('[data-slot="new-session-location-path"]')
 
 const checkoutOption = (page: Page, directory: string) =>
-  page.getByRole("dialog").getByRole("option").filter({ has: page.getByText(directory, { exact: true }) })
+  page
+    .getByRole("dialog")
+    .getByRole("option")
+    .filter({ has: page.getByText(directory, { exact: true }) })
 
 const draftTab = (page: Page, draftID: string) => page.locator(`[data-titlebar-tab-link][href="${draftHref(draftID)}"]`)
 
@@ -678,6 +682,49 @@ test("F015 a pending metadata context keeps the selected checkout through submis
   }
 })
 
+test("a saved worktree remains the submission destination during the first inventory", async ({ page }) => {
+  const root = "C:/OpenCode/InitialInventory"
+  const linked = `${root}/.worktrees/saved`
+  const draft = "draft_initial_inventory"
+  const worktrees = [{ directory: root }, { directory: linked }]
+  const locations: unknown[] = []
+
+  await mockWorkspace(page, {
+    name: "InitialInventory",
+    sessions: [],
+    worktrees: () => worktrees,
+    seed: {
+      storage: {
+        "opencode.window.browser.dat:tabs": [
+          { type: "draft", draftID: draft, server: SERVER, directory: root, worktree: linked },
+        ],
+      },
+    },
+    onSessionCreate: (body) => {
+      locations.push(body.location)
+    },
+  })
+
+  const inventory = await holdRoute(page, `${SERVER}/api/worktree?projectID=proj_initialinventory`, { method: "GET" })
+
+  try {
+    await page.goto(draftHref(draft))
+    const request = await inventory.arrived
+    await expect(editor(page)).toBeEditable()
+    await expect(locationPath(page)).toHaveText(linked)
+    await editor(page).fill("Use the saved worktree")
+    await submit(page).click()
+    await expect.poll(() => locations).toEqual([{ directory: linked }])
+    inventory.release()
+    const returned = await request.response()
+    expect(returned?.ok()).toBe(true)
+    expect(await returned?.json()).toEqual(worktrees)
+    expect(locations).toEqual([{ directory: linked }])
+  } finally {
+    inventory.release()
+  }
+})
+
 test("F015 a late drilled-project inventory cannot replace the current rendered picker", async ({ page }) => {
   const root = "C:/OpenCode/PickerContext"
   const other = "C:/OpenCode/PickerOther"
@@ -685,7 +732,10 @@ test("F015 a late drilled-project inventory cannot replace the current rendered 
     project({ id: "proj_picker_context", directory: root }),
     project({ id: "proj_picker_other", directory: other }),
   ]
-  await openDraft(page, {
+
+  const locations: unknown[] = []
+
+  const view = await openDraft(page, {
     name: "PickerContext",
     project: projects[0],
     projects: () => projects,
@@ -694,6 +744,9 @@ test("F015 a late drilled-project inventory cannot replace the current rendered 
         ? [{ directory: other }, { directory: `${other}/.worktrees/other-only` }]
         : [{ directory: root }],
     seed: { usedProjects: { local: projects.map((item) => item.id) } },
+    onSessionCreate: (body) => {
+      locations.push(body.location)
+    },
   })
   const late = await holdRoute(page, /\/api\/worktree\?projectID=proj_picker_other/, { method: "GET" })
   const dialog = page.getByRole("dialog")
@@ -720,6 +773,9 @@ test("F015 a late drilled-project inventory cannot replace the current rendered 
     await expect(checkoutOption(page, `${other}/.worktrees/other-only`)).toHaveCount(0)
     await main.click()
     await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(root)
+    await view.editor.fill("Use the current project")
+    await submit(page).click()
+    await expect.poll(() => locations).toEqual([{ directory: root }])
   } finally {
     late.release()
   }
@@ -824,7 +880,10 @@ for (const cancel of [false, true])
         draftID: firstDraft,
         worktrees: () => [{ directory: root }, { directory: linked }],
         seed: {
-          tabs: [{ draft: firstDraft, directory: root }, { draft: secondDraft, directory: root }],
+          tabs: [
+            { draft: firstDraft, directory: root },
+            { draft: secondDraft, directory: root },
+          ],
           settings: { workspaces: { defaultDestination: "local" } },
         },
         onSessionCreate: (body) => {
@@ -951,9 +1010,7 @@ for (const [mode, variant] of [
     // the deferred queue still exposes the draft controls before promotion.
     const admission = await holdRoute(
       page,
-      mode === "queue"
-        ? /\/api\/experimental\/queue(?:\?|$)/
-        : new RegExp(`/api/session/[^/]+/${mode}(?:\\?|$)`),
+      mode === "queue" ? /\/api\/experimental\/queue(?:\?|$)/ : new RegExp(`/api/session/[^/]+/${mode}(?:\\?|$)`),
       { method: "POST" },
     )
     try {
@@ -1114,7 +1171,10 @@ for (const mode of ["prompt", "command", "shell"] as const) {
       name: "StaleOrdinary",
       draftID: "draft_stale_origin",
       seed: {
-        tabs: [{ draft: "draft_stale_origin", directory: localRoot }, { draft: otherDraft, directory: localRoot }],
+        tabs: [
+          { draft: "draft_stale_origin", directory: localRoot },
+          { draft: otherDraft, directory: localRoot },
+        ],
         settings: { workspaces: { defaultDestination: "local" } },
       },
       commands: [
@@ -1194,6 +1254,7 @@ test("the workspace selector recovers after inventory removal and submits to Loc
 
   const view = await openDraft(page, {
     name: "InventoryRecovery",
+    project: { sandboxes: [removed], worktrees: [{ directory: root }, { directory: removed, strategy: "git" }] },
     worktrees: () => inventory,
     vcs: (directory) => ({
       current: directory === root ? "main" : `branch-${directory.split("/").at(-1)}`,
@@ -1210,22 +1271,37 @@ test("the workspace selector recovers after inventory removal and submits to Loc
 
   const screen = page.locator('[data-component="new-session"]')
   const path = screen.locator('[data-slot="new-session-location-path"]')
+  const inventoryURL = `${SERVER}/api/worktree?projectID=${view.projectID}`
 
   await newSessionWorktree(page).click()
-  await page.getByRole("option", { name: /^removed / }).click()
+  await checkoutOption(page, removed).click()
   await expect(path).toHaveText(removed)
   await expect(screen.getByText("branch-removed", { exact: true })).toBeVisible()
 
+  const cached = page.waitForResponse(
+    (response) => response.url() === inventoryURL && response.request().method() === "GET",
+  )
+
+  await view.push([
+    { id: "evt_inventory_cached", created: T0, type: "worktree.updated", data: { projectID: view.projectID } },
+  ])
+  const cachedResponse = await cached
+  expect(cachedResponse.ok()).toBe(true)
+  expect(await cachedResponse.json()).toEqual(inventory)
   inventory.splice(1, 1, { directory: added, strategy: "git" })
-  const refresh = await holdRoute(page, /\/api\/worktree\?/, { method: "GET" })
+  const refresh = await holdRoute(page, inventoryURL, { method: "GET" })
 
   try {
     await view.push([
       { id: "evt_inventory_recovery", created: T0 + 1, type: "worktree.updated", data: { projectID: view.projectID } },
     ])
-    await refresh.arrived
+    const request = await refresh.arrived
     await expect(path).toHaveText(removed)
     await expect(view.editor).toBeEditable()
+    refresh.release()
+    const returned = await request.response()
+    expect(returned?.ok()).toBe(true)
+    expect(await returned?.json()).toEqual(inventory)
   } finally {
     refresh.release()
   }
@@ -1234,19 +1310,137 @@ test("the workspace selector recovers after inventory removal and submits to Loc
   await expect(path).toHaveText(root)
   await expect(screen.getByText("main", { exact: true })).toBeVisible()
 
+  const modifier = await page.evaluate(() => (/Mac/i.test(navigator.platform) ? "Meta" : "Control"))
+  const cycle = `${modifier}+Alt+KeyL`
+
+  await view.editor.press(cycle)
+  await expect(newSessionBaseBranch(page)).toHaveText("from main")
+  await expect(path).toHaveCount(0)
+  await view.editor.press(cycle)
+  await expect(newSessionWorktree(page)).toHaveText("main")
+  await expect(path).toHaveText(root)
+
   await newSessionWorktree(page).click()
-  await expect(page.getByRole("option", { name: /^removed / })).toHaveCount(0)
-  await page.getByRole("option", { name: /^added / }).click()
+  await expect(checkoutOption(page, removed)).toHaveCount(0)
+  await checkoutOption(page, added).click()
   await expect(path).toHaveText(added)
   await expect(screen.getByText("branch-added", { exact: true })).toBeVisible()
   await newSessionWorktree(page).click()
-  await page.getByRole("option", { name: /InventoryRecovery main C:/ }).click()
+  await checkoutOption(page, root).click()
   await expect(newSessionWorktree(page)).toHaveText("main")
   await expect(view.editor).toBeEditable()
   await view.editor.fill("Use Local after inventory recovery")
   await submit(page).click()
   await expect.poll(() => locations).toEqual([{ directory: root }])
   await expect.poll(() => prompts).toEqual(["Use Local after inventory recovery"])
+})
+
+test("a created session retains its worktree when a later draft selects another", async ({ page }) => {
+  const root = "C:/OpenCode/SessionDestination"
+  const first = `${root}/.worktrees/first`
+  const second = `${root}/.worktrees/second`
+  const prompts: { sessionID: string; text: unknown }[] = []
+
+  const view = await openDraft(page, {
+    name: "SessionDestination",
+    worktrees: () => [{ directory: root }, { directory: first }, { directory: second }],
+    onPrompt: (input) => {
+      prompts.push({ sessionID: input.sessionID, text: input.body.text })
+    },
+  })
+
+  await newSessionWorktree(page).click()
+  await checkoutOption(page, first).click()
+  const firstID = await submitAtCheckout(page, SERVER, first, "Start in first")
+  await page.getByLabel("New session", { exact: true }).click()
+  await expect(view.editor).toBeEditable()
+  await newSessionWorktree(page).click()
+  await checkoutOption(page, second).click()
+  const secondID = await submitAtCheckout(page, SERVER, second, "Start in second")
+  expect(secondID).not.toBe(firstID)
+
+  await tabLink(page, firstID).click()
+  await expectPath(page, sessionHref(firstID))
+  await expect(view.editor).toBeEditable()
+  await view.editor.fill("Continue in first")
+
+  const continued = page.waitForResponse(
+    (response) =>
+      response.url() === `${SERVER}/api/session/${firstID}/prompt` && response.request().method() === "POST",
+  )
+
+  await submit(page).click()
+
+  const response = await continued
+  expect(response.ok()).toBe(true)
+  expect(response.request().postDataJSON().text).toBe("Continue in first")
+  expect(prompts).toEqual([
+    { sessionID: firstID, text: "Start in first" },
+    { sessionID: secondID, text: "Start in second" },
+    { sessionID: firstID, text: "Continue in first" },
+  ])
+  expect(view.sessions.find((session) => session.id === firstID)).toMatchObject({ location: { directory: first } })
+  expect(view.sessions.find((session) => session.id === secondID)).toMatchObject({ location: { directory: second } })
+})
+
+test("a late branch response cannot retarget the newly selected Local destination", async ({ page }) => {
+  const root = "C:/OpenCode/LateBranch"
+  const linked = `${root}/.worktrees/old`
+  const locations: unknown[] = []
+
+  const view = await openDraft(page, {
+    name: "LateBranch",
+    worktrees: () => [{ directory: root }, { directory: linked }],
+    vcs: (directory) => ({ current: directory === linked ? "old-branch" : "local-branch", default: "main" }),
+    onSessionCreate: (body) => {
+      locations.push(body.location)
+    },
+  })
+
+  const query = new URLSearchParams({ "location[directory]": linked })
+  const late = await holdRoute(page, `${SERVER}/api/vcs?${query}`, { method: "GET" })
+
+  try {
+    await expect(newSessionWorktree(page)).toHaveText("local-branch")
+    await newSessionWorktree(page).click()
+    await checkoutOption(page, linked).click()
+    const request = await late.arrived
+    await expect(locationPath(page)).toHaveText(linked)
+    await newSessionWorktree(page).click()
+    await checkoutOption(page, root).click()
+    await expect(locationPath(page)).toHaveText(root)
+    late.release()
+    const returned = await request.response()
+    expect(returned?.ok()).toBe(true)
+    expect((await returned?.json()).data.branch).toEqual({ current: "old-branch", default: "main" })
+    await expect(locationPath(page)).toHaveText(root)
+    await expect(newSessionWorktree(page)).toHaveText("local-branch")
+    await view.editor.fill("Use local after the old branch")
+    await submit(page).click()
+    await expect.poll(() => locations).toEqual([{ directory: root }])
+  } finally {
+    late.release()
+  }
+})
+
+test("a detached Git checkout keeps the worktree selector usable", async ({ page }) => {
+  const root = "C:/OpenCode/DetachedWorkspace"
+  const existing = `${root}/.worktrees/existing`
+
+  const view = await openDraft(page, {
+    name: "DetachedWorkspace",
+    vcs: (directory) => ({ current: directory === existing ? "existing-branch" : "", default: "main" }),
+    worktrees: () => [{ directory: root }, { directory: existing }],
+  })
+
+  await expect(newSessionWorktree(page)).toHaveText("No branch")
+  await page.setViewportSize({ width: 390, height: 844 })
+  await newSessionWorktree(page).click()
+  await checkoutOption(page, existing).click()
+  await expect(newSessionWorktree(page)).toHaveText("existing-branch")
+  await expect(view.editor).toBeEditable()
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await expect(locationPath(page)).toHaveText(existing)
 })
 
 test("the workspace selector remembers destination kind across new drafts and reload", async ({ page }) => {
@@ -1935,9 +2129,10 @@ test("F015 pending preparation stays on its original server after the draft swit
   const admitted = await response.json()
   const sessionID = admitted.data.sessionID
   expect(sessionID).toMatch(/^ses_/)
-  expect(response.request().postDataJSON()).toMatchObject({
-    scope: { sessionID, projectID, directory: workspace },
-    input: { payload: { kind: "prompt", text: "Captured on the first server" } },
+  const body = response.request().postDataJSON()
+  expect(body.scope).toEqual({ sessionID, projectID, directory: workspace })
+  expect(body.input).toMatchObject({
+    payload: { kind: "prompt", text: "Captured on the first server" },
   })
   expect(admissions).toEqual([requested])
   expect(mock.creates).toMatchObject([{ id: sessionID, location: { directory: workspace } }])
@@ -1946,15 +2141,104 @@ test("F015 pending preparation stays on its original server after the draft swit
   await expectPath(page, draftHref(draftID))
   await expect(locationPath(page)).toHaveText(remoteRoot)
   await expect(editor(page)).toHaveText("Keep the second-server draft")
+  const remoteID = await submitAtCheckout(page, remote, remoteRoot, "Keep the second-server draft")
+  expect(remoteID).not.toBe(sessionID)
+  expect(foreign).toEqual([
+    expect.objectContaining({ id: remoteID, location: { directory: remoteRoot } }),
+    { sessionID: remoteID, body: expect.objectContaining({ text: "Keep the second-server draft" }) },
+  ])
+  expect(admissions).toEqual([requested])
+  expect(mock.calls).toEqual(["worktree", "session", "session", "prompt"])
+})
+
+test("a late inventory from the old server cannot retarget the new server draft", async ({ page }) => {
+  const remote = "http://f019-other.test:4096"
+  const remoteRoot = "/remote/f019-other"
+  await mockRemoteServer(page, {
+    server: remote,
+    name: "f019-other",
+    directory: remoteRoot,
+    project: project({ id: "proj_f019_other", directory: remoteRoot, name: "OtherProject" }),
+    provider: provider(),
+  })
+  const localRoot = "C:/OpenCode/OldServerInventory"
+  const localWorktrees = [{ directory: localRoot }, { directory: `${localRoot}/.worktrees/local-only` }]
+  const localCreates: unknown[] = []
+  const view = await openDraft(page, {
+    name: "OldServerInventory",
+    worktrees: () => localWorktrees,
+    onSessionCreate: (body) => {
+      localCreates.push(body.location)
+    },
+  })
+  const late = await holdRoute(page, `${SERVER}/api/worktree?projectID=${view.projectID}`, { method: "GET" })
+
+  try {
+    await view.push([
+      { id: "evt_old_server_inventory", created: T0, type: "worktree.updated", data: { projectID: view.projectID } },
+    ])
+    const request = await late.arrived
+    await selectRemoteCheckout(page, remoteRoot)
+    late.release()
+    const returned = await request.response()
+    expect(returned?.ok()).toBe(true)
+    expect(await returned?.json()).toEqual(localWorktrees)
+    await submitAtCheckout(page, remote, remoteRoot, "Use the second server")
+    expect(localCreates).toEqual([])
+  } finally {
+    late.release()
+  }
 })
 
 async function selectRemoteCheckout(page: Page, directory: string) {
   await newSessionLocation(page).click()
-  await page.getByRole("dialog").getByRole("option", { name: /^Other projects/ }).click()
+  await page
+    .getByRole("dialog")
+    .getByRole("option", { name: /^Other projects/ })
+    .click()
   await checkoutOption(page, directory).getByRole("button", { name: "Worktrees", exact: true }).click()
   await checkoutOption(page, directory).click()
   await expect(locationPath(page)).toHaveText(directory)
   await expect(editor(page)).toBeEditable()
+}
+
+async function submitAtCheckout(page: Page, server: string, directory: string, text: string) {
+  await expect(locationPath(page)).toHaveText(directory)
+  await editor(page).fill(text)
+
+  const created = page.waitForResponse(
+    (response) => response.url() === `${server}/api/session` && response.request().method() === "POST",
+  )
+
+  const prompted = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      /^\/api\/session\/[^/]+\/prompt$/.test(new URL(response.url()).pathname),
+  )
+
+  await submit(page).click()
+
+  const creation = await created
+  expect(creation.ok()).toBe(true)
+  const body = creation.request().postDataJSON()
+  const sessionID: string = body.id
+
+  expect(sessionID).toMatch(/^ses_/)
+  expect(body.location).toEqual({ directory })
+  const record = (await creation.json()).data
+  expect(record.id).toBe(sessionID)
+  expect(record.location).toEqual({ directory })
+
+  const admission = await prompted
+  expect(admission.url()).toBe(`${server}/api/session/${sessionID}/prompt`)
+  expect(admission.ok()).toBe(true)
+  expect(admission.request().postDataJSON().text).toBe(text)
+  const receipt = (await admission.json()).data
+  expect(receipt.sessionID).toBe(sessionID)
+  expect(receipt.payload.text).toBe(text)
+  await expectPath(page, sessionHref(sessionID, server))
+
+  return sessionID
 }
 
 test("retains the draft and reuses the created workspace after session creation fails", async ({ page }) => {

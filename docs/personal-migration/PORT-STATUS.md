@@ -1,5 +1,70 @@
 # Personal V1 to V2 port status
 
+## Current F019 parent integration - 2026-11-11
+
+F019 is **verified for the documented supported native baseline after parent
+integration**. Independent PASS1 inspected all three paths, the full8W/16A/6D
+authority/crosswalk and native callers, returning PASS with no actionable findings.
+Review stops after this clean pass,1/3 used. No production source or public API
+change was needed; only acceptance documentation changed after review.
+
+Fresh parent validation passed root35/35 tasks, owning44/0, complete App1087 unit
+plus305 browser tests, and a fresh production-built60-case new-session selection
+with two actual workers and retries0. Exactly one existing F015 prompt/default
+expectation was excluded, not weakened or declared neutral; this is not a full61
+green claim. The initial incorrectly forwarded Solid/browser test command failed
+and remains recorded separately from the corrected passing commands.
+
+The [8W/16A/6D operating crosswalk](workspace-bar.md) retains combined cache
+evidence, synthetic session/remote scope and platform limits. E2E13, the earlier
+keeper56/1, all older NOT GREEN results and entry0/3/null metrics remain explicit.
+Actual cached inspection, local commit and final integrity evidence is recorded
+under `/tmp/opencode/f019-work/PARENT-FINAL-INTEGRATION.md`. Work continues to
+F020 and every remaining available feature without a checkpoint stop. F027 stays
+retired; missing F037-F039 definitions are not invented.
+
+## Historical F019 writer handoff - 2026-11-11
+
+F019 is **IMPLEMENTED-UNVERIFIED / pending parent canonical validation and
+independent reviews 0/3** for the documented native adaptation. No production
+source or public API changed. The [8W/16A/6D crosswalk](workspace-bar.md)
+distinguishes executed synthetic browser evidence from source-only boundaries,
+including the absence of a direct internal cache snapshot and a forced stale
+branch response across a server remount. Eight risk cases passed
+40/40 on a single immutable 5550-file production asset manifest, two workers and
+retries 0. The earlier full keeper remains 56 pass / 1 fail, with the F015
+prompt/default expectation not weakened and no neutral-baseline claim. All prior
+NOT GREEN results, including null entry benchmarks, remain explicit. Parent owns
+root checks, reviews, actual staging/inspection and local integration. No Windows,
+device, real-provider, performance, restart, distributed or cutover certification
+follows. Exact commands and artifacts are under `/tmp/opencode/f019-work`.
+
+## Historical F019 partial checkpoint - 2026-11-11
+
+F019 is **NOT COMPLETE**. The active checkout's native selector was not rewritten.
+The production-built new-session keeper now exercises submission with the first
+worktree inventory held and recovery/cycling with the removed worktree in the
+fixture's cached metadata. These two cases passed five repetitions each in one
+build, with two workers and no retries. The full keeper was 56 pass, 1 fail:
+F015 promotion with prompt/default received an explicit `variant: "default"`;
+no pre-change neutrality is claimed. Full App tests passed 1087 unit and 305
+browser tests; both App package typechecks passed. E2E typechecking retains 13
+diagnostics outside the changed keeper. Build warnings remain in the raw logs.
+
+Still needed: prove the selected path is actually present in both cached project
+collections at removal, delayed old inventory/branch across project and server
+transitions, a created session's persisted location after a later draft changes,
+detached/narrow/remote scope where not already demonstrated, and the full
+8W/16A/6D evidence crosswalk. All 13 generated outputs match HEAD. Required final
+manifest, focused lint, independent reviews and parent validation are not complete. No
+production, platform or performance certification follows. Raw evidence is under
+`/tmp/opencode/f019-work`; existing NOT GREEN results below remain unchanged.
+
+F018's accepted local commit is `3316e8ce2ea67216d0ef8dcbe4f41888f29f6472`,
+`fix(app): preserve composition Enter and newline controls`. Its review budget
+remains closed. The release target is upstream v2.2.5
+`9bbb8ce18c80f099e0e448775f59d965ead40a21`; F027 remains retired.
+
 ## Current F018 parent integration - 2026-11-11
 
 F018 is **verified for the documented supported baseline after parent integration**.
@@ -377,7 +442,7 @@ Current V1 behavior is authoritative unless a specification identifies an intent
 | F016 | verified | B27 | Deep ancestry/root-owned tabs, exact child-local/history choices, visible unavailable recovery and authoritative Task identity parent-accepted after final owning regressions, fresh root/App/SessionUI/browser90 checks and actual cached31-path inspection. Reviews3/3 exhausted; final fixes tested, not independently re-reviewed/no clean final verdict. Full12S/35A/9D and explicit non-greens in deep-subagent-navigation.md. |
 | F017 | verified       | B15     | Shared directory order, safe migration, revision/ACK/lifecycle guards and bounded sibling discovery verified; review limits below. |
 | F018 | verified | B07 / completion | Complete native9E/20A/6D crosswalk parent-accepted after root35/35, App1087+305, fresh selected browser157/0 and actual staged six-path inspection. Independent PASS1 clean, stop after1/3. Physical IME/mobile limits, three disclosed keeper failures, E2E13 and benchmark0/3/null remain explicit in enter-newline.md. |
-| F019 | partial        | B09     | Native production destination recovery and remembered-kind assertions pass; loading/cache/session-retarget matrix remains open.      |
+| F019 | verified | B09 / completion | Native selector/loading/recovery/cycling/destination-scope baseline parent-accepted after root35/35, owning44/0, App1087+305 and fresh selected browser60/0. Independent PASS1 clean, stop after1/3. Full8W/16A/6D and explicit synthetic/cache/non-green limits remain in workspace-bar.md. |
 | F020 | planned                | -       | V2-only deployment may retire legacy protocol probes/compatibility per full spec; still validate reconnect, honest admission, draft/generation isolation and bounded bootstrap. |
 | F021 | verified       | B16 | Offline generated API CLI, authorized workspace dispatch and raw 2xx SDK integration verified; review and platform limits below. |
 | F022 | partial        | B03     | Native pre-patch input-size/churn guard implemented; opt-in diagnostics and explicit UI skip semantics remain unimplemented.          |
