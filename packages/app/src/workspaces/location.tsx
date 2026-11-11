@@ -3,6 +3,11 @@ import { isLocationNotFoundError, type LocationGetOutput, type LocationRef } fro
 import { type Accessor, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
 import { type LocationContext, useServerSDK } from "@/runtime/server/client"
 import { useData, useServer } from "@/runtime/server/current"
+import { useLanguage } from "@/runtime/i18n/language"
+import { formatServerError } from "@/runtime/server/errors"
+import { showToast } from "@/shell/notifications/toast"
+import { toaster } from "@opencode/ui/toast"
+import { getFilename } from "@opencode/util/path"
 import {
   createLocationSyncState,
   missingLocation,
@@ -25,6 +30,7 @@ const context = createSimpleContext({
     const serverSDK = useServerSDK()
     const server = useServer()
     const data = useData()
+    const language = useLanguage()
 
     const ref = createMemo(
       () => ({
@@ -40,6 +46,7 @@ const context = createSimpleContext({
     const [syncState, setSyncState] = createSignal(createLocationSyncState(untrack(ref)))
     // The retry delay or the running attempt's timeout; the machine decides when each ends.
     let timer: ReturnType<typeof setTimeout> | undefined
+    let request: AbortController | undefined
 
     function dispatch(event: LocationSyncEvent) {
       const next = transitionLocationSync(untrack(syncState), event)
@@ -49,6 +56,8 @@ const context = createSimpleContext({
 
     function perform(effect: LocationSyncEffect) {
       clearTimeout(timer)
+      request?.abort()
+      request = undefined
 
       if (effect.type === "timer.clear") return
 
@@ -58,22 +67,22 @@ const context = createSimpleContext({
         return
       }
 
-      timer = setTimeout(() => dispatch({ type: "sync.timed-out", attempt: effect.attempt }), effect.timeout)
-      // syncInfo caches its answer, so sync reuses it instead of reading the Location again.
-      void data.location
-        .syncInfo(effect.location)
-        .then(() => {
-          dispatch({ type: "info.resolved", attempt: effect.attempt })
-
-          return data.location.sync(effect.location)
+      const controller = new AbortController()
+      request = controller
+      void server.ctx.sync
+        .location(effect.location, {
+          signal: controller.signal,
+          start: () => {
+            timer = setTimeout(() => dispatch({ type: "sync.timed-out", attempt: effect.attempt }), effect.timeout)
+          },
+          ready: () => dispatch({ type: "info.resolved", attempt: effect.attempt }),
         })
         .then(
           () => dispatch({ type: "sync.succeeded", attempt: effect.attempt }),
-          (error) =>
-            dispatch({
-              type: isLocationNotFoundError(error) ? "sync.missing" : "sync.failed",
-              attempt: effect.attempt,
-            }),
+          (cause) => {
+            if (isLocationNotFoundError(cause)) return dispatch({ type: "sync.missing", attempt: effect.attempt })
+            dispatch({ type: "sync.failed", attempt: effect.attempt, cause })
+          },
         )
     }
 
@@ -83,6 +92,32 @@ const context = createSimpleContext({
     })
     onCleanup(() => dispatch({ type: "disposed" }))
     const missing = createMemo(() => missingLocation(syncState(), ref()))
+
+  createEffect(() => {
+      const failed = syncState()
+
+      if (failed.status !== "failed" || !connected() || !sameLocationRef(failed.location, ref())) return
+
+      const id = showToast({
+        variant: "error",
+        title: language.t("toast.project.reloadFailed.title", {
+          project: `${getFilename(failed.location.directory)} (${serverSDK.url})`,
+        }),
+        description: formatServerError(failed.cause, language.t),
+        persistent: true,
+        actions: [
+          {
+            label: language.t("common.retry"),
+            onClick: () => {
+              if (connected() && sameLocationRef(failed.location, ref()))
+                dispatch({ type: "retry.requested", attempt: failed.attempt })
+            },
+          },
+        ],
+      })
+
+      onCleanup(() => toaster.dismiss(id))
+    })
 
     createEffect(() => {
       const id = current()?.project.id

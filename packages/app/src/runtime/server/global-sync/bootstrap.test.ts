@@ -9,6 +9,34 @@ import { createServerTransport } from "@/runtime/server/client"
 import type { ServerSync } from "@/runtime/server/sync"
 import { worktreeInventoryKey } from "@/workspaces/inventory"
 
+test("global bootstrap reports a failed native read without clearing unrelated cached state", async () => {
+  const failure = new Error("F020 native global bootstrap unavailable")
+
+  const [, setStore] = createStore<ServerSync["data"]>({
+    path: { state: "", config: "", worktree: "", directory: "", home: "" },
+    project: [],
+    provider_auth: {},
+    config: {},
+  })
+
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  queryClient.setQueryData(["other-server", "setting"], "preserved")
+
+  try {
+    await expect(
+      bootstrapGlobal({
+        serverAPI: { location: { get: () => Promise.reject(failure) }, project: { list: async () => [] } },
+        scope: ServerScope.local,
+        setGlobalStore: setStore,
+        queryClient,
+      }),
+    ).rejects.toBe(failure)
+    expect(queryClient.getQueryData(["other-server", "setting"])).toBe("preserved")
+  } finally {
+    queryClient.clear()
+  }
+})
+
 test("bootstraps projects through the native store setter and preserves subsequent updates", async () => {
   const api = OpenCode.make({
     baseUrl: "http://opencode.local",

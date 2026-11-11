@@ -1,5 +1,5 @@
 import type { Config, Project } from "@/runtime/server/types"
-import { getOwner, onCleanup } from "solid-js"
+import { createEffect, getOwner, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLanguage } from "@/runtime/i18n/language"
 import { type ServerSDK } from "./client"
@@ -13,13 +13,22 @@ import {
 import { createChildStoreManager } from "./global-sync/child-store"
 import type { GlobalStore, ProjectMeta } from "./global-sync/types"
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/solid-query"
-import { normalizeProjectInfo, updateProjectInfo } from "./global-sync/utils"
+import { directoryKey, normalizeProjectInfo, updateProjectInfo } from "./global-sync/utils"
 import { persisted } from "@/runtime/persistence/storage"
 import { createConnectionSync } from "./server-sync/connection"
+import { createRecoveryQueue } from "./server-sync/recovery"
 import type { Data } from "@opencode/client/solid"
+import type { LocationRef } from "@opencode/client/promise"
 import { createWorktreeInventory, withWorktreeInventory, worktreeInventoryViewKey } from "@/workspaces/inventory"
+import { showToast } from "@/shell/notifications/toast"
+import { toaster } from "@opencode/ui/toast"
+import { formatServerError } from "./errors"
 
-function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
+export function createServerSyncContext(
+  serverSDK: ServerSDK,
+  data: Data,
+  currentLocation: () => LocationRef | undefined,
+) {
   const language = useLanguage()
   const owner = getOwner()
 
@@ -75,17 +84,19 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
 
   const bootstrap = useQuery(() => ({
     queryKey: [serverSDK.scope, "bootstrap"],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       await bootstrapGlobal({
         serverAPI: serverSDK.api,
         scope: serverSDK.scope,
         setGlobalStore,
         queryClient,
+        signal,
       })
 
       return Date.now()
     },
     enabled: connected(),
+    retry: false,
   }))
 
   const children = createChildStoreManager({
@@ -101,21 +112,79 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
     },
   })
 
+  // The first stream enables the query; later streams restart its reads without clearing what is already rendered.
   const connection = createConnectionSync({
     status: serverSDK.connection.status,
     invalidate: () => {
+      const scope = serverSDK.scope
+
+      for (const queryKey of [[scope, "bootstrap"], [scope, "project"], [scope, null, "path"]]) {
+        void queryClient.cancelQueries({ queryKey, exact: true })
+      }
+
       void queryClient.invalidateQueries({
-        predicate: (query) => query.queryKey[0] === serverSDK.scope,
+        predicate: (query) => query.queryKey[0] === scope,
         refetchType: "none",
       })
     },
-    // The first `connected` status enables the bootstrap query, which loads on its own. Once an earlier stream
-    // reported `connected`, a fetch it started may still be running and may have read nothing, so going live replaces
-    // it rather than joining it.
     connected: (info) => {
       if (info.restart) void bootstrap.refetch({ cancelRefetch: true })
     },
   })
+
+  const recovery = createRecoveryQueue(() => !connected() || !connection.live() || bootstrap.isFetching)
+  createEffect(() => recovery.resume())
+  onCleanup(() => recovery.dispose())
+
+  createEffect(() => {
+    if (!connected() || bootstrap.isFetching || !bootstrap.isError) return
+
+    const id = showToast({
+      variant: "error",
+      title: language.t("toast.project.reloadFailed.title", { project: serverSDK.url }),
+      description: formatServerError(bootstrap.error, language.t),
+      persistent: true,
+      actions: [
+        {
+          label: language.t("common.retry"),
+          onClick: () => {
+            if (connected()) void bootstrap.refetch()
+          },
+        },
+      ],
+    })
+
+    onCleanup(() => toaster.dismiss(id))
+  })
+
+  function key(ref: LocationRef) {
+    return JSON.stringify([directoryKey(data.location.info(ref)?.directory ?? ref.directory), ref.workspaceID])
+  }
+
+  function location(ref: LocationRef, options: { signal: AbortSignal; start: () => void; ready: () => void }) {
+    const id = key(ref)
+
+    return recovery.push(
+      id,
+      async (ready, wanted) => {
+        // The key compares paths; the native read still receives the exact requested Location.
+        await data.location.syncInfo(ref)
+
+        if (!wanted() || !connected()) return
+
+        ready()
+        await data.location.sync(ref)
+      },
+      {
+        ...options,
+        priority: () => {
+          const current = currentLocation()
+
+          return current && key(current) === id ? 1 : 0
+        },
+      },
+    )
+  }
 
   // Mirrors the server's list: unarchived projects, most recently active first. Unknown projects join the list and
   // archived ones leave it.
@@ -192,15 +261,11 @@ function createServerSyncContextInner(serverSDK: ServerSDK, data: Data) {
     data: globalStore,
     set: setGlobalStore,
     child: children.child,
-    // bootstrap,
+    location,
     updateConfig: updateConfigMutation.mutateAsync,
     project: projectApi,
     worktrees,
   }
-}
-
-export function createServerSyncContext(serverSDK: ServerSDK, data: Data) {
-  return createServerSyncContextInner(serverSDK, data)
 }
 
 export type ServerSync = ReturnType<typeof createServerSyncContext>

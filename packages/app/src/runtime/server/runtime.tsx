@@ -268,18 +268,30 @@ function createServerController(
       return route.type === "session" && route.server === connKey ? route.sessionId : undefined
     },
     // Until the stored tabs load, keep every transcript so startup never evicts a tab's session.
-    keep: () =>
-      tabs.ready()
-        ? tabs.store.flatMap((tab) =>
-            tab.type === "session" && tab.server === connKey
-              ? [tab.sessionId, ...(tab.routeSessionId ? [tab.routeSessionId] : [])]
-              : [],
-          )
-        : data.session.list().map((session) => session.id),
+    keep: () => {
+      if (!tabs.ready()) return data.session.list().map((session) => session.id)
+
+      return tabs.store.flatMap((tab) =>
+        tab.type === "session" && tab.server === connKey
+          ? [tab.sessionId, ...(tab.routeSessionId ? [tab.routeSessionId] : [])]
+          : [],
+      )
+    },
     limit: 3,
   })
 
-  const sync = createServerSyncContext(sdk, data)
+  const sync = createServerSyncContext(sdk, data, () => {
+    const route = currentRoute()
+
+    if (route.type === "session" && route.server === connKey) return data.session.get(route.sessionId)?.location
+
+    if (route.type !== "draft") return
+
+    const draft = tabs.store.find((tab) => tab.type === "draft" && tab.server === connKey && tab.draftID === route.draftID)
+
+    if (draft?.type === "draft") return { directory: draft.directory }
+  })
+
   const autoApprove = createPermissionAutoApprover({ sdk, data })
   onCleanup(data.on("session.deleted", (event) => sessionPreferences.forget(connKey, event.data.sessionID)))
 

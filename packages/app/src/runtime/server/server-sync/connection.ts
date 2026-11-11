@@ -1,4 +1,4 @@
-import { createEffect, onCleanup, untrack, type Accessor } from "solid-js"
+import { createEffect, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
 import type { ServerConnectionStatus } from "../client"
 import { transitionConnectionSync, type ConnectionSyncEvent, type ConnectionSyncState } from "./machine"
 
@@ -7,12 +7,11 @@ export function createConnectionSync(input: {
   invalidate: () => void
   connected: (info: { restart: boolean }) => void
 }) {
-  // Read only by `dispatch`; the effects run untracked, so their reads never re-run the status effect.
-  let connection: ConnectionSyncState = { type: "idle" }
+  const [connection, setConnection] = createSignal<ConnectionSyncState>({ type: "idle" })
 
   function dispatch(event: ConnectionSyncEvent) {
-    const result = transitionConnectionSync(connection, event)
-    connection = result.state
+    const result = transitionConnectionSync(untrack(connection), event)
+    setConnection(result.state)
     result.effects.forEach((effect) => {
       if (effect.type === "invalidate") return input.invalidate()
       input.connected({ restart: effect.restart })
@@ -30,5 +29,5 @@ export function createConnectionSync(input: {
     dispatch({ type: "handshake.received" })
   }
 
-  return { handleEvent }
+  return { handleEvent, live: () => connection().type === "live" }
 }

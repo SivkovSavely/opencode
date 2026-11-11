@@ -105,6 +105,10 @@ test("generic failures back off twice and then fail without reporting a missing 
   expect(result.effects.filter((effect) => effect.type === "sync")).toHaveLength(3)
   expect(result.state).toEqual({ status: "failed", attempt: 3, location: deleted })
   expect(missingLocation(result.state, deleted)).toBeUndefined()
+
+  const retry = transitionLocationSync(result.state, { type: "retry.requested", attempt: 3 })
+  expect(retry.state).toEqual({ status: "syncing", attempt: 4, retries: 0, location: deleted, missing: false })
+  expect(transitionLocationSync(retry.state, { type: "retry.requested", attempt: 3 }).state).toBe(retry.state)
 })
 
 test("a timed-out attempt retries and ignores its late result", () => {

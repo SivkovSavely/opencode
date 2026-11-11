@@ -39,15 +39,17 @@ export function loadProjects(input: {
   project: ProjectApi
   setGlobalStore: SetStoreFunction<GlobalStore>
   queryClient: QueryClient
+  signal?: AbortSignal
 }) {
-  return input.queryClient.fetchQuery(loadProjectsQuery(input.scope, input.project)).then((data) =>
+  return input.queryClient.fetchQuery(loadProjectsQuery(input.scope, input.project)).then((data) => {
+    input.signal?.throwIfAborted()
     input.setGlobalStore(
       "project",
       data.map((project) =>
         withWorktreeInventory(project, input.queryClient.getQueryData(worktreeInventoryKey(input.scope, project.id))),
       ),
-    ),
-  )
+    )
+  })
 }
 
 export async function bootstrapGlobal(input: {
@@ -58,19 +60,23 @@ export async function bootstrapGlobal(input: {
   scope: ServerScope
   setGlobalStore: SetStoreFunction<GlobalStore>
   queryClient: QueryClient
+  signal?: AbortSignal
 }) {
-  await Promise.allSettled([
+  const results = await Promise.allSettled([
     input.queryClient.fetchQuery(loadGlobalConfigQuery(input.scope)),
-    input.queryClient
-      .fetchQuery(loadPathQuery(input.scope, null, input.serverAPI.location))
-      .then((data) => input.setGlobalStore("path", data)),
+    input.queryClient.fetchQuery(loadPathQuery(input.scope, null, input.serverAPI.location)),
     loadProjects({
       scope: input.scope,
       project: input.serverAPI.project,
       setGlobalStore: input.setGlobalStore,
       queryClient: input.queryClient,
+      signal: input.signal,
     }),
   ])
+
+  const failure = results.find((result) => result.status === "rejected")
+
+  if (failure) throw failure.reason
 }
 
 export function inferHomeDirectory(path: string) {

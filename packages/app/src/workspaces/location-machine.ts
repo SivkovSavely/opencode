@@ -25,7 +25,7 @@ export type LocationSyncState =
     }
   | { readonly status: "synced"; readonly attempt: number; readonly location: LocationRef }
   | { readonly status: "missing"; readonly attempt: number; readonly location: LocationRef }
-  | { readonly status: "failed"; readonly attempt: number; readonly location: LocationRef }
+  | { readonly status: "failed"; readonly attempt: number; readonly location: LocationRef; readonly cause?: unknown }
   | { readonly status: "disposed" }
 
 export type LocationSyncEvent =
@@ -34,9 +34,10 @@ export type LocationSyncEvent =
   | { readonly type: "info.resolved"; readonly attempt: number }
   | { readonly type: "sync.succeeded"; readonly attempt: number }
   | { readonly type: "sync.missing"; readonly attempt: number }
-  | { readonly type: "sync.failed"; readonly attempt: number }
+  | { readonly type: "sync.failed"; readonly attempt: number; readonly cause?: unknown }
   | { readonly type: "sync.timed-out"; readonly attempt: number }
   | { readonly type: "retry.due"; readonly attempt: number }
+  | { readonly type: "retry.requested"; readonly attempt: number }
   | { readonly type: "disposed" }
 
 export type LocationSyncEffect =
@@ -61,6 +62,12 @@ export function transitionLocationSync(state: LocationSyncState, event: Location
   if (event.type === "target.updated") return targetUpdated(state, event)
 
   if (event.attempt !== state.attempt) return unchanged(state)
+
+  if (event.type === "retry.requested") {
+    if (state.status !== "failed") return unchanged(state)
+
+    return sync(state.location, state.attempt + 1, false)
+  }
 
   if (event.type === "retry.due") {
     if (state.status !== "waiting-retry") return unchanged(state)
@@ -88,7 +95,16 @@ export function transitionLocationSync(state: LocationSyncState, event: Location
       effects: [{ type: "retry", attempt: state.attempt + 1, delay: LOCATION_SYNC_RETRY_DELAY * 2 ** state.retries }],
     }
 
-  return settle(state, state.missing ? "missing" : "failed")
+  if (state.missing) return settle(state, "missing")
+
+  const failed = settle(state, "failed")
+
+  if (event.type !== "sync.failed" || event.cause === undefined) return failed
+
+  return {
+    ...failed,
+    state: { status: "failed", attempt: state.attempt, location: state.location, cause: event.cause },
+  }
 }
 
 /** The Location whose folder is missing, only while it is still the current one. */

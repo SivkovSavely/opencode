@@ -78,6 +78,20 @@ describe("web UI", () => {
       expect(response.status).toBe(200)
       expect(yield* Effect.promise(() => response.json())).toHaveProperty("pid")
 
+      yield* Effect.forEach(["/api", "/api/unknown", "/api/unknown/nested"], (pathname) =>
+        Effect.gen(function* () {
+          const response = yield* Effect.promise(() =>
+            fetch(new URL(pathname, origin), { headers: { authorization: `Basic ${btoa("opencode:secret")}` } }),
+          )
+          expect(response.status).toBe(404)
+          expect(response.headers.get("content-type")).toContain("application/json")
+          expect(yield* Effect.promise(() => response.json())).toEqual({
+            _tag: "NotFoundError",
+            message: "API route not found",
+          })
+        }),
+      )
+
       const pairing = yield* Effect.promise(() =>
         fetch(new URL("/api/pair", origin), {
           method: "POST",
@@ -190,9 +204,17 @@ describe("web UI", () => {
             paths: { tmp: "/tmp/opencode" },
           })
 
-          const missing = yield* Effect.promise(() => fetch(`${origin}/api/missing`))
-          expect(missing.status).toBe(404)
-          expect(yield* Effect.promise(() => missing.text())).toBe("")
+          yield* Effect.forEach(["/api", "/api/missing", "/api/missing/nested"], (pathname) =>
+            Effect.gen(function* () {
+              const missing = yield* Effect.promise(() => fetch(`${origin}${pathname}`))
+              expect(missing.status).toBe(404)
+              expect(missing.headers.get("content-type")).toContain("application/json")
+              expect(yield* Effect.promise(() => missing.json())).toEqual({
+                _tag: "NotFoundError",
+                message: "API route not found",
+              })
+            }),
+          )
 
           yield* Effect.forEach(["/_assets/old.js", "/_assets/old.css", "/_assets/missing"], (pathname) =>
             Effect.gen(function* () {
