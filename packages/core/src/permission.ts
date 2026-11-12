@@ -220,7 +220,7 @@ const layer = Layer.effect(
           input.metadata &&
           Object.fromEntries(Object.entries(input.metadata).filter(([, value]) => value !== undefined)),
         source: input.source,
-        message,
+        ...(message === undefined ? {} : { message }),
       }
     }
 

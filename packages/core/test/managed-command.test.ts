@@ -35,6 +35,36 @@ const nodes = LayerNode.group([Database.node, ManagedCommand.node, Bus.node, Ses
 const it = testEffect(AppNodeBuilder.build(nodes))
 const nativeIt = testEffect(Layer.empty)
 
+it.effect("prepared remote commands retain real completion evidence without OS fields", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const commands = yield* ManagedCommand.Service
+    const root = yield* seed(db)
+    const ownership = yield* SessionExecutionStore.make(db)
+    const permit = yield* ownership.begin(root)
+    if (!permit) return yield* Effect.die("Missing fixture execution")
+    const result = { cleanup: "confirmed" as const, dispatched: true }
+    const completed = yield* commands.runPrepared(
+      permit,
+      Effect.succeed({
+        startPaused: () => Promise.resolve(true),
+        authorize: () => true,
+        completion: Promise.resolve(result),
+        cancel: () => Promise.resolve(result),
+      }),
+    )
+    expect(completed.result).toEqual(result)
+    const row = yield* db
+      .select()
+      .from(ManagedCommandTable)
+      .where(eq(ManagedCommandTable.id, completed.commandID))
+      .get()
+    expect(row?.state).toBe("confirmed")
+    expect(JSON.parse(row?.evidence ?? "null")).toEqual({ kind: "workqueue", cleanup: "confirmed", dispatched: true })
+    expect(yield* ManagedCommand.unresolved(db, root)).toBe(false)
+  }),
+)
+
 it.effect("admission preserves the original native fence and refuses stale, inactive and retired executions", () =>
   Effect.gen(function* () {
     const db = (yield* Database.Service).db

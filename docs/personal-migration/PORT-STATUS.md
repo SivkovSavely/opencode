@@ -1,5 +1,30 @@
 # Personal V1 to V2 port status
 
+## Current F028 parent integration - 2026-11-12
+
+F028 now has native direct tools, a bounded actual-SDK protocol handle and the
+shared F025 prepared-command lifecycle. The [10C/28A/10D crosswalk](managed-workqueue.md)
+records original-fence/SQLite ownership, real subagent deny ceilings, retirement,
+durable uncertainty/no replay, and presentation-failure proofs. The documented
+native synthetic baseline is accepted after parent integration and a clean first
+independent review (1/3 used; review loop closed). All 14 paths, including eight
+new files, full authority and relevant native/SDK callers were inspected. No
+additional review was requested after that clean pass. This is not operational
+enabling or production readiness. Validation uses only private synthetic fixtures.
+
+Parent strict-native verification passed 593 tests with 11 skips, zero failures
+and 3,052 assertions across 17 Core owners (seed 2807). After one test-only style
+correction, the four owning files passed 146 tests with 830 assertions (seed 2808),
+and separate official Core types passed. Canonical root verification passed all
+35 tasks, 29 cached; main lint's 2,211 warnings and zero errors are not a
+warning-free or global warning-total claim. Actual cached-content inspection,
+generated/metadata/migration stability and local commit proof are indexed in
+`/tmp/opencode/f028-work/PARENT-FINAL-INTEGRATION.md`. Only these two acceptance
+documents changed after the clean independent review. F024/F025 accepted
+scopes and known limits remain closed; F027 stays permanently retired and
+F029-F031 later-owned.
+Historical entries below are preserved verbatim.
+
 ## Current F025 parent integration - 2026-11-12
 
 The native managed Linux launcher and command-ownership integration are implemented

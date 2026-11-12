@@ -8,6 +8,7 @@ import { Bus } from "./bus.js"
 import { Database } from "./database/database.js"
 import { ManagedCommandTable } from "./managed-command.sql.js"
 import { ManagedLinux } from "./managed-linux.js"
+import type { ManagedWorkQueue } from "./mcp/managed-workqueue.js"
 import { SessionChild } from "./session/child.js"
 import { SessionExecutionStore } from "./session/execution/store.js"
 import { SessionStore } from "./session/store.js"
@@ -15,7 +16,13 @@ import { SessionRetirement } from "./session/retirement.js"
 import type { SessionSchema } from "./session/schema.js"
 
 export type Row = typeof ManagedCommandTable.$inferSelect
-export type Handle = Awaited<ReturnType<typeof ManagedLinux.prepare>>
+export type Result = ManagedLinux.Result | ManagedWorkQueue.Result
+export type Handle<R extends Result = Result> = {
+  startPaused(): Promise<boolean>
+  authorize(): boolean
+  readonly completion: Promise<R> | undefined
+  cancel(): Promise<R>
+}
 export const Current = Context.Reference<SessionExecutionStore.Permit | undefined>("@opencode/ManagedCommand/Current", {
   defaultValue: () => undefined,
 })
@@ -112,11 +119,12 @@ export const make = Effect.fn("ManagedCommand.make")(function* (
       return yield* Effect.fail(new Error("Managed execution requires a single valid root"))
     return { root: roots[0].id, generation: leaf.generation, ids: sessions.map((session) => session.id) }
   })
-  const admit = (permit: SessionExecutionStore.Permit) =>
+  const admit = (permit: SessionExecutionStore.Permit, guard: Effect.Effect<void, Error> = Effect.void) =>
     db.transaction(
       () =>
         Effect.gen(function* () {
           const graph = yield* ancestry(permit)
+          yield* guard
           const row: Row = {
             id: randomUUID(),
             session_id: permit.session_id,
@@ -135,29 +143,44 @@ export const make = Effect.fn("ManagedCommand.make")(function* (
         }),
       { behavior: "immediate" },
     )
-  const settle = (row: Row, result: ManagedLinux.Result) =>
+  const settle = (row: Row, result: Result) =>
     db
       .update(ManagedCommandTable)
       .set({
         state: result.cleanup === "confirmed" ? "confirmed" : "unknown",
-        evidence: JSON.stringify({
-          reason: result.reason,
-          termination: result.termination,
-          shellStatus: result.shellStatus,
-          supervisorSignal: result.supervisorSignal,
-          truncated: result.truncated,
-          cleanup: result.cleanup,
-          cleanupError: result.cleanupError?.slice(0, 2048),
-        }),
+        evidence: JSON.stringify(
+          "dispatched" in result
+            ? {
+                kind: "workqueue",
+                cleanup: result.cleanup,
+                dispatched: result.dispatched,
+                error: result.error?.slice(0, 2048),
+              }
+            : {
+                reason: result.reason,
+                termination: result.termination,
+                shellStatus: result.shellStatus,
+                supervisorSignal: result.supervisorSignal,
+                truncated: result.truncated,
+                cleanup: result.cleanup,
+                cleanupError: result.cleanupError?.slice(0, 2048),
+              },
+        ),
       })
       .where(eq(ManagedCommandTable.id, row.id))
       .pipe(Effect.orDie, Effect.asVoid)
-  const authorize = (row: Row, permit: SessionExecutionStore.Permit, handle: Handle) =>
+  const authorize = (
+    row: Row,
+    permit: SessionExecutionStore.Permit,
+    handle: Handle,
+    guard: Effect.Effect<void, Error> = Effect.void,
+  ) =>
     db
       .transaction(
         () =>
           Effect.gen(function* () {
             const graph = yield* ancestry(permit)
+            yield* guard
             const saved = yield* db.select().from(ManagedCommandTable).where(eq(ManagedCommandTable.id, row.id)).get()
             if (
               !saved ||
@@ -186,11 +209,15 @@ export const make = Effect.fn("ManagedCommand.make")(function* (
             : Effect.void,
         ),
       )
-  const run = (permit: SessionExecutionStore.Permit, options: ManagedLinux.Options) =>
+  const runPrepared = <R extends Result>(
+    permit: SessionExecutionStore.Permit,
+    prepare: Effect.Effect<Handle<R>, Error>,
+    guard: Effect.Effect<void, Error> = Effect.void,
+  ) =>
     Effect.acquireUseRelease(
       Effect.gen(function* () {
-        const handle = yield* Effect.tryPromise(() => ManagedLinux.prepare(options))
-        const row = yield* admit(permit).pipe(
+        const handle = yield* prepare
+        const row = yield* admit(permit, guard).pipe(
           Effect.onExit((exit) =>
             exit._tag === "Failure" ? Effect.promise(() => handle.cancel()).pipe(Effect.asVoid) : Effect.void,
           ),
@@ -202,7 +229,7 @@ export const make = Effect.fn("ManagedCommand.make")(function* (
         Effect.gen(function* () {
           if (!(yield* Effect.promise(() => handle.startPaused())))
             return { commandID: row.id, result: yield* Effect.promise(() => handle.cancel()) }
-          yield* authorize(row, permit, handle)
+          yield* authorize(row, permit, handle, guard)
           const result = yield* Effect.promise(() => handle.completion ?? handle.cancel())
           return { commandID: row.id, result }
         }),
@@ -212,7 +239,12 @@ export const make = Effect.fn("ManagedCommand.make")(function* (
           Effect.ensuring(Effect.sync(() => retained.delete(row.id))),
         ),
     )
-  return { admit, authorize, settle, run }
+  const run = (permit: SessionExecutionStore.Permit, options: ManagedLinux.Options) =>
+    runPrepared(
+      permit,
+      Effect.tryPromise(() => ManagedLinux.prepare(options)),
+    )
+  return { admit, authorize, settle, run, runPrepared }
 })
 
 export type Interface = Effect.Success<ReturnType<typeof make>>

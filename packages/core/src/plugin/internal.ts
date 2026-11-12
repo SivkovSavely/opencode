@@ -14,6 +14,7 @@ import { Provider } from "../provider.js"
 import { Command } from "../command.js"
 import { SessionExecution } from "../session/execution.js"
 import { ManagedCommand } from "../managed-command.js"
+import { Database } from "../database/database.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { llmClient } from "../effect/app-node-platform.js"
@@ -89,6 +90,7 @@ import { ScheduleTools } from "../tool/plugin/schedule.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
+import { ManagedWorkQueueTool } from "../tool/plugin/managed-workqueue.js"
 import { TodoTool } from "../tool/plugin/todo.js"
 import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
@@ -119,6 +121,7 @@ import { WellKnownPlugin } from "../wellknown/plugin.js"
 import { SessionRetirement } from "../session/retirement.js"
 
 const services = [
+  Database.Service,
   Agent.Service,
   Artifact.Service,
   AppProcess.Service,
@@ -179,6 +182,7 @@ const services = [
 export type Requirements = Context.Service.Identifier<(typeof services)[number]>
 
 export const requirements = LayerNode.group([
+  Database.node,
   Agent.node,
   Artifact.node,
   AppProcess.node,
@@ -273,6 +277,7 @@ const pre = [
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,
+  ManagedWorkQueueTool.Plugin,
   TodoTool.Plugin,
   WebFetchTool.Plugin,
   WebSearchTool.Plugin,
