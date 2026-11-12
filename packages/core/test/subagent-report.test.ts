@@ -22,6 +22,7 @@ import { SessionExecution } from "@opencode/core/session/execution"
 import { SubagentReport } from "@opencode/core/session/execution/subagent-report"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
+import { SessionRetirement } from "@opencode/core/session/retirement"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
@@ -577,6 +578,46 @@ describe("SubagentReport settlement", () => {
 })
 
 describe("SubagentReport outbox", () => {
+  it.effect("retains a committed report when its parent is retired before delivery", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const parent = sessionID("ses_retired_report_parent")
+      const child = sessionID("ses_retired_report_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Retired audit" })
+      yield* seedAssistant(database, child, 100, "Report")
+      const report = SubagentReport.make({
+        store,
+        jobs,
+        inbox,
+        draining: Effect.succeed(new Set()),
+        wake: () => Effect.void,
+      })
+      const job = yield* jobs.start({
+        id: child,
+        type: "subagent",
+        recovery: {
+          kind: "subagent",
+          parentSessionID: parent,
+          childSessionID: child,
+          agent: "explore",
+          description: "Retired audit",
+        },
+        background: true,
+        run: Effect.never,
+      })
+      const settlement = yield* report.prepare(child, { type: "succeeded" })
+      yield* settlement.commit()
+      yield* SessionRetirement.make(database.db).retire(parent)
+      const result = yield* Effect.exit(settlement.deliver)
+      expect(Exit.isFailure(result) && Cause.squash(result.cause)).toMatchObject({ reason: "retired", rootID: parent })
+      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+      expect(yield* jobs.pendingBackground).toEqual([expect.objectContaining({ notificationID: job.notificationID })])
+    }),
+  )
   it.effect("rolls back the idle projection and claim release when the report insert fails", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

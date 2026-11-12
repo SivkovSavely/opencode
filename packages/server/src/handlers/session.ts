@@ -3,6 +3,7 @@ import { Instance } from "@opencode/core/instance/service"
 import { Session } from "@opencode/core/session"
 import { SessionContextUsage } from "@opencode/core/session/context-usage"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 import { SessionStats } from "@opencode/core/session/stats"
 import { SessionTitle } from "@opencode/core/session/title"
 import { SessionTransfer } from "@opencode/core/session/transfer"
@@ -91,6 +92,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       )
 
     return handlers
+      .handle("session.retire", (ctx) => execution.retire(ctx.params.sessionID).pipe(Effect.map((data) => ({ data }))))
       .handle(
         "session.list",
         Effect.fnUntraced(function* (ctx) {
@@ -473,6 +475,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               Effect.catchTag("Session.ShellStartError", (error) =>
                 Effect.fail(new ServiceUnavailableError({ message: error.message, service: "shell" })),
               ),
+              Effect.catchTag("ManagedProfile.Error", (error) => new InvalidRequestError({ message: error.message })),
             )
           return HttpApiSchema.NoContent.make()
         }),
@@ -686,9 +689,11 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
             .generate({ sessionID: ctx.params.sessionID, prompt: ctx.payload.prompt })
             .pipe(
               Effect.mapError((error) =>
-                error._tag === "Session.NotFoundError"
-                  ? missingSession(error)
-                  : new ServiceUnavailableError({ message: error.message, service: "session generation" }),
+                error instanceof RuntimeDrainingError
+                  ? error
+                  : error._tag === "Session.NotFoundError"
+                    ? missingSession(error)
+                    : new ServiceUnavailableError({ message: error.message, service: "session generation" }),
               ),
             )
           return { data: result }

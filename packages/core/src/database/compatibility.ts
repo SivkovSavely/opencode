@@ -86,6 +86,8 @@ const stages: { id: string; add?: string[]; remove?: string[] }[] = [
   { id: "20261109012351_session_execution_tool", add: ["session_execution_tool"] },
   { id: "20261109022314_session_child_recovery", add: ["session_child"] },
   { id: "20261109033334_recovery_decision_provenance", add: ["session_execution_import", "session_recovery_decision"] },
+  { id: "20261112030338_session_retirement", add: ["session_retirement", "session_retirement_member"] },
+  { id: "20261112040341_retirement_coverage", add: ["session_retirement_coverage"] },
   { id: "20261116043204_automation", add: ["automation"], remove: ["schedule"] },
   { id: "20261119211416_machine", add: ["machine"] },
   { id: "20261123115523_space", add: ["space"] },
@@ -175,7 +177,18 @@ function requireJournal(completed: Set<string>) {
         migrations.findIndex((migration) => migration.id === splitV2) - 1,
       )
     : migrations.findLastIndex((migration) => completed.has(migration.id))
-  const missing = migrations.slice(0, last + 1).find((migration) => !completed.has(migration.id))
+  // Retirement was developed on a parallel lineage before native automation shipped.
+  const pendingRetirement = completed.has("20261116043204_automation")
+    ? new Set([
+        "20261112030338_session_retirement",
+        "20261112030400_retirement_guards",
+        "20261112040341_retirement_coverage",
+        "20261112040400_retirement_coverage_guards",
+      ])
+    : new Set<string>()
+  const missing = migrations
+    .slice(0, last + 1)
+    .find((migration) => !completed.has(migration.id) && !pendingRetirement.has(migration.id))
   if (missing) throw new Error(`Inconsistent migration journal: missing required earlier migration ${missing.id}`)
 }
 

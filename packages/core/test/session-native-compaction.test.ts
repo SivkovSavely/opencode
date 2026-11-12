@@ -24,13 +24,14 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionStore } from "@opencode/core/session/store"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { DateTime, Deferred, Effect, Fiber, Schema } from "effect"
+import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Schema } from "effect"
 import { testEffect } from "./lib/effect"
+import { retirementDatabase, retireFromConnection } from "./fixture/retirement"
 
 const decode = (checkpoint: { readonly native: { readonly messages: unknown } }) =>
   Schema.decodeUnknownSync(SessionHistory.NativeWindow)(checkpoint.native.messages)
 
-const it = testEffect(
+const fixture = (database = Database.node) =>
   AppNodeBuilder.build(
     LayerNode.group([
       Database.node,
@@ -44,11 +45,13 @@ const it = testEffect(
       aiClient,
     ]),
     [
+      Database.node.replace(database),
       Bus.node.replace(Bus.configured({ persist: true })),
       Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
     ],
-  ),
-)
+  )
+const it = testEffect(fixture())
+const retirementIt = testEffect(fixture(retirementDatabase))
 
 const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {}) {
   const endpoint = options.endpoint ?? false
@@ -244,6 +247,33 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
     compaction,
   }
 })
+
+for (const endpoint of [false, true])
+  retirementIt.live(
+    `native compaction dispatch observes remote retirement after preparation (endpoint=${endpoint})`,
+    () =>
+      Effect.gen(function* () {
+        const value = yield* setup({ endpoint })
+        yield* value.prompt("Native request must not escape the retired root")
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* value.hooks.register("session", "model.request", () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+        const work = yield* value.compact.pipe(Effect.exit, Effect.forkScoped)
+        yield* Deferred.await(entered)
+        const database = yield* Database.Service
+        yield* retireFromConnection(database, value.sessionID)
+        yield* Deferred.succeed(release, undefined)
+        const result = yield* Fiber.join(work)
+        expect(Exit.isFailure(result)).toBe(true)
+        if (Exit.isFailure(result))
+          expect(Cause.squash(result.cause)).toMatchObject({ reason: "retired", rootID: value.sessionID })
+        expect(value.state.calls).toBe(0)
+        expect(value.bodies).toEqual([])
+      }),
+  )
 
 it.live(
   "manual trigger persists and continues, retains earlier users repeatedly, and preserves context on failure/cancellation",

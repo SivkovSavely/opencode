@@ -21,8 +21,11 @@ import type { Snapshot } from "../tool.js"
 import type { SessionRunnerModel } from "./runner/model.js"
 import type { SessionSchema } from "./schema.js"
 import { SessionUsage } from "./usage.js"
+import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
+import { RetirementCoverage } from "./retirement-coverage.js"
 
 export type Error =
+  | RuntimeDrainingError
   | AgentNotFoundError
   | Instructions.InitializationBlocked
   | SessionRunnerModel.Error
@@ -57,6 +60,7 @@ export interface Input {
 export const generate = Effect.fn("SessionGenerate.generate")(function* (input: Input) {
   const instances = yield* Instance.Service
   const database = yield* Database.Service
+  yield* SessionRetirement.assertOpen(database.db, input.session.id)
   const llm = yield* AI.Service
   const bus = yield* Bus.Service
 
@@ -122,15 +126,18 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       providerID: prepared.model.ref.providerID,
       modelID: prepared.model.ref.id,
     })
-    const send = llm.generate(prepared.prepared.request, prepared.prepared.options).pipe(ModelRetry.retry)
+    const fence = SessionRetirement.assertOpen(database.db, input.session.id).pipe(
+      Effect.andThen(RetirementCoverage.invalidate(database.db, input.session.id)),
+    )
+    const send = fence.pipe(Effect.andThen(llm.generate(prepared.prepared.request, prepared.prepared.options)), ModelRetry.retry)
     // Providers or gateways that only accept tool_choice: "auto" reject named toolChoice (#45953). Fall back once to
     // "auto" with only the output tool offered, nudging the model to call it.
     const response = yield* input.output === undefined
       ? send
       : send.pipe(
           Effect.catchIf(isToolChoiceRejected, () =>
-            llm
-              .generate(
+            fence.pipe(
+              Effect.andThen(llm.generate(
                 {
                   ...prepared.prepared.request,
                   toolChoice: { type: "auto" },
@@ -140,8 +147,9 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
                   ],
                 },
                 prepared.prepared.options,
-              )
-              .pipe(ModelRetry.retry),
+              )),
+              ModelRetry.retry,
+            ),
           ),
         )
     const usage = SessionUsage.record(response.usage, prepared.model.cost)

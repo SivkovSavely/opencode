@@ -17,6 +17,7 @@ import {
 import type { SessionMessage } from "../message.js"
 import type { Tool } from "../../tool.js"
 import { ExecutionImport } from "../../database/execution-import.js"
+import { SessionRetirement } from "../retirement.js"
 
 const Process = Schema.Struct({ host: Schema.String, identity: SessionQueueProcess.Identity })
 export type Record = typeof SessionExecutionTable.$inferSelect
@@ -52,6 +53,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
       eq(SessionExecutionTable.lineage, permit.lineage),
       eq(SessionExecutionTable.fence, permit.fence),
       settling ? undefined : eq(SessionExecutionTable.desired_active, true),
+      sql`not exists (select 1 from session_retirement_member where session_id = ${SessionExecutionTable.session_id})`,
       inArray(SessionExecutionTable.state, ["active", "retry_wait"]),
       placement
         ? sql`exists (select 1 from ${SessionTable} where ${SessionTable.id} = ${SessionExecutionTable.session_id}
@@ -91,6 +93,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
     recovery = false,
     user = false,
   ) {
+    if (yield* SessionRetirement.blockingRoot(db, sessionID)) return undefined
     const previous = yield* read(sessionID)
     if (
       yield* db
@@ -108,18 +111,12 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
       if (session.time_suspended !== null || recovery) return undefined
       return yield* db
         .insert(SessionExecutionTable)
-        .values({
-          session_id: sessionID,
-          id: randomUUID(),
-          lineage: lineage.id,
-          owner,
-          process,
-          fence: 1,
-          state: "active",
-          desired_active: true,
-          directory: session.directory,
-          workspace_id: session.workspace_id,
-        })
+        .select(
+          sql`SELECT id, ${randomUUID()}, ${lineage.id}, ${owner}, ${process}, 1, 1, 'active',
+          directory, workspace_id, 0, 0, NULL, NULL, 0, NULL FROM session_v2
+          WHERE id = ${sessionID} AND time_suspended IS NULL
+            AND NOT EXISTS (SELECT 1 FROM session_retirement_member WHERE session_id = ${sessionID})`,
+        )
         .onConflictDoNothing()
         .returning()
         .get()
@@ -152,6 +149,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
       .where(
         and(
           eq(SessionExecutionTable.session_id, sessionID),
+          sql`not exists (select 1 from session_retirement_member where session_id = ${sessionID})`,
           eq(SessionExecutionTable.id, previous.id),
           eq(SessionExecutionTable.lineage, previous.lineage),
           eq(SessionExecutionTable.owner, previous.owner),
@@ -188,6 +186,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
     begin,
     prepareChild: (sessionID: SessionSchema.ID) =>
       Effect.gen(function* () {
+        if (yield* SessionRetirement.blockingRoot(db, sessionID)) return
         const session = yield* db
           .select()
           .from(SessionTable)
@@ -197,18 +196,12 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
         if (!session || session.time_suspended !== null) return
         yield* db
           .insert(SessionExecutionTable)
-          .values({
-            session_id: sessionID,
-            id: randomUUID(),
-            lineage: lineage.id,
-            owner,
-            process,
-            fence: 0,
-            desired_active: true,
-            state: "parked",
-            directory: session.directory,
-            workspace_id: session.workspace_id,
-          })
+          .select(
+            sql`SELECT id, ${randomUUID()}, ${lineage.id}, ${owner}, ${process}, 0, 1, 'parked',
+            directory, workspace_id, 0, 0, NULL, NULL, 0, NULL FROM session_v2
+            WHERE id = ${sessionID} AND time_suspended IS NULL
+              AND NOT EXISTS (SELECT 1 FROM session_retirement_member WHERE session_id = ${sessionID})`,
+          )
           .onConflictDoNothing()
           .pipe(Effect.orDie)
       }),
@@ -241,6 +234,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
         .where(
           and(
             includeChildren ? undefined : isNull(SessionTable.parent_id),
+            sql`not exists (select 1 from session_retirement_member where session_id = ${SessionTable.id})`,
             or(
               isNotNull(SessionTable.time_suspended),
               eq(SessionExecutionTable.desired_active, true),

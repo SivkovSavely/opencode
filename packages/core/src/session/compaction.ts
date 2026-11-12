@@ -659,14 +659,19 @@ export const layer = Layer.effect(
           return Effect.gen(function* () {
             const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
             const retained = recentUserMessages(history, context.model, keep)
+            yield* SessionRetirement.assertOpen(db, context.session.id).pipe(Effect.orDie)
             const response = yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
           })
         }
         if (ai.canCompact(request)) {
-          return llm
-            .compact(request, { mechanism: "endpoint", http: prepared.options.http })
-            .pipe(Effect.flatMap((response) => toResult(response.replacement, response.usage)))
+          return SessionRetirement.assertOpen(db, context.session.id).pipe(
+            Effect.orDie,
+            Effect.andThen(
+              Effect.suspend(() => llm.compact(request, { mechanism: "endpoint", http: prepared.options.http })),
+            ),
+            Effect.flatMap((response) => toResult(response.replacement, response.usage)),
+          )
         }
         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.api.name}`)
       }
@@ -881,7 +886,11 @@ export const layer = Layer.effect(
       const unusable = (error: SessionError.Error) => Effect.fail<Failure>({ error })
 
       return Stream.unwrap(
-        (background?.admit ?? Effect.void).pipe(Effect.map(() => llm.stream(request, options))),
+        (background?.admit ?? Effect.void).pipe(
+          Effect.andThen(SessionRetirement.assertOpen(db, sessionID)),
+          Effect.orDie,
+          Effect.map(() => llm.stream(request, options)),
+        ),
       ).pipe(
         Stream.runFoldEffect(
           (): Streamed => ({ text: "" }),

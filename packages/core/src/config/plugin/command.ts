@@ -16,7 +16,9 @@ import { Session } from "../../session.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionExecution } from "../../session/execution.js"
+import { SessionRetirement } from "../../session/retirement.js"
 import { ShellSelect } from "../../shell/select.js"
+import { ManagedProfile } from "../../managed-profile.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { ConfigMarkdown } from "../markdown.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
@@ -43,6 +45,7 @@ export const Plugin = define({
     const commands = yield* Command.Service
     const subagents = yield* SubagentJob.Service
     const execution = yield* SessionExecution.Service
+    const retirement = yield* SessionRetirement.Service
     const load = Effect.fn("ConfigCommandPlugin.load")(function* () {
       return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(Effect.map((documents) => documents.flat()))
     })
@@ -77,7 +80,13 @@ export const Plugin = define({
                 return {
                   prompt: {
                     ...input.prompt,
-                    text: yield* evaluateTemplate(command.template, input.prompt.text, { location, processes, shell }),
+                    text: yield* evaluateTemplate(command.template, input.prompt.text, {
+                      location,
+                      processes,
+                      shell,
+                      retirement,
+                      sessionID: input.sessionID,
+                    }),
                   },
                   agent,
                   model,
@@ -103,6 +112,8 @@ export const Plugin = define({
                   location,
                   processes,
                   shell,
+                  retirement,
+                  sessionID: input.sessionID,
                 })
                 if (subagent ?? commandAgent?.mode === "subagent") {
                   const parent = yield* sessions.get(input.sessionID)
@@ -234,6 +245,8 @@ function evaluateTemplate(
     readonly location: Location.Info
     readonly processes: AppProcess.Interface
     readonly shell: ShellSelect.Interface
+    readonly retirement: SessionRetirement.Interface
+    readonly sessionID: Session.ID
   },
 ) {
   return Effect.gen(function* () {
@@ -254,25 +267,31 @@ function evaluateTemplate(
         : withArguments.trim()
     const matches = Array.from(text.matchAll(shellRegex))
     if (matches.length === 0) return text
+    const profile = yield* ManagedProfile.Policy
+    yield* profile.shell
     const shell = yield* services.shell.resolve({ priority: "config" })
     const outputs = yield* Effect.forEach(
       matches,
       (match) => {
         const source = match[1] ?? ""
-        return services.processes
-          .run(
-            ChildProcess.make(shell, ShellSelect.args(shell, source), {
-              cwd: services.location.directory,
-              stdin: "ignore",
-            }),
-            { combineOutput: true },
-          )
-          .pipe(
-            Effect.map((result) => (result.output ?? Buffer.concat([result.stdout, result.stderr])).toString("utf8")),
-            Effect.mapError(
-              (error) => new Error(`Shell interpolation failed for ${JSON.stringify(source)}: ${error.message}`),
+        return services.retirement.assertOpen(services.sessionID).pipe(
+          Effect.andThen(services.retirement.untracked(services.sessionID)),
+          Effect.andThen(
+            services.processes.run(
+              ChildProcess.make(shell, ShellSelect.args(shell, source), {
+                cwd: services.location.directory,
+                stdin: "ignore",
+              }),
+              { combineOutput: true },
             ),
-          )
+          ),
+          Effect.map((result) => (result.output ?? Buffer.concat([result.stdout, result.stderr])).toString("utf8")),
+          Effect.mapError((error) =>
+            error instanceof SessionRetirement.RuntimeDrainingError
+              ? error
+              : new Error(`Shell interpolation failed for ${JSON.stringify(source)}: ${error.message}`),
+          ),
+        )
       },
       { concurrency: 2 },
     )

@@ -95,6 +95,7 @@ test("exposes every standard HTTP API group", () => {
     "contextRaw",
     "instructions",
     "log",
+    "retire",
   ])
   expect(Object.keys(client.experimental.voice)).toEqual(["models", "session"])
   expect(Object.keys(client.experimental.usage)).toEqual(["limits"])

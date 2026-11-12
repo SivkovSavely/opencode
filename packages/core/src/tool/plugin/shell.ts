@@ -6,8 +6,7 @@ import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import { ID } from "@opencode/schema/shell"
 import type { Shell as ShellSchema } from "@opencode/schema/shell"
 import { Tool } from "@opencode/schema/tool"
-import path from "path"
-import { Clock, Deferred, Effect, Exit, Fiber, Option, PlatformError, Schema, Stream, Struct } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Option, PlatformError, Schema, Stream, Struct } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -29,6 +28,8 @@ import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
 import { Workspace } from "../../workspace.js"
 import { toolFailure } from "../runtime.js"
+import { SessionRetirement } from "../../session/retirement.js"
+import { ManagedProfile } from "../../managed-profile.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -134,7 +135,7 @@ const resultMessages = (output: Output, timeout?: number) => {
 const toolResult = (output: Output, timeout?: number) => {
   return {
     output: {
-      ...Struct.omit(output, ["exit", "status", "truncated", "timeout"]),
+      ...Struct.omit(output, ["exit", "status", "truncated", "timeout", "cancelled"]),
       exitCode: output.exit ?? null,
     },
     content: resultMessages(output, timeout).map((text) => ({
@@ -340,6 +341,8 @@ export const reattach = Effect.fnUntraced(function* (input: {
 export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
+    const profile = yield* ManagedProfile.Policy
+    const retirement = yield* SessionRetirement.Service
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
     const jobs = yield* Job.Service
@@ -449,7 +452,8 @@ export const Plugin = {
       // The stop escalates to SIGKILL on its own; the session does not wait for that to settle the call.
       const result = yield* shell.result(info, { wait: INTERRUPT_WAIT })
       // The stopped job settles from the same exit; this only releases it.
-      yield* jobs.cancel(jobID)
+      if (jobID !== undefined) yield* jobs.cancel(jobID)
+      yield* shell.release(info.id).pipe(Effect.ignore)
       const stopped = ShellResult.interrupted(result)
       return yield* new ToolFailure({
         message: stopped.message,
@@ -485,6 +489,41 @@ export const Plugin = {
         return entry?.listener ? Fiber.interrupt(entry.listener) : Effect.void
       })
 
+    // Publication and Job operations can be uninterruptible (e.g. behind a SQLite writer). Race only the
+    // join, so the command receives its stop before we wait for the operation's cleanup or late registration.
+    const owned = (
+      info: ShellSchema.Info,
+      stopped: Deferred.Deferred<void>,
+      restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
+      detach: () => boolean,
+    ) =>
+      <A, E, R>(effect: Effect.Effect<A, E, R>, registering = false) =>
+        Effect.gen(function* () {
+          // A reload can close the plugin's Location while the caller still owns this operation.
+          const fiber = yield* effect.pipe(Effect.interruptible, Effect.forkChild({ startImmediately: true }))
+          const done = fiber.pollUnsafe()
+          return yield* (
+            done
+              ? done.pipe(Effect.map(Option.some))
+              : restore(
+                  Effect.raceFirst(
+                    Fiber.join(fiber).pipe(Effect.map(Option.some)),
+                    Deferred.await(stopped).pipe(Effect.as(Option.none<A>())),
+                  ),
+                )
+          ).pipe(
+            Effect.onExit((exit) => {
+              if (Exit.isSuccess(exit) && Option.isSome(exit.value)) return Effect.void
+              if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) && detach()) {
+                // Preserve the daemon's Job on server handoff, even if its registration was still in flight.
+                return registering ? Fiber.await(fiber).pipe(Effect.asVoid) : Effect.void
+              }
+              return shell.stop(info.id, "killed").pipe(Effect.ignore)
+            }),
+            Effect.ensuring(Fiber.interrupt(fiber)),
+          )
+        })
+
     // Spawns the command: everything decided once for the call is in the data it returns.
     const start = (input: typeof Input.Type | typeof CodeModeInput.Type, context: Tool.Context) => {
       // Code Mode input has no timeout or background parameter.
@@ -506,6 +545,11 @@ export const Plugin = {
       // Uninterruptible from spawning to returning the data, so an interrupt cannot orphan a started command.
       return Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          const profile = startup.enabled ? startup : yield* ManagedProfile.Policy
+          yield* profile.shell
+          if (yield* ManagedAccess.recorded(database.db, context.sessionID))
+            return yield* Effect.fail(new Error("Readonly managed Session requires the managed launcher"))
+          yield* retirement.assertOpen(context.sessionID)
           // Listens for the user's stop for the whole call, starting before the command does, so a stop always
           // reaches this tool through `cancel` instead of interrupting it, even while the command starts.
           const stopped = yield* Deferred.make<void>()
@@ -583,6 +627,8 @@ export const Plugin = {
                   // A direct foreground timeout moves the command to the background instead of stopping it.
                   if (timeoutBackgrounds) invocation.timeout = 0
                 }),
+              undefined,
+              retirement.assertOpen(context.sessionID).pipe(Effect.andThen(retirement.untracked(context.sessionID))),
             ).pipe(
               Effect.catchTag("AppProcessError", (error) => {
                 const remote = preparedTarget.value
@@ -601,25 +647,35 @@ export const Plugin = {
               }),
             )
             // Until start returns its data nothing else can release the shell, so a failure here stops it.
+            const handingOff = () => context.automation === undefined && shell.handoffPrepared(info.id)
+            const run = owned(info, stopped, restore, handingOff)
+            let jobAttempted = false
+            let userStopped = false
+            const interrupted = () => {
+              userStopped = true
+              return cancelled(info, jobAttempted ? info.id : undefined)
+            }
             const started = yield* Effect.gen(function* () {
-              const publishing = yield* Effect.suspend(() => context.progress({ shellID: info.id })).pipe(
-                Effect.interruptible,
-                Effect.forkChild({ startImmediately: true }),
+              const published = yield* run(Effect.suspend(() => context.progress({ shellID: info.id })))
+              if (Option.isNone(published) || (yield* Deferred.isDone(stopped))) return yield* interrupted()
+              if (context.automation !== undefined) return
+              jobAttempted = true
+              const result = yield* run(
+                startJob(jobs, shell, { sessionID: context.sessionID, info, timeout: () => finalTimeout.value }),
+                true,
               )
-              yield* (publishing.pollUnsafe() ?? restore(Fiber.join(publishing)))
-              return context.automation === undefined
-                ? yield* startJob(jobs, shell, {
-                    sessionID: context.sessionID,
-                    info,
-                    timeout: () => finalTimeout.value,
-                  })
-                : undefined
+              if (Option.isNone(result)) return yield* interrupted()
+              return result.value
             }).pipe(
-              Effect.onError(() =>
-                shell
-                  .release(info.id)
-                  .pipe(Effect.ignore, Effect.andThen(shell.stop(info.id, "killed").pipe(Effect.ignore))),
-              ),
+              Effect.onError((cause) => {
+                if (userStopped || (Cause.hasInterruptsOnly(cause) && handingOff())) return Effect.void
+                return shell.stop(info.id, "killed").pipe(
+                  Effect.ignore,
+                  Effect.ensuring(jobAttempted ? jobs.cancel(info.id).pipe(Effect.ignore) : Effect.void),
+                  Effect.ensuring(shell.cancel(info.id).pipe(Effect.ignore)),
+                  Effect.ensuring(shell.release(info.id).pipe(Effect.ignore)),
+                )
+              }),
             )
             running.set(info.id, { info, stopped, listener, started, timeout: finalTimeout })
             data = {
@@ -646,7 +702,11 @@ export const Plugin = {
     // Settles the call: in the process that started it through its job, or after a resume by its shell ID.
     const wait = (data: Data, context: Tool.Context) =>
       Effect.gen(function* () {
+        const profile = startup.enabled ? startup : yield* ManagedProfile.Policy
+        yield* profile.shell
         const entry = running.get(data.shellID)
+        if (!entry && (yield* ManagedAccess.recorded(database.db, context.sessionID)))
+          return yield* Effect.fail(new Error("Readonly managed Session requires the managed launcher"))
         const timeout = entry?.timeout ?? { value: data.timeout }
         const output = yield* (entry === undefined ? reconnect(data) : settle(data, entry, context, timeout)).pipe(
           Effect.ensuring(release(data.shellID)),
@@ -670,8 +730,14 @@ export const Plugin = {
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const { info, stopped, started } = entry
+          // A suspended Code Mode wait can reconnect. Only its explicit cancel phase owns stopping the work.
+          const run = owned(info, stopped, restore, () =>
+            context.codemode === true || (!data.automation && shell.handoffPrepared(info.id)),
+          )
           if (started === undefined) {
-            const output = yield* restore(finished(shell, info))
+            const finishedRun = yield* run(finished(shell, info))
+            if (Option.isNone(finishedRun)) return yield* cancelled(info)
+            const output = finishedRun.value
             yield* shell.release(info.id).pipe(Effect.ignore)
             if (output.timeout)
               return yield* new ToolFailure({ message: resultMessages(output, finalTimeout.value).join("\n\n") })
@@ -682,7 +748,7 @@ export const Plugin = {
           if (yield* Deferred.isDone(stopped)) return yield* cancelled(info, job.id)
 
           if (data.background) {
-            yield* jobs.background(job.id)
+            if (Option.isNone(yield* run(jobs.background(job.id)))) return yield* cancelled(info, job.id)
             yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
             return backgroundResult(info, yield* Clock.currentTimeMillis)
           }
@@ -706,14 +772,9 @@ export const Plugin = {
                 )
               : waiting
           // A user's stop arrives through `cancel`. Any other interrupt reaches the call's `cancel` phase.
-          const outcome = yield* restore(
-            Effect.raceFirst(
-              blocked.pipe(Effect.map((result) => ({ type: "settled" as const, result }))),
-              Deferred.await(stopped).pipe(Effect.as({ type: "cancelled" as const })),
-            ),
-          )
-          if (outcome.type === "cancelled") return yield* cancelled(info, job.id)
-          const result = outcome.result
+          const outcome = yield* run(blocked)
+          if (Option.isNone(outcome)) return yield* cancelled(info, job.id)
+          const result = outcome.value
           if (result?.type === "backgrounded") {
             yield* shell.timeout(info.id, 0)
             const elapsed = "timedOut" in result ? finalTimeout.value : undefined
@@ -763,17 +824,15 @@ export const Plugin = {
         if (!Schema.is(ID)(data.shellID)) return
         // A handed-over daemon command is resumed by the next server, which still needs the finished command.
         if (!data.automation && shell.handoffPrepared(data.shellID)) return
-        // The call is over without reading a result, so nothing needs the shell kept.
+        // A Job cancellation can itself block on the registry. Stop first, even with no local Job after resume.
+        yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
         yield* shell.release(data.shellID).pipe(Effect.ignore)
-        if (data.automation) return yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
-        // The job is the shell's ID. Without it here, as after a resume in another process, stop the shell itself.
-        const job = yield* jobs.cancel(data.shellID).pipe(Effect.orElseSucceed(() => undefined))
-        if (job === undefined) yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)
+        if (!data.automation) yield* jobs.cancel(data.shellID).pipe(Effect.ignore)
       })
 
     // The JSON a durable call saves; a resumed one is checked before it is trusted.
     const decodeData = Schema.decodeUnknownOption(DurableData)
-    const execute = Tool.durable<typeof Input.Type | typeof CodeModeInput.Type, typeof StructuredOutput, Data>({
+    const native = Tool.durable<typeof Input.Type | typeof CodeModeInput.Type, typeof StructuredOutput, Data>({
       start,
       wait: (data, context) =>
         Option.match(decodeData(data), {
@@ -786,6 +845,91 @@ export const Plugin = {
           onSome: cancel,
         }),
     })
+
+    // Managed commands are foreground-only. The original execution permit is neither serializable nor
+    // recoverable from a shell ID, and the launcher must never inherit the native hook environment.
+    const direct = (input: typeof Input.Type | typeof CodeModeInput.Type, context: Tool.Context) =>
+      Effect.gen(function* () {
+        const profile = startup.enabled ? startup : yield* ManagedProfile.Policy
+        if (!profile.enabled) return yield* native(input, context)
+        const timeout = ("timeout" in input && input.timeout) || DEFAULT_TIMEOUT_MS
+        let starting = true
+        const run = Effect.gen(function* () {
+          yield* retirement.assertOpen(context.sessionID)
+          const permit = yield* ManagedCommand.Current
+          if (!permit || permit.session_id !== context.sessionID)
+            return yield* Effect.fail(new Error("Managed shell requires the original tracked execution capability"))
+          if ("background" in input && input.background)
+            return yield* Effect.fail(new Error("Managed shell background execution is not supported"))
+          if (context.codemode || context.automation)
+            return yield* Effect.fail(new Error("Managed shell requires a direct foreground invocation"))
+          const delegated = profile.workspace
+          if (!delegated || !path.isAbsolute(delegated))
+            return yield* Effect.fail(new Error("Managed shell requires startup OPENCODE_MANAGED_WORKSPACE delegation"))
+          const workspace = yield* Effect.tryPromise(() => realpath(delegated))
+          if (workspace !== delegated || (yield* Effect.tryPromise(() => realpath(location.directory))) !== workspace)
+            return yield* Effect.fail(new Error("Managed workspace must be canonical and match the owning Location"))
+          const cwd = yield* Effect.tryPromise(() => realpath(path.resolve(workspace, input.workdir ?? ".")))
+          if (cwd !== workspace && !cwd.startsWith(`${workspace}${path.sep}`))
+            return yield* Effect.fail(new Error("Managed workdir must stay inside the delegated workspace"))
+          const target = yield* access.resolve({ path: cwd, kind: "directory" })
+          if (!target.environment.local)
+            return yield* Effect.fail(new Error("Managed workspace must use the local environment"))
+          const invocation = { command: input.command, cwd, timeout, shell: "/usr/bin/bash", env: {} }
+          yield* prepare(invocation, context, { cwd, target })
+          const readOnly = yield* ManagedAccess.classify(database.db, context.sessionID, {
+            agent: context.agent,
+            policies: [],
+          }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames))
+          const started = yield* Clock.currentTimeMillis
+          starting = false
+          const completed = yield* commands.run(permit, {
+            workspace,
+            readOnly,
+            git,
+            cwd: invocation.cwd,
+            rustToolchain: profile.rustToolchain,
+            argv: ["/usr/bin/bash", "-c", invocation.command],
+            timeoutMs: invocation.timeout,
+          })
+          const result = completed.result
+          return toolResult(
+            {
+              output: Buffer.concat([result.stdout, result.stderr]).toString("utf8"),
+              ...(result.exitCode !== null ? { exit: result.exitCode } : {}),
+              truncated: result.truncated,
+              timeout: result.reason === "timeout",
+              status: "completed",
+              wallTimeSeconds: ((yield* Clock.currentTimeMillis) - started) / 1000,
+              managed: {
+                commandID: completed.commandID,
+                reason: result.reason,
+                termination: result.termination,
+                shellStatus: result.shellStatus,
+                supervisorSignal: result.supervisorSignal,
+                cleanup: result.cleanup,
+                ...(result.cleanupError ? { cleanupError: result.cleanupError.slice(0, 2048) } : {}),
+              },
+            },
+            timeout,
+          )
+        })
+        const interrupted = context.cancel?.pipe(
+          Effect.flatMap(() =>
+            Effect.fail(
+              new ToolFailure({
+                message: starting ? "Command interrupted by the user before it started." : "Command interrupted by the user.",
+              }),
+            ),
+          ),
+        )
+        return yield* (interrupted ? Effect.raceFirst(interrupted, run) : run).pipe(
+          Effect.annotateSpans({ "gen_ai.tool.call.id": context.id }),
+          Effect.mapError(toolFailure(`Unable to execute command: ${input.command}`)),
+        )
+      })
+    // Preserve the native phase marker for Code Mode, but never register it in a managed launcher.
+    const execute = startup.enabled ? direct : Object.assign(direct, native)
 
     // The descriptions name the selected shell, so they're rebuilt whenever it changes.
     const bus = yield* Bus.Service
@@ -801,7 +945,7 @@ export const Plugin = {
         editor.add({
           name,
           // With full_codemode, shell is allowed in Code Mode and pinned so the catalog always lists it.
-          options: flags.current().full_codemode.enabled
+          options: !startup.enabled && flags.current().full_codemode.enabled
             ? {
                 codemode: {
                   pinned: true,

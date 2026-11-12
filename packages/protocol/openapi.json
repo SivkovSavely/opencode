@@ -1096,6 +1096,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "RuntimeDrainingError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                }
+              }
+            }
           }
         },
         "description": "Create a session at the requested location. A parentID creates a linked child session at its parent's location.",
@@ -2185,11 +2195,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -2335,6 +2352,16 @@
                       "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
                     }
                   ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RuntimeDrainingError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
                 }
               }
             }
@@ -2578,11 +2605,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -2713,11 +2747,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -2828,11 +2869,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -4241,6 +4289,16 @@
               }
             }
           },
+          "409": {
+            "description": "RuntimeDrainingError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                }
+              }
+            }
+          },
           "503": {
             "description": "ServiceUnavailableError",
             "content": {
@@ -4550,6 +4608,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RuntimeDrainingError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
                 }
               }
             }
@@ -5230,6 +5298,74 @@
           },
           "required": true
         }
+      }
+    },
+    "/api/experimental/session/{sessionID}/retire": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "experimental.session.retire",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionRetirement.Result"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RootRetirementError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RootRetirementErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Commits a permanent ancestry admission barrier before requesting local cancellation. Does not join uncooperative cleanup. Retry after a lost response to observe current status; retirement is not proof external effects stopped.",
+        "summary": "Permanently retire a Session root"
       }
     },
     "/api/session/{sessionID}/message": {
@@ -17658,11 +17794,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -17735,11 +17878,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -17835,11 +17985,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -17934,11 +18091,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -18035,11 +18199,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -18169,11 +18340,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -18248,11 +18426,18 @@
             }
           },
           "409": {
-            "description": "ConflictError",
+            "description": "ConflictError | RuntimeDrainingError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -29601,6 +29786,24 @@
       "RelativePath": {
         "type": "string"
       },
+      "RootRetirementErrorEncoded": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["RootRetirementError"]
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["not_found", "not_root", "unavailable"]
+          },
+          "rootID": {
+            "$ref": "#/components/schemas/Session.ID"
+          }
+        },
+        "required": ["_tag", "reason", "rootID"],
+        "additionalProperties": false
+      },
       "Rpc.Input": {
         "type": "object",
         "properties": {
@@ -29664,6 +29867,24 @@
           }
         },
         "required": ["_tag", "type", "message"],
+        "additionalProperties": false
+      },
+      "RuntimeDrainingErrorEncoded": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["RuntimeDrainingError"]
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["retired"]
+          },
+          "rootID": {
+            "$ref": "#/components/schemas/Session.ID"
+          }
+        },
+        "required": ["_tag", "reason", "rootID"],
         "additionalProperties": false
       },
       "RuntimeLifecycle.Status": {
@@ -32782,6 +33003,26 @@
           "warning",
           "reconciliation"
         ],
+        "additionalProperties": false
+      },
+      "SessionRetirement.Result": {
+        "type": "object",
+        "properties": {
+          "rootSessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "sessionIDs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Session.ID"
+            }
+          },
+          "commandStatus": {
+            "type": "string",
+            "enum": ["draining", "drained", "unknown"]
+          }
+        },
+        "required": ["rootSessionID", "sessionIDs", "commandStatus"],
         "additionalProperties": false
       },
       "SessionStats.Activity": {

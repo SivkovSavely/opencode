@@ -136,6 +136,7 @@ import { VcsGitPlugin } from "./vcs/git.js"
 import { VerbosityPlugin } from "./verbosity.js"
 import { WarmingPlugin } from "./warming.js"
 import { WellKnownPlugin } from "../wellknown/plugin.js"
+import { SessionRetirement } from "../session/retirement.js"
 
 const nodes = [
   Agent.node,
@@ -192,6 +193,7 @@ const nodes = [
   SessionSearch.node,
   SessionSearchBuild.node,
   SessionStore.node,
+  SessionRetirement.node,
   SubagentJob.node,
   SessionExecution.node,
   SharedCache.node,

@@ -50,15 +50,17 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Money } from "@opencode/schema/money"
 import { Skill } from "@opencode/schema/skill"
 import { Shell } from "@opencode/schema/shell"
-import { DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream, Tracer } from "effect"
+import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Layer, Schema, Stream, Tracer } from "effect"
 import { TestClock } from "effect/testing"
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
+import { retirementDatabase, retireFromConnection } from "./fixture/retirement"
 
 let requests: LLMRequest[] = []
 /** Runs before a request's response streams; tests hold it back to keep a background summary in flight. */
 let beforeResponse: Effect.Effect<void> = Effect.void
 let reject: ((request: LLMRequest) => boolean) | undefined
+let responseOverride: (() => Stream.Stream<LLMEvent>) | undefined
 const model = LanguageModel.make({
   id: "summary-model",
   provider: "test",
@@ -77,6 +79,7 @@ const cost = [
 const client = TestAI.layer({
   stream: (request: LLMRequest) => {
     requests.push(request)
+    if (responseOverride) return responseOverride()
     if (reject?.(request)) {
       return Stream.fail(
         new AIError({
@@ -111,7 +114,7 @@ const resolved = SessionRunnerModel.resolved(model, {
   cost,
   limit: { context: 200_000, output: 32_000 },
 })
-const layer = AppNodeBuilder.build(
+const fixture = (database = Database.node) => AppNodeBuilder.build(
   LayerNode.group([
     Database.node,
     Bus.node,
@@ -123,14 +126,26 @@ const layer = AppNodeBuilder.build(
     PluginHooks.node,
   ]),
   [
+    Database.node.replace(database),
     Bus.node.replace(Bus.configured({ persist: true })),
     aiClient.replace(client),
     Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
   ],
 )
+const layer = fixture()
 // Tests channels keep flags off; the subagent tests turn theirs on.
 const it = testEffect(layer)
+const retirementIt = testEffect(fixture(retirementDatabase))
 const flagged = testEffect(layer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, "compaction_jobs"))))
+
+test("compaction prompt preserves detailed work state and relevant files", () => {
+  const prompt = SessionCompaction.buildPrompt(false)
+  expect(prompt).toContain("## Work State")
+  expect(prompt).toContain("### Completed")
+  expect(prompt).toContain("### Active")
+  expect(prompt).toContain("### Blocked")
+  expect(prompt).toContain("## Relevant Files")
+})
 
 it.effect("compaction describes tool media without embedding base64", () =>
   Effect.gen(function* () {
@@ -1190,9 +1205,9 @@ const measured = (text: string, input: number, created = 0) =>
  * A 200k window compacts at 170k. The first response measured 80k, so a background summary starts half that room,
  * 45k, before the threshold, at 125k. `near` ends past that point; `due` continues it past the threshold.
  */
-const precomputeHistory = () => {
-  const near = [textUser("First question"), measured("First answer", 80_000), textUser("Second question")]
-  const anchor = measured("Second answer", 156_000)
+const precomputeHistory = (created = 0) => {
+  const near = [textUser("First question"), measured("First answer", 80_000, created), textUser("Second question")]
+  const anchor = measured("Second answer", 156_000, created)
   const due = [...near, anchor, textUser("Third question"), measured("Third answer", 182_000)]
   return { near: [...near, anchor], due, anchor }
 }
@@ -1224,6 +1239,61 @@ const summaryFixture = Effect.fnUntraced(function* (messages: readonly SessionMe
       compaction.compact({ reason: "manual", context: input, inputID: SessionMessage.ID.create() }),
   }
 })
+
+for (const background of [false, true])
+  retirementIt.live(
+    `compaction dispatch observes remote retirement before ${background ? "cached background retry" : "missing-headings nudge"}`,
+    () =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        const value = yield* summaryFixture(precomputeHistory(Date.now()).near)
+        responseOverride = () =>
+          Stream.fromEffect(Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))).pipe(
+            Stream.drain,
+            Stream.concat(
+              Stream.make(
+                background
+                  ? LLMEvent.finish({ reason: { normalized: "unknown" } })
+                  : LLMEvent.textDelta({ id: "summary", text: "Missing all required headings" }),
+              ),
+            ),
+          )
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            event.decision = { retry: true, delay: 0 }
+          }),
+        )
+        let admissions = 0
+        if (background)
+          yield* value.compaction.precompute(
+            Effect.succeed(value.context),
+            undefined,
+            Effect.sync(() => {
+              admissions++
+            }),
+          )
+        const work = yield* value.run().pipe(Effect.exit, Effect.forkScoped)
+        yield* Deferred.await(entered)
+        const database = yield* Database.Service
+        yield* retireFromConnection(database, value.context.session.id)
+        yield* Deferred.succeed(release, undefined)
+        const result = yield* Fiber.join(work)
+        expect(Exit.isFailure(result)).toBe(true)
+        if (Exit.isFailure(result))
+          expect(Cause.squash(result.cause)).toMatchObject({ reason: "retired", rootID: value.context.session.id })
+        expect(requests).toHaveLength(1)
+        expect(admissions).toBe(background ? 1 : 0)
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            responseOverride = undefined
+          }),
+        ),
+      ),
+  )
 
 for (const background of [false, true]) {
   it.effect(`summary cache prefix uses measured input with old reasoning (background=${background})`, () =>

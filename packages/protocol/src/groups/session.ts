@@ -3,6 +3,7 @@ import { SessionInbox } from "@opencode/schema/session-inbox"
 import { PromptInput } from "@opencode/schema/prompt-input"
 import { Session } from "@opencode/schema/session"
 import { SessionContextUsage } from "@opencode/schema/session-context-usage"
+import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 import { SessionStats } from "@opencode/schema/session-stats"
 import { TokenUsage } from "@opencode/schema/token-usage"
 import { Money } from "@opencode/schema/money"
@@ -42,6 +43,7 @@ import { FileDiff } from "@opencode/schema/file-diff"
 import { Form } from "@opencode/schema/form"
 import { PublicSessionMessage } from "./message.js"
 import { LocationQuery } from "./location.js"
+import { RetirementEndpoint } from "./retirement.js"
 
 const SessionActive = Schema.Struct({
   type: Schema.Literal("running"),
@@ -220,7 +222,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           }),
         }),
         success: Schema.Struct({ data: PublicSessionInfo }),
-        error: SessionNotFoundError,
+        error: [SessionNotFoundError, RuntimeDrainingError],
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "session.create",
@@ -405,7 +407,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           }),
         }),
         success: Schema.Struct({ data: SessionInbox.User }),
-        error: [ConflictError, InvalidRequestError, SessionNotFoundError, SkillLoadError],
+        error: [ConflictError, InvalidRequestError, SessionNotFoundError, SkillLoadError, RuntimeDrainingError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(
@@ -429,7 +431,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           delivery: SessionInbox.Delivery.pipe(Schema.optional),
         }),
         success: HttpApiSchema.NoContent,
-        error: [SessionNotFoundError, CommandNotFoundError, CommandExecutionError],
+        error: [SessionNotFoundError, CommandNotFoundError, CommandExecutionError, RuntimeDrainingError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(
@@ -484,7 +486,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           }),
         }),
         success: Schema.Struct({ data: SessionInbox.Synthetic }),
-        error: [ConflictError, SessionNotFoundError],
+        error: [ConflictError, SessionNotFoundError, RuntimeDrainingError],
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "session.synthetic",
@@ -502,7 +504,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           command: Schema.String,
         }),
         success: HttpApiSchema.NoContent,
-        error: [ConflictError, SessionNotFoundError, ServiceUnavailableError],
+        error: [ConflictError, SessionNotFoundError, ServiceUnavailableError, RuntimeDrainingError, InvalidRequestError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(
@@ -522,7 +524,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           delivery: SessionInbox.Delivery.pipe(Schema.optional),
         }),
         success: Schema.Struct({ data: SessionInbox.Compaction }),
-        error: [ConflictError, SessionNotFoundError],
+        error: [ConflictError, SessionNotFoundError, RuntimeDrainingError],
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "session.compact",
@@ -784,7 +786,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           // Same `tokens` and `cost` an assistant message reports for a step.
           data: Schema.Struct({ text: Schema.String, tokens: TokenUsage.Info, cost: Money.USD }),
         }).annotate({ identifier: "SessionGenerateResponse" }),
-        error: [SessionNotFoundError, ServiceUnavailableError],
+        error: [SessionNotFoundError, ServiceUnavailableError, RuntimeDrainingError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(
@@ -848,7 +850,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
       HttpApiEndpoint.post("session.background", "/api/session/:sessionID/background", {
         params: { sessionID: Session.ID },
         success: HttpApiSchema.NoContent,
-        error: SessionNotFoundError,
+        error: [SessionNotFoundError, RuntimeDrainingError],
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "session.background",
@@ -987,3 +989,4 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         description: "Experimental session routes.",
       }),
     )
+    .add(RetirementEndpoint)

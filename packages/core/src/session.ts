@@ -145,7 +145,7 @@ export interface Interface {
     },
     InvalidListCursorError
   >
-  readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError>
+  readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError | RuntimeDrainingError>
   readonly fork: (
     input: ForkInput,
   ) => Effect.Effect<SessionSchema.Info, NotFoundError | MessageNotFoundError | ForkEmptyError>
@@ -252,7 +252,11 @@ export interface Interface {
     delivery?: SessionInbox.Delivery
   }) => Effect.Effect<
     void,
-    NotFoundError | Command.NotFoundError | Command.ExecutionError | FileSystem.DirectoryNotFoundError
+    | NotFoundError
+    | Command.NotFoundError
+    | Command.ExecutionError
+    | FileSystem.DirectoryNotFoundError
+    | RuntimeDrainingError
   >
   readonly shell: (
     input: Parameters<Session.Handle["shell"]>[0] & { sessionID: SessionSchema.ID },
@@ -321,6 +325,8 @@ const layer = Layer.effect(
     const result = Service.of({
       create: Effect.fn("Session.create")(function* (input) {
         const sessionID = input.id ?? SessionSchema.ID.create()
+        yield* SessionRetirement.assertOpen(db, sessionID)
+        if (input.parentID) yield* SessionRetirement.assertOpen(db, input.parentID)
         const recorded = yield* store.get(sessionID)
         if (recorded) return recorded
         const parent = input.parentID ? yield* store.get(input.parentID) : undefined
@@ -348,23 +354,35 @@ const layer = Layer.effect(
               permissions: input.permissions ?? parent?.permissions,
               model: input.model,
             },
-            { location },
+            {
+              location,
+              commit: () =>
+                SessionRetirement.assertOpen(db, input.parentID ?? sessionID).pipe(
+                  Effect.orDie,
+                  Effect.andThen(input.parentID ? Effect.void : RetirementCoverage.created(db, sessionID)),
+                ),
+            },
           )
           .pipe(
             Effect.as({ type: "created" } as const),
-            Effect.catchDefect((defect) => {
-              if (!(defect instanceof SessionProjector.SessionAlreadyProjected)) {
-                return Effect.die(defect)
-              }
-              // Concurrent creation lost the projection race. The existing Session identity wins.
-              return store
-                .get(sessionID)
-                .pipe(
-                  Effect.flatMap((session) =>
-                    session ? Effect.succeed({ type: "existing", session } as const) : Effect.die(defect),
-                  ),
-                )
-            }),
+            Effect.catchDefect(
+              (defect): Effect.Effect<{ type: "existing"; session: SessionSchema.Info }, RuntimeDrainingError> =>
+                Effect.gen(function* () {
+                  if (defect instanceof RuntimeDrainingError) return yield* Effect.fail(defect)
+                  // A committed retirement can reject projection before the commit callback runs.
+                  yield* SessionRetirement.assertOpen(db, sessionID)
+                  if (input.parentID) yield* SessionRetirement.assertOpen(db, input.parentID)
+                  if (!(defect instanceof SessionProjector.SessionAlreadyProjected)) return yield* Effect.die(defect)
+                  // Concurrent creation lost the projection race. The existing Session identity wins.
+                  return yield* store
+                    .get(sessionID)
+                    .pipe(
+                      Effect.flatMap((session) =>
+                        session ? Effect.succeed({ type: "existing", session } as const) : Effect.die(defect),
+                      ),
+                    )
+                }),
+            ),
           )
         if (projected.type === "existing") return projected.session
         const inherited =
@@ -529,6 +547,7 @@ const layer = Layer.effect(
         ),
       prompt: (input, onAccepted) => sessions.operations.prompt(input.sessionID, input, onAccepted),
       generate: Effect.fn("Session.generate")(function* (input) {
+        yield* SessionRetirement.assertOpen(db, input.sessionID)
         const session = yield* result.get(input.sessionID)
         const { sessionID: _, ...rest } = input
         return yield* SessionGenerate.generate({ ...rest, session }).pipe(
@@ -539,9 +558,11 @@ const layer = Layer.effect(
         )
       }),
       command: Effect.fn("Session.command")(function* (input) {
+        yield* SessionRetirement.assertOpen(db, input.sessionID)
         const session = yield* result.get(input.sessionID)
         return yield* SessionCommand.execute({ ...input, session }).pipe(
           Effect.provideService(Instance.Service, instances),
+          Effect.provideService(Database.Service, database),
         )
       }),
       shell: (input) => sessions.operations.shell(input.sessionID, input),

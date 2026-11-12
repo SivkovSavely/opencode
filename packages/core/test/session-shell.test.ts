@@ -3,6 +3,10 @@ import fs from "fs/promises"
 import path from "path"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schedule, Stream, Tracer } from "effect"
 import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { RuntimeDrainingError, SessionRetirement } from "@opencode/core/session/retirement"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -59,11 +63,14 @@ const executionLayer = Layer.effect(
 )
 
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Bus.node, Session.node, SessionExecution.node, LocationServiceMap.node]), [
-    Bus.node.replace(Bus.configured({ persist: true })),
-    SessionExecution.node.replace(executionLayer.pipe(Layer.provide(controlLayer))),
-    offlineModels,
-  ]).pipe(Layer.provideMerge(controlLayer)),
+  AppNodeBuilder.build(
+    LayerNode.group([Bus.node, Database.node, Session.node, SessionExecution.node, LocationServiceMap.node]),
+    [
+      Bus.node.replace(Bus.configured({ persist: true })),
+      SessionExecution.node.replace(executionLayer.pipe(Layer.provide(controlLayer))),
+      offlineModels,
+    ],
+  ).pipe(Layer.provideMerge(controlLayer)),
 )
 
 const setup = Effect.gen(function* () {
@@ -125,6 +132,67 @@ const launch = Effect.fn(function* (fixture: Effect.Success<typeof setup>, name:
 })
 
 describe("Session.shell", () => {
+  it.live("managed Session shells refuse host fallback without recording a synthetic failure", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const command =
+        process.platform === "win32"
+          ? "New-Item forbidden-managed-session -ItemType File"
+          : "touch forbidden-managed-session"
+      const rejected = yield* fixture.session
+        .shell({ sessionID: fixture.created.id, command })
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]")), Effect.flip)
+      expect(rejected).toBeInstanceOf(ManagedProfile.Error)
+      expect(yield* fixture.shell.list()).toEqual([])
+      expect(
+        yield* Effect.promise(() => Bun.file(path.join(fixture.tmp.path, "forbidden-managed-session")).exists()),
+      ).toBe(false)
+      expect(yield* fixture.session.messages({ sessionID: fixture.created.id })).toEqual([])
+    }),
+  )
+  it.live("retirement blocks direct session shells before admission and after asynchronous shell hooks", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const db = (yield* Database.Service).db
+      const retirement = SessionRetirement.make(db)
+      const locations = yield* LocationServiceMap.Service
+      const hooks = yield* PluginHooks.Service.pipe(Effect.provide(locations.get(fixture.created.location)))
+      yield* hooks.register("shell", "create.before", () =>
+        retirement.retire(fixture.created.id).pipe(Effect.asVoid, Effect.orDie),
+      )
+      const command = process.platform === "win32" ? "New-Item forbidden-start -ItemType File" : "touch forbidden-start"
+      const late = yield* fixture.session.shell({ sessionID: fixture.created.id, command }).pipe(Effect.flip)
+      expect(late).toBeInstanceOf(RuntimeDrainingError)
+      const entry = yield* fixture.session.shell({ sessionID: fixture.created.id, command }).pipe(Effect.flip)
+      expect(entry).toBeInstanceOf(RuntimeDrainingError)
+      expect(yield* fixture.shell.list()).toEqual([])
+      expect(yield* Effect.promise(() => Bun.file(path.join(fixture.tmp.path, "forbidden-start")).exists())).toBe(false)
+      expect(fixture.control.wakes).toEqual([])
+    }),
+  )
+
+  it.live("the detached native shell launch checks its boundary after preparation and before spawning", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const db = (yield* Database.Service).db
+      const command =
+        process.platform === "win32" ? "New-Item forbidden-boundary -ItemType File" : "touch forbidden-boundary"
+      const failure = yield* fixture.shell
+        .create(
+          { command, metadata: { sessionID: fixture.created.id } },
+          () => SessionRetirement.make(db).retire(fixture.created.id).pipe(Effect.asVoid, Effect.orDie),
+          undefined,
+          SessionRetirement.assertOpen(db, fixture.created.id),
+        )
+        .pipe(Effect.flip)
+      expect(failure).toBeInstanceOf(RuntimeDrainingError)
+      expect(yield* fixture.shell.list()).toEqual([])
+      expect(yield* Effect.promise(() => Bun.file(path.join(fixture.tmp.path, "forbidden-boundary")).exists())).toBe(
+        false,
+      )
+    }),
+  )
+
   it.live("runs shells concurrently with an active model and waits for each shell's own completion", () =>
     Effect.gen(function* () {
       const fixture = yield* setup

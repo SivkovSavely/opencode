@@ -11,6 +11,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Bus } from "./bus.js"
 import { State } from "./state.js"
+import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 
 export const Info = Command.Info
 export type Info = Command.Info
@@ -57,11 +58,11 @@ export interface Interface extends State.Transformable<Editor> {
   readonly prepare: (input: {
     readonly name: string
     readonly invocation: Invocation
-  }) => Effect.Effect<Prepared, NotFoundError | ExecutionError>
+  }) => Effect.Effect<Prepared, NotFoundError | ExecutionError | RuntimeDrainingError>
   readonly execute: (input: {
     readonly name: string
     readonly invocation: Invocation
-  }) => Effect.Effect<void, NotFoundError | ExecutionError>
+  }) => Effect.Effect<void, NotFoundError | ExecutionError | RuntimeDrainingError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Command") {}
@@ -122,7 +123,11 @@ export const layer = Layer.effect(
                 : {}),
             },
           })),
-          Effect.mapError((error) => new ExecutionError({ command: input.name, message: errorMessage(error) })),
+          Effect.mapError((error) =>
+            error instanceof RuntimeDrainingError
+              ? error
+              : new ExecutionError({ command: input.name, message: errorMessage(error) }),
+          ),
         )
       }),
       execute: Effect.fn("Command.execute")(function* (input) {
@@ -131,7 +136,11 @@ export const layer = Layer.effect(
           return yield* new NotFoundError({ command: input.name, message: `Command not found: ${input.name}` })
         return yield* definition.execute(input.invocation).pipe(
           Effect.tapError((error) => Effect.logError("command execution failed", { command: input.name, error })),
-          Effect.mapError((error) => new ExecutionError({ command: input.name, message: errorMessage(error) })),
+          Effect.mapError((error) =>
+            error instanceof RuntimeDrainingError
+              ? error
+              : new ExecutionError({ command: input.name, message: errorMessage(error) }),
+          ),
         )
       }),
     })

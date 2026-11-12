@@ -115,6 +115,8 @@ import type {
   ExperimentalSessionInstructionsEntryRemoveOutput,
   ExperimentalSessionLogInput,
   ExperimentalSessionLogOutput,
+  ExperimentalSessionRetireInput,
+  ExperimentalSessionRetireOutput,
   MessageListInput,
   MessageListOutput,
   ModelListInput,
@@ -1021,6 +1023,15 @@ const EndpointExperimentalSessionLog = (raw: RawClient["server.session"]) => (in
     ),
   )
 
+const EndpointExperimentalSessionRetire =
+  (raw: RawClient["server.session"]) => (input: ExperimentalSessionRetireInput) =>
+    preserveEffect<ExperimentalSessionRetireOutput>()(
+      raw["session.retire"]({ params: { sessionID: input["sessionID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
   stats: EndpointExperimentalSessionStats(raw),
   import: EndpointExperimentalSessionImport(raw),
@@ -1038,6 +1049,7 @@ const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
     },
   },
   log: EndpointExperimentalSessionLog(raw),
+  retire: EndpointExperimentalSessionRetire(raw),
 })
 
 const EndpointMessageList = (raw: RawClient["server.message"]) => (input: MessageListInput) =>

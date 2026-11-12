@@ -41,6 +41,7 @@ import { Money } from "@opencode/schema/money"
 import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { testEffect } from "./lib/effect"
+import { retirementDatabase, retireFromConnection } from "./fixture/retirement"
 
 let requests: LLMRequest[] = []
 let selectedSmall: Model.Info | undefined
@@ -109,7 +110,7 @@ const smallModels = Layer.mock(Model.Service, {
   small: () => Effect.succeed(selectedSmall),
   get: (_providerID, modelID) => Effect.succeed(modelID === selectedPrimary?.id ? selectedPrimary : undefined),
 })
-const it = testEffect(
+const fixture = (database = Database.node) =>
   AppNodeBuilder.build(
     LayerNode.group([
       Database.node,
@@ -121,14 +122,16 @@ const it = testEffect(
       SessionTitle.node,
     ]),
     [
+      Database.node.replace(database),
       aiClient.replace(client),
       Model.node.replace(smallModels),
       SessionRunnerModel.node.replace(models),
       Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
       PluginSupervisor.node.replace(Layer.empty),
     ],
-  ),
-)
+  )
+const it = testEffect(fixture())
+const retirementIt = testEffect(fixture(retirementDatabase))
 
 const insertSession = (id: Session.ID, title?: string, created?: number, model?: Model.Ref) =>
   Effect.gen(function* () {
@@ -406,6 +409,46 @@ const primaryRef = (variant?: string) =>
     id: Model.ID.make("title-model"),
     ...(variant ? { variant: Model.VariantID.make(variant) } : {}),
   })
+
+for (const boundary of ["preparation", "fallback"] as const)
+  retirementIt.live(`title dispatch observes remote retirement during ${boundary}`, () =>
+    Effect.gen(function* () {
+      selectedSmall = lowSmall
+      yield* enableTitleAgent
+      const id = Session.ID.create()
+      yield* insertSession(id, undefined, undefined, primaryRef("high"))
+      yield* prompt(id, "Do not dispatch a title after retirement")
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      if (boundary === "preparation") {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "model.request", () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+      }
+      if (boundary === "fallback")
+        titleStream = () =>
+          requests.length === 1
+            ? Stream.fromEffect(
+                Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              ).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fail(providerRejected({ message: "small title failed" }))),
+              )
+            : successfulTitle()
+      const title = yield* SessionTitle.Service
+      const work = yield* title.generate(id).pipe(Effect.forkScoped)
+      yield* Deferred.await(entered)
+      const database = yield* Database.Service
+      yield* retireFromConnection(database, id)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(work)
+      expect(requests).toHaveLength(boundary === "preparation" ? 0 : 1)
+      const store = yield* SessionStore.Service
+      expect((yield* store.get(id))?.title).not.toBe("Generated Title")
+    }),
+  )
 const primaryInfo = (variants: string[]) =>
   Model.Info.make({
     ...Model.Info.default(Provider.ID.make("test"), Model.ID.make("title-model")),

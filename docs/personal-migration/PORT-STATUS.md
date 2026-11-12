@@ -1,5 +1,67 @@
 # Personal V1 to V2 port status
 
+## Current F024 parent integration - 2026-11-12
+
+F024 now has a native durable ancestry retirement barrier, nonjoining local
+cancellation with expected fence-revocation settlement, an authenticated
+experimental Session retirement endpoint, startup-captured managed plugin/shell
+policy, and irreversible fresh-root coverage evidence. The independent review
+budget is exhausted (3/3): final Pass 3 inspected all 57 tracked changed hunks,
+all 17 then-new files and native callers, and reported three P2 findings. There
+is no clean independent verdict, and the final corrections have not been
+independently re-reviewed. The documented native baseline is accepted after
+parent integration, not full acceptance of later-owned integrations.
+Pass 3 now fences every summary/native compaction and title dispatch against
+committed retirement, independently of cached background lifecycle admission.
+Exact own cancelled fence+1 retirement at terminal CAS aborts the stale Bus
+transaction and reconciles without poisoning safe drain; successor ownership
+and unrelated SQL defects remain failures. Four dispatch races and the terminal
+race genuinely failed before their corrections. Nine focused cases passed ten
+randomized repetitions; the 18-owner Core run passed 825 tests (11 skipped).
+`/tmp/opencode/f024-work/PASS3-REPORT.md` indexes safe evidence, the expanded scope
+and unchanged generated manifests. The bounded final parent integration probe
+confirmed projection deletion in that settlement window fails earlier in native
+Bus message projection (foreign key), before terminal CAS, with or without
+retirement. Membership/admission remain fenced, but safe drain stays blocked by
+that SQL failure. Production was not changed speculatively; the exact limitation
+and retained controls are recorded in `/tmp/opencode/f024-work/PASS3-FINAL-REPORT.md`.
+This is not a fourth review or a new clean verdict.
+Earlier Pass 2 read all 17 new files/full authority but not all
+57 tracked tests/generated hunks or all callers; no clean verdict. Its verified
+compaction reuse race now has ten genuine pre-fix failures followed by ten passes:
+native exact-ID/pending reuse and Session pre-wake boundaries recheck retirement.
+The seven-file Core run passed 262 tests; 20 randomized repetitions at seed 2413
+passed 200 race cases. `/tmp/opencode/f024-work/PASS2-REPORT.md` indexes safe evidence
+and the exact five-path correction delta. Pass 1 was incomplete and gave no clean verdict:
+selected hunks/core policies were inspected, but four new migrations and three new
+retirement test files were unread in that review. Both verified P2 findings now
+have red-green corrections: barrier-confirmed typed child-create failure and exact
+registry-version approval before installation. Core's 14 owners passed 496 tests
+(11 skipped), and four focused cases passed 20 randomized repetitions at seed 2411. `/tmp/opencode/f024-work/PASS1-REPORT.md` indexes safe logs and the exact delta;
+the parent's subsequent canonical/review results do not certify the latest delta.
+The [operating guide and full 10R/6M/56A/12D crosswalk](root-retirement.md) distinguish
+implemented V2 adaptations, narrow zero-command status proof, permanently retired
+F027/A47-49 requirements, and specific F025/F028/F029/F030/F031 future integrations.
+
+F026's native schema-stage guards/fixtures evolve with the generated retirement
+tables. SQL joins no uncooperative cleanup; ordinary Stop/Archive/Delete are not
+retirement. Public errors and the experimental endpoint use native Protocol,
+OpenAPI, Client and CLI generation, not hand-edited generated output. Private
+disposable evidence lives under `/tmp/opencode/f024-work/phase2-*`; Phase1 manifests
+remain historical. The initial credential-bearing generator log is excluded from
+shareable evidence and was not read or reused in Phase2. No installed/live service,
+profile, provider, WorkQueue, signing workflow or user window was used.
+
+Final parent validation passed 869 Core tests (12 skipped, no failures; 5,560
+assertions across 21 files, seed 2418) and all 35 canonical check tasks. The parent
+inspected all final source changes and all 18 new files in the 80-path scope.
+Generated outputs remained stable; the cached inspection and authorized local
+commit proof are recorded in `/tmp/opencode/f024-work/PARENT-FINAL-INTEGRATION.md`.
+The projection-deletion limitation above remains open and is not a passing
+safe-drain guarantee. Existing broader non-greens, E2E13 and entry0/3/null remain
+unassessed and unchanged; targeted results do not establish suite health or neutrality.
+Historical acceptance records below are preserved verbatim.
+
 ## Current F026 parent integration - 2026-11-12
 
 F026 is **verified for the documented supported native baseline after parent

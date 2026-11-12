@@ -1,10 +1,13 @@
 import { describe, expect } from "bun:test"
 import { Database } from "bun:sqlite"
+import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { chmodSync, mkdirSync } from "node:fs"
 import path from "node:path"
 import { Cause, Effect, Exit, Layer, Schema } from "effect"
 import { layer, Service } from "@opencode/core/database/database"
 import { DatabaseCompatibility } from "@opencode/core/database/compatibility"
+import { DatabaseMigration } from "@opencode/core/database/migration"
+import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
 import { migrations } from "@opencode/core/database/migration.gen"
 import { sqliteLayer } from "@opencode/core/database/sqlite.bun"
 import { SqlClient } from "effect/sql"
@@ -14,6 +17,51 @@ import { encodedEventPayloads } from "./fixture/encoded-events"
 import { databaseHistory, previousDatabaseHistory, previousV2Migrations } from "./fixture/database-history"
 import { failedCleanupProbe, identifierProbe, resultNamesProbe, snapshotProbe } from "./fixture/database-probe"
 import { it } from "./lib/effect"
+
+it.live("upgrades the native automation lineage with pending retirement migrations", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const filename = path.join(directory.path, "native.sqlite")
+    const retirement = new Set([
+      "20261112030338_session_retirement",
+      "20261112030400_retirement_guards",
+      "20261112040341_retirement_coverage",
+      "20261112040400_retirement_coverage_guards",
+    ])
+    yield* Effect.gen(function* () {
+      const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+      yield* DatabaseMigration.applyOnly(db, migrations.filter((migration) => !retirement.has(migration.id)))
+    }).pipe(
+      Effect.provide(SqliteClient.layer({ filename, disableWAL: true })),
+      Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+      Effect.scoped,
+    )
+    const before = yield* Effect.promise(() => Bun.file(filename).bytes())
+    yield* DatabaseCompatibility.preflight(
+      filename,
+      sqliteLayer({ filename, readonly: true, create: false, disableWAL: true }),
+    )
+    expect(Buffer.from(yield* Effect.promise(() => Bun.file(filename).bytes())).equals(before)).toBe(true)
+    yield* Effect.gen(function* () {
+      const database = yield* Service
+      expect(yield* database.db.all("SELECT id FROM migration WHERE id LIKE '20261112%' ORDER BY id")).toEqual(
+        [...retirement].sort().map((id) => ({ id })),
+      )
+      expect(yield* database.db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'automation'")).toEqual(
+        [{ name: "automation" }],
+      )
+      expect(
+        yield* database.db.all(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'retirement_coverage_session_insert'",
+        ),
+      ).toEqual([{ name: "retirement_coverage_session_insert" }])
+    }).pipe(
+      Effect.provide(layer({ path: filename })),
+      Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+      Effect.scoped,
+    )
+  }),
+)
 
 it.live("admits the complete retained native V2 journal before the split without changing the source", () =>
   Effect.gen(function* () {
@@ -533,6 +581,31 @@ const incompatibleStages = [
     through: "20261109010258_session_execution",
     change: "DROP TABLE session_execution",
     reason: ["session_execution", "20261109010258_session_execution"],
+  },
+  {
+    name: "missing completed root retirement membership",
+    through: "20261112030338_session_retirement",
+    change: "DROP TABLE session_retirement_member",
+    reason: ["session_retirement_member", "20261112030338_session_retirement"],
+  },
+  {
+    name: "root retirement schema ahead of journal",
+    through: "20261109040619_child_project_binding",
+    change: "CREATE TABLE session_retirement (root_id TEXT PRIMARY KEY, time_created INTEGER NOT NULL)",
+    reason: ["session_retirement", "20261112030338_session_retirement"],
+  },
+  {
+    name: "missing completed retirement coverage",
+    through: "20261112040341_retirement_coverage",
+    change: "DROP TABLE session_retirement_coverage",
+    reason: ["session_retirement_coverage", "20261112040341_retirement_coverage"],
+  },
+  {
+    name: "retirement coverage ahead of journal",
+    through: "20261112030400_retirement_guards",
+    change:
+      "CREATE TABLE session_retirement_coverage (root_id TEXT PRIMARY KEY, eligible INTEGER NOT NULL, reason TEXT)",
+    reason: ["session_retirement_coverage", "20261112040341_retirement_coverage"],
   },
   {
     name: "schema ahead of its migration journal",

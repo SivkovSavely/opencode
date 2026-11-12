@@ -64,6 +64,11 @@ export async function isRegistryPackage(pkg: string) {
   return (await parse(pkg))?.type === "registry"
 }
 
+export async function isExactRegistryPackage(pkg: string) {
+  const target = await parse(pkg)
+  return target?.type === "registry" && !target.mutable
+}
+
 export async function isInstallablePackage(pkg: string) {
   return (await parse(pkg)) !== undefined
 }

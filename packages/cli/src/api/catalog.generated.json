@@ -10436,6 +10436,34 @@
       "RelativePath": {
         "type": "string"
       },
+      "RootRetirementErrorEncoded": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": [
+              "RootRetirementError"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "not_found",
+              "not_root",
+              "unavailable"
+            ]
+          },
+          "rootID": {
+            "$ref": "#/components/schemas/Session.ID"
+          }
+        },
+        "required": [
+          "_tag",
+          "reason",
+          "rootID"
+        ],
+        "additionalProperties": false
+      },
       "Rpc.Input": {
         "type": "object",
         "properties": {
@@ -10513,6 +10541,32 @@
           "_tag",
           "type",
           "message"
+        ],
+        "additionalProperties": false
+      },
+      "RuntimeDrainingErrorEncoded": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": [
+              "RuntimeDrainingError"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "retired"
+            ]
+          },
+          "rootID": {
+            "$ref": "#/components/schemas/Session.ID"
+          }
+        },
+        "required": [
+          "_tag",
+          "reason",
+          "rootID"
         ],
         "additionalProperties": false
       },
@@ -14275,6 +14329,34 @@
           "preparationRetryAt",
           "warning",
           "reconciliation"
+        ],
+        "additionalProperties": false
+      },
+      "SessionRetirement.Result": {
+        "type": "object",
+        "properties": {
+          "rootSessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "sessionIDs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Session.ID"
+            }
+          },
+          "commandStatus": {
+            "type": "string",
+            "enum": [
+              "draining",
+              "drained",
+              "unknown"
+            ]
+          }
+        },
+        "required": [
+          "rootSessionID",
+          "sessionIDs",
+          "commandStatus"
         ],
         "additionalProperties": false
       },
@@ -27676,6 +27758,29 @@
         }
       ],
       "transport": "sse"
+    },
+    {
+      "operationId": "experimental.session.retire",
+      "command": [
+        "experimental",
+        "session",
+        "retire"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/session/{sessionID}/retire",
+      "summary": "Permanently retire a Session root",
+      "description": "Experimental: may change without compatibility guarantees. Commits a permanent ancestry admission barrier before requesting local cancellation. Does not join uncooperative cleanup. Retry after a lost response to observe current status; retirement is not proof external effects stopped.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        }
+      ],
+      "transport": "http"
     },
     {
       "operationId": "experimental.session.retry",
