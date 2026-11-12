@@ -262,6 +262,78 @@ describe("DatabaseMigration", () => {
     )
   })
 
+  test("historical fence additive migrations match fresh schema without retrofitting coverage", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.apply(db)
+        const objects = () =>
+          db.all(sql`SELECT name, sql FROM sqlite_master WHERE name LIKE 'historical_%' ORDER BY name`)
+        const expected = yield* objects()
+        const triggers = yield* db.all<{ name: string }>(
+          sql`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'historical_%'`,
+        )
+        for (const trigger of triggers) yield* db.run(sql.raw(`DROP TRIGGER "${trigger.name}"`))
+        yield* db.run(sql`DROP TABLE historical_fence_identity`)
+        yield* db.run(sql`DROP TABLE historical_fence_evidence`)
+        yield* db.run(
+          sql`DELETE FROM migration WHERE id IN ('20261112162425_historical_fence', '20261112162500_historical_fence_guards')`,
+        )
+        yield* db.run(
+          sql`INSERT INTO session_retirement_coverage(root_id, eligible, reason) VALUES ('ses_historical_fixture', 0, 'historical state')`,
+        )
+        yield* DatabaseMigration.apply(db)
+        const identity = yield* db.get(sql`SELECT * FROM historical_fence_identity`)
+        yield* DatabaseMigration.apply(db)
+        expect(yield* objects()).toEqual(expected)
+        expect(yield* db.get(sql`SELECT * FROM historical_fence_identity`)).toEqual(identity)
+        expect(yield* db.all(sql`SELECT * FROM historical_fence_evidence`)).toEqual([])
+        expect(yield* db.get(sql`SELECT * FROM session_retirement_coverage`)).toEqual({
+          root_id: "ses_historical_fixture",
+          eligible: 0,
+          reason: "historical state",
+        })
+      }),
+    )
+  })
+
+  test("prune additive migrations match fresh schema without changing existing partial evidence", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.apply(db)
+        const objects = () => db.all(sql`SELECT name, sql FROM sqlite_master WHERE name LIKE '%prune%' ORDER BY name`)
+        const expected = yield* objects()
+        const triggers = yield* db.all<{ name: string }>(
+          sql`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%prune%'`,
+        )
+        for (const trigger of triggers) yield* db.run(sql.raw(`DROP TRIGGER "${trigger.name}"`))
+        yield* db.run(sql`DROP TABLE session_prune`)
+        yield* db.run(
+          sql`DELETE FROM migration WHERE id IN ('20261112174537_session_prune', '20261112174600_prune_guards')`,
+        )
+        yield* db.run(
+          sql`INSERT INTO session_retirement_coverage(root_id, eligible, reason) VALUES ('ses_unrelated_coverage', 1, NULL)`,
+        )
+        yield* DatabaseMigration.apply(db)
+        expect(yield* objects()).toEqual(expected)
+        expect(yield* db.all(sql`SELECT * FROM session_prune`)).toEqual([])
+        expect(
+          yield* db.get(sql`SELECT eligible FROM session_retirement_coverage WHERE root_id = 'ses_unrelated_coverage'`),
+        ).toEqual({ eligible: 1 })
+        yield* db.run(
+          sql`INSERT INTO session_prune(session_id, root_id, binding, receipt, evidence_hash, time_created) VALUES ('ses_child', 'ses_root', '{}', '{}', 'fixture', 1)`,
+        )
+        const prior = yield* db.all(sql`SELECT * FROM session_prune`)
+        yield* DatabaseMigration.apply(db)
+        expect(yield* db.all(sql`SELECT * FROM session_prune`)).toEqual(prior)
+        expect(yield* db.get(sql`SELECT eligible FROM session_retirement_coverage WHERE root_id = 'ses_root'`)).toEqual(
+          { eligible: 0 },
+        )
+      }),
+    )
+  })
+
   test("drops the unused session_pending table and its indexes", async () => {
     await run(
       Effect.gen(function* () {

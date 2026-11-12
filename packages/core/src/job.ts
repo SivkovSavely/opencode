@@ -9,6 +9,7 @@ import {
   Deferred,
   Effect,
   Exit,
+  Fiber,
   Layer,
   Option,
   Ref,
@@ -99,6 +100,7 @@ type Active = {
   backgrounded: Deferred.Deferred<Info>
   scope: Scope.Closeable
   generation: number
+  owner: Deferred.Deferred<Fiber.Fiber<void>>
   blockingSessions: Map<SessionSchema.ID, number>
   isBackgrounded: boolean
   settling: boolean
@@ -190,6 +192,7 @@ export interface Interface {
   readonly cancel: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>
   /** With `quiet`, like a quiet `cancel` for each job: none of them sends a notice. */
   readonly cancelSession: (sessionID: SessionSchema.ID, options?: { readonly quiet?: boolean }) => Effect.Effect<Info[]>
+  readonly captureSession: (sessionIDs: readonly SessionSchema.ID[]) => Effect.Effect<readonly Effect.Effect<void>[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
   readonly backgroundJobs: Effect.Effect<readonly JobList.Item[]>
@@ -275,6 +278,8 @@ export const make = Effect.gen(function* () {
   const updated = (listed: JobInfo | undefined) =>
     bus && listed ? bus.publish(Event.Updated, { info: listed }).pipe(Effect.asVoid) : Effect.void
   const listed = (info: Info, recovery: Recovery | undefined) => (recovery ? JobList.item(info, recovery) : undefined)
+  // Terminal result/history entries can disappear before their owner finishes finalizing.
+  const owners = new Map<Scope.Closeable, Active>()
 
   const consume = (id: string, generation: Scope.Closeable) =>
     SynchronizedRef.update(state.jobs, (jobs) => {
@@ -360,6 +365,7 @@ export const make = Effect.gen(function* () {
         if (!job || job.scope !== active.scope) {
           return [{ info: snapshot(terminal(active)), done: active.done, scope: active.scope }, jobs]
         }
+        owners.set(job.scope, job)
         if (job.info.status !== "running") return [{ info: snapshot(job) }, jobs]
         const next = terminal(job)
         if (job.consumed) {
@@ -407,6 +413,7 @@ export const make = Effect.gen(function* () {
             yield* Scope.addFinalizer(scope, Deferred.interrupt(done))
             const notificationID =
               input.notificationID ?? (input.background && input.recovery ? SessionMessage.ID.create() : undefined)
+            const owner = yield* Deferred.make<Fiber.Fiber<void>>()
             const job: Active = {
               info: {
                 id: input.id,
@@ -421,6 +428,7 @@ export const make = Effect.gen(function* () {
               backgrounded,
               scope,
               generation: yield* Ref.updateAndGet(state.generations, (generation) => generation + 1),
+              owner,
               blockingSessions: new Map<SessionSchema.ID, number>(),
               isBackgrounded: input.background === true,
               settling: false,
@@ -433,17 +441,21 @@ export const make = Effect.gen(function* () {
             // Background work becomes durable before its run is forked, so no drain can observe
             // an unmarked period.
             if (job.isBackgrounded) yield* persistBackground(job)
+            owners.set(scope, job)
             return [{ info: snapshot(job), job }, new Map(jobs).set(input.id, job)]
           }),
         )
         if ("job" in result && result.job.isBackgrounded) yield* updated(listed(result.info, result.job.recovery))
-        if ("job" in result)
-          yield* restore(input.run).pipe(
+        if ("job" in result) {
+          const owner = yield* restore(input.run).pipe(
             Effect.exit,
             Effect.flatMap((exit) => settle(input.id, result.job, exit)),
             Effect.asVoid,
             Effect.forkIn(result.job.scope, { startImmediately: true }),
           )
+          owner.addObserver(() => owners.delete(result.job.scope))
+          yield* Deferred.succeed(result.job.owner, owner)
+        }
         return result.info
       }),
     )
@@ -584,17 +596,18 @@ export const make = Effect.gen(function* () {
   // "caller" saves a cancelled outbox row for its notice, "quiet" leaves no row and no entry because the caller
   // reports the cancel itself, and "teardown" (cancelSession) only stops the work.
   // Uninterruptible: once the entry says cancelled, the rest must run, or waiters hang and the work keeps going.
-  const cancelInternal = Effect.fnUntraced(function* (id: string, mode: "caller" | "quiet" | "teardown") {
+  const cancelInternal = Effect.fnUntraced(function* (id: string, mode: "caller" | "quiet" | "teardown", generation?: Scope.Closeable) {
     const quiet = mode === "quiet"
     const completed_at = yield* Clock.currentTimeMillis
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [FinishResult, Map<string, Active>]> {
         const job = jobs.get(id)
-        if (!job) return [{}, jobs]
+        if (!job || (generation && job.scope !== generation)) return [{}, jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job), generation: job.scope }, jobs]
         // Settling work is already reporting its outcome, so a quiet cancel can't keep it from notifying.
         if (quiet && job.settling) return [{ info: snapshot(job) }, jobs]
+        owners.set(job.scope, job)
         const next = {
           ...job,
           blockingSessions: new Map<SessionSchema.ID, number>(),
@@ -833,6 +846,23 @@ export const make = Effect.gen(function* () {
     backgroundAll,
     cancel,
     cancelSession,
+    captureSession: (sessionIDs) =>
+      Effect.gen(function* () {
+        const jobs = yield* SynchronizedRef.get(state.jobs)
+        return [...owners.values()]
+          .filter((owner) => {
+            const current = jobs.get(owner.info.id)
+            const job = current?.scope === owner.scope && current.info.status === "running" ? current : owner
+            return sessionIDs.some((id) => matchesSession(job, id))
+          })
+          .map((job) =>
+            cancelInternal(job.info.id, "teardown", job.scope).pipe(
+              // Scope.close alone does not join a scope whose close has already started.
+              Effect.ensuring(Deferred.await(job.owner).pipe(Effect.andThen(Fiber.await), Effect.asVoid)),
+              Effect.asVoid,
+            ),
+          )
+      }),
     pendingBackground,
     runningBackground,
     backgroundJobs: JobList.read(db, state.jobs),

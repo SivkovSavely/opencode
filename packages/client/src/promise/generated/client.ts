@@ -379,6 +379,12 @@ import type {
   ExperimentalRuntimeStatusOutput,
   ExperimentalRuntimeRestartOutput,
   ExperimentalRuntimeShutdownOutput,
+  ExperimentalMaintenanceIdentityInput,
+  ExperimentalMaintenanceIdentityOutput,
+  ExperimentalMaintenanceEnrollInput,
+  ExperimentalMaintenanceEnrollOutput,
+  ExperimentalMaintenancePruneInput,
+  ExperimentalMaintenancePruneOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2613,6 +2619,46 @@ export function make(options: ClientOptions) {
               path: `/api/experimental/runtime/shutdown`,
               successStatus: 200,
               declaredStatuses: [400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+      },
+      maintenance: {
+        identity: (input?: ExperimentalMaintenanceIdentityInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalMaintenanceIdentityOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/maintenance/identity`,
+              query: { location: input?.["location"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        enroll: (input: ExperimentalMaintenanceEnrollInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalMaintenanceEnrollOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/maintenance/enroll`,
+              query: { location: input["location"] },
+              body: { attestation: input["attestation"], signature: input["signature"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 409],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        prune: (input: ExperimentalMaintenancePruneInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalMaintenancePruneOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/maintenance/prune`,
+              query: { location: input["location"] },
+              body: { sessionID: input["sessionID"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 409],
               empty: false,
             },
             requestOptions,

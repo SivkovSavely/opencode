@@ -27,8 +27,11 @@ import { CodeModeRepl } from "@opencode/core/codemode/repl"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
 import { CodeModeSnapshots } from "@opencode/core/codemode/snapshots"
 import { SessionRetirement } from "@opencode/core/session/retirement"
+import { SessionPrune } from "@opencode/core/session/prune"
+import { HistoricalFence } from "@opencode/core/historical-fence"
 import { RetirementCoverage } from "@opencode/core/session/retirement-coverage"
 import { ManagedProfile } from "@opencode/core/managed-profile"
+import { ManagedCommand } from "@opencode/core/managed-command"
 import { SessionChild } from "@opencode/core/session/child"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -79,6 +82,7 @@ import { TestClock } from "effect/testing"
 import { eq, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { retirementDatabase, retireFromConnection } from "./fixture/retirement"
+import { proof } from "./fixture/historical-fence"
 
 const fixture = (database = Database.node, bus = Bus.node) =>
   AppNodeBuilder.build(
@@ -100,6 +104,331 @@ const it = testEffect(fixture())
 const retirementIt = testEffect(fixture(retirementDatabase, Bus.configured({ persist: true })))
 
 describe("SessionExecution lifecycle", () => {
+  for (const remove of [false, true])
+    retirementIt.live(`prune joins an already cancelling standalone job${remove ? " after result removal" : ""}`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const jobs = yield* Job.Service
+        const root = Session.ID.create()
+        yield* seedSessions(database, [root])
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const captured = yield* Deferred.make<number>()
+        const execution = Context.get(
+          yield* buildExecution(scope, () => Effect.void, undefined, {
+            ...jobs,
+            captureSession: (ids) =>
+              jobs.captureSession(ids).pipe(Effect.tap((effects) => Deferred.succeed(captured, effects.length))),
+          }),
+          SessionExecution.Service,
+        )
+        const cleaning = yield* Deferred.make<void>()
+        const committed = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const order: string[] = []
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* jobs.start({
+          id: "job_prune_already_cancelling",
+          type: "synthetic",
+          recovery: { kind: "shell", sessionID: root, shellID: "synthetic", command: "not-dispatched" },
+          notificationID: SessionMessage.ID.create(),
+          run: Effect.never.pipe(
+            Effect.ensuring(
+              Effect.gen(function* () {
+                order.push("closing")
+                yield* Deferred.succeed(cleaning, undefined)
+                yield* Deferred.await(release)
+                expect(yield* database.db.get(sql`SELECT 1 FROM session_prune WHERE session_id = ${root}`)).toEqual({
+                  "1": 1,
+                })
+                order.push("joined")
+              }).pipe(Effect.orDie),
+            ),
+          ),
+        })
+        yield* jobs.background("job_prune_already_cancelling")
+        const cancellation = yield* jobs.cancel("job_prune_already_cancelling").pipe(Effect.forkScoped)
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* Deferred.await(cleaning)
+        expect(yield* jobs.get("job_prune_already_cancelling")).toMatchObject({ status: "cancelled" })
+        if (remove) {
+          yield* jobs.cancelSession(root)
+          expect(yield* jobs.get("job_prune_already_cancelling")).toBeUndefined()
+        }
+        expect(yield* execution.isActive(root)).toBe(false)
+        yield* bus.listen((event) =>
+          Effect.sync(() => {
+            if (event.type === SessionEvent.Deleted.type) order.push("notified")
+          }),
+        )
+        const prune = yield* SessionPrune.make(
+          database.db,
+          bus,
+          {
+            ...execution,
+            captureCleanup: (ids) =>
+              execution
+                .captureCleanup(ids)
+                .pipe(Effect.map((cleanup) => Deferred.succeed(committed, undefined).pipe(Effect.andThen(cleanup)))),
+          },
+          {
+            databaseID: yield* HistoricalFence.identity(database.db),
+            projectID: Project.ID.global,
+            directory: "/project",
+            workspaceID: null,
+          },
+        )
+          .prune(root)
+          .pipe(Effect.forkScoped)
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* Deferred.await(committed)
+        expect(yield* Deferred.await(captured)).toBe(1)
+        expect(prune.pollUnsafe()).toBeUndefined()
+        expect(order).toEqual(["closing"])
+        expect(cancellation.pollUnsafe()).toBeUndefined()
+        expect(yield* database.db.get(sql`SELECT 1 FROM session_v2 WHERE id = ${root}`)).toBeUndefined()
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(cancellation)
+        expect(yield* Fiber.join(prune)).toMatchObject({ commandStatus: "unknown", historicalCleanup: "unknown" })
+        expect(order).toEqual(["closing", "joined", "notified"])
+      }),
+    )
+
+  retirementIt.live("prune exposes the known post-classification terminal FK failure without a cleanup receipt", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const root = Session.ID.create()
+      yield* seedSessions(database, [root])
+      const classified = yield* Deferred.make<void>()
+      const committed = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const gated = Bus.Service.of({
+        ...bus,
+        publish: (definition, data, options) =>
+          (Object.is(definition, SessionEvent.Execution.Succeeded)
+            ? Deferred.succeed(classified, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void
+          ).pipe(Effect.andThen(bus.publish(definition, data, options))),
+      })
+      const execution = Context.get(
+        yield* buildExecution(scope, () => Effect.void).pipe(Effect.provideService(Bus.Service, gated)),
+        SessionExecution.Service,
+      )
+      yield* execution.configureRuntime(true)
+      const work = yield* execution.resume(root).pipe(Effect.forkScoped)
+      yield* Deferred.await(classified)
+      let notifications = 0
+      yield* bus.listen((event) =>
+        Effect.sync(() => {
+          if (event.type === SessionEvent.Deleted.type) notifications++
+        }),
+      )
+      const captured = {
+        ...execution,
+        captureCleanup: (ids: readonly Session.ID[]) =>
+          execution
+            .captureCleanup(ids)
+            .pipe(Effect.map((cleanup) => Deferred.succeed(committed, undefined).pipe(Effect.andThen(cleanup)))),
+      }
+      const prune = yield* SessionPrune.make(database.db, bus, captured, {
+        databaseID: yield* HistoricalFence.identity(database.db),
+        projectID: Project.ID.global,
+        directory: "/project",
+        workspaceID: null,
+      })
+        .prune(root)
+        .pipe(Effect.forkScoped)
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      yield* Deferred.await(committed)
+      yield* Deferred.succeed(release, undefined)
+      const result = yield* Fiber.await(prune)
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain("terminal settlement failed")
+      const terminal = yield* Fiber.await(work)
+      expect(Exit.isFailure(terminal)).toBe(true)
+      if (Exit.isFailure(terminal)) expect(Cause.pretty(terminal.cause)).toContain("FOREIGN KEY")
+      expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: 1 })
+      expect(yield* SessionRetirement.blockingRoot(database.db, root)).toBe(root)
+      expect(yield* database.db.get(sql`SELECT 1 FROM session_v2 WHERE id = ${root}`)).toBeUndefined()
+      expect(notifications).toBe(0)
+    }),
+  )
+
+  for (const outcome of [
+    "success",
+    "request-interrupted",
+    "listener-failure",
+    "cleanup-failure",
+    "cleanup-result-failure",
+  ] as const)
+    retirementIt.live(`prune joins native jobs and execution after commit before ${outcome} dispatch`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const jobs = yield* Job.Service
+        const cleanupFailure = outcome === "cleanup-failure" || outcome === "cleanup-result-failure"
+        const parent = Session.ID.create()
+        const root = Session.ID.create()
+        yield* seedSessions(database, [parent])
+        yield* seedSessions(database, [root], { parent_id: parent })
+        const entered = yield* Deferred.make<void>()
+        const cleaning = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        const order: string[] = []
+        const context = yield* buildExecution(scope, () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* execution.configureRuntime(true)
+        const work = yield* execution.resume(root).pipe(Effect.forkScoped)
+        yield* Deferred.await(entered)
+        const command = yield* Effect.gen(function* () {
+          if (!cleanupFailure) return
+          const result = { cleanup: "failed" as const, dispatched: true }
+          const completion = Promise.withResolvers<typeof result>()
+          const authorized = Promise.withResolvers<void>()
+          yield* Effect.addFinalizer(() => Effect.sync(() => completion.resolve(result)))
+          const store = yield* SessionStore.Service
+          const commands = yield* ManagedCommand.make(database.db, store, bus)
+          const permit = yield* database.db
+            .select()
+            .from(SessionExecutionTable)
+            .where(eq(SessionExecutionTable.session_id, root))
+            .get()
+          if (!permit) return yield* Effect.die("Missing synthetic command permit")
+          let failed = false
+          const running = yield* commands
+            .runPrepared(
+              permit,
+              Effect.succeed({
+                startPaused: () => Promise.resolve(true),
+                authorize: () => {
+                  authorized.resolve()
+                  return true
+                },
+                completion: completion.promise,
+                cancel: async () => {
+                  if (outcome === "cleanup-result-failure") {
+                    completion.resolve(result)
+                    return result
+                  }
+                  if (failed) return completion.promise
+                  failed = true
+                  throw new Error("synthetic prepared cancellation failure")
+                },
+              }),
+            )
+            .pipe(Effect.forkScoped)
+          yield* Effect.addFinalizer(() => Effect.sync(() => completion.resolve(result)))
+          yield* Effect.promise(() => authorized.promise)
+          return { running, finish: () => completion.resolve(result) }
+        })
+        yield* jobs.start({
+          id: "job_prune_join",
+          type: "synthetic",
+          recovery: {
+            kind: "subagent",
+            parentSessionID: parent,
+            childSessionID: root,
+            agent: "synthetic",
+            description: "disposable child job",
+          },
+          notificationID: SessionMessage.ID.create(),
+          run: Effect.never.pipe(
+            Effect.ensuring(
+              Effect.gen(function* () {
+                // This finalizer takes the same native connection: joining under SQL would deadlock.
+                expect(yield* database.db.get(sql`SELECT 1 FROM session_prune WHERE session_id = ${root}`)).toEqual({
+                  "1": 1,
+                })
+                expect(yield* database.db.get(sql`SELECT 1 FROM session_v2 WHERE id = ${root}`)).toBeUndefined()
+                order.push("committed")
+                yield* Deferred.succeed(cleaning, undefined)
+                yield* Deferred.await(release)
+                order.push("joined")
+              }).pipe(Effect.orDie),
+            ),
+          ),
+        })
+        yield* jobs.background("job_prune_join")
+        yield* bus.listen((event) =>
+          event.type !== "session.deleted"
+            ? Effect.void
+            : Effect.gen(function* () {
+                expect(order).toEqual(["committed", "joined"])
+                expect(yield* execution.isActive(root)).toBe(false)
+                order.push("notified")
+                if (outcome === "listener-failure") yield* Effect.die("synthetic notification failure")
+              }),
+        )
+        const prune = yield* SessionPrune.make(database.db, bus, execution, {
+          databaseID: yield* HistoricalFence.identity(database.db),
+          projectID: Project.ID.global,
+          directory: "/project",
+          workspaceID: null,
+        })
+          .prune(root)
+          .pipe(Effect.forkScoped)
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* Deferred.await(cleaning)
+        if (outcome === "cleanup-result-failure" && command) {
+          const completed = yield* Fiber.join(command.running)
+          expect(completed.result.cleanup).toBe("failed")
+          expect(
+            yield* database.db.get(sql`SELECT state FROM managed_command WHERE id = ${completed.commandID}`),
+          ).toEqual({ state: "unknown" })
+          expect(yield* ManagedCommand.unresolved(database.db, parent)).toBe(true)
+        }
+        expect(prune.pollUnsafe()).toBeUndefined()
+        expect(order).toEqual(["committed"])
+        const cancelled =
+          outcome === "request-interrupted"
+            ? yield* Fiber.interrupt(prune).pipe(Effect.forkChild({ startImmediately: true }))
+            : undefined
+        expect(order).toEqual(["committed"])
+        if (cancelled) expect(cancelled.pollUnsafe()).toBeUndefined()
+        yield* Deferred.succeed(release, undefined)
+        const result = yield* Fiber.await(prune)
+        if (cancelled) yield* Fiber.join(cancelled)
+        if (outcome === "cleanup-result-failure") {
+          expect(yield* SessionRetirement.blockingRoot(database.db, root)).toBe(parent)
+          expect(yield* database.db.get(sql`SELECT 1 FROM session_v2 WHERE id = ${root}`)).toBeUndefined()
+          expect(
+            yield* database.db.get(sql`SELECT json_extract(receipt, '$.commandStatus') AS commandStatus,
+            json_extract(receipt, '$.historicalCleanup') AS historicalCleanup FROM session_prune WHERE session_id = ${root}`),
+          ).toEqual({ commandStatus: "unknown", historicalCleanup: "unknown" })
+        }
+        expect(Exit.isSuccess(result)).toBe(outcome !== "request-interrupted" && !cleanupFailure)
+        if (cleanupFailure) {
+          if (Exit.isFailure(result))
+            expect(Cause.pretty(result.cause)).toContain(
+              outcome === "cleanup-result-failure"
+                ? "Managed command cleanup failed"
+                : "synthetic prepared cancellation failure",
+            )
+          expect(order).toEqual(["committed", "joined"])
+        }
+        if (!cleanupFailure) expect(order).toEqual(["committed", "joined", "notified"])
+        if (command) {
+          command.finish()
+          yield* Fiber.join(command.running)
+        }
+        yield* Fiber.await(work)
+        expect(yield* execution.runtimeStatus).toMatchObject({ active: 0, settlementFailures: 0 })
+        expect(yield* jobs.get("job_prune_join")).toMatchObject({ status: "cancelled" })
+        expect(yield* database.db.all(sql`SELECT * FROM job`)).toEqual([])
+        expect(yield* SessionRetirement.blockingRoot(database.db, parent)).toBeUndefined()
+        expect(yield* execution.resume(root).pipe(Effect.flip)).toMatchObject({ reason: "retired", rootID: parent })
+      }),
+    )
+
   for (const change of ["retirement", "retirement-deletion", "missing", "successor", "write"] as const)
     retirementIt.live(
       `terminal settlement ${change === "retirement-deletion" || change === "missing" ? "observes" : "reconciles"} concurrent ${change} after classification`,
@@ -360,69 +689,98 @@ describe("SessionExecution lifecycle", () => {
       ).toMatchObject({ commandStatus: "unknown" })
     }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]"))),
   )
-  for (const remote of [false, true])
-    it.effect(
-      `retirement commits before uncooperative cleanup and settles its ${remote ? "remote" : "local"} revocation`,
-      () =>
-        Effect.gen(function* () {
-          const database = yield* Database.Service
-          const id = Session.ID.make(`ses_retire_active_${remote}`)
-          const unrelated = Session.ID.make(`ses_retire_unrelated_${remote}`)
-          yield* seedSessions(database, [id, unrelated])
-          const entered = yield* Deferred.make<void>()
-          const release = yield* Deferred.make<void>()
-          const cleaning = yield* Deferred.make<void>()
-          const scope = yield* Scope.make()
-          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-          yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
-          let checkpoints = 0
-          const context = yield* buildExecution(scope, (input) =>
-            Effect.gen(function* () {
-              if (input.sessionID !== id) return
-              yield* Deferred.succeed(entered, undefined).pipe(
-                Effect.andThen(Effect.never),
-                Effect.ensuring(Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release)))),
-              )
-              yield* input.execution?.checkpoint ?? Effect.void
-              checkpoints++
-            }),
-          )
-          const execution = Context.get(context, SessionExecution.Service)
-          yield* execution.configureRuntime(true)
-          const work = yield* execution.resume(id).pipe(Effect.forkScoped)
-          yield* Deferred.await(entered)
-          const before = yield* database.db
-            .select()
-            .from(SessionExecutionTable)
-            .where(eq(SessionExecutionTable.session_id, id))
-            .get()
-          if (remote) yield* SessionRetirement.make(database.db).retire(id)
-          const result = yield* execution.retire(id)
-          expect(result).toEqual({ rootSessionID: id, sessionIDs: [id], commandStatus: "draining" })
-          expect(work.pollUnsafe()).toBeUndefined()
-          yield* Deferred.await(cleaning)
-          expect(yield* Deferred.isDone(release)).toBe(false)
-          expect(yield* execution.resume(id).pipe(Effect.flip)).toMatchObject({ reason: "retired", rootID: id })
-          yield* execution.resume(unrelated)
-          yield* execution.requestRuntime("shutdown")
-          expect(work.pollUnsafe()).toBeUndefined()
-          expect(yield* execution.retire(id)).toEqual(result)
-          yield* Deferred.succeed(release, undefined)
-          yield* Fiber.await(work)
-          yield* execution.awaitIdle(id)
-          expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: 0 })
-          yield* execution.awaitRuntimeStop
-          expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: 0, active: 0, phase: "stopping" })
-          expect(yield* execution.retire(id)).toMatchObject({ commandStatus: "unknown" })
-          expect(
-            yield* database.db
-              .select()
-              .from(SessionExecutionTable)
-              .where(eq(SessionExecutionTable.session_id, id))
-              .get(),
-          ).toMatchObject({ state: "cancelled", fence: (before?.fence ?? 0) + 1, desired_active: false })
-          expect(checkpoints).toBe(0)
-        }),
+  it.effect("historically enrolled fresh roots expose partial provenance and never report drained", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const root = Session.ID.make("ses_historical_eligible")
+      yield* seedSessions(database, [root])
+      yield* RetirementCoverage.created(database.db, root)
+      expect(yield* RetirementCoverage.confirmedEmpty(database.db, root)).toBe(true)
+      const signed = yield* proof(database.db, root)
+      yield* signed.service.enroll(signed.input, signed.signature)
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const execution = Context.get(yield* buildExecution(scope, () => Effect.void), SessionExecution.Service)
+      expect(yield* execution.retire(root)).toMatchObject({
+        commandStatus: "unknown",
+        membershipCoverage: "attested-partial",
+        historicalCleanup: "unknown",
+      })
+      expect(yield* execution.retire(root)).toMatchObject({ commandStatus: "unknown" })
+    }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]"))),
+  )
+  for (const source of ["local", "remote", "historical"] as const)
+    it.effect(`retirement commits before uncooperative cleanup and settles its ${source} revocation`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const id = Session.ID.make(`ses_retire_active_${source}`)
+        const unrelated = Session.ID.make(`ses_retire_unrelated_${source}`)
+        yield* seedSessions(database, [id, unrelated])
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const cleaning = yield* Deferred.make<void>()
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        let checkpoints = 0
+        const context = yield* buildExecution(scope, (input) =>
+          Effect.gen(function* () {
+            if (input.sessionID !== id) return
+            yield* Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.ensuring(Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release)))),
+            )
+            yield* input.execution?.checkpoint ?? Effect.void
+            checkpoints++
+          }),
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* execution.configureRuntime(true)
+        const work = yield* execution.resume(id).pipe(Effect.forkScoped)
+        yield* Deferred.await(entered)
+        const before = yield* database.db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, id))
+          .get()
+        if (source === "remote") yield* SessionRetirement.make(database.db).retire(id)
+        if (source === "historical") {
+          const signed = yield* proof(database.db, id)
+          yield* signed.service.enroll(signed.input, signed.signature)
+        }
+        const result = yield* execution.retire(id)
+        expect(result).toEqual({
+          rootSessionID: id,
+          sessionIDs: [id],
+          commandStatus: "draining",
+          ...(source === "historical"
+            ? {
+                membershipCoverage: "attested-partial",
+                historicalCleanup: "unknown",
+                evidenceHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+              }
+            : {}),
+        })
+        expect(work.pollUnsafe()).toBeUndefined()
+        yield* Deferred.await(cleaning)
+        expect(yield* Deferred.isDone(release)).toBe(false)
+        expect(yield* execution.resume(id).pipe(Effect.flip)).toMatchObject({ reason: "retired", rootID: id })
+        yield* execution.resume(unrelated)
+        yield* execution.requestRuntime("shutdown")
+        expect(work.pollUnsafe()).toBeUndefined()
+        expect(yield* execution.retire(id)).toEqual(result)
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.await(work)
+        yield* execution.awaitIdle(id)
+        expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: 0 })
+        yield* execution.awaitRuntimeStop
+        expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: 0, active: 0, phase: "stopping" })
+        expect(yield* execution.retire(id)).toMatchObject({ commandStatus: "unknown" })
+        expect(
+          yield* database.db.select().from(SessionExecutionTable).where(eq(SessionExecutionTable.session_id, id)).get(),
+        ).toMatchObject({ state: "cancelled", fence: (before?.fence ?? 0) + 1, desired_active: false })
+        expect(checkpoints).toBe(0)
+      }),
     )
 
   it.effect("unsupported restart has no side effects; accepted restart remains effective after opposite request", () =>

@@ -552,6 +552,42 @@ export type RuntimeLifecycleStatus = {
   settlementFailures: number | "Infinity" | "-Infinity" | "NaN"
 }
 
+export type HistoricalFenceBinding = {
+  databaseID: string
+  projectID: string
+  directory: string
+  workspaceID: string | null
+}
+
+export type HistoricalFenceEnrollment = {
+  rootSessionID: string
+  members: Array<{ sessionID: string; parentSessionID: string | null; role: "root" | "descendant" }>
+  observed: JsonValue
+  membershipCoverage: "attested-partial"
+  admissionFence: "permanent"
+  historicalCleanup: "unknown"
+  commandStatus: "unknown"
+  evidenceHash: string
+  recordedAt: number
+}
+
+export type HistoricalFencePruned = {
+  sessionID: string
+  rootSessionID: string
+  sessionIDs: Array<string>
+  observed: JsonValue
+  membershipCoverage: "observed-partial"
+  attested?: {
+    members: Array<{ sessionID: string; parentSessionID: string | null; role: "root" | "descendant" }>
+    evidenceHash: string
+  }
+  admissionFence: "permanent"
+  historicalCleanup: "unknown"
+  commandStatus: "unknown"
+  evidenceHash: string
+  recordedAt: number | "Infinity" | "-Infinity" | "NaN"
+}
+
 export type ReferenceGitSource = { type: "git"; repository: string; branch?: string }
 
 export type VcsBranch = { current?: string; default?: string }
@@ -622,8 +658,11 @@ export type PluginInfo = { id?: PluginID; source: PluginSource; features: Plugin
 
 export type SessionRetirementResult = {
   rootSessionID: SessionID
-  sessionIDs: Array<SessionID>
+  sessionIDs: Array<string>
   commandStatus: "draining" | "drained" | "unknown"
+  membershipCoverage?: "attested-partial" | "observed-partial"
+  historicalCleanup?: "unknown"
+  evidenceHash?: string
 }
 
 export type AutomationTarget =
@@ -4124,6 +4163,10 @@ export type PushDeviceNotFoundError = {
 export const isPushDeviceNotFoundError = (value: unknown): value is PushDeviceNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "PushDeviceNotFoundError"
 
+export type HistoricalFenceRejected = { readonly _tag: "HistoricalFenceRejected"; readonly reason: string }
+export const isHistoricalFenceRejected = (value: unknown): value is HistoricalFenceRejected =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "HistoricalFenceRejected"
+
 export type ShellNotFoundError = { readonly _tag: "ShellNotFoundError"; readonly id: string; readonly message: string }
 export const isShellNotFoundError = (value: unknown): value is ShellNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ShellNotFoundError"
@@ -6092,6 +6135,27 @@ export type ExperimentalRuntimeStatusOutput = { data: RuntimeLifecycleStatus }["
 export type ExperimentalRuntimeRestartOutput = { data: RuntimeLifecycleStatus }["data"]
 
 export type ExperimentalRuntimeShutdownOutput = { data: RuntimeLifecycleStatus }["data"]
+
+export type ExperimentalMaintenanceIdentityInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+
+export type ExperimentalMaintenanceIdentityOutput = { data: HistoricalFenceBinding }["data"]
+
+export type ExperimentalMaintenanceEnrollInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly attestation: JsonValue
+  readonly signature: string
+}
+
+export type ExperimentalMaintenanceEnrollOutput = { data: HistoricalFenceEnrollment }["data"]
+
+export type ExperimentalMaintenancePruneInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly sessionID: string
+}
+
+export type ExperimentalMaintenancePruneOutput = { data: HistoricalFencePruned }["data"]
 
 export type ShellListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

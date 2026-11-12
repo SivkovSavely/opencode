@@ -80,22 +80,26 @@ import m77 from "./migration/20261112040341_retirement_coverage.js"
 import m78 from "./migration/20261112040400_retirement_coverage_guards.js"
 import m79 from "./migration/20261112101954_managed_commands.js"
 import m80 from "./migration/20261112120000_managed_command_guards.js"
-import m81 from "./migration/20261116043204_automation.js"
-import m82 from "./migration/20261116181958_automation_event_position.js"
-import m83 from "./migration/20261116213417_automation_active_index.js"
-import m84 from "./migration/20261119211416_machine.js"
-import m85 from "./migration/20261120004954_machine-key.js"
-import m86 from "./migration/20261123115523_space.js"
-import m87 from "./migration/20261125001949_artifact.js"
-import m88 from "./migration/20261125002931_artifact-provider.js"
-import m89 from "./migration/20261130201611_blob_catalog.js"
-import m90 from "./migration/20261201211559_inbox_wake_on_restart.js"
-import m91 from "./migration/20261202041631_blob_hash.js"
-import m92 from "./migration/20261202051500_blob_hash_cleanup.js"
-import m93 from "./migration/20261203211648_session_parent_time_updated.js"
-import m94 from "./migration/20261206024613_codemode_repl.js"
-import m95 from "./migration/20261206082423_codemode_repl_metadata.js"
-import m96 from "./migration/20261209143635_add_env_secret.js"
+import m81 from "./migration/20261112162425_historical_fence.js"
+import m82 from "./migration/20261112162500_historical_fence_guards.js"
+import m83 from "./migration/20261112174537_session_prune.js"
+import m84 from "./migration/20261112174600_prune_guards.js"
+import m85 from "./migration/20261116043204_automation.js"
+import m86 from "./migration/20261116181958_automation_event_position.js"
+import m87 from "./migration/20261116213417_automation_active_index.js"
+import m88 from "./migration/20261119211416_machine.js"
+import m89 from "./migration/20261120004954_machine-key.js"
+import m90 from "./migration/20261123115523_space.js"
+import m91 from "./migration/20261125001949_artifact.js"
+import m92 from "./migration/20261125002931_artifact-provider.js"
+import m93 from "./migration/20261130201611_blob_catalog.js"
+import m94 from "./migration/20261201211559_inbox_wake_on_restart.js"
+import m95 from "./migration/20261202041631_blob_hash.js"
+import m96 from "./migration/20261202051500_blob_hash_cleanup.js"
+import m97 from "./migration/20261203211648_session_parent_time_updated.js"
+import m98 from "./migration/20261206024613_codemode_repl.js"
+import m99 from "./migration/20261206082423_codemode_repl_metadata.js"
+import m100 from "./migration/20261209143635_add_env_secret.js"
 
 export const migrations = [
   m00,
@@ -195,4 +199,8 @@ export const migrations = [
   m94,
   m95,
   m96,
+  m97,
+  m98,
+  m99,
+  m100,
 ] satisfies DatabaseMigration.Migration[]

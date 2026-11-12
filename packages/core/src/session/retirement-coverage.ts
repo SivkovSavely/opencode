@@ -67,5 +67,11 @@ export const confirmedEmpty = Effect.fn("RetirementCoverage.confirmedEmpty")(fun
     .where(eq(SessionRetirementCoverageTable.root_id, rootID))
     .get()
     .pipe(Effect.orDie)
-  return profile.coverageEligible && coverage?.eligible === true
+  const historical = yield* db
+    .get(
+      sql`SELECT 1 FROM historical_fence_evidence WHERE root_session_id = ${rootID}
+      UNION SELECT 1 FROM session_prune WHERE root_id = ${rootID} LIMIT 1`,
+    )
+    .pipe(Effect.orDie)
+  return !historical && profile.coverageEligible && coverage?.eligible === true
 })

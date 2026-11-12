@@ -1,4 +1,5 @@
 import { Database } from "@opencode/core/database/database"
+import "./historical-fence-authority.js"
 import { V1Migration } from "@opencode/core/database/v1-migration"
 import { App } from "@opencode/core/app"
 import { CodeModeApi } from "@opencode/core/codemode/api"

@@ -23,6 +23,121 @@ import { testEffect } from "./lib/effect"
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([Job.node, Database.node, Global.node])))
 
 describe("Job", () => {
+  for (const state of ["cancelled", "removed", "replaced", "blocked"] as const)
+    it.live(`capture joins a previously cancelled job whose result is ${state}`, () =>
+      Effect.gen(function* () {
+        const jobs = yield* Job.Service
+        const sessionID = SessionSchema.ID.create()
+        const successorID = SessionSchema.ID.create()
+        const release = yield* Deferred.make<void>()
+        const cleaning = yield* Deferred.make<void>()
+        const successor = yield* Deferred.make<string>()
+        let joined = false
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* jobs.start({
+          id: "already-cancelled-generation",
+          type: "original",
+          metadata: state === "blocked" ? undefined : { sessionID },
+          run: Effect.never.pipe(
+            Effect.ensuring(
+              Deferred.succeed(cleaning, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(
+                  Effect.sync(() => {
+                    joined = true
+                  }),
+                ),
+              ),
+            ),
+          ),
+        })
+        const blocking =
+          state === "blocked"
+            ? yield* jobs
+                .block({ id: "already-cancelled-generation", sessionID })
+                .pipe(Effect.forkChild({ startImmediately: true }))
+            : undefined
+        const cancellation = yield* jobs
+          .cancel("already-cancelled-generation")
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* Deferred.await(cleaning)
+        if (blocking)
+          expect(yield* Fiber.join(blocking)).toMatchObject({ type: "finished", info: { status: "cancelled" } })
+        expect(yield* jobs.get("already-cancelled-generation")).toMatchObject({ status: "cancelled" })
+        if (state === "removed") {
+          yield* jobs.cancelSession(sessionID)
+          expect(yield* jobs.get("already-cancelled-generation")).toBeUndefined()
+        }
+        if (state === "replaced")
+          yield* jobs.start({
+            id: "already-cancelled-generation",
+            type: "successor",
+            metadata: { sessionID: successorID },
+            run: Deferred.await(successor),
+          })
+        const captured = yield* jobs.captureSession([sessionID])
+        const cleanup = yield* Effect.all(captured).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        expect(cleanup.pollUnsafe()).toBeUndefined()
+        expect(captured).toHaveLength(1)
+        expect(joined).toBe(false)
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(cancellation)
+        yield* Fiber.join(cleanup)
+        expect(joined).toBe(true)
+        expect(yield* jobs.captureSession([sessionID])).toEqual([])
+        if (state === "replaced") {
+          expect(yield* jobs.get("already-cancelled-generation")).toMatchObject({
+            type: "successor",
+            status: "running",
+          })
+          yield* Deferred.succeed(successor, "successor finished")
+          expect((yield* jobs.wait({ id: "already-cancelled-generation" })).info?.output).toBe("successor finished")
+        }
+      }),
+    )
+
+  it.live("captured cancellation joins the original job without cancelling a same-ID successor", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const sessionID = SessionSchema.ID.create()
+      const release = yield* Deferred.make<void>()
+      const cleaning = yield* Deferred.make<void>()
+      const successor = yield* Deferred.make<string>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      yield* jobs.start({
+        id: "captured-generation",
+        type: "original",
+        metadata: { sessionID },
+        run: Effect.never.pipe(
+          Effect.ensuring(Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release)))),
+        ),
+      })
+      const captured = yield* jobs.captureSession([sessionID])
+      const original = yield* jobs.cancel("captured-generation").pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(cleaning)
+      yield* jobs.start({
+        id: "captured-generation",
+        type: "successor",
+        metadata: { sessionID },
+        run: Deferred.await(successor),
+      })
+      const cleanup = yield* Effect.all(captured).pipe(Effect.forkChild({ startImmediately: true }))
+      expect(cleanup.pollUnsafe()).toBeUndefined()
+      expect(yield* jobs.get("captured-generation")).toMatchObject({ type: "successor", status: "running" })
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(original)
+      yield* Fiber.join(cleanup)
+      expect(yield* jobs.get("captured-generation")).toMatchObject({ type: "successor", status: "running" })
+      yield* Deferred.succeed(successor, "successor finished")
+      expect((yield* jobs.wait({ id: "captured-generation" })).info).toMatchObject({
+        type: "successor",
+        output: "successor finished",
+      })
+    }),
+  )
+
   it.live("tracks process-local work through explicit observation", () =>
     Effect.gen(function* () {
       const jobs = yield* Job.Service

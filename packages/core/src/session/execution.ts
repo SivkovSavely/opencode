@@ -32,6 +32,8 @@ import { RetirementCoverage } from "./retirement-coverage.js"
 type RecoveryRepair = (sessionID: SessionSchema.ID, guard: Effect.Effect<void>) => Effect.Effect<void>
 
 export interface Interface {
+  /** Capture local ownership under SQL; the returned cleanup joins only after commit. */
+  readonly captureCleanup: (sessionIDs: readonly SessionSchema.ID[]) => Effect.Effect<Effect.Effect<void>>
   /** Commits the permanent barrier before scheduling local cancellation; never joins cleanup. */
   readonly retire: (rootID: SessionSchema.ID) => Effect.Effect<SessionRetirement.Result, RootRetirementError>
   readonly runtimeStatus: Effect.Effect<RuntimeLifecycle.Status>
@@ -1373,6 +1375,7 @@ export const node = makeGlobalNode({
 /** Low-level compatibility layer for callers that only need durable Session recording. */
 export const noop = () =>
   Service.of({
+    captureCleanup: () => Effect.succeed(Effect.void),
     retire: (rootID) => Effect.fail(new RootRetirementError({ reason: "unavailable", rootID })),
     runtimeStatus: Effect.succeed({
       phase: "unavailable",

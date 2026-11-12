@@ -375,6 +375,12 @@ import type {
   ExperimentalRuntimeStatusOutput,
   ExperimentalRuntimeRestartOutput,
   ExperimentalRuntimeShutdownOutput,
+  ExperimentalMaintenanceIdentityInput,
+  ExperimentalMaintenanceIdentityOutput,
+  ExperimentalMaintenanceEnrollInput,
+  ExperimentalMaintenanceEnrollOutput,
+  ExperimentalMaintenancePruneInput,
+  ExperimentalMaintenancePruneOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2524,6 +2530,45 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
   },
 })
 
+const EndpointExperimentalMaintenanceIdentity =
+  (raw: RawClient["server.maintenance"]) => (input?: ExperimentalMaintenanceIdentityInput) =>
+    preserveEffect<ExperimentalMaintenanceIdentityOutput>()(
+      raw["maintenance.identity"]({ query: { location: input?.["location"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalMaintenanceEnroll =
+  (raw: RawClient["server.maintenance"]) => (input: ExperimentalMaintenanceEnrollInput) =>
+    preserveEffect<ExperimentalMaintenanceEnrollOutput>()(
+      raw["maintenance.enroll"]({
+        query: { location: input["location"] },
+        payload: { attestation: input["attestation"], signature: input["signature"] },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalMaintenancePrune =
+  (raw: RawClient["server.maintenance"]) => (input: ExperimentalMaintenancePruneInput) =>
+    preserveEffect<ExperimentalMaintenancePruneOutput>()(
+      raw["maintenance.prune"]({
+        query: { location: input["location"] },
+        payload: { sessionID: input["sessionID"] },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const adaptGroupExperimentalMaintenance = (raw: RawClient["server.maintenance"]) => ({
+  identity: EndpointExperimentalMaintenanceIdentity(raw),
+  enroll: EndpointExperimentalMaintenanceEnroll(raw),
+  prune: EndpointExperimentalMaintenancePrune(raw),
+})
+
 const EndpointShellList = (raw: RawClient["server.shell"]) => (input?: ShellListInput) =>
   preserveEffect<ShellListOutput>()(
     raw["shell.list"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
@@ -2762,6 +2807,7 @@ const adaptClient = (raw: RawClient) => {
       integration: adaptGroupExperimentalIntegration(raw["server.integration"]),
       mcp: adaptGroupExperimentalMcp(raw["server.mcp"]),
       file: adaptGroupExperimentalFile(raw["server.fs"]),
+      maintenance: adaptGroupExperimentalMaintenance(raw["server.maintenance"]),
       migration: adaptGroupExperimentalMigration(raw["server.migration"]),
       usage: adaptGroupExperimentalUsage(raw["server.usage"]),
       flag: adaptGroupExperimentalFlag(raw["server.flag"]),

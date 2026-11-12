@@ -89,6 +89,8 @@ const stages: { id: string; add?: string[]; remove?: string[] }[] = [
   { id: "20261112030338_session_retirement", add: ["session_retirement", "session_retirement_member"] },
   { id: "20261112040341_retirement_coverage", add: ["session_retirement_coverage"] },
   { id: "20261112101954_managed_commands", add: ["managed_command", "managed_command_generation"] },
+  { id: "20261112162425_historical_fence", add: ["historical_fence_identity", "historical_fence_evidence"] },
+  { id: "20261112174537_session_prune", add: ["session_prune"] },
   { id: "20261116043204_automation", add: ["automation"], remove: ["schedule"] },
   { id: "20261119211416_machine", add: ["machine"] },
   { id: "20261123115523_space", add: ["space"] },
@@ -187,6 +189,10 @@ function requireJournal(completed: Set<string>) {
         "20261112040400_retirement_coverage_guards",
         "20261112101954_managed_commands",
         "20261112120000_managed_command_guards",
+        "20261112162425_historical_fence",
+        "20261112162500_historical_fence_guards",
+        "20261112174537_session_prune",
+        "20261112174600_prune_guards",
       ])
     : new Set<string>()
   const missing = migrations
