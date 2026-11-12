@@ -55,6 +55,8 @@ export function capture(
   })
 }
 
+export const workQueueEnvironment = process.env.OPENCODE_MANAGED_WORK_QUEUE
+
 export const startup = capture(
   process.env.OPENCODE_MANAGED_PROFILE,
   process.env.OPENCODE_MANAGED_PLUGIN_ALLOWLIST,
