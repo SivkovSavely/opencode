@@ -1,11 +1,16 @@
 export * as DatabaseCompatibility from "./compatibility.js"
 
-import { Effect, Exit } from "effect"
+import { statSync } from "node:fs"
+import { Cause, Effect, Exit, Layer, Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import { migrations } from "./migration.gen.js"
 
 const previousV2 = "20260730195856_optional_session_title"
 const splitV2 = "20260804233008_loose_psylocke"
+const workspaceFields = "20260303231226_add_workspace_fields"
+const workspaceName = "20260410174513_workspace-name"
+const workspaceDomain = "20260808023530_workspace_domain"
+const workspaceBinding = "20260823191254_nullable_workspace_binding"
 // 0fbe489e35 removed these migrations, but supported native V2 journals retain their IDs.
 const retiredV2 = new Set([
   "20260702134641_add_session_context_entry",
@@ -29,9 +34,86 @@ const retiredV2 = new Set([
   previousV2,
 ])
 
+// Selected table lifecycles from this release's migrations, not the V1 successor's stages.
+// Legacy tables may survive a native upgrade but are absent from fresh V2 bootstrap.
+const stages: { id: string; add?: string[]; remove?: string[] }[] = [
+  {
+    id: "20260127222353_familiar_lady_ursula",
+    add: ["project", "session", "message", "part", "permission", "todo", "session_share"],
+  },
+  { id: "20260213144116_wakeful_the_professor", add: ["control_account"] },
+  { id: "20260225215848_workspace", add: ["workspace"] },
+  { id: "20260228203230_blue_harpoon", add: ["account", "account_state"] },
+  { id: "20260323234822_events", add: ["event", "event_sequence"] },
+  { id: "20260413175956_chief_energizer", add: ["session_entry"] },
+  { id: "20260427172553_slow_nightmare", add: ["session_message"], remove: ["session_entry"] },
+  { id: "20260511000411_data_migration_state", add: ["data_migration"] },
+  { id: "20260601202201_amazing_prowler", remove: ["permission"] },
+  { id: "20260602002951_lowly_union_jack", add: ["permission"] },
+  { id: "20260602182828_add_project_directories", add: ["project_directory"] },
+  { id: "20260603141458_session_input_inbox", add: ["session_input"] },
+  { id: "20260605003541_add_session_context_snapshot", add: ["session_context_epoch"] },
+  { id: "20260611035744_credential", add: ["credential"] },
+  {
+    id: splitV2,
+    add: ["session_v2", "session_pending", "kv", "instruction_blob", "instruction_entry", "instruction_state"],
+    remove: [
+      "session",
+      "message",
+      "part",
+      "todo",
+      "session_share",
+      "data_migration",
+      "session_input",
+      "session_context_epoch",
+    ],
+  },
+  { id: "20260812181746_session_inbox", add: ["session_inbox"] },
+  { id: "20260812213948_worktree", add: ["worktree"] },
+  { id: "20261025123711_blob", add: ["blob", "blob_ref"] },
+  { id: "20261025154125_drop_session_pending", remove: ["session_pending"] },
+  { id: "20261026223005_schedule", add: ["schedule"] },
+  { id: "20261029002625_session_part", add: ["session_part"] },
+  { id: "20261030054400_job", add: ["job"] },
+  { id: "20261106021221_transcript_search", add: ["transcript_document", "transcript_state"] },
+  {
+    id: "20261108114611_session_queue",
+    add: ["session_queue_control", "session_queue_decision", "session_queue_entry"],
+  },
+  { id: "20261108125551_queue_messages", add: ["session_queue_message"] },
+  { id: "20261108133446_queue_legacy", add: ["session_queue_legacy_import"] },
+  { id: "20261109010258_session_execution", add: ["session_execution", "session_execution_lineage"] },
+  { id: "20261109012351_session_execution_tool", add: ["session_execution_tool"] },
+  { id: "20261109022314_session_child_recovery", add: ["session_child"] },
+  { id: "20261109033334_recovery_decision_provenance", add: ["session_execution_import", "session_recovery_decision"] },
+  { id: "20261116043204_automation", add: ["automation"], remove: ["schedule"] },
+  { id: "20261119211416_machine", add: ["machine"] },
+  { id: "20261123115523_space", add: ["space"] },
+]
+
+// Build and close the probe in its own scope. A failed close must not replace the
+// inspection failure, but a close failure after successful inspection still refuses admission.
+export function preflight(filename: string, readonly: Layer.Layer<SqlClient.SqlClient>) {
+  return Effect.gen(function* () {
+    if (filename === ":memory:") return
+    if (!(yield* Effect.sync(() => statSync(filename, { throwIfNoEntry: false })))) return
+    yield* Effect.acquireUseRelease(
+      Scope.make(),
+      (scope) =>
+        Layer.buildWithScope(readonly, scope).pipe(Effect.flatMap((context) => Effect.provideContext(check, context))),
+      (scope, exit) => Scope.close(scope, exit).pipe(Exit.isFailure(exit) ? Effect.ignoreCause : Effect.orDie),
+    )
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Effect.die(new Error(`Cannot open database ${filename}: ${Cause.pretty(cause)}`, { cause })),
+    ),
+  )
+}
+
 // The caller owns a read-only connection, before writable open or pragma tuning.
 export const check = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient
+  const client = yield* SqlClient.SqlClient
+  const sql = client.withoutTransforms()
   yield* Effect.acquireUseRelease(
     sql`BEGIN`,
     () => inspect(sql),
@@ -44,9 +126,6 @@ function inspect(sql: SqlClient.SqlClient) {
     const tables = new Set(
       (yield* sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`).map((row) => row.name),
     )
-    if (![...tables].some((name) => !name.startsWith("sqlite_") && !name.startsWith("_"))) return
-    if (!tables.has("session") && !tables.has("session_v2"))
-      return yield* Effect.die(new Error("Database is not empty and has no session table"))
     if (tables.has("event")) {
       const encoded = yield* sql`SELECT 1 FROM event WHERE typeof(data) <> 'text' LIMIT 1`
       if (encoded.length > 0)
@@ -58,45 +137,268 @@ function inspect(sql: SqlClient.SqlClient) {
     }
 
     const completed = yield* journal(sql, tables)
-    const unknown = [...completed].find(
-      (id) => !retiredV2.has(id) && !migrations.some((migration) => migration.id === id),
-    )
-    if (unknown !== undefined) return yield* Effect.die(new Error(`Unknown database migration ${unknown}`))
-
-    if (completed.has(splitV2)) {
-      if (!tables.has("session_v2"))
-        return yield* Effect.die(new Error(`Missing session_v2 table after completed migration ${splitV2}`))
+    yield* Effect.sync(() => requireJournal(completed))
+    if (completed.size === 0 && ![...tables].some((name) => !name.startsWith("sqlite_") && !name.startsWith("_"))) {
+      yield* inspectForeignKeys(sql, tables, completed)
       return
     }
-    if (!completed.has(previousV2)) return
+    if (!tables.has("session") && !tables.has("session_v2"))
+      return yield* Effect.die(new Error("Database is not empty and has no session table"))
+    if (completed.size === 0)
+      return yield* Effect.die(new Error("Existing database has no supported migration journal"))
+    yield* Effect.sync(() => requireTables(tables, completed))
 
-    // Match the pre-split V2 migration's refusal, without first changing the file.
-    const history = yield* sql`
-      SELECT 1 FROM message
-      WHERE NOT EXISTS (
-        SELECT 1 FROM session_message WHERE session_message.session_id = message.session_id
-      ) LIMIT 1
-    `
-    if (history.length > 0) return yield* Effect.die(new Error("Previous V2 database contains V1-only session history"))
+    if (tables.has("workspace")) yield* inspectWorkspace(sql, completed)
+    yield* inspectForeignKeys(sql, tables, completed)
+    if (completed.has(previousV2) && !completed.has(splitV2)) {
+      // Match the pre-split V2 migration's refusal, without first changing the file.
+      const history = yield* sql`
+        SELECT 1 FROM message
+        WHERE NOT EXISTS (
+          SELECT 1 FROM session_message WHERE session_message.session_id = message.session_id
+        ) LIMIT 1
+      `
+      if (history.length > 0)
+        return yield* Effect.die(new Error("Previous V2 database contains V1-only session history"))
+    }
   })
+}
+
+function requireJournal(completed: Set<string>) {
+  const unknown = [...completed].find(
+    (id) => !retiredV2.has(id) && !migrations.some((migration) => migration.id === id),
+  )
+  if (unknown !== undefined) throw new Error(`Unknown database migration ${unknown}`)
+  const last = completed.has(previousV2)
+    ? Math.max(
+        migrations.findLastIndex((migration) => completed.has(migration.id)),
+        migrations.findIndex((migration) => migration.id === splitV2) - 1,
+      )
+    : migrations.findLastIndex((migration) => completed.has(migration.id))
+  const missing = migrations.slice(0, last + 1).find((migration) => !completed.has(migration.id))
+  if (missing) throw new Error(`Inconsistent migration journal: missing required earlier migration ${missing.id}`)
+}
+
+function requireTables(tables: Set<string>, completed: Set<string>) {
+  const required = new Map<string, string>()
+  stages
+    .filter((stage) => completed.has(stage.id))
+    .forEach((stage) => {
+      stage.remove?.forEach((table) => required.delete(table))
+      stage.add?.forEach((table) => required.set(table, stage.id))
+    })
+  if (completed.has(previousV2)) {
+    // The retained pre-split V2 lineage had already retired these V1/projection tables.
+    ;["part", "todo", "session_share", "data_migration", "session_input", "session_context_epoch"].forEach((table) =>
+      required.delete(table),
+    )
+  }
+  const missing = [...required].find(([table]) => !tables.has(table))
+  if (missing) throw new Error(`Missing ${missing[0]} table after completed migration ${missing[1]}`)
+  const introduced = new Map<string, string>()
+  stages.forEach((stage) =>
+    stage.add?.forEach((table) => {
+      if (!introduced.has(table)) introduced.set(table, stage.id)
+    }),
+  )
+  const premature = [...introduced].find(
+    ([table, id]) =>
+      tables.has(table) &&
+      !completed.has(id) &&
+      !(completed.has(previousV2) && id === splitV2 && table !== "session_v2"),
+  )
+  if (premature) throw new Error(`Unexpected ${premature[0]} table before completed migration ${premature[1]}`)
+  const removed = stages
+    .filter((stage) => completed.has(stage.id))
+    .flatMap((stage) =>
+      (stage.remove ?? [])
+        .filter(
+          (table) => !["session", "message", "part", "todo", "session_share"].includes(table) && !required.has(table),
+        )
+        .map((table) => ({ table, id: stage.id })),
+    )
+    .find((entry) => tables.has(entry.table))
+  if (removed) throw new Error(`Unexpected ${removed.table} table after completed removal migration ${removed.id}`)
+}
+
+function inspectWorkspace(sql: SqlClient.SqlClient, completed: Set<string>) {
+  return Effect.gen(function* () {
+    const domain = completed.has(workspaceDomain)
+    const named = completed.has(workspaceName)
+    const fields = completed.has(workspaceFields)
+    const nullable = completed.has(workspaceBinding)
+    const stage = domain
+      ? nullable
+        ? workspaceBinding
+        : workspaceDomain
+      : named
+        ? workspaceName
+        : fields
+          ? workspaceFields
+          : "20260225215848_workspace"
+    const next = domain ? workspaceBinding : named ? workspaceDomain : workspaceName
+    const expected = domain
+      ? ["id", "provider", "binding", "created_at", "last_used_at"]
+      : fields
+        ? [
+            "id",
+            "branch",
+            "project_id",
+            "type",
+            "directory",
+            "extra",
+            ...(named ? ["name"] : []),
+            ...(completed.has("20260507164347_add_workspace_time") ? ["time_used"] : []),
+          ]
+        : ["id", "branch", "project_id", "config"]
+    const columns = yield* sql<{ name: string; type: string; required: number; pk: number; hidden: number }>`
+      SELECT name, type, "notnull" AS required, pk, hidden FROM pragma_table_xinfo('workspace')
+    `
+    const extra = columns.find(
+      (column) => !expected.includes(column.name) && !(fields && !named && column.name === "name"),
+    )
+    if (extra)
+      return yield* Effect.die(
+        new Error(`Unexpected workspace field ${extra.name} at migration ${stage}; cannot safely apply ${next}`),
+      )
+    const missing = expected.find((name) => !columns.some((column) => column.name === name))
+    if (missing)
+      return yield* Effect.die(new Error(`Missing workspace field ${missing} after completed migration ${stage}`))
+    yield* Effect.forEach(columns, (column) => {
+      const type = ["created_at", "last_used_at", "time_used"].includes(column.name) ? "INTEGER" : "TEXT"
+      const required =
+        ["provider", "created_at", "last_used_at", "project_id", "type", "config", "time_used"].includes(column.name) ||
+        (column.name === "name" && named) ||
+        (column.name === "binding" && !nullable)
+      if (
+        column.type.toUpperCase() !== type ||
+        column.required !== Number(required) ||
+        column.hidden !== 0 ||
+        column.pk !== Number(column.name === "id")
+      )
+        return Effect.die(
+          new Error(
+            `Incompatible workspace field ${column.name} at migration ${stage}: expected ${type} ${required ? "NOT NULL" : "nullable"}, received ${JSON.stringify(column)}`,
+          ),
+        )
+      return Effect.void
+    })
+  })
+}
+
+function inspectForeignKeys(sql: SqlClient.SqlClient, tables: Set<string>, completed: Set<string>) {
+  return Effect.gen(function* () {
+    const keys = yield* sql<{
+      child: string
+      id: number
+      seq: number
+      table: string
+      from: string
+      to: string | null
+      on_update: string
+      on_delete: string
+    }>`
+      SELECT m.name AS child, f.* FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table'
+    `
+    const single = (key: (typeof keys)[number]) =>
+      key.seq === 0 && keys.filter((other) => other.child === key.child && other.id === key.id).length === 1
+    const cascading = (key: (typeof keys)[number]) =>
+      single(key) &&
+      key.to !== null &&
+      identifier(key.to) === "id" &&
+      key.on_delete === "CASCADE" &&
+      key.on_update === "NO ACTION"
+    if (tables.has("session_message")) {
+      const session = completed.has(splitV2) ? "session_v2" : "session"
+      const message = keys.filter((key) => identifier(key.child) === "session_message")
+      if (
+        message.length !== 1 ||
+        !message.some(
+          (key) => identifier(key.from) === "session_id" && identifier(key.table) === session && cascading(key),
+        )
+      )
+        return yield* Effect.die(
+          new Error(
+            `Incompatible session_message foreign key: expected session_id -> ${session}(id) ON DELETE CASCADE ON UPDATE NO ACTION; received ${JSON.stringify(message)}`,
+          ),
+        )
+    }
+    const projectChildren = ["session", "session_v2", "permission", "workspace", "project_directory", "worktree"]
+    const unsupported = keys.find(
+      (key) =>
+        identifier(key.table) === "workspace" ||
+        (identifier(key.table) === "project" &&
+          (!projectChildren.includes(identifier(key.child)) ||
+            identifier(key.from) !== "project_id" ||
+            !cascading(key) ||
+            (identifier(key.child) === "workspace" && completed.has(workspaceDomain)))),
+    )
+    if (unsupported)
+      return yield* Effect.die(
+        new Error(`Unsupported ${unsupported.table} child foreign key: ${JSON.stringify(unsupported)}`),
+      )
+    yield* Effect.forEach(
+      projectChildren.filter(
+        (child) => tables.has(child) && !(child === "workspace" && completed.has(workspaceDomain)),
+      ),
+      (child) => {
+        const references = keys.filter(
+          (key) =>
+            identifier(key.child) === child &&
+            (identifier(key.from) === "project_id" || identifier(key.table) === "project"),
+        )
+        if (
+          references.length !== 1 ||
+          !references.some(
+            (key) => identifier(key.from) === "project_id" && identifier(key.table) === "project" && cascading(key),
+          )
+        )
+          return Effect.die(
+            new Error(
+              `Incompatible ${child} project foreign key: expected project_id -> project(id) ON DELETE CASCADE ON UPDATE NO ACTION; received ${JSON.stringify(references)}`,
+            ),
+          )
+        return Effect.void
+      },
+    )
+  })
+}
+
+function identifier(value: string) {
+  // SQLite folds ASCII identifiers, not Unicode case equivalents such as the Kelvin sign.
+  return value.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
 }
 
 function journal(sql: SqlClient.SqlClient, tables: Set<string>) {
   return Effect.gen(function* () {
-    const current = tables.has("migration") ? yield* sql<{ id: string }>`SELECT id FROM migration` : []
-    if (current.length > 0) return new Set(current.map((row) => row.id))
+    if (tables.has("migration")) {
+      const columns = yield* sql<{ name: string; type: string }>`SELECT name, type FROM pragma_table_info('migration')`
+      if (
+        !columns.some((column) => column.name === "id" && column.type.toUpperCase() === "TEXT") ||
+        !columns.some((column) => column.name === "time_completed" && column.type.toUpperCase() === "INTEGER")
+      )
+        return yield* Effect.die(
+          new Error("Unsupported migration journal format: expected migration(id TEXT, time_completed INTEGER)"),
+        )
+      const current = yield* sql<{ id: unknown }>`SELECT id FROM migration`
+      if (current.length > 0) return new Set(current.map((row) => requireMigrationID(row.id, "migration")))
+    }
     if (!tables.has("__drizzle_migrations")) return new Set<string>()
     const columns = yield* sql<{ name: string }>`SELECT name FROM pragma_table_info('__drizzle_migrations')`
     if (columns.some((column) => column.name === "name"))
       return new Set(
-        (yield* sql<{ name: string }>`SELECT name FROM __drizzle_migrations WHERE name IS NOT NULL`).map(
-          (row) => row.name,
+        (yield* sql<{ name: unknown }>`SELECT name FROM __drizzle_migrations`).map((row) =>
+          requireMigrationID(row.name, "__drizzle_migrations"),
         ),
       )
+    if (!columns.some((column) => column.name === "created_at"))
+      return yield* Effect.die(
+        new Error("Unsupported __drizzle_migrations journal format: expected name or created_at"),
+      )
 
-    const entries = yield* sql<{ created_at: number; prefix: string | null }>`
+    const entries = yield* sql<{ created_at: unknown; prefix: string | null }>`
       SELECT created_at, strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch') AS prefix
-      FROM __drizzle_migrations WHERE created_at IS NOT NULL
+      FROM __drizzle_migrations
     `
     return new Set(
       yield* Effect.forEach(entries, (entry) => {
@@ -107,4 +409,10 @@ function journal(sql: SqlClient.SqlClient, tables: Set<string>) {
       }),
     )
   })
+}
+
+function requireMigrationID(id: unknown, source: string) {
+  if (typeof id !== "string" || id.length === 0)
+    throw new Error(`Unsupported ${source} migration journal entry ${String(id)}`)
+  return id
 }
