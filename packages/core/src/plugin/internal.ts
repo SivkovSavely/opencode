@@ -15,6 +15,7 @@ import { Provider } from "../provider.js"
 import { Command } from "../command.js"
 import { SessionExecution } from "../session/execution.js"
 import { ManagedCommand } from "../managed-command.js"
+import { Database } from "../database/database.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { llmClient } from "../effect/app-node-platform.js"
@@ -105,6 +106,7 @@ import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
 import { CodeModeAgentsPlugin } from "../tool/plugin/codemode-agents.js"
 import { CodeModeAgents } from "../codemode/agents.js"
+import { ManagedWorkQueueTool } from "../tool/plugin/managed-workqueue.js"
 import { TodoTool } from "../tool/plugin/todo.js"
 import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
@@ -140,6 +142,7 @@ import { WellKnownPlugin } from "../wellknown/plugin.js"
 import { SessionRetirement } from "../session/retirement.js"
 
 const nodes = [
+  Database.node,
   Agent.node,
   // Activation clears the ambient context, so built-ins see the configured build channel only through this.
   App.node,
@@ -259,6 +262,7 @@ const pre = [
   SkillTool.Plugin,
   SubagentTool.Plugin,
   CodeModeAgentsPlugin.Plugin,
+  ManagedWorkQueueTool.Plugin,
   TodoTool.Plugin,
   WebFetchTool.Plugin,
   WebSearchTool.Plugin,

@@ -286,7 +286,7 @@ const layer = Layer.effect(
         save: input.save,
         metadata: input.metadata && withoutUndefined(input.metadata),
         source: row(input.source),
-        message,
+        ...(message === undefined ? {} : { message }),
       }
     }
 
