@@ -30,6 +30,10 @@ import { Workspace } from "../../workspace.js"
 import { toolFailure } from "../runtime.js"
 import { SessionRetirement } from "../../session/retirement.js"
 import { ManagedProfile } from "../../managed-profile.js"
+import { ManagedCommand } from "../../managed-command.js"
+import { Location } from "../../location.js"
+import { realpath } from "node:fs/promises"
+import path from "node:path"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -82,6 +86,22 @@ export const Input = Schema.Struct({
 const CodeModeInput = Schema.Struct(Struct.omit(Input.fields, ["timeout", "background"]))
 
 const StructuredOutput = Schema.Struct({
+  managed: Schema.optionalKey(
+    Schema.Struct({
+      commandID: Schema.String,
+      reason: Schema.String,
+      termination: Schema.Union([
+        Schema.Struct({ kind: Schema.Literal("unreported") }),
+        Schema.Struct({ kind: Schema.Literal("exit"), exitCode: Schema.Number }),
+        Schema.Struct({ kind: Schema.Literal("signal"), signal: Schema.Number, coreDumped: Schema.Boolean }),
+        Schema.Struct({ kind: Schema.Literal("exec-error"), exitCode: Schema.Literal(127), errno: Schema.Number }),
+      ]),
+      shellStatus: Schema.NullOr(Schema.Number),
+      supervisorSignal: Schema.NullOr(Schema.String),
+      cleanup: Schema.Literals(["confirmed", "failed"]),
+      cleanupError: Schema.optionalKey(Schema.String),
+    }),
+  ),
   shellID: Schema.optionalKey(Schema.String).annotate({
     description:
       "Present only while the command is still running in the background. You will be notified when it exits. A result without shellID is final.",
@@ -120,6 +140,7 @@ const DurableData = Schema.Struct({
 type Data = typeof DurableData.Type
 
 type Output = ReturnType<typeof ShellResult.output> & {
+  managed?: NonNullable<typeof StructuredOutput.Type.managed>
   status: "completed" | "running"
   wallTimeSeconds: number
   fullOutputPath?: string
@@ -144,6 +165,7 @@ const toolResult = (output: Output, timeout?: number) => {
     })),
     metadata: {
       status: output.status,
+      ...(output.managed ? { managed: output.managed } : {}),
       ...ShellResult.metadata(output),
       ...(output.shellID !== undefined ? { shellID: output.shellID } : {}),
       ...(output.pid !== undefined ? { pid: output.pid } : {}),
@@ -342,6 +364,8 @@ export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
     const profile = yield* ManagedProfile.Policy
+    const commands = yield* ManagedCommand.Service
+    const location = yield* Location.Service
     const retirement = yield* SessionRetirement.Service
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service

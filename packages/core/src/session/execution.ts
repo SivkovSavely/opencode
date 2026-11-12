@@ -1,4 +1,5 @@
 export * as SessionExecution from "./execution.js"
+import { ManagedCommand } from "../managed-command.js"
 
 import { Cause, Clock, Context, Deferred, Effect, Exit, FiberSet, Layer, Semaphore } from "effect"
 import { Bus } from "../bus.js"
@@ -470,6 +471,13 @@ export const layer = Layer.effect(
           interruption: () => coordinator.interruption(sessionID),
           stopReason: () => service.interrupt(sessionID).pipe(Effect.asVoid),
           execution: {
+            managed: Object.freeze({
+              session_id: permit.session_id,
+              id: permit.id,
+              owner: permit.owner,
+              lineage: permit.lineage,
+              fence: permit.fence,
+            }),
             checkpoint: checkpoint.pipe(Effect.andThen(SessionRetirement.assertOpen(db, sessionID)), Effect.orDie),
             wait: (milliseconds) =>
               Effect.suspend(() => {
@@ -919,6 +927,7 @@ export const layer = Layer.effect(
         Effect.uninterruptible(
           Effect.gen(function* () {
             const result = yield* SessionRetirement.make(db).retire(rootID)
+            for (const sessionID of result.sessionIDs) ManagedCommand.revoke(sessionID)
             for (const sessionID of result.sessionIDs) {
               retries.delete(sessionID)
               pendingStarts.delete(sessionID)
@@ -947,7 +956,8 @@ export const layer = Layer.effect(
               ...result,
               commandStatus: result.sessionIDs.some((id) => active.has(id))
                 ? "draining"
-                : (yield* RetirementCoverage.confirmedEmpty(db, rootID))
+                : !(yield* ManagedCommand.unresolved(db, rootID)) &&
+                    (yield* RetirementCoverage.confirmedEmpty(db, rootID))
                   ? "drained"
                   : "unknown",
             }
@@ -992,7 +1002,7 @@ export const layer = Layer.effect(
                 Effect.gen(function* () {
                   const active = yield* coordinator.active
                   yield* Effect.forEach(active, coordinator.awaitIdle, { concurrency: "unbounded", discard: true })
-                  if (failedSettlements.size > 0) {
+                  if (failedSettlements.size > 0 || (yield* ManagedCommand.unresolved(db))) {
                     HangDiagnostics.diagnostics.mark("runtime.drain.blocked", {
                       phase,
                       action,

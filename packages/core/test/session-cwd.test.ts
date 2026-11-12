@@ -29,6 +29,7 @@ import { Ripgrep } from "@opencode/core/ripgrep"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionRetirement } from "@opencode/core/session/retirement"
+import { ManagedCommand } from "@opencode/core/managed-command"
 import { SessionCwd } from "@opencode/core/session/cwd"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { fromRow } from "@opencode/core/session/info"
@@ -209,6 +210,7 @@ const toolPlugins = makeLocationNode({
     Ripgrep.node,
     Session.node,
     SessionRetirement.node,
+    ManagedCommand.node,
     SessionInstructions.node,
     Shell.node,
     RipgrepBinary.node,

@@ -14,6 +14,7 @@ import { Model } from "../model.js"
 import { Provider } from "../provider.js"
 import { Command } from "../command.js"
 import { SessionExecution } from "../session/execution.js"
+import { ManagedCommand } from "../managed-command.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { EnvSecret } from "../env-secret.js"
@@ -194,6 +195,7 @@ const nodes = [
   SessionSearchBuild.node,
   SessionStore.node,
   SessionRetirement.node,
+  ManagedCommand.node,
   SubagentJob.node,
   SessionExecution.node,
   SharedCache.node,

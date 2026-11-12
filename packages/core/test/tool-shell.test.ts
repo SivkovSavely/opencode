@@ -53,6 +53,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionRetirement } from "@opencode/core/session/retirement"
 import { ManagedProfile } from "@opencode/core/managed-profile"
+import { ManagedCommand } from "@opencode/core/managed-command"
 import { Permission } from "@opencode/core/permission"
 import { PermissionSaved } from "@opencode/core/permission/saved"
 import { Plugin } from "@opencode/core/plugin"
@@ -166,6 +167,7 @@ const shellPluginSupervisor = makeLocationNode({
   deps: [
     Agent.node,
     SessionRetirement.node,
+    ManagedCommand.node,
     Config.node,
     Environment.node,
     FileAccess.node,
@@ -1917,7 +1919,7 @@ describe("ShellTool", () => {
       const result = yield* withSession(tmp.path, (registry) => executeTool(registry, call({ command })))
       expect(result).toMatchObject({
         status: "error",
-        error: { message: expect.stringContaining("host fallback is refused") },
+        error: { message: expect.stringContaining("original tracked execution capability") },
       })
       expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "forbidden-managed-tool")).exists())).toBe(false)
     }),
@@ -2041,6 +2043,7 @@ describe("ShellTool", () => {
           deps: [
             Agent.node,
             SessionRetirement.node,
+            ManagedCommand.node,
             Config.node,
             Environment.node,
             FileAccess.node,

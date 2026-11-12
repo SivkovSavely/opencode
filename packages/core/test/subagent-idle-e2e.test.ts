@@ -20,6 +20,7 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionRetirement } from "@opencode/core/session/retirement"
+import { ManagedCommand } from "@opencode/core/managed-command"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -77,6 +78,7 @@ const pluginSupervisor = makeLocationNode({
     PluginHooks.node,
     Session.node,
     SessionRetirement.node,
+    ManagedCommand.node,
     Shell.node,
     RipgrepBinary.node,
     ShellSelect.node,
