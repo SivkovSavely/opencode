@@ -151,6 +151,12 @@ export interface Interface {
   readonly publishAll: <const I extends readonly [PublishInput, ...PublishInput[]]>(
     events: I,
   ) => Effect.Effect<PublishResult<I>>
+  /** SQL-only recording inside the caller's immediate transaction. Dispatch only after its outer commit. */
+  readonly record: <D extends Event.DurableDefinition>(
+    definition: D,
+    data: Event.Data<D>,
+    options?: PublishOptions & { readonly removeAggregate?: boolean },
+  ) => Effect.Effect<{ readonly event: Event.Payload<D>; readonly dispatch: Effect.Effect<void> }>
   readonly subscribe: Subscribe
   /**
    * Durable, ordered per-aggregate log read. Forked aggregates may reserve an
@@ -436,19 +442,21 @@ export function configured(options?: Options) {
                     { behavior: "immediate" },
                   )
                   .pipe(Effect.orDie)
-                if (committed) {
-                  committed.route()
-                  yield* Effect.forEach(
-                    pubsub.durable.get(committed.aggregateID) ?? [],
-                    (wake) => PubSub.publish(wake, undefined),
-                    { discard: true },
-                  )
-                }
                 return committed
               }),
             )
           })
         }
+
+        const dispatchCommitted = (committed: Exclude<Effect.Success<ReturnType<typeof commitDurableEvent>>, void>) =>
+          Effect.gen(function* () {
+            committed.route()
+            yield* Effect.forEach(
+              pubsub.durable.get(committed.aggregateID) ?? [],
+              (wake) => PubSub.publish(wake, undefined),
+              { discard: true },
+            )
+          })
 
         function publishEvent<D extends Event.Definition>(
           definition: D,
@@ -471,7 +479,15 @@ export function configured(options?: Options) {
                 )
               return yield* durableLocks.withLock(aggregateID)(
                 Effect.gen(function* () {
-                  const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit)
+                  const committed = yield* commitDurableEvent(
+                    definition,
+                    event as Event.Payload,
+                    undefined,
+                    commit,
+                  ).pipe(
+                    Effect.tap((committed) => (committed ? dispatchCommitted(committed) : Effect.void)),
+                    Effect.uninterruptible,
+                  )
                   if (!committed) return event
                   event = committed.event as Event.Payload<D>
                   yield* notify(event as Event.Payload, true)
@@ -510,7 +526,7 @@ export function configured(options?: Options) {
           })
         }
 
-        function publish<D extends Event.Definition>(definition: D, data: Event.Data<D>, options?: PublishOptions) {
+        function payload<D extends Event.Definition>(definition: D, data: Event.Data<D>, options?: PublishOptions) {
           return Effect.gen(function* () {
             const serviceLocation = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
             const location = options?.global
@@ -519,18 +535,54 @@ export function configured(options?: Options) {
                 (serviceLocation
                   ? { directory: serviceLocation.directory, workspaceID: serviceLocation.workspaceID }
                   : undefined))
-            return yield* publishEvent(
-              definition,
-              {
-                id: options?.id ?? Event.ID.create(),
-                created: yield* Clock.currentTimeMillis,
-                ...(options?.metadata ? { metadata: options.metadata } : {}),
-                type: definition.type,
-                ...(location ? { location } : {}),
-                data,
-              } as Event.Payload<D>,
-              options?.commit,
-            )
+            return {
+              id: options?.id ?? Event.ID.create(),
+              created: yield* Clock.currentTimeMillis,
+              ...(options?.metadata ? { metadata: options.metadata } : {}),
+              type: definition.type,
+              ...(location ? { location } : {}),
+              data,
+            } as Event.Payload<D>
+          })
+        }
+
+        function publish<D extends Event.Definition>(definition: D, data: Event.Data<D>, options?: PublishOptions) {
+          return payload(definition, data, options).pipe(
+            Effect.andThen((event) => publishEvent(definition, event, options?.commit)),
+          )
+        }
+
+        const removeRows = (aggregateID: string) =>
+          Effect.gen(function* () {
+            yield* db
+              .delete(EventSequenceTable)
+              .where(eq(EventSequenceTable.aggregate_id, aggregateID))
+              .run()
+              .pipe(Effect.orDie)
+            yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run().pipe(Effect.orDie)
+          })
+
+        function record<D extends Event.DurableDefinition>(
+          definition: D,
+          data: Event.Data<D>,
+          options?: PublishOptions & { readonly removeAggregate?: boolean },
+        ) {
+          return Effect.gen(function* () {
+            const event = yield* payload(definition, data, options)
+            const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, options?.commit)
+            if (!committed)
+              return yield* Effect.die(
+                new InvalidDurableEventError({ type: definition.type, message: "Recording requires a durable event" }),
+              )
+            if (options?.removeAggregate) yield* removeRows(committed.aggregateID)
+            return {
+              event: committed.event as Event.Payload<D>,
+              dispatch: Effect.gen(function* () {
+                yield* dispatchCommitted(committed)
+                if (options?.removeAggregate) sessions.delete(committed.aggregateID as SessionID)
+                yield* notify(committed.event, true)
+              }),
+            }
           })
         }
 
@@ -696,7 +748,10 @@ export function configured(options?: Options) {
                   aggregateID: event.aggregateID,
                   ownerID: options?.ownerID,
                   strictOwner: options?.strictOwner,
-                })
+                }).pipe(
+                  Effect.tap((committed) => (committed ? dispatchCommitted(committed) : Effect.void)),
+                  Effect.uninterruptible,
+                )
                 if (committed && options?.publish) {
                   yield* notify(committed.event, true)
                 }
@@ -707,12 +762,7 @@ export function configured(options?: Options) {
 
         function remove(aggregateID: string) {
           return db
-            .transaction(() =>
-              Effect.gen(function* () {
-                yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
-                yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
-              }),
-            )
+            .transaction(() => removeRows(aggregateID))
             .pipe(
               Effect.tap(() => Effect.sync(() => sessions.delete(aggregateID as SessionID))),
               Effect.orDie,
@@ -916,6 +966,7 @@ export function configured(options?: Options) {
         return Service.of({
           publish,
           publishAll,
+          record,
           subscribe,
           log,
           listen,

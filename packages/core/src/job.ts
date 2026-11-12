@@ -1,7 +1,20 @@
 export * as Job from "./job.js"
 
 import { asc, eq, or } from "drizzle-orm"
-import { Array, Cause, Clock, Context, Deferred, Effect, Exit, Layer, Schema, Scope, SynchronizedRef } from "effect"
+import {
+  Array,
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Schema,
+  Scope,
+  SynchronizedRef,
+} from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Database } from "./database/database.js"
 import { JobTable } from "./job/sql.js"
@@ -65,6 +78,7 @@ type Active = {
   done: Deferred.Deferred<Info>
   backgrounded: Deferred.Deferred<Info>
   scope: Scope.Closeable
+  owner: Deferred.Deferred<Fiber.Fiber<void>>
   blockingSessions: Map<SessionSchema.ID, number>
   isBackgrounded: boolean
   consumed: boolean
@@ -88,7 +102,7 @@ type BackgroundResult = {
   backgrounded?: Deferred.Deferred<Info>
 }
 
-type StartResult = { info: Info } | { info: Info; scope: Scope.Closeable }
+type StartResult = { info: Info } | { info: Info; scope: Scope.Closeable; owner: Active["owner"] }
 
 type BlockWait = {
   done: Deferred.Deferred<Info>
@@ -143,6 +157,8 @@ export interface Interface {
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
   readonly cancel: (id: string) => Effect.Effect<Info | undefined>
   readonly cancelSession: (sessionID: SessionSchema.ID) => Effect.Effect<Info[]>
+  /** Captures exact local generations without cancelling them until the returned effects run. */
+  readonly captureSession: (sessionIDs: readonly SessionSchema.ID[]) => Effect.Effect<readonly Effect.Effect<void>[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
   readonly completeBackground: (notificationID: SessionMessage.ID) => Effect.Effect<void>
@@ -210,6 +226,8 @@ export const make = Effect.gen(function* () {
     jobs: yield* SynchronizedRef.make(new Map()),
     scope: yield* Scope.Scope,
   }
+  // Terminal result/history entries can disappear before their owner finishes finalizing.
+  const owners = new Map<Scope.Closeable, Active>()
 
   const consume = (id: string, generation: Scope.Closeable) =>
     SynchronizedRef.update(state.jobs, (jobs) => {
@@ -267,6 +285,7 @@ export const make = Effect.gen(function* () {
         if (!job) return [{}, jobs]
         if (job.scope !== scope) return [{}, jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job) }, jobs]
+        owners.set(job.scope, job)
         const status: Exclude<Status, "running"> = Exit.isSuccess(exit)
           ? "completed"
           : Cause.hasInterruptsOnly(exit.cause)
@@ -314,6 +333,7 @@ export const make = Effect.gen(function* () {
               return [{ info: snapshot(existing) }, jobs]
             }
             const scope = yield* Scope.fork(state.scope, "parallel")
+            const owner = yield* Deferred.make<Fiber.Fiber<void>>()
             const job = {
               info: {
                 id: input.id,
@@ -327,21 +347,26 @@ export const make = Effect.gen(function* () {
               done,
               backgrounded,
               scope,
+              owner,
               blockingSessions: new Map<SessionSchema.ID, number>(),
               isBackgrounded: false,
               consumed: false,
               recovery: input.recovery,
             }
-            return [{ info: snapshot(job), scope }, new Map(jobs).set(input.id, job)]
+            owners.set(scope, job)
+            return [{ info: snapshot(job), scope, owner }, new Map(jobs).set(input.id, job)]
           }),
         )
-        if ("scope" in result)
-          yield* restore(input.run).pipe(
+        if ("scope" in result) {
+          const owner = yield* restore(input.run).pipe(
             Effect.exit,
             Effect.flatMap((exit) => settle(input.id, result.scope, exit)),
             Effect.asVoid,
             Effect.forkIn(result.scope, { startImmediately: true }),
           )
+          owner.addObserver(() => owners.delete(result.scope))
+          yield* Deferred.succeed(result.owner, owner)
+        }
         return result.info
       }),
     )
@@ -467,14 +492,15 @@ export const make = Effect.gen(function* () {
     return result.map((item) => item.info)
   })
 
-  const cancelInternal = Effect.fnUntraced(function* (id: string, persist = true) {
+  const cancelInternal = Effect.fnUntraced(function* (id: string, persist = true, generation?: Scope.Closeable) {
     const completed_at = yield* Clock.currentTimeMillis
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [FinishResult, Map<string, Active>]> {
         const job = jobs.get(id)
-        if (!job) return [{}, jobs]
+        if (!job || (generation && job.scope !== generation)) return [{}, jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job), generation: job.scope }, jobs]
+        owners.set(job.scope, job)
         const next = {
           ...job,
           blockingSessions: new Map<SessionSchema.ID, number>(),
@@ -569,6 +595,23 @@ export const make = Effect.gen(function* () {
     backgroundAll,
     cancel,
     cancelSession,
+    captureSession: (sessionIDs) =>
+      Effect.gen(function* () {
+        const jobs = yield* SynchronizedRef.get(state.jobs)
+        return [...owners.values()]
+          .filter((owner) => {
+            const current = jobs.get(owner.info.id)
+            const job = current?.scope === owner.scope && current.info.status === "running" ? current : owner
+            return sessionIDs.some((id) => matchesSession(job, id))
+          })
+          .map((job) =>
+            cancelInternal(job.info.id, false, job.scope).pipe(
+              // Scope.close alone does not join a scope whose close has already started.
+              Effect.ensuring(Deferred.await(job.owner).pipe(Effect.andThen(Fiber.await), Effect.asVoid)),
+              Effect.asVoid,
+            ),
+          )
+      }),
     pendingBackground,
     runningBackground,
     completeBackground,

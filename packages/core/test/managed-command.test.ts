@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Cause, Context, Effect, Exit, Layer, Scope } from "effect"
+import { Cause, Context, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import { eq, sql } from "drizzle-orm"
 import path from "node:path"
 import { Global } from "@opencode/util/global"
@@ -34,6 +34,60 @@ import { testEffect } from "./lib/effect.js"
 const nodes = LayerNode.group([Database.node, ManagedCommand.node, Bus.node, SessionStore.node, SessionProjector.node])
 const it = testEffect(AppNodeBuilder.build(nodes))
 const nativeIt = testEffect(Layer.empty)
+
+for (const cleanup of ["confirmed", "failed"] as const)
+  nativeIt.live(`captured cancellation preserves resolved ${cleanup} cleanup and durable evidence after reopen`, () =>
+    Effect.gen(function* () {
+      const temporary = yield* tmpdirScoped()
+      const filename = path.join(temporary.path, "captured.sqlite")
+      const first = yield* connection(filename, temporary.path)
+      const root = yield* seed(first.db)
+      const ownership = yield* SessionExecutionStore.make(first.db)
+      const permit = yield* ownership.begin(root)
+      if (!permit) return yield* Effect.die("Missing fixture execution")
+      const result = { cleanup, dispatched: true }
+      const completion = Promise.withResolvers<typeof result>()
+      const authorized = Promise.withResolvers<void>()
+      const running = yield* first.commands
+        .runPrepared(
+          permit,
+          Effect.succeed({
+            startPaused: () => Promise.resolve(true),
+            authorize: () => {
+              authorized.resolve()
+              return true
+            },
+            completion: completion.promise,
+            cancel: () => {
+              completion.resolve(result)
+              return completion.promise
+            },
+          }),
+        )
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Effect.addFinalizer(() => Effect.sync(() => completion.resolve(result)))
+      yield* Effect.promise(() => authorized.promise)
+      const captured = ManagedCommand.capture([root])
+      expect(captured).toHaveLength(1)
+      const exits = yield* Effect.forEach(captured, Effect.exit)
+      expect(exits.map(Exit.isFailure)).toEqual([cleanup === "failed"])
+      if (cleanup === "failed" && exits[0] && Exit.isFailure(exits[0]))
+        expect(Cause.pretty(exits[0].cause)).toContain("Managed command cleanup failed")
+      const completed = yield* Fiber.join(running)
+      expect(completed.result).toEqual(result)
+      expect(ManagedCommand.capture([root])).toEqual([])
+      yield* SessionRetirement.make(first.db).retire(root)
+      yield* first.db.delete(SessionTable)
+      yield* Scope.close(first.scope, Exit.void)
+      const reopened = yield* connection(filename, temporary.path)
+      expect(yield* reopened.db.select().from(ManagedCommandTable).get()).toMatchObject({
+        root_id: root,
+        state: cleanup === "failed" ? "unknown" : "confirmed",
+      })
+      expect(yield* ManagedCommand.unresolved(reopened.db, root)).toBe(cleanup === "failed")
+      expect(Exit.isFailure(yield* Effect.exit(reopened.db.delete(ManagedCommandTable)))).toBe(true)
+    }),
+  )
 
 it.effect("prepared remote commands retain real completion evidence without OS fields", () =>
   Effect.gen(function* () {
@@ -357,6 +411,7 @@ function connection(filename: string, data: string) {
       scope,
     )
     return {
+      scope,
       db: Context.get(context, Database.Service).db,
       commands: Context.get(context, ManagedCommand.Service),
       bus: Context.get(context, Bus.Service),

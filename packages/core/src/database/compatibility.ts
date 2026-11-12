@@ -89,6 +89,8 @@ const stages: { id: string; add?: string[]; remove?: string[] }[] = [
   { id: "20261112030338_session_retirement", add: ["session_retirement", "session_retirement_member"] },
   { id: "20261112040341_retirement_coverage", add: ["session_retirement_coverage"] },
   { id: "20261112101954_managed_commands", add: ["managed_command", "managed_command_generation"] },
+  { id: "20261112162425_historical_fence", add: ["historical_fence_identity", "historical_fence_evidence"] },
+  { id: "20261112174537_session_prune", add: ["session_prune"] },
 ]
 
 // Build and close the probe in its own scope. A failed close must not replace the

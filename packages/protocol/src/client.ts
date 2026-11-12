@@ -59,6 +59,7 @@ export const groupNames = {
   "server.event": "event",
   "server.pty": "pty",
   "server.experimental": "experimental",
+  "server.maintenance": "maintenance",
   "server.shell": "shell",
   "server.mcp": "mcp",
   "server.reference": "reference",
@@ -75,7 +76,12 @@ export const clientNamespace = (endpoint: { readonly path: string }) =>
   endpoint.path === "/api/experimental" || endpoint.path.startsWith("/api/experimental/") ? "experimental" : undefined
 
 // New experimental methods have no shipped stable SDK name to preserve.
-export const aliasOmitEndpoints = new Set(["session.retire"])
+export const aliasOmitEndpoints = new Set([
+  "session.retire",
+  "maintenance.identity",
+  "maintenance.enroll",
+  "maintenance.prune",
+])
 
 export const promiseOmitEndpoints = new Set([
   "pty.connect",

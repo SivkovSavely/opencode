@@ -572,6 +572,37 @@ const incompatibleStages = [
     reason: ["managed_command_generation", "20261112101954_managed_commands"],
   },
   {
+    name: "missing completed historical fence identity",
+    through: "20261112162425_historical_fence",
+    change: "DROP TABLE historical_fence_identity",
+    reason: ["historical_fence_identity", "20261112162425_historical_fence"],
+  },
+  {
+    name: "missing completed historical proof",
+    through: "20261112162425_historical_fence",
+    change: "DROP TABLE historical_fence_evidence",
+    reason: ["historical_fence_evidence", "20261112162425_historical_fence"],
+  },
+  {
+    name: "historical fence schema ahead of journal",
+    through: "20261112120000_managed_command_guards",
+    change: "CREATE TABLE historical_fence_identity (singleton INTEGER PRIMARY KEY, database_id TEXT NOT NULL)",
+    reason: ["historical_fence_identity", "20261112162425_historical_fence"],
+  },
+  {
+    name: "missing completed prune evidence",
+    through: "20261112174537_session_prune",
+    change: "DROP TABLE session_prune",
+    reason: ["session_prune", "20261112174537_session_prune"],
+  },
+  {
+    name: "prune evidence ahead of journal",
+    through: "20261112162500_historical_fence_guards",
+    change:
+      "CREATE TABLE session_prune (session_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, binding TEXT NOT NULL, receipt TEXT NOT NULL, evidence_hash TEXT NOT NULL, time_created INTEGER NOT NULL)",
+    reason: ["session_prune", "20261112174537_session_prune"],
+  },
+  {
     name: "schema ahead of its migration journal",
     through: "20260213144116_wakeful_the_professor",
     change: "CREATE TABLE workspace (id TEXT PRIMARY KEY, branch TEXT, project_id TEXT NOT NULL, config TEXT NOT NULL)",

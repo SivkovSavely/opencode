@@ -1,5 +1,41 @@
 # Personal V1 to V2 port status
 
+## Current F029 parent integration - 2026-11-13
+
+The documented native synthetic baseline is accepted after parent integration:
+canonical signed evidence, durable identity, permanent partial fences, atomic
+true-root/child pruning, post-commit joined cleanup, deferred native Bus dispatch
+and authenticated experimental maintenance APIs. The
+[complete 12C/28A/10D crosswalk](historical-fences.md) distinguishes executed native
+synthetic evidence, source-only limits and unavailable operational authority.
+Historical and observed evidence never become cleanup certificates. This is not
+operational enabling, universal parity, production readiness or workspace reuse permission.
+
+All three independent review passes are exhausted. FINALPASS3 returned NEEDS CHANGES;
+its historical-root diagnostic correction was tested and parent-inspected, NOT
+independently re-reviewed. No clean final verdict or fourth review is claimed. The
+earlier Bus dispatch, failed-cancellation-result and already-cancelling Job lifetime
+corrections remain covered. All 57 actual cached paths, including 24 new files and
+the unchanged parent plan, were inspected before the authorized local commit.
+
+Fresh post-correction parent validation passed Core 624/0 (strict native Linux,
+zero skips), Server 8/0, Schema 19/0, Client 13/0 and Protocol 10/0: 674 tests and
+4,598 assertions across 32 files, not a full-repository test run. All six affected
+packages passed separate official typechecks. Canonical `bun run check` passed all
+35 tasks uncached in 27.719 seconds; main lint reported 2,211 warnings and zero
+errors, not a warning-free aggregate. The API catalog contains 191 operations.
+Native generation was repeated byte-identically across 44 audited generated/client
+paths plus three separately classified Schema sources; 81 historical migrations
+and 44 dependency metadata files remain unchanged, with four additive migrations.
+Exact command, source, cached-content and commit proofs are retained under
+`/tmp/opencode/f029-work/`, including `PARENT-FINAL-INTEGRATION.md`.
+
+The earlier PASS2 HTTP 9-pass/1-timeout batch remains UNEXPLAINED (default 5 seconds,
+run 7 = 5608.99 ms), despite later passing batches. No real maintenance authority,
+archives or live histories were used. Existing F024 failure limits, permanently
+retired F027/model-lease addendum, broader NOT GREEN/E2E13/null benchmarks and all
+historical entries below remain unchanged.
+
 ## Current F028 parent integration - 2026-11-12
 
 F028 now has native direct tools, a bounded actual-SDK protocol handle and the

@@ -80,6 +80,10 @@ import m77 from "./migration/20261112040341_retirement_coverage.js"
 import m78 from "./migration/20261112040400_retirement_coverage_guards.js"
 import m79 from "./migration/20261112101954_managed_commands.js"
 import m80 from "./migration/20261112120000_managed_command_guards.js"
+import m81 from "./migration/20261112162425_historical_fence.js"
+import m82 from "./migration/20261112162500_historical_fence_guards.js"
+import m83 from "./migration/20261112174537_session_prune.js"
+import m84 from "./migration/20261112174600_prune_guards.js"
 
 export const migrations = [
   m00,
@@ -163,4 +167,8 @@ export const migrations = [
   m78,
   m79,
   m80,
+  m81,
+  m82,
+  m83,
+  m84,
 ] satisfies DatabaseMigration.Migration[]

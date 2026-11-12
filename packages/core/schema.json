@@ -1,15 +1,27 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "c3b8d4ab-4cb1-4931-a0a5-74deb3a8a24f",
-  "prevIds": ["9ba589d0-6eae-4ede-88cc-d92c78af8b98"],
+  "id": "6e72c5a9-218f-4905-9574-ee3109815315",
+  "prevIds": ["40d242e0-a32f-482b-b235-080b849189a2"],
   "ddl": [
+    {
+      "name": "historical_fence_evidence",
+      "entityType": "tables"
+    },
+    {
+      "name": "historical_fence_identity",
+      "entityType": "tables"
+    },
     {
       "name": "managed_command_generation",
       "entityType": "tables"
     },
     {
       "name": "managed_command",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_prune",
       "entityType": "tables"
     },
     {
@@ -174,6 +186,106 @@
       "autoincrement": false,
       "default": null,
       "generated": null,
+      "name": "root_session_id",
+      "entityType": "columns",
+      "table": "historical_fence_evidence"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "evidence_hash",
+      "entityType": "columns",
+      "table": "historical_fence_evidence"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload",
+      "entityType": "columns",
+      "table": "historical_fence_evidence"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "observed_payload",
+      "entityType": "columns",
+      "table": "historical_fence_evidence"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "signer",
+      "entityType": "columns",
+      "table": "historical_fence_evidence"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "signature",
+      "entityType": "columns",
+      "table": "historical_fence_evidence"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "nonce",
+      "entityType": "columns",
+      "table": "historical_fence_evidence"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "historical_fence_evidence"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "singleton",
+      "entityType": "columns",
+      "table": "historical_fence_identity"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "database_id",
+      "entityType": "columns",
+      "table": "historical_fence_identity"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
       "name": "session_id",
       "entityType": "columns",
       "table": "managed_command_generation"
@@ -297,6 +409,66 @@
       "name": "evidence",
       "entityType": "columns",
       "table": "managed_command"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_prune"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "root_id",
+      "entityType": "columns",
+      "table": "session_prune"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "binding",
+      "entityType": "columns",
+      "table": "session_prune"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receipt",
+      "entityType": "columns",
+      "table": "session_prune"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "evidence_hash",
+      "entityType": "columns",
+      "table": "session_prune"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "session_prune"
     },
     {
       "type": "text",
@@ -3831,6 +4003,20 @@
       "table": "worktree"
     },
     {
+      "columns": ["root_session_id"],
+      "nameExplicit": false,
+      "name": "historical_fence_evidence_pk",
+      "table": "historical_fence_evidence",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["singleton"],
+      "nameExplicit": false,
+      "name": "historical_fence_identity_pk",
+      "table": "historical_fence_identity",
+      "entityType": "pks"
+    },
+    {
       "columns": ["session_id"],
       "nameExplicit": false,
       "name": "managed_command_generation_pk",
@@ -3842,6 +4028,13 @@
       "nameExplicit": false,
       "name": "managed_command_pk",
       "table": "managed_command",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["session_id"],
+      "nameExplicit": false,
+      "name": "session_prune_pk",
+      "table": "session_prune",
       "entityType": "pks"
     },
     {
@@ -4060,6 +4253,24 @@
       "name": "workspace_pk",
       "table": "workspace",
       "entityType": "pks"
+    },
+    {
+      "columns": [
+        {
+          "value": "signer",
+          "isExpression": false
+        },
+        {
+          "value": "nonce",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "historical_fence_signer_nonce",
+      "entityType": "indexes",
+      "table": "historical_fence_evidence"
     },
     {
       "columns": [
@@ -4610,6 +4821,12 @@
       "name": "session_v2_time_suspended_idx",
       "entityType": "indexes",
       "table": "session_v2"
+    },
+    {
+      "value": "\"singleton\" = 1",
+      "name": "historical_fence_singleton",
+      "entityType": "checks",
+      "table": "historical_fence_identity"
     }
   ],
   "renames": []

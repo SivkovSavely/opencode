@@ -7,6 +7,7 @@ import { Database } from "../database/database.js"
 import { SessionSchema } from "./schema.js"
 import { SessionRetirementMemberTable, SessionRetirementTable } from "./retirement.sql.js"
 import { RetirementCoverage } from "./retirement-coverage.js"
+import { HistoricalFence } from "../historical-fence.js"
 import { RootRetirementError, RuntimeDrainingError } from "@opencode/schema/session-retirement"
 export { RootRetirementError, RuntimeDrainingError, type Result } from "@opencode/schema/session-retirement"
 
@@ -23,10 +24,11 @@ export const blockingRoot = Effect.fn("SessionRetirement.blockingRoot")(function
         UNION SELECT c.parent_id FROM session_child c JOIN ancestors a ON c.child_id = a.id
       )
       SELECT m.root_id FROM session_retirement_member m
-      JOIN session_retirement r ON r.root_id = m.root_id
-      WHERE m.session_id IN (SELECT id FROM ancestors)
+       WHERE m.session_id IN (SELECT id FROM ancestors)
+         AND (EXISTS (SELECT 1 FROM session_retirement r WHERE r.root_id = m.root_id)
+           OR EXISTS (SELECT 1 FROM session_prune p WHERE p.root_id = m.root_id))
       -- Retirement insertion order survives equal or backwards-moving clocks.
-      ORDER BY r.rowid LIMIT 1
+       ORDER BY m.rowid LIMIT 1
     `,
     )
     .pipe(Effect.orDie)
@@ -76,7 +78,7 @@ export const make = (db: Database.Interface["db"]) => ({
                   UNION SELECT s.id FROM session_v2 s JOIN members m ON s.parent_id = m.id
                   UNION SELECT c.child_id FROM session_child c JOIN members m ON c.parent_id = m.id
                 )
-                INSERT INTO session_retirement_member(root_id, session_id) SELECT ${rootID}, id FROM members
+                 INSERT OR IGNORE INTO session_retirement_member(root_id, session_id) SELECT ${rootID}, id FROM members
               `)
               // Revoke once, in the same transaction as membership. No cancellation joins under SQL.
               yield* db.run(sql`
@@ -96,7 +98,11 @@ export const make = (db: Database.Interface["db"]) => ({
               .where(eq(SessionRetirementMemberTable.root_id, rootID))
               .orderBy(asc(SessionRetirementMemberTable.session_id))
               .all()
-            return { rootSessionID: rootID, sessionIDs: members.map((member) => member.session_id) }
+            return {
+              rootSessionID: rootID,
+              sessionIDs: members.map((member) => member.session_id),
+              ...(yield* HistoricalFence.partialEvidence(db, rootID)),
+            }
           }),
         { behavior: "immediate" },
       )

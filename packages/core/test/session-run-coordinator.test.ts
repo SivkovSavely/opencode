@@ -7,6 +7,33 @@ import { testEffect } from "./lib/effect"
 const it = testEffect(Layer.empty)
 
 describe("SessionRunCoordinator", () => {
+  it.effect("captured stop does not interrupt a later same-key execution", () =>
+    Effect.gen(function* () {
+      const original = yield* Deferred.make<void>()
+      const entered = yield* Deferred.make<void>()
+      const successor = yield* Deferred.make<void>()
+      let runs = 0
+      const coordinator = yield* SessionRunCoordinator.make({
+        drain: () =>
+          ++runs === 1
+            ? Deferred.await(original)
+            : Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(successor))),
+      })
+      const first = yield* coordinator.run("session").pipe(Effect.forkChild({ startImmediately: true }))
+      const stop = yield* coordinator.captureStop("session")
+      yield* Deferred.succeed(original, undefined)
+      yield* Fiber.join(first)
+      const second = yield* coordinator.run("session").pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      yield* stop
+      expect(yield* coordinator.isActive("session")).toBe(true)
+      expect(second.pollUnsafe()).toBeUndefined()
+      yield* Deferred.succeed(successor, undefined)
+      yield* Fiber.join(second)
+      expect(runs).toBe(2)
+    }),
+  )
+
   it.effect("joins concurrent resumes for one key", () =>
     Effect.gen(function* () {
       const gate = yield* Deferred.make<void>()
