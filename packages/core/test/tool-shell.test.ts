@@ -28,6 +28,8 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStore } from "@opencode/core/session/store"
+import { SessionRetirement } from "@opencode/core/session/retirement"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { Permission } from "@opencode/core/permission"
 import { PermissionSaved } from "@opencode/core/permission/saved"
 import { Plugin } from "@opencode/core/plugin"
@@ -131,6 +133,7 @@ const shellPluginSupervisor = makeLocationNode({
   name: "test/shell-plugins",
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
+    SessionRetirement.node,
     Config.node,
     Environment.node,
     FileAccess.node,
@@ -161,6 +164,16 @@ const replacements = [
   offlineModels,
 ] satisfies LayerNode.Replacements
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
+const managedIt = testEffect(
+  AppNodeBuilder.build(nodes, [
+    ...replacements,
+    PluginSupervisor.node.replace(
+      shellPluginSupervisor.mapLayer((layer) =>
+        layer.pipe(Layer.provide(Layer.succeed(ManagedProfile.Policy, ManagedProfile.capture("1", "[]")))),
+      ),
+    ),
+  ]),
+)
 const it = testEffect(
   AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(shellPluginSupervisor)]),
 )
@@ -519,7 +532,10 @@ describe("ShellTool scanner permissions", () => {
         expect(denied.requests).toEqual([])
         expect(denied.exit).toMatchObject({
           _tag: "Success",
-          value: { status: "error", error: { message: expect.stringContaining("Permission denied: external_directory") } },
+          value: {
+            status: "error",
+            error: { message: expect.stringContaining("Permission denied: external_directory") },
+          },
         })
         expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
       }),
@@ -582,12 +598,7 @@ describe("ShellTool conditional process substitution", () => {
             })
             expect(yield* Effect.promise(() => Bun.file(marker).text())).toBe("reached")
             yield* Effect.promise(() => fs.unlink(marker))
-            const repeat = yield* runPermissionCommand(
-              registry,
-              command,
-              marker,
-              reply === "always" ? [] : ["reject"],
-            )
+            const repeat = yield* runPermissionCommand(registry, command, marker, reply === "always" ? [] : ["reject"])
             expect(repeat.requests).toHaveLength(reply === "always" ? 0 : 1)
             expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(reply === "always")
           }),
@@ -1091,6 +1102,41 @@ describe("ShellTool", () => {
     { timeout: 15_000 },
   )
 
+  it.live("retirement during shell permission approval fences the actual native launch", () =>
+    Effect.gen(function* () {
+      reset()
+      yield* Effect.addFinalizer(() => Effect.sync(reset))
+      const tmp = yield* tmpdirScoped()
+      const db = (yield* Database.Service).db
+      afterPermission = (input) =>
+        input.action === "shell"
+          ? SessionRetirement.make(db).retire(sessionID).pipe(Effect.asVoid, Effect.orDie)
+          : Effect.void
+      const command = isWindows ? "New-Item forbidden-retired-tool -ItemType File" : "touch forbidden-retired-tool"
+      const result = yield* withSession(tmp.path, (registry) => executeTool(registry, call({ command })))
+      expect(result).toMatchObject({
+        status: "error",
+        error: { message: expect.stringContaining("permanently retired") },
+      })
+      expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "forbidden-retired-tool")).exists())).toBe(false)
+    }),
+  )
+
+  managedIt.live("managed shell tools refuse host fallback before permissions or process launch", () =>
+    Effect.gen(function* () {
+      reset()
+      yield* Effect.addFinalizer(() => Effect.sync(reset))
+      const tmp = yield* tmpdirScoped()
+      const command = isWindows ? "New-Item forbidden-managed-tool -ItemType File" : "touch forbidden-managed-tool"
+      const result = yield* withSession(tmp.path, (registry) => executeTool(registry, call({ command })))
+      expect(result).toMatchObject({
+        status: "error",
+        error: { message: expect.stringContaining("host fallback is refused") },
+      })
+      expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "forbidden-managed-tool")).exists())).toBe(false)
+    }),
+  )
+
   it.live("rejects a workdir that stops being a directory during approval", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
@@ -1243,6 +1289,7 @@ describe("ShellTool", () => {
             }),
           ),
           deps: [
+            SessionRetirement.node,
             Environment.node,
             FileAccess.node,
             Permission.node,
@@ -1312,12 +1359,7 @@ describe("ShellTool", () => {
                   }
                 }),
               )
-              expect(assertions.map((item) => item.action)).toEqual([
-                "shell",
-                "external_directory",
-                "shell",
-                "shell",
-              ])
+              expect(assertions.map((item) => item.action)).toEqual(["shell", "external_directory", "shell", "shell"])
               expect(assertions[1]?.resources).toEqual([path.join(realpathSync(os.homedir()), "*")])
               expect(assertions[0]).toMatchObject({ resources: ["echo $((1 + 1))"], save: ["echo *"] })
               expect(assertions[2]).toMatchObject({ resources: ["pwd"], save: ["pwd *"] })

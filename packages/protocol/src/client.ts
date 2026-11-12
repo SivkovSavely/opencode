@@ -74,6 +74,9 @@ export const groupNames = {
 export const clientNamespace = (endpoint: { readonly path: string }) =>
   endpoint.path === "/api/experimental" || endpoint.path.startsWith("/api/experimental/") ? "experimental" : undefined
 
+// New experimental methods have no shipped stable SDK name to preserve.
+export const aliasOmitEndpoints = new Set(["session.retire"])
+
 export const promiseOmitEndpoints = new Set([
   "pty.connect",
   "persistentPty.connect",

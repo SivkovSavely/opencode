@@ -535,6 +535,31 @@ const incompatibleStages = [
     reason: ["session_execution", "20261109010258_session_execution"],
   },
   {
+    name: "missing completed root retirement membership",
+    through: "20261112030338_session_retirement",
+    change: "DROP TABLE session_retirement_member",
+    reason: ["session_retirement_member", "20261112030338_session_retirement"],
+  },
+  {
+    name: "root retirement schema ahead of journal",
+    through: "20261109040619_child_project_binding",
+    change: "CREATE TABLE session_retirement (root_id TEXT PRIMARY KEY, time_created INTEGER NOT NULL)",
+    reason: ["session_retirement", "20261112030338_session_retirement"],
+  },
+  {
+    name: "missing completed retirement coverage",
+    through: "20261112040341_retirement_coverage",
+    change: "DROP TABLE session_retirement_coverage",
+    reason: ["session_retirement_coverage", "20261112040341_retirement_coverage"],
+  },
+  {
+    name: "retirement coverage ahead of journal",
+    through: "20261112030400_retirement_guards",
+    change:
+      "CREATE TABLE session_retirement_coverage (root_id TEXT PRIMARY KEY, eligible INTEGER NOT NULL, reason TEXT)",
+    reason: ["session_retirement_coverage", "20261112040341_retirement_coverage"],
+  },
+  {
     name: "schema ahead of its migration journal",
     through: "20260213144116_wakeful_the_professor",
     change: "CREATE TABLE workspace (id TEXT PRIMARY KEY, branch TEXT, project_id TEXT NOT NULL, config TEXT NOT NULL)",

@@ -71,6 +71,7 @@ export interface Interface {
     input: CreateInput,
     before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
     admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
+    boundary?: Effect.Effect<void, E, R>,
   ) => Effect.Effect<Shell.Info, E | AppProcess.AppProcessError, R>
   // Currently running commands only; exited shells are retained for get/output but excluded here.
   readonly list: () => Effect.Effect<Shell.Info[]>
@@ -266,6 +267,7 @@ const layer = () =>
         input: CreateInput,
         before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
         admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
+        boundary?: Effect.Effect<void, E, R>,
       ) {
         const sessionID = input.metadata?.sessionID
         const baseEnv =
@@ -300,14 +302,16 @@ const layer = () =>
         if (before) yield* before(invocation)
         const info = { ...initial, command: invocation.command, cwd: invocation.cwd, shell: invocation.shell }
         const args = ShellSelect.args(invocation.shell, invocation.command)
+        const context = yield* Effect.context<R>()
 
         // Spawn through the Environment and stream combined output to the file. The handle is scope-bound, so
         // the managing fiber keeps its scope open until the command terminates (it awaits `done` at the
         // end). `create` returns once `ready` resolves with the registered command.
-        const ready = Deferred.makeUnsafe<Active, AppProcess.AppProcessError>()
+        const ready = Deferred.makeUnsafe<Active, AppProcess.AppProcessError | E>()
         runFork(
           Effect.scoped(
             Effect.gen(function* () {
+              if (boundary) yield* boundary.pipe(Effect.provide(context))
               const handle = yield* environment.spawner
                 .spawn(
                   ChildProcess.make(invocation.shell, args, {
@@ -447,7 +451,7 @@ const layer = () =>
               // release (kill) the process before its exit is observed.
               yield* Deferred.await(command.done).pipe(Effect.catch(() => Effect.void))
             }),
-          ).pipe(Effect.catchTag("AppProcessError", (error) => Deferred.fail(ready, error))),
+          ).pipe(Effect.catch((error) => Deferred.fail(ready, error))),
         )
 
         const command = yield* Deferred.await(ready)

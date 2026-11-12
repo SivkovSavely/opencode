@@ -19,6 +19,7 @@ import { SessionQueueProcess } from "./queue-process.js"
 import { SessionQueuePrepared } from "./queue-prepared.js"
 import type { SessionMessage } from "./message.js"
 import { AfterCommit } from "../database/after-commit.js"
+import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
 
 export interface Scope {
   readonly sessionID: SessionSchema.ID
@@ -31,6 +32,8 @@ export class Error extends Schema.TaggedError<Error>()("SessionQueue.Error", {
   code: Schema.Literals(["bad-request", "not-found", "forbidden", "conflict"]),
   message: Schema.String,
 }) {}
+
+export type Failure = Error | RuntimeDrainingError
 
 type Row = typeof SessionQueueEntryTable.$inferSelect
 type Fence = { readonly owner: string; readonly intent: string }
@@ -170,6 +173,7 @@ export function make(
   const submit = Effect.fn("SessionQueue.submit")((scope: Scope, input: SessionQueue.Submit) =>
     transact(
       Effect.gen(function* () {
+        yield* SessionRetirement.assertOpen(db, scope.sessionID)
         yield* checkScope(scope)
         const request = yield* validate(input)
         const identity = canonical({ ...request, delivery: request.delivery ?? "queue", front: request.front ?? false })
@@ -413,6 +417,7 @@ export function make(
     ) =>
       transact(
         Effect.gen(function* () {
+          yield* SessionRetirement.assertOpen(db, scope.sessionID)
           yield* checkScope(scope)
           if (!input.owner || !input.intent)
             return yield* new Error({ code: "bad-request", message: "A runtime ownership fence is required" })
@@ -483,6 +488,7 @@ export function make(
     ) =>
       transact(
         Effect.gen(function* () {
+          yield* SessionRetirement.assertOpen(db, scope.sessionID)
           yield* checkScope(scope)
           const row = yield* lookup(scope, input.id)
           if (row.state !== "claimed" || row.owner !== input.owner || row.intent !== input.intent)
@@ -529,6 +535,7 @@ export function make(
     ) =>
       transact(
         Effect.gen(function* () {
+          yield* SessionRetirement.assertOpen(db, scope.sessionID)
           yield* checkScope(scope)
           const row = yield* lookup(scope, input.id)
           if (row.state !== "claimed" || row.owner !== input.owner || row.intent !== input.intent)

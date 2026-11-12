@@ -74,6 +74,10 @@ import m71 from "./migration/20261109030911_child_attempt_binding.js"
 import m72 from "./migration/20261109033334_recovery_decision_provenance.js"
 import m73 from "./migration/20261109040232_child_placement.js"
 import m74 from "./migration/20261109040619_child_project_binding.js"
+import m75 from "./migration/20261112030338_session_retirement.js"
+import m76 from "./migration/20261112030400_retirement_guards.js"
+import m77 from "./migration/20261112040341_retirement_coverage.js"
+import m78 from "./migration/20261112040400_retirement_coverage_guards.js"
 
 export const migrations = [
   m00,
@@ -151,4 +155,8 @@ export const migrations = [
   m72,
   m73,
   m74,
+  m75,
+  m76,
+  m77,
+  m78,
 ] satisfies DatabaseMigration.Migration[]

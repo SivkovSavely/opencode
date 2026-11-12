@@ -16,6 +16,7 @@ import type { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionUsage } from "./usage.js"
 import { SessionStore } from "./store.js"
+import { SessionRetirement } from "./retirement.js"
 
 const MAX_LENGTH = 100
 const MAX_CONTEXT_LENGTH = 8_000
@@ -56,6 +57,7 @@ export const layer = Layer.effect(
       readonly text: string
       readonly model: SessionRunnerModel.Resolved
     }) {
+      yield* SessionRetirement.assertOpen(db, input.session.id)
       const chunks: string[] = []
       let failed = false
       let usage: SessionUsage.Recorded | undefined
@@ -75,6 +77,7 @@ export const layer = Layer.effect(
         system: input.agent.system ? [SystemPart.make(input.agent.system)] : [],
         messages: [Message.user(input.text)],
       })
+      yield* SessionRetirement.assertOpen(db, input.session.id)
       if (prepared.event.result !== undefined) return prepared.event.result
       yield* llm.stream(prepared.request, prepared.options).pipe(
         Stream.runForEach((event) => {
@@ -152,7 +155,9 @@ export const layer = Layer.effect(
         )
         .pipe(Effect.catchDefect((defect) => (defect === titleChanged ? Effect.void : Effect.die(defect))))
     })
-    return Service.of({ generate })
+    return Service.of({
+      generate: (sessionID) => generate(sessionID).pipe(Effect.catchTag("RuntimeDrainingError", () => Effect.void)),
+    })
   }),
 )
 

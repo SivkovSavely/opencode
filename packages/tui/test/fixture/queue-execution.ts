@@ -19,6 +19,7 @@ import { ReferenceInstructions } from "@opencode/core/reference/instructions"
 import { Session } from "@opencode/core/session"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionRetirement } from "@opencode/core/session/retirement"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { SkillInstructions } from "@opencode/core/skill/instructions"
 import { Snapshot } from "@opencode/core/snapshot"
@@ -37,6 +38,7 @@ export const queueExecutionLayer = AppNodeBuilder.build(
     Session.node,
     SessionQueueRuntime.node,
     SessionExecution.node,
+    SessionRetirement.node,
     Instance.node,
     FSUtil.node,
     AppProcess.node,

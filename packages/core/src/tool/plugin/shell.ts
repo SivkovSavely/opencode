@@ -17,6 +17,8 @@ import { Shell } from "../../shell.js"
 import { ShellParse } from "../../shell/parse.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
+import { SessionRetirement } from "../../session/retirement.js"
+import { ManagedProfile } from "../../managed-profile.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -101,6 +103,8 @@ const backgroundResult = (shellID: string, file: string) => ({
 export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
+    const profile = yield* ManagedProfile.Policy
+    const retirement = yield* SessionRetirement.Service
     const sessions = yield* Session.Service
     const jobs = yield* Job.Service
     const scope = yield* Scope.Scope
@@ -192,6 +196,8 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              yield* retirement.assertOpen(context.sessionID)
+              yield* profile.shell
               const timeout = input.background === true ? (input.timeout ?? 0) : (input.timeout ?? DEFAULT_TIMEOUT_MS)
               let finalTimeout = timeout
               const info = yield* shell.create(
@@ -210,6 +216,8 @@ export const Plugin = {
                     invocation.env.OPENCODE_SESSION_ID = context.sessionID
                     finalTimeout = yield* prepare(invocation, context)
                   }),
+                undefined,
+                retirement.assertOpen(context.sessionID).pipe(Effect.andThen(retirement.untracked(context.sessionID))),
               )
               // The job does not own the spawned shell until its initial progress has been published.
               yield* Effect.suspend(() => context.progress({ shellID: info.id })).pipe(

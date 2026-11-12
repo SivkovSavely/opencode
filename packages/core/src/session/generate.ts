@@ -14,8 +14,11 @@ import { SessionModelRequest } from "./model-request.js"
 import { ModelRetry } from "../model-retry.js"
 import type { SessionRunnerModel } from "./runner/model.js"
 import type { SessionSchema } from "./schema.js"
+import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
+import { RetirementCoverage } from "./retirement-coverage.js"
 
 export type Error =
+  | RuntimeDrainingError
   | AgentNotFoundError
   | Instructions.InitializationBlocked
   | SessionRunnerModel.Error
@@ -29,6 +32,7 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
 }) {
   const instances = yield* Instance.Service
   const database = yield* Database.Service
+  yield* SessionRetirement.assertOpen(database.db, input.session.id)
   const llm = yield* LLMClient.Service
 
   return yield* Effect.gen(function* () {
@@ -61,7 +65,11 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       providerID: model.ref.providerID,
       modelID: model.ref.id,
     })
-    const response = yield* llm.generate(prepared.request, prepared.options).pipe(ModelRetry.retry)
+    const response = yield* SessionRetirement.assertOpen(database.db, input.session.id).pipe(
+      Effect.andThen(RetirementCoverage.invalidate(database.db, input.session.id)),
+      Effect.andThen(llm.generate(prepared.request, prepared.options)),
+      ModelRetry.retry,
+    )
     yield* Effect.logInfo("session generation usage diagnostic", { usage: response.usage })
     return response.text
   }).pipe(instances.provide(input.session))

@@ -2,6 +2,7 @@ import { NodeFileSystem } from "@effect/platform-node"
 import { compile, emitEffectImported, emitEffectShape, emitPromise, write } from "@opencode/httpapi-codegen"
 import {
   ClientApi,
+  aliasOmitEndpoints,
   clientNamespace,
   effectOmitEndpoints,
   groupNames,
@@ -43,6 +44,7 @@ import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { SessionInbox } from "@opencode/schema/session-inbox"
 import { SessionQueue } from "@opencode/schema/session-queue"
+import { SessionRetirement } from "@opencode/schema/session-retirement"
 import { Shell } from "@opencode/schema/shell"
 import { Skill } from "@opencode/schema/skill"
 import { Snapshot } from "@opencode/schema/snapshot"
@@ -53,18 +55,8 @@ import { Workspace } from "@opencode/schema/workspace"
 import { Effect, Schema } from "effect"
 import { fileURLToPath } from "url"
 
-const promiseContract = compile(ClientApi, {
-  groupNames,
-  omitEndpoints: promiseOmitEndpoints,
-  namespace: clientNamespace,
-  aliases: true,
-})
-const effectContract = compile(ClientApi, {
-  groupNames,
-  omitEndpoints: effectOmitEndpoints,
-  namespace: clientNamespace,
-  aliases: true,
-})
+const promiseContract = contract(promiseOmitEndpoints)
+const effectContract = contract(effectOmitEndpoints)
 const effectTypeReferences = [
   ...namespaceTypes("Agent", "@opencode/schema/agent", Agent),
   ...namespaceTypes("Artifact", "@opencode/schema/artifact", Artifact),
@@ -101,6 +93,7 @@ const effectTypeReferences = [
   ...namespaceTypes("SessionMessage", "@opencode/schema/session-message", SessionMessage),
   ...namespaceTypes("SessionInbox", "@opencode/schema/session-inbox", SessionInbox),
   ...namespaceTypes("SessionQueue", "@opencode/schema/session-queue", SessionQueue),
+  ...namespaceTypes("SessionRetirement", "@opencode/schema/session-retirement", SessionRetirement),
   ...namespaceTypes("Shell", "@opencode/schema/shell", Shell),
   ...namespaceTypes("Skill", "@opencode/schema/skill", Skill),
   ...namespaceTypes("Snapshot", "@opencode/schema/snapshot", Snapshot),
@@ -154,6 +147,14 @@ function namespaceTypes(namespace: string, module: string, values: object) {
   return Object.entries(values).flatMap(([name, schema]) =>
     Schema.isSchema(schema) ? [typeReference(`${namespace}.${name}`, module, schema)] : [],
   )
+}
+
+function contract(omitEndpoints: ReadonlySet<string>) {
+  const result = compile(ClientApi, { groupNames, omitEndpoints, namespace: clientNamespace, aliases: true })
+  return {
+    ...result,
+    aliases: result.aliases?.filter((alias) => !aliasOmitEndpoints.has(alias.endpoint.endpoint.identifier)),
+  }
 }
 
 function typeReference(name: string, module: string, schema: Schema.Top) {

@@ -115,6 +115,7 @@ import { VcsGitPlugin } from "./vcs/git.js"
 import { VerbosityPlugin } from "./verbosity.js"
 import { WarmingPlugin } from "./warming.js"
 import { WellKnownPlugin } from "../wellknown/plugin.js"
+import { SessionRetirement } from "../session/retirement.js"
 
 const services = [
   Agent.Service,
@@ -157,6 +158,7 @@ const services = [
   SessionCompaction.Service,
   SessionInstructions.Service,
   SessionStore.Service,
+  SessionRetirement.Service,
   SubagentJob.Service,
   SessionExecution.Service,
   Shell.Service,
@@ -215,6 +217,7 @@ export const requirements = LayerNode.group([
   SessionCompaction.node,
   SessionInstructions.node,
   SessionStore.node,
+  SessionRetirement.node,
   SubagentJob.node,
   SessionExecution.node,
   Shell.node,

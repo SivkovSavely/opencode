@@ -34,6 +34,8 @@ import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { McpActivation } from "./mcp-activation.js"
+import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
+import { ManagedProfile } from "../managed-profile.js"
 
 const bookmarkLocks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
 
@@ -175,6 +177,7 @@ export const make = Effect.fn("Session.make")(function* () {
   const prompt = Effect.fn("Session.prompt")((sessionID: SessionSchema.ID, input: PromptRequest) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        yield* SessionRetirement.assertOpen(database.db, sessionID)
         yield* restore(execution.awaitPrepared(sessionID))
         const session = yield* get(sessionID)
         const messageID = input.id ?? SessionMessage.ID.create()
@@ -211,6 +214,7 @@ export const make = Effect.fn("Session.make")(function* () {
         }).pipe(
           Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
         )
+        yield* SessionRetirement.assertOpen(database.db, sessionID)
         if (input.resume !== false) yield* execution.wake(sessionID, true)
         return admitted
       }),
@@ -220,21 +224,30 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; command: string },
   ) {
+    yield* SessionRetirement.assertOpen(database.db, sessionID)
     yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     // The server owns completion recording even if the submitting client disconnects.
     const running = yield* Effect.gen(function* () {
       const started = yield* SessionShell.start({ session, command: input.command }).pipe(
+        Effect.provideService(Database.Service, database),
         Effect.provideService(Instance.Service, instances),
         Effect.tapError((error) =>
-          synthetic(sessionID, {
-            text: `User shell command failed to start:\n${input.command}\n\n${error.message}`,
-            description: input.command,
-            metadata: { source: "shell", state: "error" },
-            resume: false,
-          }),
+          error instanceof RuntimeDrainingError || error instanceof ManagedProfile.Error
+            ? Effect.void
+            : synthetic(sessionID, {
+                text: `User shell command failed to start:\n${input.command}\n\n${error.message}`,
+                description: input.command,
+                metadata: { source: "shell", state: "error" },
+                resume: false,
+              }),
         ),
-        Effect.orDie,
+        Effect.catch(
+          (error): Effect.Effect<never, RuntimeDrainingError | ManagedProfile.Error> =>
+            error instanceof RuntimeDrainingError || error instanceof ManagedProfile.Error
+              ? Effect.fail(error)
+              : Effect.die(error),
+        ),
       )
       yield* bus.publish(
         SessionEvent.Shell.Started,
@@ -289,6 +302,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; delivery?: SessionInbox.Delivery },
   ) {
+    yield* SessionRetirement.assertOpen(database.db, sessionID)
     yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     if (session.revert) yield* SessionRevert.commit(bus, session)
@@ -302,6 +316,7 @@ export const make = Effect.fn("Session.make")(function* () {
       .pipe(
         Effect.catchTag("SessionInbox.LifecycleConflict", () => new CompactionConflictError({ sessionID, inputID })),
       )
+    yield* SessionRetirement.assertOpen(database.db, sessionID)
     yield* execution.wake(sessionID, true)
     return admitted
   })
@@ -310,6 +325,7 @@ export const make = Effect.fn("Session.make")(function* () {
     yield* execution.awaitIdle(sessionID)
   })
   const resume = Effect.fn("Session.resume")(function* (sessionID: SessionSchema.ID) {
+    yield* SessionRetirement.assertOpen(database.db, sessionID)
     yield* get(sessionID)
     yield* execution.resume(sessionID)
   })
@@ -329,6 +345,7 @@ export const make = Effect.fn("Session.make")(function* () {
     ) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
+          yield* SessionRetirement.assertOpen(database.db, sessionID)
           yield* get(sessionID)
           const inputID = input.id ?? SessionMessage.ID.create()
           const admittedInput = {
@@ -353,6 +370,7 @@ export const make = Effect.fn("Session.make")(function* () {
                 () => new SyntheticConflictError({ sessionID, inputID }),
               ),
             )
+          yield* SessionRetirement.assertOpen(database.db, sessionID)
           if (input.resume !== false && !(yield* get(sessionID)).revert) yield* execution.wake(sessionID)
           return admitted
         }),

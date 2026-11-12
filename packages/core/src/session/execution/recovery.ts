@@ -8,6 +8,7 @@ import type { Database } from "../../database/database.js"
 import { SessionTable } from "../sql.js"
 import { SessionExecutionStore } from "./store.js"
 import { SessionExecutionTable, SessionExecutionImportTable, SessionRecoveryDecisionTable } from "./sql.js"
+import { RuntimeDrainingError, SessionRetirement } from "../retirement.js"
 
 export class Error extends Schema.TaggedError<Error>()("ExecutionRecovery.Error", {
   code: Schema.Literals(["forbidden", "not-found", "conflict", "invalid"]),
@@ -73,6 +74,7 @@ export const make = Effect.fn("ExecutionRecovery.make")(function* (
     }
   })
   const authorize = Effect.fnUntraced(function* (input: SessionRecovery.Continue) {
+    yield* SessionRetirement.assertOpen(db, input.scope.sessionID)
     if (input.acknowledgeUncertainEffects !== true || !input.reason.trim())
       return yield* new Error({
         code: "invalid",
@@ -100,6 +102,7 @@ export const make = Effect.fn("ExecutionRecovery.make")(function* (
       .transaction(
         () =>
           Effect.gen(function* () {
+            yield* SessionRetirement.assertOpen(db, input.scope.sessionID)
             yield* scope(input.scope)
             const imported = yield* db
               .select()
@@ -154,7 +157,12 @@ export const make = Effect.fn("ExecutionRecovery.make")(function* (
           }),
         { behavior: "immediate" },
       )
-      .pipe(Effect.catch((error) => (error instanceof Error ? Effect.fail(error) : Effect.die(error))))
+      .pipe(
+        Effect.catch(
+          (error): Effect.Effect<never, Error | RuntimeDrainingError> =>
+            error instanceof Error || error instanceof RuntimeDrainingError ? Effect.fail(error) : Effect.die(error),
+        ),
+      )
   })
   return { status, authorize }
 })

@@ -39,6 +39,7 @@ import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionRetirement } from "@opencode/core/session/retirement"
 import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
 import { SessionStore } from "@opencode/core/session/store"
@@ -219,6 +220,7 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
       Session.node,
       SessionQueueRuntime.node,
       SessionExecution.node,
+      SessionRetirement.node,
       SessionInbox.node,
       SessionStore.node,
       Job.node,

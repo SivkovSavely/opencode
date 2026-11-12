@@ -20,9 +20,9 @@ export interface Interface {
     readonly prepared: SessionQueuePrepared.Info
     readonly commit: (
       publication: readonly [Bus.PublishInput, ...Bus.PublishInput[]],
-    ) => Effect.Effect<void, SessionQueueStore.Error>
-    readonly done: Effect.Effect<void, SessionQueueStore.Error>
-    readonly guard: Effect.Effect<void, SessionQueueStore.Error>
+    ) => Effect.Effect<void, SessionQueueStore.Failure>
+    readonly done: Effect.Effect<void, SessionQueueStore.Failure>
+    readonly guard: Effect.Effect<void, SessionQueueStore.Failure>
     readonly execution?: SessionRunner.Execution
   }) => Effect.Effect<void, unknown>
 }

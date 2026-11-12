@@ -1,5 +1,6 @@
 import { SessionQueue } from "@opencode/schema/session-queue"
 import { Session } from "@opencode/schema/session"
+import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 import { Project } from "@opencode/schema/project"
 import { Workspace } from "@opencode/schema/workspace"
 import { optional, AbsolutePath } from "@opencode/schema/schema"
@@ -14,7 +15,7 @@ export const Scope = Schema.Struct({
   workspaceID: Workspace.ID.pipe(optional),
 }).annotate({ identifier: "SessionQueue.Scope" })
 
-const error = [ConflictError, ForbiddenError, InvalidRequestError, SessionNotFoundError] as const
+const error = [ConflictError, ForbiddenError, InvalidRequestError, SessionNotFoundError, RuntimeDrainingError] as const
 const annotations = (method: string) =>
   OpenApi.annotations({
     identifier: `experimental.queue.${method}`,

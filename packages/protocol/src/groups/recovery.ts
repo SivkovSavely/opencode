@@ -1,9 +1,10 @@
 import { SessionRecovery } from "@opencode/schema/session-recovery"
+import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 import { Schema } from "effect"
 import { HttpApiEndpoint, OpenApi } from "effect/http-api"
 import { ConflictError, ForbiddenError, InvalidRequestError, SessionNotFoundError } from "../errors.js"
 
-const error = [ConflictError, ForbiddenError, InvalidRequestError, SessionNotFoundError] as const
+const error = [ConflictError, ForbiddenError, InvalidRequestError, SessionNotFoundError, RuntimeDrainingError] as const
 const annotations = (method: string) =>
   OpenApi.annotations({
     identifier: `experimental.recovery.${method}`,

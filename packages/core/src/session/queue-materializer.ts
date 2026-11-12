@@ -239,7 +239,7 @@ const layer = Layer.effect(
                 { id: Event.ID.make(input.messageID.replace(/^msg_/, "evt_")) },
               ],
             ]),
-          ).pipe(Effect.provideService(Instance.Service, instances))
+          ).pipe(Effect.provideService(Instance.Service, instances), Effect.provideService(Database.Service, { db }))
           const terminal = yield* execution.result
           const output = yield* execution.output
           yield* bus.publish(SessionEvent.Shell.Ended, { sessionID: session.id, shell: terminal.info, output })

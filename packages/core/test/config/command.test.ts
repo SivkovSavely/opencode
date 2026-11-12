@@ -6,6 +6,8 @@ import { advance, drain } from "../lib/clock"
 import { Directory, Document, Event, Info } from "@opencode/schema/config"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionRetirement } from "@opencode/core/session/retirement"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { Job } from "@opencode/core/job"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Agent } from "@opencode/core/agent"
@@ -58,6 +60,7 @@ const it = testEffect(
       Job.node,
       SubagentJob.node,
       SessionExecution.node,
+      SessionRetirement.node,
       Agent.node,
     ]),
     [
@@ -74,6 +77,42 @@ const it = testEffect(
 const decode = Schema.decodeUnknownSync(Info)
 
 describe("ConfigCommandPlugin.Plugin", () => {
+  it.live("managed command templates refuse shell interpolation before native process execution", () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir()))
+      const command = yield* Command.Service
+      const marker = path.join(tmp.path, "forbidden-managed-template")
+      yield* ConfigCommandPlugin.Plugin.effect(
+        host({
+          command: {
+            list: () => Effect.die(new Error("unused command.list")),
+            transform: command.transform,
+            reload: command.reload,
+          },
+        }),
+      ).pipe(
+        Effect.provide(
+          Config.testLayer([
+            new Document({
+              type: "document",
+              info: decode({ commands: { forbidden: { template: `!\`touch ${JSON.stringify(marker)}\`` } } }),
+            }),
+          ]),
+        ),
+      )
+      const rejected = yield* command
+        .prepare({
+          name: "forbidden",
+          invocation: { sessionID: Session.ID.make("ses_managed_template"), prompt: { text: "" }, delivery: "queue" },
+        })
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]")), Effect.flip)
+      expect(rejected).toMatchObject({
+        _tag: "Command.ExecutionError",
+        message: expect.stringContaining("host fallback is refused"),
+      })
+      expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+    }),
+  )
   for (const item of [
     ...["$&", "$$", "$`", "$'"].flatMap((input) => [
       { template: "Explain $ARGUMENTS.", input, expected: `Explain ${input}.` },
