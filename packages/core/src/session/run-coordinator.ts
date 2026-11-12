@@ -26,6 +26,8 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly interruption: (key: Key) => Reason | undefined
   /** Resolves once no execution is active for the key. Returns immediately when already idle and never starts work. */
   readonly awaitIdle: (key: Key) => Effect.Effect<void>
+  /** Capture this busy period, not a later owner reusing the key. Invoke only after commit. */
+  readonly captureStop: (key: Key, reason?: Reason) => Effect.Effect<Effect.Effect<void>>
 }
 
 /**
@@ -185,6 +187,16 @@ export const make = <Key, E, Reason = never>(options: {
         ),
     )
 
+    const captureStop = (key: Key, reason?: Reason) =>
+      Effect.sync(() => {
+        const execution = executions.get(key)
+        return execution
+          ? Effect.gen(function* () {
+              if (executions.get(key) === execution) yield* interrupt(key, reason)
+              yield* Deferred.await(execution.done).pipe(Effect.ignoreCause)
+            })
+          : Effect.void
+      })
     return {
       active: Effect.sync(() => new Set(executions.keys())),
       draining,
@@ -194,5 +206,6 @@ export const make = <Key, E, Reason = never>(options: {
       interrupt,
       interruption,
       awaitIdle,
+      captureStop,
     }
   })

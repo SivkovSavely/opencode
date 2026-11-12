@@ -43,6 +43,7 @@ import type { Artifact } from "@opencode/schema/artifact"
 import type { Job } from "@opencode/schema/job"
 import type { Push } from "@opencode/schema/push"
 import type { SessionQueue } from "@opencode/schema/session-queue"
+import type { HistoricalFence } from "@opencode/schema/historical-fence"
 import type { Reference } from "@opencode/schema/reference"
 import type { Worktree } from "@opencode/schema/worktree"
 import type { Vcs } from "@opencode/schema/vcs"
@@ -3181,6 +3182,39 @@ export interface ExperimentalApi<E = never> {
   }
 }
 
+export type ExperimentalMaintenanceIdentityInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+export type ExperimentalMaintenanceIdentityOutput = HistoricalFence.Binding
+export type ExperimentalMaintenanceIdentityOperation<E = never> = (
+  input?: ExperimentalMaintenanceIdentityInput,
+) => Effect.Effect<ExperimentalMaintenanceIdentityOutput, E>
+
+export type ExperimentalMaintenanceEnrollInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly attestation: Schema.Json
+  readonly signature: string
+}
+export type ExperimentalMaintenanceEnrollOutput = HistoricalFence.Enrollment
+export type ExperimentalMaintenanceEnrollOperation<E = never> = (
+  input: ExperimentalMaintenanceEnrollInput,
+) => Effect.Effect<ExperimentalMaintenanceEnrollOutput, E>
+
+export type ExperimentalMaintenancePruneInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly sessionID: Session.ID
+}
+export type ExperimentalMaintenancePruneOutput = HistoricalFence.Pruned
+export type ExperimentalMaintenancePruneOperation<E = never> = (
+  input: ExperimentalMaintenancePruneInput,
+) => Effect.Effect<ExperimentalMaintenancePruneOutput, E>
+
+export interface ExperimentalMaintenanceApi<E = never> {
+  readonly identity: ExperimentalMaintenanceIdentityOperation<E>
+  readonly enroll: ExperimentalMaintenanceEnrollOperation<E>
+  readonly prune: ExperimentalMaintenancePruneOperation<E>
+}
+
 export type ShellListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 export type ShellListOutput = { readonly location: Location.PublicRef; readonly data: ReadonlyArray<Shell.Info> }
 export type ShellListOperation<E = never> = (input?: ShellListInput) => Effect.Effect<ShellListOutput, E>
@@ -3697,6 +3731,7 @@ export interface AppApi<E = never> {
     readonly integration: ExperimentalIntegrationApi<E>
     readonly mcp: ExperimentalMcpApi<E>
     readonly file: ExperimentalFileApi<E>
+    readonly maintenance: ExperimentalMaintenanceApi<E>
     readonly migration: ExperimentalMigrationApi<E>
     readonly usage: ExperimentalUsageApi<E>
     readonly flag: ExperimentalFlagApi<E>

@@ -80,12 +80,16 @@ import m77 from "./migration/20261112040341_retirement_coverage.js"
 import m78 from "./migration/20261112040400_retirement_coverage_guards.js"
 import m79 from "./migration/20261112101954_managed_commands.js"
 import m80 from "./migration/20261112120000_managed_command_guards.js"
-import m81 from "./migration/20261116043204_automation.js"
-import m82 from "./migration/20261116181958_automation_event_position.js"
-import m83 from "./migration/20261116213417_automation_active_index.js"
-import m84 from "./migration/20261119211416_machine.js"
-import m85 from "./migration/20261120004954_machine-key.js"
-import m86 from "./migration/20261123115523_space.js"
+import m81 from "./migration/20261112162425_historical_fence.js"
+import m82 from "./migration/20261112162500_historical_fence_guards.js"
+import m83 from "./migration/20261112174537_session_prune.js"
+import m84 from "./migration/20261112174600_prune_guards.js"
+import m85 from "./migration/20261116043204_automation.js"
+import m86 from "./migration/20261116181958_automation_event_position.js"
+import m87 from "./migration/20261116213417_automation_active_index.js"
+import m88 from "./migration/20261119211416_machine.js"
+import m89 from "./migration/20261120004954_machine-key.js"
+import m90 from "./migration/20261123115523_space.js"
 
 export const migrations = [
   m00,
@@ -175,4 +179,8 @@ export const migrations = [
   m84,
   m85,
   m86,
+  m87,
+  m88,
+  m89,
+  m90,
 ] satisfies DatabaseMigration.Migration[]

@@ -36,6 +36,18 @@ export function revoke(sessionID: SessionSchema.ID) {
   }
 }
 
+/** Capture only retained handles already owned by the observed subtree. */
+export const capture = (sessionIDs: readonly SessionSchema.ID[]) =>
+  [...retained.values()]
+    .filter((entry) => sessionIDs.some((id) => entry.row.ancestry.includes(id)))
+    .map((entry) =>
+      Effect.promise(() => entry.handle.cancel()).pipe(
+        Effect.flatMap((result) =>
+          result.cleanup === "failed" ? Effect.die(new Error("Managed command cleanup failed")) : Effect.void,
+        ),
+      ),
+    )
+
 export const unresolved = (db: Database.Interface["db"], rootID?: SessionSchema.ID) =>
   db
     .get(

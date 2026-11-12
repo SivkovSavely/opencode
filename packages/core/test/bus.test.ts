@@ -1,8 +1,9 @@
 import { describe, expect } from "bun:test"
-import { Cause, Data, Deferred, Effect, Exit, Fiber, Layer, Ref, Schema, Stream } from "effect"
+import { Cause, Data, Deferred, Effect, Exit, Fiber, Layer, Ref, Schema, Scope, Stream } from "effect"
 import { Bus } from "@opencode/core/bus"
 import { Event } from "@opencode/schema/event"
 import { Session } from "@opencode/schema/session"
+import { Project } from "@opencode/schema/project"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -11,7 +12,7 @@ import { EventSequenceTable, EventTable } from "@opencode/core/event/sql"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Workspace } from "@opencode/core/workspace"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { location } from "./fixture/location"
 import { TestDatabase } from "./lib/database"
 import { testEffect } from "./lib/effect"
@@ -119,6 +120,195 @@ const itWithoutPersistence = testEffect(
 )
 
 describe("Bus", () => {
+  for (const operation of ["publish", "replay"] as const) {
+    it.effect(`${operation} wakes an existing durable follower despite interruption during SQLite wait`, () =>
+      Effect.gen(function* () {
+        const bus = yield* Bus.Service
+        const db = (yield* Database.Service).db
+        const aggregateID = Session.ID.create()
+        const id = Event.ID.create()
+        const ready = yield* Deferred.make<void>()
+        const followed = yield* bus.log({ aggregateID, follow: true }).pipe(
+          Stream.tap((item) => (Bus.isSynced(item) ? Deferred.succeed(ready, undefined) : Effect.void)),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* Deferred.await(ready)
+        const reservation = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(reservation, Exit.void))
+        yield* Scope.provide(db.$client.reserve, reservation)
+        const publishing = yield* (
+          operation === "publish"
+            ? bus.publish(DurableMessage, durableData(aggregateID, "committed"), { id })
+            : bus.replay({
+                id,
+                type: Bus.versionedType(DurableMessage.type, 1),
+                aggregateID,
+                seq: 0,
+                created: 1,
+                data: durableData(aggregateID, "committed"),
+              })
+        ).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.addFinalizer(() => Scope.close(reservation, Exit.void))
+        publishing.currentDispatcher.flush()
+        expect(publishing.pollUnsafe()).toBeUndefined()
+        const interrupting = yield* Fiber.interrupt(publishing).pipe(Effect.forkChild({ startImmediately: true }))
+        expect(interrupting.pollUnsafe()).toBeUndefined()
+        yield* Scope.close(reservation, Exit.void)
+        yield* Fiber.join(interrupting)
+        const exit = yield* Fiber.await(publishing)
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        expect(
+          yield* db
+            .select({ id: EventTable.id, seq: EventTable.seq })
+            .from(EventTable)
+            .where(eq(EventTable.id, id))
+            .get(),
+        ).toEqual({ id, seq: 0 })
+        // Drain native queued work, rather than timing out an unwoken follower or publishing another event.
+        followed.currentDispatcher.flush()
+        expect(followed.pollUnsafe()).toBeDefined()
+        expect((yield* Fiber.join(followed)).map((item) => item.type)).toEqual(["log.synced", DurableMessage.type])
+      }),
+    )
+    it.effect(`${operation} listeners remain interruptible after the durable wake`, () =>
+      Effect.gen(function* () {
+        const bus = yield* Bus.Service
+        const aggregateID = Session.ID.create()
+        const entered = yield* Deferred.make<void>()
+        yield* bus.listen(() => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)))
+        const publishing = yield* (
+          operation === "publish"
+            ? bus.publish(DurableMessage, durableData(aggregateID, "committed"))
+            : bus.replay(
+                {
+                  id: Event.ID.create(),
+                  type: Bus.versionedType(DurableMessage.type, 1),
+                  aggregateID,
+                  seq: 0,
+                  data: durableData(aggregateID, "committed"),
+                },
+                { publish: true },
+              )
+        ).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(entered)
+        yield* Fiber.interrupt(publishing)
+        const exit = yield* Fiber.await(publishing)
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        expect((yield* bus.log({ aggregateID }).pipe(Stream.runCollect)).map((item) => item.type)).toEqual([
+          DurableMessage.type,
+          "log.synced",
+        ])
+      }),
+    )
+  }
+  it.effect("outer rollback does not dispatch a recorded durable removal", () =>
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      const db = (yield* Database.Service).db
+      const seen: string[] = []
+      yield* bus.listen((event) =>
+        Effect.sync(() => {
+          seen.push(event.type)
+        }),
+      )
+      const sessionID = Session.ID.make("ses_deferred_rollback")
+      yield* bus.publish(SessionEvent.Renamed, { sessionID, title: "before" })
+      seen.length = 0
+      const before = yield* db.select().from(EventTable)
+      const result = yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              yield* bus.record(SessionEvent.Deleted, { sessionID }, { removeAggregate: true })
+              return yield* Effect.fail("rollback")
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(result)).toBe(true)
+      expect(seen).toEqual([])
+      expect(yield* db.select().from(EventTable)).toEqual(before)
+      expect(yield* db.get(sql`SELECT seq FROM event_sequence WHERE aggregate_id = ${sessionID}`)).toEqual({ seq: 0 })
+    }),
+  )
+  it.effect("rolled-back records preserve routing and cannot wake durable, typed or live subscribers", () =>
+    Effect.gen(function* () {
+      let reads = 0
+      const layer = AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node]), [
+        Bus.node.replace(
+          Bus.configured({
+            persist: true,
+            beforeAggregateRead: () =>
+              Effect.sync(() => {
+                reads++
+              }),
+          }),
+        ),
+      ])
+      yield* Effect.gen(function* () {
+        const bus = yield* Bus.Service
+        const db = (yield* Database.Service).db
+        const sessionID = Session.ID.create()
+        yield* bus.publish(
+          SessionEvent.Moved,
+          {
+            sessionID,
+            projectID: Project.ID.global,
+            location: { directory: AbsolutePath.make("project"), workspaceID: Workspace.ID.make("wrk_test") },
+          },
+          { global: true },
+        )
+        const ready = yield* Deferred.make<void>()
+        const followed = yield* bus.log({ aggregateID: sessionID, after: 0, follow: true }).pipe(
+          Stream.runForEach((event) =>
+            Bus.isSynced(event)
+              ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
+              : Effect.die("rolled-back event escaped"),
+          ),
+          Effect.forkScoped,
+        )
+        yield* Deferred.await(ready)
+        const before = reads
+        const live = yield* bus.subscribe().pipe(
+          Stream.takeUntil((event) => event.type === Message.type),
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        const typed = yield* bus.subscribe([SessionEvent.Deleted, SessionEvent.Renamed, Message]).pipe(
+          Stream.takeUntil((event) => event.type === Message.type),
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* db
+          .transaction(
+            () =>
+              bus
+                .record(SessionEvent.Deleted, { sessionID }, { removeAggregate: true, global: true })
+                .pipe(Effect.andThen(Effect.fail("rollback"))),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.exit)
+        yield* bus.publish(Message, { text: "barrier" })
+        expect((yield* Fiber.join(live)).map((event) => event.type)).toEqual([Message.type])
+        expect((yield* Fiber.join(typed)).map((event) => event.type)).toEqual([Message.type])
+        expect(reads).toBe(before)
+        yield* Fiber.interrupt(followed)
+        const routed = yield* bus
+          .subscribe(SessionEvent.Renamed)
+          .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild({ startImmediately: true }))
+        yield* bus.publish(
+          SessionEvent.Renamed,
+          { sessionID, title: "still routed through the original cache" },
+          { global: true },
+        )
+        expect((yield* Fiber.join(routed)).map((event) => event.data.title)).toEqual([
+          "still routed through the original cache",
+        ])
+      }).pipe(Effect.provide(layer))
+    }),
+  )
   it.effect("subscribes to multiple event definitions with a discriminated payload union", () =>
     Effect.gen(function* () {
       const bus = yield* Bus.Service

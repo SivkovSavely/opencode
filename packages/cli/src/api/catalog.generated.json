@@ -4824,6 +4824,273 @@
         ],
         "additionalProperties": false
       },
+      "HistoricalFence.Binding": {
+        "type": "object",
+        "properties": {
+          "databaseID": {
+            "type": "string"
+          },
+          "projectID": {
+            "type": "string"
+          },
+          "directory": {
+            "type": "string"
+          },
+          "workspaceID": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "databaseID",
+          "projectID",
+          "directory",
+          "workspaceID"
+        ],
+        "additionalProperties": false
+      },
+      "HistoricalFence.Enrollment": {
+        "type": "object",
+        "properties": {
+          "rootSessionID": {
+            "type": "string"
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sessionID": {
+                  "type": "string"
+                },
+                "parentSessionID": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "root",
+                    "descendant"
+                  ]
+                }
+              },
+              "required": [
+                "sessionID",
+                "parentSessionID",
+                "role"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "observed": {},
+          "membershipCoverage": {
+            "type": "string",
+            "enum": [
+              "attested-partial"
+            ]
+          },
+          "admissionFence": {
+            "type": "string",
+            "enum": [
+              "permanent"
+            ]
+          },
+          "historicalCleanup": {
+            "type": "string",
+            "enum": [
+              "unknown"
+            ]
+          },
+          "commandStatus": {
+            "type": "string",
+            "enum": [
+              "unknown"
+            ]
+          },
+          "evidenceHash": {
+            "type": "string"
+          },
+          "recordedAt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "Infinity",
+                  "-Infinity",
+                  "NaN"
+                ]
+              }
+            ]
+          }
+        },
+        "required": [
+          "rootSessionID",
+          "members",
+          "observed",
+          "membershipCoverage",
+          "admissionFence",
+          "historicalCleanup",
+          "commandStatus",
+          "evidenceHash",
+          "recordedAt"
+        ],
+        "additionalProperties": false
+      },
+      "HistoricalFence.Pruned": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "type": "string"
+          },
+          "rootSessionID": {
+            "type": "string"
+          },
+          "sessionIDs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "observed": {},
+          "membershipCoverage": {
+            "type": "string",
+            "enum": [
+              "observed-partial"
+            ]
+          },
+          "attested": {
+            "type": "object",
+            "properties": {
+              "members": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "sessionID": {
+                      "type": "string"
+                    },
+                    "parentSessionID": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "role": {
+                      "type": "string",
+                      "enum": [
+                        "root",
+                        "descendant"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "sessionID",
+                    "parentSessionID",
+                    "role"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "evidenceHash": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "members",
+              "evidenceHash"
+            ],
+            "additionalProperties": false
+          },
+          "admissionFence": {
+            "type": "string",
+            "enum": [
+              "permanent"
+            ]
+          },
+          "historicalCleanup": {
+            "type": "string",
+            "enum": [
+              "unknown"
+            ]
+          },
+          "commandStatus": {
+            "type": "string",
+            "enum": [
+              "unknown"
+            ]
+          },
+          "evidenceHash": {
+            "type": "string"
+          },
+          "recordedAt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "Infinity",
+                  "-Infinity",
+                  "NaN"
+                ]
+              }
+            ]
+          }
+        },
+        "required": [
+          "sessionID",
+          "rootSessionID",
+          "sessionIDs",
+          "observed",
+          "membershipCoverage",
+          "admissionFence",
+          "historicalCleanup",
+          "commandStatus",
+          "evidenceHash",
+          "recordedAt"
+        ],
+        "additionalProperties": false
+      },
+      "HistoricalFenceRejectedEncoded": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": [
+              "HistoricalFenceRejected"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "_tag",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
       "Instruction.Hash": {
         "type": "string",
         "pattern": "^[a-f0-9]{64}$"
@@ -9540,7 +9807,7 @@
             ]
           },
           "rootID": {
-            "$ref": "#/components/schemas/Session.ID"
+            "type": "string"
           }
         },
         "required": [
@@ -12717,7 +12984,7 @@
           "sessionIDs": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Session.ID"
+              "type": "string"
             }
           },
           "commandStatus": {
@@ -12727,6 +12994,22 @@
               "drained",
               "unknown"
             ]
+          },
+          "membershipCoverage": {
+            "type": "string",
+            "enum": [
+              "attested-partial",
+              "observed-partial"
+            ]
+          },
+          "historicalCleanup": {
+            "type": "string",
+            "enum": [
+              "unknown"
+            ]
+          },
+          "evidenceHash": {
+            "type": "string"
           }
         },
         "required": [
@@ -23765,6 +24048,166 @@
           "required": true
         }
       ],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.maintenance.enroll",
+      "command": [
+        "experimental",
+        "maintenance",
+        "enroll"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/maintenance/enroll",
+      "summary": "Maintenance enroll",
+      "description": "Experimental: may change without compatibility guarantees. Requires normal HTTP authorization and a fixed trusted maintenance authority. Permanent partial admission evidence is never permission to reuse a workspace or proof of historical cleanup.",
+      "parameters": [
+        {
+          "name": "location",
+          "in": "query",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "directory": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absolute path of the directory."
+              }
+            },
+            "additionalProperties": false
+          },
+          "required": false,
+          "style": "deepObject",
+          "explode": true,
+          "description": "Location to run the request in, sent as location[directory]. Omit to use the server's default location."
+        }
+      ],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "attestation": {},
+                "signature": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "attestation",
+                "signature"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": true
+      },
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.maintenance.identity",
+      "command": [
+        "experimental",
+        "maintenance",
+        "identity"
+      ],
+      "method": "GET",
+      "path": "/api/experimental/maintenance/identity",
+      "summary": "Maintenance identity",
+      "description": "Experimental: may change without compatibility guarantees. Requires normal HTTP authorization and a fixed trusted maintenance authority. Permanent partial admission evidence is never permission to reuse a workspace or proof of historical cleanup.",
+      "parameters": [
+        {
+          "name": "location",
+          "in": "query",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "directory": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absolute path of the directory."
+              }
+            },
+            "additionalProperties": false
+          },
+          "required": false,
+          "style": "deepObject",
+          "explode": true,
+          "description": "Location to run the request in, sent as location[directory]. Omit to use the server's default location."
+        }
+      ],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.maintenance.prune",
+      "command": [
+        "experimental",
+        "maintenance",
+        "prune"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/maintenance/prune",
+      "summary": "Maintenance prune",
+      "description": "Experimental: may change without compatibility guarantees. Requires normal HTTP authorization and a fixed trusted maintenance authority. Permanent partial admission evidence is never permission to reuse a workspace or proof of historical cleanup.",
+      "parameters": [
+        {
+          "name": "location",
+          "in": "query",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "directory": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Absolute path of the directory."
+              }
+            },
+            "additionalProperties": false
+          },
+          "required": false,
+          "style": "deepObject",
+          "explode": true,
+          "description": "Location to run the request in, sent as location[directory]. Omit to use the server's default location."
+        }
+      ],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "sessionID": {
+                  "$ref": "#/components/schemas/Session.ID"
+                }
+              },
+              "required": [
+                "sessionID"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": true
+      },
       "transport": "http"
     },
     {

@@ -5,6 +5,25 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
   up(tx) {
     return Effect.gen(function* () {
       yield* tx.run(`
+        CREATE TABLE \`historical_fence_evidence\` (
+          \`root_session_id\` text PRIMARY KEY,
+          \`evidence_hash\` text NOT NULL,
+          \`payload\` text NOT NULL,
+          \`observed_payload\` text NOT NULL,
+          \`signer\` text NOT NULL,
+          \`signature\` text NOT NULL,
+          \`nonce\` text NOT NULL,
+          \`time_created\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`historical_fence_identity\` (
+          \`singleton\` integer PRIMARY KEY,
+          \`database_id\` text NOT NULL,
+          CONSTRAINT "historical_fence_singleton" CHECK("singleton" = 1)
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`managed_command_generation\` (
           \`session_id\` text PRIMARY KEY,
           \`generation\` integer DEFAULT 0 NOT NULL
@@ -23,6 +42,16 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
           \`ancestry\` text NOT NULL,
           \`state\` text NOT NULL,
           \`evidence\` text
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_prune\` (
+          \`session_id\` text PRIMARY KEY,
+          \`root_id\` text NOT NULL,
+          \`binding\` text NOT NULL,
+          \`receipt\` text NOT NULL,
+          \`evidence_hash\` text NOT NULL,
+          \`time_created\` integer NOT NULL
         );
       `)
       yield* tx.run(`
@@ -550,6 +579,9 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
           CONSTRAINT \`fk_worktree_project_id_project_id_fk\` FOREIGN KEY (\`project_id\`) REFERENCES \`project\`(\`id\`) ON DELETE CASCADE
         );
       `)
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`historical_fence_signer_nonce\` ON \`historical_fence_evidence\` (\`signer\`,\`nonce\`);`,
+      )
       yield* tx.run(`CREATE INDEX \`managed_command_root_idx\` ON \`managed_command\` (\`root_id\`,\`state\`);`)
       yield* tx.run(
         `CREATE INDEX \`session_queue_entry_group_idx\` ON \`session_queue_entry\` (\`session_id\`,\`delivery\`,\`state\`,\`position\`);`,

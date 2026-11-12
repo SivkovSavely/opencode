@@ -32,6 +32,8 @@ import { RetirementCoverage } from "./retirement-coverage.js"
 type RecoveryRepair = (sessionID: SessionSchema.ID, guard: Effect.Effect<void>) => Effect.Effect<void>
 
 export interface Interface {
+  /** Capture local ownership under SQL; the returned cleanup joins only after commit. */
+  readonly captureCleanup: (sessionIDs: readonly SessionSchema.ID[]) => Effect.Effect<Effect.Effect<void>>
   /** Commits the permanent barrier before scheduling local cancellation; never joins cleanup. */
   readonly retire: (rootID: SessionSchema.ID) => Effect.Effect<SessionRetirement.Result, RootRetirementError>
   readonly runtimeStatus: Effect.Effect<RuntimeLifecycle.Status>
@@ -841,6 +843,35 @@ export const layer = Layer.effect(
       }
     })
     return Service.of({
+      captureCleanup: (sessionIDs) =>
+        Effect.gen(function* () {
+          const commands = ManagedCommand.capture(sessionIDs)
+          const stops = yield* Effect.forEach(sessionIDs, (id) => coordinator.captureStop(id, "user"))
+          const capturedJobs = yield* jobs.captureSession(sessionIDs)
+          return Effect.gen(function* () {
+            for (const id of sessionIDs) {
+              retries.delete(id)
+              pendingStarts.delete(id)
+              userIntents.delete(id)
+              yield* openGate(id)
+            }
+            const exits = yield* Effect.forEach(
+              [
+                ...commands,
+                ...stops,
+                ...capturedJobs,
+                ...sessionIDs.flatMap((id) => [queue.stop(id), children.cancel(id)]),
+              ],
+              Effect.exit,
+              { concurrency: "unbounded" },
+            )
+            const failures = exits.filter(Exit.isFailure)
+            for (const failure of failures) yield* Effect.logError("Prune cleanup failed", failure.cause)
+            if (failures[0]) return yield* Effect.failCause(failures[0].cause)
+            if (sessionIDs.some((id) => failedSettlements.has(id)))
+              return yield* Effect.die(new Error("Pruned Session terminal settlement failed; cleanup remains unknown"))
+          })
+        }),
       retire: (rootID) =>
         Effect.uninterruptible(
           Effect.gen(function* () {
@@ -1213,6 +1244,7 @@ export const node = makeGlobalNode({
 /** Low-level compatibility layer for callers that only need durable Session recording. */
 export const noop = () =>
   Service.of({
+    captureCleanup: () => Effect.succeed(Effect.void),
     retire: (rootID) => Effect.fail(new RootRetirementError({ reason: "unavailable", rootID })),
     runtimeStatus: Effect.succeed({
       phase: "unavailable",

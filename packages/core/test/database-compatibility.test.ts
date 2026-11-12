@@ -18,8 +18,8 @@ import { databaseHistory, previousDatabaseHistory, previousV2Migrations } from "
 import { failedCleanupProbe, identifierProbe, resultNamesProbe, snapshotProbe } from "./fixture/database-probe"
 import { it } from "./lib/effect"
 
-for (const withRetirement of [false, true])
-  it.live(`upgrades native automation with retirement installed: ${withRetirement}`, () =>
+for (const state of ["native", "retirement", "managed"] as const)
+  it.live(`upgrades native automation from ${state} lineage`, () =>
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()
       const filename = path.join(directory.path, "native.sqlite")
@@ -30,12 +30,21 @@ for (const withRetirement of [false, true])
         "20261112040400_retirement_coverage_guards",
       ])
       const managed = new Set(["20261112101954_managed_commands", "20261112120000_managed_command_guards"])
+      const historical = new Set([
+        "20261112162425_historical_fence",
+        "20261112162500_historical_fence_guards",
+        "20261112174537_session_prune",
+        "20261112174600_prune_guards",
+      ])
       yield* Effect.gen(function* () {
         const db = yield* EffectDrizzleSqlite.makeWithDefaults()
         yield* DatabaseMigration.applyOnly(
           db,
           migrations.filter(
-            (migration) => !managed.has(migration.id) && (withRetirement || !retirement.has(migration.id)),
+            (migration) =>
+              !historical.has(migration.id) &&
+              (state === "managed" || !managed.has(migration.id)) &&
+              (state !== "native" || !retirement.has(migration.id)),
           ),
         )
       }).pipe(
@@ -52,7 +61,7 @@ for (const withRetirement of [false, true])
       yield* Effect.gen(function* () {
         const database = yield* Service
         expect(yield* database.db.all("SELECT id FROM migration WHERE id LIKE '20261112%' ORDER BY id")).toEqual(
-          [...retirement, ...managed].sort().map((id) => ({ id })),
+          [...retirement, ...managed, ...historical].sort().map((id) => ({ id })),
         )
         expect(
           yield* database.db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'automation'"),
@@ -67,6 +76,11 @@ for (const withRetirement of [false, true])
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'managed_command_identity'",
           ),
         ).toEqual([{ name: "managed_command_identity" }])
+        expect(
+          yield* database.db.all(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('historical_fence_identity_insert', 'session_prune_insert') ORDER BY name",
+          ),
+        ).toEqual([{ name: "historical_fence_identity_insert" }, { name: "session_prune_insert" }])
       }).pipe(
         Effect.provide(layer({ path: filename })),
         Effect.provideService(Global.Service, Global.make({ data: directory.path })),
@@ -630,6 +644,37 @@ const incompatibleStages = [
     through: "20261112040400_retirement_coverage_guards",
     change: "CREATE TABLE managed_command_generation (session_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)",
     reason: ["managed_command_generation", "20261112101954_managed_commands"],
+  },
+  {
+    name: "missing completed historical fence identity",
+    through: "20261112162425_historical_fence",
+    change: "DROP TABLE historical_fence_identity",
+    reason: ["historical_fence_identity", "20261112162425_historical_fence"],
+  },
+  {
+    name: "missing completed historical proof",
+    through: "20261112162425_historical_fence",
+    change: "DROP TABLE historical_fence_evidence",
+    reason: ["historical_fence_evidence", "20261112162425_historical_fence"],
+  },
+  {
+    name: "historical fence schema ahead of journal",
+    through: "20261112120000_managed_command_guards",
+    change: "CREATE TABLE historical_fence_identity (singleton INTEGER PRIMARY KEY, database_id TEXT NOT NULL)",
+    reason: ["historical_fence_identity", "20261112162425_historical_fence"],
+  },
+  {
+    name: "missing completed prune evidence",
+    through: "20261112174537_session_prune",
+    change: "DROP TABLE session_prune",
+    reason: ["session_prune", "20261112174537_session_prune"],
+  },
+  {
+    name: "prune evidence ahead of journal",
+    through: "20261112162500_historical_fence_guards",
+    change:
+      "CREATE TABLE session_prune (session_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, binding TEXT NOT NULL, receipt TEXT NOT NULL, evidence_hash TEXT NOT NULL, time_created INTEGER NOT NULL)",
+    reason: ["session_prune", "20261112174537_session_prune"],
   },
   {
     name: "schema ahead of its migration journal",
