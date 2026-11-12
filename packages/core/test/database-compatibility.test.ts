@@ -560,6 +560,18 @@ const incompatibleStages = [
     reason: ["session_retirement_coverage", "20261112040341_retirement_coverage"],
   },
   {
+    name: "missing completed managed command evidence",
+    through: "20261112101954_managed_commands",
+    change: "DROP TABLE managed_command",
+    reason: ["managed_command", "20261112101954_managed_commands"],
+  },
+  {
+    name: "managed generation ahead of journal",
+    through: "20261112040400_retirement_coverage_guards",
+    change: "CREATE TABLE managed_command_generation (session_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)",
+    reason: ["managed_command_generation", "20261112101954_managed_commands"],
+  },
+  {
     name: "schema ahead of its migration journal",
     through: "20260213144116_wakeful_the_professor",
     change: "CREATE TABLE workspace (id TEXT PRIMARY KEY, branch TEXT, project_id TEXT NOT NULL, config TEXT NOT NULL)",

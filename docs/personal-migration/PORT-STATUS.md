@@ -1,5 +1,33 @@
 # Personal V1 to V2 port status
 
+## Current F025 parent integration - 2026-11-12
+
+The native managed Linux launcher and command-ownership integration are implemented
+on accepted F024 baseline `830fdb0492209b708e61afbf3c4ec823412711dd`.
+The [operating guide and complete 9C/9L/58A/15D crosswalk](managed-linux-commands.md)
+separate actual native proofs from partial OS-fault coverage, unavailable optional
+Rust fixtures and later-owned real WorkQueue gateway integration. Original execution
+capabilities reach the actual shell; immediate SQLite authorization publishes only
+a synchronous receipt and joins failed-transaction cleanup outside SQL. Permanent
+command evidence survives projection deletion, and confirmed cleanup does not repair
+F024's irreversible coverage. F025 A47-A49 remain required; only the different F024
+model-lease addendum and F027 are retired. Ordinary shell behavior is unchanged.
+The documented native baseline is accepted after parent integration and a clean
+first independent review (1/3 used; review loop closed). The reviewer inspected all
+35 changed paths, including 20 new files, authority, guides and relevant native
+lifetimes. No additional review was requested after that clean pass.
+
+Fresh parent strict-native validation passed 484 tests with 12 skips, zero failures
+and 3,547 assertions across 14 Core owners (seed 25059); the earlier OS owners
+passed 27 tests. Parent canonical verification passed all 35 tasks, 29 cached.
+Main lint's 2,211 warnings and zero errors are not a warning-free or global warning
+total claim. Source, canonical-path, generated-artifact, historical-migration and
+ledger-preservation checks passed. `/tmp/opencode/f025-work/PARENT-FINAL-INTEGRATION.md`
+indexes parent inspection, actual cached-content verification and local commit proof.
+This is not universal OS-fault, optional Rust, real WorkQueue or F031 acceptance;
+the guide retains each specific gap and the known F024 deletion-settlement limit.
+Historical entries below are preserved verbatim.
+
 ## Current F024 parent integration - 2026-11-12
 
 F024 now has a native durable ancestry retirement barrier, nonjoining local

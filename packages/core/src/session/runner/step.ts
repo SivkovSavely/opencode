@@ -17,6 +17,7 @@ import { Permission } from "../../permission.js"
 import { Snapshot } from "../../snapshot.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
+import { ManagedCommand } from "../../managed-command.js"
 import { QuestionTool } from "../../tool/plugin/question.js"
 import { StepFailedError } from "../error.js"
 import { SessionEvent } from "../event.js"
@@ -100,13 +101,15 @@ export const make = Effect.gen(function* () {
         Effect.orDie,
         Effect.andThen(
           Effect.suspend(() =>
-            input.prepared.executeTool({
-              sessionID: input.sessionID,
-              agent: input.agent,
-              messageID: input.assistantMessageID,
-              call,
-              progress: (update) => publisher.progress(call.id, update),
-            }),
+            input.prepared
+              .executeTool({
+                sessionID: input.sessionID,
+                agent: input.agent,
+                messageID: input.assistantMessageID,
+                call,
+                progress: (update) => publisher.progress(call.id, update),
+              })
+              .pipe(Effect.provideService(ManagedCommand.Current, input.execution?.managed)),
           ),
         ),
       )

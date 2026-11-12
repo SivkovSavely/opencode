@@ -19,6 +19,10 @@ import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
 import { SessionRetirement } from "../../session/retirement.js"
 import { ManagedProfile } from "../../managed-profile.js"
+import { ManagedCommand } from "../../managed-command.js"
+import { Location } from "../../location.js"
+import { realpath } from "node:fs/promises"
+import path from "node:path"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -61,6 +65,22 @@ export const Input = Schema.Struct({
 })
 
 const StructuredOutput = Schema.Struct({
+  managed: Schema.optionalKey(
+    Schema.Struct({
+      commandID: Schema.String,
+      reason: Schema.String,
+      termination: Schema.Union([
+        Schema.Struct({ kind: Schema.Literal("unreported") }),
+        Schema.Struct({ kind: Schema.Literal("exit"), exitCode: Schema.Number }),
+        Schema.Struct({ kind: Schema.Literal("signal"), signal: Schema.Number, coreDumped: Schema.Boolean }),
+        Schema.Struct({ kind: Schema.Literal("exec-error"), exitCode: Schema.Literal(127), errno: Schema.Number }),
+      ]),
+      shellStatus: Schema.NullOr(Schema.Number),
+      supervisorSignal: Schema.NullOr(Schema.String),
+      cleanup: Schema.Literals(["confirmed", "failed"]),
+      cleanupError: Schema.optionalKey(Schema.String),
+    }),
+  ),
   exit: Schema.optionalKey(Schema.Number),
   signal: Schema.optionalKey(Schema.String),
   shellID: Schema.optionalKey(Schema.String),
@@ -78,7 +98,10 @@ type Output = typeof Output.Type
 
 const resultMessages = (output: Output) => {
   const notice = output.status === "running" ? BACKGROUND_INSTRUCTION : ShellResult.notice(output)
-  return [...(output.output ? [output.output] : []), ...(notice ? [notice] : [])]
+  const managed = output.managed
+    ? `Managed command ${output.managed.commandID}: ${output.managed.reason}; termination=${JSON.stringify(output.managed.termination)}; cleanup=${output.managed.cleanup}${output.managed.cleanupError ? ` (${output.managed.cleanupError})` : ""}.`
+    : undefined
+  return [...(output.output ? [output.output] : []), ...(notice ? [notice] : []), ...(managed ? [managed] : [])]
 }
 
 const toolResult = (output: Output) => {
@@ -87,6 +110,7 @@ const toolResult = (output: Output) => {
     content: resultMessages(output).map((text) => ({ type: "text" as const, text })),
     metadata: {
       status: output.status,
+      ...(output.managed ? { managed: output.managed } : {}),
       ...ShellResult.metadata(output),
       ...(output.shellID !== undefined ? { shellID: output.shellID } : {}),
     },
@@ -104,6 +128,8 @@ export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
     const profile = yield* ManagedProfile.Policy
+    const commands = yield* ManagedCommand.Service
+    const location = yield* Location.Service
     const retirement = yield* SessionRetirement.Service
     const sessions = yield* Session.Service
     const jobs = yield* Job.Service
@@ -197,6 +223,64 @@ export const Plugin = {
           execute: (input, context) =>
             Effect.gen(function* () {
               yield* retirement.assertOpen(context.sessionID)
+              if (profile.enabled) {
+                const permit = yield* ManagedCommand.Current
+                if (!permit || permit.session_id !== context.sessionID)
+                  return yield* Effect.fail(
+                    new Error("Managed shell requires the original tracked execution capability"),
+                  )
+                if (input.background === true)
+                  return yield* Effect.fail(new Error("Managed shell background execution is not supported"))
+                if (!profile.workspace || !path.isAbsolute(profile.workspace))
+                  return yield* Effect.fail(
+                    new Error("Managed shell requires startup OPENCODE_MANAGED_WORKSPACE delegation"),
+                  )
+                const delegated = profile.workspace
+                const workspace = yield* Effect.tryPromise(() => realpath(delegated))
+                if (
+                  workspace !== profile.workspace ||
+                  (yield* Effect.tryPromise(() => realpath(location.directory))) !== workspace
+                )
+                  return yield* Effect.fail(
+                    new Error("Managed workspace must be canonical and match the owning Location"),
+                  )
+                const cwd = yield* Effect.tryPromise(() => realpath(path.resolve(workspace, input.workdir ?? ".")))
+                if (cwd !== workspace && !cwd.startsWith(`${workspace}${path.sep}`))
+                  return yield* Effect.fail(new Error("Managed workdir must stay inside the delegated workspace"))
+                const invocation = {
+                  command: input.command,
+                  cwd,
+                  timeout: input.timeout ?? DEFAULT_TIMEOUT_MS,
+                  shell: "/usr/bin/bash",
+                  env: {},
+                }
+                yield* prepare(invocation, context)
+                const completed = yield* commands.run(permit, {
+                  workspace,
+                  cwd: invocation.cwd,
+                  rustToolchain: profile.rustToolchain,
+                  argv: ["/usr/bin/bash", "-c", input.command],
+                  timeoutMs: invocation.timeout,
+                })
+                const result = completed.result
+                const managed = {
+                  commandID: completed.commandID,
+                  reason: result.reason,
+                  termination: result.termination,
+                  shellStatus: result.shellStatus,
+                  supervisorSignal: result.supervisorSignal,
+                  cleanup: result.cleanup,
+                  ...(result.cleanupError ? { cleanupError: result.cleanupError.slice(0, 2048) } : {}),
+                }
+                return {
+                  output: Buffer.concat([result.stdout, result.stderr]).toString("utf8"),
+                  ...(result.exitCode !== null ? { exit: result.exitCode } : {}),
+                  truncated: result.truncated,
+                  timeout: result.reason === "timeout",
+                  status: "completed" as const,
+                  managed,
+                }
+              }
               yield* profile.shell
               const timeout = input.background === true ? (input.timeout ?? 0) : (input.timeout ?? DEFAULT_TIMEOUT_MS)
               let finalTimeout = timeout
