@@ -1,5 +1,46 @@
 # Personal V1 to V2 port status
 
+## Current F026 parent integration - 2026-11-12
+
+F026 is **verified for the documented supported native baseline after parent
+integration**. The [native operating guide and full 8C/24A/8D
+crosswalk](sqlite-readonly-preflight.md) cover released-native stage/workspace/FK/
+journal refusal, both native providers before writable open, coherent read-only
+probes, primary-failure cleanup and synthetic main/WAL preservation. Real
+historical A-20 rehearsal remains unavailable/not authorized; production
+conversion/cutover, Windows and other-runtime certification are not claimed.
+No F024/F025 records are added.
+
+PASS1 fixes normalize FK identifiers with SQLite's ASCII-only equivalence while
+retaining original diagnostics, and inspect through `SqlClient.withoutTransforms()`
+without removing caller result naming. Bun/actual-Node regressions cover mixed-case
+refusal, intact extension data/main/WAL bytes, valid and non-ASCII references, and
+transformed-client admission. PASS1 evidence uses `/tmp/opencode/f026-work/pass1-*`;
+the original writer artifacts are archived, not replaced. PASS2 adds the same FK
+check before underscore-only empty admission, with Bun/actual-Node red-green proof
+for read-only/direct/high-level refusal and unrelated extension bootstrap.
+Serial evidence is under `pass2-*`. PASS2 report reading was truncated; the final
+independent PASS3 inspected all ten paths, all four NEW files, the full authority/
+crosswalk, relevant native callers and the supplied reports without an incomplete
+scope. It returned PASS with no actionable findings. The F026 review budget is
+closed at 3/3; no fourth review was run.
+
+Fresh parent post-correction verification passed root `bun run check` 35/35 tasks
+(29 cached), the twelve native owners 264/0/0 skip with 2,159 assertions, separate
+Core official types, eight-file warning-denying lint and formatting. Actual Bun
+and Node provider execution is part of the owning tests. Parent inspected every
+actual cached change, including all four NEW files; only these two acceptance
+documents changed afterward, with all eight source/test files retained byte-for-
+byte. Final canonical and actual commit/hash/clean-tree proof are retained under
+`/tmp/opencode/f026-work/PARENT-FINAL-INTEGRATION.md`. Targeted passes do not make
+the recorded broader suites green or establish performance neutrality.
+
+Accepted F023 actual SHA: `30f58ffbcbdacc49b8805a0222af53ebfb957321`; its clean PASS1
+and 1/3 closed review budget, bounded unchanged-caller tracing and accepted helper/
+harness/SDK profiles remain intact. B01/F034 and all earlier accepted history,
+known non-greens, E2E13 and entry before/after0/3/null remain unchanged. F027 stays
+permanently retired. Historical sections below are preserved verbatim.
+
 ## Current F023 parent integration - 2026-11-12
 
 F023 is **verified for the documented supported native baseline after parent

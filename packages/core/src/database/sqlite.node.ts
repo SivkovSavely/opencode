@@ -4,6 +4,7 @@ import { Reactivity } from "effect/reactivity"
 import { SqlClient } from "effect/sql"
 import { classifySqliteError, SqlError } from "effect/sql/SqlError"
 import { Sqlite } from "./sqlite.js"
+import { DatabaseCompatibility } from "./compatibility.js"
 
 const TypeId = "~@opencode/core/database/SqliteNode" as const
 
@@ -99,7 +100,17 @@ const clientLayer = (config: Config) =>
     Effect.map(make(config), (client) => Context.make(SqlClient.SqlClient, client).pipe(Context.add(Client, client))),
   )
 
-export const sqliteLayer = (config: Config) => {
+const rawLayer = (config: Config) => {
   const native = nativeLayer(config)
   return Layer.merge(native, clientLayer(config).pipe(Layer.provide(native))).pipe(Layer.provide(Reactivity.layer))
 }
+
+export const sqliteLayer = (config: Config) =>
+  config.readonly === true
+    ? rawLayer(config)
+    : Layer.unwrap(
+        DatabaseCompatibility.preflight(
+          config.filename,
+          rawLayer({ ...config, readonly: true, readwrite: false, create: false, disableWAL: true }),
+        ).pipe(Effect.as(rawLayer(config))),
+      )
