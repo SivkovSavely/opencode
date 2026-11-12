@@ -1,6 +1,11 @@
 import { describe, expect } from "bun:test"
+import { RuntimeDrainingError, SessionRetirement } from "@opencode/core/session/retirement"
 import { and, eq } from "drizzle-orm"
-import { Cause, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
+import { Cause, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Ref, Scope } from "effect"
+import { Reactivity } from "effect/reactivity"
+import { SqlClient, Statement } from "effect/sql"
+import { sqliteLayer } from "#sqlite"
+import path from "node:path"
 import { Agent } from "@opencode/schema/agent"
 import { Event } from "@opencode/schema/event"
 import { Model } from "@opencode/schema/model"
@@ -39,22 +44,21 @@ import { Skill } from "../src/skill.js"
 import { Snapshot } from "../src/snapshot.js"
 import { tempGlobalLayer } from "./fixture/global"
 import { location } from "./fixture/location"
+import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
+const nodes = LayerNode.group([
+  Database.node,
+  Bus.node,
+  SessionProjector.node,
+  SessionStore.node,
+  SessionInbox.node,
+  FSUtil.node,
+])
 const it = testEffect(
-  LayerNode.compile(
-    LayerNode.group([
-      Database.node,
-      Bus.node,
-      SessionProjector.node,
-      SessionStore.node,
-      SessionInbox.node,
-      FSUtil.node,
-    ]),
-    {
-      replacements: [Bus.node.replace(Bus.configured({ persist: true })), Global.node.replace(tempGlobalLayer)],
-    },
-  ),
+  LayerNode.compile(nodes, {
+    replacements: [Bus.node.replace(Bus.configured({ persist: true })), Global.node.replace(tempGlobalLayer)],
+  }),
 )
 const sessionID = SessionSchema.ID.make("ses_owned")
 const otherID = SessionSchema.ID.make("ses_owned_other")
@@ -69,6 +73,7 @@ const skillInfo = Skill.Info.make({
 
 const setup = Effect.fnUntraced(function* (options?: {
   execution?: SessionExecution.Interface
+  admitCompaction?: SessionInbox.Interface["admitCompaction"]
   shell?: Layer.Layer<Shell.Service>
   skills?: (ref: Location.Ref) => Layer.Layer<Skill.Service>
   snapshot?: (ref: Location.Ref) => Layer.Layer<Snapshot.Service>
@@ -76,6 +81,7 @@ const setup = Effect.fnUntraced(function* (options?: {
   const database = yield* Database.Service
   const bus = yield* Bus.Service
   const store = yield* SessionStore.Service
+  const admission = yield* SessionInbox.Service
   yield* database.db
     .insert(ProjectTable)
     .values({ id: Project.ID.global, worktree: source.directory, sandboxes: [] })
@@ -163,11 +169,225 @@ const setup = Effect.fnUntraced(function* (options?: {
     >(),
     Effect.provideService(Instance.Service, instances),
     Effect.provideService(SessionExecution.Service, options?.execution ?? execution),
+    Effect.provideService(
+      SessionInbox.Service,
+      SessionInbox.Service.of({
+        ...admission,
+        admitCompaction: options?.admitCompaction ?? admission.admitCompaction,
+      }),
+    ),
   )
   return { sessions, instances, hooks, locations, activationWaits, resumes, wakes, db: database.db, bus, store }
 })
 
 describe("Session-owned handles", () => {
+  for (const reuse of ["exact", "pending"] as const)
+    for (const descendant of [false, true])
+      for (const caller of ["inbox", "handle"] as const)
+        testEffect(Layer.empty).live(
+          `compaction ${caller} ${reuse} reuse rejects retirement committed during lookup on ${descendant ? "child" : "root"}`,
+          () =>
+            Effect.gen(function* () {
+              const temporary = yield* tmpdirScoped()
+              const filename = path.join(temporary.path, "compaction-retirement.sqlite")
+              const entered = yield* Deferred.make<void>()
+              const release = yield* Deferred.make<void>()
+              const armed = yield* Ref.make(false)
+              const client = Layer.effect(
+                SqlClient.SqlClient,
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient
+                  const connection = yield* sql.reserve
+                  const park = <A, E>(query: string, effect: Effect.Effect<A, E>) =>
+                    effect.pipe(
+                      Effect.tap(() =>
+                        Effect.gen(function* () {
+                          if (!query.includes('from "session_inbox"')) return
+                          if (reuse === "exact" ? !query.includes('"id" =') : !query.includes("order by")) return
+                          if (!(yield* Ref.getAndSet(armed, false))) return
+                          yield* Deferred.succeed(entered, undefined)
+                          yield* Deferred.await(release)
+                        }),
+                      ),
+                    )
+                  return yield* SqlClient.make({
+                    acquirer: Effect.succeed({
+                      ...connection,
+                      execute: (query, params, transform) => park(query, connection.execute(query, params, transform)),
+                      executeValues: (query, params) => park(query, connection.executeValues(query, params)),
+                    }),
+                    compiler: Statement.makeCompilerSqlite(),
+                    driver: sql.driver,
+                    spanAttributes: [],
+                  })
+                }).pipe(Effect.orDie),
+              ).pipe(Layer.provide(sqliteLayer({ filename })), Layer.provide(Reactivity.layer))
+              yield* Effect.gen(function* () {
+                const fixture = yield* setup()
+                const admission = yield* SessionInbox.Service
+                const target = descendant ? SessionSchema.ID.create() : sessionID
+                if (descendant)
+                  yield* fixture.bus.publish(SessionEvent.Created, {
+                    sessionID: target,
+                    parentID: sessionID,
+                    projectID: Project.ID.global,
+                    location: source,
+                    slug: "child",
+                    title: "Child",
+                    version: "test",
+                  })
+                const receipt = yield* admission.admitCompaction({
+                  id: SessionMessage.ID.create(),
+                  sessionID: target,
+                  delivery: "steer",
+                })
+                // Native nonretired reconciliation preserves both exact-ID and pending-item first admission.
+                expect(
+                  yield* admission.admitCompaction({ id: receipt.id, sessionID: target, delivery: "queue" }),
+                ).toEqual(receipt)
+                expect(
+                  yield* admission.admitCompaction({
+                    id: SessionMessage.ID.create(),
+                    sessionID: target,
+                    delivery: "queue",
+                  }),
+                ).toEqual(receipt)
+                const id = reuse === "exact" ? receipt.id : SessionMessage.ID.create()
+                yield* Ref.set(armed, true)
+                const operation =
+                  caller === "inbox"
+                    ? admission.admitCompaction({ id, sessionID: target, delivery: "queue" })
+                    : fixture.sessions.forSession(target).compact({ id, delivery: "queue" })
+                const compacting = yield* operation.pipe(Effect.forkChild)
+                yield* Deferred.await(entered)
+                yield* Effect.gen(function* () {
+                  const other = yield* Database.Service
+                  const retired = yield* SessionRetirement.make(other.db).retire(sessionID)
+                  expect(retired.sessionIDs).toContain(target)
+                }).pipe(
+                  Effect.provide(Database.layer({ path: filename })),
+                  Effect.provideService(Global.Service, Global.make({ data: temporary.path })),
+                  Effect.scoped,
+                )
+                yield* Deferred.succeed(release, undefined)
+                const result = yield* Fiber.await(compacting)
+                expect(Exit.isFailure(result) && Cause.findErrorOption(result.cause)).toMatchObject({
+                  _tag: "Some",
+                  value: { _tag: "RuntimeDrainingError", reason: "retired", rootID: sessionID },
+                })
+                expect(yield* SessionInbox.find(fixture.db, receipt.id)).toEqual(receipt)
+                expect(yield* SessionInbox.list(fixture.db, target)).toEqual([receipt])
+                if (id !== receipt.id) expect(yield* SessionInbox.find(fixture.db, id)).toBeUndefined()
+                expect(yield* fixture.store.messages({ sessionID: target })).toEqual([])
+                expect(fixture.wakes).toEqual([])
+                expect(fixture.resumes).toEqual([])
+                expect(fixture.locations).toEqual([])
+                expect(fixture.activationWaits).toEqual([])
+              }).pipe(
+                Effect.provide(
+                  LayerNode.compile(nodes, {
+                    replacements: [
+                      Database.node.replace(Database.configuredClient(client)),
+                      Bus.node.replace(Bus.configured({ persist: true })),
+                      Global.node.replace(tempGlobalLayer),
+                    ],
+                  }),
+                ),
+              )
+            }),
+        )
+
+  for (const descendant of [false, true])
+    it.live(`compaction rechecks retirement after admission before waking ${descendant ? "child" : "root"}`, () =>
+      Effect.gen(function* () {
+        const admission = yield* SessionInbox.Service
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const fixture = yield* setup({
+          admitCompaction: (input) =>
+            admission
+              .admitCompaction(input)
+              .pipe(
+                Effect.tap(() => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))),
+              ),
+        })
+        const target = descendant ? SessionSchema.ID.create() : sessionID
+        if (descendant)
+          yield* fixture.bus.publish(SessionEvent.Created, {
+            sessionID: target,
+            parentID: sessionID,
+            projectID: Project.ID.global,
+            location: source,
+            slug: "child",
+            title: "Child",
+            version: "test",
+          })
+        const receipt = yield* admission.admitCompaction({
+          id: SessionMessage.ID.create(),
+          sessionID: target,
+          delivery: "steer",
+        })
+        const compacting = yield* fixture.sessions.forSession(target).compact({ id: receipt.id }).pipe(Effect.forkChild)
+        yield* Deferred.await(entered)
+        yield* SessionRetirement.make(fixture.db).retire(sessionID)
+        yield* Deferred.succeed(release, undefined)
+        const result = yield* Fiber.await(compacting)
+        expect(Exit.isFailure(result) && Cause.findErrorOption(result.cause)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "RuntimeDrainingError", reason: "retired", rootID: sessionID },
+        })
+        expect(yield* SessionInbox.list(fixture.db, target)).toEqual([receipt])
+        expect(fixture.wakes).toEqual([])
+      }),
+    )
+
+  it.live("retirement outranks pending and delivered prompt retries without wake or receipt replacement", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup()
+      const admission = yield* SessionInbox.Service
+      const handle = fixture.sessions.forSession(sessionID)
+      const user = yield* admission.admit({
+        id: SessionMessage.ID.create(),
+        sessionID,
+        item: { type: "user", payload: { text: "pending original" }, delivery: "steer" },
+      })
+      const synthetic = yield* admission.admit({
+        id: SessionMessage.ID.create(),
+        sessionID,
+        item: { type: "synthetic", payload: { text: "delivered original" }, delivery: "queue" },
+      })
+      yield* SessionInbox.promoteExact(fixture.db, fixture.bus, sessionID, synthetic.id, Effect.void)
+      yield* SessionRetirement.make(fixture.db).retire(sessionID)
+      for (const operation of [
+        handle.prompt({ id: user.id, text: "replacement" }),
+        handle.synthetic({ id: synthetic.id, text: "replacement" }),
+        admission.reconcile({ id: synthetic.id, sessionID, type: "synthetic", delivery: "steer" }),
+        admission.admit({
+          id: user.id,
+          sessionID,
+          item: { type: "user", payload: { text: "replacement" }, delivery: "queue" },
+        }),
+      ].map((operation): Effect.Effect<unknown, unknown> => operation)) {
+        const failure = yield* operation.pipe(Effect.flip)
+        expect(failure).toBeInstanceOf(RuntimeDrainingError)
+        expect(failure).toMatchObject({ reason: "retired", rootID: sessionID })
+      }
+      expect(yield* SessionInbox.list(fixture.db, sessionID)).toEqual([user])
+      const delivery = yield* Effect.exit(
+        SessionInbox.promoteExact(fixture.db, fixture.bus, sessionID, user.id, Effect.void),
+      )
+      expect(Exit.isFailure(delivery)).toBe(true)
+      if (Exit.isFailure(delivery)) expect(Cause.squash(delivery.cause)).toBeInstanceOf(RuntimeDrainingError)
+      expect(yield* SessionInbox.list(fixture.db, sessionID)).toEqual([user])
+      expect((yield* fixture.store.message(synthetic.id))?.message).toMatchObject({ text: "delivered original" })
+      expect(fixture.wakes).toEqual([])
+      expect(fixture.locations).toEqual([])
+      yield* fixture.db.delete(SessionTable).where(eq(SessionTable.id, sessionID))
+      const failure = yield* handle.prompt({ id: user.id, text: "after deletion" }).pipe(Effect.flip)
+      expect(failure).toBeInstanceOf(RuntimeDrainingError)
+    }),
+  )
+
   it.live("owns state changes and message reads without caller services or Location acquisition", () =>
     Effect.gen(function* () {
       const fixture = yield* setup()
@@ -889,7 +1109,7 @@ describe("SessionInbox command contracts", () => {
         })
         .pipe(
           Effect.satisfiesSuccessType<SessionInbox.User>(),
-          Effect.satisfiesErrorType<SessionInbox.LifecycleConflict>(),
+          Effect.satisfiesErrorType<SessionInbox.LifecycleConflict | RuntimeDrainingError>(),
         )
       const synthetic = yield* admission
         .admit({

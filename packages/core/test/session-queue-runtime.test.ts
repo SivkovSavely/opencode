@@ -39,6 +39,7 @@ import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionRetirement } from "@opencode/core/session/retirement"
 import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
 import { SessionStore } from "@opencode/core/session/store"
@@ -220,6 +221,7 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
       Session.node,
       SessionQueueRuntime.node,
       SessionExecution.node,
+      SessionRetirement.node,
       SessionInbox.node,
       SessionStore.node,
       Job.node,
@@ -2518,10 +2520,14 @@ describe("native durable queue runtime", () => {
           ),
         )
         yield* SessionQueueMigration.make(db, directory.path)(fixture.scope)
-        yield* fixture.queue.submit(fixture.scope, {
-          id: "after-legacy-import",
-          payload: { kind: "prompt", text: "Continue from real history", agent: Agent.ID.make("build"), model: ref },
-        })
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: "after-legacy-import",
+            payload: { kind: "prompt", text: "Continue from real history", agent: Agent.ID.make("build"), model: ref },
+          },
+          { wake: false },
+        )
         expect(yield* (yield* TestLLM.Test).requests()).toHaveLength(0)
         yield* fixture.queue.resume(fixture.scope)
         yield* fixture.sessions.wait(fixture.session.id)

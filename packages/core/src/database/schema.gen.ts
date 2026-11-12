@@ -66,6 +66,26 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_retirement_coverage\` (
+          \`root_id\` text PRIMARY KEY,
+          \`eligible\` integer NOT NULL,
+          \`reason\` text
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_retirement_member\` (
+          \`root_id\` text NOT NULL,
+          \`session_id\` text NOT NULL,
+          CONSTRAINT \`session_retirement_member_pk\` PRIMARY KEY(\`root_id\`, \`session_id\`)
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_retirement\` (
+          \`root_id\` text PRIMARY KEY,
+          \`time_created\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`transcript_document\` (
           \`id\` text PRIMARY KEY,
           \`message_id\` text NOT NULL,
@@ -511,6 +531,9 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
       `)
       yield* tx.run(
         `CREATE INDEX \`session_queue_entry_group_idx\` ON \`session_queue_entry\` (\`session_id\`,\`delivery\`,\`state\`,\`position\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`session_retirement_member_session_idx\` ON \`session_retirement_member\` (\`session_id\`);`,
       )
       yield* tx.run(`CREATE INDEX \`transcript_document_message_idx\` ON \`transcript_document\` (\`message_id\`);`)
       yield* tx.run(

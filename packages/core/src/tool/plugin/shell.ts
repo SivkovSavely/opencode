@@ -23,6 +23,8 @@ import { ShellPermissions } from "../../shell/permissions.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
 import { toolFailure } from "../runtime.js"
+import { SessionRetirement } from "../../session/retirement.js"
+import { ManagedProfile } from "../../managed-profile.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -305,6 +307,8 @@ export const reattach = Effect.fnUntraced(function* (input: {
 export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
+    const profile = yield* ManagedProfile.Policy
+    const retirement = yield* SessionRetirement.Service
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
     const jobs = yield* Job.Service
@@ -436,6 +440,8 @@ export const Plugin = {
             // Uninterruptible from spawning to blocking, so an interrupt cannot orphan a started command.
             return Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
+                yield* retirement.assertOpen(context.sessionID)
+                yield* profile.shell
                 // Listens for the user's stop for the whole call, starting before the command does, so a stop always
                 // reaches this tool through `cancel` instead of interrupting it, even while the command starts.
                 const stopped = yield* Deferred.make<void>()
@@ -501,6 +507,8 @@ export const Plugin = {
                         // A foreground timeout moves the command to the background instead of stopping it.
                         if (timeoutBackgrounds) invocation.timeout = 0
                       }),
+                    undefined,
+                    retirement.assertOpen(context.sessionID).pipe(Effect.andThen(retirement.untracked(context.sessionID))),
                   )
                   // A completed publication hands the command to its job even if a stop arrived during spawn.
                   // Only the wait for a still-pending publication is interruptible.

@@ -22,6 +22,7 @@ import { SessionStore } from "./store.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { SessionQueueMigration } from "./queue-migration.js"
 import type { SessionRunner } from "./runner/index.js"
+import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
 
 type Scope = SessionQueueStore.Scope
 type Fence = { readonly owner: string; readonly intent: string }
@@ -32,33 +33,33 @@ type State = {
   recovery: boolean
   flush?: Set<string>
   operations: Set<Fence>
-  settlementFailure?: Cause.Cause<SessionQueueStore.Error>
+  settlementFailure?: Cause.Cause<SessionQueueStore.Failure>
 }
 
 export interface Interface {
-  readonly snapshot: (scope: Scope) => Effect.Effect<SessionQueue.Snapshot, SessionQueueStore.Error>
+  readonly snapshot: (scope: Scope) => Effect.Effect<SessionQueue.Snapshot, SessionQueueStore.Failure>
   readonly submit: (
     scope: Scope,
     input: SessionQueue.Submit,
     options?: Options,
-  ) => Effect.Effect<SessionQueue.Entry, SessionQueueStore.Error>
+  ) => Effect.Effect<SessionQueue.Entry, SessionQueueStore.Failure>
   readonly update: (
     scope: Scope,
     input: SessionQueue.Update,
     options?: Options,
-  ) => Effect.Effect<void, SessionQueueStore.Error>
-  readonly resume: (scope: Scope, revision?: number) => Effect.Effect<void, SessionQueueStore.Error>
-  readonly flush: (scope: Scope, revision?: number) => Effect.Effect<void, SessionQueueStore.Error>
+  ) => Effect.Effect<void, SessionQueueStore.Failure>
+  readonly resume: (scope: Scope, revision?: number) => Effect.Effect<void, SessionQueueStore.Failure>
+  readonly flush: (scope: Scope, revision?: number) => Effect.Effect<void, SessionQueueStore.Failure>
   readonly eligible: (
     sessionID: SessionSchema.ID,
     mode: SessionInbox.Promotable,
-  ) => Effect.Effect<boolean, SessionQueueStore.Error>
+  ) => Effect.Effect<boolean, SessionQueueStore.Failure>
   readonly boundary: (
     sessionID: SessionSchema.ID,
     mode: SessionInbox.Promotable,
     admit?: Effect.Effect<void>,
     execution?: SessionRunner.Execution,
-  ) => Effect.Effect<{ readonly prompt: boolean; readonly delivered: boolean }, SessionQueueStore.Error>
+  ) => Effect.Effect<{ readonly prompt: boolean; readonly delivered: boolean }, SessionQueueStore.Failure>
   readonly begin: (sessionID: SessionSchema.ID, recovery?: boolean) => Effect.Effect<void>
   readonly end: (sessionID: SessionSchema.ID, failed: boolean) => Effect.Effect<void>
   readonly stop: (sessionID: SessionSchema.ID) => Effect.Effect<void>
@@ -209,6 +210,7 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       mode?: SessionInbox.Promotable,
     ) {
+      yield* SessionRetirement.assertOpen(db, sessionID)
       if (yield* recovering(sessionID)) {
         yield* store.settle(sessionID, { owner, intent: "", failed: true })
         return
@@ -216,12 +218,16 @@ const layer = Layer.effect(
       yield* dispatch.wake(sessionID, mode)
     })
     const fenceGuard = (sessionID: SessionSchema.ID, epoch: number, active?: string) =>
-      Effect.suspend(() => {
-        const current = state(sessionID)
-        return current.epoch === epoch && current.active === active
-          ? Effect.void
-          : fail("Native execution intent changed during queue preparation")
-      })
+      SessionRetirement.assertOpen(db, sessionID).pipe(
+        Effect.andThen(
+          Effect.suspend(() => {
+            const current = state(sessionID)
+            return current.epoch === epoch && current.active === active
+              ? Effect.void
+              : fail("Native execution intent changed during queue preparation")
+          }),
+        ),
+      )
     const materializer = <A>(
       sessionID: SessionSchema.ID,
       effect: (service: SessionQueueMaterializer.Interface) => Effect.Effect<A, unknown>,
@@ -232,7 +238,7 @@ const layer = Layer.effect(
         return yield* SessionQueueMaterializer.Service.use(effect).pipe(
           instances.provide(session),
           Effect.mapError((error) =>
-            error instanceof SessionQueueStore.Error
+            error instanceof SessionQueueStore.Error || error instanceof RuntimeDrainingError
               ? error
               : new SessionQueueStore.Error({
                   code: "bad-request",
@@ -350,6 +356,7 @@ const layer = Layer.effect(
         yield* wake(scope.sessionID, mutation.action === "convert" ? "steer" : "input")
     })
     const eligible: Interface["eligible"] = Effect.fn("SessionQueue.eligible")(function* (sessionID, mode) {
+      if (yield* SessionRetirement.blockingRoot(db, sessionID)) return false
       const snapshot = yield* store.snapshot(yield* scopeFor(sessionID))
       if (snapshot.items.some((entry) => entry.state === "claimed" || entry.effect === "unconfirmed")) return false
       const current = state(sessionID)
@@ -370,6 +377,7 @@ const layer = Layer.effect(
       checkpoint = Effect.void,
       execution,
     ) {
+      yield* SessionRetirement.assertOpen(db, sessionID)
       const scope = yield* scopeFor(sessionID)
       const current = state(sessionID)
       if (!(yield* eligible(sessionID, mode))) return { prompt: false, delivered: false }
@@ -539,7 +547,8 @@ const layer = Layer.effect(
           dispatch.awaitPrepared = awaitPrepared ?? (() => Effect.void)
         }),
       submit: (scope, input, options) =>
-        dispatch.awaitPrepared(scope.sessionID).pipe(
+        SessionRetirement.assertOpen(db, scope.sessionID).pipe(
+          Effect.andThen(dispatch.awaitPrepared(scope.sessionID)),
           Effect.andThen(
             operations.withLock(scope.sessionID)(
               Effect.gen(function* () {
@@ -548,9 +557,10 @@ const layer = Layer.effect(
                 const receipt = yield* store.submit(scope, input)
                 if (receipt.state === "pending" && receipt.delivery === "steer" && !receipt.messageID)
                   yield* prepareVisible(scope, receipt.id, (yield* store.snapshot(scope)).revision)
+                const row = yield* store.read(scope, receipt.id)
+                yield* SessionRetirement.assertOpen(db, scope.sessionID)
                 if (options?.wake !== false && receipt.state === "pending")
                   yield* wake(scope.sessionID, receipt.delivery === "steer" ? "steer" : "input")
-                const row = yield* store.read(scope, receipt.id)
                 return { ...receipt, state: row.state, ...(row.message_id ? { messageID: row.message_id } : {}) }
               }),
             ),
@@ -565,6 +575,7 @@ const layer = Layer.effect(
             if (revision !== undefined && snapshot.revision !== revision)
               return yield* fail("Stale queue revision; refetch before mutating")
             yield* requireRecovered(scope.sessionID)
+            yield* SessionRetirement.assertOpen(db, scope.sessionID)
             yield* store.update(scope, { revision: snapshot.revision, mutation: { action: "pause", paused: false } })
             yield* wake(scope.sessionID)
           }),
@@ -578,6 +589,7 @@ const layer = Layer.effect(
             if (revision !== undefined && snapshot.revision !== revision)
               return yield* fail("Stale queue revision; refetch before mutating")
             yield* requireRecovered(scope.sessionID)
+            yield* SessionRetirement.assertOpen(db, scope.sessionID)
             const current = state(scope.sessionID)
             if (current.flush) return
             current.flush = new Set(

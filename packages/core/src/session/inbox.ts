@@ -30,6 +30,7 @@ import { SessionStored } from "./stored.js"
 import { SessionInboxTable, SessionMessageTable } from "./sql.js"
 import { SessionHistory } from "./history.js"
 import { SessionQueueEntryTable } from "./queue.sql.js"
+import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
 
 // Compatibility steers remain visible through the native inbox, but only the
 // owning queue adapter may consume them together with their receipt/fence.
@@ -200,11 +201,13 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly type: Type
     readonly delivery: Delivery
   }) {
+    yield* SessionRetirement.assertOpen(db, request.sessionID)
     const existing =
       (yield* find(db, request.id)) ?? (yield* promotedFromMessage(db, request.sessionID, request.id, request.delivery))
     if (existing === undefined) return undefined
     if (existing.type === "compaction" || !matches(existing, request))
       return yield* new LifecycleConflict({ id: request.id })
+    yield* SessionRetirement.assertOpen(db, request.sessionID)
     return existing
   })
 
@@ -215,10 +218,11 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     /** SQL-only receipt/guard, committed with admission (including an idempotent retry). */
     readonly commit?: () => Effect.Effect<void>
   }) {
+    yield* SessionRetirement.assertOpen(db, request.sessionID)
     const commit = request.commit
     const reuse = (existing: Extract<Info, { readonly type: Type }>) =>
       !commit
-        ? Effect.succeed(existing)
+        ? SessionRetirement.assertOpen(db, request.sessionID).pipe(Effect.as(existing))
         : db
             .transaction(
               () =>
@@ -234,7 +238,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
                 }),
               { behavior: "immediate" },
             )
-            .pipe(Effect.orDie)
+            .pipe(Effect.catchTag("SqlError", Effect.die))
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
     if (existing !== undefined) return yield* reuse(existing)
     const admitted = yield* bus
@@ -256,20 +260,24 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
             ...request.item,
           }),
         ),
-        Effect.catchDefect((defect) =>
-          defect instanceof LifecycleConflict
-            ? find(db, request.id).pipe(
-                Effect.flatMap((stored) =>
-                  stored === undefined || !matches(stored, { ...request, type: request.item.type })
-                    ? Effect.fail(defect)
-                    : reuse(stored),
-                ),
-              )
-            : Effect.die(defect),
+        Effect.catchDefect(
+          (defect): Effect.Effect<Extract<Info, { readonly type: Type }>, LifecycleConflict | RuntimeDrainingError> =>
+            defect instanceof RuntimeDrainingError
+              ? Effect.fail(defect)
+              : defect instanceof LifecycleConflict
+                ? find(db, request.id).pipe(
+                    Effect.flatMap((stored) =>
+                      stored === undefined || !matches(stored, { ...request, type: request.item.type })
+                        ? Effect.fail(defect)
+                        : reuse(stored),
+                    ),
+                  )
+                : Effect.die(defect),
         ),
       )
     if (!matches(admitted, { ...request, type: request.item.type }))
       return yield* new LifecycleConflict({ id: request.id })
+    yield* SessionRetirement.assertOpen(db, request.sessionID)
     return admitted
   })
 
@@ -281,15 +289,20 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     return yield* serialized(
       input.sessionID,
       Effect.gen(function* () {
+        yield* SessionRetirement.assertOpen(db, input.sessionID)
         const exact = yield* find(db, input.id)
         if (exact) {
+          yield* SessionRetirement.assertOpen(db, input.sessionID)
           if (exact.type === "compaction" && exact.sessionID === input.sessionID) return exact
           return yield* new LifecycleConflict({ id: input.id })
         }
         if (yield* promotedFromMessage(db, input.sessionID, input.id, input.delivery))
           return yield* new LifecycleConflict({ id: input.id })
         const pending = (yield* list(db, input.sessionID)).find((item) => item.type === "compaction")
-        if (pending) return pending
+        if (pending) {
+          yield* SessionRetirement.assertOpen(db, input.sessionID)
+          return pending
+        }
         return yield* admit({
           id: input.id,
           sessionID: input.sessionID,
@@ -391,6 +404,7 @@ export const projectAdmitted = Effect.fn("SessionInbox.projectAdmitted")(functio
     readonly timeCreated: number
   },
 ) {
+  yield* SessionRetirement.assertOpen(db, request.sessionID).pipe(Effect.orDie)
   const message = yield* db
     .select({ id: SessionMessageTable.id })
     .from(SessionMessageTable)
@@ -438,6 +452,7 @@ export const projectDelivered = Effect.fn("SessionInbox.projectDelivered")(funct
   db: DatabaseService,
   input: PendingRef,
 ) {
+  yield* SessionRetirement.assertOpen(db, input.sessionID).pipe(Effect.orDie)
   const deleted = yield* db
     .delete(SessionInboxTable)
     .where(and(eq(SessionInboxTable.id, input.id), eq(SessionInboxTable.session_id, input.sessionID)))

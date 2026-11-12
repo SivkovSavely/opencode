@@ -2,10 +2,12 @@ import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
 import { ConflictError, ForbiddenError, InvalidRequestError, SessionNotFoundError } from "@opencode/protocol/errors"
 import { Effect } from "effect"
+import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 
 export const makeQueue = Effect.gen(function* () {
   const queue = yield* SessionQueueRuntime.Service
-  const map = (scope: SessionQueueStore.Scope) => (error: SessionQueueStore.Error) => {
+  const map = (scope: SessionQueueStore.Scope) => (error: SessionQueueStore.Failure) => {
+    if (error instanceof RuntimeDrainingError) return error
     if (error.code === "forbidden") return new ForbiddenError({ message: error.message })
     if (error.code === "conflict") return new ConflictError({ message: error.message })
     if (error.code === "not-found")

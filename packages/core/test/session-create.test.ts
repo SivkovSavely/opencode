@@ -2,17 +2,18 @@ import { describe, expect } from "bun:test"
 import { $ } from "bun"
 import fs from "fs/promises"
 import path from "path"
-import { DateTime, Effect, Layer, Stream } from "effect"
+import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Layer, Ref, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { Money } from "@opencode/schema/money"
 import { Shell } from "@opencode/schema/shell"
 import { Skill } from "@opencode/schema/skill"
 import { Agent } from "@opencode/core/agent"
-import { and, asc, eq } from "drizzle-orm"
+import { and, asc, eq, sql } from "drizzle-orm"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Hash } from "@opencode/util/hash"
+import { Global } from "@opencode/util/global"
 import { Bus } from "@opencode/core/bus"
 import { EventTable } from "@opencode/core/event/sql"
 import { Instructions } from "@opencode/core/instructions/index"
@@ -32,6 +33,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionTransfer } from "@opencode/core/session/transfer"
+import { SessionRetirement } from "@opencode/core/session/retirement"
 import { Workspace } from "@opencode/core/workspace"
 import { Expected } from "./lib/session-message"
 import { testEffect } from "./lib/effect"
@@ -168,6 +170,102 @@ function withTmp<A, E, R>(f: (directory: string) => Effect.Effect<A, E, R>) {
 }
 
 describe("Session.create", () => {
+  testEffect(Layer.empty).live("a committed retirement during child project resolution returns the typed barrier", () =>
+    Effect.gen(function* () {
+      const temporary = yield* tmpdirScoped()
+      const filename = path.join(temporary.path, "create-retirement.sqlite")
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const block = yield* Ref.make(false)
+      yield* Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const db = (yield* Database.Service).db
+        const root = yield* sessions.create({ location })
+        const childID = Session.ID.create()
+        yield* Ref.set(block, true)
+        const creating = yield* sessions.create({ id: childID, parentID: root.id }).pipe(Effect.forkChild)
+        yield* Deferred.await(entered)
+        // A separate native connection commits while create is outside its projection transaction.
+        yield* Effect.gen(function* () {
+          const other = yield* Database.Service
+          yield* SessionRetirement.make(other.db).retire(root.id)
+        }).pipe(
+          Effect.provide(Database.layer({ path: filename })),
+          Effect.provideService(Global.Service, Global.make({ data: temporary.path })),
+          Effect.scoped,
+        )
+        yield* Deferred.succeed(release, undefined)
+        const result = yield* Fiber.await(creating)
+        expect(Exit.isFailure(result) && Cause.findErrorOption(result.cause)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "RuntimeDrainingError", reason: "retired", rootID: root.id },
+        })
+        expect(yield* db.select().from(SessionTable).where(eq(SessionTable.id, childID)).get()).toBeUndefined()
+        expect(yield* db.select().from(EventTable).where(eq(EventTable.aggregate_id, childID)).all()).toEqual([])
+      }).pipe(
+        Effect.provide(
+          AppNodeBuilder.build(
+            LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionStore.node, Session.node]),
+            [
+              Database.node.replace(Database.configured({ path: filename })),
+              Bus.node.replace(Bus.configured({ persist: true })),
+              Project.node.replace(
+                globalProjectNode.mapLayer((layer) =>
+                  Layer.effect(
+                    Project.Service,
+                    Effect.gen(function* () {
+                      const projects = yield* Project.Service
+                      return {
+                        ...projects,
+                        resolve: (directory) =>
+                          Effect.gen(function* () {
+                            if (yield* Ref.get(block)) {
+                              yield* Deferred.succeed(entered, undefined)
+                              yield* Deferred.await(release)
+                            }
+                            return yield* projects.resolve(directory)
+                          }),
+                      } satisfies Project.Interface
+                    }),
+                  ).pipe(Layer.provide(layer)),
+                ),
+              ),
+              LocationServiceMap.node.replace(promptLocationNode),
+              SessionExecution.node.replace(SessionExecution.noopLayer),
+            ],
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.effect("an unrelated create SQL failure retains its original defect identity", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const bus = yield* Bus.Service
+      const db = (yield* Database.Service).db
+      const root = yield* sessions.create({ location })
+      const childID = Session.ID.create()
+      const failure = yield* Ref.make<unknown>(undefined)
+      yield* bus.project(SessionEvent.Created, () =>
+        db.run(sql`SELECT * FROM f024_nonexistent_fixture_table`).pipe(
+          Effect.catchDefect((error) => Ref.set(failure, error).pipe(Effect.andThen(Effect.die(error)))),
+          Effect.orDie,
+        ),
+      )
+      const result = yield* sessions.create({ id: childID, parentID: root.id }).pipe(Effect.exit)
+      expect(yield* SessionRetirement.blockingRoot(db, root.id)).toBeUndefined()
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) {
+        const defect = Cause.findDefect(result.cause)
+        expect(defect).toMatchObject({ _tag: "Success" })
+        expect(defect._tag === "Success" && defect.success).toBe(yield* Ref.get(failure))
+      }
+      expect(yield* db.select().from(SessionTable).where(eq(SessionTable.id, childID)).get()).toBeUndefined()
+      expect(yield* db.select().from(EventTable).where(eq(EventTable.aggregate_id, childID)).all()).toEqual([])
+    }),
+  )
+
   liveIt.live("preserves the project canonical directory when creating a session in another clone", () =>
     withTmp((directory) =>
       Effect.gen(function* () {

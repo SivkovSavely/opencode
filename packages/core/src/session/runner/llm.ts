@@ -40,6 +40,8 @@ import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
 import { SessionQueueRuntime } from "../queue-runtime.js"
+import type { SessionQueueStore } from "../queue-store.js"
+import { RuntimeDrainingError } from "../retirement.js"
 import { SessionExecutionToolTable } from "../execution/sql.js"
 
 const CONTINUE_AFTER_OUTPUT_LIMIT =
@@ -67,8 +69,10 @@ const layer = Layer.effect(
     const cwd = yield* SessionCwd.make
     const pty = yield* PersistentPty.Service
     const queue = yield* SessionQueueRuntime.Service
-    const queueError = (error: { readonly code: string; readonly message: string }) =>
-      new StepFailedError({ error: { type: `queue.${error.code}`, message: error.message } })
+    const queueError = (error: SessionQueueStore.Failure) =>
+      error instanceof RuntimeDrainingError
+        ? error
+        : new StepFailedError({ error: { type: `queue.${error.code}`, message: error.message } })
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 

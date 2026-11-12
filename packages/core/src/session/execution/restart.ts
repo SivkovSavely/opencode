@@ -170,6 +170,7 @@ export const layer = (options?: Options) =>
                 error,
               }).pipe(Effect.as(false)),
             ),
+            Effect.catchTag("RuntimeDrainingError", () => Effect.succeed(false)),
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.failCause(cause)
@@ -337,6 +338,7 @@ export const layer = (options?: Options) =>
               error,
             }),
           ),
+          Effect.catchTag("RuntimeDrainingError", () => Effect.void),
           // One bad row must never abort the sweep for other Sessions. A deleted parent
           // is acknowledged; any other failure keeps the row for the next boot.
           Effect.catchCause((cause) =>

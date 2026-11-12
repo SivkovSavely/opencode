@@ -21,6 +21,9 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionRetirement } from "@opencode/core/session/retirement"
+import { RetirementCoverage } from "@opencode/core/session/retirement-coverage"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { SessionChild } from "@opencode/core/session/child"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -42,12 +45,13 @@ import { Global } from "@opencode/util/global"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { ID } from "@opencode/core/model"
 import { daemonShells } from "./fixture/shell-daemon"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Queue, Schedule, Scope, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Queue, Schedule, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { eq, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
+import { retirementDatabase, retireFromConnection } from "./fixture/retirement"
 
-const it = testEffect(
+const fixture = (database = Database.node, bus = Bus.node) =>
   AppNodeBuilder.build(
     LayerNode.group([
       Database.node,
@@ -59,10 +63,337 @@ const it = testEffect(
       Session.node,
       SessionQueueRuntime.node,
     ]),
-  ),
-)
+    [Database.node.replace(database), Bus.node.replace(bus)],
+  )
+const it = testEffect(fixture())
+const retirementIt = testEffect(fixture(retirementDatabase, Bus.configured({ persist: true })))
 
 describe("SessionExecution lifecycle", () => {
+  for (const change of ["retirement", "retirement-deletion", "missing", "successor", "write"] as const)
+    retirementIt.live(
+      `terminal settlement ${change === "retirement-deletion" || change === "missing" ? "observes" : "reconciles"} concurrent ${change} after classification`,
+      () =>
+        Effect.gen(function* () {
+          const database = yield* Database.Service
+          const bus = yield* Bus.Service
+          const id = Session.ID.create()
+          yield* seedSessions(database, [id])
+          const entered = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+          let terminalCommitReached = false
+          const gated = Bus.Service.of({
+            ...bus,
+            publish: (definition, data, options) =>
+              (Object.is(definition, SessionEvent.Execution.Succeeded)
+                ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+                : Effect.void
+              ).pipe(
+                Effect.andThen(
+                  bus.publish(
+                    definition,
+                    data,
+                    Object.is(definition, SessionEvent.Execution.Succeeded)
+                      ? {
+                          ...options,
+                          commit: (sequence) =>
+                            Effect.sync(() => {
+                              terminalCommitReached = true
+                            }).pipe(Effect.andThen(options?.commit?.(sequence) ?? Effect.void)),
+                        }
+                      : options,
+                  ),
+                ),
+              ),
+          })
+          const context = yield* buildExecution(scope, () => Effect.void).pipe(
+            Effect.provideService(Bus.Service, gated),
+          )
+          const execution = Context.get(context, SessionExecution.Service)
+          yield* execution.configureRuntime(true)
+          const work = yield* execution.resume(id).pipe(Effect.forkScoped)
+          yield* Deferred.await(entered)
+          const ownership = yield* SessionExecutionStore.make(database.db)
+          const before = yield* ownership.read(id)
+          if (!before) return yield* Effect.die("Missing pre-settlement owner")
+          const retired = change === "retirement" || change === "retirement-deletion"
+          const removed = change === "retirement-deletion" || change === "missing"
+          if (change !== "missing") yield* retireFromConnection(database, id)
+          if (removed) {
+            yield* database.db.delete(SessionTable).where(eq(SessionTable.id, id)).run()
+            expect(yield* ownership.read(id)).toBeUndefined()
+            expect(yield* SessionRetirement.blockingRoot(database.db, id)).toBe(retired ? id : undefined)
+          }
+          if (change === "successor")
+            yield* database.db.update(SessionExecutionTable).set({ owner: "successor-after-classification" })
+          if (change === "write")
+            yield* bus.project(SessionEvent.Execution.Succeeded, () =>
+              database.db.run(sql`SELECT * FROM pass3_missing_terminal_projection`).pipe(Effect.orDie),
+            )
+          yield* execution.requestRuntime("shutdown")
+          yield* Deferred.succeed(release, undefined)
+          const exit = yield* Fiber.await(work)
+          yield* execution.awaitIdle(id)
+          expect(terminalCommitReached).toBe(!removed && change !== "write")
+          expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: change === "retirement" ? 0 : 1 })
+          expect(Exit.isSuccess(exit)).toBe(change === "retirement")
+          if (removed && Exit.isFailure(exit)) {
+            expect(yield* execution.runtimeStatus).toMatchObject({
+              phase: "draining",
+              active: 1,
+              settlementFailures: 1,
+            })
+            expect(Cause.pretty(exit.cause)).toContain('insert into "session_message"')
+            expect(Cause.pretty(exit.cause)).toContain("FOREIGN KEY constraint failed")
+            expect(Cause.pretty(exit.cause)).not.toContain("Stale execution settlement refused")
+          }
+          if (change === "write" && Exit.isFailure(exit))
+            expect(Cause.pretty(exit.cause)).toContain("pass3_missing_terminal_projection")
+          if (change === "retirement") {
+            yield* execution.awaitRuntimeStop
+            expect(yield* execution.runtimeStatus).toMatchObject({ active: 0, phase: "stopping" })
+          }
+          if (removed) expect(yield* ownership.read(id)).toBeUndefined()
+          if (!removed)
+            expect(yield* ownership.read(id)).toMatchObject({
+              id: before.id,
+              owner: change === "successor" ? "successor-after-classification" : before.owner,
+              fence: before.fence + 1,
+              state: "cancelled",
+              desired_active: false,
+            })
+          expect(
+            yield* database.db.all(sql`SELECT type FROM event WHERE aggregate_id = ${id}
+          AND type IN ('session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted')`),
+          ).toEqual([])
+          expect(yield* database.db.get(sql`SELECT time_suspended FROM session_v2 WHERE id = ${id}`)).toEqual(
+            removed ? undefined : { time_suspended: null },
+          )
+          if (change === "retirement-deletion") {
+            expect(yield* execution.resume(id).pipe(Effect.flip)).toMatchObject({ reason: "retired", rootID: id })
+            expect(yield* SessionRetirement.make(database.db).retire(id)).toMatchObject({
+              rootSessionID: id,
+              sessionIDs: [id],
+            })
+          }
+        }),
+    )
+  it.effect("retirement releases preparation and notification waiters without acknowledging work", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const id = Session.ID.make("ses_retired_notification_gate")
+      yield* seedSessions(database, [id], { time_suspended: 1 })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      let dispatches = 0
+      const execution = Context.get(
+        yield* buildExecution(scope, () =>
+          Effect.sync(() => {
+            dispatches++
+          }),
+        ),
+        SessionExecution.Service,
+      )
+      const notification = yield* execution
+        .notify(id, SessionMessage.ID.create())
+        .pipe(Effect.asVoid, Effect.exit, Effect.forkChild({ startImmediately: true }))
+      const prompt = yield* execution.resume(id).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+      expect(notification.pollUnsafe()).toBeUndefined()
+      expect(prompt.pollUnsafe()).toBeUndefined()
+      yield* execution.retire(id)
+      for (const waiter of [notification, prompt]) {
+        const result = yield* Fiber.join(waiter)
+        expect(Exit.isFailure(result)).toBe(true)
+        if (Exit.isFailure(result)) expect(Cause.squash(result.cause)).toMatchObject({ reason: "retired", rootID: id })
+      }
+      expect(dispatches).toBe(0)
+      expect(yield* execution.active).toEqual(new Set())
+    }),
+  )
+  it.effect("a committed remote barrier wins after a recovery worker permit becomes available", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const ids = ["ses_retire_worker_one", "ses_retire_worker_two", "ses_retire_worker_target"].map((id) =>
+        Session.ID.make(id),
+      )
+      yield* seedSessions(database, ids, { time_suspended: 1 })
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      let preparing = 0
+      let target = 0
+      const execution = Context.get(
+        yield* buildExecution(
+          scope,
+          () => Effect.void,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (input) =>
+            Effect.gen(function* () {
+              if (input.sessionID === ids[2]) {
+                target++
+                return
+              }
+              preparing++
+              if (preparing === 2) yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+            }),
+        ),
+        SessionExecution.Service,
+      )
+      const blockers = yield* Effect.forEach(ids.slice(0, 2), (id) => execution.recover(id).pipe(Effect.forkChild))
+      yield* Deferred.await(entered)
+      const started = yield* bus.subscribe([SessionEvent.Execution.Started]).pipe(
+        Stream.filter((event) => event.data.sessionID === ids[2]),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      )
+      const waiting = yield* execution.recover(ids[2]).pipe(Effect.forkChild)
+      yield* Fiber.join(started)
+      yield* SessionRetirement.make(database.db).retire(ids[2])
+      yield* Deferred.succeed(release, undefined)
+      yield* Effect.forEach([...blockers, waiting], Fiber.await)
+      yield* execution.awaitIdle(ids[2])
+      expect(target).toBe(0)
+      expect(yield* execution.runtimeStatus).toMatchObject({ active: 0, settlementFailures: 0 })
+    }),
+  )
+  it.effect("retirement invalidates the exact native retry wake without starting another step", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const id = Session.ID.make("ses_retired_retry")
+      yield* seedSessions(database, [id])
+      const parked = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      let steps = 0
+      const execution = Context.get(
+        yield* buildExecution(scope, (input) =>
+          Effect.gen(function* () {
+            steps++
+            yield* input.execution?.retry(1000, 1) ?? Effect.void
+            yield* Deferred.succeed(parked, undefined)
+            yield* input.execution?.wait?.(1000) ?? Effect.void
+            steps++
+          }),
+        ),
+        SessionExecution.Service,
+      )
+      const work = yield* execution.resume(id).pipe(Effect.forkChild)
+      yield* Deferred.await(parked)
+      yield* execution.retire(id)
+      expect(yield* execution.retryNow(id, { attempt: 1, at: 1000 })).toBe(false)
+      yield* TestClock.adjust(1000)
+      yield* Fiber.await(work)
+      yield* execution.awaitIdle(id)
+      expect(steps).toBe(1)
+      expect(yield* execution.runtimeStatus).toMatchObject({ active: 0, settlementFailures: 0 })
+    }),
+  )
+  it.effect("unavailable runtime reports a typed retirement failure without reserving a barrier", () =>
+    Effect.gen(function* () {
+      const id = Session.ID.make("ses_retire_unavailable")
+      expect(yield* SessionExecution.noop().retire(id).pipe(Effect.flip)).toMatchObject({
+        reason: "unavailable",
+        rootID: id,
+      })
+    }),
+  )
+  it.effect("only a freshly covered execution-free root can report drained", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const clean = Session.ID.make("ses_retire_clean")
+      const history = Session.ID.make("ses_retire_history")
+      const historical = Session.ID.make("ses_retire_historical")
+      yield* seedSessions(database, [clean, history, historical])
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const execution = Context.get(yield* buildExecution(scope, () => Effect.void), SessionExecution.Service)
+      for (const id of [clean, history]) yield* RetirementCoverage.created(database.db, id)
+      yield* seedInbox(database, history, ["steer"])
+      expect(yield* execution.retire(clean)).toMatchObject({ commandStatus: "drained" })
+      expect(yield* execution.retire(history)).toMatchObject({ commandStatus: "unknown" })
+      expect(yield* execution.retire(historical)).toMatchObject({ commandStatus: "unknown" })
+      expect(
+        yield* execution
+          .retire(clean)
+          .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture(undefined, undefined))),
+      ).toMatchObject({ commandStatus: "unknown" })
+    }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]"))),
+  )
+  for (const remote of [false, true])
+    it.effect(
+      `retirement commits before uncooperative cleanup and settles its ${remote ? "remote" : "local"} revocation`,
+      () =>
+        Effect.gen(function* () {
+          const database = yield* Database.Service
+          const id = Session.ID.make(`ses_retire_active_${remote}`)
+          const unrelated = Session.ID.make(`ses_retire_unrelated_${remote}`)
+          yield* seedSessions(database, [id, unrelated])
+          const entered = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const cleaning = yield* Deferred.make<void>()
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+          let checkpoints = 0
+          const context = yield* buildExecution(scope, (input) =>
+            Effect.gen(function* () {
+              if (input.sessionID !== id) return
+              yield* Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.ensuring(Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release)))),
+              )
+              yield* input.execution?.checkpoint ?? Effect.void
+              checkpoints++
+            }),
+          )
+          const execution = Context.get(context, SessionExecution.Service)
+          yield* execution.configureRuntime(true)
+          const work = yield* execution.resume(id).pipe(Effect.forkScoped)
+          yield* Deferred.await(entered)
+          const before = yield* database.db
+            .select()
+            .from(SessionExecutionTable)
+            .where(eq(SessionExecutionTable.session_id, id))
+            .get()
+          if (remote) yield* SessionRetirement.make(database.db).retire(id)
+          const result = yield* execution.retire(id)
+          expect(result).toEqual({ rootSessionID: id, sessionIDs: [id], commandStatus: "draining" })
+          expect(work.pollUnsafe()).toBeUndefined()
+          yield* Deferred.await(cleaning)
+          expect(yield* Deferred.isDone(release)).toBe(false)
+          expect(yield* execution.resume(id).pipe(Effect.flip)).toMatchObject({ reason: "retired", rootID: id })
+          yield* execution.resume(unrelated)
+          yield* execution.requestRuntime("shutdown")
+          expect(work.pollUnsafe()).toBeUndefined()
+          expect(yield* execution.retire(id)).toEqual(result)
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.await(work)
+          yield* execution.awaitIdle(id)
+          expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: 0 })
+          yield* execution.awaitRuntimeStop
+          expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: 0, active: 0, phase: "stopping" })
+          expect(yield* execution.retire(id)).toMatchObject({ commandStatus: "unknown" })
+          expect(
+            yield* database.db
+              .select()
+              .from(SessionExecutionTable)
+              .where(eq(SessionExecutionTable.session_id, id))
+              .get(),
+          ).toMatchObject({ state: "cancelled", fence: (before?.fence ?? 0) + 1, desired_active: false })
+          expect(checkpoints).toBe(0)
+        }),
+    )
+
   it.effect("unsupported restart has no side effects; accepted restart remains effective after opposite request", () =>
     Effect.gen(function* () {
       const scope = yield* Scope.make()
@@ -967,6 +1298,26 @@ describe("SessionExecution lifecycle", () => {
 })
 
 describe("SessionRestart background recovery", () => {
+  it.effect("retains retired notifications while recovering other roots", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const retired = Session.ID.make("ses_recovery_retired_notification")
+      const open = Session.ID.make("ses_recovery_open_notification")
+      yield* seedSessions(database, [retired, open])
+      yield* seedBackground(jobs, retired, [{ id: "retired-shell", shellID: "retired-shell", command: "retired" }])
+      yield* seedBackground(jobs, open, [{ id: "open-shell", shellID: "open-shell", command: "open" }])
+      yield* SessionRetirement.make(database.db).retire(retired)
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const restarted = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
+      const context = yield* buildExecution(scope, () => Effect.void, undefined, restarted)
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      expect(yield* SessionInbox.list(database.db, retired)).toEqual([])
+      expect(yield* SessionInbox.list(database.db, open)).toHaveLength(1)
+      expect((yield* restarted.pendingBackground).map((job) => job.id)).toEqual(["retired-shell"])
+    }),
+  )
   it.effect("keeps shell owners idle until a user prompt delivers recovered notices exactly once", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

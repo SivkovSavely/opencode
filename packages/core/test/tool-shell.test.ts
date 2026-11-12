@@ -32,6 +32,8 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStore } from "@opencode/core/session/store"
+import { SessionRetirement } from "@opencode/core/session/retirement"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { Permission } from "@opencode/core/permission"
 import { PermissionSaved } from "@opencode/core/permission/saved"
 import { Plugin } from "@opencode/core/plugin"
@@ -142,6 +144,7 @@ const shellPluginSupervisor = makeLocationNode({
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
     Agent.node,
+    SessionRetirement.node,
     Config.node,
     Environment.node,
     FileAccess.node,
@@ -186,6 +189,16 @@ const noFlagOverrides = Layer.succeed(Flag.Overrides, undefined)
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements).pipe(Layer.provide(noFlagOverrides)))
 const shellLayer = AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(shellPluginSupervisor)])
 const it = testEffect(shellLayer.pipe(Layer.provideMerge(noFlagOverrides)))
+const managedIt = testEffect(
+  AppNodeBuilder.build(nodes, [
+    ...replacements,
+    PluginSupervisor.node.replace(
+      shellPluginSupervisor.mapLayer((layer) =>
+        layer.pipe(Layer.provide(Layer.succeed(ManagedProfile.Policy, ManagedProfile.capture("1", "[]")))),
+      ),
+    ),
+  ]).pipe(Layer.provideMerge(noFlagOverrides)),
+)
 const codeModeIt = testEffect(shellLayer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, "full_codemode"))))
 // On the real process daemon (when its binary is compatible; otherwise this falls back to spawning).
 const daemonIt = testEffect(
@@ -1249,6 +1262,41 @@ describe("ShellTool", () => {
     { timeout: 15_000 },
   )
 
+  it.live("retirement during shell permission approval fences the actual native launch", () =>
+    Effect.gen(function* () {
+      reset()
+      yield* Effect.addFinalizer(() => Effect.sync(reset))
+      const tmp = yield* tmpdirScoped()
+      const db = (yield* Database.Service).db
+      afterPermission = (input) =>
+        input.action === "shell"
+          ? SessionRetirement.make(db).retire(sessionID).pipe(Effect.asVoid, Effect.orDie)
+          : Effect.void
+      const command = isWindows ? "New-Item forbidden-retired-tool -ItemType File" : "touch forbidden-retired-tool"
+      const result = yield* withSession(tmp.path, (registry) => executeTool(registry, call({ command })))
+      expect(result).toMatchObject({
+        status: "error",
+        error: { message: expect.stringContaining("permanently retired") },
+      })
+      expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "forbidden-retired-tool")).exists())).toBe(false)
+    }),
+  )
+
+  managedIt.live("managed shell tools refuse host fallback before permissions or process launch", () =>
+    Effect.gen(function* () {
+      reset()
+      yield* Effect.addFinalizer(() => Effect.sync(reset))
+      const tmp = yield* tmpdirScoped()
+      const command = isWindows ? "New-Item forbidden-managed-tool -ItemType File" : "touch forbidden-managed-tool"
+      const result = yield* withSession(tmp.path, (registry) => executeTool(registry, call({ command })))
+      expect(result).toMatchObject({
+        status: "error",
+        error: { message: expect.stringContaining("host fallback is refused") },
+      })
+      expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "forbidden-managed-tool")).exists())).toBe(false)
+    }),
+  )
+
   it.live("rejects a workdir that stops being a directory during approval", () =>
     withTempDir((tmp) => {
       reset()
@@ -1366,6 +1414,7 @@ describe("ShellTool", () => {
           ),
           deps: [
             Agent.node,
+            SessionRetirement.node,
             Config.node,
             Environment.node,
             FileAccess.node,

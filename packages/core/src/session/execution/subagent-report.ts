@@ -5,6 +5,7 @@ import { Effect, Result } from "effect"
 import type { Job } from "../../job.js"
 import { SessionBackground } from "../background.js"
 import { SessionInbox } from "../inbox.js"
+import type { RuntimeDrainingError } from "../retirement.js"
 import { SessionMessage } from "../message.js"
 import type { SessionSchema } from "../schema.js"
 import type { SessionStore } from "../store.js"
@@ -34,7 +35,7 @@ export type Inbox = {
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly item: SessionInbox.Item
-  }) => Effect.Effect<unknown, SessionInbox.LifecycleConflict>
+  }) => Effect.Effect<unknown, SessionInbox.LifecycleConflict | RuntimeDrainingError>
 }
 
 type PostCommit =

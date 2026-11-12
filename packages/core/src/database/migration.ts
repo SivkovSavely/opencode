@@ -9,6 +9,8 @@ import { migrations } from "./migration.gen.js"
 import legacyCredentials from "./migration/20260805200742_import_legacy_credentials.js"
 import schema from "./schema.gen.js"
 import { Global } from "@opencode/util/global"
+import { RetirementGuards } from "./retirement-guards.js"
+import { RetirementCoverageGuards } from "./retirement-coverage-guards.js"
 
 type Database = EffectDrizzleSqlite.EffectSQLiteDatabase & { readonly $client?: SqlClient.SqlClient }
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
@@ -37,6 +39,8 @@ export function apply(db: Database, options = { legacyCredentials: true }) {
       Effect.gen(function* () {
         yield* schema.up(tx)
         if (options.legacyCredentials) yield* legacyCredentials.up(tx)
+        yield* RetirementGuards.install(tx)
+        yield* RetirementCoverageGuards.install(tx)
         yield* tx.run(
           sql`CREATE TABLE ${sql.identifier("migration")} (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)`,
         )

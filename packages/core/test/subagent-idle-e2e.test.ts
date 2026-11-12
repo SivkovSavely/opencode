@@ -19,6 +19,7 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionRetirement } from "@opencode/core/session/retirement"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -74,6 +75,7 @@ const pluginSupervisor = makeLocationNode({
     Permission.node,
     PluginHooks.node,
     Session.node,
+    SessionRetirement.node,
     Shell.node,
     ShellSelect.node,
     Bus.node,

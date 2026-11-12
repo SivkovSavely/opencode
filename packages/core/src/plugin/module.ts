@@ -17,8 +17,10 @@ import { Config } from "../config.js"
 import { ManagedPolicy } from "../managed-policy.js"
 import { Watcher } from "../filesystem/watcher.js"
 import { QueueConflict } from "./queue-conflict.js"
+import { ManagedProfile } from "../managed-profile.js"
 
 export const make = Effect.fn("PluginModule.make")(function* () {
+  const profile = yield* ManagedProfile.Policy
   const config = yield* Config.Service
   const watcher = yield* Watcher.Service
   const scope = yield* Effect.scope
@@ -53,7 +55,7 @@ export const make = Effect.fn("PluginModule.make")(function* () {
           path.isAbsolute(operation.target) || version <= 0 ? operation.target : operation.target.slice(0, version)
         if (ManagedPolicy.decision(ManagedPolicy.statements(yield* config.entries()), "plugin.use", target) === "deny")
           return { blocked: true as const }
-        return yield* load(operation, sources, watch, options)
+        return yield* load(operation, sources, watch, profile, options)
       }),
     changes: () => Stream.fromPubSub(changes),
   }
@@ -103,9 +105,13 @@ const load = Effect.fn("PluginModule.load")(function* (
   operation: Extract<ConfigPluginSource.Operation, { type: "add" }>,
   sources: ReturnType<typeof createPluginSources>,
   watch: (file: string) => Effect.Effect<void>,
+  profile: typeof ManagedProfile.startup,
   options?: { readonly install?: boolean },
 ) {
   const local = path.isAbsolute(operation.target)
+  yield* profile
+    .plugin(operation.target)
+    .pipe(Effect.mapError((cause) => new LoadError({ message: cause.message, cause })))
   if (QueueConflict.matches(operation.target)) return yield* new LoadError({ message: QueueConflict.Diagnostic })
   if (local) {
     const canonical = yield* Effect.tryPromise(() => realpath(operation.target)).pipe(
@@ -121,6 +127,15 @@ const load = Effect.fn("PluginModule.load")(function* (
       Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))),
       Effect.catch(() => Effect.succeed(undefined)),
     )
+    if (
+      profile.enabled &&
+      manifest &&
+      typeof manifest === "object" &&
+      "name" in manifest &&
+      typeof manifest.name === "string" &&
+      ManagedProfile.unsafePlugin(manifest.name)
+    )
+      return yield* new LoadError({ message: "Managed profile refuses opencode-pty package manifests" })
     if (
       manifest &&
       typeof manifest === "object" &&
@@ -141,6 +156,8 @@ const load = Effect.fn("PluginModule.load")(function* (
       QueueConflict.matches(operation.target, { name: Host.packageID({ directory: installed.directory }) }))
   )
     return yield* new LoadError({ message: QueueConflict.Diagnostic })
+  if (profile.enabled && installed && ManagedProfile.unsafePlugin(Host.packageID(installed)))
+    return yield* new LoadError({ message: "Managed profile refuses opencode-pty package manifests" })
   // Legacy auto-discovery still admits standalone server sources. Configured
   // local plugins always arrive here as directories.
   const entrypoints: Host.Entrypoints =

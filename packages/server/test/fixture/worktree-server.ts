@@ -26,9 +26,7 @@ await Effect.runPromise(
         if (!match) throw new Error(`Unexpected synthetic prompt: ${user}`)
         const key = match[1]!
         const label = match[2]!
-        const results = request.messages
-          .flatMap((message) => message.content)
-          .filter((part) => part.type === "tool-result")
+        const results = request.messages.flatMap((message) => message.content.filter((part) => part.type === "tool-result"))
         const responses = [
           TestLLM.toolCall(`read-${label}`, "read", { path: "target.txt" }),
           TestLLM.toolCall(`edit-${label}`, "edit", {

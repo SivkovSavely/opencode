@@ -534,6 +534,12 @@ export type PermissionRule = { action: string; resource: string; effect: Permiss
 
 export type PluginInfo = { id?: PluginID; source: PluginSource; features: PluginFeatures; state: PluginState }
 
+export type SessionRetirementResult = {
+  rootSessionID: SessionID
+  sessionIDs: Array<SessionID>
+  commandStatus: "draining" | "drained" | "unknown"
+}
+
 export type AutomationTarget = { session: SessionID; subagent?: never } | { subagent: AgentID; session?: never }
 
 export type SessionForkBoundary =
@@ -3488,6 +3494,14 @@ export type SessionNotFoundError = {
 export const isSessionNotFoundError = (value: unknown): value is SessionNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionNotFoundError"
 
+export type RuntimeDrainingError = {
+  readonly _tag: "RuntimeDrainingError"
+  readonly reason: "retired"
+  readonly rootID: string
+}
+export const isRuntimeDrainingError = (value: unknown): value is RuntimeDrainingError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "RuntimeDrainingError"
+
 export type MessageNotFoundError = {
   readonly _tag: "MessageNotFoundError"
   readonly sessionID: string
@@ -3580,6 +3594,14 @@ export const isInstructionEntryValueTooLargeError = (value: unknown): value is I
   value !== null &&
   "_tag" in value &&
   value["_tag"] === "InstructionEntryValueTooLargeError"
+
+export type RootRetirementError = {
+  readonly _tag: "RootRetirementError"
+  readonly reason: "not_found" | "not_root" | "unavailable"
+  readonly rootID: string
+}
+export const isRootRetirementError = (value: unknown): value is RootRetirementError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "RootRetirementError"
 
 export type ProviderNotFoundError = {
   readonly _tag: "ProviderNotFoundError"
@@ -4429,6 +4451,10 @@ export type ExperimentalSessionLogInput = {
 }
 
 export type ExperimentalSessionLogOutput = SessionLogItem
+
+export type ExperimentalSessionRetireInput = { readonly sessionID: string }
+
+export type ExperimentalSessionRetireOutput = { data: SessionRetirementResult }["data"]
 
 export type MessageListInput = {
   readonly sessionID: string

@@ -155,6 +155,7 @@ export interface Interface {
     input: CreateInput,
     before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
     admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
+    boundary?: Effect.Effect<void, E, R>,
   ) => Effect.Effect<Shell.Info, E | AppProcess.AppProcessError, R>
   // Currently running commands only; exited shells are retained for get/output but excluded here.
   readonly list: () => Effect.Effect<Shell.Info[]>
@@ -964,6 +965,7 @@ const layer = () =>
         input: CreateInput,
         before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
         admitted?: (info: Shell.Info) => Effect.Effect<void, E, R>,
+        boundary?: Effect.Effect<void, E, R>,
       ) {
         const sessionID = input.metadata?.sessionID
         const workingDirectory = yield* currentWorkingDirectory
@@ -1013,6 +1015,7 @@ const layer = () =>
         const { id, file } = info
         const args = ShellSelect.args(invocation.shell, invocation.command)
         yield* annotate(info)
+        if (boundary) yield* boundary
 
         if (runs && target.local) {
           const created = yield* runs
@@ -1040,6 +1043,7 @@ const layer = () =>
               }),
             )
           if (Option.isSome(created)) return created.value
+          if (boundary) yield* boundary
         }
 
         // Spawn through the Environment and stream combined output to the file. The handle is scope-bound, so

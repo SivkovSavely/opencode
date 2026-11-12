@@ -25,6 +25,18 @@
       "entityType": "tables"
     },
     {
+      "name": "session_retirement_coverage",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_retirement_member",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_retirement",
+      "entityType": "tables"
+    },
+    {
       "name": "transcript_document",
       "entityType": "tables"
     },
@@ -505,6 +517,76 @@
       "name": "session_id",
       "entityType": "columns",
       "table": "session_queue_message"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "root_id",
+      "entityType": "columns",
+      "table": "session_retirement_coverage"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "eligible",
+      "entityType": "columns",
+      "table": "session_retirement_coverage"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reason",
+      "entityType": "columns",
+      "table": "session_retirement_coverage"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "root_id",
+      "entityType": "columns",
+      "table": "session_retirement_member"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_retirement_member"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "root_id",
+      "entityType": "columns",
+      "table": "session_retirement"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "session_retirement"
     },
     {
       "type": "text",
@@ -3632,6 +3714,13 @@
       "table": "worktree"
     },
     {
+      "columns": ["root_id", "session_id"],
+      "nameExplicit": false,
+      "name": "session_retirement_member_pk",
+      "entityType": "pks",
+      "table": "session_retirement_member"
+    },
+    {
       "columns": ["email", "url"],
       "nameExplicit": false,
       "name": "control_account_pk",
@@ -3720,6 +3809,20 @@
       "nameExplicit": false,
       "name": "session_queue_message_pk",
       "table": "session_queue_message",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["root_id"],
+      "nameExplicit": false,
+      "name": "session_retirement_coverage_pk",
+      "table": "session_retirement_coverage",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["root_id"],
+      "nameExplicit": false,
+      "name": "session_retirement_pk",
+      "table": "session_retirement",
       "entityType": "pks"
     },
     {
@@ -3922,6 +4025,20 @@
       "name": "session_queue_entry_group_idx",
       "entityType": "indexes",
       "table": "session_queue_entry"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_retirement_member_session_idx",
+      "entityType": "indexes",
+      "table": "session_retirement_member"
     },
     {
       "columns": [

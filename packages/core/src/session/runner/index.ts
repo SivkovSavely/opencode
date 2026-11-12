@@ -10,8 +10,10 @@ import type { SessionExecutionStore } from "../execution/store.js"
 import type { AgentNotFoundError, MessageDecodeError, StepFailedError } from "../error.js"
 import { SessionRunnerModel } from "./model.js"
 import type { Instructions } from "../../instructions/index.js"
+import type { RuntimeDrainingError } from "../retirement.js"
 
 export type RunError =
+  | RuntimeDrainingError
   | AIError
   | SessionRunnerModel.Error
   | MessageDecodeError

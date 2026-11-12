@@ -36,6 +36,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionContext } from "@opencode/core/session/context"
 import { SessionGenerate } from "@opencode/core/session/generate"
+import { RuntimeDrainingError, SessionRetirement } from "@opencode/core/session/retirement"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
@@ -475,6 +476,44 @@ it.effect("regenerates a failed partial answer without mutating Session history"
     expect(yield* durableState(db, sessionID)).toEqual(before)
     // The retried attempt counts once.
     expect(recordedUsage(usageBefore, yield* usageState(db, sessionID))).toHaveLength(1)
+  }).pipe(Effect.provide(TestLLM.testLayer())),
+)
+
+it.effect("retirement blocks direct generation at entry and after a provider retry wait", () =>
+  Effect.gen(function* () {
+    instruction = "Initial context"
+    const fixture = yield* setup
+    const llm = yield* TestLLM.Test
+    yield* llm.push(
+      TestLLM.failAfter(
+        new AIError({
+          reason: new TransportError({ message: "Synthetic retry", transport: "http", operation: "read" }),
+        }),
+      ),
+      TestLLM.text("must not run", "forbidden"),
+    )
+    const running = yield* SessionGenerate.generate({
+      session: fixture.session,
+      prompt: "private synthetic input",
+    }).pipe(
+      Effect.provideService(Instance.Service, fixture.instances),
+      Effect.provideService(LLMClient.Service, llm),
+      Effect.forkChild({ startImmediately: true }),
+    )
+    yield* llm.wait(1)
+    yield* SessionRetirement.make(fixture.db).retire(sessionID)
+    yield* TestClock.adjust("3 seconds")
+    const retryError = yield* Fiber.join(running).pipe(Effect.flip)
+    expect(retryError).toBeInstanceOf(RuntimeDrainingError)
+    expect(retryError).toMatchObject({ reason: "retired", rootID: sessionID })
+    expect(yield* llm.requests()).toHaveLength(1)
+    const entryError = yield* SessionGenerate.generate({ session: fixture.session, prompt: "after retirement" }).pipe(
+      Effect.provideService(Instance.Service, fixture.instances),
+      Effect.provideService(LLMClient.Service, llm),
+      Effect.flip,
+    )
+    expect(entryError).toBeInstanceOf(RuntimeDrainingError)
+    expect(yield* llm.requests()).toHaveLength(1)
   }).pipe(Effect.provide(TestLLM.testLayer())),
 )
 

@@ -25,10 +25,14 @@ import { SessionRecovery } from "@opencode/schema/session-recovery"
 import { ExecutionRecovery } from "./execution/recovery.js"
 import { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
 import { HangDiagnostics } from "../hang-diagnostics.js"
+import { RootRetirementError, RuntimeDrainingError, SessionRetirement } from "./retirement.js"
+import { RetirementCoverage } from "./retirement-coverage.js"
 
 type RecoveryRepair = (sessionID: SessionSchema.ID, guard: Effect.Effect<void>) => Effect.Effect<void>
 
 export interface Interface {
+  /** Commits the permanent barrier before scheduling local cancellation; never joins cleanup. */
+  readonly retire: (rootID: SessionSchema.ID) => Effect.Effect<SessionRetirement.Result, RootRetirementError>
   readonly runtimeStatus: Effect.Effect<RuntimeLifecycle.Status>
   /** Listener owners enable controls only when they consume awaitRuntimeStop. */
   readonly configureRuntime: (restartSupported: boolean) => Effect.Effect<void>
@@ -36,10 +40,10 @@ export interface Interface {
   readonly awaitRuntimeStop: Effect.Effect<void>
   readonly recoveryStatus: (
     scope: SessionRecovery.Scope,
-  ) => Effect.Effect<SessionRecovery.Status, ExecutionRecovery.Error>
+  ) => Effect.Effect<SessionRecovery.Status, ExecutionRecovery.Error | RuntimeDrainingError>
   readonly continueRecovery: (
     input: SessionRecovery.Continue,
-  ) => Effect.Effect<SessionRecovery.Status, ExecutionRecovery.Error>
+  ) => Effect.Effect<SessionRecovery.Status, ExecutionRecovery.Error | RuntimeDrainingError>
   readonly awaitPrepared: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly prepareRecovery: Effect.Effect<ReadonlyArray<SessionSchema.ID>>
   readonly deferRecovery: (reason?: string) => Effect.Effect<void>
@@ -208,11 +212,14 @@ export const layer = Layer.effect(
         return gate ? Deferred.await(gate) : Effect.void
       })
     const admitRuntime = (sessionID: SessionSchema.ID) =>
-      Effect.suspend(() => {
-        const gate = gates.get(sessionID)
-        if (phase !== "running" || !gate) return requireRunning
-        return Effect.raceFirst(Deferred.await(gate), Deferred.await(draining)).pipe(Effect.andThen(requireRunning))
-      })
+      SessionRetirement.assertOpen(db, sessionID).pipe(
+        Effect.andThen(requireRunning),
+        Effect.andThen(
+          Effect.raceFirst(awaitPrepared(sessionID), Deferred.await(draining).pipe(Effect.andThen(requireRunning))),
+        ),
+        Effect.andThen(requireRunning),
+        Effect.andThen(SessionRetirement.assertOpen(db, sessionID)),
+      )
     const releaseChildGates = (
       sessionID: SessionSchema.ID,
       seen = new Set<SessionSchema.ID>(),
@@ -300,11 +307,26 @@ export const layer = Layer.effect(
           linkedStarts.set(sessionID, link.prompt_id)
       }
     })
+    const retiredSettlement = Symbol("Retired execution settlement")
+    const isRetiredRevocation = (permit: SessionExecutionStore.Permit, current: SessionExecutionStore.Record) =>
+      current.owner === permit.owner &&
+      current.id === permit.id &&
+      current.fence === permit.fence + 1 &&
+      current.state === "cancelled" &&
+      !current.desired_active
     const settleOnCommit = (permit: SessionExecutionStore.Permit, state: SessionExecutionStore.Record["state"]) => ({
       commit: () =>
         Effect.gen(function* () {
           if (!(yield* ownership.settle(permit, state))) {
             evidence("execution.settlement.rejected", permit)
+            const current = yield* ownership.read(permit.session_id)
+            if (
+              current &&
+              isRetiredRevocation(permit, current) &&
+              (yield* SessionRetirement.blockingRoot(db, permit.session_id))
+            )
+              // Abort the entire Bus transaction, including its stale terminal event and projections.
+              return yield* Effect.die(retiredSettlement)
             return yield* Effect.die(new Error("Stale execution settlement refused"))
           }
           if (state !== "parked" && state !== "recovery_needed") yield* store.release(permit.session_id)
@@ -315,6 +337,7 @@ export const layer = Layer.effect(
       repair?: RecoveryRepair,
     ): Effect.Effect<void, SessionRunner.RunError> =>
       Effect.gen(function* () {
+        yield* SessionRetirement.assertOpen(db, sessionID)
         const previous = yield* ownership.read(sessionID)
         yield* checkpoint
         if (previous && !pendingStarts.has(sessionID)) pendingStarts.set(sessionID, previous)
@@ -434,14 +457,20 @@ export const layer = Layer.effect(
           promotable,
           interruption: () => coordinator.interruption(sessionID),
           execution: {
-            checkpoint,
+            checkpoint: checkpoint.pipe(Effect.andThen(SessionRetirement.assertOpen(db, sessionID)), Effect.orDie),
             wait: (milliseconds) =>
               Effect.suspend(() => {
                 const retry = retries.get(sessionID)
-                if (!retry || retry.permit !== permit) return wait(milliseconds)
+                if (!retry || retry.permit !== permit)
+                  return wait(milliseconds).pipe(
+                    Effect.andThen(SessionRetirement.assertOpen(db, sessionID)),
+                    Effect.orDie,
+                  )
                 evidence("retry.wait", permit, { at: retry.at, attempt: retry.attempt, phase })
                 return Effect.raceFirst(wait(milliseconds), Deferred.await(retry.wake)).pipe(
                   Effect.andThen(checkpoint),
+                  Effect.andThen(SessionRetirement.assertOpen(db, sessionID)),
+                  Effect.orDie,
                   Effect.ensuring(
                     Effect.sync(() => {
                       if (retries.get(sessionID) === retry) retries.delete(sessionID)
@@ -584,6 +613,16 @@ export const layer = Layer.effect(
               return
             }
             const current = yield* ownership.read(sessionID)
+            // Retirement owns exactly one terminal revocation. A foreign/successor owner
+            // still goes through the ordinary lost-fence failure path below.
+            if (
+              (yield* SessionRetirement.blockingRoot(db, sessionID)) &&
+              (!current || isRetiredRevocation(permit, current))
+            ) {
+              yield* queue.end(sessionID, true)
+              evidence("execution.settled", permit, { state: "cancelled", cause: "retired" })
+              return
+            }
             if (current?.owner !== permit.owner || current.fence !== permit.fence || current.id !== permit.id) {
               evidence("execution.settlement.rejected", permit)
               return yield* Effect.die(new Error("Execution settlement fence lost"))
@@ -638,6 +677,17 @@ export const layer = Layer.effect(
               Effect.ignoreCause({ log: "Error", message: "Subagent report delivery failed" }),
             )
           }).pipe(
+            Effect.catchDefect((defect) => {
+              if (defect !== retiredSettlement) return Effect.die(defect)
+              return queue.end(sessionID, true).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    const permit = permits.get(sessionID)
+                    if (permit) evidence("execution.settled", permit, { state: "cancelled", cause: "retired" })
+                  }),
+                ),
+              )
+            }),
             Effect.ensuring(
               Effect.gen(function* () {
                 permits.delete(sessionID)
@@ -783,6 +833,44 @@ export const layer = Layer.effect(
       }
     })
     return Service.of({
+      retire: (rootID) =>
+        Effect.uninterruptible(
+          Effect.gen(function* () {
+            const result = yield* SessionRetirement.make(db).retire(rootID)
+            for (const sessionID of result.sessionIDs) {
+              retries.delete(sessionID)
+              pendingStarts.delete(sessionID)
+              userIntents.delete(sessionID)
+              yield* openGate(sessionID)
+              yield* coordinator.interrupt(sessionID, "user")
+              // Each existing owner cancels independently; a slow finalizer must not
+              // hold SQL, the HTTP response, or cancellation of another member.
+              for (const cleanup of [
+                queue.stop(sessionID),
+                jobs.cancelSession(sessionID).pipe(Effect.asVoid),
+                children.cancel(sessionID),
+              ])
+                forkRuntime(
+                  cleanup.pipe(
+                    Effect.catchCause((cause) =>
+                      Effect.logError("Retired Session local cleanup failed", cause).pipe(
+                        Effect.annotateLogs({ sessionID }),
+                      ),
+                    ),
+                  ),
+                )
+            }
+            const active = yield* coordinator.active
+            return {
+              ...result,
+              commandStatus: result.sessionIDs.some((id) => active.has(id))
+                ? "draining"
+                : (yield* RetirementCoverage.confirmedEmpty(db, rootID))
+                  ? "drained"
+                  : "unknown",
+            }
+          }),
+        ),
       runtimeStatus,
       configureRuntime: (supported) =>
         Effect.sync(() => {
@@ -862,6 +950,7 @@ export const layer = Layer.effect(
         Effect.uninterruptible(
           lifecycleLock.withPermit(
             Effect.gen(function* () {
+              yield* SessionRetirement.assertOpen(db, input.scope.sessionID)
               yield* requireRunning.pipe(
                 Effect.mapError(
                   () => new ExecutionRecovery.Error({ code: "conflict", message: "Runtime is draining" }),
@@ -1113,6 +1202,7 @@ export const node = makeGlobalNode({
 /** Low-level compatibility layer for callers that only need durable Session recording. */
 export const noop = () =>
   Service.of({
+    retire: (rootID) => Effect.fail(new RootRetirementError({ reason: "unavailable", rootID })),
     runtimeStatus: Effect.succeed({
       phase: "unavailable",
       available: false,

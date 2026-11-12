@@ -7,6 +7,8 @@ import { Effect } from "effect"
 import { Command } from "../command.js"
 import { Instance } from "../instance/service.js"
 import { Plugin } from "../plugin/service.js"
+import { Database } from "../database/database.js"
+import { SessionRetirement } from "./retirement.js"
 
 export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
   session: Session.Info
@@ -18,9 +20,12 @@ export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
   delivery?: SessionInbox.Delivery
 }) {
   const instances = yield* Instance.Service
+  const database = yield* Database.Service
+  yield* SessionRetirement.assertOpen(database.db, input.session.id)
   yield* Effect.gen(function* () {
     yield* Plugin.awaitActivation
     const commands = yield* Command.Service
+    yield* SessionRetirement.assertOpen(database.db, input.session.id)
     yield* commands.execute({
       name: input.command,
       invocation: {
@@ -34,5 +39,6 @@ export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
         delivery: input.delivery ?? "steer",
       },
     })
+    yield* SessionRetirement.assertOpen(database.db, input.session.id)
   }).pipe(instances.provide(input.session))
 })
