@@ -18,50 +18,62 @@ import { databaseHistory, previousDatabaseHistory, previousV2Migrations } from "
 import { failedCleanupProbe, identifierProbe, resultNamesProbe, snapshotProbe } from "./fixture/database-probe"
 import { it } from "./lib/effect"
 
-it.live("upgrades the native automation lineage with pending retirement migrations", () =>
-  Effect.gen(function* () {
-    const directory = yield* tmpdirScoped()
-    const filename = path.join(directory.path, "native.sqlite")
-    const retirement = new Set([
-      "20261112030338_session_retirement",
-      "20261112030400_retirement_guards",
-      "20261112040341_retirement_coverage",
-      "20261112040400_retirement_coverage_guards",
-    ])
-    yield* Effect.gen(function* () {
-      const db = yield* EffectDrizzleSqlite.makeWithDefaults()
-      yield* DatabaseMigration.applyOnly(db, migrations.filter((migration) => !retirement.has(migration.id)))
-    }).pipe(
-      Effect.provide(SqliteClient.layer({ filename, disableWAL: true })),
-      Effect.provideService(Global.Service, Global.make({ data: directory.path })),
-      Effect.scoped,
-    )
-    const before = yield* Effect.promise(() => Bun.file(filename).bytes())
-    yield* DatabaseCompatibility.preflight(
-      filename,
-      sqliteLayer({ filename, readonly: true, create: false, disableWAL: true }),
-    )
-    expect(Buffer.from(yield* Effect.promise(() => Bun.file(filename).bytes())).equals(before)).toBe(true)
-    yield* Effect.gen(function* () {
-      const database = yield* Service
-      expect(yield* database.db.all("SELECT id FROM migration WHERE id LIKE '20261112%' ORDER BY id")).toEqual(
-        [...retirement].sort().map((id) => ({ id })),
+for (const withRetirement of [false, true])
+  it.live(`upgrades native automation with retirement installed: ${withRetirement}`, () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const filename = path.join(directory.path, "native.sqlite")
+      const retirement = new Set([
+        "20261112030338_session_retirement",
+        "20261112030400_retirement_guards",
+        "20261112040341_retirement_coverage",
+        "20261112040400_retirement_coverage_guards",
+      ])
+      const managed = new Set(["20261112101954_managed_commands", "20261112120000_managed_command_guards"])
+      yield* Effect.gen(function* () {
+        const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+        yield* DatabaseMigration.applyOnly(
+          db,
+          migrations.filter(
+            (migration) => !managed.has(migration.id) && (withRetirement || !retirement.has(migration.id)),
+          ),
+        )
+      }).pipe(
+        Effect.provide(SqliteClient.layer({ filename, disableWAL: true })),
+        Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+        Effect.scoped,
       )
-      expect(yield* database.db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'automation'")).toEqual(
-        [{ name: "automation" }],
+      const before = yield* Effect.promise(() => Bun.file(filename).bytes())
+      yield* DatabaseCompatibility.preflight(
+        filename,
+        sqliteLayer({ filename, readonly: true, create: false, disableWAL: true }),
       )
-      expect(
-        yield* database.db.all(
-          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'retirement_coverage_session_insert'",
-        ),
-      ).toEqual([{ name: "retirement_coverage_session_insert" }])
-    }).pipe(
-      Effect.provide(layer({ path: filename })),
-      Effect.provideService(Global.Service, Global.make({ data: directory.path })),
-      Effect.scoped,
-    )
-  }),
-)
+      expect(Buffer.from(yield* Effect.promise(() => Bun.file(filename).bytes())).equals(before)).toBe(true)
+      yield* Effect.gen(function* () {
+        const database = yield* Service
+        expect(yield* database.db.all("SELECT id FROM migration WHERE id LIKE '20261112%' ORDER BY id")).toEqual(
+          [...retirement, ...managed].sort().map((id) => ({ id })),
+        )
+        expect(
+          yield* database.db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'automation'"),
+        ).toEqual([{ name: "automation" }])
+        expect(
+          yield* database.db.all(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'retirement_coverage_session_insert'",
+          ),
+        ).toEqual([{ name: "retirement_coverage_session_insert" }])
+        expect(
+          yield* database.db.all(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'managed_command_identity'",
+          ),
+        ).toEqual([{ name: "managed_command_identity" }])
+      }).pipe(
+        Effect.provide(layer({ path: filename })),
+        Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+        Effect.scoped,
+      )
+    }),
+  )
 
 it.live("admits the complete retained native V2 journal before the split without changing the source", () =>
   Effect.gen(function* () {
@@ -606,6 +618,18 @@ const incompatibleStages = [
     change:
       "CREATE TABLE session_retirement_coverage (root_id TEXT PRIMARY KEY, eligible INTEGER NOT NULL, reason TEXT)",
     reason: ["session_retirement_coverage", "20261112040341_retirement_coverage"],
+  },
+  {
+    name: "missing completed managed command evidence",
+    through: "20261112101954_managed_commands",
+    change: "DROP TABLE managed_command",
+    reason: ["managed_command", "20261112101954_managed_commands"],
+  },
+  {
+    name: "managed generation ahead of journal",
+    through: "20261112040400_retirement_coverage_guards",
+    change: "CREATE TABLE managed_command_generation (session_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)",
+    reason: ["managed_command_generation", "20261112101954_managed_commands"],
   },
   {
     name: "schema ahead of its migration journal",

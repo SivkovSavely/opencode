@@ -25,6 +25,10 @@ import { ShellResult } from "../../shell/result.js"
 import { toolFailure } from "../runtime.js"
 import { SessionRetirement } from "../../session/retirement.js"
 import { ManagedProfile } from "../../managed-profile.js"
+import { ManagedCommand } from "../../managed-command.js"
+import { Location } from "../../location.js"
+import { realpath } from "node:fs/promises"
+import path from "node:path"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -80,6 +84,22 @@ const CodeModeInput = Schema.Struct({
 })
 
 const StructuredOutput = Schema.Struct({
+  managed: Schema.optionalKey(
+    Schema.Struct({
+      commandID: Schema.String,
+      reason: Schema.String,
+      termination: Schema.Union([
+        Schema.Struct({ kind: Schema.Literal("unreported") }),
+        Schema.Struct({ kind: Schema.Literal("exit"), exitCode: Schema.Number }),
+        Schema.Struct({ kind: Schema.Literal("signal"), signal: Schema.Number, coreDumped: Schema.Boolean }),
+        Schema.Struct({ kind: Schema.Literal("exec-error"), exitCode: Schema.Literal(127), errno: Schema.Number }),
+      ]),
+      shellStatus: Schema.NullOr(Schema.Number),
+      supervisorSignal: Schema.NullOr(Schema.String),
+      cleanup: Schema.Literals(["confirmed", "failed"]),
+      cleanupError: Schema.optionalKey(Schema.String),
+    }),
+  ),
   shellID: Schema.optionalKey(Schema.String).annotate({
     description:
       "Present only while the command is still running in the background. You will be notified when it exits. A result without shellID is final.",
@@ -107,6 +127,7 @@ const StructuredOutput = Schema.Struct({
 })
 
 type Output = ReturnType<typeof ShellResult.output> & {
+  managed?: NonNullable<typeof StructuredOutput.Type.managed>
   status: "completed" | "running"
   wallTimeSeconds: number
   outputPath?: string
@@ -116,7 +137,10 @@ type Output = ReturnType<typeof ShellResult.output> & {
 
 const resultMessages = (output: Output, timeout?: number) => {
   const notice = output.status === "running" ? BACKGROUND_INSTRUCTION : ShellResult.notice(output, timeout)
-  return [...(output.output ? [output.output] : []), ...(notice ? [notice] : [])]
+  const managed = output.managed
+    ? `Managed command ${output.managed.commandID}: ${output.managed.reason}; termination=${JSON.stringify(output.managed.termination)}; cleanup=${output.managed.cleanup}${output.managed.cleanupError ? ` (${output.managed.cleanupError})` : ""}.`
+    : undefined
+  return [...(output.output ? [output.output] : []), ...(notice ? [notice] : []), ...(managed ? [managed] : [])]
 }
 
 const toolResult = (output: Output, timeout?: number) => {
@@ -131,6 +155,7 @@ const toolResult = (output: Output, timeout?: number) => {
     })),
     metadata: {
       status: output.status,
+      ...(output.managed ? { managed: output.managed } : {}),
       ...ShellResult.metadata(output),
       ...(output.shellID !== undefined ? { shellID: output.shellID } : {}),
       ...(output.pid !== undefined ? { pid: output.pid } : {}),
@@ -308,6 +333,8 @@ export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
     const profile = yield* ManagedProfile.Policy
+    const commands = yield* ManagedCommand.Service
+    const location = yield* Location.Service
     const retirement = yield* SessionRetirement.Service
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
@@ -441,7 +468,6 @@ export const Plugin = {
             return Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
                 yield* retirement.assertOpen(context.sessionID)
-                yield* profile.shell
                 // Listens for the user's stop for the whole call, starting before the command does, so a stop always
                 // reaches this tool through `cancel` instead of interrupting it, even while the command starts.
                 const stopped = yield* Deferred.make<void>()
@@ -463,6 +489,72 @@ export const Plugin = {
                 // be told about.
                 const timeoutBackgrounds = !background && context.automation === undefined
                 return yield* Effect.gen(function* () {
+                  if (profile.enabled) {
+                    const permit = yield* ManagedCommand.Current
+                    if (!permit || permit.session_id !== context.sessionID)
+                      return yield* Effect.fail(
+                        new Error("Managed shell requires the original tracked execution capability"),
+                      )
+                    if (background)
+                      return yield* Effect.fail(new Error("Managed shell background execution is not supported"))
+                    if (!profile.workspace || !path.isAbsolute(profile.workspace))
+                      return yield* Effect.fail(
+                        new Error("Managed shell requires startup OPENCODE_MANAGED_WORKSPACE delegation"),
+                      )
+                    const delegated = profile.workspace
+                    const workspace = yield* Effect.tryPromise(() => realpath(delegated))
+                    if (
+                      workspace !== profile.workspace ||
+                      (yield* Effect.tryPromise(() => realpath(location.directory))) !== workspace
+                    )
+                      return yield* Effect.fail(
+                        new Error("Managed workspace must be canonical and match the owning Location"),
+                      )
+                    const cwd = yield* Effect.tryPromise(() => realpath(path.resolve(workspace, input.workdir ?? ".")))
+                    if (cwd !== workspace && !cwd.startsWith(`${workspace}${path.sep}`))
+                      return yield* Effect.fail(new Error("Managed workdir must stay inside the delegated workspace"))
+                    const target = yield* restore(
+                      Effect.raceFirst(access.resolve({ path: cwd, kind: "directory" }), stoppedBeforeStart),
+                    )
+                    if (!target.environment.local)
+                      return yield* Effect.fail(new Error("Managed workspace must use the local environment"))
+                    const invocation = { command: input.command, cwd, timeout, shell: "/usr/bin/bash", env: {} }
+                    yield* restore(Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart))
+                    const started = yield* Clock.currentTimeMillis
+                    const completed = yield* restore(
+                      Effect.raceFirst(
+                        commands.run(permit, {
+                          workspace,
+                          cwd: invocation.cwd,
+                          rustToolchain: profile.rustToolchain,
+                          argv: ["/usr/bin/bash", "-c", invocation.command],
+                          timeoutMs: invocation.timeout,
+                        }),
+                        Deferred.await(stopped).pipe(
+                          Effect.andThen(Effect.fail(new ToolFailure({ message: "Command interrupted by the user." }))),
+                        ),
+                      ),
+                    )
+                    const result = completed.result
+                    return {
+                      output: Buffer.concat([result.stdout, result.stderr]).toString("utf8"),
+                      ...(result.exitCode !== null ? { exit: result.exitCode } : {}),
+                      truncated: result.truncated,
+                      timeout: result.reason === "timeout",
+                      status: "completed" as const,
+                      wallTimeSeconds: ((yield* Clock.currentTimeMillis) - started) / 1000,
+                      managed: {
+                        commandID: completed.commandID,
+                        reason: result.reason,
+                        termination: result.termination,
+                        shellStatus: result.shellStatus,
+                        supervisorSignal: result.supervisorSignal,
+                        cleanup: result.cleanup,
+                        ...(result.cleanupError ? { cleanupError: result.cleanupError.slice(0, 2048) } : {}),
+                      },
+                    }
+                  }
+                  yield* profile.shell
                   const workingDirectory = yield* currentWorkingDirectory
                   // The same default `Shell.create` gives the hooks, so `prepare` can tell whether one moved it.
                   const cwd = input.workdir ?? workingDirectory.absolute
@@ -508,7 +600,9 @@ export const Plugin = {
                         if (timeoutBackgrounds) invocation.timeout = 0
                       }),
                     undefined,
-                    retirement.assertOpen(context.sessionID).pipe(Effect.andThen(retirement.untracked(context.sessionID))),
+                    retirement
+                      .assertOpen(context.sessionID)
+                      .pipe(Effect.andThen(retirement.untracked(context.sessionID))),
                   )
                   // A completed publication hands the command to its job even if a stop arrived during spawn.
                   // Only the wait for a still-pending publication is interruptible.
@@ -517,7 +611,9 @@ export const Plugin = {
                     Effect.forkChild({ startImmediately: true }),
                   )
                   yield* (publishing.pollUnsafe() ?? restore(Fiber.join(publishing))).pipe(
-                    Effect.onError(() => Fiber.interrupt(publishing).pipe(Effect.andThen(shell.remove(info.id)), Effect.ignore)),
+                    Effect.onError(() =>
+                      Fiber.interrupt(publishing).pipe(Effect.andThen(shell.remove(info.id)), Effect.ignore),
+                    ),
                   )
 
                   if (context.automation) {

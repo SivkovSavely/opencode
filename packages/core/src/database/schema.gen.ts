@@ -5,6 +5,27 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
   up(tx) {
     return Effect.gen(function* () {
       yield* tx.run(`
+        CREATE TABLE \`managed_command_generation\` (
+          \`session_id\` text PRIMARY KEY,
+          \`generation\` integer DEFAULT 0 NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`managed_command\` (
+          \`id\` text PRIMARY KEY,
+          \`session_id\` text NOT NULL,
+          \`root_id\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`owner\` text NOT NULL,
+          \`lineage\` text NOT NULL,
+          \`fence\` integer NOT NULL,
+          \`generation\` integer NOT NULL,
+          \`ancestry\` text NOT NULL,
+          \`state\` text NOT NULL,
+          \`evidence\` text
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`session_queue_control\` (
           \`session_id\` text PRIMARY KEY,
           \`revision\` integer DEFAULT 0 NOT NULL,
@@ -529,6 +550,7 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
           CONSTRAINT \`fk_worktree_project_id_project_id_fk\` FOREIGN KEY (\`project_id\`) REFERENCES \`project\`(\`id\`) ON DELETE CASCADE
         );
       `)
+      yield* tx.run(`CREATE INDEX \`managed_command_root_idx\` ON \`managed_command\` (\`root_id\`,\`state\`);`)
       yield* tx.run(
         `CREATE INDEX \`session_queue_entry_group_idx\` ON \`session_queue_entry\` (\`session_id\`,\`delivery\`,\`state\`,\`position\`);`,
       )

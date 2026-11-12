@@ -13,7 +13,12 @@ export class Error extends Schema.TaggedError<Error>()("ManagedProfile.Error", {
 export const unsafePlugin = (name: string) => /(?:^|[/\\])opencode-pty(?:@[^/]*)?$/.test(name)
 
 /** Capture once at startup. This is privileged-code policy, not a sandbox or hot unload. */
-export function capture(profile: string | undefined, allowlist: string | undefined) {
+export function capture(
+  profile: string | undefined,
+  allowlist: string | undefined,
+  workspace?: string,
+  rustToolchain?: string,
+) {
   const enabled = profile === "1"
   const allowed: readonly string[] = Option.getOrElse(
     Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)))(allowlist),
@@ -22,6 +27,8 @@ export function capture(profile: string | undefined, allowlist: string | undefin
   return Object.freeze({
     enabled,
     coverageEligible: enabled && allowed.length === 0,
+    workspace,
+    rustToolchain,
     plugin: (target: string) =>
       Effect.gen(function* () {
         if (!enabled) return
@@ -48,7 +55,12 @@ export function capture(profile: string | undefined, allowlist: string | undefin
   })
 }
 
-export const startup = capture(process.env.OPENCODE_MANAGED_PROFILE, process.env.OPENCODE_MANAGED_PLUGIN_ALLOWLIST)
+export const startup = capture(
+  process.env.OPENCODE_MANAGED_PROFILE,
+  process.env.OPENCODE_MANAGED_PLUGIN_ALLOWLIST,
+  process.env.OPENCODE_MANAGED_WORKSPACE,
+  process.env.OPENCODE_MANAGED_RUST_TOOLCHAIN,
+)
 
 export const Policy = Context.Reference<typeof startup>("@opencode/ManagedProfile", {
   defaultValue: () => startup,

@@ -11,6 +11,7 @@ import schema from "./schema.gen.js"
 import { Global } from "@opencode/util/global"
 import { RetirementGuards } from "./retirement-guards.js"
 import { RetirementCoverageGuards } from "./retirement-coverage-guards.js"
+import { ManagedCommandGuards } from "./managed-command-guards.js"
 
 type Database = EffectDrizzleSqlite.EffectSQLiteDatabase & { readonly $client?: SqlClient.SqlClient }
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
@@ -41,6 +42,7 @@ export function apply(db: Database, options = { legacyCredentials: true }) {
         if (options.legacyCredentials) yield* legacyCredentials.up(tx)
         yield* RetirementGuards.install(tx)
         yield* RetirementCoverageGuards.install(tx)
+        yield* ManagedCommandGuards.install(tx)
         yield* tx.run(
           sql`CREATE TABLE ${sql.identifier("migration")} (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)`,
         )

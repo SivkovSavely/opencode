@@ -33,6 +33,7 @@ export type Position =
 
 /** Captured once by the process-global owner, never reconstructed from a Session ID. */
 export interface Execution {
+  readonly managed?: SessionExecutionStore.Permit
   readonly checkpoint?: Effect.Effect<void>
   readonly wait?: (milliseconds: number) => Effect.Effect<void>
   readonly retain: (

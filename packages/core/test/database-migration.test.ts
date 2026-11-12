@@ -222,6 +222,34 @@ describe("DatabaseMigration", () => {
     )
   })
 
+  test("managed command incremental migrations match fresh bootstrap", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.apply(db)
+        const objects = () => db.all(sql`SELECT name, sql FROM sqlite_master WHERE name LIKE 'managed_%' ORDER BY name`)
+        const expected = yield* objects()
+        expect(expected.length).toBeGreaterThan(2)
+        // Reconstruct the preceding schema: only these two migrations add managed objects.
+        const triggers = yield* db.all<{ name: string }>(
+          sql`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'managed_%'`,
+        )
+        for (const trigger of triggers) yield* db.run(sql.raw(`DROP TRIGGER "${trigger.name}"`))
+        yield* db.run(sql`DROP TABLE managed_command`)
+        yield* db.run(sql`DROP TABLE managed_command_generation`)
+        yield* db.run(
+          sql`DELETE FROM migration WHERE id IN ('20261112101954_managed_commands', '20261112120000_managed_command_guards')`,
+        )
+        expect(yield* objects()).toEqual([])
+        expect(yield* db.get(sql`SELECT count(*) AS count FROM migration`)).toEqual({ count: migrations.length - 2 })
+        yield* DatabaseMigration.apply(db)
+        yield* DatabaseMigration.apply(db)
+        expect(yield* objects()).toEqual(expected)
+        expect(yield* db.get(sql`SELECT count(*) AS count FROM migration`)).toEqual({ count: migrations.length })
+      }),
+    )
+  })
+
   test("drops the unused session_pending table and its indexes", async () => {
     await run(
       Effect.gen(function* () {
