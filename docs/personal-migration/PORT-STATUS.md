@@ -1,3 +1,19 @@
+## Current F032 parent integration - 2026-11-13
+
+The bounded [SQLite permit matrix](sqlite-permit-contention.md) characterizes the
+native Bun and Node clients, including simultaneous waiters, with diagnostics on
+and off. No production source changed. Fresh parent eight-file selections passed
+243 tests/1,932 assertions enabled and 237 tests/1,880 assertions disabled, with
+six opt-in skips and zero failures. Official Core types and canonical root check
+pass: 35/35 tasks, 29 cached, main lint 2,211 warnings/zero errors, catalog191.
+
+B02 and F022 reviews remain CLOSED; no fresh independent rereview is claimed.
+Rollback-failure poison recovery, synchronous native hangs, other platforms and
+incident causality remain unproven. Fixture/readback failures and all broader
+non-greens remain recorded. Actual cached inspection and local commit proof are
+parent-owned; this is not a production-repair or cutover certificate.
+All prior accepted ledger entries and their limitations follow unchanged.
+
 ## Current F031 parent integration - 2026-11-13
 
 F031 is implemented and parent-validated as a documented native synthetic baseline.
