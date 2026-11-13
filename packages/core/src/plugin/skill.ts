@@ -11,6 +11,7 @@ import { Config } from "../config.js"
 import { Environment } from "../environment/index.js"
 import { Flag } from "../flag.js"
 import { Global } from "@opencode/util/global"
+import { ManagedProfile } from "../managed-profile.js"
 import os from "os"
 import opencodeContent from "./skill/opencode.md" with { type: "text" }
 import reportContent from "./skill/report.md" with { type: "text" }
@@ -28,6 +29,7 @@ const REPORT_DESCRIPTION =
 export const Plugin = define({
   id: "opencode.skill",
   effect: Effect.fn(function* (ctx) {
+    if ((yield* ManagedProfile.Policy).enabled) return
     const reportContent = yield* reportContentWithDiagnostics(ctx.app)
     const environment = yield* Environment.Service
     // The API section and its files describe `opencode://` fetch, which only a local environment has.

@@ -24,6 +24,11 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`managed_read_only\` (
+          \`session_id\` text PRIMARY KEY
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`managed_command_generation\` (
           \`session_id\` text PRIMARY KEY,
           \`generation\` integer DEFAULT 0 NOT NULL

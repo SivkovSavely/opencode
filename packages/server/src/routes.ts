@@ -79,6 +79,8 @@ import { ServerInfo } from "./server-info"
 import { REDACTED_URL_PARAMS } from "./request-tracing"
 import type { EmbeddedRoutesOptions, ServerOptions } from "./options"
 import { WorkspaceTargets } from "./workspace"
+import { ManagedWorkspaceHttp } from "./managed-workspace"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
 
 const applicationServiceNodes = [
   App.node,
@@ -148,8 +150,16 @@ export function createRoutes(
   serviceURLs: () => ReadonlyArray<string> = () => [],
   overrides: LayerNode.Replacements = [],
 ) {
-  const password = Option.fromNullishOr(options.password || undefined)
-  return makeRoutes(password, options, serviceURLs, overrides, options.experimental?.workspaceTargets)
+  return Layer.unwrap(
+    Effect.gen(function* () {
+      if ((yield* ManagedWorkspace.Policy) && !options.password)
+        return yield* Effect.die(
+          new Error("Dedicated network routes require a password; trusted in-process hosts use createEmbeddedRoutes"),
+        )
+      const password = Option.fromNullishOr(options.password || undefined)
+      return makeRoutes(password, options, serviceURLs, overrides, options.experimental?.workspaceTargets)
+    }),
+  )
 }
 
 type InstanceNode = LayerNode.Provider<Instance.Service, never, typeof Node.tags.values.global>

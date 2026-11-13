@@ -5,6 +5,7 @@ import path from "path"
 import { Effect } from "effect"
 import { type ParseError, parse } from "jsonc-parser"
 import { FSUtil } from "@opencode/util/fs-util"
+import { ManagedProfile } from "../managed-profile.js"
 
 type ParseSource =
   | {
@@ -43,6 +44,8 @@ export function substituteEnv(text: string, env?: Record<string, string | undefi
 /** Apply {env:VAR} and {file:path} substitutions to config text. */
 export const substitute = Effect.fn("ConfigVariable.substitute")(function* (input: SubstituteInput) {
   if (!input.text.includes("{file:")) return substituteEnv(input.text, input.env)
+  if ((yield* ManagedProfile.Policy).enabled && /\{file:[^}]+\}/.test(input.text))
+    return yield* new ManagedProfile.Error({ message: "Managed config refuses file substitutions" })
   // Escape only when raw values break the JSON (e.g. Windows paths), so configs that parse today keep their meaning.
   const raw = yield* substituteFiles(input, replaceEnv(input.text, input.env, false))
   const errors: ParseError[] = []

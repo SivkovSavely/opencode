@@ -15,6 +15,7 @@ import { Skill } from "../../skill.js"
 import { SkillDiscovery } from "../../skill/discovery.js"
 import { SkillFile } from "./skill-file.js"
 import { SkillScan } from "./skill-scan.js"
+import { ManagedProfile } from "../../managed-profile.js"
 
 type Source = Skill.DirectorySource | Skill.UrlSource
 
@@ -71,6 +72,7 @@ const sourceWatches = Effect.fnUntraced(function* () {
 export const Plugin = define({
   id: "opencode.config.skill",
   effect: Effect.fn(function* (ctx) {
+    if ((yield* ManagedProfile.Policy).enabled) return
     const config = yield* Config.Service
     const discovery = yield* SkillDiscovery.Service
     const fs = yield* FSUtil.Service

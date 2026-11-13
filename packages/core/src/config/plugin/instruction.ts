@@ -1,4 +1,5 @@
 export * as ConfigInstructionPlugin from "./instruction.js"
+import { ManagedProfile } from "../../managed-profile.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
 import { FSUtil } from "@opencode/util/fs-util"
@@ -24,6 +25,7 @@ type Loaded =
 export const Plugin = define({
   id: "opencode.config.instruction",
   effect: Effect.fn(function* (ctx) {
+    if ((yield* ManagedProfile.Policy).enabled) return
     const discovery = yield* InstructionDiscovery.Service
     // Activate even when both discovery scopes are disabled: configured `instructions`
     // entries are explicit requests, not discovery.

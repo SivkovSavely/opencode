@@ -3,6 +3,7 @@ export * as Permission from "./permission.js"
 import { Database } from "./database/database.js"
 import { ManagedTask } from "./session/managed-task.js"
 import { ManagedProfile } from "./managed-profile.js"
+import { ManagedAccess } from "./managed-access.js"
 import { and, eq } from "drizzle-orm"
 import { SessionChildTable } from "./session/execution/sql.js"
 import { Wildcard } from "./util/wildcard.js"
@@ -248,6 +249,7 @@ const layer = Layer.effect(
     const hooks = yield* PluginHooks.Service
     const options = yield* evaluateOptions
     const db = (yield* Database.Service).db
+    const readonlyNames = yield* ManagedAccess.Policy
     const pending = new Map<ID, Pending>()
     const parents = new Map<string, Tool.CallID>()
     let closed = false
@@ -304,10 +306,12 @@ const layer = Layer.effect(
       const member = yield* ManagedTask.read(db, input.sessionID)
       const profile = yield* ManagedProfile.Policy
       const ceiling = yield* Effect.gen(function* () {
-        if (!member && !profile.enabled) return undefined
+        if (!member && !profile.enabled && !(yield* ManagedAccess.recorded(db, input.sessionID))) return undefined
         const authorities = [...(member?.policy ?? [])]
         let current = yield* sessions.get(input.sessionID)
+        const selected = input.agent ?? current?.agent
         while (current) {
+          if (yield* ManagedAccess.recorded(db, current.id)) authorities.push(ManagedAccess.ceiling)
           const agent = yield* agents.resolve(
             current.id === input.sessionID ? (input.agent ?? current.agent) : current.agent,
           )
@@ -326,6 +330,14 @@ const layer = Layer.effect(
           current = current.parentID ? yield* sessions.get(current.parentID) : undefined
         }
         if (!current) return { denied: true, asks: [] as string[] }
+        if (
+          yield* ManagedAccess.classify(db, input.sessionID, {
+            agent: selected,
+            parentID: member?.parent_id,
+            policies: authorities,
+          }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames))
+        )
+          authorities.push(ManagedAccess.ceiling)
         const effects = authorities.flatMap((authority) =>
           input.resources.flatMap((resource) =>
             authority.some(

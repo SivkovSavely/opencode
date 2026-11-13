@@ -35,6 +35,9 @@ import { Location } from "../../location.js"
 import { realpath } from "node:fs/promises"
 import path from "node:path"
 import { ManagedTool } from "../managed.js"
+import { Database } from "../../database/database.js"
+import { ManagedAccess } from "../../managed-access.js"
+import { ManagedGit } from "../../managed-git.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -366,6 +369,9 @@ export const Plugin = {
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
     const startup = yield* ManagedProfile.Policy
     const commands = yield* ManagedCommand.Service
+    const database = yield* Database.Service
+    const git = yield* ManagedGit.Policy
+    const readonlyNames = yield* ManagedAccess.Policy
     const location = yield* Location.Service
     const retirement = yield* SessionRetirement.Service
     const sessions = yield* Session.Service

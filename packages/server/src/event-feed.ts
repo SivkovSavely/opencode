@@ -1,6 +1,7 @@
 export * as EventFeed from "./event-feed"
 
 import { Bus } from "@opencode/core/bus"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
 import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { Event } from "@opencode/schema/event"
 import { isOpenCodeEvent, type OpenCodeEvent } from "@opencode/protocol/groups/event"
@@ -59,6 +60,7 @@ export const make = Effect.fn("EventFeed.make")(function* (
     readonly extensions?: ReadonlyArray<Extension>
   },
 ) {
+  const binding = yield* ManagedWorkspace.Policy
   const capacity = options?.capacity ?? SubscriberCapacity
   const render = options?.encode ?? frame
   const diagnostics = HangDiagnostics.diagnostics
@@ -104,6 +106,7 @@ export const make = Effect.fn("EventFeed.make")(function* (
   }
 
   const publish = Effect.fnUntraced(function* (event: Event.Payload) {
+    if (binding && (event.location?.directory !== binding.directory || event.location.workspaceID !== undefined)) return
     if (!isOpenCodeEvent(event)) return
     let encoded: Frame | undefined
     for (const [subscriber, { types }] of subscribers) {

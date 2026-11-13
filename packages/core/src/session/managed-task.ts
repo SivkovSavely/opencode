@@ -8,6 +8,7 @@ import type { Permission } from "@opencode/schema/permission"
 import type { Database } from "../database/database.js"
 import { ManagedCommand } from "../managed-command.js"
 import { ManagedProfile } from "../managed-profile.js"
+import { ManagedAccess } from "../managed-access.js"
 import { ManagedTaskClaimTable, ManagedTaskTable } from "./managed-task.sql.js"
 import { SessionChildTable, SessionExecutionTable, SessionExecutionToolTable } from "./execution/sql.js"
 import { ManagedTaskGuards } from "../database/managed-task-guards.js"
@@ -92,6 +93,9 @@ export const reserve = Effect.fn("ManagedTask.reserve")(function* (
     .pipe(Effect.orDie)
   if (!pending || pending.execution_id !== input.permit.id || pending.fence !== input.permit.fence)
     return yield* Effect.fail(new Error("Managed Task requires current provider-attempt evidence"))
+  const readOnly = yield* ManagedAccess.evaluate(db, input.sessionID, {
+    agent: input.agent, parentID: parent.id, policies: [...(member?.policy ?? []), ...input.policy],
+  })
   const row: Member = {
     session_id: input.sessionID,
     root_id: member?.root_id ?? parent.id,
@@ -101,7 +105,7 @@ export const reserve = Effect.fn("ManagedTask.reserve")(function* (
     workspace_id: parent.location.workspaceID ?? null,
     depth: (member?.depth ?? 0) + 1,
     agent: input.agent,
-    policy: [...(member?.policy ?? []), ...input.policy],
+    policy: [...(member?.policy ?? []), ...input.policy, ...(readOnly ? [ManagedAccess.ceiling] : [])],
     execution_id: input.permit.id,
     execution_owner: input.permit.owner,
     execution_lineage: input.permit.lineage,
@@ -114,6 +118,7 @@ export const reserve = Effect.fn("ManagedTask.reserve")(function* (
   }
   // The insertion trigger rechecks the original fence, placement, ancestry and current attempt atomically.
   yield* db.insert(ManagedTaskTable).values(row)
+  yield* ManagedAccess.classify(db, input.sessionID, { agent: input.agent, parentID: parent.id, policies: row.policy })
   const credential = Object.freeze({})
   credentials.set(credential, row)
   return credential
@@ -188,6 +193,8 @@ export const claim = Effect.fn("ManagedTask.claim")(function* (
     .pipe(Effect.orDie)
   if (!pending || pending.execution_id !== input.permit.id || pending.fence !== input.permit.fence)
     return yield* Effect.fail(new Error("Managed Task current attempt changed"))
+  yield* ManagedAccess.classify(db, input.sessionID, { agent: input.agent, parentID: parent.id,
+    policies: [...member.policy, ...input.policy] })
   const current = yield* db
     .select()
     .from(SessionChildTable)

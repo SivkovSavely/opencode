@@ -45,6 +45,7 @@ import { SubagentJob } from "../subagent-job.js"
 import { SessionChild } from "../child.js"
 import { SessionInbox } from "../inbox.js"
 import { ManagedTask } from "../managed-task.js"
+import { ManagedWorkspace } from "../../managed-workspace.js"
 
 export interface Options {
   /**
@@ -102,6 +103,19 @@ export const layer = (options?: Options) =>
     Service,
     Effect.gen(function* () {
       const store = yield* SessionStore.Service
+      const binding = yield* ManagedWorkspace.Policy
+      const bound = (id: Session.ID) =>
+        store
+          .get(id)
+          .pipe(
+            Effect.map(
+              (session) =>
+                !binding ||
+                (!!session &&
+                  session.location.directory === binding.directory &&
+                  session.location.workspaceID === undefined),
+            ),
+          )
       const execution = yield* SessionExecution.Service
       const jobs = yield* Job.Service
       const sessions = yield* Session.Service
@@ -1425,7 +1439,13 @@ export const layer = (options?: Options) =>
             pending,
             Effect.fnUntraced(function* (background) {
               const recovery = background.recovery
-              if (recovery.kind !== "subagent" || !(yield* recoverable(background))) return
+              if (
+                recovery.kind !== "subagent" ||
+                !(yield* bound(recovery.parentSessionID)) ||
+                !(yield* bound(recovery.childSessionID)) ||
+                !(yield* recoverable(background))
+              )
+                return
               yield* recoverSubagent(background, recovery, notices, repair)
             }),
             { discard: true },
@@ -1486,7 +1506,12 @@ export const layer = (options?: Options) =>
           const resumed = yield* execution.active
           yield* Effect.forEach(
             roots.filter((sessionID) => !resumed.has(sessionID)),
-            (sessionID) => execution.recover(sessionID, repair).pipe(Effect.ignoreCause, Effect.forkIn(scope)),
+            (sessionID) =>
+              bound(sessionID).pipe(
+                Effect.flatMap((allowed) => (allowed ? execution.recover(sessionID, repair) : Effect.void)),
+                Effect.ignoreCause,
+                Effect.forkIn(scope),
+              ),
             { concurrency: "unbounded", discard: true },
           )
         }).pipe(

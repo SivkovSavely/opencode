@@ -9,6 +9,7 @@ import { Project } from "../project.js"
 import { AbsolutePath } from "../schema.js"
 import type { Options } from "../config.js"
 import { ConfigHost } from "#config-host"
+import { ManagedProfile } from "../managed-profile.js"
 
 export const names = ["opencode.json", "opencode.jsonc"]
 
@@ -77,6 +78,7 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
   const fs = yield* FSUtil.Service
   const global = yield* Global.Service
   const location = yield* Location.Service
+  const managed = (yield* ManagedProfile.Policy).enabled
   const system = (() => {
     if (options?.system === false) return
     if (typeof options?.system === "string") return AbsolutePath.make(path.resolve(options.system))
@@ -95,7 +97,7 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
   // The global config dir is also the server's base configuration location, so it reads its own nested
   // project entries but never its ancestors'.
   const directories =
-    options?.project === false
+    managed || options?.project === false
       ? []
       : globalRoots.slice(0, configDirectories.length).includes(current)
         ? [location.directory]
@@ -168,7 +170,7 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
       { concurrency: "unbounded" },
     ),
     claude:
-      options?.claude === false
+      managed || options?.claude === false
         ? []
         : [
             ...new Set([
@@ -176,11 +178,13 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
               ...visible.filter((item) => path.basename(item) === ".claude").toReversed(),
             ]),
           ],
-    agents: [
-      ...new Set([
-        ...(globalEnabled ? [globalAgentsDirectory] : []),
-        ...visible.filter((item) => path.basename(item) === ".agents").toReversed(),
-      ]),
-    ],
+    agents: managed
+      ? []
+      : [
+          ...new Set([
+            ...(globalEnabled ? [globalAgentsDirectory] : []),
+            ...visible.filter((item) => path.basename(item) === ".agents").toReversed(),
+          ]),
+        ],
   } satisfies Sources
 })

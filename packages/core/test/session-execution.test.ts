@@ -27,6 +27,7 @@ import { CodeModeRepl } from "@opencode/core/codemode/repl"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
 import { CodeModeSnapshots } from "@opencode/core/codemode/snapshots"
 import { SessionRetirement } from "@opencode/core/session/retirement"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
 import { SessionPrune } from "@opencode/core/session/prune"
 import { HistoricalFence } from "@opencode/core/historical-fence"
 import { RetirementCoverage } from "@opencode/core/session/retirement-coverage"
@@ -1791,6 +1792,33 @@ describe("SessionExecution lifecycle", () => {
 })
 
 describe("SessionRestart background recovery", () => {
+  it.effect("recovers only claims in the dedicated workspace", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const local = Session.ID.make("ses_bound_recovery")
+      const foreign = Session.ID.make("ses_foreign_recovery")
+      yield* seedSessions(database, [local, foreign], { time_suspended: 1 })
+      yield* database.db.update(SessionTable).set({ directory: "/elsewhere" }).where(eq(SessionTable.id, foreign))
+      yield* database.db
+        .update(SessionExecutionTable)
+        .set({ directory: "/elsewhere" })
+        .where(eq(SessionExecutionTable.session_id, foreign))
+      const entered = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, ({ sessionID }) =>
+        sessionID === local
+          ? Deferred.succeed(entered, undefined).pipe(Effect.asVoid)
+          : Effect.die("foreign recovery ran"),
+      ).pipe(Effect.provideService(ManagedWorkspace.Policy, { directory: "/project" }))
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      yield* Deferred.await(entered)
+      yield* execution.awaitIdle(local)
+      expect((yield* claims(database))[foreign]).toBe(true)
+      expect(yield* execution.isActive(foreign)).toBe(false)
+    }),
+  )
   it.effect("retains retired notifications while recovering other roots", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

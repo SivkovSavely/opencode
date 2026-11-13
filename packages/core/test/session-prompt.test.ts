@@ -50,6 +50,10 @@ import { SessionStored } from "@opencode/core/session/stored"
 import { SessionBlob } from "@opencode/core/session/blob"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { PromptInput } from "@opencode/schema/prompt-input"
+import { ManagedProfile } from "@opencode/core/managed-profile"
+import { SessionPrompt } from "@opencode/core/session/prompt"
+import { FSUtil } from "@opencode/util/fs-util"
+import { Instance } from "@opencode/core/instance/service"
 
 const executionCalls: Session.ID[] = []
 const interruptCalls: Session.ID[] = []
@@ -138,6 +142,8 @@ const harness = (channel?: string) =>
         SessionInbox.node,
         Session.node,
         SessionTransfer.node,
+        FSUtil.node,
+        Instance.node,
       ]),
       [
         Bus.node.replace(Bus.configured({ persist: true })),
@@ -175,6 +181,98 @@ const setup = Effect.gen(function* () {
     .run()
     .pipe(Effect.orDie)
 })
+
+it.live(
+  "managed immediate and queued prompts refuse file and structured authority before hooks or reads or admission",
+  () =>
+    Effect.gen(function* () {
+      yield* setup
+      const sessions = yield* Session.Service
+      const fs = yield* FSUtil.Service
+      const directory = yield* tmpdirScoped()
+      const file = path.join(directory.path, "private.txt")
+      yield* Effect.promise(() => Bun.write(file, "private fixture bytes"))
+      let reads = 0
+      const before = yield* admittedCount
+      const events = yield* eventCount("session.inbox.enqueued")
+      for (const delivery of ["steer", "queue"] as const) {
+        for (const input of [
+          { text: "file", files: [{ uri: pathToFileURL(file).href }] },
+          { text: "file", files: [{ uri: "FILE:///private-not-readable" }] },
+          { text: "file", files: [{ uri: "/private-not-readable" }] },
+          { text: "legacy", parts: [{ type: "subtask", prompt: "child" }] },
+          { text: "child", subtasks: [{ prompt: "child" }] },
+          { text: "skill", skills: [{ id: Skill.ID.make("operator") }] },
+        ]) {
+          const result = yield* sessions.prompt({ sessionID, ...input, delivery, resume: false }).pipe(
+            Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+            Effect.provideService(FSUtil.Service, {
+              ...fs,
+              readFile: (file) => {
+                reads++
+                return fs.readFile(file)
+              },
+            }),
+            Effect.result,
+          )
+          expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "Session.AttachmentError" } })
+        }
+      }
+      expect(reads).toBe(0)
+      expect(yield* admittedCount).toBe(before)
+      expect(yield* eventCount("session.inbox.enqueued")).toBe(events)
+    }),
+)
+
+it.live("managed prompt validates hook-produced input before materialization", () =>
+  Effect.gen(function* () {
+    yield* setup
+    const store = yield* SessionStore.Service
+    const instances = yield* Instance.Service
+    const session = yield* store.get(sessionID)
+    if (!session) return yield* Effect.die(new Error("missing fixture"))
+    const directory = yield* tmpdirScoped()
+    const file = path.join(directory.path, "hook.txt")
+    yield* Effect.promise(() => Bun.write(file, "hook fixture"))
+    yield* Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      let calls = 0
+      const registration = yield* hooks.register("session", "prompt", (event) =>
+        Effect.sync(() => {
+          calls++
+          event.prompt.files = [{ uri: pathToFileURL(file).href }]
+        }),
+      )
+      const result = yield* SessionPrompt.prepare({
+        session,
+        messageID: SessionMessage.ID.create(),
+        input: { text: "safe" },
+      }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.result)
+      expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "Session.AttachmentError" } })
+      expect(calls).toBe(1)
+      const original = yield* SessionPrompt.prepare({
+        session,
+        messageID: SessionMessage.ID.create(),
+        input: { text: "unsafe", files: [{ uri: pathToFileURL(file).href }] },
+      }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.result)
+      expect(original).toMatchObject({ _tag: "Failure", failure: { _tag: "Session.AttachmentError" } })
+      expect(calls).toBe(1)
+      yield* registration.dispose
+      const inline = yield* SessionPrompt.prepare({
+        session,
+        messageID: SessionMessage.ID.create(),
+        input: {
+          text: "untrusted bytes",
+          files: [{ uri: "data:text/plain;base64,eA==", source: { type: "uri", uri: "file:///never-reopen-source" } }],
+        },
+      }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)))
+      expect(inline.payload.files?.[0]).toMatchObject({
+        data: "eA==",
+        source: { type: "uri", uri: "file:///never-reopen-source" },
+      })
+    }).pipe(instances.provide(session))
+  }),
+)
 
 const admitted = (id: SessionMessage.ID) => Database.Service.use(({ db }) => SessionInbox.find(db, id))
 const admittedCount = Database.Service.use(({ db }) =>

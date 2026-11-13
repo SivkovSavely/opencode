@@ -13,6 +13,10 @@
       "entityType": "tables"
     },
     {
+      "name": "managed_read_only",
+      "entityType": "tables"
+    },
+    {
       "name": "managed_command_generation",
       "entityType": "tables"
     },
@@ -319,6 +323,16 @@
       "name": "database_id",
       "entityType": "columns",
       "table": "historical_fence_identity"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "managed_read_only"
     },
     {
       "type": "text",
@@ -4930,6 +4944,13 @@
       "nameExplicit": false,
       "name": "historical_fence_identity_pk",
       "table": "historical_fence_identity",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["session_id"],
+      "nameExplicit": false,
+      "name": "managed_read_only_pk",
+      "table": "managed_read_only",
       "entityType": "pks"
     },
     {

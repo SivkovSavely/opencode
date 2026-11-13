@@ -7,10 +7,13 @@ import { createInterface } from "node:readline"
 import type { Readable } from "node:stream"
 import { ManagedPidfd } from "./managed-linux/pidfd.js"
 import { ManagedWait } from "./managed-linux/wait.js"
+import { ManagedGit } from "./managed-git.js"
 
 export interface Options {
   /** Exclusively delegated, socket-free directory; mounted writable at /work. */
   workspace: string
+  readOnly?: boolean
+  git?: ManagedGit.Binding
   /** Canonical working directory inside the delegated workspace. Defaults to its root. */
   cwd?: string
   /** A single installed Rust toolchain, not ~/.rustup or the home directory. */
@@ -72,6 +75,12 @@ export async function prepare(options: Options) {
   )
     throw new Error("Refusing to mount root or home")
   await requireTree(workspace, true)
+  const git = await ManagedGit.validate(options.git, workspace)
+  const metadata = await lstat(path.join(workspace, ".git")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error
+  })
+  if (metadata?.isSymbolicLink() || metadata && !metadata.isFile() && !metadata.isDirectory())
+    throw new Error("Unsafe candidate Git metadata")
   const workspaceIdentity = await lstat(workspace)
   const cwd = await realpath(options.cwd ?? workspace)
   if (cwd !== workspace && !cwd.startsWith(`${workspace}/`)) throw new Error("cwd must be inside workspace")
@@ -141,9 +150,16 @@ export async function prepare(options: Options) {
     "/home/sandbox",
     "--dir",
     "/run",
-    "--bind",
+    options.readOnly ? "--ro-bind" : "--bind",
     workspace,
     "/work",
+    ...(metadata?.isFile() ? ["--ro-bind", path.join(workspace, ".git"), "/work/.git"] : []),
+    ...(metadata?.isDirectory() ? ["--tmpfs", "/work/.git", "--remount-ro", "/work/.git"] : []),
+    ...(git ? ["--ro-bind", git.snapshot, "/git"] : ["--tmpfs", "/git", "--remount-ro", "/git"]),
+    ...Object.entries({ GIT_DIR: "/git", GIT_WORK_TREE: "/work", GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0",
+      GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "0", GIT_ATTR_NOSYSTEM: "1", GIT_PAGER: "cat", PAGER: "cat",
+    }).flatMap(([key, value]) => ["--setenv", key, value]),
     "--chdir",
     path.posix.join("/work", path.relative(workspace, cwd)),
     "--setenv",
@@ -261,6 +277,12 @@ export async function prepare(options: Options) {
               throw new Error("Delegated workspace identity changed")
             if ((await realpath(cwd)) !== cwd) throw new Error("Delegated cwd identity changed")
             await requireTree(workspace, true)
+            await ManagedGit.validate(git, workspace)
+            const currentMetadata = await lstat(path.join(workspace, ".git")).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT") throw error
+            })
+            if (currentMetadata?.ino !== metadata?.ino || currentMetadata?.dev !== metadata?.dev || currentMetadata?.mode !== metadata?.mode)
+              throw new Error("Candidate Git metadata changed")
             return { gate: await createGate(workspace, native), native, waiter, error: undefined, cleanupFailed: false }
           } catch (error) {
             await waiter.close()
@@ -659,10 +681,12 @@ async function createGate(workspace: string, native: Awaited<ReturnType<typeof M
   }
 }
 
-async function requireTree(dir: string, writable = false): Promise<void> {
+async function requireTree(dir: string, writable = false, root = dir): Promise<void> {
   if (!(await lstat(dir)).isDirectory()) throw new Error("Mount source must be a directory")
   for (const entry of await readdir(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) await requireTree(path.join(dir, entry.name), writable)
+    // Only the workspace root marker is protected by the launcher's Git mounts.
+    if (writable && dir !== root && entry.name === ".git") throw new Error("Nested candidate Git metadata")
+    if (entry.isDirectory()) await requireTree(path.join(dir, entry.name), writable, root)
     else if (!entry.isFile() && !entry.isSymbolicLink()) throw new Error(`Special file in mount: ${entry.name}`)
     else if (writable && entry.isFile() && (await lstat(path.join(dir, entry.name))).nlink > 1)
       throw new Error(`Hard-linked file in writable mount: ${entry.name}`)

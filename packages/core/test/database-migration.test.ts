@@ -378,6 +378,28 @@ describe("DatabaseMigration", () => {
     )
   })
 
+  test("managed read-only migrations match fresh bootstrap", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.apply(db)
+        const objects = () =>
+          db.all(sql`SELECT name, sql FROM sqlite_master WHERE name LIKE 'managed_read_only%' ORDER BY name`)
+        const expected = yield* objects()
+        expect(expected.length).toBe(3)
+        yield* db.run(sql`DROP TRIGGER managed_read_only_update`)
+        yield* db.run(sql`DROP TRIGGER managed_read_only_delete`)
+        yield* db.run(sql`DROP TABLE managed_read_only`)
+        yield* db.run(sql`DELETE FROM migration WHERE id IN (
+          '20261113133253_managed_read_only', '20261113133300_managed_read_only_guards')`)
+        yield* DatabaseMigration.apply(db)
+        yield* DatabaseMigration.apply(db)
+        expect(yield* objects()).toEqual(expected)
+        expect(yield* db.get(sql`SELECT count(*) AS count FROM migration`)).toEqual({ count: migrations.length })
+      }),
+    )
+  })
+
   test("drops the unused session_pending table and its indexes", async () => {
     await run(
       Effect.gen(function* () {

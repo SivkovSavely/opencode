@@ -1,3 +1,29 @@
+## Current F031 parent integration - 2026-11-13
+
+F031 is implemented and parent-validated as a documented native synthetic baseline.
+Dedicated startup binding constrains HTTP dispatch, raw events and Location graphs;
+managed discovery/input guards, permissioned path-free operator Skills, immutable
+readonly facts and inherited Task ceilings compose with the existing Linux launcher.
+Readonly candidates and independent readonly Git snapshots preserve the captured
+command fence, top-level Git protection and nested-metadata refusal.
+
+The first two independent reviews returned NEEDS CHANGES. Their four findings have
+native red/green corrections; FINAL PASS3 completed with no actionable findings.
+The review loop is CLOSED at 3/3. Review was read-only, not a fresh runtime rerun.
+Fresh parent strict-native checks: 793 pass, 11 PowerShell-availability skips,
+zero failures, 5,327 assertions across 26 files. Official Core/Server types pass.
+Canonical root check: 35/35 tasks, 29 cached; main lint 2,211 warnings/zero errors;
+catalog191. These are targeted checks, not full-suite or warning-free verification.
+
+The complete [71-row partition](managed-workspace-isolation.md) retains source-only,
+partial and operational limits. Earlier metadata-probe/fetch-timeout disclosures,
+F024's terminal-deletion FK/failed-settlement veto and broader non-greens remain.
+No production enabling, hostile-host/platform/cleanup certificate, protected
+historical authority, external orchestrator or cutover is authorized. Prior feature
+reviews remain closed; integration contributions do not recertify those features.
+Final actual cached inspection and local commit proof remain parent-owned.
+The complete accepted F030-and-older ledger follows byte-for-byte unchanged.
+
 ## Current F030 parent integration - 2026-11-13
 
 F030 is implemented and parent-validated as a documented native synthetic baseline.

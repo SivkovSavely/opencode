@@ -1,4 +1,5 @@
 export * as ConfigPluginSource from "./source.js"
+import { ManagedProfile } from "../../managed-profile.js"
 
 import { Directory, Document, type Entry } from "@opencode/schema/config"
 import { ConfigPlugin } from "@opencode/schema/config/plugin"
@@ -128,8 +129,9 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
   location: Location.Interface,
   entries: readonly Entry[],
 ) {
+  const managed = (yield* ManagedProfile.Policy).enabled
   const discovered = yield* Effect.forEach(
-    entries.filter((entry): entry is Directory => entry.type === "directory"),
+    entries.filter((entry): entry is Directory => !managed && entry.type === "directory"),
     (entry) =>
       PluginSourceDirectory.discover(fs, entry.path).pipe(
         Effect.map((targets) => targets.map((target): Operation => ({ type: "add", target, options: {} }))),
@@ -152,6 +154,13 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
   const resolved = yield* Effect.forEach(configured, (operation) =>
     Effect.gen(function* () {
       if (operation.type === "remove" || !path.isAbsolute(operation.target)) return Option.some(operation)
+      if (managed) {
+        const target = yield* fs.resolve(operation.target)
+        const roots = yield* Effect.forEach([location.directory, location.project.directory], (root) =>
+          fs.resolve(root),
+        )
+        if (roots.some((root) => FSUtil.contains(root, target))) return Option.none<Operation>()
+      }
       if (yield* fs.isFile(operation.target)) {
         yield* Effect.logWarning("configured plugin path must be a directory", { target: operation.target })
         return Option.none<Operation>()

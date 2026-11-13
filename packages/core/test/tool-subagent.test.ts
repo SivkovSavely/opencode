@@ -69,6 +69,7 @@ import { Shell } from "@opencode/core/shell"
 import { ShellSelect } from "@opencode/core/shell/select"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
+import { ManagedAccess } from "../src/managed-access"
 import { workQueueFixture } from "./fixture/workqueue"
 import { managedCapability } from "./fixture/managed-capability"
 import { managedFixture } from "./fixture/managed-linux"
@@ -197,6 +198,7 @@ const nodes = LayerNode.group([
   SessionQueueRuntime.node,
 ])
 const replacements = [
+  Config.node.replace(Config.configured({ system: false, global: false })),
   SessionExecution.node.replace(executionNode),
   Global.node.replace(tempGlobalLayer),
   offlineModels,
@@ -300,6 +302,7 @@ const completionClient = makeGlobalNode({
 })
 const completionLayer = (filename?: string, scheduler?: Scheduler.Scheduler) =>
   AppNodeBuilder.build(LayerNode.group([nodes, SessionRestart.node, KV.node, requestNode, completionLLM]), [
+    Config.node.replace(Config.configured({ system: false, global: false })),
     ...(filename ? [Database.node.replace(Database.configured({ path: filename }))] : []),
     Global.node.replace(tempGlobalLayer),
     offlineModels,
@@ -1266,7 +1269,7 @@ completionIt.live("the real managed shell leaf cannot erase its captured parent 
 )
 
 describe.skipIf(!managedCapability.available)("managed Task native shell ownership", () => {
-  for (const mode of ["success", "retire", "compression"] as const)
+  for (const mode of ["success", "retire", "compression", "readonly"] as const)
     completionIt.live(`managed foreground Task joins its real native shell: ${mode}`, () =>
       Effect.gen(function* () {
         const fixture = yield* Effect.acquireRelease(Effect.promise(managedFixture), (fixture) =>
@@ -1283,9 +1286,11 @@ describe.skipIf(!managedCapability.available)("managed Task native shell ownersh
         const location = locations.get(parent.location)
         const agents = yield* Agent.Service.pipe(Effect.provide(location))
         yield* agents.transform((editor) =>
-          editor.update(Agent.ID.make("reviewer"), (agent) => {
-            agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
-          }),
+          ["reviewer", "fallback"].forEach((id) =>
+            editor.update(Agent.ID.make(id), (agent) => {
+              agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+            }),
+          ),
         )
         yield* registerToolPlugin(ShellTool.Plugin).pipe(
           Effect.provide(location),
@@ -1305,9 +1310,17 @@ describe.skipIf(!managedCapability.available)("managed Task native shell ownersh
             : request.messages.some((message) => message.role === "tool")
               ? TestLLM.text(childText, "owned-shell-final")
               : TestLLM.toolCall("owned-native-shell", "shell", {
-                  command: mode === "success" ? "printf native; touch ran" : "touch ran; exec /usr/bin/sleep 60",
+                  command:
+                    mode === "success"
+                      ? "printf native; touch ran"
+                      : mode === "readonly"
+                        ? "if touch ran; then exit 77; fi; printf readonly"
+                        : "touch ran; exec /usr/bin/sleep 60",
                 })
-        const invocation = yield* managedInvocation(parent, { prompt: "run the private native shell fixture" })
+        const invocation = yield* managedInvocation(parent, {
+          prompt: "run the private native shell fixture",
+          agent: mode === "readonly" ? "reviewer" : "fallback",
+        })
         const running = yield* invocation.run.pipe(Effect.forkChild)
         const db = (yield* Database.Service).db
         const execution = yield* SessionExecution.Service
@@ -1338,11 +1351,17 @@ describe.skipIf(!managedCapability.available)("managed Task native shell ownersh
           },
         ])
         expect(yield* ManagedCommand.unresolved(db, parent.id)).toBe(false)
-        if (mode === "success" || mode === "compression") {
+        if (mode === "success" || mode === "compression" || mode === "readonly") {
           expect(Exit.isSuccess(result)).toBe(true)
           if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
           expect(result.value).toMatchObject({ status: "completed" })
           expect(yield* ManagedTask.readClaim(db, child.session_id)).toBeUndefined()
+          if (mode === "readonly") {
+            expect(yield* ManagedAccess.recorded(db, child.session_id)).toBe(true)
+            expect(child.policy).toContainEqual(ManagedAccess.ceiling)
+            expect(yield* Effect.promise(() => Bun.file(path.join(fixture.workspace, "ran")).exists())).toBe(false)
+            expect(JSON.stringify(requests.items)).toContain("readonly")
+          }
           if (mode === "compression") {
             expect(compressionCalls).toBe(4)
             expect(
@@ -2249,7 +2268,7 @@ completionIt.live(
 
 function managedInvocation(
   parent: Session.Info,
-  input: { prompt: string; sessionID?: Session.ID },
+  input: { prompt: string; sessionID?: Session.ID; agent?: string },
   current?: SessionExecutionStore.Permit,
 ) {
   return Effect.gen(function* () {

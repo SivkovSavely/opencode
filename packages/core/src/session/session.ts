@@ -195,6 +195,7 @@ export const make = Effect.fn("Session.make")(function* () {
     (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          yield* ManagedInput.assert(input)
           const messageID = input.id ?? SessionMessage.ID.create()
           const managed = yield* ManagedTask.assertAdmission(database.db, sessionID, messageID, "user", input.text)
           yield* SessionRetirement.assertOpen(database.db, sessionID)

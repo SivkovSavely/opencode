@@ -9,6 +9,7 @@ import { SessionTitle } from "@opencode/core/session/title"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { Form } from "@opencode/core/form"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
 import { DateTime, Effect, Stream } from "effect"
 import { HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
@@ -41,6 +42,7 @@ function missingForm(id: Form.ID) {
 export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handlers) =>
   Effect.gen(function* () {
     const session = yield* Session.Service
+    const binding = yield* ManagedWorkspace.Policy
     const execution = yield* SessionExecution.Service
     const transfer = yield* SessionTransfer.Service
     const instructions = yield* InstructionEntry.Service
@@ -146,7 +148,11 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 metadata: ctx.payload.metadata,
                 permissions: ctx.payload.permissions,
                 ...(ctx.payload.parentID === undefined
-                  ? { location: ctx.payload.location ?? { directory: AbsolutePath.make(process.cwd()) } }
+                  ? {
+                      location: binding
+                        ? { directory: AbsolutePath.make(binding.directory) }
+                        : (ctx.payload.location ?? { directory: AbsolutePath.make(process.cwd()) }),
+                    }
                   : { parentID: ctx.payload.parentID }),
               })
               .pipe(Effect.catchTag("Session.NotFoundError", missingSession)),
@@ -202,8 +208,18 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         "session.active",
         Effect.fnUntraced(function* () {
           const active = yield* session.active
+          const visible = binding
+            ? yield* Effect.filter(Array.from(active), (id) =>
+                session.get(id).pipe(
+                  Effect.map(
+                    (info) => info.location.directory === binding.directory && info.location.workspaceID === undefined,
+                  ),
+                  Effect.orElseSucceed(() => false),
+                ),
+              )
+            : Array.from(active)
           return {
-            data: Object.fromEntries(Array.from(active, (sessionID) => [sessionID, { type: "running" as const }])),
+            data: Object.fromEntries(visible.map((sessionID) => [sessionID, { type: "running" as const }])),
           }
         }),
       )

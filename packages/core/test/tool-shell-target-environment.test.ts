@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
 import { Context, Effect, Layer, Sink, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { ExitCode, makeHandle, ProcessId } from "effect/process/ChildProcessSpawner"
@@ -40,6 +41,7 @@ const shellToolNode = makeLocationNode({
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
     Agent.node,
+    Database.node,
     Config.node,
     Environment.node,
     FileAccess.node,

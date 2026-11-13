@@ -19,6 +19,7 @@ import { SessionQueueProcess } from "@opencode/core/session/queue-process"
 import { SessionQueueDecisionTable, SessionQueueEntryTable } from "@opencode/core/session/queue.sql"
 import { testEffect } from "./lib/effect"
 import { tmpdirScoped } from "./fixture/tmpdir"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node])))
 const scope = {
@@ -48,6 +49,26 @@ const setup = Effect.gen(function* () {
 })
 
 describe("strict experimental queue storage", () => {
+  it.effect(
+    "managed durable queue refuses unsafe input before inserting any receipt",
+    Effect.gen(function* () {
+      const queue = yield* setup
+      for (const unsafe of [
+        { ...payload, files: [{ uri: "file:///never-read" }] },
+        {
+          ...payload,
+          subtasks: [{ agent: Agent.ID.make("build"), prompt: "child", description: "unsupported child" }],
+        },
+        { ...payload, parts: [{ type: "subtask", prompt: "child" }] },
+      ]) {
+        const result = yield* queue
+          .submit(scope, { id: "denied", payload: unsafe })
+          .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.result)
+        expect(result).toMatchObject({ _tag: "Failure" })
+      }
+      expect((yield* queue.snapshot(scope)).items).toEqual([])
+    }),
+  )
   for (const positions of [undefined, [-7, -7, -1], [5, 5, 19]])
     it.effect(
       `post-claim admission ties cannot reorder across an immutable row: ${positions ?? "native"}`,

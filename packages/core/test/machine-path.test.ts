@@ -81,6 +81,7 @@ const toolPlugins = makeLocationNode({
   ),
   deps: [
     Agent.node,
+    Database.node,
     Config.node,
     Environment.node,
     FileAccess.node,
