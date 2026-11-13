@@ -68,6 +68,7 @@ const pluginSupervisor = makeLocationNode({
   deps: [
     Agent.node,
     Config.node,
+    Database.node,
     Environment.node,
     FileAccess.node,
     Flag.node,
@@ -77,6 +78,8 @@ const pluginSupervisor = makeLocationNode({
     Permission.node,
     PluginHooks.node,
     Session.node,
+    SessionExecution.node,
+    SessionStore.node,
     SessionRetirement.node,
     ManagedCommand.node,
     Shell.node,

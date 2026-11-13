@@ -141,6 +141,7 @@ import { VerbosityPlugin } from "./verbosity.js"
 import { WarmingPlugin } from "./warming.js"
 import { WellKnownPlugin } from "../wellknown/plugin.js"
 import { SessionRetirement } from "../session/retirement.js"
+import { SessionInbox } from "../session/inbox.js"
 
 const nodes = [
   Database.node,
@@ -198,6 +199,7 @@ const nodes = [
   SessionSearch.node,
   SessionSearchBuild.node,
   SessionStore.node,
+  SessionInbox.node,
   SessionRetirement.node,
   ManagedCommand.node,
   SubagentJob.node,
@@ -271,6 +273,7 @@ const pre = [
   SkillTool.Plugin,
   SubagentTool.Plugin,
   CodeModeAgentsPlugin.Plugin,
+  CompressTool.Plugin,
   ManagedWorkQueueTool.Plugin,
   TodoTool.Plugin,
   WebFetchTool.Plugin,

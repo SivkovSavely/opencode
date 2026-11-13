@@ -29,6 +29,7 @@ import { JobTable } from "./job/sql.js"
 import { SessionMessage } from "./session/message.js"
 import { SessionInboxTable, SessionTable } from "./session/sql.js"
 import { SessionSchema } from "./session/schema.js"
+import { ManagedTask } from "./session/managed-task.js"
 
 const ChildProvenance = Schema.Struct({
   promptID: Schema.optionalKey(SessionMessage.ID),
@@ -395,6 +396,7 @@ export const make = Effect.gen(function* () {
   })
 
   const start: Interface["start"] = Effect.fnUntraced(function* (input) {
+    const credential = yield* ManagedTask.job(db, input)
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const started_at = yield* Clock.currentTimeMillis
@@ -447,7 +449,7 @@ export const make = Effect.gen(function* () {
         )
         if ("job" in result && result.job.isBackgrounded) yield* updated(listed(result.info, result.job.recovery))
         if ("job" in result) {
-          const owner = yield* restore(input.run).pipe(
+          const owner = yield* restore(ManagedTask.running(credential, input.run)).pipe(
             Effect.exit,
             Effect.flatMap((exit) => settle(input.id, result.job, exit)),
             Effect.asVoid,
@@ -526,6 +528,10 @@ export const make = Effect.gen(function* () {
   })
 
   const markBackground = Effect.fnUntraced(function* (job: Active) {
+    if (job.recovery) {
+      yield* ManagedTask.reject(db, ownerSessionID(job.recovery))
+      if (job.recovery.kind === "subagent") yield* ManagedTask.reject(db, job.recovery.childSessionID)
+    }
     const next = {
       ...job,
       isBackgrounded: true,
@@ -693,13 +699,15 @@ export const make = Effect.gen(function* () {
         status: row.status,
         ...(row.output !== null ? { output: row.output } : {}),
         ...(row.error !== null ? { error: row.error } : {}),
-      }).pipe(Result.flatMap((item): Result.Result<Background, Schema.SchemaError> => {
-        const recovery = item.recovery
-        if (recovery.kind !== "subagent") return Result.succeed(item)
-        return decodeChildProvenance(row.recovery).pipe(
-          Result.map((provenance) => ({ ...item, recovery: { ...recovery, ...provenance } })),
-        )
-      })),
+      }).pipe(
+        Result.flatMap((item): Result.Result<Background, Schema.SchemaError> => {
+          const recovery = item.recovery
+          if (recovery.kind !== "subagent") return Result.succeed(item)
+          return decodeChildProvenance(row.recovery).pipe(
+            Result.map((provenance) => ({ ...item, recovery: { ...recovery, ...provenance } })),
+          )
+        }),
+      ),
     )
   }).pipe(Effect.withSpan("Job.pendingBackground"))
 

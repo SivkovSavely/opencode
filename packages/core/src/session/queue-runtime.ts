@@ -61,7 +61,7 @@ export interface Interface {
     execution?: SessionRunner.Execution,
   ) => Effect.Effect<{ readonly prompt: boolean; readonly delivered: boolean }, SessionQueueStore.Failure>
   readonly begin: (sessionID: SessionSchema.ID, recovery?: boolean) => Effect.Effect<void>
-  readonly end: (sessionID: SessionSchema.ID, failed: boolean) => Effect.Effect<void>
+  readonly end: (sessionID: SessionSchema.ID, failed: boolean, settled?: Effect.Effect<void>) => Effect.Effect<void>
   readonly stop: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly bind: (
     wake: (sessionID: SessionSchema.ID, mode?: SessionInbox.Promotable) => Effect.Effect<void>,
@@ -620,14 +620,21 @@ const layer = Layer.effect(
           yield* store.settle(sessionID, { owner, intent: "", failed: true })
         }
       }),
-      end: Effect.fn("SessionQueue.end")(function* (sessionID, failed) {
+      end: Effect.fn("SessionQueue.end")(function* (sessionID, failed, settled = Effect.void) {
         const current = state(sessionID)
         if (current.settlementFailure) return yield* Effect.failCause(current.settlementFailure).pipe(Effect.orDie)
         const active = current.active
         current.epoch++
-        current.active = undefined
         current.flush = undefined
-        if (active) yield* store.settle(sessionID, { owner, intent: active, failed })
+        // Keep local ownership visible until terminal publication releases durable suspension.
+        yield* (active ? store.settle(sessionID, { owner, intent: active, failed }) : Effect.void).pipe(
+          Effect.andThen(settled),
+          Effect.ensuring(
+            Effect.sync(() => {
+              current.active = undefined
+            }),
+          ),
+        )
       }),
     })
   }),

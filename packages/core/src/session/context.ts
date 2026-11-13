@@ -214,6 +214,11 @@ const layer = Layer.effect(
       const intent =
         override ??
         (queued?.prepared ? Schema.decodeUnknownSync(SessionQueuePrepared.Info)(queued.prepared).selection : undefined)
+      if (
+        intent?.format?.type === "json_schema" &&
+        (yield* registry.list()).some((tool) => tool.name === "StructuredOutput" && !tool.options?.namespace)
+      )
+        return yield* Effect.die(new Error("StructuredOutput is reserved by the captured output format"))
       const session = intent ? { ...original, agent: intent.agent, model: intent.model } : original
 
       yield* mcpTools.flush

@@ -1,6 +1,7 @@
 export * as SubagentJob from "./subagent-job.js"
 
 import { Context, Effect, Layer, Scope } from "effect"
+import { eq } from "drizzle-orm"
 import { Node } from "@opencode/util/effect/app-node"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "../bus.js"
@@ -11,9 +12,11 @@ import { Session } from "../session.js"
 import { SessionBackground } from "./background.js"
 import { SessionChild } from "./child.js"
 import { SessionExecution } from "./execution.js"
+import { SessionExecutionTable } from "./execution/sql.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionStore } from "./store.js"
 import { SubagentCompletion } from "./subagent-completion.js"
+import { ManagedTask } from "./managed-task.js"
 
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
 
@@ -23,6 +26,9 @@ export const id = (recovery: Recovery) =>
 export interface Interface {
   readonly prepare: (input: SessionChild.Input) => Effect.Effect<SessionChild.Link | undefined>
   readonly start: (recovery: Recovery) => Effect.Effect<Job.Info>
+  readonly interrupt: (recovery: Recovery) => Effect.Effect<void>
+  readonly background: (recovery: Recovery) => Effect.Effect<void>
+  readonly notify: (recovery: Recovery, startedAt: number) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SubagentJob") {}
@@ -97,28 +103,33 @@ const make = Effect.gen(function* () {
       if (!link || !children.matches(link, recovery)) return yield* Effect.die(new Error("Missing exact child linkage"))
       const jobID = id(recovery)
       const childID = link.child_id
-      const info = yield* jobs.start({
-        id: jobID,
-        type: "subagent",
-        title: recovery.description,
-        metadata: {},
-        recovery,
-        notificationID: link.notification_id,
-        background: true,
-        cancel: Effect.gen(function* () {
-          if (yield* children.isCurrentPrompt(link)) yield* execution.interrupt(childID)
+      const credential = yield* ManagedTask.captureRun(db, childID)
+      const info = yield* ManagedTask.running(
+        credential,
+        jobs.start({
+          id: jobID,
+          type: "subagent",
+          title: recovery.description,
+          metadata: {},
+          recovery,
+          ...(credential ? {} : { notificationID: link.notification_id }),
+          background: !credential,
+          cancel: Effect.gen(function* () {
+            if (yield* children.isCurrentPrompt(link)) yield* execution.interrupt(childID)
+          }),
+          run: Effect.gen(function* () {
+            // An idle child starts only here, after the Job is installed. A busy child needs
+            // a doorbell even if its drain is already in terminal settlement.
+            if (!credential && (yield* execution.isActive(childID))) yield* execution.wake(childID, true)
+            yield* execution.resume(childID)
+            yield* execution.awaitIdle(childID)
+            const outcome = yield* children.result(link)
+            if (outcome?.status === "completed") return outcome.output
+            return yield* Effect.fail(new Error(outcome?.error ?? "Current child result could not be verified"))
+          }),
         }),
-        run: Effect.gen(function* () {
-          // An idle child starts only here, after the Job is installed. A busy child needs
-          // a doorbell even if its drain is already in terminal settlement.
-          if (yield* execution.isActive(childID)) yield* execution.wake(childID, true)
-          yield* execution.resume(childID)
-          yield* execution.awaitIdle(childID)
-          const outcome = yield* children.result(link)
-          if (outcome?.status === "completed") return outcome.output
-          return yield* Effect.fail(new Error(outcome?.error ?? "Current child result could not be verified"))
-        }),
-      })
+      ).pipe(Effect.setContext(context), (effect) => ManagedTask.running(credential, effect))
+      if (credential) return info
       if (observing.has(jobID)) return info
       observing.add(jobID)
       yield* Effect.gen(function* () {
@@ -144,9 +155,30 @@ const make = Effect.gen(function* () {
       }).pipe(
         Effect.ensuring(Effect.sync(() => observing.delete(jobID))),
         Effect.forkIn(scope, { startImmediately: true }),
+        Effect.setContext(context),
       )
       return info
-    }, Effect.setContext(context)),
+    }),
+    interrupt: (recovery) =>
+      Effect.gen(function* () {
+        const link = recovery.promptID ? yield* children.read(recovery.promptID) : undefined
+        const intent = yield* db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, recovery.parentSessionID))
+          .get()
+          .pipe(Effect.orDie)
+        if (
+          !link?.cancelled &&
+          !(intent && !intent.desired_active && ["active", "retry_wait", "cancelled"].includes(intent.state))
+        )
+          return
+        yield* sessions.interrupt(recovery.childSessionID).pipe(Effect.orDie)
+        yield* execution.awaitIdle(recovery.childSessionID)
+        yield* jobs.cancel(id(recovery))
+      }),
+    background: (recovery) => ManagedTask.reject(db, recovery.childSessionID),
+    notify: (recovery) => ManagedTask.reject(db, recovery.childSessionID),
   })
 })
 

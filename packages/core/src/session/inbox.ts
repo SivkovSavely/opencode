@@ -4,7 +4,7 @@ import { ManagedTask } from "./managed-task.js"
 import { ManagedCommand } from "../managed-command.js"
 import { ManagedProfile } from "../managed-profile.js"
 import { SessionExecutionStore } from "./execution/store.js"
-import { SessionDeletedChildReportTable, SessionExecutionToolTable } from "./execution/sql.js"
+import { SessionExecutionToolTable } from "./execution/sql.js"
 import type { SessionStore } from "./store.js"
 import type { Permission } from "../permission.js"
 import type { Agent } from "@opencode/schema/agent"
@@ -198,6 +198,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly type: Type
     readonly delivery: Delivery
   }) {
+    yield* ManagedTask.assertAdmission(db, request.sessionID, request.id, request.type)
     yield* SessionRetirement.assertOpen(db, request.sessionID)
     const existing =
       (yield* find(db, request.id)) ?? (yield* promotedFromMessage(db, request.sessionID, request.id, request.delivery))
@@ -216,7 +217,20 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly commit?: () => Effect.Effect<void>
   }) {
     yield* SessionRetirement.assertOpen(db, request.sessionID)
-    const commit = request.commit
+    const item: Item = request.item
+    yield* ManagedTask.assertAdmission(
+      db,
+      request.sessionID,
+      request.id,
+      item.type,
+      item.type === "user" ? item.payload.text : undefined,
+    )
+    const commit = (yield* ManagedTask.read(db, request.sessionID))
+      ? () =>
+          ManagedTask.consumeAdmission(db, request.sessionID, request.id, request.item.type).pipe(
+            Effect.andThen(request.commit?.() ?? Effect.void),
+          )
+      : request.commit
     const reuse = (existing: Extract<Info, { readonly type: Type }>) =>
       !commit
         ? SessionRetirement.assertOpen(db, request.sessionID).pipe(Effect.as(existing))
@@ -283,6 +297,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly sessionID: SessionSchema.ID
     readonly delivery: Delivery
   }) {
+    yield* ManagedTask.reject(db, input.sessionID)
     return yield* serialized(
       input.sessionID,
       Effect.gen(function* () {
@@ -320,6 +335,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
 
   const unowned = (input: PendingRef) =>
     Effect.gen(function* () {
+      yield* ManagedTask.reject(db, input.sessionID)
       const owned = yield* db
         .select({ id: SessionQueueEntryTable.id })
         .from(SessionQueueEntryTable)
@@ -397,6 +413,86 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
 })
 
 export const layer = Layer.effect(Service, make())
+
+export const admitTrackedCompaction = Effect.fn("SessionInbox.admitTrackedCompaction")(function* (
+  db: Database.Interface["db"],
+  bus: Bus.Interface,
+  store: SessionStore.Interface,
+  permission: Permission.Interface,
+  input: { sessionID: SessionSchema.ID; messageID: SessionMessage.ID; callID: string; agent: Agent.ID },
+) {
+  const permit = yield* ManagedCommand.Current
+  const profile = yield* ManagedProfile.Policy
+  if (!profile.enabled || !permit || permit.session_id !== input.sessionID)
+    return yield* Effect.fail(new Error("Compression requires the original managed execution"))
+  const evidence = db
+    .select()
+    .from(SessionExecutionToolTable)
+    .where(
+      and(
+        eq(SessionExecutionToolTable.session_id, input.sessionID),
+        eq(SessionExecutionToolTable.assistant_id, input.messageID),
+        eq(SessionExecutionToolTable.call_id, input.callID),
+      ),
+    )
+    .get()
+    .pipe(Effect.orDie)
+  const original = yield* evidence
+  const guard = Effect.gen(function* () {
+    yield* SessionRetirement.assertOpen(db, input.sessionID)
+    yield* ManagedTask.assertRun(db, input.sessionID)
+    if (!(yield* SessionExecutionStore.valid(db, permit)))
+      return yield* Effect.die(new Error("Compression execution fence is stale"))
+    const message = yield* store.message(input.messageID)
+    const call =
+      message?.sessionID === input.sessionID && message.message.type === "assistant"
+        ? message.message.content.findLast((part) => part.type === "tool" && part.id === input.callID)
+        : undefined
+    const pending = yield* evidence
+    if (
+      !call ||
+      call.type !== "tool" ||
+      call.name !== "compress" ||
+      call.state.status !== "running" ||
+      !Schema.is(Schema.Record(Schema.String, Schema.Never))(call.state.input) ||
+      pending?.execution_id !== permit.id ||
+      pending.fence !== permit.fence ||
+      pending.attempt_id !== original?.attempt_id
+    )
+      return yield* Effect.die(new Error("Compression requires the current tracked native tool call"))
+  })
+  yield* guard
+  yield* permission.assert({
+    action: "compress",
+    resources: ["*"],
+    save: ["*"],
+    sessionID: input.sessionID,
+    agent: input.agent,
+    metadata: {},
+    source: { type: "tool", messageID: input.messageID, id: input.callID },
+  })
+  const inbox = yield* Service
+  return yield* inbox.serialized(
+    input.sessionID,
+    Effect.gen(function* () {
+      yield* guard
+      const pending = (yield* list(db, input.sessionID)).find((item) => item.type === "compaction")
+      if (pending)
+        return yield* db.transaction(() => guard.pipe(Effect.as(pending)), { behavior: "immediate" }).pipe(Effect.orDie)
+      const id = SessionMessage.ID.create()
+      yield* bus.publish(
+        SessionEvent.InboxEnqueued,
+        {
+          sessionID: input.sessionID,
+          inboxID: id,
+          item: { type: "compaction", payload: {}, delivery: "steer" },
+        },
+        { commit: () => guard.pipe(Effect.orDie) },
+      )
+      return { id }
+    }),
+  )
+})
 
 export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node, Bus.node] })
 
@@ -720,6 +816,7 @@ export const promoteExact = Effect.fn("SessionInbox.promoteExact")(function* (
   id: SessionMessage.ID,
   guard: Effect.Effect<void>,
 ) {
+  yield* ManagedTask.assertRun(db, sessionID)
   const inbox = yield* Service
   return yield* inbox.serialized(
     sessionID,
@@ -745,6 +842,7 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
   scope: Promotable,
   guard: Effect.Effect<void> = Effect.void,
 ) {
+  yield* ManagedTask.assertRun(db, sessionID)
   const inbox = yield* Service
   return yield* inbox.serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, guard))
 })

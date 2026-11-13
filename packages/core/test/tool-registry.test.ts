@@ -3,12 +3,14 @@ import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Permission } from "@opencode/core/permission"
 import { Flag } from "@opencode/core/flag"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Image } from "@opencode/core/image"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionQueueFormat } from "@opencode/core/session/queue-format"
 import { State } from "@opencode/core/state"
 import { CodeModeJob } from "@opencode/core/codemode/job"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
@@ -142,6 +144,92 @@ describe("Code Mode path and Bun", () => {
 })
 
 describe("Tool", () => {
+  it.effect("managed snapshots refuse custom tools even with native or WorkQueue names", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      yield* transform(
+        service,
+        { shell: make(), subagent: make(), wq_read: make(), custom: make() },
+        { codemode: false },
+      )
+      const snapshot = yield* service
+        .snapshot()
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)))
+      expect(snapshot.definitions).toEqual([])
+      expect(Exit.isFailure(yield* Effect.exit(snapshot.execute(call("shell"))))).toBe(true)
+      expect((yield* service.snapshot()).definitions.map((tool) => tool.name)).toEqual([
+        "custom",
+        "shell",
+        "subagent",
+        "wq_read",
+        "execute",
+      ])
+    }),
+  )
+
+  it.effect("managed execution rejects an ordinary captured custom executor and Code Mode check", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      const dispatched: string[] = []
+      yield* service.transform((editor) =>
+        editor.add({
+          ...make(),
+          name: "shell",
+          options: { codemode: false },
+          execute: () =>
+            Effect.sync(() => {
+              dispatched.push("custom")
+              return { output: { text: "custom" }, content: "custom" }
+            }),
+        }),
+      )
+      const captured = yield* service.snapshot()
+      const result = yield* captured
+        .execute(call("shell"))
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.exit)
+      expect(Exit.isFailure(result)).toBe(true)
+      expect(dispatched).toEqual([])
+      const checked = yield* service
+        .check({
+          context: { sessionID, ...identity, progress: () => Effect.void },
+          bindings: {},
+          policy: Permission.Policy.empty,
+          limits: {},
+          tools: ["shell"],
+          code: 'return await tools.shell({ text: "not allowed" })',
+        })
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)))
+      expect(checked.ok).toBe(false)
+      expect(dispatched).toEqual([])
+      expect((yield* captured.execute(call("shell"))).content).toEqual([{ type: "text", text: "custom" }])
+      expect(dispatched).toEqual(["custom"])
+    }),
+  )
+
+  it.effect("preserves ordinary custom StructuredOutput but refuses managed authority", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      yield* transform(service, { StructuredOutput: make() }, { codemode: false })
+      const ordinary = yield* service.snapshot()
+      expect(ordinary.definitions.map((tool) => tool.name)).toContain("StructuredOutput")
+      expect((yield* ordinary.execute(call("StructuredOutput"))).output).toEqual({ text: "StructuredOutput" })
+      expect(() => SessionQueueFormat.tools(ordinary, { type: "json_schema", schema: { type: "object" } })).toThrow(
+        "StructuredOutput is reserved by the captured output format",
+      )
+      const managed = yield* service
+        .snapshot()
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)))
+      expect(managed.definitions).toEqual([])
+      expect(
+        Exit.isFailure(
+          yield* ordinary
+            .execute(call("StructuredOutput"))
+            .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.exit),
+        ),
+      ).toBe(true)
+    }),
+  )
+
   it.effect("reads the current editor tools by effective name", () =>
     Effect.gen(function* () {
       const service = yield* Tool.Service

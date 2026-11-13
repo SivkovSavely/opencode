@@ -1,5 +1,7 @@
 export * as SessionRunnerLLM from "./llm.js"
 
+import { ManagedTask } from "../managed-task.js"
+
 import { Message, SystemPart } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
@@ -97,6 +99,7 @@ const layer = Layer.effect(
     // Each drain is one turn and starts its own trace, whatever fiber woke it.
     const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
       const sessionID = input.sessionID
+      yield* ManagedTask.assertRun(db, sessionID)
       const promotable = input.promotable ?? "input"
       const isolated = input.execution?.recovery === true
       let at: Position = input.at ?? { _tag: "Fresh", forced: false }

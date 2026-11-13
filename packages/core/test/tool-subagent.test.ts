@@ -16,6 +16,8 @@ import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
 import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { Config } from "@opencode/core/config"
+import { Command } from "@opencode/core/command"
+import { Instance } from "@opencode/core/instance/service"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
@@ -29,7 +31,7 @@ import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
-import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import { SessionExecutionTable, SessionExecutionToolTable } from "@opencode/core/session/execution/sql"
 import { SessionChild } from "@opencode/core/session/child"
 import { SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { PermissionTable } from "@opencode/core/permission/sql"
@@ -45,10 +47,31 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Permission } from "@opencode/core/permission"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
+import { CompressTool } from "@opencode/core/tool/plugin/compress"
+import { ShellTool } from "@opencode/core/tool/plugin/shell"
+import { ManagedWorkQueueTool } from "@opencode/core/tool/plugin/managed-workqueue"
 import { Tool } from "@opencode/core/tool"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir"
+import { ManagedProfile } from "@opencode/core/managed-profile"
+import { ManagedCommand } from "@opencode/core/managed-command"
+import { ManagedTask } from "@opencode/core/session/managed-task"
+import { ManagedTaskClaimTable, ManagedTaskTable } from "@opencode/core/session/managed-task.sql"
+import { ManagedCommandTable } from "@opencode/core/managed-command.sql"
+import { SessionRunner } from "@opencode/core/session/runner/index"
+import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
+import { SessionShell } from "@opencode/core/session/shell"
+import { SessionCommand } from "@opencode/core/session/command"
+import { SessionRetirement } from "@opencode/core/session/retirement"
+import { Environment } from "@opencode/core/environment/index"
+import { FileAccess } from "@opencode/core/file-access"
+import { Shell } from "@opencode/core/shell"
+import { ShellSelect } from "@opencode/core/shell/select"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
+import { workQueueFixture } from "./fixture/workqueue"
+import { managedCapability } from "./fixture/managed-capability"
+import { managedFixture } from "./fixture/managed-linux"
 import { testEffect } from "./lib/effect"
 import { executeTool, registerToolPlugin, toolIdentity } from "./lib/tool"
 
@@ -131,9 +154,15 @@ const subagentPluginSupervisor = makeLocationNode({
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service
       yield* registerToolPlugin(SubagentTool.Plugin, {}, (name, callback) => hooks.register("tool", name, callback))
+      yield* registerToolPlugin(CompressTool.Plugin)
     }),
   ),
   deps: [
+    Database.node,
+    Bus.node,
+    SessionStore.node,
+    SessionInbox.node,
+    SessionExecution.node,
     Agent.node,
     Config.node,
     Model.node,
@@ -143,10 +172,19 @@ const subagentPluginSupervisor = makeLocationNode({
     SubagentJob.node,
     Tool.node,
     PluginHooks.node,
+    SessionRetirement.node,
+    Environment.node,
+    FileAccess.node,
+    Shell.node,
+    ShellSelect.node,
+    Command.node,
   ],
 })
 
 const nodes = LayerNode.group([
+  ManagedCommand.node,
+  Instance.node,
+  SessionRetirement.node,
   Database.node,
   SessionStore.node,
   SessionInbox.node,
@@ -156,7 +194,7 @@ const nodes = LayerNode.group([
   Session.node,
   SessionExecution.node,
   LocationServiceMap.node,
-  SessionStore.node,
+  SessionQueueRuntime.node,
 ])
 const replacements = [
   SessionExecution.node.replace(executionNode),
@@ -164,6 +202,30 @@ const replacements = [
   offlineModels,
 ] satisfies LayerNode.Replacements
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
+productionIt.live("managed native catalog exposes enqueue-only compress without changing ordinary tools", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+    })
+    const locations = yield* LocationServiceMap.Service
+    yield* Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* plugins.awaitActivation
+      const tools = yield* Tool.Service
+      expect((yield* tools.snapshot()).definitions.some((tool) => tool.name === "compress")).toBe(false)
+      const managed = yield* tools
+        .snapshot()
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)))
+      expect(managed.definitions.some((tool) => tool.name === "compress")).toBe(true)
+    }).pipe(Effect.provide(locations.get(parent.location)))
+  }),
+)
 const it = testEffect(
   AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(subagentPluginSupervisor)]),
 )
@@ -238,7 +300,6 @@ const completionClient = makeGlobalNode({
 })
 const completionLayer = (filename?: string, scheduler?: Scheduler.Scheduler) =>
   AppNodeBuilder.build(LayerNode.group([nodes, SessionRestart.node, KV.node, requestNode, completionLLM]), [
-    Config.node.replace(Config.configured({ system: false, global: false })),
     ...(filename ? [Database.node.replace(Database.configured({ path: filename }))] : []),
     Global.node.replace(tempGlobalLayer),
     offlineModels,
@@ -1205,7 +1266,7 @@ completionIt.live("the real managed shell leaf cannot erase its captured parent 
 )
 
 describe.skipIf(!managedCapability.available)("managed Task native shell ownership", () => {
-  for (const mode of ["success", "retire", "compression", "readonly"] as const)
+  for (const mode of ["success", "retire", "compression"] as const)
     completionIt.live(`managed foreground Task joins its real native shell: ${mode}`, () =>
       Effect.gen(function* () {
         const fixture = yield* Effect.acquireRelease(Effect.promise(managedFixture), (fixture) =>
@@ -1222,11 +1283,9 @@ describe.skipIf(!managedCapability.available)("managed Task native shell ownersh
         const location = locations.get(parent.location)
         const agents = yield* Agent.Service.pipe(Effect.provide(location))
         yield* agents.transform((editor) =>
-          ["reviewer", "fallback"].forEach((id) =>
-            editor.update(Agent.ID.make(id), (agent) => {
-              agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
-            }),
-          ),
+          editor.update(Agent.ID.make("reviewer"), (agent) => {
+            agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+          }),
         )
         yield* registerToolPlugin(ShellTool.Plugin).pipe(
           Effect.provide(location),
@@ -1246,17 +1305,9 @@ describe.skipIf(!managedCapability.available)("managed Task native shell ownersh
             : request.messages.some((message) => message.role === "tool")
               ? TestLLM.text(childText, "owned-shell-final")
               : TestLLM.toolCall("owned-native-shell", "shell", {
-                  command:
-                    mode === "success"
-                      ? "printf native; touch ran"
-                      : mode === "readonly"
-                        ? "if touch ran; then exit 77; fi; printf readonly"
-                        : "touch ran; exec /usr/bin/sleep 60",
+                  command: mode === "success" ? "printf native; touch ran" : "touch ran; exec /usr/bin/sleep 60",
                 })
-        const invocation = yield* managedInvocation(parent, {
-          prompt: "run the private native shell fixture",
-          agent: mode === "readonly" ? "reviewer" : "fallback",
-        })
+        const invocation = yield* managedInvocation(parent, { prompt: "run the private native shell fixture" })
         const running = yield* invocation.run.pipe(Effect.forkChild)
         const db = (yield* Database.Service).db
         const execution = yield* SessionExecution.Service
@@ -1287,17 +1338,11 @@ describe.skipIf(!managedCapability.available)("managed Task native shell ownersh
           },
         ])
         expect(yield* ManagedCommand.unresolved(db, parent.id)).toBe(false)
-        if (mode === "success" || mode === "compression" || mode === "readonly") {
+        if (mode === "success" || mode === "compression") {
           expect(Exit.isSuccess(result)).toBe(true)
           if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
           expect(result.value).toMatchObject({ status: "completed" })
           expect(yield* ManagedTask.readClaim(db, child.session_id)).toBeUndefined()
-          if (mode === "readonly") {
-            expect(yield* ManagedAccess.recorded(db, child.session_id)).toBe(true)
-            expect(child.policy).toContainEqual(ManagedAccess.ceiling)
-            expect(yield* Effect.promise(() => Bun.file(path.join(fixture.workspace, "ran")).exists())).toBe(false)
-            expect(JSON.stringify(requests.items)).toContain("readonly")
-          }
           if (mode === "compression") {
             expect(compressionCalls).toBe(4)
             expect(
@@ -2204,7 +2249,7 @@ completionIt.live(
 
 function managedInvocation(
   parent: Session.Info,
-  input: { prompt: string; sessionID?: Session.ID; agent?: string },
+  input: { prompt: string; sessionID?: Session.ID },
   current?: SessionExecutionStore.Permit,
 ) {
   return Effect.gen(function* () {
@@ -2505,60 +2550,95 @@ it.live("managed provenance follows the real native subagent executor, not a lat
               calls.push("override")
               return { content: "override" }
             })
+        }),
+      )
+      expect((yield* tools.snapshot()).definitions.map((tool) => tool.name)).not.toContain("subagent")
+      const result = yield* captured
+        .execute({
+          sessionID: root.id,
+          ...toolIdentity,
+          call: {
+            type: "tool-call",
+            id: "captured-native",
+            name: "subagent",
+            input: { agent: "reviewer", prompt: "literal", description: "native captured", background: true },
+          },
+        })
+        .pipe(Effect.flip)
+      expect(result.message).toContain("does not support background execution")
+      expect(calls).toEqual([])
+      yield* override.dispose
+      expect((yield* tools.snapshot()).definitions.map((tool) => tool.name)).toContain("subagent")
+    }).pipe(
+      Effect.provide(locations.get(root.location)),
+      Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+    )
+  }),
+)
+
+for (const input of [
+  { agent: "missing" },
+  { agent: "primary" },
+  { agent: "fallback" },
+  { agent: "reviewer", background: true },
+])
+  it.live(`managed delegation rejects ${JSON.stringify(input)} before creating a child`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const root = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(root.location)
+      const locations = yield* LocationServiceMap.Service
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) =>
+          editor.update(Agent.ID.make("fallback"), (agent) => {
+            agent.mode = "all"
           }),
-        ).pipe(
-          Layer.provide(scheduler ? layer.pipe(Layer.provide(Layer.succeed(Scheduler.Scheduler, scheduler))) : layer),
-          Layer.provide(requestLayer),
         ),
-      ),
-    ),
-    Bus.node.replace(
-      Bus.node.mapLayer((layer) =>
-        Layer.effect(
-          Bus.Service,
-          Effect.gen(function* () {
-            const bus = yield* Bus.Service
-            const requests = yield* CompletionRequests
-            return Bus.Service.of({
-              ...bus,
-              publish: (definition, data, options) =>
-                bus.publish(definition, data, options).pipe(
-                  Effect.tap(() => {
-                    const barrier = requests.settlement
-                    if (!barrier || definition.type !== SessionEvent.Execution.Succeeded.type) return Effect.void
-                    const event = Schema.decodeUnknownSync(SessionEvent.Execution.Succeeded.data)(data)
-                    if (event.sessionID === barrier.parent) return Effect.void
-                    return Deferred.succeed(barrier.entered, undefined).pipe(
-                      Effect.andThen(Deferred.await(barrier.release)),
-                    )
-                  }),
-                ),
-            })
-          }),
-        ).pipe(Layer.provide(layer), Layer.provide(requestLayer)),
-      ),
-    ),
-    PluginSupervisor.node.replace(subagentPluginSupervisor),
-    LayerNodePlatform.llmClient.replace(completionClient),
-    SessionRunnerModel.node.replace(
-      Layer.succeed(SessionRunnerModel.Service, {
-        select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
-        resolve: () =>
-          Effect.succeed(
-            SessionRunnerModel.resolved(
-              LanguageModel.make({ id: "child", provider: "test", route: OpenAIChat.route }),
-              {
-                capabilities: { tools: true, input: ["text"], output: ["text"] },
-                cost: [],
-                limit: { context: 200_000, output: 32_000 },
-              },
-            ),
-          ),
-      }),
-    ),
-  ])
-const completionIt = testEffect(completionLayer())
-const reopenIt = testEffect(Layer.empty)
+      ).pipe(Effect.provide(locations.get(root.location)))
+      const result = yield* Tool.Service.use((tools) =>
+        executeTool(tools, {
+          sessionID: root.id,
+          ...toolIdentity,
+          call: {
+            type: "tool-call",
+            id: "managed-reject",
+            name: "subagent",
+            input: { description: "managed rejection", prompt: "literal @agent ./file", ...input },
+          },
+        }),
+      ).pipe(
+        Effect.provide(locations.get(root.location)),
+        Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+      )
+      expect(result.status).toBe("error")
+      expect(yield* api.list({ parentID: root.id })).toMatchObject({ data: [] })
+    }),
+  )
+
+it.live("managed child creation requires a private reservation while ordinary creation remains native", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const root = yield* api.create({ location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }) })
+    const id = Session.ID.create()
+    const rejected = yield* api
+      .create({ id, parentID: root.id })
+      .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.exit)
+    expect(Exit.isFailure(rejected)).toBe(true)
+    expect((yield* api.list({ parentID: root.id })).data).toEqual([])
+    expect((yield* api.create({ id, parentID: root.id })).parentID).toBe(root.id)
+  }),
+)
 
 const withSubagent = (location: Location.Ref) =>
   Effect.gen(function* () {

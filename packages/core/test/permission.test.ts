@@ -13,6 +13,7 @@ import { Environment } from "@opencode/core/environment/index"
 import { Location } from "@opencode/core/location"
 import { Machines } from "@opencode/core/machine/machines"
 import { Workspace } from "@opencode/core/workspace"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { Permission } from "@opencode/core/permission"
 import { PermissionTable } from "@opencode/core/permission/sql"
 import { PermissionSaved } from "@opencode/core/permission/saved"
@@ -285,6 +286,218 @@ describe("Permission.isActionDenied", () => {
 })
 
 describe("Permission", () => {
+  it.effect("managed saved operator approval covers only asking resources and retains later denies", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "read", resource: "private/*", effect: "ask" },
+        { action: "read", resource: "secret/*", effect: "ask" },
+        { action: "edit", resource: "private/*", effect: "ask" },
+      ])
+      const db = (yield* Database.Service).db
+      yield* db
+        .update(SessionTable)
+        .set({ permission: [{ action: "*", resource: "*", effect: "allow" }] })
+        .where(eq(SessionTable.id, Session.ID.make("ses_test")))
+        .run()
+      const first = yield* waitForRequest({
+        resources: ["public/safe", "private/one"],
+        save: ["private/*"],
+        metadata: {},
+      })
+      expect(first.request).toMatchObject({ resources: ["public/safe", "private/one"], save: ["private/*"] })
+      yield* first.service.reply({ requestID: first.request.id, reply: "always" })
+      yield* Fiber.join(first.fiber)
+      const saved = yield* PermissionSaved.Service
+      expect(yield* saved.list({ projectID: Project.ID.global })).toMatchObject([
+        { action: "read", resource: "private/*" },
+      ])
+      expect(
+        yield* first.service.ask(
+          assertion({ id: Permission.ID.create(), resources: ["private/two", "public/safe"], metadata: {} }),
+        ),
+      ).toMatchObject({ effect: "allow" })
+      for (const input of [
+        { resources: ["private/two", "secret/one"] },
+        { action: "edit", resources: ["private/two"] },
+      ]) {
+        const result = yield* first.service.ask(assertion({ ...input, id: Permission.ID.create(), metadata: {} }))
+        expect(result.effect).toBe("ask")
+        yield* first.service.reply({ requestID: result.id, reply: "once" })
+      }
+      yield* setRules([{ action: "read", resource: "private/*", effect: "deny" }])
+      expect(
+        yield* first.service.assert(assertion({ resources: ["private/two"], metadata: {} })).pipe(Effect.flip),
+      ).toBeInstanceOf(Permission.BlockedError)
+      expect(yield* first.service.list()).toEqual([])
+      expect(yield* saved.list({ projectID: Project.ID.global })).toHaveLength(1)
+    }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined))),
+  )
+
+  it.effect("managed saved operator approval settles matching concurrent pending assertions", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "read", resource: "src/*", effect: "ask" }])
+      const first = yield* waitForRequest({ id: Permission.ID.create(), save: ["src/*"], metadata: {} })
+      const second = yield* waitForRequest({ id: Permission.ID.create(), resources: ["src/next.ts"], metadata: {} })
+      expect(yield* first.service.list()).toHaveLength(2)
+      yield* first.service.reply({ requestID: first.request.id, reply: "always" })
+      expect(yield* first.service.list()).toEqual([])
+      yield* Fiber.join(first.fiber)
+      yield* Fiber.join(second.fiber)
+      expect(yield* first.service.allows(assertion({ resources: ["src/last.ts"], metadata: {} }))).toBe(true)
+    }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined))),
+  )
+
+  it.effect("managed once approval does not become a saved operator approval", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "read", resource: "src/*", effect: "ask" }])
+      const first = yield* waitForRequest({ save: ["src/*"], metadata: {} })
+      yield* first.service.reply({ requestID: first.request.id, reply: "once" })
+      yield* Fiber.join(first.fiber)
+      const saved = yield* PermissionSaved.Service
+      expect(yield* saved.list()).toEqual([])
+      expect(yield* first.service.ask(assertion({ id: Permission.ID.create(), metadata: {} }))).toMatchObject({
+        effect: "ask",
+      })
+    }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined))),
+  )
+
+  for (const source of ["plugin", "unattended"] as const)
+    it.effect(`managed unsaved asks are not approved by ${source} allows`, () =>
+      Effect.gen(function* () {
+        yield* setup([{ action: "read", resource: "src/*", effect: "ask" }])
+        const db = (yield* Database.Service).db
+        yield* db
+          .update(SessionTable)
+          .set({ permission: [{ action: "*", resource: "*", effect: "allow" }] })
+          .where(eq(SessionTable.id, Session.ID.make("ses_test")))
+          .run()
+        const hooks = yield* PluginHooks.Service
+        let evaluations = 0
+        if (source === "plugin")
+          yield* hooks.register("permission", "evaluate", (event) =>
+            Effect.sync(() => {
+              evaluations++
+              expect(event.effect).toBe("ask")
+              event.effect = "allow"
+            }),
+          )
+        const service = yield* Permission.Service
+        const result = yield* service
+          .ask(assertion({ metadata: {} }))
+          .pipe(
+            Effect.provideService(
+              Permission.Unattended,
+              source === "unattended" ? [{ action: "read", resource: "*", effect: "allow" }] : undefined,
+            ),
+          )
+        expect(result.effect).toBe(source === "plugin" ? "ask" : "deny")
+        expect(evaluations).toBe(source === "plugin" ? 1 : 0)
+        const saved = yield* PermissionSaved.Service
+        expect(yield* saved.list()).toEqual([])
+      }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined))),
+    )
+
+  for (const unattended of ["allow", "deny", "empty"] as const)
+    it.effect(`managed hook allow with ${unattended} unattended rules denies without queuing`, () =>
+      Effect.gen(function* () {
+        yield* setup([{ action: "read", resource: "src/*", effect: "ask" }])
+        const db = (yield* Database.Service).db
+        yield* db
+          .update(SessionTable)
+          .set({ permission: [{ action: "*", resource: "*", effect: "allow" }] })
+          .where(eq(SessionTable.id, Session.ID.make("ses_test")))
+          .run()
+        const hooks = yield* PluginHooks.Service
+        let evaluations = 0
+        yield* hooks.register("permission", "evaluate", (event) =>
+          Effect.sync(() => {
+            evaluations++
+            expect(event.effect).toBe("ask")
+            event.effect = "allow"
+          }),
+        )
+        const bus = yield* Bus.Service
+        let asked = 0
+        const unsubscribe = yield* bus.listen((event) =>
+          Effect.sync(() => {
+            if (event.type === Permission.Event.Asked.type) asked++
+          }),
+        )
+        yield* Effect.addFinalizer(() => unsubscribe)
+        const service = yield* Permission.Service
+        const result = yield* service
+          .ask(assertion({ metadata: {} }))
+          .pipe(
+            Effect.provideService(
+              Permission.Unattended,
+              unattended === "empty" ? [] : [{ action: "read", resource: "*", effect: unattended }],
+            ),
+          )
+        expect(result.effect).toBe("deny")
+        expect(yield* service.list()).toEqual([])
+        expect(asked).toBe(0)
+        expect(evaluations).toBe(1)
+        const saved = yield* PermissionSaved.Service
+        expect(yield* saved.list()).toEqual([])
+      }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined))),
+    )
+
+  it.effect("managed hook keeps interactive asks and matching saved approval with later denies", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "read", resource: "src/*", effect: "ask" }])
+      const hooks = yield* PluginHooks.Service
+      let evaluations = 0
+      yield* hooks.register("permission", "evaluate", (event) =>
+        Effect.sync(() => {
+          evaluations++
+          event.effect = "allow"
+        }),
+      )
+      const first = yield* waitForRequest({ save: ["src/*"], metadata: {} })
+      expect(yield* first.service.list()).toHaveLength(1)
+      yield* first.service.reply({ requestID: first.request.id, reply: "always" })
+      yield* Fiber.join(first.fiber)
+      const saved = yield* PermissionSaved.Service
+      expect(yield* saved.list({ projectID: Project.ID.global })).toMatchObject([{ action: "read", resource: "src/*" }])
+      expect(
+        yield* first.service
+          .ask(assertion({ resources: ["src/next.ts"], metadata: {} }))
+          .pipe(Effect.provideService(Permission.Unattended, [{ action: "read", resource: "*", effect: "deny" }])),
+      ).toMatchObject({ effect: "allow" })
+      const before = evaluations
+      yield* setRules([{ action: "read", resource: "src/*", effect: "deny" }])
+      expect(
+        yield* first.service
+          .ask(assertion({ resources: ["src/next.ts"], metadata: {} }))
+          .pipe(Effect.provideService(Permission.Unattended, [{ action: "read", resource: "*", effect: "allow" }])),
+      ).toMatchObject({ effect: "deny" })
+      expect(evaluations).toBe(before)
+      expect(yield* first.service.list()).toEqual([])
+      expect(yield* saved.list()).toHaveLength(1)
+    }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined))),
+  )
+
+  it.effect("ordinary hook allow keeps precedence over unattended rules", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "read", resource: "src/*", effect: "ask" }])
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("permission", "evaluate", (event) =>
+        Effect.sync(() => {
+          expect(event.effect).toBe("ask")
+          event.effect = "allow"
+        }),
+      )
+      const service = yield* Permission.Service
+      expect(
+        yield* service
+          .ask(assertion({ metadata: {} }))
+          .pipe(Effect.provideService(Permission.Unattended, [{ action: "read", resource: "*", effect: "deny" }])),
+      ).toMatchObject({ effect: "allow" })
+      expect(yield* service.list()).toEqual([])
+    }).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture(undefined, undefined))),
+  )
+
   it.effect("returns the evaluated effect and only queues prompts", () =>
     Effect.gen(function* () {
       yield* setup([{ action: "read", resource: "*", effect: "allow" }])

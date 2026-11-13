@@ -45,6 +45,44 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`managed_task_claim\` (
+          \`session_id\` text PRIMARY KEY,
+          \`id\` text NOT NULL UNIQUE,
+          \`parent_id\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`execution_owner\` text NOT NULL,
+          \`execution_lineage\` text NOT NULL,
+          \`execution_fence\` integer NOT NULL,
+          \`message_id\` text NOT NULL,
+          \`call_id\` text NOT NULL,
+          \`attempt_id\` text NOT NULL,
+          \`prompt_id\` text NOT NULL UNIQUE,
+          \`admitted\` integer DEFAULT false NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`managed_task\` (
+          \`session_id\` text PRIMARY KEY,
+          \`root_id\` text NOT NULL,
+          \`parent_id\` text NOT NULL,
+          \`project_id\` text NOT NULL,
+          \`directory\` text NOT NULL,
+          \`workspace_id\` text,
+          \`depth\` integer NOT NULL,
+          \`agent\` text NOT NULL,
+          \`policy\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`execution_owner\` text NOT NULL,
+          \`execution_lineage\` text NOT NULL,
+          \`execution_fence\` integer NOT NULL,
+          \`message_id\` text NOT NULL,
+          \`call_id\` text NOT NULL,
+          \`attempt_id\` text NOT NULL,
+          \`prompt_id\` text NOT NULL,
+          \`projected\` integer DEFAULT false NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`session_prune\` (
           \`session_id\` text PRIMARY KEY,
           \`root_id\` text NOT NULL,
@@ -657,6 +695,11 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         `CREATE UNIQUE INDEX \`historical_fence_signer_nonce\` ON \`historical_fence_evidence\` (\`signer\`,\`nonce\`);`,
       )
       yield* tx.run(`CREATE INDEX \`managed_command_root_idx\` ON \`managed_command\` (\`root_id\`,\`state\`);`)
+      yield* tx.run(`CREATE INDEX \`managed_task_parent_idx\` ON \`managed_task\` (\`parent_id\`);`)
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`managed_task_call_idx\` ON \`managed_task\` (\`parent_id\`,\`execution_id\`,\`message_id\`,\`call_id\`,\`attempt_id\`);`,
+      )
+      yield* tx.run(`CREATE UNIQUE INDEX \`managed_task_prompt_idx\` ON \`managed_task\` (\`prompt_id\`);`)
       yield* tx.run(
         `CREATE INDEX \`session_queue_entry_group_idx\` ON \`session_queue_entry\` (\`session_id\`,\`delivery\`,\`state\`,\`position\`);`,
       )

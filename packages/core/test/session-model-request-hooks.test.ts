@@ -6,13 +6,17 @@ import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
 import type { SessionRequestKind, SessionRequestMessage } from "@opencode/plugin/effect/session"
 import { Location } from "@opencode/core/location"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
-import { DateTime, Effect, Stream } from "effect"
+import { SessionMessage } from "@opencode/core/session/message"
+import { SessionQueueFormat } from "@opencode/core/session/queue-format"
+import { Tool } from "@opencode/core/tool"
+import { DateTime, Effect, Exit, Schema, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
@@ -48,6 +52,61 @@ const transport = SessionModelTransport.Service.of({
 })
 
 describe("SessionModelRequest HTTP hooks", () => {
+  it.effect("managed final resolution refuses captured custom definitions and late hook reinsertion", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          event.tools.shell = { description: "Reinsert captured custom shell", input: { type: "object" } }
+          event.tools.wq_read = { description: "Invent WorkQueue tool", input: { type: "object" } }
+        }),
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const calls: string[] = []
+      const registry = yield* Tool.Service
+      yield* registry.transform((editor) =>
+        editor.add({
+          name: "shell",
+          description: "Custom",
+          options: { codemode: false },
+          input: Schema.Struct({}),
+          execute: () =>
+            Effect.sync(() => {
+              calls.push("shell")
+              return { content: "custom" }
+            }),
+        }),
+      )
+      const tools = SessionQueueFormat.tools(yield* registry.snapshot(), {
+        type: "json_schema",
+        schema: {
+          type: "object",
+          properties: { ok: { type: "boolean" } },
+          required: ["ok"],
+          additionalProperties: false,
+        },
+      })
+      const prepared = yield* requests
+        .primary({ session, agent: Agent.ID.make("build"), model, system: [], messages: [], tools })
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)))
+      expect(prepared.request.tools.map((tool) => tool.name)).toEqual(["StructuredOutput"])
+      const call = (name: string, input: unknown): Parameters<typeof prepared.executeTool>[0] => ({
+        sessionID: session.id,
+        agent: Agent.ID.make("build"),
+        messageID: SessionMessage.ID.make("msg_managed_format"),
+        call: { type: "tool-call", id: `managed-${name}`, name, input },
+      })
+      expect(Exit.isFailure(yield* Effect.exit(prepared.executeTool(call("shell", {}))))).toBe(true)
+      expect(Exit.isFailure(yield* Effect.exit(prepared.executeTool(call("wq_read", {}))))).toBe(true)
+      expect((yield* prepared.executeTool(call("StructuredOutput", { ok: true }))).metadata).toEqual({
+        structuredOutput: { ok: true },
+      })
+      expect(Exit.isFailure(yield* Effect.exit(prepared.executeTool(call("StructuredOutput", { ok: "wrong" }))))).toBe(
+        true,
+      )
+      expect(calls).toEqual([])
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
   it.effect("passes declared freeform formats through for the AI package to match against the model", () =>
     Effect.gen(function* () {
       const inputSchema = { type: "object", properties: { value: { type: "string" } }, required: ["value"] }

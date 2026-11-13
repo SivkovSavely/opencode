@@ -3,6 +3,7 @@ export * as SessionQueueFormat from "./queue-format.js"
 import { Effect, JsonSchema, Schema, SchemaRepresentation } from "effect"
 import type { SessionQueue } from "@opencode/schema/session-queue"
 import { Tool } from "../tool.js"
+import { ManagedTool } from "../tool/managed.js"
 
 export const codec = (format: Extract<SessionQueue.Format, { readonly type: "json_schema" }>) =>
   Schema.make<Schema.Codec<unknown>>(
@@ -22,12 +23,12 @@ export function tools(snapshot: Tool.Snapshot, format: SessionQueue.Format | und
     ...snapshot,
     definitions: [
       ...snapshot.definitions,
-      {
+      ManagedTool.definition({
         type: "tool",
         name: "StructuredOutput",
         description: "Finish by returning the requested structured output. Call this only once the task is complete.",
         inputSchema: format.schema,
-      },
+      }),
     ],
     execute: (input) =>
       input.call.name !== "StructuredOutput"

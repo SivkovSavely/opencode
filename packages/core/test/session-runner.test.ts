@@ -4071,6 +4071,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Second real request")
     expect(s.requests).toHaveLength(4)
     expect(s.requests[2].toolChoice).not.toEqual({ type: "none" })
+    expect(s.requests[3].toolChoice).toEqual({ type: "none" })
     expect(s.executions).toEqual(["continue"])
     expect(JSON.stringify(s.requests[2].messages)).toContain("first")
     const installed = (yield* s.messages).filter((message) => message.type === "compaction")
