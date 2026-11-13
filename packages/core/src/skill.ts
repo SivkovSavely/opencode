@@ -1,5 +1,7 @@
 export * as Skill from "./skill.js"
 
+import { ManagedProfile } from "./managed-profile.js"
+
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import path from "path"
@@ -96,6 +98,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const profile = yield* ManagedProfile.Policy
 
     const state = State.create<Data, Editor>({
       name: "skill",
@@ -104,6 +107,7 @@ const layer = Layer.effect(
         list: () => Array.from(editor.skills.values()),
         get: (id) => editor.skills.get(ID.make(id)),
         add: (skill) => {
+          if (profile.enabled) return
           editor.skills.set(skill.id, { ...skill })
         },
         update: (id, update) => {

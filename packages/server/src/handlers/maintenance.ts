@@ -9,6 +9,7 @@ import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Api } from "../api"
 import { HistoricalFenceAuthority } from "../historical-fence-authority"
@@ -17,6 +18,7 @@ import { locationErrors, requestRef } from "../location"
 export const MaintenanceHandler = HttpApiBuilder.group(Api, "server.maintenance", (handlers) =>
   Effect.gen(function* () {
     const authority = yield* HistoricalFenceAuthority.Policy
+    const workspace = yield* ManagedWorkspace.Policy
     const db = (yield* Database.Service).db
     const bus = yield* Bus.Service
     const execution = yield* SessionExecution.Service
@@ -25,7 +27,7 @@ export const MaintenanceHandler = HttpApiBuilder.group(Api, "server.maintenance"
     const binding = Effect.gen(function* () {
       if (!authority.enabled) return yield* new HistoricalFence.Rejected({ reason: "maintenance_disabled" })
       const request = yield* HttpServerRequest.HttpServerRequest
-      const ref = requestRef(request)
+      const ref = requestRef(request, workspace)
       const directory = yield* fs
         .realPath(ref.directory)
         .pipe(Effect.mapError(() => new HistoricalFence.Rejected({ reason: "invalid_directory" })))

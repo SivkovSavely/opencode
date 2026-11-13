@@ -15,6 +15,7 @@ import { SubagentCompletion } from "../../session/subagent-completion.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { SessionMessage } from "../../session/message.js"
 import { ManagedTool } from "../managed.js"
+import { ManagedAccess } from "../../managed-access.js"
 import { ManagedProfile } from "../../managed-profile.js"
 import { ManagedCommand } from "../../managed-command.js"
 import { ManagedTask } from "../../session/managed-task.js"
@@ -84,6 +85,7 @@ export const Plugin = {
     const store = yield* SessionStore.Service
     const execution = yield* SessionExecution.Service
     const bus = yield* Bus.Service
+    const readonlyNames = yield* ManagedAccess.Policy
 
     const resolveModel = Effect.fn("SubagentTool.resolveModel")(function* (input: string) {
       const ref = yield* Effect.try({
@@ -170,6 +172,8 @@ export const Plugin = {
                   return yield* new ToolFailure({ message: "Managed Task requires the original parent execution" })
                 const caller = yield* agents.resolve(context.agent)
                 if (!caller) return yield* new ToolFailure({ message: "Managed Task caller agent is missing" })
+                yield* ManagedAccess.classify(db, parent.id, { agent: context.agent,
+                  policies: [caller.permissions, parent.permissions ?? []] }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames))
                 const invocation = {
                   permit,
                   sessionID: childID,
@@ -182,12 +186,14 @@ export const Plugin = {
                 const creation = input.sessionID
                   ? undefined
                   : yield* ManagedTask.reserve(db, store, invocation).pipe(
+                      Effect.provideService(ManagedAccess.Policy, readonlyNames),
                       Effect.mapError(
                         (error) => new ToolFailure({ message: "Managed Task reservation failed", error }),
                       ),
                     )
                 const owner = yield* Effect.acquireRelease(
                   ManagedTask.claim(db, store, invocation).pipe(
+                    Effect.provideService(ManagedAccess.Policy, readonlyNames),
                     Effect.mapError(
                       (error) => new ToolFailure({ message: "Managed Task foreground claim failed", error }),
                     ),

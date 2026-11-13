@@ -4,6 +4,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { LocationServiceMap } from "@opencode/core/location-services"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
 import { LocationNotFoundError, InvalidRequestError, ServiceUnavailableError } from "@opencode/protocol/errors"
 import { Effect, Layer, Schema } from "effect"
 import { HttpServerRequest } from "effect/http"
@@ -68,7 +69,11 @@ export const sessionInfo = Effect.fnUntraced(function* (sessions: Session.Interf
   return yield* sessions.get(id).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
 })
 
-export function requestRef(request: HttpServerRequest.HttpServerRequest): Location.Ref {
+export function requestRef(
+  request: HttpServerRequest.HttpServerRequest,
+  binding = ManagedWorkspace.startup,
+): Location.Ref {
+  if (binding) return Location.Ref.make({ directory: AbsolutePath.make(binding.directory) })
   const query = new URL(request.url, "http://localhost").searchParams
   const directory =
     query.get("location[directory]") ||
@@ -90,10 +95,11 @@ export const layer = Layer.effect(
   LocationMiddleware,
   Effect.gen(function* () {
     const locations = yield* LocationServiceMap.Service
+    const binding = yield* ManagedWorkspace.Policy
     return LocationMiddleware.of((effect) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest
-        return yield* effect.pipe(Effect.provide(locations.get(requestRef(request))), locationErrors)
+        return yield* effect.pipe(Effect.provide(locations.get(requestRef(request, binding))), locationErrors)
       }),
     )
   }),

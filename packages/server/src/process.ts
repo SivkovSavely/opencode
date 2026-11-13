@@ -24,6 +24,8 @@ import { createRoutes } from "./routes"
 import { ServerInfo } from "./server-info"
 import { Status } from "./service-status"
 import type { ServerOptions } from "./options"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
+import { ManagedWorkspaceHttp } from "./managed-workspace"
 
 export interface Lifecycle<E = never, R = never> {
   readonly onListen: (
@@ -55,6 +57,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   remoteURLs?: () => ReadonlyArray<string>,
 ) {
   const password = options.password
+  const binding = yield* ManagedWorkspace.Policy
   if (!password) return yield* Effect.fail(new Error("Missing server password"))
   yield* HangDiagnostics.scoped(options.app?.version ?? "unknown")
   const hostname = options.hostname ?? "127.0.0.1"
@@ -77,6 +80,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       (transform ? transform(app) : app).pipe(
         HttpMiddleware.compression(),
         HttpMiddleware.cors({ allowedOrigins: (origin) => isAllowedCorsOrigin(origin, options), maxAge: 86_400 }),
+        (app) => ManagedWorkspaceHttp.guard(app, binding),
       ),
       errorResponseLogger,
     )
@@ -123,7 +127,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       )
     }
     // Schedules fire from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
-    yield* Effect.forkIn(Context.get(context, Schedule.Service).run, applicationScope)
+    if (!binding) yield* Effect.forkIn(Context.get(context, Schedule.Service).run, applicationScope)
     yield* Ref.set(application, Option.some(Context.get(context, HttpRouter.HttpRouter).asHttpEffect()))
     yield* status.ready
     const bus = Context.get(context, Bus.Service)

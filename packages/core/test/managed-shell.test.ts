@@ -21,6 +21,7 @@ import { AbsolutePath } from "../src/schema.js"
 import { ManagedCommand } from "../src/managed-command.js"
 import { ManagedCommandTable } from "../src/managed-command.sql.js"
 import { ManagedProfile } from "../src/managed-profile.js"
+import { ManagedAccess } from "../src/managed-access.js"
 import { Permission } from "../src/permission.js"
 import { PluginSupervisor } from "../src/plugin/supervisor.js"
 import { Session } from "../src/session.js"
@@ -53,6 +54,7 @@ const plugins = makeLocationNode({
   name: "test/managed-shell-plugin",
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
+    Database.node,
     ManagedCommand.node,
     Location.node,
     SessionRetirement.node,
@@ -69,12 +71,16 @@ const plugins = makeLocationNode({
 })
 
 describe.skipIf(!managedCapability.available)("managed shell native execution", () => {
-  for (const mode of ["success", "stale", "outside", "background", "stop", "retire"] as const) {
+  for (const mode of [
+    "success", "readonly", "lookalike", "ordered-allow", "ordered-deny",
+    "stale", "outside", "background", "stop", "retire",
+  ] as const) {
     it.live(`native execution -> provider step -> real shell: ${mode}`, () =>
       Effect.gen(function* () {
         const fixture = yield* Effect.acquireRelease(Effect.promise(managedFixture), (value) =>
           Effect.promise(() => value[Symbol.asyncDispose]()),
         )
+        const readOnly = mode === "readonly" || mode === "ordered-deny"
         const model = SessionRunnerModel.resolved(
           LanguageModel.make({ id: "test", provider: "test", route: OpenAIChat.route }),
           {
@@ -139,6 +145,7 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
           LayerNode.group([Database.node, Session.node, SessionExecution.node, SessionProjector.node]),
           [
             Global.node.replace(tempGlobalLayer),
+            Config.node.replace(Config.configured({ system: false, global: false, project: false })),
             offlineModels,
             Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
             PluginSupervisor.node.replace(
@@ -157,7 +164,9 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
                       command:
                         mode === "stop" || mode === "retire"
                           ? "touch ran; exec /usr/bin/sleep 60"
-                          : "printf native; touch ran",
+                          : readOnly
+                            ? "printf native; if touch ran; then exit 77; fi; mkdir /tmp/build; printf scratch > /tmp/build/result"
+                            : "printf native; touch ran",
                       ...(mode === "outside" ? { workdir: "/tmp" } : {}),
                       ...(mode === "background" ? { background: true } : {}),
                     },
@@ -170,7 +179,7 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
               }),
             ),
           ],
-        )
+        ).pipe(Layer.provide(Layer.succeed(ManagedProfile.Policy, policy)))
         yield* Effect.gen(function* () {
           const sessions = yield* Session.Service
           const execution = yield* SessionExecution.Service
@@ -178,7 +187,19 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
           const session = yield* sessions.create({
             location: Location.Ref.make({ directory: AbsolutePath.make(fixture.workspace) }),
             model: model.ref,
+            ...(mode === "readonly" ? { agent: Agent.ID.make("reviewer") } : {}),
+            ...(mode === "lookalike" ? { agent: Agent.ID.make("reviewer-extra") } : {}),
+            ...(mode === "ordered-allow" || mode === "ordered-deny"
+              ? {
+                  permissions: [
+                    { action: "edit", resource: "*", effect: mode === "ordered-allow" ? "deny" : "allow" },
+                    { action: "edit", resource: "*", effect: mode === "ordered-allow" ? "allow" : "deny" },
+                  ] satisfies Permission.Ruleset,
+                }
+              : {}),
           })
+          if (mode === "readonly" || mode === "lookalike" || mode === "ordered-allow" || mode === "ordered-deny")
+            expect(yield* ManagedAccess.recorded(db, session.id)).toBe(readOnly)
           const running = yield* execution.resume(session.id).pipe(Effect.forkScoped)
           if (mode === "stop" || mode === "retire") {
             yield* Effect.promise(async () => {
@@ -195,7 +216,7 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
           expect(captured?.session_id).toBe(session.id)
           expect(providerRequests).toBe(1)
           const rows = yield* db.select().from(ManagedCommandTable)
-          const admitted = mode === "success" || mode === "stop" || mode === "retire"
+          const admitted = mode === "success" || mode === "readonly" || mode === "lookalike" || mode === "ordered-allow" || mode === "ordered-deny" || mode === "stop" || mode === "retire"
           expect(rows).toHaveLength(admitted ? 1 : 0)
           if (admitted)
             expect(rows[0]).toMatchObject({
@@ -204,7 +225,7 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
               owner: captured?.owner,
               fence: captured?.fence,
             })
-          if (mode === "success")
+          if (mode === "success" || mode === "readonly" || mode === "lookalike" || mode === "ordered-allow" || mode === "ordered-deny")
             expect((yield* db.select().from(SessionMessageTable).get())?.data).toMatchObject({
               content: [
                 {
@@ -223,7 +244,7 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
                 },
               ],
             })
-          expect(yield* Effect.promise(() => Bun.file(path.join(fixture.workspace, "ran")).exists())).toBe(admitted)
+          expect(yield* Effect.promise(() => Bun.file(path.join(fixture.workspace, "ran")).exists())).toBe(admitted && !readOnly)
           if (mode === "retire") expect((yield* execution.retire(session.id)).commandStatus).toBe("unknown")
         }).pipe(Effect.provide(layer))
       }),

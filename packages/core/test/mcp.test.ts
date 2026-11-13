@@ -16,6 +16,7 @@ import { McpEvent } from "@opencode/schema/mcp-event"
 import { ConfigPolicy } from "@opencode/schema/config/policy"
 import { Config } from "@opencode/core/config"
 import { ConfigMcpPlugin } from "@opencode/core/config/plugin/mcp"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { Credential } from "@opencode/core/credential"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -391,6 +392,26 @@ function resourceMcpLayer(
     ),
   )
 }
+
+testEffect(Layer.empty).live(
+  "managed generic MCP refuses even disabled configuration without starting its marker command",
+  () =>
+    Effect.gen(function* () {
+      const temporary = yield* tmpdirScoped()
+      const marker = path.join(temporary.path, "must-not-execute")
+      const result = yield* Layer.build(
+        resourceMcpLayer(
+          new ConfigMCP.Local({
+            type: "local",
+            disabled: true,
+            command: [process.execPath, "-e", `await Bun.write(${JSON.stringify(marker)}, "executed")`],
+          }),
+        ),
+      ).pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.exit)
+      expect(result._tag).toBe("Failure")
+      expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+    }),
+)
 
 const connect = (server: string, config: typeof ConfigMCP.Server.Type, directory: string) =>
   McpClient.connect(server, config, directory).pipe(Effect.provide(hostEnvironmentLayer))

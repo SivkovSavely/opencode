@@ -1,9 +1,9 @@
 export * as HistoricalFence from "./historical-fence.js"
 
-import { Clock, Effect, Schema } from "effect"
+import { Clock, Effect, Option, Schema } from "effect"
 import { sql } from "drizzle-orm"
 import { createHash, createPublicKey, verify } from "node:crypto"
-import { Attestation, Rejected, type Binding } from "@opencode/schema/historical-fence"
+import { Attestation, Binding, Pruned, Rejected } from "@opencode/schema/historical-fence"
 import type { Database } from "./database/database.js"
 import type { SessionSchema } from "./session/schema.js"
 export { Attestation, Rejected, type Binding } from "@opencode/schema/historical-fence"
@@ -103,6 +103,45 @@ export const identity = Effect.fn("HistoricalFence.identity")(function* (db: Dat
     .pipe(Effect.orDie)
   if (!row) return yield* Effect.die(new Error("Historical fence database identity is missing"))
   return row.database_id
+})
+
+/** Placement evidence for existing replay paths only; retirement membership alone proves no placement. */
+export const replayBinding = Effect.fn("HistoricalFence.replayBinding")(function* (
+  db: Database.Interface["db"],
+  sessionID: SessionSchema.ID,
+  operation: "prune" | "retire",
+) {
+  const stored = yield* db.get<{ binding: string; receipt: string; root_id: string }>(
+    sql`SELECT binding, receipt, root_id FROM session_prune WHERE session_id = ${sessionID}`,
+  )
+  if (stored) {
+    const binding = Schema.decodeUnknownOption(Schema.fromJsonString(Binding))(stored.binding)
+    const receipt = Schema.decodeUnknownOption(Schema.fromJsonString(Pruned))(stored.receipt)
+    if (
+      Option.isNone(binding) ||
+      Option.isNone(receipt) ||
+      receipt.value.sessionID !== sessionID ||
+      receipt.value.rootSessionID !== stored.root_id ||
+      (operation === "retire" && stored.root_id !== sessionID) ||
+      binding.value.databaseID !== (yield* identity(db))
+    )
+      return undefined
+    return binding.value
+  }
+  if (operation !== "retire") return undefined
+  const evidence = yield* db.get<{ payload: string }>(
+    sql`SELECT payload FROM historical_fence_evidence WHERE root_session_id = ${sessionID}`,
+  )
+  if (!evidence) return undefined
+  // Enrollment already verified and immutably stored this proof. Do not create a historical Session.
+  const proof = Schema.decodeUnknownOption(Schema.fromJsonString(Attestation))(evidence.payload)
+  if (
+    Option.isNone(proof) ||
+    proof.value.rootSessionID !== sessionID ||
+    proof.value.databaseID !== (yield* identity(db))
+  )
+    return undefined
+  return Binding.make(proof.value)
 })
 
 export const partialEvidence = Effect.fn("HistoricalFence.partialEvidence")(function* (

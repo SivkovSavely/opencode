@@ -134,6 +134,7 @@ const shellPluginSupervisor = makeLocationNode({
   name: "test/shell-plugins",
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
+    Database.node,
     ManagedCommand.node,
     Location.node,
     SessionRetirement.node,
@@ -1292,6 +1293,7 @@ describe("ShellTool", () => {
             }),
           ),
           deps: [
+            Database.node,
             ManagedCommand.node,
             Location.node,
             SessionRetirement.node,

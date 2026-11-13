@@ -6,6 +6,8 @@ import { Effect, Schema } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Skill } from "../../skill.js"
 import { Permission } from "../../permission.js"
+import { ManagedSkill } from "../../skill/managed.js"
+import { ManagedTool } from "../managed.js"
 
 export const name = "skill"
 
@@ -35,8 +37,9 @@ export const Plugin = {
     const fs = yield* FSUtil.Service
     const skills = yield* Skill.Service
     const permission = yield* Permission.Service
+    const managed = yield* ManagedSkill.context
     yield* ctx.tool
-      .transform((editor) =>
+      .transform((editor) => {
         editor.add({
           name,
           options: { codemode: false },
@@ -45,6 +48,25 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              if (managed.enabled) {
+                if (!(yield* managed.list()).some((skill) => skill.name === input.id))
+                  return yield* unableToLoad(input.id)
+                yield* permission.assert({
+                  action: name,
+                  resources: [input.id],
+                  save: [input.id],
+                  sessionID: context.sessionID,
+                  agent: context.agent,
+                  source: { type: "tool", messageID: context.messageID, id: context.id },
+                })
+                const skill = yield* managed.read(input.id)
+                if (!skill) return yield* unableToLoad(input.id)
+                return {
+                  name: Skill.Name.make(skill.name),
+                  directory: `managed:${skill.name}`,
+                  output: [`<skill_content name="${skill.name}">`, skill.content, "</skill_content>"].join("\n"),
+                }
+              }
               const skill = yield* skills.get(input.id)
               if (!skill) return yield* unableToLoad(input.id)
               return yield* Effect.gen(function* () {
@@ -59,14 +81,16 @@ export const Plugin = {
                 return { name: skill.name, ...(yield* Skill.prepare(fs, skill)) }
               }).pipe(Effect.mapError((error) => unableToLoad(input.id, error)))
             }).pipe(
+              Effect.mapError((error) => unableToLoad(input.id, error)),
               Effect.map((output) => ({
                 output,
                 content: output.output,
                 metadata: { name: output.name, directory: output.directory },
               })),
             ),
-        }),
-      )
+        })
+        ManagedTool.register(editor.get(name))
+      })
       .pipe(Effect.orDie)
   }),
 }

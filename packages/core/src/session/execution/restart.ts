@@ -14,6 +14,7 @@ import { SubagentJob } from "../subagent-job.js"
 import { SessionChild } from "../child.js"
 import { Database } from "../../database/database.js"
 import { ManagedTask } from "../managed-task.js"
+import { ManagedWorkspace } from "../../managed-workspace.js"
 
 export interface Options {
   /**
@@ -54,6 +55,19 @@ export const layer = (options?: Options) =>
     Service,
     Effect.gen(function* () {
       const store = yield* SessionStore.Service
+      const binding = yield* ManagedWorkspace.Policy
+      const bound = (id: Session.ID) =>
+        store
+          .get(id)
+          .pipe(
+            Effect.map(
+              (session) =>
+                !binding ||
+                (!!session &&
+                  session.location.directory === binding.directory &&
+                  session.location.workspaceID === undefined),
+            ),
+          )
       const execution = yield* SessionExecution.Service
       const jobs = yield* Job.Service
       const sessions = yield* Session.Service
@@ -188,8 +202,17 @@ export const layer = (options?: Options) =>
             // Admit shell outcomes before a recovered child can start its first model request.
             pending.toSorted((a, b) => Number(a.recovery.kind === "subagent") - Number(b.recovery.kind === "subagent")),
             Effect.fnUntraced(function* (background) {
+              if (
+                !(yield* bound(
+                  background.recovery.kind === "subagent"
+                    ? background.recovery.parentSessionID
+                    : background.recovery.sessionID,
+                ))
+              )
+                return
               if ((yield* jobs.get(background.id))?.status === "running") return
               const recovery = background.recovery
+              if (recovery.kind === "subagent" && !(yield* bound(recovery.childSessionID))) return
               if (recovery.kind !== "subagent") return yield* recoverToolJob(background, recovery)
               yield* recoverSubagent(background, recovery)
             }),
@@ -199,6 +222,7 @@ export const layer = (options?: Options) =>
           // Linkage is written before Job.start/background, so a crash in that window is discoverable too.
           const recorded = new Set(pending.map((background) => background.notificationID))
           for (const link of yield* children.pending()) {
+            if (!(yield* bound(link.parent_id)) || !(yield* bound(link.child_id))) continue
             if (yield* ManagedTask.read(db, link.child_id)) continue
             if (recorded.has(link.notification_id)) continue
             yield* recoverSubagent(
@@ -241,7 +265,12 @@ export const layer = (options?: Options) =>
           const resumed = yield* execution.active
           yield* Effect.forEach(
             (yield* execution.prepareRecovery).filter((sessionID) => !resumed.has(sessionID)),
-            (sessionID) => execution.recover(sessionID).pipe(Effect.ignoreCause, Effect.forkIn(scope)),
+            (sessionID) =>
+              bound(sessionID).pipe(
+                Effect.flatMap((allowed) => (allowed ? execution.recover(sessionID) : Effect.void)),
+                Effect.ignoreCause,
+                Effect.forkIn(scope),
+              ),
             { concurrency: "unbounded", discard: true },
           )
         }).pipe(

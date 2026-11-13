@@ -1,6 +1,6 @@
 export * as SessionQueueStore from "./queue-store.js"
 
-import { ManagedTask } from "./managed-task.js"
+import { ManagedInput } from "./managed-input.js"
 
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { Clock, Effect, Schema } from "effect"
@@ -175,6 +175,12 @@ export function make(
   const submit = Effect.fn("SessionQueue.submit")((scope: Scope, input: SessionQueue.Submit) =>
     transact(
       Effect.gen(function* () {
+        yield* ManagedInput.assert(input.payload).pipe(
+          Effect.mapError(
+            () => new Error({ code: "forbidden", message: "Managed queue refuses unsafe prompt authority" }),
+          ),
+        )
+        const { ManagedTask } = yield* Effect.promise(() => import("./managed-task.js"))
         yield* ManagedTask.reject(db, scope.sessionID)
         yield* SessionRetirement.assertOpen(db, scope.sessionID)
         yield* checkScope(scope)
@@ -226,6 +232,7 @@ export function make(
   const update = Effect.fn("SessionQueue.update")((scope: Scope, input: SessionQueue.Update) =>
     transact(
       Effect.gen(function* () {
+        const { ManagedTask } = yield* Effect.promise(() => import("./managed-task.js"))
         yield* ManagedTask.reject(db, scope.sessionID)
         yield* checkScope(scope)
         const request = yield* Schema.decodeUnknownEffect(SessionQueue.Update)(input).pipe(

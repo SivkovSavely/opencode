@@ -4,6 +4,7 @@ import { Instance } from "./instance.js"
 import { Location } from "./location.js"
 import { LocationLifecycle } from "./location-lifecycle.js"
 import { LocationServiceMap } from "./location-service-map.js"
+import { ManagedWorkspace } from "./managed-workspace.js"
 
 export { LocationServiceMap } from "./location-service-map.js"
 
@@ -16,14 +17,17 @@ export function buildLocationServiceMap(
     LocationServiceMap.Service,
     Effect.gen(function* () {
       const owner = yield* Effect.scope
+      const binding = yield* ManagedWorkspace.Policy
       const builds = MutableHashMap.empty<Location.Ref, { close?: Effect.Effect<void> }>()
       const inner: LayerMap.LayerMap<Location.Ref, LocationServices, Instance.Error> = yield* LayerMap.make(
         (ref: Location.Ref) => {
           const build: { close?: Effect.Effect<void> } = {}
           MutableHashMap.set(builds, ref, build)
           return Layer.fromBuild((memoMap, scope) =>
-            Effect.suspend(() =>
-              Effect.logDebug("location initialization started", {
+            Effect.suspend(() => {
+              if (binding && (ref.directory !== binding.directory || ref.workspaceID !== undefined))
+                return Effect.die(new Error("Managed workspace refuses foreign Location construction"))
+              return Effect.logDebug("location initialization started", {
                 directory: ref.directory,
                 workspaceID: ref.workspaceID,
               }).pipe(
@@ -39,8 +43,8 @@ export function buildLocationServiceMap(
                         : "failure",
                   }),
                 ),
-              ),
-            ).pipe(
+              )
+            }).pipe(
               // RcMap automatically drops *any* interrupted exit. Preserve mixed
               // failure evidence as a cached defect instead of treating it as abandonment.
               Effect.catchCause((cause) =>

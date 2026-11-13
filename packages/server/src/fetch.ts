@@ -8,6 +8,8 @@ import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { isAllowedCorsOrigin } from "./cors"
 import { createRoutes } from "./routes"
 import type { ServerOptions } from "./options"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
+import { ManagedWorkspaceHttp } from "./managed-workspace"
 
 export interface BootOptions {
   /**
@@ -40,6 +42,8 @@ export interface BootOptions {
  * next boot, and the sweep is a no-op when nothing is suspended.
  */
 export const make = Effect.fn("ServerFetch.make")(function* (options: ServerOptions = {}, boot: BootOptions = {}) {
+  const binding = yield* ManagedWorkspace.Policy
+  if (binding && !options.password) return yield* Effect.fail(new Error("Dedicated fetch serving requires a password"))
   yield* HangDiagnostics.scoped(options.app?.version ?? "unknown")
   const context = yield* Layer.build(
     createRoutes(options, () => [], boot.overrides ?? []).pipe(Layer.provide(HttpServer.layerServices)),
@@ -51,6 +55,7 @@ export const make = Effect.fn("ServerFetch.make")(function* (options: ServerOpti
     .asHttpEffect()
     .pipe(
       HttpMiddleware.cors({ allowedOrigins: (origin) => isAllowedCorsOrigin(origin, options), maxAge: 86_400 }),
+      (app) => ManagedWorkspaceHttp.guard(app, binding),
       HttpEffect.toWebHandlerWith(context),
     )
 })

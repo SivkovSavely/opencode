@@ -5,6 +5,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { Context, Effect, Option, Schema } from "effect"
 import { Npm } from "@opencode/util/npm"
+import { ManagedWorkspace } from "./managed-workspace.js"
 
 export class Error extends Schema.TaggedError<Error>()("ManagedProfile.Error", {
   message: Schema.String,
@@ -60,7 +61,7 @@ export const workQueueEnvironment = process.env.OPENCODE_MANAGED_WORK_QUEUE
 export const startup = capture(
   process.env.OPENCODE_MANAGED_PROFILE,
   process.env.OPENCODE_MANAGED_PLUGIN_ALLOWLIST,
-  process.env.OPENCODE_MANAGED_WORKSPACE,
+  ManagedWorkspace.startup?.directory,
   process.env.OPENCODE_MANAGED_RUST_TOOLCHAIN,
 )
 

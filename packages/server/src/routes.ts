@@ -57,6 +57,8 @@ import { sessionLocationLayer } from "./middleware/session-location"
 import { ServerInfo } from "./server-info"
 import type { ServerOptions } from "./options"
 import { WorkspaceTargets } from "./workspace"
+import { ManagedWorkspaceHttp } from "./managed-workspace"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
 
 const applicationServiceNodes = [
   Global.node,
@@ -99,13 +101,21 @@ export function createRoutes(
   serviceURLs: () => ReadonlyArray<string> = () => [],
   overrides: LayerNode.Replacements = [],
 ) {
-  return makeRoutes(
-    options.password
-      ? ServerAuth.Config.configLayer({ password: Option.some(options.password) })
-      : ServerAuth.Config.layer,
-    options,
-    serviceURLs,
-    overrides,
+  return Layer.unwrap(
+    Effect.gen(function* () {
+      if ((yield* ManagedWorkspace.Policy) && !options.password)
+        return yield* Effect.die(
+          new Error("Dedicated network routes require a password; trusted in-process hosts use createEmbeddedRoutes"),
+        )
+      return makeRoutes(
+        options.password
+          ? ServerAuth.Config.configLayer({ password: Option.some(options.password) })
+          : ServerAuth.Config.layer,
+        options,
+        serviceURLs,
+        overrides,
+      )
+    }),
   )
 }
 
@@ -207,6 +217,7 @@ function makeRoutes<AuthError, AuthServices>(
         Layer.provide(schemaErrorLayer),
         Layer.provide(auth),
         HttpRouter.provideRequest(requestServices),
+        Layer.merge(ManagedWorkspaceHttp.layer.pipe(Layer.provide(services))),
         Layer.provideMerge(services),
         Layer.provideMerge(HttpRouter.layer),
       )

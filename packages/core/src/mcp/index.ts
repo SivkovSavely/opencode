@@ -1,4 +1,5 @@
 export * as Mcp from "./index.js"
+import { ManagedProfile } from "../managed-profile.js"
 
 import { Mcp } from "@opencode/schema/mcp"
 import { McpEvent } from "@opencode/schema/mcp-event"
@@ -234,6 +235,7 @@ export const layer = (options?: Options) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
+      const profile = yield* ManagedProfile.Policy
       const location = yield* Location.Service
       const environment = yield* Environment.Service
       const bus = yield* Bus.Service
@@ -669,6 +671,10 @@ export const layer = (options?: Options) =>
       })
 
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
+        if (profile.enabled)
+          return yield* Effect.die(
+            new Error("Managed profile refuses generic configured MCP, including disabled servers"),
+          )
         const previous = entries.get(name)
         if (previous) yield* disposeServer(name, previous)
         const entry: ServerEntry = {
@@ -738,6 +744,7 @@ export const layer = (options?: Options) =>
       // The handshake runs interruptibly and outside the lock, so a stalled client never blocks detach or
       // fallback for its name; the lock only guards adding the finished connection to the stack.
       const attach = Effect.fnUntraced(function* (name: ServerName, transport: Transport) {
+        if (profile.enabled) return yield* Effect.die(new Error("Managed profile refuses attached MCP"))
         const { McpClient } = yield* Effect.promise(() => import("./client.js"))
         const scope = yield* Effect.acquireRelease(Scope.fork(root), (scope) => Scope.close(scope, Exit.void))
         // The client registers its own close only once initialized; closing the scope mid-handshake (caller
@@ -804,6 +811,10 @@ export const layer = (options?: Options) =>
       const reconcileLock = Semaphore.makeUnsafe(1)
       const reconcile = Effect.fnUntraced(function* () {
         const servers = state.get().servers
+        if (profile.enabled && servers.size)
+          return yield* Effect.die(
+            new Error("Managed profile refuses generic configured MCP, including disabled servers"),
+          )
         if (!applied && entries.size === 0) {
           for (const [name, server] of servers) {
             entries.set(name, {

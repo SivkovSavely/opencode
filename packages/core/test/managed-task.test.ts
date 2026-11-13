@@ -14,6 +14,7 @@ import { Bus } from "../src/bus.js"
 import { ProjectTable } from "../src/project/sql.js"
 import { ManagedCommand } from "../src/managed-command.js"
 import { ManagedTask } from "../src/session/managed-task.js"
+import { ManagedAccess } from "../src/managed-access.js"
 import { ManagedTaskClaimTable, ManagedTaskTable } from "../src/session/managed-task.sql.js"
 import { SessionInboxTable, SessionTable } from "../src/session/sql.js"
 import { SessionSchema } from "../src/session/schema.js"
@@ -31,9 +32,58 @@ import { tmpdirScoped } from "./fixture/tmpdir.js"
 import { testEffect } from "./lib/effect.js"
 
 const nodes = LayerNode.group([Database.node, Bus.node, SessionStore.node, SessionProjector.node, SessionInbox.node])
-const it = testEffect(Layer.empty)
+const it = testEffect(Layer.succeed(ManagedAccess.Policy, []))
 const agent = Agent.ID.make("reviewer")
 const policy = [{ action: "shell", resource: "blocked*", effect: "deny" as const }]
+
+it.live("native Task reservations inherit positive root restrictions across reopen and identity replacement", () =>
+  Effect.gen(function* () {
+    const temporary = yield* tmpdirScoped()
+    const filename = path.join(temporary.path, "readonly.sqlite")
+    const first = yield* connection(filename, temporary.path)
+    const root = yield* seed(first, temporary.path)
+    yield* ManagedAccess.classify(first.db, root, { agent: "reviewer", policies: [] }).pipe(
+      Effect.provideService(ManagedAccess.Policy, ManagedAccess.capture(undefined)),
+    )
+    const call = yield* captured(first, root)
+    yield* reserve(first, call)
+    expect(yield* ManagedAccess.recorded(first.db, call.input.sessionID)).toBe(true)
+    expect((yield* ManagedTask.read(first.db, call.input.sessionID))?.policy).toEqual([...call.input.policy, ManagedAccess.ceiling])
+    yield* Scope.close(first.scope, Exit.void)
+    const reopened = yield* connection(filename, temporary.path)
+    expect(yield* ManagedAccess.classify(reopened.db, root, { agent: "build", policies: [] })).toBe(true)
+    expect(yield* ManagedAccess.recorded(reopened.db, call.input.sessionID)).toBe(true)
+    expect((yield* ManagedTask.read(reopened.db, call.input.sessionID))?.policy.at(-1)).toEqual(ManagedAccess.ceiling)
+  }),
+)
+
+it.live("effective path edit denial remains an inherited Task ceiling after reopen and policy relaxation", () =>
+  Effect.gen(function* () {
+    const temporary = yield* tmpdirScoped()
+    const filename = path.join(temporary.path, "edit-denial.sqlite")
+    const first = yield* connection(filename, temporary.path)
+    const root = yield* seed(first, temporary.path)
+    expect(
+      yield* ManagedAccess.classify(first.db, root, {
+        agent: "build",
+        policies: [[{ action: "edit", resource: "src/private.ts", effect: "deny" }]],
+      }),
+    ).toBe(true)
+    const call = yield* captured(first, root)
+    yield* reserve(first, call)
+    expect(yield* ManagedAccess.recorded(first.db, call.input.sessionID)).toBe(true)
+    yield* Scope.close(first.scope, Exit.void)
+    const reopened = yield* connection(filename, temporary.path)
+    expect(
+      yield* ManagedAccess.classify(reopened.db, root, {
+        agent: "build",
+        policies: [[{ action: "edit", resource: "*", effect: "allow" }]],
+      }),
+    ).toBe(true)
+    expect(yield* ManagedAccess.recorded(reopened.db, call.input.sessionID)).toBe(true)
+    expect((yield* ManagedTask.read(reopened.db, call.input.sessionID))?.policy.at(-1)).toEqual(ManagedAccess.ceiling)
+  }),
+)
 
 it.live("native reservations persist exact ancestry and creation policy through depth eight, never nine", () =>
   Effect.gen(function* () {
