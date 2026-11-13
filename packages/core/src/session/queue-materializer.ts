@@ -30,6 +30,7 @@ import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
 import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
+import { ManagedInput } from "./managed-input.js"
 import { SessionQueueStore } from "./queue-store.js"
 import { SessionQueueFormat } from "./queue-format.js"
 import { SessionRunnerModel } from "./runner/model.js"
@@ -110,6 +111,15 @@ const layer = Layer.effect(
 
     return Service.of({
       prepare: Effect.fn("SessionQueue.prepare")(function* ({ entry, messageID }) {
+        yield* ManagedInput.assert(entry.payload).pipe(
+          Effect.mapError(
+            () =>
+              new SessionQueueStore.Error({
+                code: "forbidden",
+                message: "Managed queue refuses unsafe pending authority",
+              }),
+          ),
+        )
         yield* plugins.awaitActivation
         const session = yield* store.get(entry.sessionID)
         if (
@@ -239,6 +249,15 @@ const layer = Layer.effect(
         }
       }),
       execute: Effect.fn("SessionQueue.execute")(function* (input) {
+        yield* ManagedInput.assert({ subtasks: input.prepared.tasks }).pipe(
+          Effect.mapError(
+            () =>
+              new SessionQueueStore.Error({
+                code: "forbidden",
+                message: "Managed queue refuses prepared child authority",
+              }),
+          ),
+        )
         const session = yield* store.get(input.sessionID)
         if (!session)
           return yield* new SessionQueueStore.Error({ code: "not-found", message: "Session no longer exists" })

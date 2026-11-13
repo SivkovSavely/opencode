@@ -2,9 +2,10 @@ export * as SkillInstructions from "./instructions.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Schema } from "effect"
-import type { PermissionPolicy } from "../permission/policy.js"
+import { PermissionPolicy } from "../permission/policy.js"
 import { Skill } from "../skill.js"
 import { Instructions } from "../instructions/index.js"
+import { ManagedSkill } from "./managed.js"
 
 const Summary = Schema.Struct({
   id: Skill.ID,
@@ -56,16 +57,25 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const skills = yield* Skill.Service
+    const managed = yield* ManagedSkill.context
 
     return Service.of({
       load: Effect.fn("SkillInstructions.load")(function* (policy) {
-        const available = Skill.available(yield* skills.list(), policy)
-          .flatMap((skill) =>
-            skill.description === undefined || skill.autoinvoke === false
-              ? []
-              : [{ id: skill.id, name: skill.name, description: skill.description }],
-          )
-          .toSorted((a, b) => a.id.localeCompare(b.id))
+        const available = managed.enabled
+          ? (yield* managed.list())
+              .filter((skill) => PermissionPolicy.evaluate(policy, "skill", skill.name).effect !== "deny")
+              .map((skill) => ({
+                id: Skill.ID.make(skill.name),
+                name: Skill.Name.make(skill.name),
+                description: skill.description,
+              }))
+          : Skill.available(yield* skills.list(), policy)
+              .flatMap((skill) =>
+                skill.description === undefined || skill.autoinvoke === false
+                  ? []
+                  : [{ id: skill.id, name: skill.name, description: skill.description }],
+              )
+              .toSorted((a, b) => a.id.localeCompare(b.id))
         return Instructions.make<ReadonlyArray<Summary>>({
           key: Instructions.Key.make("core/skill-guidance"),
           codec: Schema.toCodecJson(Schema.Array(Summary)),

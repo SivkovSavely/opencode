@@ -18,7 +18,7 @@ import { databaseHistory, previousDatabaseHistory, previousV2Migrations } from "
 import { failedCleanupProbe, identifierProbe, resultNamesProbe, snapshotProbe } from "./fixture/database-probe"
 import { it } from "./lib/effect"
 
-for (const state of ["native", "retirement", "managed", "historical"] as const)
+for (const state of ["native", "retirement", "managed", "historical", "task"] as const)
   it.live(`upgrades native automation from ${state} lineage`, () =>
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()
@@ -42,15 +42,17 @@ for (const state of ["native", "retirement", "managed", "historical"] as const)
         "20261113003352_managed_task_claim",
         "20261113003400_managed_task_claim_guards",
       ])
+      const access = new Set(["20261113133253_managed_read_only", "20261113133300_managed_read_only_guards"])
       yield* Effect.gen(function* () {
         const db = yield* EffectDrizzleSqlite.makeWithDefaults()
         yield* DatabaseMigration.applyOnly(
           db,
           migrations.filter(
             (migration) =>
-              !task.has(migration.id) &&
-              (state === "historical" || !historical.has(migration.id)) &&
-              (state === "managed" || state === "historical" || !managed.has(migration.id)) &&
+              !access.has(migration.id) &&
+              (state === "task" || !task.has(migration.id)) &&
+              (state === "historical" || state === "task" || !historical.has(migration.id)) &&
+              (state === "managed" || state === "historical" || state === "task" || !managed.has(migration.id)) &&
               (state !== "native" || !retirement.has(migration.id)),
           ),
         )
@@ -71,7 +73,7 @@ for (const state of ["native", "retirement", "managed", "historical"] as const)
           yield* database.db.all(
             "SELECT id FROM migration WHERE id LIKE '20261112%' OR id LIKE '20261113%' ORDER BY id",
           ),
-        ).toEqual([...retirement, ...managed, ...historical, ...task].sort().map((id) => ({ id })))
+        ).toEqual([...retirement, ...managed, ...historical, ...task, ...access].sort().map((id) => ({ id })))
         expect(
           yield* database.db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'automation'"),
         ).toEqual([{ name: "automation" }])
@@ -95,6 +97,11 @@ for (const state of ["native", "retirement", "managed", "historical"] as const)
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('managed_task_reserve', 'managed_task_claimed') ORDER BY name",
           ),
         ).toEqual([{ name: "managed_task_claimed" }, { name: "managed_task_reserve" }])
+        expect(
+          yield* database.db.all(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('managed_read_only_delete', 'managed_read_only_update') ORDER BY name",
+          ),
+        ).toEqual([{ name: "managed_read_only_delete" }, { name: "managed_read_only_update" }])
       }).pipe(
         Effect.provide(layer({ path: filename })),
         Effect.provideService(Global.Service, Global.make({ data: directory.path })),
@@ -713,6 +720,18 @@ const incompatibleStages = [
     through: "20261113000000_managed_task_guards",
     change: "CREATE TABLE managed_task_claim (session_id TEXT PRIMARY KEY)",
     reason: ["managed_task_claim", "20261113003352_managed_task_claim"],
+  },
+  {
+    name: "missing completed managed read-only table",
+    through: "20261113133253_managed_read_only",
+    change: "DROP TABLE managed_read_only",
+    reason: ["managed_read_only", "20261113133253_managed_read_only"],
+  },
+  {
+    name: "managed read-only table ahead of journal",
+    through: "20261113003400_managed_task_claim_guards",
+    change: "CREATE TABLE managed_read_only (session_id TEXT PRIMARY KEY)",
+    reason: ["managed_read_only", "20261113133253_managed_read_only"],
   },
   {
     name: "schema ahead of its migration journal",

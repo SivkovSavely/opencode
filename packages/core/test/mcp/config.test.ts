@@ -2,6 +2,9 @@ import { describe, expect } from "bun:test"
 import { McpEvent } from "@opencode/schema/mcp-event"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { Mcp } from "@opencode/core/mcp/index"
+import { ManagedProfile } from "@opencode/core/managed-profile"
+import { tmpdirScoped } from "../fixture/tmpdir"
+import path from "node:path"
 import { State } from "@opencode/core/state"
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { TestClock } from "effect/testing"
@@ -35,6 +38,24 @@ const local = (fields: Partial<ConfigMCP.Local> = {}): typeof ConfigMCP.Server.T
 })
 
 describe("MCP config", () => {
+  it.live("managed generic MCP refuses disabled configuration without starting its command", () =>
+    Effect.gen(function* () {
+      const temporary = yield* tmpdirScoped()
+      const marker = path.join(temporary.path, "must-not-execute")
+      const fixture = yield* world
+      const result = yield* fixture
+        .open({
+          servers: {
+            blocked: local({
+              command: [process.execPath, "-e", `await Bun.write(${JSON.stringify(marker)}, "executed")`],
+            }),
+          },
+        })
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.exit)
+      expect(result._tag).toBe("Failure")
+      expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+    }),
+  )
   it.live("reconnects only servers whose config changed, and keeps runtime adds and removes across reloads", () =>
     Effect.gen(function* () {
       const server = yield* serve({ era: "modern" })

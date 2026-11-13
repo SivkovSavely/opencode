@@ -21,6 +21,7 @@ import { Instance } from "./instance.js"
 import { Location } from "./location.js"
 import { LocationLifecycle } from "./location-lifecycle.js"
 import { LocationServiceMap } from "./location-service-map.js"
+import { ManagedWorkspace } from "./managed-workspace.js"
 
 export { LocationServiceMap } from "./location-service-map.js"
 
@@ -48,6 +49,7 @@ export function buildLocationServiceMap(
   // Memoized like any other layer, and given the host's memo map so Stage 1 reuses the globals it already built.
   return Layer.fromBuildMemo((memoMap, owner) =>
     Effect.gen(function* () {
+      const binding = yield* ManagedWorkspace.Policy
       // Forked first so it closes last: every default and private instance shuts down before Stage-1 globals.
       const globalScope = yield* Scope.fork(owner)
       let closed = false
@@ -126,6 +128,8 @@ export function buildLocationServiceMap(
           const tracked = entryScope(key)
           return Layer.fromBuild((memoMap, scope) =>
             Effect.gen(function* () {
+              if (binding && (key.ref.directory !== binding.directory || key.ref.workspaceID !== undefined))
+                return yield* Effect.die(new Error("Managed workspace refuses foreign Location construction"))
               yield* Effect.logDebug("location initialization started", {
                 directory: key.ref.directory,
                 workspaceID: key.ref.workspaceID,

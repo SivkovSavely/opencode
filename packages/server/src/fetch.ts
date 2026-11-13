@@ -10,6 +10,8 @@ import { RequestSite } from "./request-site"
 import { withoutParentSpan } from "./request-tracing"
 import { createRoutes } from "./routes"
 import type { ServerOptions } from "./options"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
+import { ManagedWorkspaceHttp } from "./managed-workspace"
 
 export interface BootOptions {
   /**
@@ -24,9 +26,11 @@ export const makeWithContext = Effect.fn("ServerFetch.makeWithContext")(function
   options: ServerOptions = {},
   boot: BootOptions = {},
 ) {
+  const binding = yield* ManagedWorkspace.Policy
+  if (binding && !options.password) return yield* Effect.fail(new Error("Dedicated fetch serving requires a password"))
   yield* HangDiagnostics.scoped(options.app?.version ?? "unknown")
   const context = yield* build(createRoutes(options, () => [], boot.overrides ?? []))
-  const handler = yield* serve(context, middleware(options))
+  const handler = yield* serve(context, flow(middleware(options), (app) => ManagedWorkspaceHttp.guard(app, binding)))
   return { handler, context }
 })
 

@@ -30,6 +30,7 @@ import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
+import { ManagedInput } from "./managed-input.js"
 import { SessionRevert } from "./revert.js"
 import { SessionShell } from "./shell.js"
 import { SessionSkill } from "./skill.js"
@@ -186,6 +187,7 @@ export const make = Effect.fn("Session.make")(function* () {
     (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          yield* ManagedInput.assert(input)
           const messageID = input.id ?? SessionMessage.ID.create()
           const managed = yield* ManagedTask.assertAdmission(database.db, sessionID, messageID, "user", input.text)
           yield* SessionRetirement.assertOpen(database.db, sessionID)

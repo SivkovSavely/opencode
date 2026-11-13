@@ -162,6 +162,7 @@ const toolPlugins = makeLocationNode({
   ),
   deps: [
     Agent.node,
+    Database.node,
     Bus.node,
     Config.node,
     Environment.node,

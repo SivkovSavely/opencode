@@ -5,6 +5,7 @@ import path from "path"
 import { Effect } from "effect"
 import { type ParseError, parse } from "jsonc-parser"
 import { FSUtil } from "@opencode/util/fs-util"
+import { ManagedProfile } from "../managed-profile.js"
 
 type ParseSource =
   | {
@@ -26,6 +27,8 @@ type SubstituteInput = ParseSource & {
 
 /** Apply {env:VAR} and {file:path} substitutions to config text. */
 export const substitute = Effect.fn("ConfigVariable.substitute")(function* (input: SubstituteInput) {
+  if ((yield* ManagedProfile.Policy).enabled && /\{file:[^}]+\}/.test(input.text))
+    return yield* new ManagedProfile.Error({ message: "Managed config refuses file substitutions" })
   const env = (escape: boolean) =>
     input.text.replace(/\{env:([^}]+)\}/g, (_, name: string) => {
       const value = (input.env?.[name] ?? process.env[name]) || ""

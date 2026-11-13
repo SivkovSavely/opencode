@@ -1,6 +1,8 @@
 export * as Session from "./session.js"
 
 import { ManagedTask } from "./session/managed-task.js"
+import { ManagedAccess } from "./managed-access.js"
+import { ManagedProfile } from "./managed-profile.js"
 export * from "./session/schema.js"
 
 import { DateTime, Effect, Layer, Context, Option, Stream } from "effect"
@@ -297,6 +299,8 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const app = yield* App.Service
     const database = yield* Database.Service
+    const startupProfile = yield* ManagedProfile.Policy
+    const readonlyNames = yield* ManagedAccess.Policy
     const db = database.db
     const bus = yield* Bus.Service
     const projects = yield* Project.Service
@@ -328,6 +332,17 @@ const layer = Layer.effect(
         if (location === undefined)
           return yield* Effect.die(new Error("Session.create requires either location or an existing parentID"))
         const project = yield* projects.resolve(location.directory)
+        const profile = startupProfile.enabled ? startupProfile : yield* ManagedProfile.Policy
+        const creationAgent = input.agent
+        const creationPolicies = yield* Effect.gen(function* () {
+          if (!profile.enabled || !creationAgent) return []
+          const { Agent } = yield* Effect.promise(() => import("./agent.js"))
+          return yield* Agent.Service.use((agents) => agents.resolve(creationAgent)).pipe(
+            Effect.provide(locations.get(location)),
+            Effect.map((agent) => agent?.permissions ?? []),
+            Effect.orDie,
+          )
+        })
         const projected = yield* bus
           .publish(
             SessionEvent.Created,
@@ -353,6 +368,10 @@ const layer = Layer.effect(
                 SessionRetirement.assertOpen(db, input.parentID ?? sessionID).pipe(
                   Effect.orDie,
                   Effect.andThen(input.parentID ? Effect.void : RetirementCoverage.created(db, sessionID)),
+                  Effect.andThen(profile.enabled ? ManagedAccess.classify(db, sessionID, {
+                    agent: input.agent, parentID: input.parentID,
+                    policies: [creationPolicies, input.permissions ?? parent?.permissions ?? []],
+                  }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames), Effect.asVoid) : Effect.void),
                 ),
             },
           )

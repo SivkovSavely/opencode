@@ -10,6 +10,7 @@ import { Skill } from "../skill.js"
 import { Config } from "../config.js"
 import { Flag } from "../flag.js"
 import { Global } from "@opencode/util/global"
+import { ManagedProfile } from "../managed-profile.js"
 import os from "os"
 import opencodeContent from "./skill/opencode.md" with { type: "text" }
 import reportContent from "./skill/report.md" with { type: "text" }
@@ -27,6 +28,7 @@ const REPORT_DESCRIPTION =
 export const Plugin = define({
   id: "opencode.skill",
   effect: Effect.fn(function* (ctx) {
+    if ((yield* ManagedProfile.Policy).enabled) return
     const reportContent = yield* reportContentWithDiagnostics(ctx.app)
     const api = yield* Flag.enabled("opencode_api")
     const skills = yield* Skill.Service
@@ -39,7 +41,9 @@ export const Plugin = define({
           description: OpencodeDescription,
           path: AbsolutePath.make("skill://opencode/SKILL.md"),
           // With opencode:// fetch, its API section points there instead of the `opencode api` command.
-          content: api ? OpencodeContent.replace(/## \[API\][^]*?(?=## \[Client\])/, `${apiContent}\n`) : OpencodeContent,
+          content: api
+            ? OpencodeContent.replace(/## \[API\][^]*?(?=## \[Client\])/, `${apiContent}\n`)
+            : OpencodeContent,
         }),
         api ? files : undefined,
       )

@@ -18,6 +18,7 @@ import { AbsolutePath } from "./schema.js"
 import { ConfigVariable } from "./config/variable.js"
 import { ConfigNormalize } from "./config/normalize.js"
 import { ConfigDiscovery } from "./config/discovery.js"
+import { ManagedProfile } from "./managed-profile.js"
 import { ConfigWatch } from "./config/watch.js"
 import { ConfigIntegration } from "./config/integration.js"
 import { ConfigManaged } from "./config/managed.js"
@@ -132,6 +133,15 @@ export const layer = (options?: Options) =>
     Effect.gen(function* () {
       const fs = yield* FSUtil.Service
       const location = yield* Location.Service
+      const profile = yield* ManagedProfile.Policy
+      const candidate = Effect.fnUntraced(function* (target: string) {
+        if (!profile.enabled) return false
+        const resolved = yield* fs.resolve(target)
+        const roots = yield* Effect.forEach([location.directory, location.project.directory], (root) =>
+          fs.resolve(root),
+        )
+        return roots.some((root) => FSUtil.contains(root, resolved))
+      })
       const watcher = yield* Watcher.Service
       const bus = yield* Bus.Service
       const credentials = yield* Credential.Service
@@ -183,6 +193,7 @@ export const layer = (options?: Options) =>
       })
 
       const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>) {
+        if (yield* candidate(filepath)) return
         const text = yield* fs.readFileStringSafe(filepath)
         if (text === undefined) return
         references.add(filepath)
@@ -267,6 +278,7 @@ export const layer = (options?: Options) =>
         plist: AbsolutePath,
         references: Set<string>,
       ) {
+        if (yield* candidate(plist)) return []
         const result = yield* processes
           .run(ChildProcess.make("plutil", ["-convert", "json", "-o", "-", plist], { stdin: "ignore" }), {
             timeout: "10 seconds",
@@ -289,6 +301,7 @@ export const layer = (options?: Options) =>
       })
 
       const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, references: Set<string>) {
+        if (yield* candidate(directory)) return []
         return [
           ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
             loadFile(path.join(directory, file), references),

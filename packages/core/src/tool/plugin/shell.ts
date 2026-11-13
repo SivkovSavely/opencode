@@ -30,6 +30,9 @@ import { Location } from "../../location.js"
 import { realpath } from "node:fs/promises"
 import path from "node:path"
 import { ManagedTool } from "../managed.js"
+import { Database } from "../../database/database.js"
+import { ManagedAccess } from "../../managed-access.js"
+import { ManagedGit } from "../../managed-git.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -335,6 +338,9 @@ export const Plugin = {
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
     const startup = yield* ManagedProfile.Policy
     const commands = yield* ManagedCommand.Service
+    const database = yield* Database.Service
+    const git = yield* ManagedGit.Policy
+    const readonlyNames = yield* ManagedAccess.Policy
     const location = yield* Location.Service
     const retirement = yield* SessionRetirement.Service
     const sessions = yield* Session.Service
@@ -469,6 +475,8 @@ export const Plugin = {
             return Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
                 const profile = startup.enabled ? startup : yield* ManagedProfile.Policy
+                if (!profile.enabled && (yield* ManagedAccess.recorded(database.db, context.sessionID)))
+                  return yield* Effect.fail(new Error("Readonly managed Session requires the managed launcher"))
                 yield* retirement.assertOpen(context.sessionID)
                 // Listens for the user's stop for the whole call, starting before the command does, so a stop always
                 // reaches this tool through `cancel` instead of interrupting it, even while the command starts.
@@ -522,11 +530,17 @@ export const Plugin = {
                       return yield* Effect.fail(new Error("Managed workspace must use the local environment"))
                     const invocation = { command: input.command, cwd, timeout, shell: "/usr/bin/bash", env: {} }
                     yield* restore(Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart))
+                    const readOnly = yield* ManagedAccess.classify(database.db, context.sessionID, {
+                      agent: context.agent,
+                      policies: [],
+                    }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames))
                     const started = yield* Clock.currentTimeMillis
                     const completed = yield* restore(
                       Effect.raceFirst(
                         commands.run(permit, {
                           workspace,
+                          readOnly,
+                          git,
                           cwd: invocation.cwd,
                           rustToolchain: profile.rustToolchain,
                           argv: ["/usr/bin/bash", "-c", invocation.command],

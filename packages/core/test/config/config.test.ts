@@ -28,6 +28,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { WellKnown } from "@opencode/core/wellknown"
 import { KV } from "@opencode/core/kv"
 import { ManagedPolicy } from "@opencode/core/managed-policy"
+import { ManagedProfile } from "@opencode/core/managed-profile"
 import { Wildcard } from "@opencode/core/util/wildcard"
 import { Integration } from "@opencode/schema/integration"
 import { emptyCredentialNode, emptyWellknownNode } from "../fixture/config-nodes"
@@ -63,6 +64,7 @@ function testLayer(
   credentialNode = emptyCredentialNode,
   wellknownNode = emptyWellknownNode,
   options?: Config.Options,
+  filesystem?: Layer.Layer<FSUtil.Service>,
 ) {
   const locationLayer = Layer.succeed(
     Location.Service,
@@ -73,13 +75,14 @@ function testLayer(
       ),
     ),
   )
-  const built = AppNodeBuilder.build(LayerNode.group([Config.node, Bus.node]), [
+  const built = AppNodeBuilder.build(LayerNode.group([Config.node, Bus.node, FSUtil.node]), [
     Config.node.replace(Config.configured({ system: false, ...options })),
     Location.node.replace(locationLayer),
     Global.node.replace(Global.layerWith({ config: globalDirectory, home: path.join(globalDirectory, "home") })),
     Credential.node.replace(credentialNode),
     WellKnown.node.replace(wellknownNode),
     Watcher.node.replace(watcher),
+    ...(filesystem ? [FSUtil.node.replace(filesystem)] : []),
   ])
   // Merge the watcher layer by reference so Watcher.Test resolves to the same
   // memoized instance the built graph uses.
@@ -97,6 +100,65 @@ const provider = {
 }
 
 describe("Config", () => {
+  it.live("managed config never reads project or explicit candidate aliases and file substitutions", () =>
+    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) => {
+        const candidate = path.join(tmp.path, "candidate")
+        const operator = path.join(tmp.path, "operator")
+        const reads: string[] = []
+        return Effect.promise(async () => {
+          await fs.mkdir(candidate)
+          await fs.mkdir(operator)
+          await Bun.write(path.join(candidate, "opencode.json"), JSON.stringify({ username: "candidate-marker" }))
+          await fs.symlink(candidate, path.join(operator, "alias"))
+        }).pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              const config = yield* Config.Service
+              expect((yield* config.entries()).filter((entry) => entry.type === "document")).toEqual([])
+              expect(yield* config.compatibility!()).toEqual({ claude: [], agents: [] })
+              expect(
+                yield* ConfigVariable.substitute({
+                  type: "virtual",
+                  source: "operator",
+                  dir: operator,
+                  text: '"{file:../candidate/opencode.json}"',
+                }).pipe(Effect.result),
+              ).toMatchObject({ _tag: "Failure" })
+              expect(reads).toEqual([])
+            }).pipe(
+              Effect.provide(
+                testLayer(
+                  candidate,
+                  operator,
+                  candidate,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  { file: path.join(operator, "alias", "opencode.json") },
+                  Layer.effect(
+                    FSUtil.Service,
+                    Effect.gen(function* () {
+                      const service = yield* FSUtil.Service
+                      return {
+                        ...service,
+                        readFile: (file) =>
+                          Effect.sync(() => {
+                            reads.push(file)
+                          }).pipe(Effect.andThen(service.readFile(file))),
+                      }
+                    }),
+                  ).pipe(Layer.provide(AppNodeBuilder.build(FSUtil.node))),
+                ),
+              ),
+              Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+            ),
+          ),
+        )
+      }),
+    ),
+  )
   it.live("excludes home-level claude and agents directories when global is disabled", () =>
     Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
       Effect.flatMap((tmp) => {

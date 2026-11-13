@@ -30,6 +30,8 @@ import { createRoutes } from "./routes"
 import { ServerInfo } from "./server-info"
 import { Status } from "./service-status"
 import type { ServerOptions } from "./options"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
+import { ManagedWorkspaceHttp } from "./managed-workspace"
 
 export interface Lifecycle<E = never, R = never> {
   readonly onListen: (
@@ -61,6 +63,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   remoteURLs?: () => ReadonlyArray<string>,
 ) {
   const password = options.password
+  const binding = yield* ManagedWorkspace.Policy
   if (!password) return yield* Effect.fail(new Error("Missing server password"))
   yield* HangDiagnostics.scoped(options.app?.version ?? "unknown")
   const hostname = options.hostname ?? "127.0.0.1"
@@ -94,6 +97,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
         RequestSite.middleware(options),
         HttpMiddleware.compression(),
         HttpMiddleware.cors({ allowedOrigins: (origin) => isAllowedCorsOrigin(origin, options), maxAge: 86_400 }),
+        (app) => ManagedWorkspaceHttp.guard(app, binding),
       ),
       errorResponseLogger,
     )
@@ -145,7 +149,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       )
     }
     // Automations run from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
-    yield* Effect.forkIn(Context.get(context, Automation.Service).run, applicationScope)
+    if (!binding) yield* Effect.forkIn(Context.get(context, Automation.Service).run, applicationScope)
     // Likewise the one-time session search build, once a location has sqlite_fts on.
     yield* Effect.forkIn(Context.get(context, SessionSearchBuild.Service).run, applicationScope)
     const boundAddress = bound.server.address()

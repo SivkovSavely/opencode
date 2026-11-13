@@ -12,6 +12,10 @@ import { Bus } from "./bus.js"
 import { PluginHost } from "./plugin/host.js"
 import { type Failure, type Generation, Service } from "./plugin/service.js"
 import { State } from "./state.js"
+import { ManagedProfile } from "./managed-profile.js"
+import { ManagedSkill } from "./skill/managed.js"
+import { ManagedAccess } from "./managed-access.js"
+import { ManagedGit } from "./managed-git.js"
 
 export { awaitActivation, type Failure, type Generation, type Interface, Service } from "./plugin/service.js"
 
@@ -19,6 +23,10 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const profile = yield* ManagedProfile.Policy
+    const managedSkills = yield* ManagedSkill.Policy
+    const managedAccess = yield* ManagedAccess.Policy
+    const managedGit = yield* ManagedGit.Policy
     const scope = yield* Scope.make()
     // One slot per requested definition in activation order, including ones whose setup failed, so
     // the prefix diff below stays index-aligned and a failed revision is not retried until it changes.
@@ -82,6 +90,10 @@ const layer = Layer.effect(
         inherit,
         Effect.updateContext((context: Context.Context<never>) =>
           Context.make(Scope.Scope, activation.scope).pipe(
+            Context.add(ManagedProfile.Policy, profile),
+            Context.add(ManagedSkill.Policy, managedSkills),
+            Context.add(ManagedAccess.Policy, managedAccess),
+            Context.add(ManagedGit.Policy, managedGit),
             Context.add(Logger.CurrentLoggers, Context.get(context, Logger.CurrentLoggers)),
             Context.add(References.MinimumLogLevel, Context.get(context, References.MinimumLogLevel)),
           ),

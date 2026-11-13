@@ -8,6 +8,10 @@ import { IntegrationID } from "@opencode/schema/integration-id"
 import { Cause, Deferred, Effect, Exit, Fiber, Option, Scheduler, Schema, Stream } from "effect"
 import { it } from "../../core/test/lib/effect"
 import { EventFeed } from "../src/event-feed"
+import { ManagedWorkspace } from "@opencode/core/managed-workspace"
+import { Location } from "@opencode/schema/location"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { Workspace } from "@opencode/schema/workspace"
 
 const Internal = Bus.ephemeral({ type: "test.internal", schema: { value: Schema.String } })
 
@@ -40,6 +44,37 @@ function makeSource() {
 }
 
 describe("EventFeed", () => {
+  it.effect("dedicated feed filters full raw placement before encoding", () =>
+    Effect.gen(function* () {
+      const source = makeSource()
+      const encoded: string[] = []
+      const feed = yield* EventFeed.make(source.observe, {
+        encode: (payload) => {
+          encoded.push(payload.id)
+          return payload.id
+        },
+      }).pipe(Effect.provideService(ManagedWorkspace.Policy, Object.freeze({ directory: "/private-bound" })))
+      const stream = (yield* feed.subscribe()).events
+      yield* source.publish(event("global"))
+      yield* source.publish({
+        ...event("foreign"),
+        location: Location.Ref.make({ directory: AbsolutePath.make("/foreign") }),
+      })
+      yield* source.publish({
+        ...event("remote"),
+        location: Location.Ref.make({
+          directory: AbsolutePath.make("/private-bound"),
+          workspaceID: Workspace.ID.make("wrk_remote"),
+        }),
+      })
+      yield* source.publish({
+        ...event("bound"),
+        location: Location.Ref.make({ directory: AbsolutePath.make("/private-bound") }),
+      })
+      expect(encoded).toEqual(["evt_bound"])
+      expect(Array.from(yield* stream.pipe(Stream.take(1), Stream.runCollect))).toEqual(["evt_bound"])
+    }),
+  )
   it.effect("releases subscriber accounting when cancelled at the automatic registration yield", () =>
     Effect.gen(function* () {
       HangDiagnostics.diagnostics.sample()

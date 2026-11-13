@@ -6,6 +6,8 @@ import { Effect, Schema } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Skill } from "../../skill.js"
 import { Permission } from "../../permission.js"
+import { ManagedSkill } from "../../skill/managed.js"
+import { ManagedTool } from "../managed.js"
 
 export const name = "skill"
 
@@ -34,8 +36,9 @@ export const Plugin = {
     const fs = yield* FSUtil.Service
     const skills = yield* Skill.Service
     const permission = yield* Permission.Service
+    const managed = yield* ManagedSkill.context
     yield* ctx.tool
-      .transform((editor) =>
+      .transform((editor) => {
         editor.add({
           name,
           options: { codemode: false },
@@ -44,6 +47,25 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              if (managed.enabled) {
+                if (!(yield* managed.list()).some((skill) => skill.name === input.id))
+                  return yield* unableToLoad(input.id)
+                yield* permission.assert({
+                  action: name,
+                  resources: [input.id],
+                  save: [input.id],
+                  ...Permission.invocation(context),
+                })
+                const skill = yield* managed.read(input.id)
+                if (!skill) return yield* unableToLoad(input.id)
+                const directory = `managed:${skill.name}`
+                const content = [`<skill_content name="${skill.name}">`, skill.content, "</skill_content>"].join("\n")
+                return {
+                  output: { directory, content },
+                  content,
+                  metadata: { name: skill.name, directory },
+                }
+              }
               const skill = yield* skills
                 .resolve(input.id)
                 .pipe(Effect.mapError((error) => unableToLoad(input.id, error)))
@@ -65,9 +87,10 @@ export const Plugin = {
                   metadata: { name: skill.name, directory },
                 }
               }).pipe(Effect.mapError((error) => unableToLoad(input.id, error)))
-            }),
-        }),
-      )
+            }).pipe(Effect.mapError((error) => unableToLoad(input.id, error))),
+        })
+        ManagedTool.register(editor.get(name))
+      })
       .pipe(Effect.orDie)
   }),
 }
