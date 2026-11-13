@@ -1,5 +1,7 @@
 export * as SessionChild from "./child.js"
 
+import { ManagedTask } from "./managed-task.js"
+
 import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm"
@@ -264,6 +266,7 @@ export const make = Effect.fn("SessionChild.make")(function* (
               messageID: link.prompt_id,
               parentMessageID: link.parent_message_id,
               parentCallID: link.parent_call_id,
+              ...((yield* ManagedTask.read(db, link.child_id)) ? { attemptID: link.parent_attempt_id } : {}),
             }
             const pending = yield* db
               .select()
@@ -476,11 +479,16 @@ export const make = Effect.fn("SessionChild.make")(function* (
         .where(eq(SessionChildTable.prompt_id, promptID))
         .pipe(Effect.orDie, Effect.asVoid),
     promote: (promptID: SessionMessage.ID) =>
-      db
-        .update(SessionChildTable)
-        .set({ mode: "background" })
-        .where(eq(SessionChildTable.prompt_id, promptID))
-        .pipe(Effect.orDie, Effect.asVoid),
+      Effect.gen(function* () {
+        const link = yield* read(promptID)
+        if (link && (yield* ManagedTask.read(db, link.child_id)))
+          return yield* Effect.die(new Error("Managed Task cannot be promoted to background execution"))
+        yield* db
+          .update(SessionChildTable)
+          .set({ mode: "background" })
+          .where(eq(SessionChildTable.prompt_id, promptID))
+          .pipe(Effect.orDie, Effect.asVoid)
+      }),
     pending: () =>
       db
         .select()

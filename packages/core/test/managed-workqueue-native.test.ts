@@ -188,6 +188,7 @@ for (const scenario of scenarios) {
           Model.node,
           Session.node,
           SubagentJob.node,
+          SessionExecution.node,
         ],
       })
       const runner = makeLocationNode({

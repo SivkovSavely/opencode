@@ -12,6 +12,7 @@ import { Database } from "../database/database.js"
 import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
 import { ManagedProfile } from "../managed-profile.js"
 import { RetirementCoverage } from "./retirement-coverage.js"
+import { ManagedTask } from "./managed-task.js"
 
 export const start = Effect.fn("SessionShell.start")(function* (input: { session: Session.Info; command: string }) {
   const instances = yield* Instance.Service
@@ -24,6 +25,7 @@ export const startAtLocation = Effect.fn("SessionShell.startAtLocation")(functio
   admitted?: (info: Info) => Effect.Effect<void, E, R>,
 ) {
   const database = yield* Database.Service
+  yield* ManagedTask.reject(database.db, input.session.id)
   yield* SessionRetirement.assertOpen(database.db, input.session.id)
   const profile = yield* ManagedProfile.Policy
   yield* profile.shell

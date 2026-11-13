@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test"
 import { eq, sql } from "drizzle-orm"
 import { Clock, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Queue, Schema, Stream } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
-import { TestClock } from "effect/testing"
+import { TestClock, TestConsole } from "effect/testing"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
 import { AIError, InvalidRequestError, LanguageModel, LLMClient, LLMEvent } from "@opencode/ai/effect"
 import type { LLMClientService } from "@opencode/ai/effect"
@@ -2445,6 +2445,162 @@ it.live("reused visible preparation commits a newly staged revert once and reatt
 )
 
 describe("native durable queue runtime", () => {
+  for (const control of ["resume", "unpause", "flush"] as const)
+    it.live(`paused queue ${control} remains available while its local empty execution publishes completion`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const db = (yield* Database.Service).db
+        const execution = yield* SessionExecution.Service
+        const client = yield* TestLLM.Test
+        const probe = yield* QueueBusFixture
+        const bus = yield* Bus.Service
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const events: string[] = []
+        yield* Effect.acquireRelease(
+          bus.listen((event) =>
+            Effect.sync(() => {
+              events.push(event.type)
+            }),
+          ),
+          (unsubscribe) => unsubscribe,
+        )
+        probe.before = (type) =>
+          type !== SessionEvent.Execution.Succeeded.type
+            ? Effect.void
+            : Effect.gen(function* () {
+                probe.before = () => Effect.void
+                yield* Deferred.succeed(entered, undefined)
+                yield* Deferred.await(release)
+              })
+        yield* Effect.gen(function* () {
+          yield* fixture.queue.update(fixture.scope, {
+            revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+            mutation: { action: "pause", paused: true },
+          })
+          yield* fixture.queue.submit(fixture.scope, {
+            id: "paused-local-completion",
+            payload: {
+              kind: "prompt",
+              text: "Run once after local completion",
+              agent: Agent.ID.make("build"),
+              model: ref,
+            },
+          })
+          yield* Deferred.await(entered)
+          const boundary = {
+            localActive: yield* execution.isActive(fixture.session.id),
+            queue: yield* fixture.queue.snapshot(fixture.scope),
+            session: yield* db.select().from(SessionTable).where(eq(SessionTable.id, fixture.session.id)).get(),
+            execution: yield* db
+              .select()
+              .from(SessionExecutionTable)
+              .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+              .get(),
+            requests: (yield* client.requests()).length,
+            events: [...events],
+          }
+          expect(boundary).toMatchObject({
+            localActive: true,
+            queue: { paused: true, items: [{ state: "pending" }] },
+            session: { time_suspended: expect.any(Number) },
+            execution: { state: "active", desired_active: true },
+            requests: 0,
+          })
+          expect(events).toContain(SessionEvent.Execution.Started.type)
+          expect(events).not.toContain(SessionEvent.Execution.Succeeded.type)
+          yield* control === "resume"
+            ? fixture.queue.resume(fixture.scope)
+            : control === "flush"
+              ? fixture.queue.flush(fixture.scope)
+              : fixture.queue.update(fixture.scope, {
+                  revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+                  mutation: { action: "pause", paused: false },
+                })
+          yield* Deferred.succeed(release, undefined)
+          yield* execution.awaitIdle(fixture.session.id)
+          expect(yield* client.requests()).toHaveLength(1)
+          expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+            paused: control === "flush",
+            items: [],
+          })
+          expect(yield* SessionQueueStore.make(db).read(fixture.scope, "paused-local-completion")).toMatchObject({
+            state: "delivered",
+          })
+          expect(
+            yield* db.select().from(SessionTable).where(eq(SessionTable.id, fixture.session.id)).get(),
+          ).toMatchObject({
+            time_suspended: null,
+          })
+          expect(
+            yield* db
+              .select()
+              .from(SessionExecutionTable)
+              .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+              .get(),
+          ).toMatchObject({ state: "completed", desired_active: false })
+        }).pipe(
+          Effect.ensuring(
+            Deferred.succeed(release, undefined).pipe(Effect.andThen(execution.awaitIdle(fixture.session.id))),
+          ),
+        )
+      }),
+    )
+  it.live("failed terminal history publication keeps queued work recovery-gated", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const db = (yield* Database.Service).db
+      const execution = yield* SessionExecution.Service
+      const client = yield* TestLLM.Test
+      yield* fixture.queue.update(fixture.scope, {
+        revision: (yield* fixture.queue.snapshot(fixture.scope)).revision,
+        mutation: { action: "pause", paused: true },
+      })
+      yield* db.insert(SessionMessageTable).values({
+        id: SessionMessage.ID.create(),
+        session_id: fixture.session.id,
+        type: "user",
+        seq: (yield* Bus.latestSequence(db, fixture.session.id)) + 2,
+        data: { text: "Deliberately collide with the next terminal projection", time: { created: 1 } },
+      })
+      yield* fixture.queue.submit(fixture.scope, {
+        id: "terminal-publication-failure",
+        payload: { kind: "prompt", text: "Must remain pending", agent: Agent.ID.make("build"), model: ref },
+      })
+      yield* execution.awaitIdle(fixture.session.id)
+      expect(yield* execution.runtimeStatus).toMatchObject({ active: 1, settlementFailures: 1 })
+      expect((yield* TestConsole.logLines).filter((line) => typeof line === "string").join("\n")).toContain(
+        "UNIQUE constraint failed: session_message.session_id, session_message.seq",
+      )
+      expect(
+        yield* db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, fixture.session.id))
+          .get(),
+      ).toMatchObject({
+        state: "active",
+        desired_active: true,
+      })
+      expect(yield* db.select().from(SessionTable).where(eq(SessionTable.id, fixture.session.id)).get()).toMatchObject({
+        time_suspended: expect.any(Number),
+      })
+      for (const operation of [fixture.queue.resume(fixture.scope), fixture.queue.flush(fixture.scope)])
+        expect(yield* operation.pipe(Effect.flip)).toMatchObject({
+          code: "conflict",
+          message: expect.stringContaining("recovery"),
+        })
+      expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
+        paused: true,
+        items: [{ state: "pending" }],
+      })
+      expect(yield* client.requests()).toHaveLength(0)
+      const cleanup = yield* execution.captureCleanup([fixture.session.id])
+      expect(Exit.isFailure(yield* Effect.exit(cleanup))).toBe(true)
+      yield* execution.configureRuntime(true)
+      expect(yield* execution.requestRuntime("shutdown")).toMatchObject({ phase: "draining", settlementFailures: 1 })
+    }),
+  )
   it.live(
     "verified imported placeholders never enter a real runner/provider request, while ordinary lookalikes remain",
     () =>
@@ -2509,6 +2665,8 @@ describe("native durable queue runtime", () => {
             data: { text: "[Queued message] ordinary user text", time: { created: 2 } },
           },
         ])
+        // Seeded historical messages reserve their prefix before live aggregate events append.
+        yield* Bus.reserveSequence(db, fixture.session.id, 2)
         yield* Effect.promise(() =>
           Bun.write(
             SessionQueueMigration.storagePath(directory.path, fixture.scope.projectID),
@@ -2532,6 +2690,8 @@ describe("native durable queue runtime", () => {
         yield* fixture.queue.resume(fixture.scope)
         yield* fixture.sessions.wait(fixture.session.id)
         const requests = yield* (yield* TestLLM.Test).requests()
+        const execution = yield* SessionExecution.Service
+        expect(yield* execution.runtimeStatus).toMatchObject({ active: 0, settlementFailures: 0 })
         expect(requests).toHaveLength(1)
         const request = JSON.stringify(yield* compileRequest(requests[0]))
         expect(request).not.toContain("FORENSIC_PLACEHOLDER_NOT_MODEL_CONTEXT")

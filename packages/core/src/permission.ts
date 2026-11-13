@@ -1,5 +1,12 @@
 export * as Permission from "./permission.js"
 
+import { Database } from "./database/database.js"
+import { ManagedTask } from "./session/managed-task.js"
+import { ManagedProfile } from "./managed-profile.js"
+import { and, eq } from "drizzle-orm"
+import { SessionChildTable } from "./session/execution/sql.js"
+import { Wildcard } from "./util/wildcard.js"
+
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { isRecord } from "@opencode/util/record"
 import { Context, Deferred, Effect, Layer, Schema, Scope } from "effect"
@@ -194,6 +201,7 @@ const layer = Layer.effect(
     const sessions = yield* SessionStore.Service
     const saved = yield* PermissionSaved.Service
     const hooks = yield* PluginHooks.Service
+    const db = (yield* Database.Service).db
     const pending = new Map<ID, Pending>()
     const parents = new Map<string, Tool.CallID>()
     let closed = false
@@ -246,9 +254,56 @@ const layer = Layer.effect(
 
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
       const base = yield* configured(input.sessionID, input.agent)
+      const member = yield* ManagedTask.read(db, input.sessionID)
+      const profile = yield* ManagedProfile.Policy
+      const ceiling = yield* Effect.gen(function* () {
+        if (!member && !profile.enabled) return undefined
+        const authorities = [...(member?.policy ?? [])]
+        let current = yield* sessions.get(input.sessionID)
+        while (current) {
+          const agent = yield* agents.resolve(
+            current.id === input.sessionID ? (input.agent ?? current.agent) : current.agent,
+          )
+          authorities.push(agent?.permissions ?? missingAgentPermissions, current.permissions ?? [])
+          if (current.id === (member?.root_id ?? input.sessionID)) break
+          const link = yield* db
+            .select()
+            .from(SessionChildTable)
+            .where(and(eq(SessionChildTable.child_id, current.id), eq(SessionChildTable.current, true)))
+            .get()
+            .pipe(Effect.orDie)
+          const message = link ? yield* sessions.message(link.parent_message_id) : undefined
+          const caller =
+            message?.message.type === "assistant" ? yield* agents.resolve(message.message.agent) : undefined
+          authorities.push(caller?.permissions ?? missingAgentPermissions)
+          current = current.parentID ? yield* sessions.get(current.parentID) : undefined
+        }
+        if (!current) return { denied: true, asks: [] as string[] }
+        const effects = authorities.flatMap((authority) =>
+          input.resources.flatMap((resource) =>
+            authority.some(
+              (rule) =>
+                Wildcard.match(input.action, rule.action) &&
+                Wildcard.match(resource, rule.resource, PermissionPolicy.ignoresCase(input.action, resource)),
+            )
+              ? [{ resource, effect: evaluate(input.action, resource, authority).effect }]
+              : [],
+          ),
+        )
+        return {
+          denied: effects.some((item) => item.effect === "deny"),
+          asks: effects.filter((item) => item.effect === "ask").map((item) => item.resource),
+        }
+      })
+      if (ceiling?.denied) return { effect: "deny" as const, policy: base }
       if (evaluateAll(base, input.action, input.resources) === "deny") return { effect: "deny" as const, policy: base }
-      const effective = PermissionPolicy.fallback(base, yield* savedPolicy())
-      const effect = evaluateAll(effective, input.action, input.resources)
+      const approvals = yield* savedPolicy()
+      const effective = PermissionPolicy.fallback(base, approvals)
+      const unapproved =
+        ceiling?.asks.some(
+          (resource) => PermissionPolicy.evaluate(approvals, input.action, resource).effect !== "allow",
+        ) ?? false
+      const effect = unapproved ? "ask" : evaluateAll(effective, input.action, input.resources)
       const event = yield* hooks.trigger("permission", "evaluate", {
         sessionID: input.sessionID,
         agent: input.agent,
@@ -259,6 +314,8 @@ const layer = Layer.effect(
         effect,
       })
       const unattended = yield* Unattended
+      // A plugin or another authority's allow is not approval of an ancestor's ask.
+      if (unapproved && event.effect === "allow") event.effect = "ask"
       if (event.effect !== "ask" || unattended === undefined)
         return { effect: event.effect, message: event.message, policy: effective }
       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
@@ -266,6 +323,7 @@ const layer = Layer.effect(
       const settled =
         effect === "ask" ? PermissionPolicy.override(effective, unattended) : PermissionPolicy.fromRules(unattended)
       if (
+        !unapproved &&
         (effect === "ask" || input.resources.length > 0) &&
         evaluateAll(settled, input.action, input.resources) === "allow"
       )
@@ -333,7 +391,7 @@ const layer = Layer.effect(
             }
             if (result.effect === "allow") return
             const item = yield* create(request(input, result.message), input.agent)
-            return yield* restore(Deferred.await(item.deferred)).pipe(
+            yield* restore(Deferred.await(item.deferred)).pipe(
               // Deliberate defect tunnel: leaves wrap execution in blanket `mapError`, which
               // must not convert a user's decline into model-facing tool output. The decline
               // resurfaces as a typed failure at SessionModelRequest.executeTool. A decline
@@ -346,6 +404,16 @@ const layer = Layer.effect(
                 }),
               ),
             )
+            const profile = yield* ManagedProfile.Policy
+            if (!profile.enabled && !(yield* ManagedTask.read(db, input.sessionID))) return
+            const current = yield* evaluateInput(input)
+            if (current.effect === "deny")
+              return yield* new BlockedError({
+                rules: PermissionPolicy.relevant(current.policy, input.action),
+                permission: input.action,
+                resources: input.resources,
+                reason: current.message,
+              })
           }),
         )
       }),
@@ -459,5 +527,5 @@ function withoutUndefined(record: Record<string, unknown>): Record<string, unkno
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, Location.node, Agent.node, SessionStore.node, PermissionSaved.node, PluginHooks.node],
+  deps: [Bus.node, Location.node, Agent.node, SessionStore.node, PermissionSaved.node, PluginHooks.node, Database.node],
 })

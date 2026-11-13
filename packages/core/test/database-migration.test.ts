@@ -227,12 +227,18 @@ describe("DatabaseMigration", () => {
       Effect.gen(function* () {
         const db = yield* makeDb
         yield* DatabaseMigration.apply(db)
-        const objects = () => db.all(sql`SELECT name, sql FROM sqlite_master WHERE name LIKE 'managed_%' ORDER BY name`)
+        const objects = () =>
+          db.all(sql`SELECT name, sql FROM sqlite_master
+          WHERE name LIKE 'managed_command%' OR name LIKE 'managed_generation_%' ORDER BY name`)
+        const taskObjects = yield* db.all(
+          sql`SELECT name, sql FROM sqlite_master WHERE name LIKE 'managed_task%' ORDER BY name`,
+        )
         const expected = yield* objects()
         expect(expected.length).toBeGreaterThan(2)
-        // Reconstruct the preceding schema: only these two migrations add managed objects.
+        // Reconstruct only the command-owned schema, retaining later Task migrations.
         const triggers = yield* db.all<{ name: string }>(
-          sql`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'managed_%'`,
+          sql`SELECT name FROM sqlite_master WHERE type = 'trigger'
+            AND (name LIKE 'managed_command%' OR name LIKE 'managed_generation_%')`,
         )
         for (const trigger of triggers) yield* db.run(sql.raw(`DROP TRIGGER "${trigger.name}"`))
         yield* db.run(sql`DROP TABLE managed_command`)
@@ -245,6 +251,44 @@ describe("DatabaseMigration", () => {
         yield* DatabaseMigration.apply(db)
         yield* DatabaseMigration.apply(db)
         expect(yield* objects()).toEqual(expected)
+        expect(
+          yield* db.all(sql`SELECT name, sql FROM sqlite_master WHERE name LIKE 'managed_task%' ORDER BY name`),
+        ).toEqual(taskObjects)
+        expect(yield* db.get(sql`SELECT count(*) AS count FROM migration`)).toEqual({ count: migrations.length })
+      }),
+    )
+  })
+
+  test("managed Task additive migrations match fresh tables, indexes and authority guards", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.apply(db)
+        const objects = () =>
+          db.all(sql`SELECT name, sql FROM sqlite_master WHERE name LIKE 'managed_task%' ORDER BY name`)
+        const expected = yield* objects()
+        expect(expected.length).toBeGreaterThan(10)
+        const commands = yield* db.all(sql`SELECT name, sql FROM sqlite_master
+        WHERE name LIKE 'managed_command%' OR name LIKE 'managed_generation_%' ORDER BY name`)
+        const triggers = yield* db.all<{ name: string }>(sql`SELECT name FROM sqlite_master
+        WHERE type = 'trigger' AND name LIKE 'managed_task%'`)
+        for (const trigger of triggers) yield* db.run(sql.raw(`DROP TRIGGER "${trigger.name}"`))
+        yield* db.run(sql`DROP TABLE managed_task_claim`)
+        yield* db.run(sql`DROP TABLE managed_task`)
+        yield* db.run(sql`DELETE FROM migration WHERE id IN (
+        '20261112235943_managed_task', '20261113000000_managed_task_guards',
+        '20261113003352_managed_task_claim', '20261113003400_managed_task_claim_guards')`)
+        expect(yield* objects()).toEqual([])
+        expect(yield* db.get(sql`SELECT count(*) AS count FROM migration`)).toEqual({ count: migrations.length - 4 })
+        yield* DatabaseMigration.apply(db)
+        yield* DatabaseMigration.apply(db)
+        expect(yield* objects()).toEqual(expected)
+        expect(
+          yield* db.all(sql`SELECT name, sql FROM sqlite_master
+        WHERE name LIKE 'managed_command%' OR name LIKE 'managed_generation_%' ORDER BY name`),
+        ).toEqual(commands)
+        expect(yield* db.all(sql`SELECT * FROM managed_task`)).toEqual([])
+        expect(yield* db.all(sql`SELECT * FROM managed_task_claim`)).toEqual([])
         expect(yield* db.get(sql`SELECT count(*) AS count FROM migration`)).toEqual({ count: migrations.length })
       }),
     )

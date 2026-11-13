@@ -1,5 +1,7 @@
 export * as Session from "./session.js"
 
+import { ManagedTask } from "./managed-task.js"
+
 import { DateTime, Effect, Fiber, Scope } from "effect"
 import { and, eq, isNull } from "drizzle-orm"
 import { SessionChildTable } from "./execution/sql.js"
@@ -184,10 +186,11 @@ export const make = Effect.fn("Session.make")(function* () {
     (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
+          const messageID = input.id ?? SessionMessage.ID.create()
+          const managed = yield* ManagedTask.assertAdmission(database.db, sessionID, messageID, "user", input.text)
           yield* SessionRetirement.assertOpen(database.db, sessionID)
           yield* restore(execution.awaitPrepared(sessionID))
           const session = yield* get(sessionID)
-          const messageID = input.id ?? SessionMessage.ID.create()
           const admitted = yield* Effect.gen(function* () {
             const existing = yield* admission.reconcile({
               id: messageID,
@@ -199,7 +202,13 @@ export const make = Effect.fn("Session.make")(function* () {
             // Preparation, the staged revert commit and admission share one acquisition of the session's location
             // services, so projections see its config whoever called prompt.
             return yield* Effect.gen(function* () {
-              const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
+              const item = managed
+                ? {
+                    type: "user" as const,
+                    payload: SessionInbox.UserPayload.make({ text: input.text }),
+                    delivery: "steer" as const,
+                  }
+                : yield* restore(SessionPrompt.prepare({ session, messageID, input }))
               // Commit a staged revert only after preparation succeeds, before admitting new work.
               if (session.revert) yield* SessionRevert.commit(bus, session)
               return yield* admission.admit({
@@ -240,6 +249,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; command: string },
   ) {
+    yield* ManagedTask.reject(database.db, sessionID)
     yield* SessionRetirement.assertOpen(database.db, sessionID)
     yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
@@ -296,6 +306,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { messageID?: SessionMessage.ID; skill: Skill.ID; resume?: boolean },
   ) {
+    yield* ManagedTask.reject(database.db, sessionID)
     yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
     const skill = yield* SessionSkill.get({ session, skill: input.skill }).pipe(
@@ -320,6 +331,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; delivery?: SessionInbox.Delivery },
   ) {
+    yield* ManagedTask.reject(database.db, sessionID)
     yield* SessionRetirement.assertOpen(database.db, sessionID)
     yield* execution.awaitPrepared(sessionID)
     const session = yield* get(sessionID)
@@ -363,6 +375,7 @@ export const make = Effect.fn("Session.make")(function* () {
     ) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
+          yield* ManagedTask.reject(database.db, sessionID)
           yield* SessionRetirement.assertOpen(database.db, sessionID)
           yield* get(sessionID)
           const inputID = input.id ?? SessionMessage.ID.create()

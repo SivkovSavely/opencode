@@ -29,6 +29,7 @@ import { SubagentCompletion } from "../subagent-completion.js"
 import { SubagentJob } from "../subagent-job.js"
 import { SessionChild } from "../child.js"
 import { SessionInbox } from "../inbox.js"
+import { ManagedTask } from "../managed-task.js"
 
 export interface Options {
   /**
@@ -366,6 +367,7 @@ export const layer = (options?: Options) =>
         notices: Notices,
         repair: NonNullable<Parameters<SessionExecution.Interface["recoverChild"]>[1]>,
       ) {
+        if (yield* ManagedTask.read(db, recovery.childSessionID)) return
         // Native terminal outbox rows carry the settlement snapshot. This is report replay,
         // not permission to resume a legacy child with no current-prompt link.
         if (!recovery.promptID && background.status !== "running") {
@@ -520,6 +522,7 @@ export const layer = (options?: Options) =>
           // Linkage is written before Job.start/background, so a crash in that window is discoverable too.
           const recorded = new Set(pending.map((background) => background.notificationID))
           for (const link of recoverableChildren) {
+            if (yield* ManagedTask.read(db, link.child_id)) continue
             if (recorded.has(link.notification_id)) continue
             yield* recoverSubagent(
               {

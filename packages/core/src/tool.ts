@@ -29,6 +29,8 @@ import {
   normalizedName,
   normalizeContent,
 } from "./tool/runtime.js"
+import { ManagedProfile } from "./managed-profile.js"
+import { ManagedTool } from "./tool/managed.js"
 
 export class RegistrationError extends Schema.TaggedError<RegistrationError>()("Tool.RegistrationError", {
   name: Schema.String,
@@ -183,6 +185,9 @@ const layer = Layer.effect(
       context: Call,
       reachable: ReadonlyMap<string, Tool.Info>,
     ) {
+      const profile = yield* ManagedProfile.Policy
+      if (profile.enabled && !ManagedTool.permitted(tool))
+        return yield* new Tool.Error({ message: `Tool is unavailable in managed mode: ${name}` })
       yield* Effect.annotateCurrentSpan({
         "gen_ai.tool.name": name,
         "gen_ai.tool.call.id": context.id,
@@ -343,9 +348,11 @@ const layer = Layer.effect(
       codeModeTools: (paths) => Effect.sync(() => new Map(codeModeTools(state.get().tools, paths))),
       snapshot: Effect.fn("Tool.snapshot")((input, options) =>
         Effect.gen(function* () {
+          const profile = yield* ManagedProfile.Policy
           const policy = input ?? PermissionPolicy.empty
           // Without Code Mode its tools would be unreachable, so expose them as direct tools instead.
-          const codeModeEnabled = !options?.tools?.hidden?.has("execute") && codeModeAvailable(policy)
+          const codeModeEnabled =
+            !profile.enabled && !options?.tools?.hidden?.has("execute") && codeModeAvailable(policy)
           const full = codeModeEnabled && options?.services !== undefined && (yield* flags.enabled("full_codemode"))
           const data = state.get()
           if (catalogData !== data) {
@@ -357,6 +364,8 @@ const layer = Layer.effect(
           const direct = new Map<string, Tool.Info>()
           const codemodeEntries: Array<[string, Tool.Info]> = []
           for (const [name, tool] of data.tools) {
+            if (profile.enabled && !ManagedTool.permitted(tool)) continue
+            if (!profile.enabled && tool.name === "compress" && ManagedTool.permitted(tool)) continue
             if (hidden?.has(name)) continue
             if (PermissionPolicy.isActionDenied(policy, tool.options?.permission ?? name)) continue
             if (codeModeEnabled && defaultCodeMode(tool) && !keepDirect?.has(name)) {
@@ -411,7 +420,11 @@ const layer = Layer.effect(
             definitions: [
               ...Array.from(direct)
                 .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-                .map(([name]) => data.definitions.get(name)!),
+                .map(([name, tool]) =>
+                  ManagedTool.permitted(tool)
+                    ? ManagedTool.definition(data.definitions.get(name)!)
+                    : data.definitions.get(name)!,
+                ),
               ...(codemode ? [codemode.definition] : []),
             ],
             execute: Effect.fnUntraced(function* (input: Parameters<Snapshot["execute"]>[0]) {
@@ -462,7 +475,8 @@ const layer = Layer.effect(
         }),
       ),
       check: Effect.fn("Tool.check")(function* (input) {
-        if (PermissionPolicy.isActionDenied(input.policy, "execute")) {
+        const profile = yield* ManagedProfile.Policy
+        if (profile.enabled || PermissionPolicy.isActionDenied(input.policy, "execute")) {
           return {
             ok: false,
             error: { kind: "ExecutionFailure", message: "Code Mode is disabled for this agent" },

@@ -18,7 +18,7 @@ import { databaseHistory, previousDatabaseHistory, previousV2Migrations } from "
 import { failedCleanupProbe, identifierProbe, resultNamesProbe, snapshotProbe } from "./fixture/database-probe"
 import { it } from "./lib/effect"
 
-for (const state of ["native", "retirement", "managed"] as const)
+for (const state of ["native", "retirement", "managed", "historical"] as const)
   it.live(`upgrades native automation from ${state} lineage`, () =>
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()
@@ -36,14 +36,21 @@ for (const state of ["native", "retirement", "managed"] as const)
         "20261112174537_session_prune",
         "20261112174600_prune_guards",
       ])
+      const task = new Set([
+        "20261112235943_managed_task",
+        "20261113000000_managed_task_guards",
+        "20261113003352_managed_task_claim",
+        "20261113003400_managed_task_claim_guards",
+      ])
       yield* Effect.gen(function* () {
         const db = yield* EffectDrizzleSqlite.makeWithDefaults()
         yield* DatabaseMigration.applyOnly(
           db,
           migrations.filter(
             (migration) =>
-              !historical.has(migration.id) &&
-              (state === "managed" || !managed.has(migration.id)) &&
+              !task.has(migration.id) &&
+              (state === "historical" || !historical.has(migration.id)) &&
+              (state === "managed" || state === "historical" || !managed.has(migration.id)) &&
               (state !== "native" || !retirement.has(migration.id)),
           ),
         )
@@ -60,9 +67,11 @@ for (const state of ["native", "retirement", "managed"] as const)
       expect(Buffer.from(yield* Effect.promise(() => Bun.file(filename).bytes())).equals(before)).toBe(true)
       yield* Effect.gen(function* () {
         const database = yield* Service
-        expect(yield* database.db.all("SELECT id FROM migration WHERE id LIKE '20261112%' ORDER BY id")).toEqual(
-          [...retirement, ...managed, ...historical].sort().map((id) => ({ id })),
-        )
+        expect(
+          yield* database.db.all(
+            "SELECT id FROM migration WHERE id LIKE '20261112%' OR id LIKE '20261113%' ORDER BY id",
+          ),
+        ).toEqual([...retirement, ...managed, ...historical, ...task].sort().map((id) => ({ id })))
         expect(
           yield* database.db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'automation'"),
         ).toEqual([{ name: "automation" }])
@@ -81,6 +90,11 @@ for (const state of ["native", "retirement", "managed"] as const)
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('historical_fence_identity_insert', 'session_prune_insert') ORDER BY name",
           ),
         ).toEqual([{ name: "historical_fence_identity_insert" }, { name: "session_prune_insert" }])
+        expect(
+          yield* database.db.all(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('managed_task_reserve', 'managed_task_claimed') ORDER BY name",
+          ),
+        ).toEqual([{ name: "managed_task_claimed" }, { name: "managed_task_reserve" }])
       }).pipe(
         Effect.provide(layer({ path: filename })),
         Effect.provideService(Global.Service, Global.make({ data: directory.path })),
@@ -675,6 +689,30 @@ const incompatibleStages = [
     change:
       "CREATE TABLE session_prune (session_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, binding TEXT NOT NULL, receipt TEXT NOT NULL, evidence_hash TEXT NOT NULL, time_created INTEGER NOT NULL)",
     reason: ["session_prune", "20261112174537_session_prune"],
+  },
+  {
+    name: "missing completed managed task",
+    through: "20261112235943_managed_task",
+    change: "DROP TABLE managed_task",
+    reason: ["managed_task", "20261112235943_managed_task"],
+  },
+  {
+    name: "managed task ahead of journal",
+    through: "20261112174600_prune_guards",
+    change: "CREATE TABLE managed_task (session_id TEXT PRIMARY KEY)",
+    reason: ["managed_task", "20261112235943_managed_task"],
+  },
+  {
+    name: "missing completed managed task claim",
+    through: "20261113003352_managed_task_claim",
+    change: "DROP TABLE managed_task_claim",
+    reason: ["managed_task_claim", "20261113003352_managed_task_claim"],
+  },
+  {
+    name: "managed task claim ahead of journal",
+    through: "20261113000000_managed_task_guards",
+    change: "CREATE TABLE managed_task_claim (session_id TEXT PRIMARY KEY)",
+    reason: ["managed_task_claim", "20261113003352_managed_task_claim"],
   },
   {
     name: "schema ahead of its migration journal",

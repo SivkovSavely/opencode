@@ -25,6 +25,34 @@ export type Permit = Pick<Record, "session_id" | "id" | "owner" | "fence" | "lin
 export type ToolEvidence = { readonly metadata: Tool.Metadata; readonly raw?: string }
 type State = Record["state"]
 
+export const valid = (db: Database.Interface["db"], permit: Permit) =>
+  db
+    .select({ fence: SessionExecutionTable.fence })
+    .from(SessionExecutionTable)
+    .where(matches(permit))
+    .get()
+    .pipe(
+      Effect.orDie,
+      Effect.map((row) => row !== undefined),
+    )
+
+const matches = (permit: Permit, { placement = true, settling = false } = {}) =>
+  and(
+    eq(SessionExecutionTable.session_id, permit.session_id),
+    eq(SessionExecutionTable.id, permit.id),
+    eq(SessionExecutionTable.owner, permit.owner),
+    eq(SessionExecutionTable.lineage, permit.lineage),
+    eq(SessionExecutionTable.fence, permit.fence),
+    settling ? undefined : eq(SessionExecutionTable.desired_active, true),
+    sql`not exists (select 1 from session_retirement_member where session_id = ${SessionExecutionTable.session_id})`,
+    inArray(SessionExecutionTable.state, ["active", "retry_wait"]),
+    placement
+      ? sql`exists (select 1 from ${SessionTable} where ${SessionTable.id} = ${SessionExecutionTable.session_id}
+      and ${SessionTable.directory} = ${SessionExecutionTable.directory} and ${SessionTable.workspace_id} is ${SessionExecutionTable.workspace_id})`
+      : undefined,
+    sql`exists (select 1 from ${SessionExecutionLineageTable} where ${SessionExecutionLineageTable.id} = ${permit.lineage})`,
+  )
+
 /** One runtime instance, not a lease on a model, tool, queue entry, or remote process. */
 export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Database.Interface["db"]) {
   yield* ExecutionImport.capture(db, "native-legacy", (statement) => db.all(sql.raw(statement))).pipe(Effect.orDie)
@@ -45,22 +73,6 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
       .where(eq(SessionExecutionTable.session_id, sessionID))
       .get()
       .pipe(Effect.orDie)
-  const matches = (permit: Permit, { placement = true, settling = false } = {}) =>
-    and(
-      eq(SessionExecutionTable.session_id, permit.session_id),
-      eq(SessionExecutionTable.id, permit.id),
-      eq(SessionExecutionTable.owner, permit.owner),
-      eq(SessionExecutionTable.lineage, permit.lineage),
-      eq(SessionExecutionTable.fence, permit.fence),
-      settling ? undefined : eq(SessionExecutionTable.desired_active, true),
-      sql`not exists (select 1 from session_retirement_member where session_id = ${SessionExecutionTable.session_id})`,
-      inArray(SessionExecutionTable.state, ["active", "retry_wait"]),
-      placement
-        ? sql`exists (select 1 from ${SessionTable} where ${SessionTable.id} = ${SessionExecutionTable.session_id}
-      and ${SessionTable.directory} = ${SessionExecutionTable.directory} and ${SessionTable.workspace_id} is ${SessionExecutionTable.workspace_id})`
-        : undefined,
-      sql`exists (select 1 from ${SessionExecutionLineageTable} where ${SessionExecutionLineageTable.id} = ${permit.lineage})`,
-    )
   const update = (permit: Permit, values: Partial<typeof SessionExecutionTable.$inferInsert>) =>
     db
       .update(SessionExecutionTable)

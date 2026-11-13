@@ -106,6 +106,7 @@ import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
 import { CodeModeAgentsPlugin } from "../tool/plugin/codemode-agents.js"
 import { CodeModeAgents } from "../codemode/agents.js"
+import { CompressTool } from "../tool/plugin/compress.js"
 import { ManagedWorkQueueTool } from "../tool/plugin/managed-workqueue.js"
 import { TodoTool } from "../tool/plugin/todo.js"
 import { Tool } from "../tool.js"
@@ -140,6 +141,7 @@ import { VerbosityPlugin } from "./verbosity.js"
 import { WarmingPlugin } from "./warming.js"
 import { WellKnownPlugin } from "../wellknown/plugin.js"
 import { SessionRetirement } from "../session/retirement.js"
+import { SessionInbox } from "../session/inbox.js"
 
 const nodes = [
   Database.node,
@@ -193,6 +195,7 @@ const nodes = [
   SessionSearch.node,
   SessionSearchBuild.node,
   SessionStore.node,
+  SessionInbox.node,
   SessionRetirement.node,
   ManagedCommand.node,
   SubagentJob.node,
@@ -262,6 +265,7 @@ const pre = [
   SkillTool.Plugin,
   SubagentTool.Plugin,
   CodeModeAgentsPlugin.Plugin,
+  CompressTool.Plugin,
   ManagedWorkQueueTool.Plugin,
   TodoTool.Plugin,
   WebFetchTool.Plugin,

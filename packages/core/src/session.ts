@@ -1,4 +1,6 @@
 export * as Session from "./session.js"
+
+import { ManagedTask } from "./session/managed-task.js"
 export * from "./session/schema.js"
 
 import { DateTime, Effect, Layer, Context, Option, Stream } from "effect"
@@ -317,6 +319,7 @@ const layer = Layer.effect(
         const sessionID = input.id ?? SessionSchema.ID.create()
         yield* SessionRetirement.assertOpen(db, sessionID)
         if (input.parentID) yield* SessionRetirement.assertOpen(db, input.parentID)
+        yield* ManagedTask.assertCreation(db, sessionID, input.parentID)
         const recorded = yield* store.get(sessionID)
         if (recorded) return recorded
         const parent = input.parentID ? yield* store.get(input.parentID) : undefined
@@ -538,6 +541,7 @@ const layer = Layer.effect(
         ),
       prompt: (input, onAccepted) => sessions.forSession(input.sessionID).prompt(input, onAccepted),
       generate: Effect.fn("Session.generate")(function* (input) {
+        yield* ManagedTask.reject(db, input.sessionID)
         yield* SessionRetirement.assertOpen(db, input.sessionID)
         const session = yield* result.get(input.sessionID)
         const { sessionID: _, ...rest } = input
@@ -549,6 +553,7 @@ const layer = Layer.effect(
         )
       }),
       command: Effect.fn("Session.command")(function* (input) {
+        yield* ManagedTask.reject(db, input.sessionID)
         yield* SessionRetirement.assertOpen(db, input.sessionID)
         const session = yield* result.get(input.sessionID)
         return yield* SessionCommand.execute({ ...input, session }).pipe(

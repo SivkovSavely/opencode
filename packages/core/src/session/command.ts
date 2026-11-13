@@ -9,6 +9,7 @@ import { Instance } from "../instance/service.js"
 import { Plugin } from "../plugin/service.js"
 import { Database } from "../database/database.js"
 import { SessionRetirement } from "./retirement.js"
+import { ManagedTask } from "./managed-task.js"
 
 export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
   session: Session.Info
@@ -19,8 +20,9 @@ export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
   skills?: PromptInput.Prompt["skills"]
   delivery?: SessionInbox.Delivery
 }) {
-  const instances = yield* Instance.Service
   const database = yield* Database.Service
+  yield* ManagedTask.reject(database.db, input.session.id)
+  const instances = yield* Instance.Service
   yield* SessionRetirement.assertOpen(database.db, input.session.id)
   yield* Effect.gen(function* () {
     yield* Plugin.awaitActivation

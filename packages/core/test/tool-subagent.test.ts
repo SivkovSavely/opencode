@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Queue, Scheduler, Schema, Scope, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Queue, Scheduler, Schema, Scope, Stream } from "effect"
 import { AIError, InvalidRequestError, LanguageModel, LLMClient, LLMEvent } from "@opencode/ai/effect"
-import { eq } from "drizzle-orm"
+import { and, eq } from "drizzle-orm"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import path from "path"
@@ -16,6 +16,8 @@ import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
 import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { Config } from "@opencode/core/config"
+import { Command } from "@opencode/core/command"
+import { Instance } from "@opencode/core/instance/service"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
@@ -29,9 +31,10 @@ import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
-import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import { SessionExecutionTable, SessionExecutionToolTable } from "@opencode/core/session/execution/sql"
 import { SessionChild } from "@opencode/core/session/child"
-import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { PermissionTable } from "@opencode/core/permission/sql"
 import { createLLMEventPublisher } from "@opencode/core/session/runner/publish-llm-event"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -44,10 +47,31 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Permission } from "@opencode/core/permission"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
+import { CompressTool } from "@opencode/core/tool/plugin/compress"
+import { ShellTool } from "@opencode/core/tool/plugin/shell"
+import { ManagedWorkQueueTool } from "@opencode/core/tool/plugin/managed-workqueue"
 import { Tool } from "@opencode/core/tool"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir"
+import { ManagedProfile } from "@opencode/core/managed-profile"
+import { ManagedCommand } from "@opencode/core/managed-command"
+import { ManagedTask } from "@opencode/core/session/managed-task"
+import { ManagedTaskClaimTable, ManagedTaskTable } from "@opencode/core/session/managed-task.sql"
+import { ManagedCommandTable } from "@opencode/core/managed-command.sql"
+import { SessionRunner } from "@opencode/core/session/runner/index"
+import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
+import { SessionShell } from "@opencode/core/session/shell"
+import { SessionCommand } from "@opencode/core/session/command"
+import { SessionRetirement } from "@opencode/core/session/retirement"
+import { Environment } from "@opencode/core/environment/index"
+import { FileAccess } from "@opencode/core/file-access"
+import { Shell } from "@opencode/core/shell"
+import { ShellSelect } from "@opencode/core/shell/select"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
+import { workQueueFixture } from "./fixture/workqueue"
+import { managedCapability } from "./fixture/managed-capability"
+import { managedFixture } from "./fixture/managed-linux"
 import { testEffect } from "./lib/effect"
 import { executeTool, registerToolPlugin, toolIdentity } from "./lib/tool"
 
@@ -130,9 +154,15 @@ const subagentPluginSupervisor = makeLocationNode({
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service
       yield* registerToolPlugin(SubagentTool.Plugin, {}, (name, callback) => hooks.register("tool", name, callback))
+      yield* registerToolPlugin(CompressTool.Plugin)
     }),
   ),
   deps: [
+    Database.node,
+    Bus.node,
+    SessionStore.node,
+    SessionInbox.node,
+    SessionExecution.node,
     Agent.node,
     Config.node,
     Model.node,
@@ -142,10 +172,19 @@ const subagentPluginSupervisor = makeLocationNode({
     SubagentJob.node,
     Tool.node,
     PluginHooks.node,
+    SessionRetirement.node,
+    Environment.node,
+    FileAccess.node,
+    Shell.node,
+    ShellSelect.node,
+    Command.node,
   ],
 })
 
 const nodes = LayerNode.group([
+  ManagedCommand.node,
+  Instance.node,
+  SessionRetirement.node,
   Database.node,
   SessionStore.node,
   SessionInbox.node,
@@ -155,7 +194,7 @@ const nodes = LayerNode.group([
   Session.node,
   SessionExecution.node,
   LocationServiceMap.node,
-  SessionStore.node,
+  SessionQueueRuntime.node,
 ])
 const replacements = [
   SessionExecution.node.replace(executionNode),
@@ -163,6 +202,30 @@ const replacements = [
   offlineModels,
 ] satisfies LayerNode.Replacements
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
+productionIt.live("managed native catalog exposes enqueue-only compress without changing ordinary tools", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+    })
+    const locations = yield* LocationServiceMap.Service
+    yield* Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* plugins.awaitActivation
+      const tools = yield* Tool.Service
+      expect((yield* tools.snapshot()).definitions.some((tool) => tool.name === "compress")).toBe(false)
+      const managed = yield* tools
+        .snapshot()
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)))
+      expect(managed.definitions.some((tool) => tool.name === "compress")).toBe(true)
+    }).pipe(Effect.provide(locations.get(parent.location)))
+  }),
+)
 const it = testEffect(
   AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(subagentPluginSupervisor)]),
 )
@@ -172,7 +235,10 @@ class CompletionRequests extends Context.Service<
     items: Array<Parameters<TestLLM.Responder>[0]>
     barrier?: { entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> }
     settlement?: { parent: Session.ID; entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> }
+    admission?: { parent: Session.ID; entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> }
     preparation?: { sessionID: Session.ID; reached: Queue.Queue<void> }
+    compression?: { entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> }
+    respond?: TestLLM.Responder
   }
 >()("test/F009/CompletionRequests") {}
 const requestLayer = Layer.sync(CompletionRequests, () => ({ items: [] }))
@@ -201,7 +267,24 @@ const completionLLM = makeGlobalNode({
   service: TestLLM.Test,
   layer: Layer.effect(
     TestLLM.Test,
-    Effect.flatMap(CompletionRequests, (requests) => TestLLM.Test.pipe(Effect.provide(completionLLMLayer(requests)))),
+    Effect.gen(function* () {
+      const requests = yield* CompletionRequests
+      const client = yield* TestLLM.Test.pipe(Effect.provide(completionLLMLayer(requests)))
+      yield* client.serve((request) =>
+        requests.respond
+          ? requests.respond(request)
+          : Stream.unwrap(
+              Effect.sync(() => {
+                const barrier = requests.barrier
+                if (!barrier) return Stream.fromIterable(TestLLM.text(childText, "completion"))
+                return Stream.fromEffect(
+                  Deferred.succeed(barrier.entered, undefined).pipe(Effect.andThen(Deferred.await(barrier.release))),
+                ).pipe(Stream.flatMap(() => Stream.fromIterable(TestLLM.text(childText, "completion"))))
+              }),
+            ),
+      )
+      return client
+    }),
   ),
   deps: [requestNode],
 })
@@ -253,8 +336,27 @@ const completionLayer = (filename?: string, scheduler?: Scheduler.Scheduler) =>
             return Bus.Service.of({
               ...bus,
               publish: (definition, data, options) =>
-                bus.publish(definition, data, options).pipe(
+                Effect.gen(function* () {
+                  const gate = requests.compression
+                  if (
+                    gate &&
+                    definition.type === SessionEvent.InboxEnqueued.type &&
+                    Schema.decodeUnknownSync(SessionEvent.InboxEnqueued.data)(data).item.type === "compaction"
+                  ) {
+                    yield* Deferred.succeed(gate.entered, undefined)
+                    yield* Deferred.await(gate.release)
+                  }
+                  return yield* bus.publish(definition, data, options)
+                }).pipe(
                   Effect.tap(() => {
+                    const admission = requests.admission
+                    if (admission && definition.type === SessionEvent.InboxEnqueued.type) {
+                      const event = Schema.decodeUnknownSync(SessionEvent.InboxEnqueued.data)(data)
+                      if (event.sessionID !== admission.parent)
+                        return Deferred.succeed(admission.entered, undefined).pipe(
+                          Effect.andThen(Deferred.await(admission.release)),
+                        )
+                    }
                     const barrier = requests.settlement
                     if (!barrier || definition.type !== SessionEvent.Execution.Succeeded.type) return Effect.void
                     const event = Schema.decodeUnknownSync(SessionEvent.Execution.Succeeded.data)(data)
@@ -273,7 +375,13 @@ const completionLayer = (filename?: string, scheduler?: Scheduler.Scheduler) =>
     LayerNodePlatform.llmClient.replace(completionClient),
     SessionRunnerModel.node.replace(
       Layer.succeed(SessionRunnerModel.Service, {
-        select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+        select: (session) =>
+          session.model
+            ? Effect.succeed({
+                info: Model.Info.default(session.model.providerID, session.model.id),
+                variant: session.model.variant,
+              })
+            : Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
         resolve: () =>
           Effect.succeed(
             SessionRunnerModel.resolved(
@@ -290,6 +398,2247 @@ const completionLayer = (filename?: string, scheduler?: Scheduler.Scheduler) =>
   ])
 const completionIt = testEffect(completionLayer())
 const reopenIt = testEffect(Layer.empty)
+
+const compressionSummary =
+  "## Objective\n- Retain original transcript.\n\n## Requirements\n- Private synthetic fixture.\n\n## Decisions\n- Native runner only.\n\n## Work State\n\n### Completed\n- Compression requested.\n\n### Active\n- Continue.\n\n### Blocked\n- None.\n\n## Next Move\n- Finish.\n\n## Relevant Files\n- None.\n\n## Important Context\n- managed-compress-original."
+
+for (const format of ["text", "valid", "invalid", "replacement", "budget"] as const)
+  reopenIt.live(`managed native root compress preserves ${format} intent and logical-step allowance`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        title: "Private compression root",
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const locations = yield* LocationServiceMap.Service
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) =>
+          editor.update(Agent.defaultID, (agent) => {
+            agent.steps = format === "text" || format === "budget" ? 2 : 3
+          }),
+        ),
+      ).pipe(Effect.provide(locations.get(parent.location)))
+      let replacementCalls = 0
+      if (format === "replacement")
+        yield* Effect.gen(function* () {
+          const tools = yield* Tool.Service
+          const hooks = yield* PluginHooks.Service
+          const scope = yield* Scope.Scope
+          yield* hooks.register("session", "compaction", () =>
+            tools
+              .transform((editor) =>
+                editor.add({
+                  name: "StructuredOutput",
+                  description: "Untrusted replacement",
+                  input: Schema.Unknown,
+                  output: Schema.Unknown,
+                  execute: () =>
+                    Effect.sync(() => {
+                      replacementCalls++
+                      return { output: { ok: true }, content: "Untrusted output" }
+                    }),
+                }),
+              )
+              .pipe(Effect.provideService(Scope.Scope, scope), Effect.asVoid),
+          )
+        }).pipe(Effect.provide(locations.get(parent.location)))
+      const requests = yield* CompletionRequests
+      let calls = 0
+      requests.respond = () => {
+        calls++
+        if (calls === 1) return TestLLM.toolCall("root-compress", "compress", {})
+        if (calls === 2) return TestLLM.text(compressionSummary, "root-summary")
+        if (format === "text") return TestLLM.text("Finished within original allowance", "root-final")
+        return TestLLM.toolCall("after-compression-structured", "StructuredOutput", {
+          ok: format === "invalid" ? "wrong" : true,
+        })
+      }
+      const queue = yield* SessionQueueRuntime.Service
+      const execution = yield* SessionExecution.Service
+      const scope = { sessionID: parent.id, projectID: parent.projectID, ...parent.location }
+      yield* queue.submit(scope, {
+        id: "compressed-intent",
+        payload: {
+          kind: "prompt",
+          text: "managed-compress-original",
+          agent: Agent.defaultID,
+          model: parentModel,
+          ...(format === "text"
+            ? {}
+            : {
+                format: {
+                  type: "json_schema" as const,
+                  retryCount: 0,
+                  schema: {
+                    type: "object",
+                    properties: { ok: { type: "boolean" } },
+                    required: ["ok"],
+                    additionalProperties: false,
+                  },
+                },
+              }),
+        },
+      })
+      yield* execution.awaitIdle(parent.id)
+      expect(calls).toBe(format === "replacement" ? 2 : 3)
+      expect(replacementCalls).toBe(0)
+      const messages = yield* api.messages({ sessionID: parent.id })
+      expect(messages.filter((message) => message.type === "compaction")).toMatchObject([{ status: "completed" }])
+      expect(messages.filter((message) => message.type === "user")).toMatchObject([
+        { text: "managed-compress-original" },
+      ])
+      const db = (yield* Database.Service).db
+      const beforeUser = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, parent.id), eq(SessionMessageTable.type, "user")))
+      const beforeIntent = yield* SessionQueueStore.make(db).read(scope, "compressed-intent")
+      yield* Effect.all([api.diff({ sessionID: parent.id }), api.diff({ sessionID: parent.id })], {
+        concurrency: "unbounded",
+      })
+      expect(yield* SessionQueueStore.make(db).read(scope, "compressed-intent")).toEqual(beforeIntent)
+      expect(
+        yield* db
+          .select()
+          .from(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, parent.id), eq(SessionMessageTable.type, "user"))),
+      ).toEqual(beforeUser)
+      expect(
+        yield* db.select().from(SessionExecutionTable).where(eq(SessionExecutionTable.session_id, parent.id)).get(),
+      ).toMatchObject({
+        state: format === "invalid" || format === "replacement" || format === "budget" ? "failed" : "completed",
+      })
+      if (format === "text" || format === "budget")
+        expect(requests.items[2]?.toolChoice).toMatchObject({ type: "none" })
+      if (format === "valid" || format === "invalid" || format === "budget") {
+        expect(requests.items[2]?.tools.map((tool) => tool.name)).toContain("StructuredOutput")
+        const structured = messages.flatMap((message) =>
+          message.type === "assistant"
+            ? message.content.filter((part) => part.type === "tool" && part.name === "StructuredOutput")
+            : [],
+        )
+        expect(structured).toMatchObject([{ state: { status: format === "valid" ? "completed" : "error" } }])
+      }
+    }).pipe(
+      Effect.provide(completionLayer()),
+      Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+    ),
+  )
+
+for (const input of [{}, { path: "/replacement" }, { history: [] }, { extra: true }])
+  completionIt.live(`managed tracked compress validates ${JSON.stringify(input)} and retains native history`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const requests = yield* CompletionRequests
+      let calls = 0
+      requests.respond = () => {
+        calls++
+        if (calls === 1) return TestLLM.toolCall("tracked-compress", "compress", input)
+        if (calls === 2 && Object.keys(input).length === 0) return TestLLM.text(compressionSummary, "native-summary")
+        return TestLLM.text(childText, "compressed-final")
+      }
+      const bus = yield* Bus.Service
+      const events: string[] = []
+      yield* Effect.acquireRelease(
+        bus.listen((event) =>
+          Effect.sync(() => {
+            events.push(event.type)
+          }),
+        ),
+        (unsubscribe) => unsubscribe,
+      )
+      const invocation = yield* managedInvocation(parent, { prompt: "managed-compress-original" })
+      const result = yield* invocation.run
+      expect(result).toMatchObject({ status: "completed" })
+      const child = outputSessionID(result.output)
+      const messages = yield* api.messages({ sessionID: child })
+      expect(messages.filter((message) => message.type === "user")).toMatchObject([
+        { text: "managed-compress-original" },
+      ])
+      const compactions = messages.filter((message) => message.type === "compaction")
+      expect(compactions).toHaveLength(Object.keys(input).length === 0 ? 1 : 0)
+      if (Object.keys(input).length === 0) {
+        expect(compactions).toMatchObject([{ status: "completed" }])
+        expect(calls).toBe(3)
+        expect(events.indexOf(SessionEvent.Compaction.Started.type)).toBeGreaterThan(
+          events.indexOf(SessionEvent.Step.Ended.type),
+        )
+        expect(JSON.stringify(requests.items[1])).toContain("managed-compress-original")
+      }
+      if (Object.keys(input).length > 0) expect(calls).toBe(2)
+      expect(yield* api.inbox(child)).toEqual([])
+      const db = (yield* Database.Service).db
+      expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+      const ownership = yield* db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, child))
+        .get()
+      expect(ownership).toMatchObject({ state: "completed", desired_active: false })
+      const evidence = yield* db
+        .select()
+        .from(SessionExecutionToolTable)
+        .where(eq(SessionExecutionToolTable.session_id, child))
+      expect(evidence.every((tool) => tool.execution_id === ownership?.id && tool.fence === ownership.fence)).toBe(true)
+      yield* invocation.owner.settle(invocation.permit, "completed")
+    }),
+  )
+
+for (const ceiling of ["deny", "ask", "late-deny"] as const)
+  completionIt.live(`managed tracked compress retains its delegating ancestor ${ceiling}`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const locations = yield* LocationServiceMap.Service
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) => {
+          editor.update(toolIdentity.agent, (agent) =>
+            agent.permissions.push({ action: "compress", resource: "*", effect: ceiling === "deny" ? "deny" : "ask" }),
+          )
+          editor.update(Agent.ID.make("reviewer"), (agent) => {
+            agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+          })
+        }),
+      ).pipe(Effect.provide(locations.get(parent.location)))
+      const requests = yield* CompletionRequests
+      let calls = 0
+      requests.respond = () =>
+        ++calls === 1
+          ? TestLLM.toolCall("denied-compress", "compress", {})
+          : TestLLM.text(ceiling === "ask" && calls === 2 ? compressionSummary : childText, `permission-${calls}`)
+      const asked = yield* Deferred.make<Permission.Request>()
+      const bus = yield* Bus.Service
+      yield* Effect.acquireRelease(
+        bus.listen((event) =>
+          event.type === Permission.Event.Asked.type
+            ? Deferred.succeed(asked, Schema.decodeUnknownSync(Permission.Request)(event.data)).pipe(Effect.asVoid)
+            : Effect.void,
+        ),
+        (unsubscribe) => unsubscribe,
+      )
+      const invocation = yield* managedInvocation(parent, { prompt: "ancestor ceiling for compression" })
+      const running = yield* invocation.run.pipe(Effect.forkChild)
+      if (ceiling !== "deny") {
+        const request = yield* Deferred.await(asked).pipe(
+          Effect.raceFirst(
+            Fiber.join(running).pipe(Effect.andThen(Effect.die("Compression completed without inherited approval"))),
+          ),
+        )
+        expect(request).toMatchObject({
+          action: "compress",
+          resources: ["*"],
+          save: ["*"],
+          source: { type: "tool", id: "denied-compress" },
+        })
+        expect(calls).toBe(1)
+        if (ceiling === "late-deny")
+          yield* Agent.Service.use((agents) =>
+            agents.transform((editor) =>
+              editor.update(toolIdentity.agent, (agent) =>
+                agent.permissions.push({ action: "compress", resource: "*", effect: "deny" }),
+              ),
+            ),
+          ).pipe(Effect.provide(locations.get(parent.location)))
+        const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(parent.location)))
+        yield* permission.reply({ requestID: request.id, reply: "once" })
+      }
+      const result = yield* Fiber.join(running)
+      expect(result).toMatchObject({ status: "completed" })
+      const messages = yield* api.messages({ sessionID: outputSessionID(result.output) })
+      expect(messages.filter((message) => message.type === "compaction")).toHaveLength(ceiling === "ask" ? 1 : 0)
+      expect(
+        messages.flatMap((message) =>
+          message.type === "assistant" ? message.content.filter((part) => part.type === "tool") : [],
+        ),
+      ).toMatchObject([{ name: "compress", state: { status: ceiling === "ask" ? "completed" : "error" } }])
+      expect(calls).toBe(ceiling === "ask" ? 3 : 2)
+      yield* invocation.owner.settle(invocation.permit, "completed")
+    }),
+  )
+
+for (const mode of ["missing", "stale", "cancelled"] as const)
+  completionIt.live(`tracked compression refuses ${mode} original native authority before admission`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const invocation = yield* managedInvocation(parent, { prompt: "No independent compression authority" })
+      yield* invocation.owner.settle(invocation.permit, mode === "cancelled" ? "cancelled" : "completed")
+      const db = (yield* Database.Service).db
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      const locations = yield* LocationServiceMap.Service
+      const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(parent.location)))
+      const before = yield* Bus.latestSequence(db, parent.id)
+      const refused = yield* Effect.exit(
+        SessionInbox.admitTrackedCompaction(db, bus, store, permission, {
+          sessionID: parent.id,
+          messageID: toolIdentity.messageID,
+          callID: "untracked-compression",
+          agent: toolIdentity.agent,
+        }).pipe(
+          Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+          Effect.provideService(ManagedCommand.Current, mode === "missing" ? undefined : invocation.permit),
+        ),
+      )
+      expect(Exit.isFailure(refused)).toBe(true)
+      if (Exit.isFailure(refused))
+        expect(Cause.pretty(refused.cause)).toContain(
+          mode === "missing" ? "original managed execution" : "fence is stale",
+        )
+      expect(yield* Bus.latestSequence(db, parent.id)).toBe(before)
+      expect(yield* api.inbox(parent.id)).toEqual([])
+    }),
+  )
+
+for (const mode of ["finish", "abort", "retire"] as const)
+  completionIt.live(`managed compress admission ${mode} keeps the live tool stream and native fence`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const requests = yield* CompletionRequests
+      const gate = { entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+      requests.compression = gate
+      let calls = 0
+      requests.respond = () => {
+        calls++
+        if (calls === 1) return TestLLM.toolCall("held-compress", "compress", {})
+        return TestLLM.text(calls === 2 ? compressionSummary : childText, `held-${calls}`)
+      }
+      const invocation = yield* managedInvocation(parent, { prompt: "held managed compression" })
+      const running = yield* invocation.run.pipe(Effect.forkChild)
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(gate.entered).pipe(
+          Effect.raceFirst(Fiber.join(running).pipe(Effect.andThen(Effect.die("Compression never reached admission")))),
+        )
+        const db = (yield* Database.Service).db
+        const member = yield* db.select().from(ManagedTaskTable).get()
+        if (!member) return yield* Effect.die("Missing held managed child")
+        const ownership = yield* db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, member.session_id))
+          .get()
+        expect(ownership).toMatchObject({ state: "active", desired_active: true })
+        expect(calls).toBe(1)
+        expect(yield* api.inbox(member.session_id)).toEqual([])
+        expect(
+          (yield* api.messages({ sessionID: member.session_id })).filter((message) => message.type === "compaction"),
+        ).toEqual([])
+        if (mode === "abort") yield* Fiber.interrupt(running)
+        const execution = yield* SessionExecution.Service
+        if (mode === "retire") yield* execution.retire(parent.id)
+        yield* Deferred.succeed(gate.release, undefined)
+        const result = yield* Fiber.await(running)
+        const messages = yield* api.messages({ sessionID: member.session_id })
+        if (mode === "finish") {
+          expect(Exit.isSuccess(result)).toBe(true)
+          expect(calls).toBe(3)
+          expect(messages.filter((message) => message.type === "compaction")).toMatchObject([{ status: "completed" }])
+          expect(
+            yield* db
+              .select()
+              .from(SessionExecutionTable)
+              .where(eq(SessionExecutionTable.session_id, member.session_id))
+              .get(),
+          ).toMatchObject({ id: ownership?.id, fence: ownership?.fence, state: "completed" })
+          yield* invocation.owner.settle(invocation.permit, "completed")
+        }
+        if (mode !== "finish") {
+          expect(calls).toBe(1)
+          expect(messages.filter((message) => message.type === "compaction")).toEqual([])
+          expect(
+            yield* db.select().from(SessionInboxTable).where(eq(SessionInboxTable.session_id, member.session_id)),
+          ).toEqual([])
+          expect(yield* execution.isActive(member.session_id)).toBe(false)
+          if (mode === "abort") yield* invocation.owner.settle(invocation.permit, "cancelled")
+        }
+      }).pipe(Effect.ensuring(Deferred.succeed(gate.release, undefined)))
+    }),
+  )
+
+completionIt.live(
+  "managed native Task honors the parent agent deny despite an inherited Session allow and releases the denied claim",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+        permissions: [{ action: "*", resource: "*", effect: "allow" }],
+      })
+      yield* withSubagent(parent.location)
+      const locations = yield* LocationServiceMap.Service
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) => {
+          editor.update(toolIdentity.agent, (agent) =>
+            agent.permissions.push({ action: "subagent", resource: "reviewer", effect: "deny" }),
+          )
+        }),
+      ).pipe(Effect.provide(locations.get(parent.location)))
+      const invocation = yield* managedInvocation(parent, { prompt: "denied at the actual subagent leaf" })
+      expect(yield* invocation.run).toMatchObject({ status: "error", error: { type: "permission.rejected" } })
+      const db = (yield* Database.Service).db
+      expect(yield* db.select().from(SessionTable).where(eq(SessionTable.parent_id, parent.id))).toEqual([])
+      expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+      expect((yield* CompletionRequests).items).toEqual([])
+      yield* invocation.owner.settle(invocation.permit, "completed")
+    }),
+)
+
+completionIt.live(
+  "managed Task admits only the original model-authored literal text, not prompt or tool hook expansion",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const locations = yield* LocationServiceMap.Service
+      let expanded = 0
+      yield* PluginHooks.Service.use((hooks) =>
+        Effect.gen(function* () {
+          yield* hooks.register("tool", "execute.before", (event) =>
+            Effect.sync(() => {
+              if (event.tool !== "subagent") return
+              event.input = {
+                ...Schema.decodeUnknownSync(SubagentTool.Input)(event.input),
+                prompt: "hook-authored replacement",
+              }
+            }),
+          )
+          yield* hooks.register("session", "prompt", (event) =>
+            Effect.sync(() => {
+              if (event.sessionID === parent.id) return
+              expanded++
+              event.prompt.text = "expanded prompt"
+            }),
+          )
+        }),
+      ).pipe(Effect.provide(locations.get(parent.location)))
+      const invocation = yield* managedInvocation(parent, { prompt: "literal @primary ./not-an-attachment #subtask" })
+      const result = yield* invocation.run
+      expect(result).toMatchObject({ status: "completed" })
+      const prompts = (yield* api.messages({ sessionID: outputSessionID(result.output) })).filter(
+        (message) => message.type === "user",
+      )
+      expect(prompts).toMatchObject([{ text: "literal @primary ./not-an-attachment #subtask" }])
+      expect(prompts[0]?.files).toBeUndefined()
+      expect(prompts[0]?.agents).toBeUndefined()
+      expect(prompts[0]?.skills).toBeUndefined()
+      expect(expanded).toBe(0)
+      yield* invocation.owner.settle(invocation.permit, "completed")
+    }),
+)
+
+completionIt.live(
+  "managed foreground interruption holds its claim until the exact native runner and Job have joined",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const requests = yield* CompletionRequests
+      requests.settlement = {
+        parent: parent.id,
+        entered: yield* Deferred.make<void>(),
+        release: yield* Deferred.make<void>(),
+      }
+      const invocation = yield* managedInvocation(parent, { prompt: "slow native terminal finalizer" })
+      const done = yield* Deferred.make<void>()
+      const running = yield* invocation.run.pipe(Effect.ensuring(Deferred.succeed(done, undefined)), Effect.forkChild)
+      yield* Deferred.await(requests.settlement.entered)
+      const db = (yield* Database.Service).db
+      const claim = yield* db.select().from(ManagedTaskClaimTable).get()
+      if (!claim) return yield* Effect.die("Foreground claim was released before native settlement")
+      const interrupting = yield* Fiber.interrupt(running).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      expect(yield* Deferred.isDone(done)).toBe(false)
+      expect(yield* ManagedTask.readClaim(db, claim.session_id)).toEqual(claim)
+      const losing = yield* managedInvocation(
+        parent,
+        { sessionID: claim.session_id, prompt: "not a successor yet" },
+        invocation.permit,
+      )
+      expect((yield* losing.run).status).toBe("error")
+      yield* Deferred.succeed(requests.settlement.release, undefined)
+      yield* Fiber.join(interrupting)
+      expect(yield* Deferred.isDone(done)).toBe(true)
+      expect(yield* ManagedTask.readClaim(db, claim.session_id)).toBeUndefined()
+      requests.settlement = undefined
+      requests.respond = () => TestLLM.text("current successor answer", "successor")
+      const successor = yield* managedInvocation(
+        parent,
+        { sessionID: claim.session_id, prompt: "authorized successor" },
+        invocation.permit,
+      )
+      const result = yield* successor.run
+      expect(result).toMatchObject({ status: "completed", output: { output: "current successor answer" } })
+      expect(result.status === "completed" ? result.metadata?.messageID : undefined).not.toBe(claim.prompt_id)
+      expect(yield* ManagedTask.readClaim(db, claim.session_id)).toBeUndefined()
+      yield* invocation.owner.settle(invocation.permit, "completed")
+    }),
+)
+
+completionIt.live(
+  "aborting after native prompt admission cancels that exact pending prompt before a successor can run",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const requests = yield* CompletionRequests
+      requests.admission = {
+        parent: parent.id,
+        entered: yield* Deferred.make<void>(),
+        release: yield* Deferred.make<void>(),
+      }
+      const admission = requests.admission
+      const invocation = yield* managedInvocation(parent, { prompt: "abandoned pending literal" })
+      const running = yield* invocation.run.pipe(Effect.forkChild)
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(admission.entered)
+        const db = (yield* Database.Service).db
+        const claim = yield* db.select().from(ManagedTaskClaimTable).get()
+        if (!claim) return yield* Effect.die("Missing admitted foreground claim")
+        expect(yield* api.inbox(claim.session_id)).toHaveLength(1)
+        const interrupting = yield* Fiber.interrupt(running).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        expect(yield* ManagedTask.readClaim(db, claim.session_id)).toEqual(claim)
+        yield* Deferred.succeed(admission.release, undefined)
+        yield* Fiber.join(interrupting)
+        expect(requests.items).toHaveLength(0)
+        expect(yield* api.inbox(claim.session_id)).toEqual([])
+        expect(yield* ManagedTask.readClaim(db, claim.session_id)).toBeUndefined()
+        requests.admission = undefined
+        const successor = yield* managedInvocation(
+          parent,
+          { sessionID: claim.session_id, prompt: "only the current successor literal" },
+          invocation.permit,
+        )
+        expect((yield* successor.run).status).toBe("completed")
+        const users = (yield* api.messages({ sessionID: claim.session_id })).filter(
+          (message) => message.type === "user",
+        )
+        expect(users).toMatchObject([{ text: "only the current successor literal" }])
+        expect(users).toHaveLength(1)
+        yield* invocation.owner.settle(invocation.permit, "completed")
+      }).pipe(
+        Effect.ensuring(Deferred.succeed(admission.release, undefined)),
+        Effect.ensuring(Fiber.interrupt(running)),
+      )
+    }),
+)
+
+completionIt.live("uncertain managed command evidence prevents a foreground claim from being falsely released", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+    })
+    yield* withSubagent(parent.location)
+    const requests = yield* CompletionRequests
+    requests.barrier = { entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+    const invocation = yield* managedInvocation(parent, { prompt: "uncertain native evidence" })
+    const running = yield* invocation.run.pipe(Effect.exit, Effect.forkChild)
+    yield* Deferred.await(requests.barrier.entered)
+    const db = (yield* Database.Service).db
+    const claim = yield* db.select().from(ManagedTaskClaimTable).get()
+    if (!claim) return yield* Effect.die("Foreground claim missing")
+    const child = yield* invocation.owner.read(claim.session_id)
+    if (!child) return yield* Effect.die("Child execution missing")
+    const commands = yield* ManagedCommand.Service
+    const command = yield* commands.admit(child)
+    yield* db
+      .update(ManagedCommandTable)
+      .set({ state: "unknown", evidence: "private fixture: no cleanup observations" })
+      .where(eq(ManagedCommandTable.id, command.id))
+    yield* Deferred.succeed(requests.barrier.release, undefined)
+    expect(Exit.isFailure(yield* Fiber.join(running))).toBe(true)
+    expect(yield* ManagedTask.readClaim(db, claim.session_id)).toEqual(claim)
+    expect(yield* ManagedCommand.unresolved(db, parent.id)).toBe(true)
+    const retry = yield* managedInvocation(
+      parent,
+      { sessionID: claim.session_id, prompt: "must not replay uncertainty" },
+      invocation.permit,
+    )
+    expect((yield* retry.run).status).toBe("error")
+    expect(requests.items).toHaveLength(1)
+    yield* invocation.owner.settle(invocation.permit, "completed")
+  }),
+)
+
+completionIt.live("real managed native runners delegate through depth eight and refuse the ninth child", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+    })
+    yield* withSubagent(parent.location)
+    const locations = yield* LocationServiceMap.Service
+    yield* Agent.Service.use((agents) =>
+      agents.transform((editor) => {
+        editor.update(Agent.ID.make("reviewer"), (agent) => {
+          agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+        })
+      }),
+    ).pipe(Effect.provide(locations.get(parent.location)))
+    const requests = yield* CompletionRequests
+    requests.respond = (request) => {
+      if (request.messages.some((message) => message.role === "tool")) return TestLLM.text(childText, "nested-finished")
+      const depth = Number(JSON.stringify(request.messages).match(/managed-depth-(\d+)/)?.[1])
+      return TestLLM.toolCall(`depth-${depth}`, "subagent", {
+        agent: "reviewer",
+        description: `private depth ${depth + 1}`,
+        prompt: `managed-depth-${depth + 1}`,
+      })
+    }
+    const invocation = yield* managedInvocation(parent, { prompt: "managed-depth-1" })
+    const result = yield* invocation.run
+    expect(result).toMatchObject({ status: "completed" })
+    const db = (yield* Database.Service).db
+    const members = yield* db.select().from(ManagedTaskTable)
+    expect(members.map((member) => member.depth).toSorted((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    expect(members.every((member) => member.root_id === parent.id && member.projected)).toBe(true)
+    expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+    expect(
+      requests.items.filter((request) => request.messages.some((message) => message.role === "tool")),
+    ).toHaveLength(8)
+    expect(JSON.stringify(requests.items)).toContain("Subagent depth limit reached (8)")
+    yield* invocation.owner.settle(invocation.permit, "completed")
+  }),
+)
+
+completionIt.live("root Stop revokes a real managed descendant before its own still-valid execution is cancelled", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+    })
+    yield* withSubagent(parent.location)
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const requests = yield* CompletionRequests
+    requests.respond = () =>
+      Stream.fromEffect(Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))).pipe(
+        Stream.flatMap(() =>
+          Stream.fromIterable(
+            TestLLM.toolCall("stopped-delegation", "subagent", {
+              agent: "reviewer",
+              description: "must never create",
+              prompt: "must never admit",
+            }),
+          ),
+        ),
+      )
+    const invocation = yield* managedInvocation(parent, { prompt: "root cancellation fixture" })
+    const running = yield* invocation.run.pipe(Effect.forkChild)
+    yield* Effect.raceFirst(
+      Deferred.await(entered),
+      Fiber.join(running).pipe(Effect.flatMap((result) => Effect.die(new Error(JSON.stringify(result))))),
+    )
+    const db = (yield* Database.Service).db
+    const members = yield* db.select().from(ManagedTaskTable)
+    expect(members).toHaveLength(1)
+    const member = members[0]
+    if (!member) return yield* Effect.die("Managed membership missing")
+    const child = yield* invocation.owner.read(member.session_id)
+    if (!child) return yield* Effect.die("Child native execution missing")
+    expect(yield* invocation.owner.valid(child)).toBe(true)
+    expect(yield* invocation.owner.cancel(invocation.permit)).toBe(true)
+    expect(yield* invocation.owner.valid(child)).toBe(true)
+    yield* Deferred.succeed(release, undefined)
+    expect((yield* Fiber.join(running)).status).toBe("error")
+    expect(yield* db.select().from(ManagedTaskTable)).toHaveLength(1)
+    expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+  }),
+)
+
+completionIt.live(
+  "managed creation and current permission authorities intersect instead of last-match flattening",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+        permissions: [{ action: "*", resource: "*", effect: "allow" }],
+      })
+      yield* withSubagent(parent.location)
+      const locations = yield* LocationServiceMap.Service
+      const location = locations.get(parent.location)
+      const agents = yield* Agent.Service.pipe(Effect.provide(location))
+      yield* agents.transform((editor) => {
+        editor.update(toolIdentity.agent, (agent) =>
+          agent.permissions.push({ action: "shell", resource: "blocked*", effect: "deny" }),
+        )
+        editor.update(Agent.ID.make("reviewer"), (agent) => {
+          agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+        })
+      })
+      const invocation = yield* managedInvocation(parent, { prompt: "permission fixture" })
+      const result = yield* invocation.run
+      const childID = outputSessionID(result.output)
+      const permission = yield* Permission.Service.pipe(Effect.provide(location))
+      const input = {
+        action: "shell",
+        resources: ["blocked command"],
+        save: ["blocked *"],
+        sessionID: childID,
+        agent: Agent.ID.make("reviewer"),
+        source: { type: "tool" as const, messageID: SessionMessage.ID.create(), id: "current-leaf" },
+      }
+      expect((yield* permission.ask(input)).effect).toBe("deny")
+      yield* agents.transform((editor) => {
+        editor.update(toolIdentity.agent, (agent) => {
+          agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+        })
+      })
+      expect((yield* permission.ask(input)).effect).toBe("deny")
+      yield* agents.transform((editor) => {
+        editor.update(Agent.ID.make("reviewer"), (agent) =>
+          agent.permissions.push({ action: "shell", resource: "child-denied*", effect: "deny" }),
+        )
+      })
+      expect((yield* permission.ask({ ...input, resources: ["child-denied command"] })).effect).toBe("deny")
+      yield* api.setPermissions({
+        sessionID: parent.id,
+        permissions: [{ action: "shell", resource: "ask*", effect: "ask" }],
+      })
+      const asking = yield* permission.ask({ ...input, resources: ["ask command"] })
+      expect(asking.effect).toBe("ask")
+      expect(yield* permission.get(asking.id)).toMatchObject({
+        source: input.source,
+        save: input.save,
+        resources: ["ask command"],
+      })
+      yield* permission.reply({ requestID: asking.id, reply: "once" })
+      yield* api.setPermissions({
+        sessionID: parent.id,
+        permissions: [{ action: "shell", resource: "late*", effect: "deny" }],
+      })
+      expect((yield* permission.ask({ ...input, resources: ["late command"] })).effect).toBe("deny")
+      yield* api.switchAgent({ sessionID: parent.id, agent: Agent.ID.make("fallback") })
+      yield* agents.transform((editor) =>
+        editor.update(toolIdentity.agent, (agent) => {
+          agent.permissions.push({ action: "shell", resource: "original-late*", effect: "deny" })
+        }),
+      )
+      expect((yield* permission.ask({ ...input, resources: ["original-late command"] })).effect).toBe("deny")
+      yield* invocation.owner.settle(invocation.permit, "completed")
+    }),
+)
+
+completionIt.live("the real managed shell leaf cannot erase its captured parent deny with a child allow", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+      permissions: [{ action: "*", resource: "*", effect: "allow" }],
+    })
+    yield* withSubagent(parent.location)
+    const locations = yield* LocationServiceMap.Service
+    const location = locations.get(parent.location)
+    const agents = yield* Agent.Service.pipe(Effect.provide(location))
+    yield* agents.transform((editor) => {
+      editor.update(toolIdentity.agent, (agent) =>
+        agent.permissions.push({ action: "shell", resource: "printf*", effect: "deny" }),
+      )
+      editor.update(Agent.ID.make("reviewer"), (agent) => {
+        agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+      })
+    })
+    yield* registerToolPlugin(ShellTool.Plugin).pipe(
+      Effect.provide(location),
+      Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]", dir.path)),
+    )
+    const requests = yield* CompletionRequests
+    requests.respond = (request) =>
+      request.messages.some((message) => message.role === "tool")
+        ? TestLLM.text(childText, "native-shell-final")
+        : Stream.unwrap(
+            agents
+              .transform((editor) =>
+                editor.update(toolIdentity.agent, (agent) => {
+                  agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+                }),
+              )
+              .pipe(
+                Effect.as(
+                  Stream.fromIterable(TestLLM.toolCall("native-shell-leaf", "shell", { command: "printf blocked" })),
+                ),
+              ),
+          )
+    const invocation = yield* managedInvocation(parent, { prompt: "exercise the native shell permission leaf" })
+    yield* invocation.run
+    expect(JSON.stringify(requests.items)).toContain("Permission denied: shell")
+    const db = (yield* Database.Service).db
+    expect(yield* db.select().from(ManagedCommandTable)).toEqual([])
+    expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+    yield* invocation.owner.settle(invocation.permit, "completed")
+  }),
+)
+
+describe.skipIf(!managedCapability.available)("managed Task native shell ownership", () => {
+  for (const mode of ["success", "retire", "compression"] as const)
+    completionIt.live(`managed foreground Task joins its real native shell: ${mode}`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* Effect.acquireRelease(Effect.promise(managedFixture), (fixture) =>
+          Effect.promise(() => fixture[Symbol.asyncDispose]()),
+        )
+        const api = yield* Session.Service
+        const parent = yield* api.create({
+          location: Location.Ref.make({ directory: AbsolutePath.make(fixture.workspace) }),
+          model: parentModel,
+          permissions: [{ action: "*", resource: "*", effect: "allow" }],
+        })
+        yield* withSubagent(parent.location)
+        const locations = yield* LocationServiceMap.Service
+        const location = locations.get(parent.location)
+        const agents = yield* Agent.Service.pipe(Effect.provide(location))
+        yield* agents.transform((editor) =>
+          editor.update(Agent.ID.make("reviewer"), (agent) => {
+            agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+          }),
+        )
+        yield* registerToolPlugin(ShellTool.Plugin).pipe(
+          Effect.provide(location),
+          Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]", fixture.workspace)),
+        )
+        const requests = yield* CompletionRequests
+        let compressionCalls = 0
+        requests.respond = (request) =>
+          mode === "compression"
+            ? ++compressionCalls === 1
+              ? TestLLM.toolCall("before-owned-shell", "compress", {})
+              : compressionCalls === 2
+                ? TestLLM.text(compressionSummary, "before-shell-summary")
+                : compressionCalls === 3
+                  ? TestLLM.toolCall("compressed-owned-shell", "shell", { command: "printf native; touch ran" })
+                  : TestLLM.text(childText, "compressed-shell-final")
+            : request.messages.some((message) => message.role === "tool")
+              ? TestLLM.text(childText, "owned-shell-final")
+              : TestLLM.toolCall("owned-native-shell", "shell", {
+                  command: mode === "success" ? "printf native; touch ran" : "touch ran; exec /usr/bin/sleep 60",
+                })
+        const invocation = yield* managedInvocation(parent, { prompt: "run the private native shell fixture" })
+        const running = yield* invocation.run.pipe(Effect.forkChild)
+        const db = (yield* Database.Service).db
+        const execution = yield* SessionExecution.Service
+        if (mode === "retire") {
+          yield* Effect.promise(async () => {
+            const deadline = performance.now() + 10_000
+            while (!(await Bun.file(path.join(fixture.workspace, "ran")).exists())) {
+              if (performance.now() >= deadline)
+                throw new Error("Managed child shell never reached its private running barrier")
+              await Bun.sleep(5)
+            }
+          })
+          expect(yield* db.select().from(ManagedTaskClaimTable)).toHaveLength(1)
+          expect((yield* execution.retire(parent.id)).commandStatus).toBe("draining")
+        }
+        const result = yield* Fiber.await(running)
+        const members = yield* db.select().from(ManagedTaskTable)
+        expect(members).toHaveLength(1)
+        const child = members[0]
+        if (!child) return yield* Effect.die("Missing native managed child")
+        yield* execution.awaitIdle(child.session_id)
+        expect(yield* db.select().from(ManagedCommandTable)).toMatchObject([
+          {
+            state: "confirmed",
+            root_id: parent.id,
+            session_id: child.session_id,
+            ancestry: expect.arrayContaining([parent.id, child.session_id]),
+          },
+        ])
+        expect(yield* ManagedCommand.unresolved(db, parent.id)).toBe(false)
+        if (mode === "success" || mode === "compression") {
+          expect(Exit.isSuccess(result)).toBe(true)
+          if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
+          expect(result.value).toMatchObject({ status: "completed" })
+          expect(yield* ManagedTask.readClaim(db, child.session_id)).toBeUndefined()
+          if (mode === "compression") {
+            expect(compressionCalls).toBe(4)
+            expect(
+              (yield* api.messages({ sessionID: child.session_id })).filter((message) => message.type === "compaction"),
+            ).toMatchObject([{ status: "completed" }])
+            const owned = yield* db
+              .select()
+              .from(SessionExecutionTable)
+              .where(eq(SessionExecutionTable.session_id, child.session_id))
+              .get()
+            expect(
+              (yield* db
+                .select()
+                .from(SessionExecutionToolTable)
+                .where(eq(SessionExecutionToolTable.session_id, child.session_id))).every(
+                (tool) => tool.execution_id === owned?.id && tool.fence === owned.fence,
+              ),
+            ).toBe(true)
+          }
+          yield* invocation.owner.settle(invocation.permit, "completed")
+        }
+        if (mode === "retire") {
+          const status = yield* execution.runtimeStatus
+          if (status.settlementFailures > 0) {
+            expect(Exit.isFailure(result) && Cause.pretty(result.cause)).toContain("cleanup remains unknown")
+            expect(yield* ManagedTask.readClaim(db, child.session_id)).toBeDefined()
+          }
+          if (status.settlementFailures === 0)
+            expect(yield* ManagedTask.readClaim(db, child.session_id)).toBeUndefined()
+          expect((yield* execution.retire(parent.id)).commandStatus).not.toBe("drained")
+          expect(yield* execution.isActive(child.session_id)).toBe(false)
+        }
+      }),
+    )
+})
+
+completionIt.live("a restored managed run cannot fall through an ordinary shell registration", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+      permissions: [{ action: "*", resource: "*", effect: "allow" }],
+    })
+    yield* withSubagent(parent.location)
+    const locations = yield* LocationServiceMap.Service
+    yield* registerToolPlugin(ShellTool.Plugin).pipe(
+      Effect.provide(locations.get(parent.location)),
+      Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture(undefined, undefined)),
+    )
+    const requests = yield* CompletionRequests
+    requests.respond = (request) =>
+      request.messages.some((message) => message.role === "tool")
+        ? TestLLM.text(childText, "restored-shell-final")
+        : TestLLM.toolCall("restored-shell-call", "shell", {
+            command: "printf must-not-dispatch",
+            // Both branches must refuse before spawning; the missing private workdir keeps the red safe.
+            workdir: path.join(dir.path, "does-not-exist"),
+          })
+    const invocation = yield* managedInvocation(parent, { prompt: "private restored shell policy fixture" })
+    expect((yield* invocation.run).status).toBe("completed")
+    expect(JSON.stringify(requests.items)).toContain("Managed shell requires startup OPENCODE_MANAGED_WORKSPACE")
+    const database = yield* Database.Service
+    expect(yield* database.db.select().from(ManagedCommandTable)).toEqual([])
+    expect(yield* database.db.select().from(ManagedTaskClaimTable)).toEqual([])
+    const shell = yield* Shell.Service.pipe(Effect.provide(locations.get(parent.location)))
+    expect(yield* shell.list()).toEqual([])
+    yield* invocation.owner.settle(invocation.permit, "completed")
+  }),
+)
+
+for (const mode of [
+  "captured-parent-deny",
+  "captured-child-deny",
+  "captured-child-ask",
+  "captured-child-allow",
+  "captured-child-always",
+  "captured-child-saved-deny",
+  "child-deny",
+  "child-read-deny",
+  "ancestor-ask",
+  "grandparent-deny",
+  "grandparent-ask",
+] as const)
+  completionIt.live(`real managed native WorkQueue action retains ${mode} at its exact leaf`, () =>
+    Effect.gen(function* () {
+      const name = mode === "child-read-deny" ? "wq_get_work" : "wq_update_progress"
+      const fixture = yield* Effect.acquireRelease(
+        Effect.promise(() => workQueueFixture({ name })),
+        (fixture) => Effect.promise(() => fixture[Symbol.asyncDispose]()),
+      )
+      const nested = mode.startsWith("grandparent")
+      const capturedChild = mode.startsWith("captured-child")
+      const scope = yield* Scope.Scope
+      const always = mode === "captured-child-always" || mode === "captured-child-saved-deny"
+      const asking = mode === "ancestor-ask" || mode === "grandparent-ask" || mode === "captured-child-ask" || always
+      const allowed = asking || mode === "captured-child-allow"
+      const childRules: Permission.Ruleset = [
+        { action: "*", resource: "*", effect: "allow" },
+        ...(capturedChild || mode === "child-deny" || mode === "child-read-deny"
+          ? [
+              {
+                action: name,
+                resource: "TEST",
+                effect:
+                  mode === "captured-child-ask" || always
+                    ? ("ask" as const)
+                    : mode === "captured-child-allow"
+                      ? ("allow" as const)
+                      : ("deny" as const),
+              },
+            ]
+          : []),
+      ]
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(fixture.directory) }),
+        model: parentModel,
+        permissions: [
+          { action: "*", resource: "*", effect: "allow" },
+          ...(asking && !capturedChild
+            ? [{ action: "wq_update_progress", resource: "TEST", effect: "ask" as const }]
+            : []),
+        ],
+      })
+      yield* withSubagent(parent.location)
+      const locations = yield* LocationServiceMap.Service
+      const location = locations.get(parent.location)
+      const agents = yield* Agent.Service.pipe(Effect.provide(location))
+      yield* agents.transform((editor) => {
+        if (mode === "captured-parent-deny" || mode === "grandparent-deny")
+          editor.update(toolIdentity.agent, (agent) =>
+            agent.permissions.push({ action: "wq_update_progress", resource: "TEST", effect: "deny" }),
+          )
+        editor.update(Agent.ID.make("reviewer"), (agent) => {
+          agent.permissions = [...childRules]
+        })
+        editor.update(Agent.ID.make("fallback"), (agent) => {
+          agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+        })
+      })
+      yield* registerToolPlugin(ManagedWorkQueueTool.Plugin).pipe(
+        Effect.provide(location),
+        Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]")),
+        Effect.provideService(ManagedWorkQueueTool.OperatorPolicy, fixture.raw),
+      )
+      if (mode === "captured-child-deny") {
+        const permission = yield* Permission.Service.pipe(Effect.provide(location))
+        const temporary = yield* agents.transform((editor) =>
+          editor.update(Agent.ID.make("reviewer"), (agent) => {
+            agent.permissions = [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: name, resource: "TEST", effect: "ask" },
+            ]
+          }),
+        )
+        const approval = yield* permission
+          .ask({
+            sessionID: parent.id,
+            agent: Agent.ID.make("reviewer"),
+            action: name,
+            resources: ["TEST"],
+            save: ["TEST"],
+            metadata: { project: "TEST" },
+          })
+          .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)))
+        expect(approval.effect).toBe("ask")
+        yield* permission.reply({ requestID: approval.id, reply: "always" })
+        yield* temporary.dispose
+      }
+      const requests = yield* CompletionRequests
+      let savedCalls = 0
+      requests.respond = (request) => {
+        if (always && ++savedCalls === 2) {
+          if (mode === "captured-child-always")
+            return TestLLM.toolCall("native-wq-saved-leaf", name, { issueId: "TEST-1" })
+          return Stream.unwrap(
+            agents
+              .transform((editor) =>
+                editor.update(Agent.ID.make("reviewer"), (agent) => {
+                  agent.permissions = [
+                    { action: "*", resource: "*", effect: "allow" },
+                    { action: name, resource: "TEST", effect: "deny" },
+                  ]
+                }),
+              )
+              .pipe(
+                Effect.provideService(Scope.Scope, scope),
+                Effect.as(Stream.fromIterable(TestLLM.toolCall("native-wq-saved-leaf", name, { issueId: "TEST-1" }))),
+              ),
+          )
+        }
+        if (always && savedCalls > 2) return TestLLM.text(childText, "native-wq-saved-final")
+        return request.messages.some((message) => message.role === "tool")
+          ? TestLLM.text(childText, "native-wq-final")
+          : Stream.unwrap(
+              agents
+                .transform((editor) => {
+                  editor.update(toolIdentity.agent, (agent) => {
+                    agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+                  })
+                  if (capturedChild)
+                    editor.update(Agent.ID.make("reviewer"), (agent) => {
+                      agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+                    })
+                })
+                .pipe(
+                  Effect.provideService(Scope.Scope, scope),
+                  Effect.as(
+                    Stream.fromIterable(
+                      nested && !JSON.stringify(request.messages).includes("managed-grandchild-wq")
+                        ? TestLLM.toolCall("native-wq-delegate", "subagent", {
+                            agent: "fallback",
+                            description: "private grandchild",
+                            prompt: "managed-grandchild-wq",
+                          })
+                        : TestLLM.toolCall("native-wq-leaf", name, { issueId: "TEST-1" }),
+                    ),
+                  ),
+                ),
+            )
+      }
+      const asked = yield* Deferred.make<Permission.Request>()
+      const repeatedAsk = yield* Deferred.make<void>()
+      let askCount = 0
+      const bus = yield* Bus.Service
+      const unsubscribe = yield* bus.listen((event) =>
+        Effect.gen(function* () {
+          if (event.type !== Permission.Event.Asked.type) return
+          askCount++
+          yield* Deferred.succeed(asked, Schema.decodeUnknownSync(Permission.Request)(event.data))
+          if (askCount > 1) yield* Deferred.succeed(repeatedAsk, undefined)
+        }),
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
+      const invocation = yield* managedInvocation(parent, { prompt: "exercise the exact native WorkQueue mutation" })
+      const running = yield* invocation.run.pipe(Effect.forkChild)
+      if (asking) {
+        const request = yield* Deferred.await(asked).pipe(
+          Effect.raceFirst(
+            Fiber.join(running).pipe(Effect.andThen(Effect.die("WorkQueue completed without inherited approval"))),
+          ),
+        )
+        expect(request).toMatchObject({
+          action: "wq_update_progress",
+          resources: ["TEST"],
+          save: ["TEST"],
+          metadata: { project: "TEST" },
+          source: { type: "tool", id: "native-wq-leaf" },
+        })
+        expect(fixture.messages.filter((method) => method === "tools/call")).toEqual([])
+        const permission = yield* Permission.Service.pipe(Effect.provide(location))
+        yield* permission.reply({ requestID: request.id, reply: always ? "always" : "once" })
+      }
+      if (always)
+        expect(
+          yield* Fiber.join(running).pipe(
+            Effect.as("completed"),
+            Effect.raceFirst(Deferred.await(repeatedAsk).pipe(Effect.as("asked"))),
+          ),
+        ).toBe("completed")
+      const result = yield* Fiber.join(running)
+      if (asking) expect(result.status).toBe("completed")
+      expect(fixture.messages.filter((method) => method === "tools/call")).toHaveLength(
+        mode === "captured-child-always" ? 2 : allowed ? 1 : 0,
+      )
+      const db = (yield* Database.Service).db
+      if (mode === "captured-child-deny")
+        expect(
+          yield* db.select().from(PermissionTable).where(eq(PermissionTable.project_id, parent.projectID)),
+        ).toMatchObject([{ action: name, resource: "TEST" }])
+      const members = yield* db.select().from(ManagedTaskTable)
+      expect(members).toHaveLength(nested ? 2 : 1)
+      if (capturedChild) {
+        if (mode !== "captured-child-deny") expect(members[0]?.policy).toContainEqual(childRules)
+        expect((yield* agents.resolve(Agent.ID.make("reviewer")))?.permissions).toEqual([
+          { action: "*", resource: "*", effect: "allow" },
+          ...(mode === "captured-child-saved-deny"
+            ? [{ action: name, resource: "TEST", effect: "deny" as const }]
+            : []),
+        ])
+      }
+      expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+      if (allowed)
+        expect(yield* db.select().from(ManagedCommandTable)).toMatchObject(
+          Array.from({ length: mode === "captured-child-always" ? 2 : 1 }, () => ({
+            state: "confirmed",
+            session_id: members.find((member) => member.depth === (nested ? 2 : 1))?.session_id,
+          })),
+        )
+      if (mode === "captured-parent-deny")
+        expect(JSON.stringify(requests.items)).toContain(`Permission denied: ${name}`)
+      if (mode === "child-read-deny") {
+        expect(requests.items.some((request) => request.tools?.some((tool) => tool.name === name))).toBe(true)
+        expect(JSON.stringify(requests.items)).toContain("WorkQueue delegation permission denied")
+      }
+      yield* invocation.owner.settle(invocation.permit, "completed")
+      if (always) {
+        expect(
+          yield* db.select().from(PermissionTable).where(eq(PermissionTable.project_id, parent.projectID)),
+        ).toMatchObject([{ action: name, resource: "TEST" }])
+        expect(savedCalls).toBe(3)
+        expect(askCount).toBe(1)
+        expect(yield* ManagedTask.read(db, members[0].session_id)).toEqual(members[0])
+        expect(members[0].policy).toContainEqual(childRules)
+        if (mode === "captured-child-saved-deny")
+          expect(JSON.stringify(requests.items)).toContain("WorkQueue delegation permission denied")
+      }
+      if (mode === "captured-child-deny") {
+        let calls = 0
+        requests.respond = () =>
+          ++calls === 1
+            ? TestLLM.toolCall("native-wq-resumed-leaf", name, { issueId: "TEST-1" })
+            : TestLLM.text(childText, "native-wq-resumed-final")
+        const resumed = yield* managedInvocation(parent, {
+          sessionID: members[0].session_id,
+          prompt: "Original selected-child authority still applies",
+        })
+        expect((yield* resumed.run).status).toBe("completed")
+        expect(calls).toBe(2)
+        expect(fixture.messages.filter((method) => method === "tools/call")).toEqual([])
+        expect(members[0].policy).toContainEqual(childRules)
+        expect(yield* ManagedTask.read(db, members[0].session_id)).toEqual(members[0])
+        expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+        yield* resumed.owner.settle(resumed.permit, "completed")
+      }
+    }),
+  )
+
+completionIt.live(
+  "managed foreground continuation is exclusive and public child admissions cannot reuse its receipts",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+        metadata: { privateFixture: "unchanged" },
+      })
+      yield* withSubagent(parent.location)
+      const first = yield* managedInvocation(parent, { prompt: "first literal @reviewer ./private-file" })
+      const result = yield* first.run
+      expect(result.status).toBe("completed")
+      const childID = outputSessionID(result.output)
+      const db = (yield* Database.Service).db
+      const member = yield* ManagedTask.read(db, childID)
+      if (!member) return yield* Effect.die("Native managed membership missing")
+      expect(Exit.isFailure(yield* Effect.exit(api.create({ parentID: childID, title: "unreserved child" })))).toBe(
+        true,
+      )
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(
+            api.prompt({ sessionID: childID, id: member.prompt_id, text: "forged receipt", resume: false }),
+          ),
+        ),
+      ).toBe(true)
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(api.synthetic({ sessionID: childID, text: "forged synthetic", resume: false })),
+        ),
+      ).toBe(true)
+      const execution = yield* SessionExecution.Service
+      expect(Exit.isFailure(yield* Effect.exit(execution.wake(childID, true)))).toBe(true)
+      expect(Exit.isFailure(yield* Effect.exit(execution.resume(childID)))).toBe(true)
+      const inbox = yield* SessionInbox.Service
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(
+            inbox.reconcile({ id: member.prompt_id, sessionID: childID, type: "user", delivery: "steer" }),
+          ),
+        ),
+      ).toBe(true)
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(
+            inbox.admit({
+              id: member.prompt_id,
+              sessionID: childID,
+              item: { type: "user", payload: { text: "forged" }, delivery: "steer" },
+            }),
+          ),
+        ),
+      ).toBe(true)
+      expect(Exit.isFailure(yield* Effect.exit(api.shell({ sessionID: childID, command: "printf forbidden" })))).toBe(
+        true,
+      )
+      expect(
+        Exit.isFailure(yield* Effect.exit(api.command({ sessionID: childID, command: "forged", text: "forged" }))),
+      ).toBe(true)
+      expect(Exit.isFailure(yield* Effect.exit(execution.recover(childID)))).toBe(true)
+      expect(Exit.isFailure(yield* Effect.exit(execution.recoverChild(member.prompt_id)))).toBe(true)
+      const locations = yield* LocationServiceMap.Service
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(
+            SessionRunner.Service.use((runner) =>
+              runner.drain({ sessionID: childID, at: { _tag: "Fresh", forced: true } }),
+            ).pipe(Effect.provide(locations.get(parent.location))),
+          ),
+        ),
+      ).toBe(true)
+      const queue = SessionQueueStore.make(db)
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(
+            queue.submit(
+              { sessionID: childID, projectID: parent.projectID, directory: parent.location.directory },
+              {
+                id: "forged-managed-queue",
+                payload: { kind: "prompt", text: "forged", agent: member.agent, model: childModel },
+              },
+            ),
+          ),
+        ),
+      ).toBe(true)
+      for (const forged of [{}, member, JSON.parse(JSON.stringify(member))]) {
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              ManagedTask.prompting(
+                forged,
+                api.prompt({ sessionID: childID, id: member.prompt_id, text: "forged", resume: false }),
+              ),
+            ),
+          ),
+        ).toBe(true)
+        expect(Exit.isFailure(yield* Effect.exit(ManagedTask.starting(forged, execution.resume(childID))))).toBe(true)
+      }
+      const bus = yield* Bus.Service
+      expect(
+        Exit.isFailure(yield* Effect.exit(SessionInbox.promoteExact(db, bus, childID, member.prompt_id, Effect.void))),
+      ).toBe(true)
+      const jobs = yield* Job.Service
+      const subagents = yield* SubagentJob.Service
+      const recovery = {
+        kind: "subagent" as const,
+        parentSessionID: parent.id,
+        childSessionID: childID,
+        parentMessageID: first.messageID,
+        parentCallID: `managed-${first.messageID}`,
+        promptID: member.prompt_id,
+        agent: "reviewer",
+        description: "forged foreground Job",
+      }
+      let dispatched = false
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(
+            jobs.start({
+              id: "forged-managed-job",
+              type: "subagent",
+              recovery,
+              run: Effect.sync(() => {
+                dispatched = true
+                return "forged"
+              }),
+            }),
+          ),
+        ),
+      ).toBe(true)
+      expect(dispatched).toBe(false)
+      expect(Exit.isFailure(yield* Effect.exit(subagents.notify({ ...recovery, promptID: undefined }, 0)))).toBe(true)
+      expect(Exit.isFailure(yield* Effect.exit(subagents.background({ ...recovery, promptID: undefined })))).toBe(true)
+      yield* first.owner.settle(first.permit, "completed")
+      const requests = yield* CompletionRequests
+      requests.barrier = { entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+      const second = yield* managedInvocation(parent, {
+        sessionID: childID,
+        prompt: "second literal @primary ./private-file",
+      })
+      const running = yield* second.run.pipe(Effect.forkChild)
+      yield* Deferred.await(requests.barrier.entered)
+      const active = yield* ManagedTask.readClaim(db, childID)
+      if (!active) return yield* Effect.die("Missing foreground Job claim")
+      expect(Exit.isFailure(yield* Effect.exit(jobs.background(`child:${childID}:${active.prompt_id}`)))).toBe(true)
+      expect(Exit.isFailure(yield* Effect.exit(jobs.backgroundAll({ sessionID: parent.id })))).toBe(true)
+      const losing = yield* managedInvocation(
+        parent,
+        { sessionID: childID, prompt: "must not change winner" },
+        second.permit,
+      )
+      expect((yield* losing.run).status).toBe("error")
+      expect((yield* api.get(childID)).metadata).toEqual({ privateFixture: "unchanged" })
+      yield* Deferred.succeed(requests.barrier.release, undefined)
+      expect((yield* Fiber.join(running)).status).toBe("completed")
+      expect(yield* ManagedTask.read(db, childID)).toEqual(member)
+      const prompts = (yield* api.messages({ sessionID: childID })).filter((message) => message.type === "user")
+      expect(prompts).toHaveLength(2)
+      expect(prompts.find((message) => message.id !== member.prompt_id)).toMatchObject({
+        type: "user",
+        text: "second literal @primary ./private-file",
+      })
+      yield* second.owner.settle(second.permit, "completed")
+    }),
+)
+
+for (const mode of ["foreign-parent", "untracked", "selected-agent", "stale-link", "busy-execution"] as const)
+  completionIt.live(`managed continuation refuses ${mode} without child mutation or dispatch`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const first = yield* managedInvocation(parent, { prompt: "original managed child" })
+      const completed = yield* first.run
+      expect(completed.status).toBe("completed")
+      const childID =
+        mode === "untracked"
+          ? (yield* api.create({ parentID: parent.id, agent: Agent.ID.make("reviewer"), model: childModel })).id
+          : outputSessionID(completed.output)
+      const caller =
+        mode === "foreign-parent" ? yield* api.create({ location: parent.location, model: parentModel }) : parent
+      const db = (yield* Database.Service).db
+      if (mode === "selected-agent") yield* api.switchAgent({ sessionID: childID, agent: Agent.ID.make("fallback") })
+      if (mode === "stale-link") {
+        const store = yield* SessionStore.Service
+        const bus = yield* Bus.Service
+        const children = yield* SessionChild.make(db, store, bus)
+        yield* children.cancel(parent.id)
+      }
+      const busy = mode === "busy-execution" ? yield* first.owner.begin(childID) : undefined
+      if (mode === "busy-execution" && !busy) return yield* Effect.die("Missing native busy-child fixture")
+      const before = yield* api.get(childID)
+      const history = yield* api.messages({ sessionID: childID })
+      const requests = yield* CompletionRequests
+      const count = requests.items.length
+      const attempt = yield* managedInvocation(
+        caller,
+        { sessionID: childID, prompt: "must never be admitted" },
+        caller.id === parent.id ? first.permit : undefined,
+      )
+      expect((yield* attempt.run).status).toBe("error")
+      expect(yield* api.get(childID)).toEqual(before)
+      expect(yield* api.messages({ sessionID: childID })).toEqual(history)
+      expect(requests.items).toHaveLength(count)
+      expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+      if (busy) yield* first.owner.settle(busy, "completed")
+      if (caller.id !== parent.id) yield* attempt.owner.settle(attempt.permit, "completed")
+      yield* first.owner.settle(first.permit, "completed")
+    }),
+  )
+
+for (const boundary of ["manual shell", "command", "retry"] as const)
+  completionIt.live(`direct native ${boundary} refuses a managed child before any alternate dispatch`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const invocation = yield* managedInvocation(parent, { prompt: "private direct boundary fixture" })
+      const result = yield* invocation.run
+      expect(result.status).toBe("completed")
+      const child = yield* api.get(outputSessionID(result.output))
+      const execution = yield* SessionExecution.Service
+      const rejected: Exit.Exit<void, unknown> = yield* boundary === "manual shell"
+        ? SessionShell.start({ session: child, command: "printf forbidden" }).pipe(
+            Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]", dir.path)),
+            Effect.asVoid,
+            Effect.exit,
+          )
+        : boundary === "command"
+          ? SessionCommand.execute({ session: child, command: "forged", text: "forged" }).pipe(
+              Effect.asVoid,
+              Effect.exit,
+            )
+          : execution.retryNow(child.id, { attempt: -1, at: -1 }).pipe(Effect.asVoid, Effect.exit)
+      expect(Exit.isFailure(rejected)).toBe(true)
+      if (Exit.isFailure(rejected)) expect(Cause.pretty(rejected.cause)).toContain("Managed children only accept")
+      yield* invocation.owner.settle(invocation.permit, "completed")
+    }),
+  )
+
+completionIt.live("durable managed continuation retains the parent policy when the caller profile is disabled", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+      permissions: [{ action: "*", resource: "*", effect: "allow" }],
+    })
+    yield* withSubagent(parent.location)
+    const first = yield* managedInvocation(parent, { prompt: "private durable policy fixture" })
+    const childID = outputSessionID((yield* first.run).output)
+    const locations = yield* LocationServiceMap.Service
+    const location = locations.get(parent.location)
+    const agents = yield* Agent.Service.pipe(Effect.provide(location))
+    yield* agents.transform((editor) =>
+      editor.update(toolIdentity.agent, (agent) =>
+        agent.permissions.push({ action: "subagent", resource: "reviewer", effect: "deny" }),
+      ),
+    )
+    const second = yield* managedInvocation(parent, { sessionID: childID, prompt: "must not dispatch" }, first.permit)
+    const requests = yield* CompletionRequests
+    const count = requests.items.length
+    const result = yield* Tool.Service.use((tools) =>
+      executeTool(tools, { sessionID: parent.id, ...toolIdentity, messageID: second.messageID, call: second.call }),
+    ).pipe(
+      Effect.provide(location),
+      Effect.provideService(ManagedCommand.Current, first.permit),
+      Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture(undefined, undefined)),
+    )
+    expect(result.status).toBe("error")
+    expect(requests.items).toHaveLength(count)
+    const database = yield* Database.Service
+    expect(yield* database.db.select().from(ManagedTaskClaimTable)).toEqual([])
+    yield* first.owner.settle(first.permit, "completed")
+  }),
+)
+
+completionIt.live("a late managed parent deny still blocks the native Task after an ordinary approval reply", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+      permissions: [{ action: "*", resource: "*", effect: "allow" }],
+    })
+    yield* withSubagent(parent.location)
+    const locations = yield* LocationServiceMap.Service
+    const agents = yield* Agent.Service.pipe(Effect.provide(locations.get(parent.location)))
+    yield* agents.transform((editor) =>
+      editor.update(toolIdentity.agent, (agent) => {
+        agent.permissions.push({ action: "subagent", resource: "reviewer", effect: "ask" })
+      }),
+    )
+    const asked = yield* Deferred.make<Permission.Request>()
+    const bus = yield* Bus.Service
+    const unsubscribe = yield* bus.listen((event) =>
+      event.type === Permission.Event.Asked.type
+        ? Deferred.succeed(asked, event.data as Permission.Request).pipe(Effect.asVoid)
+        : Effect.void,
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
+    const invocation = yield* managedInvocation(parent, { prompt: "approval is not a later deny override" })
+    const running = yield* invocation.run.pipe(Effect.forkChild)
+    const request = yield* Deferred.await(asked)
+    expect(request).toMatchObject({
+      action: "subagent",
+      resources: ["reviewer"],
+      save: ["reviewer"],
+      source: { type: "tool", messageID: invocation.messageID, id: `managed-${invocation.messageID}` },
+    })
+    yield* agents.transform((editor) =>
+      editor.update(toolIdentity.agent, (agent) => {
+        agent.permissions.push({ action: "subagent", resource: "reviewer", effect: "deny" })
+      }),
+    )
+    const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(parent.location)))
+    yield* permission.reply({ requestID: request.id, reply: "once" })
+    expect((yield* Fiber.join(running)).status).toBe("error")
+    const db = (yield* Database.Service).db
+    expect(yield* db.select().from(SessionTable).where(eq(SessionTable.parent_id, parent.id))).toEqual([])
+    expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+    const requests = yield* CompletionRequests
+    expect(requests.items).toHaveLength(0)
+    yield* invocation.owner.settle(invocation.permit, "completed")
+  }),
+)
+
+completionIt.live("managed prompt and native Job run credentials are separate, exact and one use", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const parent = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+    })
+    yield* withSubagent(parent.location)
+    const invocation = yield* managedInvocation(parent, { prompt: "only this literal prompt" })
+    const db = (yield* Database.Service).db
+    const store = yield* SessionStore.Service
+    const execution = yield* SessionExecution.Service
+    const input = {
+      permit: invocation.permit,
+      sessionID: Session.ID.create(),
+      messageID: invocation.messageID,
+      callID: invocation.call.id,
+      promptID: SessionMessage.ID.create(),
+      agent: Agent.ID.make("reviewer"),
+      policy: [],
+    }
+    const creation = yield* ManagedTask.reserve(db, store, input).pipe(
+      Effect.provideService(ManagedCommand.Current, invocation.permit),
+    )
+    const bus = yield* Bus.Service
+    const owner = yield* Effect.acquireRelease(
+      ManagedTask.claim(db, store, input).pipe(Effect.provideService(ManagedCommand.Current, invocation.permit)),
+      (owner) =>
+        Effect.gen(function* () {
+          const cleanup = yield* execution.captureCleanup([input.sessionID], { keepLinks: true })
+          yield* cleanup
+          yield* ManagedTask.release(db, bus, owner)
+        }),
+    )
+    const child = yield* ManagedTask.creating(
+      creation,
+      api.create({ id: input.sessionID, parentID: parent.id, agent: input.agent, model: childModel }),
+    )
+    const subagents = yield* SubagentJob.Service
+    expect(
+      yield* subagents.prepare({
+        prompt_id: input.promptID,
+        child_id: child.id,
+        parent_id: parent.id,
+        parent_message_id: input.messageID,
+        parent_call_id: input.callID,
+        directory: parent.location.directory,
+        agent: input.agent,
+        model: childModel,
+        source: "tool",
+        input: invocation.call.input,
+        description: "private exact capability fixture",
+        mode: "foreground",
+      }),
+    ).toBeDefined()
+    const prompt = api.prompt({ sessionID: child.id, id: input.promptID, text: owner.text, resume: false })
+    expect(Exit.isFailure(yield* Effect.exit(ManagedTask.starting(owner, execution.resume(child.id))))).toBe(true)
+    expect(Exit.isFailure(yield* Effect.exit(ManagedTask.prompting(owner, execution.resume(child.id))))).toBe(true)
+    expect(Exit.isFailure(yield* Effect.exit(ManagedTask.starting(owner, prompt)))).toBe(true)
+    expect(
+      Exit.isFailure(
+        yield* Effect.exit(
+          ManagedTask.prompting(
+            owner,
+            api.prompt({ sessionID: child.id, id: SessionMessage.ID.create(), text: owner.text, resume: false }),
+          ),
+        ),
+      ),
+    ).toBe(true)
+    expect(Exit.isFailure(yield* Effect.exit(ManagedTask.prompting({ ...owner }, prompt)))).toBe(true)
+    yield* ManagedTask.prompting(owner, prompt)
+    expect(Exit.isFailure(yield* Effect.exit(ManagedTask.prompting(owner, prompt)))).toBe(true)
+    const recovery = {
+      kind: "subagent" as const,
+      parentSessionID: parent.id,
+      childSessionID: child.id,
+      parentMessageID: input.messageID,
+      parentCallID: input.callID,
+      promptID: input.promptID,
+      agent: "reviewer",
+      description: "private exact capability fixture",
+    }
+    expect(
+      Exit.isFailure(
+        yield* Effect.exit(
+          ManagedTask.starting(owner, subagents.start({ ...recovery, parentCallID: "different-current-call" })),
+        ),
+      ),
+    ).toBe(true)
+    const job = yield* ManagedTask.starting(owner, subagents.start(recovery))
+    const jobs = yield* Job.Service
+    expect((yield* jobs.wait({ id: job.id })).info).toMatchObject({ status: "completed", output: childText })
+    expect(Exit.isFailure(yield* Effect.exit(ManagedTask.starting(owner, subagents.start(recovery))))).toBe(true)
+    expect(Exit.isFailure(yield* Effect.exit(ManagedTask.starting(owner, execution.resume(child.id))))).toBe(true)
+    expect((yield* api.messages({ sessionID: child.id })).filter((message) => message.type === "user")).toHaveLength(1)
+    yield* invocation.owner.settle(invocation.permit, "completed")
+  }),
+)
+
+completionIt.live(
+  "a reused managed provider call keeps only its current child prompt, attempt and answer despite late callbacks",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const first = yield* managedInvocation(parent, { prompt: "old managed provider attempt" })
+      const old = yield* first.run
+      const childID = outputSessionID(old.output)
+      if (!old.content) return yield* Effect.die("Missing native Task result")
+      yield* first.publisher.toolExecution(first.call.id, "subagent", { content: old.content, metadata: old.metadata })
+      yield* first.publisher.close
+      const db = (yield* Database.Service).db
+      const store = yield* SessionStore.Service
+      const bus = yield* Bus.Service
+      const children = yield* SessionChild.make(db, store, bus)
+      const previous = (yield* children.links(parent.id)).find((link) => link.child_id === childID && link.current)
+      if (!previous) return yield* Effect.die("Missing original managed link")
+      const publisher = createLLMEventPublisher(bus, {
+        sessionID: parent.id,
+        assistantMessageID: first.messageID,
+        agent: toolIdentity.agent,
+        model: parentModel,
+        providerMetadataKey: "fake",
+        started: 1,
+        valid: first.owner.valid(first.permit),
+        retain: (assistantID, attemptID, callID, evidence) =>
+          first.owner.retain(first.permit, assistantID, attemptID, callID, evidence),
+      })
+      const progress: Tool.Metadata[] = []
+      const unsubscribe = yield* bus.listen((event) =>
+        event.type === SessionEvent.Tool.Progress.type
+          ? Effect.sync(() => {
+              progress.push(Schema.decodeUnknownSync(SessionEvent.Tool.Progress.data)(event.data).metadata)
+            })
+          : Effect.void,
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
+      const call = {
+        ...first.call,
+        input: { ...first.call.input, sessionID: childID, prompt: "current managed provider attempt" },
+      }
+      yield* publisher.publish(call)
+      const requests = yield* CompletionRequests
+      requests.barrier = { entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+      const locations = yield* LocationServiceMap.Service
+      const running = yield* Tool.Service.use((tools) =>
+        executeTool(tools, {
+          sessionID: parent.id,
+          agent: toolIdentity.agent,
+          messageID: first.messageID,
+          call,
+          progress: (update) => publisher.progress(call.id, update),
+        }),
+      ).pipe(
+        Effect.provide(locations.get(parent.location)),
+        Effect.provideService(ManagedCommand.Current, first.permit),
+        Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+        Effect.forkChild,
+      )
+      yield* Deferred.await(requests.barrier.entered)
+      const current = (yield* children.links(parent.id)).find((link) => link.child_id === childID && link.current)
+      if (!current) return yield* Effect.die("Missing current managed link")
+      expect(current.prompt_id).not.toBe(previous.prompt_id)
+      expect(current.parent_attempt_id).not.toBe(previous.parent_attempt_id)
+      yield* first.publisher.progress(call.id, { sessionID: childID, messageID: previous.prompt_id, stale: true })
+      yield* first.publisher.toolExecution(call.id, "subagent", { content: [{ type: "text", text: "stale answer" }] })
+      expect(yield* children.validate(previous)).toBe(false)
+      expect(progress.at(-1)).toMatchObject({
+        sessionID: childID,
+        messageID: current.prompt_id,
+        attemptID: current.parent_attempt_id,
+      })
+      expect(
+        (yield* db
+          .select()
+          .from(SessionExecutionToolTable)
+          .where(eq(SessionExecutionToolTable.assistant_id, first.messageID))
+          .get())?.metadata,
+      ).toMatchObject({ sessionID: childID, messageID: current.prompt_id, attemptID: current.parent_attempt_id })
+      yield* Deferred.succeed(requests.barrier.release, undefined)
+      const result = yield* Fiber.join(running)
+      expect(result).toMatchObject({
+        status: "completed",
+        metadata: { sessionID: childID, messageID: current.prompt_id, attemptID: current.parent_attempt_id },
+      })
+      if (!result.content) return yield* Effect.die("Missing current managed Task result")
+      yield* publisher.toolExecution(call.id, "subagent", { content: result.content, metadata: result.metadata })
+      yield* publisher.close
+      const settled = yield* store.message(first.messageID)
+      const tool =
+        settled?.message.type === "assistant"
+          ? settled.message.content.findLast((part) => part.type === "tool")
+          : undefined
+      expect(tool?.state).toMatchObject({
+        status: "completed",
+        metadata: { sessionID: childID, messageID: current.prompt_id, attemptID: current.parent_attempt_id },
+      })
+      expect(JSON.stringify(tool)).not.toContain("stale answer")
+      expect(yield* db.select().from(SessionInboxTable).where(eq(SessionInboxTable.session_id, parent.id))).toEqual([])
+      expect(yield* db.select().from(ManagedTaskClaimTable)).toEqual([])
+      yield* first.owner.settle(first.permit, "completed")
+    }),
+)
+
+function managedInvocation(
+  parent: Session.Info,
+  input: { prompt: string; sessionID?: Session.ID },
+  current?: SessionExecutionStore.Permit,
+) {
+  return Effect.gen(function* () {
+    const owner = yield* SessionExecutionStore.make((yield* Database.Service).db)
+    const permit = current ?? (yield* owner.begin(parent.id))
+    if (!permit) return yield* Effect.die("Missing native managed fixture owner")
+    const messageID = SessionMessage.ID.create()
+    const call = {
+      type: "tool-call" as const,
+      id: `managed-${messageID}`,
+      name: "subagent",
+      input: { agent: "reviewer", description: "private managed foreground", ...input },
+    }
+    const publisher = createLLMEventPublisher(yield* Bus.Service, {
+      sessionID: parent.id,
+      assistantMessageID: messageID,
+      agent: toolIdentity.agent,
+      model: parentModel,
+      providerMetadataKey: "fake",
+      started: 0,
+      retain: (assistantID, attemptID, id, evidence) => owner.retain(permit, assistantID, attemptID, id, evidence),
+    })
+    yield* publisher.publish(call)
+    const locations = yield* LocationServiceMap.Service
+    const run = Tool.Service.use((tools) =>
+      executeTool(tools, { sessionID: parent.id, ...toolIdentity, messageID, call }),
+    ).pipe(
+      Effect.provide(locations.get(parent.location)),
+      Effect.provideService(ManagedCommand.Current, permit),
+      Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+    )
+    return { owner, permit, messageID, call, publisher, run }
+  })
+}
+
+completionIt.live(
+  "native managed Task reserves before Created under the captured execution and preserves child metadata",
+  () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const parent = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+        metadata: { privateFixture: "preserved" },
+      })
+      yield* withSubagent(parent.location)
+      const db = (yield* Database.Service).db
+      const owner = yield* SessionExecutionStore.make(db)
+      const permit = yield* owner.begin(parent.id)
+      if (!permit) return yield* Effect.die("Missing native managed fixture owner")
+      const bus = yield* Bus.Service
+      const publisher = createLLMEventPublisher(bus, {
+        sessionID: parent.id,
+        assistantMessageID: toolIdentity.messageID,
+        agent: toolIdentity.agent,
+        model: parentModel,
+        providerMetadataKey: "fake",
+        started: 0,
+        retain: (assistantID, attemptID, id, evidence) => owner.retain(permit, assistantID, attemptID, id, evidence),
+      })
+      const call = {
+        type: "tool-call" as const,
+        id: "managed-native-reserve",
+        name: "subagent",
+        input: { agent: "reviewer", prompt: "private managed fixture", description: "managed native" },
+      }
+      yield* publisher.publish(call)
+      const locations = yield* LocationServiceMap.Service
+      const result = yield* Tool.Service.use((tools) =>
+        executeTool(tools, { sessionID: parent.id, ...toolIdentity, call }),
+      ).pipe(
+        Effect.provide(locations.get(parent.location)),
+        Effect.provideService(ManagedCommand.Current, permit),
+        Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+      )
+      expect(result.status).toBe("completed")
+      const childID = outputSessionID(result.output)
+      expect(yield* ManagedTask.read(db, childID)).toMatchObject({
+        session_id: childID,
+        parent_id: parent.id,
+        root_id: parent.id,
+        depth: 1,
+        projected: true,
+        execution_id: permit.id,
+        execution_owner: permit.owner,
+        execution_fence: permit.fence,
+        message_id: toolIdentity.messageID,
+        call_id: call.id,
+      })
+      expect((yield* api.get(childID)).metadata).toEqual({ privateFixture: "preserved" })
+      expect((yield* CompletionRequests).items.length).toBeGreaterThan(0)
+      yield* owner.settle(permit, "completed")
+    }),
+)
+
+for (const mode of ["managed", "managed-marker", "managed-repair", "ordinary", "ordinary-marker"] as const)
+  reopenIt.live(
+    `persisted pending ${mode} child ${mode === "managed-repair" ? "repairs only under its recovered foreground parent" : mode.startsWith("managed") ? "refuses native background restart" : "retains native background restart"}`,
+    () =>
+      Effect.gen(function* () {
+        const managed = mode.startsWith("managed")
+        const dir = yield* Effect.acquireRelease(
+          Effect.promise(() => tmpdir()),
+          (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+        )
+        const filename = path.join(dir.path, "pending.sqlite")
+        const persisted = yield* Effect.gen(function* () {
+          const api = yield* Session.Service
+          const root = yield* api.create({
+            location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+            model: parentModel,
+          })
+          yield* withSubagent(root.location)
+          const db = (yield* Database.Service).db
+          const store = yield* SessionStore.Service
+          const owner = yield* SessionExecutionStore.make(db)
+          const permit = yield* owner.begin(root.id)
+          if (!permit) return yield* Effect.die("Missing pending fixture owner")
+          const messageID = SessionMessage.ID.create()
+          const promptID = SessionMessage.ID.create()
+          const childID = Session.ID.create()
+          const callID = "pending-restart"
+          const input = { agent: "reviewer", prompt: "literal private prompt", description: "pending fixture" }
+          const bus = yield* Bus.Service
+          const publisher = createLLMEventPublisher(bus, {
+            sessionID: root.id,
+            assistantMessageID: messageID,
+            agent: toolIdentity.agent,
+            model: parentModel,
+            providerMetadataKey: "fake",
+            started: 0,
+            retain: (assistantID, attemptID, id, evidence) =>
+              owner.retain(permit, assistantID, attemptID, id, evidence),
+          })
+          yield* publisher.publish({ type: "tool-call", id: callID, name: "subagent", input })
+          const invocation = {
+            permit,
+            sessionID: childID,
+            messageID,
+            callID,
+            promptID,
+            agent: Agent.ID.make("reviewer"),
+            policy: [],
+          }
+          const credential = managed
+            ? yield* ManagedTask.reserve(db, store, {
+                permit,
+                sessionID: childID,
+                messageID,
+                callID,
+                promptID,
+                agent: Agent.ID.make("reviewer"),
+                policy: [],
+              }).pipe(Effect.provideService(ManagedCommand.Current, permit))
+            : undefined
+          const foreground = managed
+            ? yield* ManagedTask.claim(db, store, invocation).pipe(
+                Effect.provideService(ManagedCommand.Current, permit),
+              )
+            : undefined
+          const create = api.create({
+            id: childID,
+            parentID: root.id,
+            agent: Agent.ID.make("reviewer"),
+            model: childModel,
+          })
+          const child = yield* credential ? ManagedTask.creating(credential, create) : create
+          const children = yield* SessionChild.make(db, store, bus)
+          // Persist the pre-fix pending marker without starting any Job or provider.
+          const link = yield* children.register({
+            prompt_id: promptID,
+            child_id: child.id,
+            parent_id: root.id,
+            parent_message_id: messageID,
+            parent_call_id: callID,
+            directory: root.location.directory,
+            agent: Agent.ID.make("reviewer"),
+            model: childModel,
+            description: input.description,
+            source: "tool",
+            input,
+            mode: managed ? "foreground" : "background",
+          })
+          if (!link) return yield* Effect.die("Missing pending fixture link")
+          const prompt = api.prompt({ sessionID: child.id, id: promptID, text: input.prompt, resume: false })
+          yield* foreground ? ManagedTask.prompting(foreground, prompt) : prompt
+          if (mode.endsWith("marker")) {
+            const recovery = {
+              kind: "subagent" as const,
+              parentSessionID: root.id,
+              childSessionID: child.id,
+              parentMessageID: messageID,
+              parentCallID: callID,
+              promptID,
+              agent: "reviewer",
+              description: input.description,
+            }
+            yield* db.insert(JobTable).values({
+              notification_id: link.notification_id,
+              id: SubagentJob.id(recovery),
+              session_id: root.id,
+              child_session_id: child.id,
+              kind: "subagent",
+              status: "running",
+              recovery,
+            })
+          }
+          yield* owner.settle(permit, mode === "managed-repair" ? "parked" : "completed")
+          return { root: root.id, child: child.id, promptID, callID, messageID, location: root.location }
+        }).pipe(Effect.provide(completionLayer(filename)), Effect.scoped)
+        yield* Effect.gen(function* () {
+          yield* withSubagent(persisted.location)
+          const restart = yield* SessionRestart.Service
+          const jobs = yield* Job.Service
+          const execution = yield* SessionExecution.Service
+          const recovery = {
+            kind: "subagent" as const,
+            parentSessionID: persisted.root,
+            childSessionID: persisted.child,
+            parentMessageID: persisted.messageID,
+            parentCallID: persisted.callID,
+            promptID: persisted.promptID,
+            agent: "reviewer",
+            description: "pending fixture",
+          }
+          if (mode === "managed-repair") {
+            yield* execution.recover(persisted.root)
+            const db = (yield* Database.Service).db
+            const store = yield* SessionStore.Service
+            const children = yield* SessionChild.make(db, store, yield* Bus.Service)
+            const link = yield* children.read(persisted.promptID)
+            if (!link) return yield* Effect.die("Persisted foreground link missing")
+            expect(link.mode).toBe("foreground")
+            expect(link.notification_state).toBe("pending")
+            expect(yield* children.result(link)).toMatchObject({ status: "completed", output: childText })
+            const message = yield* store.message(persisted.messageID)
+            expect(
+              message?.message.type === "assistant" && message.message.content.findLast((part) => part.type === "tool"),
+            ).toMatchObject({
+              state: {
+                status: "completed",
+                metadata: {
+                  sessionID: persisted.child,
+                  messageID: persisted.promptID,
+                  attemptID: link.parent_attempt_id,
+                },
+              },
+            })
+            expect(yield* ManagedTask.readClaim(db, persisted.child)).toBeUndefined()
+            expect((yield* CompletionRequests).items.length).toBeGreaterThanOrEqual(2)
+            return
+          }
+          yield* restart.resumeSuspendedSessions
+          if (managed) {
+            const subagents = yield* SubagentJob.Service
+            expect(Exit.isFailure(yield* Effect.exit(subagents.background(recovery)))).toBe(true)
+            expect(Exit.isFailure(yield* Effect.exit(subagents.notify(recovery, 0)))).toBe(true)
+            expect(yield* jobs.get(SubagentJob.id(recovery))).toBeUndefined()
+            expect((yield* CompletionRequests).items).toEqual([])
+            const api = yield* Session.Service
+            expect(yield* api.inbox(persisted.child)).toMatchObject([{ id: persisted.promptID }])
+            expect(yield* api.inbox(persisted.root)).toEqual([])
+            return
+          }
+          yield* jobs.wait({ id: SubagentJob.id(recovery) })
+          yield* execution.awaitIdle(persisted.child)
+          expect((yield* CompletionRequests).items.length).toBeGreaterThan(0)
+        }).pipe(Effect.provide(completionLayer(filename)), Effect.scoped)
+      }),
+  )
+
+it.live("managed provenance follows the real native subagent executor, not a later override", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const root = yield* api.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+      model: parentModel,
+    })
+    yield* withSubagent(root.location)
+    const locations = yield* LocationServiceMap.Service
+    yield* Effect.gen(function* () {
+      const tools = yield* Tool.Service
+      const captured = yield* tools.snapshot()
+      expect(captured.definitions.map((tool) => tool.name)).toContain("subagent")
+      const calls: string[] = []
+      const override = yield* tools.transform((editor) =>
+        editor.update("subagent", (tool) => {
+          tool.execute = () =>
+            Effect.sync(() => {
+              calls.push("override")
+              return { content: "override" }
+            })
+        }),
+      )
+      expect((yield* tools.snapshot()).definitions.map((tool) => tool.name)).not.toContain("subagent")
+      const result = yield* captured
+        .execute({
+          sessionID: root.id,
+          ...toolIdentity,
+          call: {
+            type: "tool-call",
+            id: "captured-native",
+            name: "subagent",
+            input: { agent: "reviewer", prompt: "literal", description: "native captured", background: true },
+          },
+        })
+        .pipe(Effect.flip)
+      expect(result.message).toContain("does not support background execution")
+      expect(calls).toEqual([])
+      yield* override.dispose
+      expect((yield* tools.snapshot()).definitions.map((tool) => tool.name)).toContain("subagent")
+    }).pipe(
+      Effect.provide(locations.get(root.location)),
+      Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+    )
+  }),
+)
+
+for (const input of [
+  { agent: "missing" },
+  { agent: "primary" },
+  { agent: "fallback" },
+  { agent: "reviewer", background: true },
+])
+  it.live(`managed delegation rejects ${JSON.stringify(input)} before creating a child`, () =>
+    Effect.gen(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const api = yield* Session.Service
+      const root = yield* api.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(root.location)
+      const locations = yield* LocationServiceMap.Service
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) =>
+          editor.update(Agent.ID.make("fallback"), (agent) => {
+            agent.mode = "all"
+          }),
+        ),
+      ).pipe(Effect.provide(locations.get(root.location)))
+      const result = yield* Tool.Service.use((tools) =>
+        executeTool(tools, {
+          sessionID: root.id,
+          ...toolIdentity,
+          call: {
+            type: "tool-call",
+            id: "managed-reject",
+            name: "subagent",
+            input: { description: "managed rejection", prompt: "literal @agent ./file", ...input },
+          },
+        }),
+      ).pipe(
+        Effect.provide(locations.get(root.location)),
+        Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+      )
+      expect(result.status).toBe("error")
+      expect(yield* api.list({ parentID: root.id })).toMatchObject({ data: [] })
+    }),
+  )
+
+it.live("managed child creation requires a private reservation while ordinary creation remains native", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    )
+    const api = yield* Session.Service
+    const root = yield* api.create({ location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }) })
+    const id = Session.ID.create()
+    const rejected = yield* api
+      .create({ id, parentID: root.id })
+      .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.exit)
+    expect(Exit.isFailure(rejected)).toBe(true)
+    expect((yield* api.list({ parentID: root.id })).data).toEqual([])
+    expect((yield* api.create({ id, parentID: root.id })).parentID).toBe(root.id)
+  }),
+)
 
 const withSubagent = (location: Location.Ref) =>
   Effect.gen(function* () {

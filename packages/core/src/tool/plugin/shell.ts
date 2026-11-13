@@ -29,6 +29,7 @@ import { ManagedCommand } from "../../managed-command.js"
 import { Location } from "../../location.js"
 import { realpath } from "node:fs/promises"
 import path from "node:path"
+import { ManagedTool } from "../managed.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -332,7 +333,7 @@ export const reattach = Effect.fnUntraced(function* (input: {
 export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
-    const profile = yield* ManagedProfile.Policy
+    const startup = yield* ManagedProfile.Policy
     const commands = yield* ManagedCommand.Service
     const location = yield* Location.Service
     const retirement = yield* SessionRetirement.Service
@@ -467,6 +468,7 @@ export const Plugin = {
             // Uninterruptible from spawning to blocking, so an interrupt cannot orphan a started command.
             return Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
+                const profile = startup.enabled ? startup : yield* ManagedProfile.Policy
                 yield* retirement.assertOpen(context.sessionID)
                 // Listens for the user's stop for the whole call, starting before the command does, so a stop always
                 // reaches this tool through `cancel` instead of interrupting it, even while the command starts.
@@ -697,6 +699,7 @@ export const Plugin = {
             )
           },
         })
+        ManagedTool.register(editor.get(name))
       })
       .pipe(Effect.orDie)
   }),
