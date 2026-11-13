@@ -1,10 +1,53 @@
-import { expect, test } from "bun:test"
+import { expect, jest, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { Cause, Deferred, Effect, Exit, Fiber, Scheduler, Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import { DatabaseDiagnostics } from "../src/database/diagnostics"
 import { EffectDrizzleSqlite } from "../src/database/drizzle"
 import { sqliteLayer } from "../src/database/sqlite.bun"
+import { HangDiagnostics } from "../src/hang-diagnostics"
 import { testEffect } from "./lib/effect"
+import { tmpdirScoped } from "./fixture/tmpdir"
+
+test.skipIf(!DatabaseDiagnostics.diagnostics.snapshot().enabled)(
+  "closes native diagnostic registrations on scope exit and interrupted initialization",
+  async () => {
+    const before = DatabaseDiagnostics.diagnostics.snapshot()
+    const layer = sqliteLayer({ filename: ":memory:", disableWAL: true })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* Effect.gen(function* () {
+          yield* SqlClient.SqlClient
+          expect(DatabaseDiagnostics.diagnostics.snapshot().active).toBe(before.active + 1)
+        }).pipe(Effect.provide(layer), Effect.scoped)
+        expect(DatabaseDiagnostics.diagnostics.snapshot()).toEqual(before)
+        let yielded = false
+        const dispatcher = new Scheduler.MixedScheduler("sync")
+        const scheduler: Scheduler.Scheduler = {
+          executionMode: "sync",
+          makeDispatcher: () => dispatcher.makeDispatcher(),
+          shouldYield: () => {
+            if (yielded) return false
+            yielded = DatabaseDiagnostics.diagnostics.snapshot().active > before.active
+            return yielded
+          },
+        }
+        const initializing = yield* Effect.gen(function* () {
+          yield* SqlClient.SqlClient
+          yield* Effect.never
+        }).pipe(
+          Effect.provide(layer),
+          Effect.scoped,
+          Effect.provideService(Scheduler.Scheduler, scheduler),
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* Fiber.interrupt(initializing)
+        expect(yielded).toBe(true)
+        expect(DatabaseDiagnostics.diagnostics.snapshot()).toEqual(before)
+      }),
+    )
+  },
+)
 
 test("database diagnostics bound clients/waiters and keep only approximate keyword evidence", () => {
   let now = 10
@@ -40,6 +83,65 @@ test("database diagnostics bound clients/waiters and keep only approximate keywo
 })
 
 const it = testEffect(sqliteLayer({ filename: ":memory:", disableWAL: true }))
+;(DatabaseDiagnostics.diagnostics.snapshot().enabled ? it.live : it.live.skip)(
+  "samples a held native reservation and blocked waiter without SQL or secret content",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient
+      const directory = yield* tmpdirScoped()
+      yield* sql`SELECT ${"PRIVATE_SAMPLE_PARAMETER"} AS value`
+      const holder = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(holder, Exit.void))
+      yield* Scope.provide(sql.reserve, holder)
+      const waiter = yield* sql`SELECT 42`.pipe(Effect.forkChild({ startImmediately: true }))
+      const before = DatabaseDiagnostics.diagnostics.snapshot()
+      jest.useFakeTimers()
+      const sink = HangDiagnostics.start({ log: directory.path, version: "f032-fixture" })
+      try {
+        if (!sink?.file) throw new Error("Missing diagnostic sink")
+        jest.advanceTimersByTime(1000)
+        const sample = readFileSync(sink.file, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+          .find((row) => row.kind === "sample")
+        expect(sample.database.clients[0]).toMatchObject({ waiting: 1, owner: { mode: "reservation" } })
+        expect(sample.database.clients[0].queries).toBe(before.clients[0]?.queries)
+        expect(sample.database.clients[0].acquired).toBe(before.clients[0]?.acquired)
+        expect(JSON.stringify(sample)).not.toContain("PRIVATE_SAMPLE_PARAMETER")
+      } finally {
+        sink?.close()
+        jest.useRealTimers()
+      }
+      yield* Fiber.interrupt(waiter)
+      yield* Scope.close(holder, Exit.void)
+    }),
+)
+;(DatabaseDiagnostics.diagnostics.snapshot().enabled ? it.live : it.live.skip)(
+  "classifies explicit SQL transaction statements without retaining names or parameters",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient
+      const check = (keyword: string, estimate: number) => {
+        const snapshot = DatabaseDiagnostics.diagnostics.snapshot()
+        expect(snapshot.clients[0]).toMatchObject({ keyword, transactionDepth: { estimate, approximate: true } })
+        expect(JSON.stringify(snapshot)).not.toContain("PRIVATE_")
+      }
+      yield* sql.unsafe("BEGIN")
+      check("BEGIN", 1)
+      yield* sql.unsafe("SAVEPOINT PRIVATE_SAVEPOINT")
+      check("SAVEPOINT", 2)
+      yield* sql.unsafe("ROLLBACK TO PRIVATE_SAVEPOINT")
+      check("ROLLBACK", 0)
+      yield* sql.unsafe("COMMIT")
+      check("COMMIT", 0)
+      yield* sql.unsafe("/* PRIVATE_COMMENT */ SELECT ?", ["PRIVATE_PARAMETER"])
+      check("unknown", 0)
+      yield* sql.unsafe("WITH private_cte AS (SELECT 1) SELECT * FROM private_cte")
+      check("unknown", 0)
+    }),
+)
+
 for (const boundary of ["waiter", "owner"] as const) {
   ;(DatabaseDiagnostics.diagnostics.snapshot().enabled ? it.live : it.live.skip)(
     `cleans borrower diagnostics when cancelled at the automatic ${boundary} registration yield`,
