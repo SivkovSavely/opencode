@@ -1,5 +1,7 @@
 export * as SessionRunnerLLM from "./llm.js"
 
+import { ManagedTask } from "../managed-task.js"
+
 import { Message, SystemPart } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
@@ -69,6 +71,7 @@ const layer = Layer.effect(
 
     const drain = Effect.fn("SessionRunner.drain")(function* (input: Parameters<Interface["drain"]>[0]) {
       const sessionID = input.sessionID
+      yield* ManagedTask.assertRun(db, sessionID)
       let force = input.force
       let continuing = input.continuation !== undefined
       let step = input.continuation?.step ?? 1

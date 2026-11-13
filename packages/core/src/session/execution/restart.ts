@@ -13,6 +13,7 @@ import { SubagentCompletion } from "../subagent-completion.js"
 import { SubagentJob } from "../subagent-job.js"
 import { SessionChild } from "../child.js"
 import { Database } from "../../database/database.js"
+import { ManagedTask } from "../managed-task.js"
 
 export interface Options {
   /**
@@ -131,6 +132,7 @@ export const layer = (options?: Options) =>
         background: Job.Background,
         recovery: Extract<Job.Recovery, { kind: "subagent" }>,
       ) {
+        if (yield* ManagedTask.read(db, recovery.childSessionID)) return
         const link = recovery.promptID ? yield* children.read(recovery.promptID) : undefined
         if (
           !link ||
@@ -197,6 +199,7 @@ export const layer = (options?: Options) =>
           // Linkage is written before Job.start/background, so a crash in that window is discoverable too.
           const recorded = new Set(pending.map((background) => background.notificationID))
           for (const link of yield* children.pending()) {
+            if (yield* ManagedTask.read(db, link.child_id)) continue
             if (recorded.has(link.notification_id)) continue
             yield* recoverSubagent(
               {

@@ -90,6 +90,7 @@ import { ScheduleTools } from "../tool/plugin/schedule.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
+import { CompressTool } from "../tool/plugin/compress.js"
 import { ManagedWorkQueueTool } from "../tool/plugin/managed-workqueue.js"
 import { TodoTool } from "../tool/plugin/todo.js"
 import { Tool } from "../tool.js"
@@ -277,6 +278,7 @@ const pre = [
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,
+  CompressTool.Plugin,
   ManagedWorkQueueTool.Plugin,
   TodoTool.Plugin,
   WebFetchTool.Plugin,

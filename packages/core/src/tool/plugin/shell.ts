@@ -23,6 +23,7 @@ import { ManagedCommand } from "../../managed-command.js"
 import { Location } from "../../location.js"
 import { realpath } from "node:fs/promises"
 import path from "node:path"
+import { ManagedTool } from "../managed.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -127,7 +128,7 @@ const backgroundResult = (shellID: string, file: string) => ({
 export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
-    const profile = yield* ManagedProfile.Policy
+    const startup = yield* ManagedProfile.Policy
     const commands = yield* ManagedCommand.Service
     const location = yield* Location.Service
     const retirement = yield* SessionRetirement.Service
@@ -213,7 +214,7 @@ export const Plugin = {
     )
 
     yield* ctx.tool
-      .transform((editor) =>
+      .transform((editor) => {
         editor.add({
           name,
           options: { codemode: false },
@@ -222,6 +223,8 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              // Restored managed runs cannot inherit an ordinary registration's host-shell path.
+              const profile = startup.enabled ? startup : yield* ManagedProfile.Policy
               yield* retirement.assertOpen(context.sessionID)
               if (profile.enabled) {
                 const permit = yield* ManagedCommand.Current
@@ -365,8 +368,9 @@ export const Plugin = {
                 (error) => new ToolFailure({ message: `Unable to execute command: ${input.command}`, error }),
               ),
             ),
-        }),
-      )
+        })
+        ManagedTool.register(editor.get(name))
+      })
       .pipe(Effect.orDie)
 
     const hook = (event: SessionHooks["context"]) =>

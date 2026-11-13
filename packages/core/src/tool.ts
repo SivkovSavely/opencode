@@ -18,6 +18,8 @@ import { SessionSchema } from "./session/schema.js"
 import { State } from "./state.js"
 import { definition, effectiveName, execute, normalizedName, normalizeContent } from "./tool/runtime.js"
 import { Wildcard } from "./util/wildcard.js"
+import { ManagedProfile } from "./managed-profile.js"
+import { ManagedTool } from "./tool/managed.js"
 
 export class RegistrationError extends Schema.TaggedError<RegistrationError>()("Tool.RegistrationError", {
   name: Schema.String,
@@ -137,6 +139,9 @@ const layer = Layer.effect(
       input: unknown,
       context: Tool.Context,
     ) {
+      const profile = yield* ManagedProfile.Policy
+      if (profile.enabled && !ManagedTool.permitted(tool))
+        return yield* new Tool.Error({ message: `Tool is unavailable in managed mode: ${name}` })
       const execution = yield* execute(tool, input, context).pipe(
         Effect.map((value) => ({ value })),
         Effect.catchTag("Tool.Error", (failure) => Effect.succeed({ failure })),
@@ -266,83 +271,93 @@ const layer = Layer.effect(
       reload: state.reload,
       list: () => Effect.sync(() => Array.from(state.get().tools.values())),
       snapshot: Effect.fn("Tool.snapshot")((permissions, overrides) =>
-        Effect.sync(() => {
-          const data = state.get()
-          const active = new Map<string, Tool.Info>()
-          const rules = permissions ?? []
-          for (const [name, tool] of data.tools) {
-            if (overrides?.[name] === false || whollyDisabled(tool.options?.permission ?? name, rules)) continue
-            active.set(name, tool)
-          }
-          const codeModeEnabled = overrides?.execute !== false && !whollyDisabled("execute", rules)
-          // Without Code Mode its tools would be unreachable, so expose them as direct tools instead.
-          const direct = codeModeEnabled
-            ? new Map(Array.from(active).filter(([, tool]) => tool.options?.codemode === false))
-            : active
-          const codeModeTools = new Map(Array.from(active).filter(([, tool]) => tool.options?.codemode !== false))
-          const names = Array.from(codeModeTools.keys()).join("\0")
-          // Discovery is immutable for a registry revision and visible tool set. Keep executors
-          // fresh, but share the inventory, whose prepared runtime and much larger rendered catalog
-          // are cached by identity, and the execute tool's definition across steps.
-          const cached = catalog?.data === data && catalog.names === names ? catalog : undefined
-          const codeModeInventory = cached?.inventory ?? { tools: codeModeTools, namespaces: data.namespaces }
-          const codeModeTool = codeModeEnabled
-            ? CodeModeTool.create(
-                codeModeInventory,
-                (name, tool, input, context) =>
-                  beforeExecute(name, input, context).pipe(
-                    Effect.flatMap((event) => executeTool(tool, name, event.input, context)),
-                  ),
-                permission,
-              )
-            : undefined
-          const codeModeCatalog = !codeModeEnabled
-            ? undefined
-            : (cached?.value ?? CodeModeTool.catalog(codeModeInventory))
-          const codeModeDefinition = codeModeTool && (cached?.definition ?? definition(codeModeTool))
-          if (codeModeCatalog && codeModeDefinition)
-            catalog = {
-              data,
-              names,
-              inventory: codeModeInventory,
-              value: codeModeCatalog,
-              definition: codeModeDefinition,
+        Effect.gen(function* () {
+          const profile = yield* ManagedProfile.Policy
+          return yield* Effect.sync(() => {
+            const data = state.get()
+            const active = new Map<string, Tool.Info>()
+            const rules = permissions ?? []
+            for (const [name, tool] of data.tools) {
+              if (profile.enabled && !ManagedTool.permitted(tool)) continue
+              if (!profile.enabled && tool.name === "compress" && ManagedTool.permitted(tool)) continue
+              if (overrides?.[name] === false || whollyDisabled(tool.options?.permission ?? name, rules)) continue
+              active.set(name, tool)
             }
-          return {
-            ...(codeModeCatalog === undefined ? {} : { codeModeCatalog }),
-            definitions: [
-              ...Array.from(direct)
-                .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-                .map(([name]) => data.definitions.get(name)!),
-              ...(codeModeDefinition ? [codeModeDefinition] : []),
-            ],
-            execute: Effect.fnUntraced(function* (input: Parameters<Snapshot["execute"]>[0]) {
-              const context: Tool.Context = {
-                sessionID: input.sessionID,
-                agent: input.agent,
-                messageID: input.messageID,
-                id: Tool.CallID.make(input.call.id),
-                progress: input.progress ?? (() => Effect.void),
+            const codeModeEnabled =
+              !profile.enabled && overrides?.execute !== false && !whollyDisabled("execute", rules)
+            // Without Code Mode its tools would be unreachable, so expose them as direct tools instead.
+            const direct = codeModeEnabled
+              ? new Map(Array.from(active).filter(([, tool]) => tool.options?.codemode === false))
+              : active
+            const codeModeTools = new Map(Array.from(active).filter(([, tool]) => tool.options?.codemode !== false))
+            const names = Array.from(codeModeTools.keys()).join("\0")
+            // Discovery is immutable for a registry revision and visible tool set. Keep executors
+            // fresh, but share the inventory, whose prepared runtime and much larger rendered catalog
+            // are cached by identity, and the execute tool's definition across steps.
+            const cached = catalog?.data === data && catalog.names === names ? catalog : undefined
+            const codeModeInventory = cached?.inventory ?? { tools: codeModeTools, namespaces: data.namespaces }
+            const codeModeTool = codeModeEnabled
+              ? CodeModeTool.create(
+                  codeModeInventory,
+                  (name, tool, input, context) =>
+                    beforeExecute(name, input, context).pipe(
+                      Effect.flatMap((event) => executeTool(tool, name, event.input, context)),
+                    ),
+                  permission,
+                )
+              : undefined
+            const codeModeCatalog = !codeModeEnabled
+              ? undefined
+              : (cached?.value ?? CodeModeTool.catalog(codeModeInventory))
+            const codeModeDefinition = codeModeTool && (cached?.definition ?? definition(codeModeTool))
+            if (codeModeCatalog && codeModeDefinition)
+              catalog = {
+                data,
+                names,
+                inventory: codeModeInventory,
+                value: codeModeCatalog,
+                definition: codeModeDefinition,
               }
-              const event = yield* beforeExecute(input.call.name, input.call.input, context)
-              const requested = input.definitions?.get(event.tool)
-              // Preserve session context removal and alias resolution, now after the repair hook.
-              if (!requested && input.definitions && (direct.has(event.tool) || codeModeTool?.name === event.tool))
-                return yield* new Tool.Error({ message: `Tool is not available for this request: ${event.tool}` })
-              const name = requested?.name ?? event.tool
-              if (name === "execute" && codeModeTool)
-                return yield* executeTool(codeModeTool, name, event.input, context)
-              const tool = direct.get(name)
-              if (tool) return yield* executeTool(tool, name, event.input, context)
-              return yield* new Tool.Error({
-                message: `No tool named "${name}" is currently available. Please use a tool from the available tool list.`,
-              })
-            }),
-          }
+            return {
+              ...(codeModeCatalog === undefined ? {} : { codeModeCatalog }),
+              definitions: [
+                ...Array.from(direct)
+                  .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+                  .map(([name, tool]) => {
+                    const value = data.definitions.get(name)!
+                    return ManagedTool.permitted(tool) ? ManagedTool.definition(value) : value
+                  }),
+                ...(codeModeDefinition ? [codeModeDefinition] : []),
+              ],
+              execute: Effect.fnUntraced(function* (input: Parameters<Snapshot["execute"]>[0]) {
+                const context: Tool.Context = {
+                  sessionID: input.sessionID,
+                  agent: input.agent,
+                  messageID: input.messageID,
+                  id: Tool.CallID.make(input.call.id),
+                  progress: input.progress ?? (() => Effect.void),
+                }
+                const event = yield* beforeExecute(input.call.name, input.call.input, context)
+                const requested = input.definitions?.get(event.tool)
+                // Preserve session context removal and alias resolution, now after the repair hook.
+                if (!requested && input.definitions && (direct.has(event.tool) || codeModeTool?.name === event.tool))
+                  return yield* new Tool.Error({ message: `Tool is not available for this request: ${event.tool}` })
+                const name = requested?.name ?? event.tool
+                if (name === "execute" && codeModeTool)
+                  return yield* executeTool(codeModeTool, name, event.input, context)
+                const tool = direct.get(name)
+                if (tool) return yield* executeTool(tool, name, event.input, context)
+                return yield* new Tool.Error({
+                  message: `No tool named "${name}" is currently available. Please use a tool from the available tool list.`,
+                })
+              }),
+            }
+          })
         }),
       ),
       check: Effect.fn("Tool.check")(function* (input) {
-        if (whollyDisabled("execute", input.permissions)) {
+        const profile = yield* ManagedProfile.Policy
+        if (profile.enabled || whollyDisabled("execute", input.permissions)) {
           return {
             ok: false,
             error: { kind: "ExecutionFailure", message: "Code Mode is disabled for this agent" },

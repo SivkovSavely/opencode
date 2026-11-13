@@ -91,6 +91,8 @@ const stages: { id: string; add?: string[]; remove?: string[] }[] = [
   { id: "20261112101954_managed_commands", add: ["managed_command", "managed_command_generation"] },
   { id: "20261112162425_historical_fence", add: ["historical_fence_identity", "historical_fence_evidence"] },
   { id: "20261112174537_session_prune", add: ["session_prune"] },
+  { id: "20261112235943_managed_task", add: ["managed_task"] },
+  { id: "20261113003352_managed_task_claim", add: ["managed_task_claim"] },
 ]
 
 // Build and close the probe in its own scope. A failed close must not replace the

@@ -15,6 +15,7 @@ import { Permission } from "../../permission.js"
 import { SessionChild } from "../../session/child.js"
 import { SessionStore } from "../../session/store.js"
 import type { Tool } from "../../tool.js"
+import { ManagedTool } from "../managed.js"
 
 export const OperatorPolicy = Context.Reference<string | undefined>("@opencode/ManagedWorkQueue/OperatorPolicy", {
   defaultValue: () => ManagedProfile.workQueueEnvironment,
@@ -90,7 +91,7 @@ export const Plugin = {
 
     yield* ctx.tool
       .transform((editor) => {
-        for (const tool of discovered)
+        for (const tool of discovered) {
           editor.add({
             name: tool.name,
             options: { codemode: false },
@@ -147,6 +148,8 @@ export const Plugin = {
                 }
               }).pipe(Effect.mapError((error) => new ToolFailure({ message: error.message, error }))),
           })
+          ManagedTool.register(editor.get(tool.name))
+        }
       })
       .pipe(Effect.orDie)
   }),

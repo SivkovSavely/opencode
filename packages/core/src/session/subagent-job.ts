@@ -15,6 +15,7 @@ import { Bus } from "../bus.js"
 import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { HangDiagnostics } from "../hang-diagnostics.js"
+import { ManagedTask } from "./managed-task.js"
 
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
 
@@ -47,6 +48,7 @@ const make = Effect.gen(function* () {
   const notifications = new Set<string>()
 
   const notify = Effect.fn("SubagentJob.notify")(function* (recovery: Recovery, startedAt: number) {
+    yield* ManagedTask.reject(db, recovery.childSessionID)
     if (recovery.promptID) yield* children.promote(recovery.promptID)
     const key = `${id(recovery)}:${startedAt}`
     if (notifications.has(key)) return
@@ -111,32 +113,36 @@ const make = Effect.gen(function* () {
         })
       }),
     start: (recovery: Recovery) =>
-      jobs
-        .start({
-          id: id(recovery),
-          type: "subagent",
-          title: recovery.description,
-          metadata: {},
-          recovery,
-          run: Effect.gen(function* () {
-            yield* execution.wake(recovery.childSessionID, true)
-            yield* execution.resume(recovery.childSessionID)
-            yield* execution.awaitIdle(recovery.childSessionID)
-            if (recovery.promptID) {
-              const link = yield* children.read(recovery.promptID)
-              const result = link ? yield* children.result(link) : undefined
-              if (result?.status === "completed") return result.output
+      Effect.gen(function* () {
+        const credential = yield* ManagedTask.captureRun(db, recovery.childSessionID)
+        return yield* jobs
+          .start({
+            id: id(recovery),
+            type: "subagent",
+            title: recovery.description,
+            metadata: {},
+            recovery,
+            run: Effect.gen(function* () {
+              if (!credential) yield* execution.wake(recovery.childSessionID, true)
+              yield* execution.resume(recovery.childSessionID)
+              yield* execution.awaitIdle(recovery.childSessionID)
+              if (recovery.promptID) {
+                const link = yield* children.read(recovery.promptID)
+                const result = link ? yield* children.result(link) : undefined
+                if (result?.status === "completed") return result.output
+                return yield* Effect.die(
+                  new Error(result?.error ?? "Could not verify a result for the current child prompt"),
+                )
+              }
               return yield* Effect.die(
-                new Error(result?.error ?? "Could not verify a result for the current child prompt"),
+                new Error("A current child prompt is required; historical answers are not reusable"),
               )
-            }
-            return yield* Effect.die(
-              new Error("A current child prompt is required; historical answers are not reusable"),
-            )
-          }),
-        })
-        .pipe(Effect.setContext(context)),
+            }),
+          })
+          .pipe((effect) => ManagedTask.running(credential, effect), Effect.setContext(context))
+      }),
     background: Effect.fn("SubagentJob.background")(function* (recovery: Recovery) {
+      yield* ManagedTask.reject(db, recovery.childSessionID)
       if (recovery.promptID) yield* children.promote(recovery.promptID)
       const info = yield* jobs.background(id(recovery))
       if (info) yield* notify(recovery, info.started_at)

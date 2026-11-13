@@ -12,6 +12,7 @@ import { RetirementCoverageGuards } from "./retirement-coverage-guards.js"
 import { ManagedCommandGuards } from "./managed-command-guards.js"
 import { HistoricalFenceGuards } from "./historical-fence-guards.js"
 import { PruneGuards } from "./prune-guards.js"
+import { ManagedTaskGuards } from "./managed-task-guards.js"
 
 type Database = EffectDrizzleSqlite.EffectSQLiteDatabase
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
@@ -44,6 +45,8 @@ export function apply(db: Database) {
         yield* ManagedCommandGuards.install(tx)
         yield* HistoricalFenceGuards.install(tx)
         yield* PruneGuards.install(tx)
+        yield* ManagedTaskGuards.install(tx)
+        yield* ManagedTaskGuards.claims(tx)
         yield* tx.run(
           sql`CREATE TABLE ${sql.identifier("migration")} (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)`,
         )

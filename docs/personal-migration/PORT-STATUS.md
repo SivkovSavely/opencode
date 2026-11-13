@@ -1,3 +1,25 @@
+## Current F030 parent integration - 2026-11-13
+
+F030 is implemented and parent-validated as a documented native synthetic baseline.
+Foreground Task uses immutable membership, exact private admission/run credentials,
+persisted/current permission ceilings and joined ownership before claim release.
+Tracked no-argument compression stays on the native runner and logical-step budget.
+Native read-only diffs preserve stored fields without inventing a V1 summary writer.
+
+All three independent reviews returned NEEDS CHANGES; the budget is exhausted.
+Their findings are corrected and tested; the final correction is parent-inspected,
+NOT independently rereviewed. No fourth review or clean final verdict is claimed.
+Final parent strict-native selection: 1,201 pass, 11 PowerShell-availability skips,
+zero failures, 6,681 assertions across 28 files, seed30301127. Official Core types pass.
+Canonical root check: 35/35 tasks, 29 cached, main lint 2,211 warnings/zero errors;
+catalog191. These are targeted checks, not a full test-suite or warning-free certificate.
+
+The known F024 terminal-deletion FK/failed-settlement veto and historical non-greens
+remain. HTTP/Serve, real authority, breadth, plugin-sandbox, cross-query snapshot,
+platform/crash/parity and cutover limits stay explicit in the complete
+[65-row native partition](managed-task-compression.md). Final actual cached inspection
+and local commit proof are parent-owned; no operational enabling is authorized.
+
 # Personal V1 to V2 port status
 
 ## Current F029 parent integration - 2026-11-13

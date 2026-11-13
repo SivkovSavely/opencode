@@ -20,6 +20,7 @@ import { Database } from "./database/database.js"
 import { JobTable } from "./job/sql.js"
 import { SessionMessage } from "./session/message.js"
 import { SessionSchema } from "./session/schema.js"
+import { ManagedTask } from "./session/managed-task.js"
 
 const Background = Schema.Struct({
   id: Schema.String,
@@ -320,6 +321,7 @@ export const make = Effect.gen(function* () {
   })
 
   const start: Interface["start"] = Effect.fnUntraced(function* (input) {
+    const credential = yield* ManagedTask.job(db, input)
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const started_at = yield* Clock.currentTimeMillis
@@ -358,7 +360,7 @@ export const make = Effect.gen(function* () {
           }),
         )
         if ("scope" in result) {
-          const owner = yield* restore(input.run).pipe(
+          const owner = yield* restore(ManagedTask.running(credential, input.run)).pipe(
             Effect.exit,
             Effect.flatMap((exit) => settle(input.id, result.scope, exit)),
             Effect.asVoid,
@@ -431,6 +433,10 @@ export const make = Effect.gen(function* () {
   })
 
   const markBackground = Effect.fnUntraced(function* (job: Active) {
+    if (job.recovery) {
+      yield* ManagedTask.reject(db, ownerSessionID(job.recovery))
+      if (job.recovery.kind === "subagent") yield* ManagedTask.reject(db, job.recovery.childSessionID)
+    }
     const next = {
       ...job,
       isBackgrounded: true,

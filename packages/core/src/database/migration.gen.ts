@@ -84,6 +84,10 @@ import m81 from "./migration/20261112162425_historical_fence.js"
 import m82 from "./migration/20261112162500_historical_fence_guards.js"
 import m83 from "./migration/20261112174537_session_prune.js"
 import m84 from "./migration/20261112174600_prune_guards.js"
+import m85 from "./migration/20261112235943_managed_task.js"
+import m86 from "./migration/20261113000000_managed_task_guards.js"
+import m87 from "./migration/20261113003352_managed_task_claim.js"
+import m88 from "./migration/20261113003400_managed_task_claim_guards.js"
 
 export const migrations = [
   m00,
@@ -171,4 +175,8 @@ export const migrations = [
   m82,
   m83,
   m84,
+  m85,
+  m86,
+  m87,
+  m88,
 ] satisfies DatabaseMigration.Migration[]

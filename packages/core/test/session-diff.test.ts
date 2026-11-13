@@ -2,7 +2,8 @@ import { $ } from "bun"
 import { describe, expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Effect } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { and, eq, sql } from "drizzle-orm"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -19,6 +20,7 @@ import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionMessageTable } from "@opencode/core/session/sql"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Money } from "@opencode/schema/money"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -41,8 +43,225 @@ const summarize = (file: { file: string; status: string; additions: number; dele
   file.additions,
   file.deletions,
 ]
+const storageIt = testEffect(tempGlobalLayer)
 
 describe("Session.diff", () => {
+  storageIt.live(
+    "read-only native diffs preserve complete User rows across concurrency, interruption and file database reopen",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped()
+        const directory = path.join(tmp.path, "private-diff-project")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(directory)
+          await Bun.write(path.join(directory, "first.txt"), "first\n")
+          await Bun.write(path.join(directory, "second.txt"), "second\n")
+          await $`git init -q`.cwd(directory).quiet()
+          await $`git -c core.fsmonitor=false add .`.cwd(directory).quiet()
+        })
+        const global = yield* Global.Service
+        const reopened = () =>
+          AppNodeBuilder.build(
+            LayerNode.group([
+              Database.node,
+              Bus.node,
+              SessionInbox.node,
+              SessionProjector.node,
+              Session.node,
+              LocationServiceMap.node,
+            ]),
+            [
+              Global.node.replace(Layer.succeed(Global.Service, global)),
+              Database.node.replace(Database.configured({ path: path.join(tmp.path, "diff.sqlite") })),
+              SessionExecution.node.replace(SessionExecution.noopLayer),
+              offlineModels,
+            ],
+          )
+        const retained = yield* Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const bus = yield* Bus.Service
+          const db = (yield* Database.Service).db
+          const locations = yield* LocationServiceMap.Service
+          const created = yield* sessions.create({
+            title: "Private durable diff",
+            location: { directory: AbsolutePath.make(directory) },
+          })
+          return yield* Effect.gen(function* () {
+            const plugins = yield* Plugin.Service
+            yield* plugins.awaitActivation
+            const snapshot = yield* Snapshot.Service
+            const firstStart = yield* snapshot.capture()
+            if (!firstStart) return yield* Effect.die("Missing first private snapshot")
+            const inbox = yield* SessionInbox.Service
+            const user = Effect.fn(function* (text: string) {
+              const id = SessionMessage.ID.create()
+              yield* inbox.admit({
+                id,
+                sessionID: created.id,
+                item: {
+                  type: "user",
+                  delivery: "steer",
+                  payload: {
+                    text,
+                    files: [
+                      {
+                        data: "cHJpdmF0ZQ==",
+                        mime: "text/plain",
+                        source: { type: "inline" },
+                        name: "private.txt",
+                        description: "Retained inline fixture",
+                      },
+                    ],
+                    agents: [],
+                    skills: [],
+                    metadata: { title: "User title", body: "User body", nested: { retained: true } },
+                  },
+                },
+              })
+              yield* SessionInbox.promote(db, bus, created.id, "steer")
+              const row = yield* db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, id)).get()
+              if (!row) return yield* Effect.die("Missing native projected User")
+              yield* db
+                .update(SessionMessageTable)
+                .set({
+                  data: {
+                    ...row.data,
+                    experimental: {
+                      textParts: [{ id: "text-fixture", text, timeCreated: 1 }],
+                      filePartIDs: ["file-fixture"],
+                      fileParts: [{ id: "file-fixture", name: "private.txt", timeCreated: 1 }],
+                    },
+                  },
+                })
+                .where(eq(SessionMessageTable.id, id))
+              return id
+            })
+            const step = Effect.fn(function* (start: Snapshot.ID, name: string) {
+              const id = SessionMessage.ID.create()
+              yield* bus.publish(SessionEvent.Step.Started, {
+                sessionID: created.id,
+                assistantMessageID: id,
+                agent: Agent.defaultID,
+                model: { id: Model.ID.make("private"), providerID: Provider.ID.make("private") },
+                snapshot: start,
+                started: 0,
+              })
+              yield* Effect.promise(() => Bun.write(path.join(directory, name), `${name} changed\n`))
+              const end = yield* snapshot.capture()
+              if (!end) return yield* Effect.die("Missing private end snapshot")
+              yield* bus.publish(SessionEvent.Step.Ended, {
+                sessionID: created.id,
+                assistantMessageID: id,
+                finish: "stop",
+                snapshot: end,
+                cost: Money.USD.zero,
+                tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              })
+              yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: created.id })
+              return end
+            })
+            const first = yield* user("First complete User body")
+            const firstEnd = yield* step(firstStart, "first.txt")
+            const second = yield* user("Second independent User body")
+            yield* step(firstEnd, "second.txt")
+            const session = yield* sessions.get(created.id)
+            const diff = (from: SessionMessage.ID) =>
+              SessionDiff.turn(db, locations, { session, active: false, from, context: 0 })
+            const expectedFirst = yield* diff(first)
+            const expectedSecond = yield* diff(second)
+            expect(expectedFirst.map(summarize)).toEqual([["first.txt", "modified", 1, 1]])
+            expect(expectedSecond.map(summarize)).toEqual([["second.txt", "modified", 1, 1]])
+            const users = () =>
+              db
+                .select()
+                .from(SessionMessageTable)
+                .where(and(eq(SessionMessageTable.session_id, created.id), eq(SessionMessageTable.type, "user")))
+                .orderBy(SessionMessageTable.seq)
+            const beforeRows = yield* users()
+            const beforeSeq = yield* Bus.latestSequence(db, created.id)
+            const beforeChanges = yield* db.get<{ count: number }>(sql`select total_changes() as count`)
+            expect(beforeChanges).toMatchObject({ count: expect.any(Number) })
+            const reads = yield* Effect.all([diff(first), diff(first), diff(second), diff(first), diff(second)], {
+              concurrency: "unbounded",
+            })
+            expect(reads).toEqual([expectedFirst, expectedFirst, expectedSecond, expectedFirst, expectedSecond])
+            expect(yield* users()).toEqual(beforeRows)
+            expect(yield* Bus.latestSequence(db, created.id)).toBe(beforeSeq)
+            expect(yield* db.get<{ count: number }>(sql`select total_changes() as count`)).toEqual(beforeChanges)
+            let gate = { entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+            const heldLocations = {
+              ...locations,
+              get: (location: Parameters<typeof locations.get>[0]) =>
+                Layer.effect(
+                  Snapshot.Service,
+                  Effect.gen(function* () {
+                    const original = yield* Snapshot.Service
+                    return {
+                      ...original,
+                      diff: (input: Snapshot.DiffInput) => {
+                        const current = gate
+                        return input.from === firstStart
+                          ? Deferred.succeed(current.entered, undefined).pipe(
+                              Effect.andThen(Deferred.await(current.release)),
+                              Effect.andThen(original.diff(input)),
+                            )
+                          : original.diff(input)
+                      },
+                    }
+                  }),
+                ).pipe(Layer.provideMerge(locations.get(location))),
+            }
+            const held = () => SessionDiff.turn(db, heldLocations, { session, active: false, from: first, context: 0 })
+            return yield* Effect.gen(function* () {
+              const reading = yield* held().pipe(Effect.forkChild)
+              yield* Deferred.await(gate.entered)
+              expect(yield* diff(second)).toEqual(expectedSecond)
+              const current = (yield* users())[0]
+              if (!current) return yield* Effect.die("Missing current User during held read")
+              yield* db
+                .update(SessionMessageTable)
+                .set({
+                  data: {
+                    ...current.data,
+                    text: "Concurrent updated body",
+                    metadata: { title: "Concurrent title", nested: { retained: true }, latest: "kept" },
+                  },
+                })
+                .where(eq(SessionMessageTable.id, first))
+              const updated = yield* users()
+              yield* Deferred.succeed(gate.release, undefined)
+              expect(yield* Fiber.join(reading)).toEqual(expectedFirst)
+              expect(yield* users()).toEqual(updated)
+              gate = { entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+              const interrupted = yield* held().pipe(Effect.forkChild)
+              yield* Deferred.await(gate.entered)
+              yield* Fiber.interrupt(interrupted)
+              expect(Exit.isFailure(yield* Fiber.await(interrupted))).toBe(true)
+              expect(yield* Deferred.isDone(gate.release)).toBe(false)
+              expect(yield* db.get<{ value: number }>(sql`select 7 as value`)).toEqual({ value: 7 })
+              expect(yield* diff(first)).toEqual(expectedFirst)
+              expect(yield* users()).toEqual(updated)
+              return { sessionID: created.id, first, second, users: updated, expectedFirst, expectedSecond }
+            }).pipe(Effect.ensuring(Effect.suspend(() => Deferred.succeed(gate.release, undefined))))
+          }).pipe(Effect.provide(locations.get(created.location)))
+        }).pipe(Effect.provide(reopened()), Effect.scoped)
+        yield* Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const db = (yield* Database.Service).db
+          expect(yield* sessions.diff({ sessionID: retained.sessionID, from: retained.first, context: 0 })).toEqual(
+            retained.expectedFirst,
+          )
+          expect(yield* sessions.diff({ sessionID: retained.sessionID, context: 0 })).toEqual(retained.expectedSecond)
+          expect(
+            yield* db
+              .select()
+              .from(SessionMessageTable)
+              .where(and(eq(SessionMessageTable.session_id, retained.sessionID), eq(SessionMessageTable.type, "user")))
+              .orderBy(SessionMessageTable.seq),
+          ).toEqual(retained.users)
+        }).pipe(Effect.provide(reopened()), Effect.scoped)
+      }),
+  )
   it.live(
     "diffs the busy period containing a user message and ranges across later turns",
     () =>

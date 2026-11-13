@@ -14,6 +14,14 @@ import { SessionSchema } from "../../session/schema.js"
 import { SubagentCompletion } from "../../session/subagent-completion.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { SessionMessage } from "../../session/message.js"
+import { ManagedTool } from "../managed.js"
+import { ManagedProfile } from "../../managed-profile.js"
+import { ManagedCommand } from "../../managed-command.js"
+import { ManagedTask } from "../../session/managed-task.js"
+import { Database } from "../../database/database.js"
+import { SessionStore } from "../../session/store.js"
+import { SessionExecution } from "../../session/execution.js"
+import { Bus } from "../../bus.js"
 
 export const name = "subagent"
 
@@ -72,6 +80,10 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const models = yield* Model.Service
     const subagents = yield* SubagentJob.Service
+    const db = (yield* Database.Service).db
+    const store = yield* SessionStore.Service
+    const execution = yield* SessionExecution.Service
+    const bus = yield* Bus.Service
 
     const resolveModel = Effect.fn("SubagentTool.resolveModel")(function* (input: string) {
       const ref = yield* Effect.try({
@@ -105,7 +117,7 @@ export const Plugin = {
     })
 
     yield* ctx.tool
-      .transform((editor) =>
+      .transform((editor) => {
         editor.add({
           name,
           options: { codemode: false },
@@ -114,6 +126,13 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              const profile = yield* ManagedProfile.Policy
+              const managed =
+                profile.enabled ||
+                !!(yield* ManagedTask.read(db, context.sessionID)) ||
+                (input.sessionID !== undefined && !!(yield* ManagedTask.read(db, input.sessionID)))
+              if (managed && input.background === true)
+                return yield* new ToolFailure({ message: "Managed Task does not support background execution" })
               const parent = yield* sessions
                 .get(context.sessionID)
                 .pipe(
@@ -133,15 +152,57 @@ export const Plugin = {
                     ),
                   )
               }
-              const limit = Config.latest(yield* config.entries(), "experimental")?.subagent_depth ?? 1
+              const limit = managed ? 8 : (Config.latest(yield* config.entries(), "experimental")?.subagent_depth ?? 1)
               if (depth >= limit)
                 return yield* new ToolFailure({
                   message: `Subagent depth limit reached (${limit}). Increase "experimental.subagent_depth" to allow nested subagents.`,
                 })
               const agent = yield* agents.resolve(input.agent)
               if (agent === undefined) return yield* new ToolFailure({ message: `Unknown agent: ${input.agent}` })
-              if (agent.mode === "primary")
+              if (agent.mode === "primary" || (managed && agent.mode !== "subagent"))
                 return yield* new ToolFailure({ message: `Agent ${input.agent} cannot run as a subagent` })
+              const childID = input.sessionID ?? SessionSchema.ID.create()
+              const promptID = SessionMessage.ID.create()
+              const reservation = yield* Effect.gen(function* () {
+                if (!managed) return undefined
+                const permit = yield* ManagedCommand.Current
+                if (!permit || permit.session_id !== context.sessionID)
+                  return yield* new ToolFailure({ message: "Managed Task requires the original parent execution" })
+                const caller = yield* agents.resolve(context.agent)
+                if (!caller) return yield* new ToolFailure({ message: "Managed Task caller agent is missing" })
+                const invocation = {
+                  permit,
+                  sessionID: childID,
+                  messageID: context.messageID,
+                  callID: context.id,
+                  promptID,
+                  agent: agent.id,
+                  policy: [caller.permissions, parent.permissions ?? [], agent.permissions],
+                }
+                const creation = input.sessionID
+                  ? undefined
+                  : yield* ManagedTask.reserve(db, store, invocation).pipe(
+                      Effect.mapError(
+                        (error) => new ToolFailure({ message: "Managed Task reservation failed", error }),
+                      ),
+                    )
+                const owner = yield* Effect.acquireRelease(
+                  ManagedTask.claim(db, store, invocation).pipe(
+                    Effect.mapError(
+                      (error) => new ToolFailure({ message: "Managed Task foreground claim failed", error }),
+                    ),
+                  ),
+                  (owner) =>
+                    Effect.gen(function* () {
+                      const cleanup = yield* execution.captureCleanup([childID], { keepLinks: true })
+                      yield* cleanup
+                      yield* ManagedTask.release(db, bus, owner)
+                    }),
+                )
+                const claim = yield* ManagedTask.readClaim(db, childID)
+                if (!claim) return yield* Effect.die(new Error("Managed foreground claim disappeared"))
+                return { creation, owner, attemptID: claim.attempt_id }
+              })
               yield* permission
                 .assert({
                   action: name,
@@ -155,7 +216,13 @@ export const Plugin = {
                     id: context.id,
                   },
                 })
-                .pipe(Effect.mapError((error) => new ToolFailure({ message: `Subagent denied: ${agent.id}`, error })))
+                .pipe(
+                  Effect.provideService(
+                    ManagedProfile.Policy,
+                    managed && !profile.enabled ? ManagedProfile.capture("1", undefined) : profile,
+                  ),
+                  Effect.mapError((error) => new ToolFailure({ message: `Subagent denied: ${agent.id}`, error })),
+                )
 
               const existing =
                 input.sessionID === undefined
@@ -200,18 +267,20 @@ export const Plugin = {
               const model = override ?? agent.model ?? parent.model
               const child =
                 existing ??
-                (yield* sessions
-                  .create({
+                (yield* Effect.gen(function* () {
+                  const create = sessions.create({
+                    id: childID,
                     parentID: context.sessionID,
                     title: input.description,
                     agent: agent.id,
                     model,
                   })
-                  .pipe(
-                    Effect.mapError(
-                      (error) => new ToolFailure({ message: `Parent session not found: ${context.sessionID}`, error }),
-                    ),
-                  ))
+                  return yield* reservation?.creation ? ManagedTask.creating(reservation.creation, create) : create
+                }).pipe(
+                  Effect.mapError(
+                    (error) => new ToolFailure({ message: `Parent session not found: ${context.sessionID}`, error }),
+                  ),
+                ))
 
               const background = input.background === true
               const saved = yield* sessions.get(child.id).pipe(Effect.orDie)
@@ -224,7 +293,6 @@ export const Plugin = {
                 return yield* new ToolFailure({ message: "No model is available for the child prompt" })
               if (!saved.model)
                 yield* sessions.switchModel({ sessionID: child.id, model: selectedModel }).pipe(Effect.orDie)
-              const promptID = SessionMessage.ID.create()
               const recovery = {
                 kind: "subagent" as const,
                 parentSessionID: context.sessionID,
@@ -247,7 +315,7 @@ export const Plugin = {
                 model: selectedModel,
                 description: input.description,
                 source: "tool",
-                input,
+                input: reservation ? { ...input, prompt: reservation.owner.text } : input,
                 mode: background ? "background" : "foreground",
               })
               if (!prepared)
@@ -259,27 +327,30 @@ export const Plugin = {
                 messageID: promptID,
                 parentMessageID: context.messageID,
                 parentCallID: context.id,
+                ...(reservation ? { attemptID: reservation.attemptID } : {}),
                 status: "running",
               })
 
               // Persist the exact prepared admission before the prompt-specific Job can start execution.
-              yield* sessions
-                .prompt({
-                  id: promptID,
-                  sessionID: child.id,
-                  text:
-                    existing === undefined
-                      ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
-                      : input.prompt,
-                  resume: false,
-                })
-                .pipe(
-                  Effect.mapError(
-                    (error) => new ToolFailure({ message: `Failed to prompt subagent: ${child.id}`, error }),
-                  ),
-                )
+              const prompt = sessions.prompt({
+                id: promptID,
+                sessionID: child.id,
+                text: reservation
+                  ? reservation.owner.text
+                  : existing === undefined
+                    ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
+                    : input.prompt,
+                resume: false,
+              })
+              yield* (reservation ? ManagedTask.prompting(reservation.owner, prompt) : prompt).pipe(
+                Effect.mapError(
+                  (error) => new ToolFailure({ message: `Failed to prompt subagent: ${child.id}`, error }),
+                ),
+              )
 
-              const job = yield* subagents.start(recovery)
+              const job = yield* reservation
+                ? ManagedTask.starting(reservation.owner, subagents.start(recovery))
+                : subagents.start(recovery)
 
               if (background) {
                 yield* subagents.background(recovery)
@@ -304,6 +375,14 @@ export const Plugin = {
                 sessionID: child.id,
                 status: "completed" as const,
                 output: result?.info.output ?? SubagentCompletion.NO_TEXT,
+                ...(reservation
+                  ? {
+                      messageID: promptID,
+                      parentMessageID: context.messageID,
+                      parentCallID: context.id,
+                      attemptID: reservation.attemptID,
+                    }
+                  : {}),
               }
             }).pipe(
               Effect.map((output) => ({
@@ -312,11 +391,24 @@ export const Plugin = {
                   output.status === "completed"
                     ? `<subagent sessionID="${output.sessionID}" state="completed">\n${output.output}\n</subagent>`
                     : output.output,
-                metadata: { sessionID: output.sessionID, status: output.status },
+                metadata: {
+                  sessionID: output.sessionID,
+                  status: output.status,
+                  ...(output.status === "completed" && output.messageID
+                    ? {
+                        messageID: output.messageID,
+                        parentMessageID: output.parentMessageID,
+                        parentCallID: output.parentCallID,
+                        attemptID: output.attemptID,
+                      }
+                    : {}),
+                },
               })),
+              Effect.scoped,
             ),
-        }),
-      )
+        })
+        ManagedTool.register(editor.get(name))
+      })
       .pipe(Effect.orDie)
 
     yield* ctx.tool.hook("execute.before", (event) =>

@@ -1,5 +1,7 @@
 export * as SessionQueueStore from "./queue-store.js"
 
+import { ManagedTask } from "./managed-task.js"
+
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { Clock, Effect, Schema } from "effect"
 import { SessionQueue } from "@opencode/schema/session-queue"
@@ -173,6 +175,7 @@ export function make(
   const submit = Effect.fn("SessionQueue.submit")((scope: Scope, input: SessionQueue.Submit) =>
     transact(
       Effect.gen(function* () {
+        yield* ManagedTask.reject(db, scope.sessionID)
         yield* SessionRetirement.assertOpen(db, scope.sessionID)
         yield* checkScope(scope)
         const request = yield* validate(input)
@@ -223,6 +226,7 @@ export function make(
   const update = Effect.fn("SessionQueue.update")((scope: Scope, input: SessionQueue.Update) =>
     transact(
       Effect.gen(function* () {
+        yield* ManagedTask.reject(db, scope.sessionID)
         yield* checkScope(scope)
         const request = yield* Schema.decodeUnknownEffect(SessionQueue.Update)(input).pipe(
           Effect.mapError(() => new Error({ code: "bad-request", message: "Invalid queue mutation" })),

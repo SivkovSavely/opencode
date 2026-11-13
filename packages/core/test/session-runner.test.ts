@@ -1635,7 +1635,10 @@ describe("SessionRunnerLLM", () => {
         }),
       )
       yield* s.admit("Echo before moving")
-      yield* s.llm.push(TestLLM.toolCall("call-move", "echo", { text: "moving" }), TestLLM.text("Done", "text-after-move"))
+      yield* s.llm.push(
+        TestLLM.toolCall("call-move", "echo", { text: "moving" }),
+        TestLLM.text("Done", "text-after-move"),
+      )
       const tools = yield* s.blockTools()
       const run = yield* s.resume.pipe(Effect.forkChild)
       yield* tools.started
@@ -3541,6 +3544,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Second real request")
     expect(s.requests).toHaveLength(4)
     expect(s.requests[2].toolChoice).not.toEqual({ type: "none" })
+    expect(s.requests[3].toolChoice).toEqual({ type: "none" })
     expect(s.executions).toEqual(["continue"])
     expect(JSON.stringify(s.requests[2].messages)).toContain("first")
     const installed = (yield* s.messages).filter((message) => message.type === "compaction")
@@ -5664,6 +5668,78 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests).toHaveLength(1)
   })
 
+  for (const kind of ["overflow", "file-only", "incomplete", "output-limit"] as const)
+    scenario(`internal ${kind} recovery preserves the configured final logical step`, function* (s) {
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.defaultID, (agent) => {
+          agent.steps = 2
+        }),
+      )
+      if (kind === "file-only") {
+        yield* s.session.prompt({
+          sessionID,
+          text: "",
+          files: [
+            {
+              uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            },
+          ],
+          resume: false,
+        })
+      }
+      if (kind !== "file-only") yield* s.admit("Preserve the original final-step allowance")
+      yield* s.llm.push(TestLLM.toolCall("before-internal-recovery", "echo", { text: "first logical step" }))
+      if (kind === "overflow" || kind === "file-only")
+        yield* s.llm.push(
+          [
+            LLMEvent.stepStart({ index: 0 }),
+            LLMEvent.providerError({ message: "prompt too long", classification: "context-overflow" }),
+          ],
+          TestLLM.text("## Objective\n- Retain the original request", "budget-summary"),
+        )
+      if (kind === "output-limit")
+        yield* s.llm.push(
+          TestLLM.complete(
+            { reason: { normalized: "length" } },
+            LLMEvent.textStart({ id: "budget-partial" }),
+            LLMEvent.textDelta({ id: "budget-partial", text: "Partial output" }),
+            LLMEvent.textEnd({ id: "budget-partial" }),
+          ),
+        )
+      if (kind === "incomplete")
+        yield* s.llm.push(
+          TestLLM.failAfter(
+            incompleteStream(),
+            LLMEvent.stepStart({ index: 0 }),
+            LLMEvent.textStart({ id: "budget-partial" }),
+            LLMEvent.textDelta({ id: "budget-partial", text: "Partial output" }),
+          ),
+        )
+      yield* s.llm.push(TestLLM.text("Finished without a reset", "budget-finished"))
+      if (kind === "incomplete") {
+        const scheduled = yield* subscribeRetries(s)
+        const running = yield* s.resume.pipe(Effect.forkChild)
+        yield* Queue.take(scheduled)
+        yield* TestClock.adjust("2500 millis")
+        yield* Fiber.join(running)
+      }
+      if (kind !== "incomplete") yield* s.resume
+      expect(s.requests).toHaveLength(kind === "overflow" || kind === "file-only" ? 4 : 3)
+      expect(s.requests[0]?.toolChoice).toBeUndefined()
+      expect(s.requests[1]?.toolChoice).toEqual({ type: "none" })
+      expect(s.requests.at(-1)?.toolChoice).toEqual({ type: "none" })
+      expect(s.executions).toEqual(["first logical step"])
+      if (kind === "file-only") {
+        expect((yield* s.messages).filter((message) => message.type === "user")).toMatchObject([
+          { text: "", files: expect.any(Array) },
+        ])
+        expect(s.requests[0]?.messages.some((message) => message.content.some((part) => part.type === "media"))).toBe(
+          true,
+        )
+      }
+    })
+
   scenario("forces a text response on an agent's configured final step", function* (s) {
     const agents = yield* Agent.Service
     yield* agents.transform((editor) =>
@@ -6234,7 +6310,10 @@ describe("SessionRunnerLLM", () => {
     // the window instead of rejecting it.
     s.currentModel = recoveryModel
     yield* s.llm.push(
-      TestLLM.complete({ reason: { normalized: "length" }, usage: { inputTokens: 199_994, nonCachedInputTokens: 199_994, outputTokens: 0 } }),
+      TestLLM.complete({
+        reason: { normalized: "length" },
+        usage: { inputTokens: 199_994, nonCachedInputTokens: 199_994, outputTokens: 0 },
+      }),
       TestLLM.text("## Objective\n- summary", "summary"),
       TestLLM.text("Done", "done"),
     )
