@@ -4,13 +4,14 @@ import { Cause, Deferred, Effect, Exit, Fiber, References, Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
 import { Client, sqliteLayer } from "@opencode/core/database/sqlite.bun"
+import { DatabaseDiagnostics } from "@opencode/core/database/diagnostics"
 import { testEffect } from "./lib/effect"
 import { tmpdirScoped } from "./fixture/tmpdir"
 
 const it = testEffect(sqliteLayer({ filename: ":memory:", disableWAL: true }))
 
 for (const budget of [32, 2048]) {
-  for (const kind of ["query", "reservation", "export", "extension"] as const) {
+  for (const kind of ["query", "values", "reservation", "export", "extension"] as const) {
     it.live(`reuses SQLite after interrupted ${kind} acquisition at yield budget ${budget}`, () =>
       Effect.gen(function* () {
         const sql = yield* Client
@@ -23,11 +24,13 @@ for (const budget of [32, 2048]) {
             for (let i = 0; i < padding; i++) yield* Effect.sync(() => undefined)
             yield* kind === "query"
               ? sql`SELECT 1`
-              : kind === "reservation"
-                ? sql.reserve
-                : kind === "export"
-                  ? sql.export
-                  : sql.loadExtension(path.join(import.meta.dir, "missing-extension.so")).pipe(Effect.ignore)
+              : kind === "values"
+                ? sql`SELECT 1`.values
+                : kind === "reservation"
+                  ? sql.reserve
+                  : kind === "export"
+                    ? sql.export
+                    : sql.loadExtension(path.join(import.meta.dir, "missing-extension.so")).pipe(Effect.ignore)
             yield* Effect.never
           }).pipe(
             Effect.scoped,
@@ -46,6 +49,48 @@ for (const budget of [32, 2048]) {
     )
   }
 }
+
+it.live("cancels simultaneous waiters before releasing their holder", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+    const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+    const holder = yield* Scope.make()
+    yield* Effect.addFinalizer(() => Scope.close(holder, Exit.void))
+    yield* Scope.provide(sql.reserve, holder)
+    const acquired: string[] = []
+    const waiters = yield* Effect.forEach(["query", "values", "reservation", "drizzle"] as const, (kind) =>
+      Effect.gen(function* () {
+        yield* kind === "query"
+          ? sql`SELECT 1`
+          : kind === "values"
+            ? sql`SELECT 1`.values
+            : kind === "reservation"
+              ? sql.reserve
+              : db.transaction(() =>
+                  Effect.sync(() => acquired.push("callback")).pipe(Effect.andThen(db.all("SELECT 1"))),
+                )
+        acquired.push(kind)
+      }).pipe(Effect.scoped, Effect.forkChild({ startImmediately: true })),
+    )
+    if (DatabaseDiagnostics.diagnostics.snapshot().enabled)
+      expect(DatabaseDiagnostics.diagnostics.snapshot().clients[0]?.waiting).toBe(4)
+    yield* Effect.forEach(waiters, Fiber.interrupt)
+    expect(acquired).toEqual([])
+    if (DatabaseDiagnostics.diagnostics.snapshot().enabled)
+      expect(DatabaseDiagnostics.diagnostics.snapshot().clients[0]).toMatchObject({
+        waiting: 0,
+        owner: { mode: "reservation" },
+      })
+    yield* Scope.close(holder, Exit.void)
+    expect(yield* sql.withTransaction(sql`SELECT 1 AS value`)).toEqual([{ value: 1 }])
+    expect(acquired).toEqual([])
+    const clean = DatabaseDiagnostics.diagnostics.snapshot()
+    if (clean.enabled) {
+      expect(clean.clients[0]).toMatchObject({ waiting: 0, owner: undefined })
+      expect(clean.clients[0]?.acquired).toBe(clean.clients[0]?.completed)
+    }
+  }),
+)
 
 for (const kind of ["query", "reservation", "drizzle"] as const) {
   it.live(`cancels a queued ${kind} before releasing the connection holder`, () =>
@@ -79,6 +124,23 @@ for (const kind of ["query", "reservation", "drizzle"] as const) {
     }),
   )
 }
+
+it.live("releases the reservation when native BEGIN preparation defects before the callback", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+    let entered = false
+    const failed = yield* sql
+      .withTransaction(
+        Effect.sync(() => {
+          entered = true
+        }),
+      )
+      .pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN INVALID PRIVATE_BEGIN"), Effect.exit)
+    expect(Exit.isFailure(failed) && Cause.hasDies(failed.cause)).toBe(true)
+    expect(entered).toBe(false)
+    expect(yield* sql.withTransaction(sql`SELECT 1 AS value`)).toEqual([{ value: 1 }])
+  }),
+)
 
 it.live("isolates ordinary inserts from concurrent transaction rollback", () =>
   Effect.gen(function* () {
