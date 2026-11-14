@@ -4,9 +4,15 @@ import { optional } from "./schema.js"
 import { SessionMessage } from "./session-message.js"
 import { Snapshot } from "./snapshot.js"
 
+const experimental = Schema.Struct({ boundary: Schema.Literal("after") }).annotate({
+  description:
+    "Experimental: may change without compatibility guarantees. Preserve the imported historical boundary message when committing.",
+})
+
 export interface Revert extends Schema.Schema.Type<typeof Revert> {}
 export const Revert = Schema.Struct({
   messageID: SessionMessage.ID,
+  experimental: experimental.pipe(optional),
   /** Legacy V1 compatibility state. */
   partID: Schema.String.pipe(optional),
   snapshot: Snapshot.ID.pipe(optional),
@@ -24,6 +30,7 @@ const FileDiffV1 = Schema.Struct({
 export interface RevertV1 extends Schema.Schema.Type<typeof RevertV1> {}
 export const RevertV1 = Schema.Struct({
   messageID: SessionMessage.ID,
+  experimental: experimental.pipe(optional),
   partID: Schema.String.pipe(optional),
   snapshot: Schema.String.pipe(optional),
   diff: Schema.String.pipe(optional),
@@ -65,6 +72,7 @@ export const PersistedRevert = Schema.Union([PersistedCurrent, PersistedLegacy])
         if (persisted.source === "current") return persisted.revert
         return Revert.make({
           messageID: persisted.revert.messageID,
+          experimental: persisted.revert.experimental,
           partID: persisted.revert.partID,
           snapshot: persisted.revert.snapshot ? Snapshot.ID.make(persisted.revert.snapshot) : undefined,
           files: persisted.revert.files?.map((file) => ({

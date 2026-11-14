@@ -824,6 +824,7 @@ const insertMessage = Effect.fnUntraced(function* (
       type,
       seq: event.durable.seq,
       time_created: timeCreated,
+      ...(event.type === SessionEvent.HistoricalMessageImported.type ? { time_updated: event.created } : {}),
       data: "content" in data && parts.length > 0 ? { ...data, content: [] } : data,
     })
     .run()
@@ -901,6 +902,9 @@ function projectIdle(
     })
   })
 }
+
+const registered = new WeakMap<Bus.Interface, DatabaseService>()
+export const isRegistered = (bus: Bus.Interface, db: DatabaseService) => registered.get(bus) === db
 
 const layer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -1364,11 +1368,18 @@ function projectSession(
           .get()
           .pipe(Effect.orDie)
         if (!boundary) return yield* Effect.die(new Error(`Revert boundary message not found: ${event.data.to}`))
+        const staged = yield* db
+          .select({ revert: SessionTable.revert })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        const cutoff =
+          boundary.seq +
+          (staged?.revert?.messageID === event.data.to && staged.revert.experimental?.boundary === "after" ? 1 : 0)
         yield* db
           .delete(SessionMessageTable)
-          .where(
-            and(eq(SessionMessageTable.session_id, event.data.sessionID), gte(SessionMessageTable.seq, boundary.seq)),
-          )
+          .where(and(eq(SessionMessageTable.session_id, event.data.sessionID), gte(SessionMessageTable.seq, cutoff)))
           .run()
           .pipe(Effect.orDie)
         yield* db
@@ -1376,7 +1387,7 @@ function projectSession(
           .where(
             and(
               eq(SessionInboxTable.session_id, event.data.sessionID),
-              gte(SessionInboxTable.enqueued_seq, boundary.seq),
+              gte(SessionInboxTable.enqueued_seq, cutoff),
               // Compatibility receipts own captured input independently of the reverted transcript.
               notExists(
                 db

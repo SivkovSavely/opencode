@@ -138,7 +138,8 @@ export const Shell = Schema.Struct({
   type: Schema.tag("shell"),
   shellID: ShellSchema.ID,
   command: Schema.String,
-  status: ShellSchema.Status,
+  /** Historical means terminal output was observed, but the runtime termination reason is unavailable. */
+  status: Schema.Union([ShellSchema.Status, Schema.Literal("historical")]),
   exit: Schema.Number.pipe(optional),
   output: ShellSchema.Output.pipe(optional),
   time: Schema.Struct({
@@ -361,6 +362,9 @@ export type Info =
   | Compaction
   | Idle
 export type Type = Info["type"]
+
+export const InfoEncoded = Schema.toEncoded(Info).annotate({ identifier: "Session.Message.Info.Encoded" })
+export type InfoEncoded = typeof InfoEncoded.Type
 
 /** {@link Info} with {@link MediaUser} for clients that opt into `experimental-media-uri`. */
 export const MediaInfo = Schema.Union([

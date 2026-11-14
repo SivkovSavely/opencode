@@ -136,6 +136,53 @@ it.live("defers Drizzle notifications to the ambient SQL commit and drops rolled
   }).pipe(Effect.provide(sqliteLayer({ filename: ":memory:" }))),
 )
 
+it.effect("capturing callback defects preserves the transaction registrar", () =>
+  Effect.gen(function* () {
+    const calls: string[] = []
+    const result = yield* AfterCommit.withNative(
+      AfterCommit.transaction(
+        (effect) => effect,
+        Effect.gen(function* () {
+          yield* AfterCommit.add(Effect.sync(() => void calls.push("committed")))
+          yield* AfterCommit.add(Effect.die(new Error("callback defect")))
+          expect(calls).toEqual([])
+        }),
+      ),
+      () => Effect.die(new Error("unexpected native registrar")),
+    ).pipe(Effect.exit)
+    expect(result._tag).toBe("Failure")
+    expect(String(result)).toContain("callback defect")
+    expect(calls).toEqual(["committed"])
+  }),
+)
+
+it.live("captured native callbacks retain savepoint rollback and report post-commit defects", () =>
+  Effect.gen(function* () {
+    const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+    const calls: string[] = []
+    const result = yield* AfterCommit.withNative(
+      db.transaction(() =>
+        Effect.gen(function* () {
+          yield* db
+            .transaction(() =>
+              AfterCommit.add(Effect.sync(() => void calls.push("rolled back"))).pipe(
+                Effect.andThen(Effect.fail("rollback")),
+              ),
+            )
+            .pipe(Effect.ignore)
+          yield* db.transaction(() => AfterCommit.add(Effect.sync(() => void calls.push("committed"))))
+          yield* AfterCommit.add(Effect.die(new Error("native callback defect")))
+          expect(calls).toEqual([])
+        }),
+      ),
+      db.$client.afterCommit,
+    ).pipe(Effect.exit)
+    expect(result._tag).toBe("Failure")
+    expect(String(result)).toContain("native callback defect")
+    expect(calls).toEqual(["committed"])
+  }).pipe(Effect.provide(sqliteLayer({ filename: ":memory:" }))),
+)
+
 it.live("interrupting a transaction that waits for the connection does not wait for the holder", () =>
   Effect.gen(function* () {
     const db = yield* EffectDrizzleSqlite.makeWithDefaults()

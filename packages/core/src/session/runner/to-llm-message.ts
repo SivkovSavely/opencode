@@ -122,9 +122,26 @@ const userAttachmentContent = (files: readonly FileAttachment[]) => {
 
 const decodeToolInput = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 const decodeNativeWindow = Schema.decodeUnknownSync(SessionHistory.NativeWindow)
+const decodeReplayMetadata = Schema.decodeUnknownOption(
+  Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Unknown)),
+)
 
-const nativeMetadata = (provider: string, state: Record<string, unknown> | undefined): NativeMetadata | undefined =>
-  state === undefined ? undefined : { [provider]: state }
+const nativeMetadata = (
+  provider: string,
+  state: Record<string, unknown> | undefined,
+  result = false,
+): NativeMetadata | undefined => {
+  if (state === undefined) return undefined
+  const replay = result ? (state.replayResultMetadata ?? state.replayProviderMetadata) : state.replayProviderMetadata
+  if (replay !== undefined) {
+    const decoded = decodeReplayMetadata(replay)
+    return Option.isSome(decoded) && decoded.value[provider] !== undefined
+      ? { [provider]: decoded.value[provider] }
+      : undefined
+  }
+  if (Object.hasOwn(state, "historicalResult")) return undefined
+  return { [provider]: state }
+}
 
 const toolInput = (tool: SessionMessage.AssistantTool) =>
   tool.state.status === "streaming"
@@ -141,6 +158,20 @@ const toolCall = (tool: SessionMessage.AssistantTool, native: NativeMetadata | u
   })
 
 const toolResult = (tool: SessionMessage.AssistantTool, native: NativeMetadata | undefined) => {
+  // Only the import-owned slot is a machine result; ordinary native.result may be provider metadata.
+  if (
+    tool.executed === true &&
+    (tool.state.status === "completed" || tool.state.status === "error") &&
+    tool.native !== undefined &&
+    Object.hasOwn(tool.native, "historicalResult")
+  )
+    return ToolResultPart.make({
+      id: tool.id,
+      name: tool.name,
+      result: tool.native.historicalResult,
+      providerExecuted: true,
+      native,
+    })
   if (tool.state.status === "completed") {
     // TODO: Materialize remote and managed URIs before provider-history lowering.
     const content = tool.state.content
@@ -242,7 +273,7 @@ const assistant = (message: SessionMessage.Assistant, model: Model.Ref, metadata
     // Hosted tools (e.g. google_search) run inside the provider, so their
     // native data is provider-format result data rather than model-scoped
     // proof: it stays replayable across models of the same provider.
-    const result = toolResult(item, sameProvider ? nativeMetadata(metadataKey, item.native) : undefined)
+    const result = toolResult(item, sameProvider ? nativeMetadata(metadataKey, item.native, true) : undefined)
     return result ? [call, result] : [call]
   })
   const meaningful = content.filter((part) => {
@@ -252,7 +283,7 @@ const assistant = (message: SessionMessage.Assistant, model: Model.Ref, metadata
   })
   const results = items
     .filter((item): item is SessionMessage.AssistantTool => item.type === "tool" && item.executed !== true)
-    .map((item) => toolResult(item, sameModel ? nativeMetadata(metadataKey, item.native) : undefined))
+    .map((item) => toolResult(item, sameModel ? nativeMetadata(metadataKey, item.native, true) : undefined))
     .filter((message) => message !== undefined)
     .map(Message.tool)
   if (meaningful.length === 0) return results

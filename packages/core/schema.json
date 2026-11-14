@@ -5,6 +5,10 @@
   "prevIds": ["e91c71cd-718f-4ab8-b3d9-8ff190e66ec0"],
   "ddl": [
     {
+      "name": "event_import_receipt",
+      "entityType": "tables"
+    },
+    {
       "name": "historical_fence_evidence",
       "entityType": "tables"
     },
@@ -223,6 +227,56 @@
     {
       "name": "worktree",
       "entityType": "tables"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "aggregate_id",
+      "entityType": "columns",
+      "table": "event_import_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_pin",
+      "entityType": "columns",
+      "table": "event_import_receipt"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_seq",
+      "entityType": "columns",
+      "table": "event_import_receipt"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "native_seq",
+      "entityType": "columns",
+      "table": "event_import_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "plan",
+      "entityType": "columns",
+      "table": "event_import_receipt"
     },
     {
       "type": "text",
@@ -4931,6 +4985,13 @@
       "name": "worktree_pk",
       "entityType": "pks",
       "table": "worktree"
+    },
+    {
+      "columns": ["aggregate_id"],
+      "nameExplicit": false,
+      "name": "event_import_receipt_pk",
+      "table": "event_import_receipt",
+      "entityType": "pks"
     },
     {
       "columns": ["root_session_id"],
