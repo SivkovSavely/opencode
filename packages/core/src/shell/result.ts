@@ -7,7 +7,14 @@ export type Result = {
   capture: { output: string; truncated: boolean } | undefined
 }
 
-type Output = { output: string; truncated: boolean; exit?: number; signal?: string; timeout?: boolean }
+type Output = {
+  output: string
+  truncated: boolean
+  exit?: number
+  signal?: string
+  timeout?: boolean
+  cancelled?: boolean
+}
 
 const missing = "Shell command output is no longer available."
 export const unavailable: Shell.Output = {
@@ -24,11 +31,13 @@ export function output(result: Result): Output {
     ...(result.info.exit !== undefined ? { exit: result.info.exit } : {}),
     ...(result.info.signal !== undefined ? { signal: result.info.signal } : {}),
     ...(result.info.status === "timeout" ? { timeout: true } : {}),
+    ...(result.info.status === "killed" ? { cancelled: true } : {}),
   }
 }
 
-export function notice(output: Pick<Output, "exit" | "signal" | "timeout">) {
+export function notice(output: Pick<Output, "exit" | "signal" | "timeout" | "cancelled">) {
   if (output.timeout) return "Timed out before completion"
+  if (output.cancelled) return "Command cancelled"
   if (output.signal !== undefined) return `Killed by ${output.signal}`
   if (output.exit !== undefined && output.exit !== 0) return `Exited with code ${output.exit}`
 }
@@ -39,6 +48,7 @@ export function metadata(output: Output) {
     ...(output.exit !== undefined ? { exit: output.exit } : {}),
     ...(output.signal !== undefined ? { signal: output.signal } : {}),
     ...(output.timeout !== undefined ? { timeout: output.timeout } : {}),
+    ...(output.cancelled !== undefined ? { cancelled: output.cancelled } : {}),
   }
 }
 

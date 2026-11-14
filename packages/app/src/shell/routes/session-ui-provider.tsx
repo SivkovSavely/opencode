@@ -205,7 +205,7 @@ export function SessionUIProvider(
         sessionID={params.id}
         agents={settings.visibility.customAgents()}
         shellRunning={(id) => !!data.shell.get(id)}
-        shellOutput={(input) => serverSDK.api.shell.output(input)}
+        shellOutput={(input, options) => serverSDK.api.shell.output(input, options)}
         readMedia={(uri, mime, signal) => serverSDK.media.load(uri, mime, signal)}
         peekMedia={(uri, mime) => serverSDK.media.peek(uri, mime)}
         turnDiff={turnDiff()}

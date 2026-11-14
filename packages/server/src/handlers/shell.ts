@@ -49,7 +49,11 @@ export const ShellHandler = HttpApiBuilder.group(Api, "server.shell", (handlers)
           const shell = yield* Shell.Service
           return yield* response(
             shell
-              .output(ctx.params.id, { cursor: ctx.query.cursor, limit: ctx.query.limit })
+              .output(ctx.params.id, {
+                cursor: ctx.query.cursor,
+                limit: ctx.query.limit,
+                experimental: { waitForOutput: ctx.query["experimental.waitForOutput"] },
+              })
               .pipe(
                 Effect.catchTag(
                   "Shell.NotFoundError",

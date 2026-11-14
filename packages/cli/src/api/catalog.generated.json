@@ -20982,7 +20982,7 @@
       "method": "GET",
       "path": "/api/shell/{id}/output",
       "summary": "Read shell output",
-      "description": "Page through captured combined output by absolute byte cursor.",
+      "description": "Page through captured combined output by absolute byte cursor. Experimental: waitForOutput may change without compatibility guarantees; when opted in, wait for readable bytes or terminal settlement.",
       "parameters": [
         {
           "name": "id",
@@ -21037,6 +21037,26 @@
           "schema": {
             "type": "string",
             "pattern": "^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[Ee][+-]?\\d+)?$"
+          },
+          "required": false
+        },
+        {
+          "name": "experimental.waitForOutput",
+          "in": "query",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "true",
+                  "false"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Experimental: may change without compatibility guarantees. Wait for readable bytes or terminal settlement."
           },
           "required": false
         }

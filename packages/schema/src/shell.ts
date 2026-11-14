@@ -71,6 +71,14 @@ export interface CreateInput extends Schema.Schema.Type<typeof CreateInput> {}
 export const OutputInput = Schema.Struct({
   cursor: optional(NonNegativeInt),
   limit: optional(NonNegativeInt),
+  experimental: optional(
+    Schema.Struct({
+      waitForOutput: optional(Schema.Boolean).annotate({
+        description:
+          "Experimental: may change without compatibility guarantees. Wait until bytes beyond the cursor are readable or the shell terminates.",
+      }),
+    }),
+  ),
 })
 export interface OutputInput extends Schema.Schema.Type<typeof OutputInput> {}
 

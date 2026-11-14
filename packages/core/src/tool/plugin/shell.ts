@@ -5,7 +5,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Deferred, Effect, Schema, Scope } from "effect"
+import { Deferred, Effect, Fiber, Schema, Scope } from "effect"
 import { Environment } from "../../environment/index.js"
 import { Job } from "../../job.js"
 import { FileAccess } from "../../file-access.js"
@@ -90,6 +90,7 @@ const StructuredOutput = Schema.Struct({
   shellID: Schema.optionalKey(Schema.String),
   truncated: Schema.Boolean,
   timeout: Schema.optionalKey(Schema.Boolean),
+  cancelled: Schema.optionalKey(Schema.Boolean),
 })
 
 const Output = Schema.Struct({
@@ -267,7 +268,8 @@ export const Plugin = {
                 }
                 yield* prepare(invocation, context)
                 const readOnly = yield* ManagedAccess.classify(database.db, context.sessionID, {
-                  agent: context.agent, policies: [],
+                  agent: context.agent,
+                  policies: [],
                 }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames))
                 const completed = yield* commands.run(permit, {
                   workspace,
@@ -298,83 +300,115 @@ export const Plugin = {
                 }
               }
               yield* profile.shell
-              const timeout = input.background === true ? (input.timeout ?? 0) : (input.timeout ?? DEFAULT_TIMEOUT_MS)
-              let finalTimeout = timeout
-              const info = yield* shell.create(
-                {
-                  command: input.command,
-                  cwd: input.workdir,
-                  timeout,
-                  shell: yield* compatibleShell,
-                  metadata: { sessionID: context.sessionID },
-                },
-                (invocation) =>
-                  Effect.gen(function* () {
-                    invocation.env.AGENT = "1"
-                    invocation.env.OPENCODE = "1"
-                    invocation.env.AI_AGENT ||= "opencode"
-                    invocation.env.OPENCODE_SESSION_ID = context.sessionID
-                    finalTimeout = yield* prepare(invocation, context)
-                  }),
-                undefined,
-                retirement.assertOpen(context.sessionID).pipe(Effect.andThen(retirement.untracked(context.sessionID))),
+              return yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const ownership = { transferred: false }
+                  const timeout =
+                    input.background === true ? (input.timeout ?? 0) : (input.timeout ?? DEFAULT_TIMEOUT_MS)
+                  let finalTimeout = timeout
+                  const info = yield* Effect.acquireRelease(
+                    shell
+                      .create(
+                        {
+                          command: input.command,
+                          cwd: input.workdir,
+                          timeout,
+                          shell: yield* compatibleShell,
+                          metadata: { sessionID: context.sessionID },
+                        },
+                        (invocation) =>
+                          Effect.gen(function* () {
+                            invocation.env.AGENT = "1"
+                            invocation.env.OPENCODE = "1"
+                            invocation.env.AI_AGENT ||= "opencode"
+                            invocation.env.OPENCODE_SESSION_ID = context.sessionID
+                            finalTimeout = yield* prepare(invocation, context)
+                          }),
+                        undefined,
+                        retirement
+                          .assertOpen(context.sessionID)
+                          .pipe(Effect.andThen(retirement.untracked(context.sessionID))),
+                      )
+                      .pipe(Effect.interruptible),
+                    (info) =>
+                      ownership.transferred
+                        ? Effect.void
+                        : shell.cancel(info.id).pipe(Effect.andThen(jobs.cancel(info.id)), Effect.ignore),
+                  )
+                  // Join publication, but initiate cleanup before joining an uninterruptible callback.
+                  const publishing = yield* Effect.suspend(() => context.progress({ shellID: info.id })).pipe(
+                    Effect.forkIn(scope, { startImmediately: true }),
+                  )
+                  yield* Fiber.join(publishing).pipe(
+                    Effect.onError(() => shell.cancel(info.id).pipe(Effect.ignore)),
+                    Effect.ensuring(Fiber.interrupt(publishing)),
+                  )
+
+                  const settled = yield* Deferred.make<Output>()
+                  const run = Effect.gen(function* () {
+                    const result = yield* shell.result(info)
+                    if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
+                    const output = ShellResult.output(result)
+                    return {
+                      ...output,
+                      output: output.timeout
+                        ? `${output.output}\n\nCommand exceeded timeout of ${finalTimeout} ms. Retry with a larger timeout if the command is expected to take longer.`
+                        : output.output,
+                      status: "completed" as const,
+                    }
+                  }).pipe(
+                    Effect.tap((output) => Deferred.succeed(settled, output)),
+                    Effect.map((output) => resultMessages(output).join("\n\n")),
+                    Effect.onInterrupt(() => shell.cancel(info.id).pipe(Effect.ignore)),
+                  )
+                  const starting = yield* jobs
+                    .start({
+                      // CodeMode children share a tool-call ID, but each shell must own its job.
+                      id: info.id,
+                      type: name,
+                      title: info.command,
+                      metadata: { sessionID: context.sessionID, shellID: info.id },
+                      recovery: {
+                        kind: "shell",
+                        sessionID: context.sessionID,
+                        shellID: info.id,
+                        command: info.command,
+                      },
+                      run,
+                    })
+                    .pipe(Effect.forkIn(scope, { startImmediately: true }))
+                  const job = yield* Fiber.join(starting).pipe(
+                    Effect.onError(() => shell.cancel(info.id).pipe(Effect.ignore)),
+                    Effect.ensuring(Fiber.interrupt(starting)),
+                  )
+
+                  if (input.background === true) {
+                    yield* jobs.background(job.id)
+                    yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                    ownership.transferred = true
+                    return backgroundResult(info.id, info.file)
+                  }
+
+                  const blocking = yield* jobs
+                    .block({ id: job.id, sessionID: context.sessionID })
+                    .pipe(Effect.forkIn(scope, { startImmediately: true }))
+                  const result = yield* Fiber.join(blocking).pipe(
+                    Effect.onError(() => shell.cancel(info.id).pipe(Effect.ignore)),
+                    Effect.ensuring(Fiber.interrupt(blocking)),
+                  )
+                  if (result?.type === "backgrounded") {
+                    yield* shell.timeout(info.id, 0)
+                    yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                    ownership.transferred = true
+                    return backgroundResult(info.id, info.file)
+                  }
+                  if (result?.info.status === "error")
+                    return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
+                  if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
+
+                  return yield* Deferred.await(settled)
+                }),
               )
-              // The job does not own the spawned shell until its initial progress has been published.
-              yield* Effect.suspend(() => context.progress({ shellID: info.id })).pipe(
-                Effect.onError(() => shell.remove(info.id).pipe(Effect.ignore)),
-              )
-
-              const settled = yield* Deferred.make<Output>()
-              const run = Effect.gen(function* () {
-                const result = yield* shell.result(info)
-                if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
-                const output = ShellResult.output(result)
-                return {
-                  ...output,
-                  output: output.timeout
-                    ? `${output.output}\n\nCommand exceeded timeout of ${finalTimeout} ms. Retry with a larger timeout if the command is expected to take longer.`
-                    : output.output,
-                  status: "completed" as const,
-                }
-              }).pipe(
-                Effect.tap((output) => Deferred.succeed(settled, output)),
-                Effect.map((output) => resultMessages(output).join("\n\n")),
-                Effect.onInterrupt(() => shell.remove(info.id).pipe(Effect.ignore)),
-              )
-              const job = yield* jobs.start({
-                // CodeMode children share a tool-call ID, but each shell must own its job.
-                id: info.id,
-                type: name,
-                title: info.command,
-                metadata: { sessionID: context.sessionID, shellID: info.id },
-                recovery: {
-                  kind: "shell",
-                  sessionID: context.sessionID,
-                  shellID: info.id,
-                  command: info.command,
-                },
-                run,
-              })
-
-              if (input.background === true) {
-                yield* jobs.background(job.id)
-                yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-                return backgroundResult(info.id, info.file)
-              }
-
-              const result = yield* jobs
-                .block({ id: job.id, sessionID: context.sessionID })
-                .pipe(Effect.onInterrupt(() => jobs.cancel(job.id).pipe(Effect.ignore)))
-              if (result?.type === "backgrounded") {
-                yield* shell.timeout(info.id, 0)
-                yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-                return backgroundResult(info.id, info.file)
-              }
-              if (result?.info.status === "error")
-                return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
-              if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
-
-              return yield* Deferred.await(settled)
             }).pipe(
               Effect.map(toolResult),
               Effect.mapError(

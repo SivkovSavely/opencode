@@ -35,20 +35,33 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
     let disposed = false
     let missing = false
     let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
 
     const load = async () => {
       if (untrack(info).status === "running") {
-        const current = await client.api.shell.get({ id, location })
+        const current = await client.api.shell.get({ id, location }, { signal: controller.signal })
         if (disposed) return false
         setInfo(current.data)
       }
       if (cursor === undefined) {
-        const head = await client.api.shell.output({ id, location, cursor: Number.MAX_SAFE_INTEGER })
+        const head = await client.api.shell.output(
+          { id, location, cursor: Number.MAX_SAFE_INTEGER },
+          { signal: controller.signal },
+        )
         if (disposed) return false
         cursor = Math.max(0, head.data.size - PAGE_BYTES)
         setOmitted(cursor > 0)
       }
-      const page = await client.api.shell.output({ id, location, cursor, limit: PAGE_BYTES })
+      const page = await client.api.shell.output(
+        {
+          id,
+          location,
+          cursor,
+          limit: PAGE_BYTES,
+          ...(cursor === 0 && untrack(info).status === "running" ? { "experimental.waitForOutput": true } : {}),
+        },
+        { signal: controller.signal },
+      )
       if (disposed) return false
       cursor = page.data.cursor
       setOutput((previous) => {
@@ -76,6 +89,7 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
     poll()
     onCleanup(() => {
       disposed = true
+      controller.abort()
       clearTimeout(timer)
     })
   })

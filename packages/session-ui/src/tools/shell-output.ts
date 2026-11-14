@@ -26,7 +26,7 @@ export function followShellOutput(input: {
   id: string
   directory: string
   running: boolean
-  load: (input: ShellOutputInput) => Promise<ShellOutputOutput>
+  load: (input: ShellOutputInput, options?: { signal?: AbortSignal }) => Promise<ShellOutputOutput>
   onOutput: (output: string) => void
 }) {
   const cached = progress.get(input.id)
@@ -44,16 +44,27 @@ export function followShellOutput(input: {
   let text = cached?.output ?? ""
   let loading = false
   let disposed = false
+  const controller = new AbortController()
 
   const read = async () => {
     if (loading) return
     loading = true
 
     while (true) {
-      const page = await input.load({ id: input.id, location: { directory: input.directory }, cursor }).then(
-        (response) => response.data,
-        (cause: unknown) => (isShellNotFoundError(cause) ? "missing" : undefined),
-      )
+      const page = await input
+        .load(
+          {
+            id: input.id,
+            location: { directory: input.directory },
+            cursor,
+            "experimental.waitForOutput": input.running && cursor === 0 ? true : undefined,
+          },
+          { signal: controller.signal },
+        )
+        .then(
+          (response) => response.data,
+          (cause: unknown) => (isShellNotFoundError(cause) ? "missing" : undefined),
+        )
 
       if (disposed) break
 
@@ -84,6 +95,7 @@ export function followShellOutput(input: {
 
   return () => {
     disposed = true
+    controller.abort()
     clearInterval(interval)
   }
 }

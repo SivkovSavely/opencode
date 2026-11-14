@@ -1,4 +1,64 @@
 import { expect, story } from "../../stories/playwright/story"
+import type { Route } from "@playwright/test"
+
+story(
+  "F033 cold output cancels on collapse, remounts, copies, and keeps the cancelled partial",
+  async ({ mount, page, baseURL }) => {
+    if (!baseURL) throw new Error("Owned story URL required")
+    await page.route("**/*", (route) =>
+      new URL(route.request().url()).origin === new URL(baseURL).origin ? route.continue() : route.abort(),
+    )
+    const requests: Route[] = []
+    await page.route("**/api/shell/sh_f033_gui/output?*", (route) => {
+      requests.push(route)
+    })
+    const first = page.waitForRequest((request) => request.url().includes("/api/shell/sh_f033_gui/output"))
+    const root = await mount("shell-cursor--cold-output")
+    const request = await first
+    expect(new URL(request.url()).searchParams.get("experimental.waitForOutput")).toBe("true")
+    const shell = root.locator('[data-component="session-shell-message"]')
+    const trigger = shell.locator('[data-slot="collapsible-trigger"]')
+    const aborted = page.waitForEvent("requestfailed", (failed) => failed === request)
+    await trigger.click()
+    expect((await aborted).failure()?.errorText).toContain("ABORTED")
+    const next = page.waitForRequest((candidate) => candidate.url().includes("/api/shell/sh_f033_gui/output"))
+    await trigger.click()
+    expect(new URL((await next).url()).searchParams.get("experimental.waitForOutput")).toBe("true")
+
+    const body = (output: string) => ({
+      location: {
+        directory: "/private-fixture",
+        project: { id: "private", directory: "/private-fixture", canonical: "/private-fixture" },
+      },
+      data: { output, cursor: output.length, size: output.length, truncated: false },
+    })
+
+    const polling = page.waitForRequest((candidate) => {
+      const url = new URL(candidate.url())
+
+      return url.pathname.endsWith("/sh_f033_gui/output") && url.searchParams.get("cursor") === "21"
+    })
+
+    await requests[0]?.fulfill({ json: body("stale") })
+    await requests[1]?.fulfill({ json: body("first captured bytes\n") })
+    const output = shell.locator('[data-slot="bash-result"]')
+    await expect(output).toHaveText("first captured bytes\n")
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+    await shell.hover()
+    await output.getByRole("button", { name: "Copy output", exact: true }).click()
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("first captured bytes\n")
+    const polled = await polling
+    expect(new URL(polled.url()).searchParams.has("experimental.waitForOutput")).toBe(false)
+    const terminalAbort = page.waitForEvent("requestfailed", (failed) => failed === polled)
+    await root.getByRole("button", { name: "Cancel command", exact: true }).click()
+    await terminalAbort
+    await requests[2]?.fulfill({ json: body("late after terminal") })
+    await expect(shell.locator('[data-kind="tool-error-card"]')).toContainText("Command cancelled")
+    await expect(output).toHaveText("first captured bytes\n")
+    await expect(shell).not.toContainText("stale")
+    await expect(shell).not.toContainText("late after terminal")
+  },
+)
 
 story("requests live output only when the shell is expanded", async ({ mount }) => {
   const root = await mount("current-session-terminal-work--live-user-command", { args: { expanded: false } })
