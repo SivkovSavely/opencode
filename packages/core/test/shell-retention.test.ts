@@ -36,7 +36,7 @@ it.live("eviction makes progress past an already-removed shell", () =>
                 completions,
                 Effect.gen(function* () {
                   yield* Deferred.succeed(exited, ExitCode(0))
-                  // Shell.wait resolves before retention runs; join the whole exit handler instead.
+                  // Join the process observer; the command owner settles capture separately.
                   const fiber = yield* Deferred.await(observer)
                   yield* Fiber.join(fiber).pipe(Effect.orDie)
                 }),
@@ -78,6 +78,9 @@ it.live("eviction makes progress past an already-removed shell", () =>
         const info = yield* shell.create({ shell: "sh", command: "hello", timeout: 0 })
         const finish = yield* Queue.take(completions)
         yield* finish
+        yield* shell.wait(info.id)
+        // Joining the native owner also completes retention before asserting eviction.
+        yield* shell.cancel(info.id)
         return info
       })
       const oldest = yield* complete

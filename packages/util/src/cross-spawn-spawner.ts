@@ -2,6 +2,7 @@ import { isArrayNonEmpty } from "effect/Array"
 import { fromWritable } from "@effect/platform-node/NodeSink"
 import { fromReadable } from "@effect/platform-node/NodeStream"
 import {
+  Context,
   Deferred,
   Effect,
   Exit,
@@ -34,6 +35,20 @@ import { Teardown } from "./teardown.js"
 
 /** Closing a child's scope escalates to SIGKILL after this, unless the command sets its own `forceKillAfter`. */
 export const RELEASE_FORCE_KILL_AFTER = "3 seconds"
+
+// Owners with a command deadline can retain inherited pipes until that deadline.
+// Ordinary process callers retain the bounded one-second post-exit default.
+export const WaitForOutputClose = Context.Reference<boolean>("@opencode/CrossSpawnSpawner/WaitForOutputClose", {
+  defaultValue: () => false,
+})
+
+export const CaptureControl = Context.Reference<
+  | {
+      readonly exited: Deferred.Deferred<readonly [number | null, NodeJS.Signals | null]>
+      readonly stop: Deferred.Deferred<void>
+    }
+  | undefined
+>("@opencode/CrossSpawnSpawner/CaptureControl", { defaultValue: () => undefined })
 
 // Process groups of running children. Exiting without stopping them (a shutdown deadline, a second signal, a
 // crash) would orphan them, so a synchronous exit hook kills whatever is left.
@@ -433,11 +448,29 @@ const makeCrossSpawnSpawner = Effect.gen(function* () {
   ) {
     yield* Effect.logDebug("spawning process", { command: command.command, args: command.args, cwd: opts.cwd })
     const [proc, closed, exited, settle] = yield* launchProcess(command, yield* executable(command.command), opts)
-    const stopOutput = yield* Deferred.make<void>()
+    const waitForOutputClose = yield* WaitForOutputClose
+    const control = yield* CaptureControl
+    const stopOutput = control?.stop ?? (yield* Deferred.make<void>())
+    if (control) {
+      yield* Deferred.await(exited).pipe(
+        Effect.flatMap((exit) => Deferred.succeed(control.exited, exit)),
+        Effect.forkScoped,
+      )
+      yield* Deferred.await(stopOutput).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            discard(proc.stdout)
+            discard(proc.stderr)
+          }),
+        ),
+        Effect.forkScoped,
+      )
+    }
     // Register before process release so the deadline remains active during termination.
     yield* Effect.forkScoped(
       Effect.gen(function* () {
         yield* Deferred.await(exited)
+        if (waitForOutputClose) return
         // Particularly on Windows, some shell calls will cause detached descendants. Inherited stdio can hang the call.
         // Almost every ecosystem has tried to fix this; there's no single "good" answer here.
         // Calls that trigger this are e.g. dotnet build with warmed MSBuild processes, agent-browser, etc.
@@ -507,7 +540,12 @@ const makeCrossSpawnSpawner = Effect.gen(function* () {
       Effect.catch(killGroup(command, proc, signal), () => killOne(command, proc, signal)).pipe(
         Effect.andThen(
           signal === "SIGKILL"
-            ? Effect.raceFirst(Deferred.await(closed), Deferred.await(stopOutput))
+            ? Effect.raceFirst(Deferred.await(closed), Deferred.await(stopOutput)).pipe(
+                Effect.timeoutOrElse({
+                  duration: "1 second",
+                  orElse: () => Deferred.succeed(stopOutput, undefined),
+                }),
+              )
             : Deferred.await(closed),
         ),
         Effect.asVoid,

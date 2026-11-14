@@ -76,6 +76,14 @@ export const OutputInput = Schema.Struct({
     }),
   ),
   limit: optional(NonNegativeInt.annotateKey({ description: "Maximum number of bytes to return. Defaults to 65536." })),
+  experimental: optional(
+    Schema.Struct({
+      waitForOutput: optional(Schema.Boolean).annotate({
+        description:
+          "Experimental: may change without compatibility guarantees. Wait until bytes beyond the cursor are readable or the shell terminates.",
+      }),
+    }),
+  ),
 })
 export interface OutputInput extends Schema.Schema.Type<typeof OutputInput> {}
 

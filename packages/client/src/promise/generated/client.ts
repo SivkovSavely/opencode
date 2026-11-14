@@ -3144,7 +3144,12 @@ export function make(options: ClientOptions) {
           {
             method: "GET",
             path: `/api/shell/${encodeURIComponent(input.id)}/output`,
-            query: { location: input["location"], cursor: input["cursor"], limit: input["limit"] },
+            query: {
+              location: input["location"],
+              cursor: input["cursor"],
+              limit: input["limit"],
+              "experimental.waitForOutput": input["experimental.waitForOutput"],
+            },
             successStatus: 200,
             declaredStatuses: [400, 401, 404],
             empty: false,

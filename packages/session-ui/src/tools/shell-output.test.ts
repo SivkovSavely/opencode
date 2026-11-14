@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "bun:test"
+import { randomUUID } from "node:crypto"
 import type { ShellOutputInput, ShellOutputOutput } from "@opencode/client/promise"
 import { createShellFollower, followShellOutput } from "./shell-output"
 import { SHELL_OUTPUT_TAIL_BYTES, SHELL_READ_TIMEOUT_MS } from "./shell-output-machine"
@@ -35,11 +36,59 @@ async function flush() {
 const notFound = (id: string) => ({ _tag: "ShellNotFoundError", id, message: "Shell command not found" })
 
 describe("followShellOutput", () => {
+  test("cold reads wait, dispose aborts, and remount ignores the old response", async () => {
+    vi.useFakeTimers()
+    const id = randomUUID()
+    const requests: { input: ShellOutputInput; signal?: AbortSignal; reply: (value: ShellOutputOutput) => void }[] = []
+    const outputs: string[] = []
+
+    const follow = () =>
+      followShellOutput({
+        id,
+        directory: "/repo",
+        running: true,
+        load: (input, options?: { signal?: AbortSignal }) =>
+          new Promise((reply) => requests.push({ input, signal: options?.signal, reply })),
+        onOutput: (output) => outputs.push(output),
+      })
+
+    const page = (output: string): ShellOutputOutput => ({
+      location,
+      data: { output, cursor: output.length, size: output.length, truncated: false },
+    })
+
+    try {
+      const stop = follow()
+      expect(requests[0]?.input["experimental.waitForOutput"]).toBe(true)
+      expect(requests[0]?.signal?.aborted).toBe(false)
+      stop()
+      expect(requests[0]?.signal?.aborted).toBe(true)
+      const remounted = follow()
+      requests.at(0)?.reply(page("stale"))
+      await flush()
+      expect(outputs).toEqual([])
+      requests.at(1)?.reply(page("first"))
+      await flush()
+      expect(outputs).toEqual(["first"])
+      vi.advanceTimersByTime(1_000)
+      expect(requests[2]?.input.cursor).toBe(5)
+      expect(requests[2]?.input["experimental.waitForOutput"]).toBeUndefined()
+      remounted()
+      expect(requests[2]?.signal?.aborted).toBe(true)
+      requests.at(2)?.reply(page("late"))
+      await flush()
+      expect(outputs).toEqual(["first"])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   test("stops polling a missing shell and never requests it again", async () => {
     vi.useFakeTimers()
 
     try {
       const cursors: number[] = []
+      const id = randomUUID()
 
       const load = (input: ShellOutputInput): Promise<ShellOutputOutput> => {
         cursors.push(input.cursor ?? 0)
@@ -47,8 +96,7 @@ describe("followShellOutput", () => {
         return Promise.reject(notFound(input.id))
       }
 
-      const follow = () =>
-        followShellOutput({ id: "shell_missing", directory: "/repo", running: true, load, onOutput() {} })
+      const follow = () => followShellOutput({ id, directory: "/repo", running: true, load, onOutput() {} })
 
       const stop = follow()
       await flush()
@@ -76,10 +124,11 @@ describe("followShellOutput", () => {
       let text = "hello\n"
       const shell = server(() => text)
       const outputs: string[] = []
+      const id = randomUUID()
 
       const follow = (running: boolean) =>
         followShellOutput({
-          id: "shell_live",
+          id,
           directory: "/repo",
           running,
           load: shell.load,
@@ -127,7 +176,7 @@ describe("followShellOutput", () => {
     const shell = server(() => "a".repeat(SHELL_OUTPUT_TAIL_BYTES) + "tail", SHELL_OUTPUT_TAIL_BYTES)
     const outputs: string[] = []
     followShellOutput({
-      id: "shell_large",
+      id: randomUUID(),
       directory: "/repo",
       running: false,
       load: shell.load,

@@ -16,11 +16,11 @@ import { Composer } from "../../src/routes/session/composer"
 import { DialogProvider } from "../../src/ui/dialog"
 import { ToastProvider } from "../../src/ui/toast"
 import { emptyThemeSource, tmpdir } from "../fixture/fixture"
-import { createApi, createEventStream, createFetch, json } from "../fixture/tui-client"
+import { createApi, createEventStream, createFetch, json, type FetchHandler } from "../fixture/tui-client"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
 
-async function setup(width: number, output = "", newDesigns = false) {
+async function setup(width: number, output = "", newDesigns = false, outputRead?: FetchHandler) {
   const temporary = await tmpdir()
   const location = { directory: `${temporary.path}/original` }
   const shell: ShellInfo = {
@@ -47,6 +47,8 @@ async function setup(width: number, output = "", newDesigns = false) {
         return json({ _tag: "ShellNotFoundError", id: shell.id, message: "Shell not found" }, { status: 404 })
       if (state.failure) return new Response("Unavailable", { status: 503 })
       if (url.pathname === `/api/shell/${shell.id}`) return envelope(shell)
+      const overridden = outputRead?.(url, request)
+      if (overridden) return overridden
       const bytes = Buffer.from(state.output)
       const cursor = Math.min(Number(url.searchParams.get("cursor") ?? 0), bytes.length)
       const end = Math.min(cursor + Number(url.searchParams.get("limit") ?? 65536), bytes.length)
@@ -70,7 +72,7 @@ async function setup(width: number, output = "", newDesigns = false) {
     () => (
       <TestTuiContexts
         directory={temporary.path}
-        paths={{ state: temporary.path }}
+        paths={{ state: temporary.path, home: temporary.path, worktree: temporary.path }}
         clipboard={{ read: async () => undefined, write: async (text) => void copied.push(text) }}
       >
         <TuiAppProvider value={{ name: "test", version: "test", channel: "test" }}>
@@ -115,6 +117,36 @@ async function setup(width: number, output = "", newDesigns = false) {
   }
 }
 
+test("F033 dialog cold wait aborts on close and remount ignores a late response", async () => {
+  const requests: { url: URL; request: Request; reply: (response: Response) => void }[] = []
+  let entered = Promise.withResolvers<void>()
+  await using app = await setup(100, "", false, (url, request) => {
+    if (url.searchParams.get("cursor") === String(Number.MAX_SAFE_INTEGER)) return undefined
+    return new Promise<Response>((reply) => {
+      requests.push({ url, request, reply })
+      entered.resolve()
+    })
+  })
+  app.mockInput.pressEnter()
+  await entered.promise
+  expect(requests[0]?.url.searchParams.get("experimental.waitForOutput")).toBe("true")
+  expect(requests[0]?.request.signal.aborted).toBe(false)
+  app.mockInput.pressEscape()
+  await app.waitForFrame((frame) => !frame.includes("Shell output"))
+  expect(requests[0]?.request.signal.aborted).toBe(true)
+  entered = Promise.withResolvers<void>()
+  app.mockInput.pressEnter()
+  await entered.promise
+  const page = (output: string) =>
+    json({ location: app.location, data: { output, cursor: output.length, size: output.length, truncated: false } })
+  requests[0]?.reply(page("stale output"))
+  requests[1]?.reply(page("first output"))
+  await app.waitForFrame((frame) => frame.includes("first output"))
+  expect(app.captureCharFrame()).not.toContain("stale output")
+  app.mockInput.pressEscape()
+  await app.waitForFrame((frame) => !frame.includes("Shell output"))
+})
+
 test.each([40, 100])("shell output opens, follows, scrolls, and survives exit at %s columns", async (width) => {
   await using app = await setup(width, Array.from({ length: 50 }, (_, i) => `Frame ${i + 1}\n`).join(""))
   expect(app.captureCharFrame()).toContain("output")
@@ -138,6 +170,13 @@ test.each([40, 100])("shell output opens, follows, scrolls, and survives exit at
   expect(scroll.scrollTop).toBe(0)
   app.mockInput.pressKey("END")
   await app.waitForFrame((frame) => frame.includes("Frame 51"))
+  const pages = app.requests.filter(
+    (request) =>
+      request.url.pathname.endsWith("/output") &&
+      request.url.searchParams.get("cursor") !== String(Number.MAX_SAFE_INTEGER),
+  )
+  expect(pages[0]?.url.searchParams.get("experimental.waitForOutput")).toBe("true")
+  expect(pages.slice(1).every((request) => !request.url.searchParams.has("experimental.waitForOutput"))).toBe(true)
   app.shell.status = "exited"
   app.shell.exit = 0
   app.events.emit({

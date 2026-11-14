@@ -1211,6 +1211,79 @@ test("error investigations repeatedly seed editable home drafts without creating
   await setup.waitForFrame((frame) => !frame.includes("Beta initialization failed"))
 })
 
+test("F033 transcript cold read is cancelled on consumer disposal", async () => {
+  await using state = await tmpdir()
+  const session = {
+    id: "ses_f033_disposal",
+    title: "Private shell fixture",
+    projectID: "project",
+    location: { directory: state.path },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 0, updated: 0 },
+  }
+  const shell = {
+    id: "sh_f033_disposal",
+    command: "private-silent-command",
+    status: "running",
+    cwd: state.path,
+    shell: "/bin/sh",
+    file: `${state.path}/capture.out`,
+    metadata: { sessionID: session.id },
+    time: { started: 1 },
+  }
+  const entered = Promise.withResolvers<{ url: URL; request: Request }>()
+  const aborted = Promise.withResolvers<void>()
+  const response = Promise.withResolvers<Response>()
+  await using setup = await createAppFixture({
+    state: state.path,
+    config: { animations: false, tabs: { mode: "off" }, session: { sidebar: "hide" } },
+    args: { sessionID: session.id },
+    fetch: (url, request) => {
+      if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+      if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
+      if (
+        url.pathname === `/api/session/${session.id}/inbox` ||
+        url.pathname === `/api/session/${session.id}/permission`
+      )
+        return json({ data: [] })
+      if (url.pathname === `/api/session/${session.id}/message`)
+        return json({
+          data: [
+            {
+              id: "msg_f033_disposal",
+              type: "shell",
+              shellID: shell.id,
+              command: shell.command,
+              status: "running",
+              time: { created: 1 },
+            },
+          ],
+          cursor: {},
+        })
+      if (url.pathname === "/api/shell") return json({ location: session.location, data: [shell] })
+      if (url.pathname === `/api/shell/${shell.id}/output`) {
+        entered.resolve({ url, request })
+        request.signal.addEventListener("abort", () => aborted.resolve(), { once: true })
+        return response.promise
+      }
+      return undefined
+    },
+  })
+  try {
+    const read = await entered.promise
+    expect(read.url.searchParams.get("experimental.waitForOutput")).toBe("true")
+    expect(read.request.signal.aborted).toBe(false)
+    setup.renderer.destroy()
+    await aborted.promise
+    expect(read.request.signal.aborted).toBe(true)
+  } finally {
+    response.resolve(
+      json({ location: session.location, data: { output: "late", cursor: 4, size: 4, truncated: false } }),
+    )
+  }
+})
+
 test("completed user shell output replaces a partial live read when the final read fails", async () => {
   await using state = await tmpdir()
   const session = {
@@ -1502,10 +1575,10 @@ test("ctrl+c dismisses autocomplete and shell mode before exiting", async () => 
 
 test.skipIf(process.platform === "win32").each(["manual", "select"] as const)(
   "selection copy and pane management respect %s mode in the prompt and terminal pane",
-    async (copy) => {
-      await using state = await tmpdir()
-      const setup = await createTestRenderer({ width: 100, height: 30, kittyKeyboard: true })
-      await setup.renderer.setupTerminal()
+  async (copy) => {
+    await using state = await tmpdir()
+    const setup = await createTestRenderer({ width: 100, height: 30, kittyKeyboard: true })
+    await setup.renderer.setupTerminal()
     setup.renderer.start()
     const ready = Promise.withResolvers<void>()
     const session = {
@@ -2104,9 +2177,7 @@ test("free usage limit offers OpenCode Go once per 24h, transitions Subscribe to
   setup.mockInput.pressEnter()
   await setup.waitForFrame((frame) => frame.includes("GOGO-1234"))
   expect(openSpy).toHaveBeenCalledWith("https://opencode.ai/go")
-  expect(oauthRequests).toEqual([
-    { methodID: "device", answer: { server: "https://opencode.ai/console" } },
-  ])
+  expect(oauthRequests).toEqual([{ methodID: "device", answer: { server: "https://opencode.ai/console" } }])
   const connectFrame = setup.captureCharFrame()
   expect(connectFrame).toContain("OpenCode Console account")
   expect(connectFrame).not.toContain("Enter Go API key")
@@ -2395,7 +2466,13 @@ test("free usage limit Subscribe handles mid-auth/mid-sync Escape, sync failure,
     created: 6,
     type: "session.step.started",
     durable: { aggregateID: session.id, seq: 6, version: 1 },
-    data: { sessionID: session.id, assistantMessageID: "msg_free_assistant_expired", agent: "build", model, started: 6 },
+    data: {
+      sessionID: session.id,
+      assistantMessageID: "msg_free_assistant_expired",
+      agent: "build",
+      model,
+      started: 6,
+    },
   })
   setup.events.emit({
     id: "evt_free_limit_expired_fail",

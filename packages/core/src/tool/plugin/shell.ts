@@ -5,7 +5,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Shell as ShellSchema } from "@opencode/schema/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Clock, Deferred, Effect, Fiber, Option, Schema, Stream, Struct } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Option, Schema, Stream, Struct } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { CodeModeTool } from "../../codemode/tool.js"
@@ -117,6 +117,7 @@ const StructuredOutput = Schema.Struct({
     description:
       "Why the command ended without an exit code, when the reason is known: the machine's worker restarted or lost the process, or the local process daemon stopped",
   }),
+  cancelled: Schema.optionalKey(Schema.Boolean).annotate({ description: "The command was cancelled" }),
   outputPath: Schema.optionalKey(Schema.String).annotate({
     description: "File with the full output, when output was truncated or the command is running in the background",
   }),
@@ -346,6 +347,7 @@ export const Plugin = {
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
     const jobs = yield* Job.Service
+    const scope = yield* Effect.scope
     const access = yield* FileAccess.Service
     const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
     const shell = yield* Shell.Service
@@ -419,12 +421,12 @@ export const Plugin = {
 
     // Stops the command of a call the user asked to stop, and fails the call with the output so far. The command
     // stays observable, output file included.
-    const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, jobID: string) {
+    const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, jobID?: string) {
       yield* shell.stop(info.id, "killed").pipe(Effect.ignore)
       // The stop escalates to SIGKILL on its own; the session does not wait for that to settle the call.
       const result = yield* shell.result(info, { wait: INTERRUPT_WAIT })
       // The stopped job settles from the same exit; this only releases it.
-      yield* jobs.cancel(jobID)
+      if (jobID !== undefined) yield* jobs.cancel(jobID)
       const stopped = ShellResult.interrupted(result)
       return yield* new ToolFailure({
         message: stopped.message,
@@ -620,86 +622,119 @@ export const Plugin = {
                       .assertOpen(context.sessionID)
                       .pipe(Effect.andThen(retirement.untracked(context.sessionID))),
                   )
-                  // A completed publication hands the command to its job even if a stop arrived during spawn.
-                  // Only the wait for a still-pending publication is interruptible.
-                  const publishing = yield* Effect.suspend(() => context.progress({ shellID: info.id })).pipe(
-                    Effect.interruptible,
-                    Effect.forkChild({ startImmediately: true }),
-                  )
-                  yield* (publishing.pollUnsafe() ?? restore(Fiber.join(publishing))).pipe(
-                    Effect.onError(() =>
-                      Fiber.interrupt(publishing).pipe(Effect.andThen(shell.remove(info.id)), Effect.ignore),
-                    ),
-                  )
+                  const handedOff = <A, E>(exit: Exit.Exit<A, E>) =>
+                    Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) && shell.handoffPrepared()
+                  const stop = shell.stop(info.id, "killed").pipe(Effect.ignore, Effect.asVoid)
+                  // Publication and Job operations may be blocked in uninterruptible code. Signal the process
+                  // before joining those fibers, without interrupting the daemon handoff on server shutdown.
+                  const owned = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                    Effect.gen(function* () {
+                      const fiber = yield* effect.pipe(
+                        Effect.interruptible,
+                        Effect.forkIn(scope, { startImmediately: true }),
+                      )
+                      const done = fiber.pollUnsafe()
+                      return yield* (
+                        done
+                          ? done.pipe(Effect.map(Option.some))
+                          : restore(
+                              Effect.raceFirst(
+                                Fiber.join(fiber).pipe(Effect.map(Option.some)),
+                                Deferred.await(stopped).pipe(Effect.as(Option.none<A>())),
+                              ),
+                            )
+                      ).pipe(
+                        Effect.onExit((exit) =>
+                          !handedOff(exit) && (Exit.isFailure(exit) || Option.isNone(exit.value)) ? stop : Effect.void,
+                        ),
+                        Effect.ensuring(Fiber.interrupt(fiber)),
+                      )
+                    })
+                  let jobAttempted = false
+                  let userStopped = false
+                  const interrupted = (jobID?: string) => {
+                    userStopped = true
+                    return cancelled(info, jobID)
+                  }
 
-                  if (context.automation) {
-                    const output = yield* restore(finished(shell, info)).pipe(
-                      Effect.onInterrupt(() => shell.stop(info.id, "killed").pipe(Effect.ignore)),
+                  return yield* Effect.gen(function* () {
+                    const published = yield* owned(Effect.suspend(() => context.progress({ shellID: info.id })))
+                    if (Option.isNone(published)) return yield* interrupted()
+
+                    if (context.automation) {
+                      const outcome = yield* owned(finished(shell, info))
+                      if (Option.isNone(outcome)) return yield* interrupted()
+                      if (outcome.value.timeout)
+                        return yield* new ToolFailure({
+                          message: resultMessages(outcome.value, finalTimeout).join("\n\n"),
+                        })
+                      return outcome.value
+                    }
+
+                    jobAttempted = true
+                    const started = yield* owned(
+                      startJob(jobs, shell, {
+                        sessionID: context.sessionID,
+                        info,
+                        timeout: () => finalTimeout,
+                      }),
                     )
-                    if (output.timeout)
-                      return yield* new ToolFailure({ message: resultMessages(output, finalTimeout).join("\n\n") })
-                    return output
-                  }
+                    if (Option.isNone(started)) return yield* interrupted(info.id)
+                    const { job, settled } = started.value
+                    if (yield* Deferred.isDone(stopped)) return yield* interrupted(job.id)
 
-                  const { job, settled } = yield* startJob(jobs, shell, {
-                    sessionID: context.sessionID,
-                    info,
-                    timeout: () => finalTimeout,
-                  })
-                  // Stopped while the command was starting: stop it now.
-                  if (yield* Deferred.isDone(stopped)) return yield* cancelled(info, job.id)
+                    if (background) {
+                      const admitted = yield* owned(jobs.background(job.id))
+                      if (Option.isNone(admitted)) return yield* interrupted(job.id)
+                      yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                      return backgroundResult(info, yield* Clock.currentTimeMillis)
+                    }
 
-                  if (background) {
-                    yield* jobs.background(job.id)
-                    yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-                    return backgroundResult(info, yield* Clock.currentTimeMillis)
-                  }
-
-                  const waiting = jobs.block({ id: job.id, sessionID: context.sessionID })
-                  const blocked =
-                    finalTimeout > 0
-                      ? waiting.pipe(
-                          Effect.timeoutOption(finalTimeout),
-                          Effect.flatMap((result) =>
-                            Option.isSome(result)
-                              ? Effect.succeed(result.value)
-                              : jobs
-                                  .background(job.id)
-                                  .pipe(
-                                    Effect.map((info) =>
-                                      info ? { type: "backgrounded" as const, info, timedOut: true } : undefined,
+                    const waiting = jobs.block({ id: job.id, sessionID: context.sessionID })
+                    const blocked =
+                      finalTimeout > 0
+                        ? waiting.pipe(
+                            Effect.timeoutOption(finalTimeout),
+                            Effect.flatMap((result) =>
+                              Option.isSome(result)
+                                ? Effect.succeed(result.value)
+                                : jobs
+                                    .background(job.id)
+                                    .pipe(
+                                      Effect.map((info) =>
+                                        info ? { type: "backgrounded" as const, info, timedOut: true } : undefined,
+                                      ),
                                     ),
-                                  ),
-                          ),
-                        )
-                      : waiting
-                  // A user's stop arrives through `cancel`. Any interrupt stops the command too, unless the server is
-                  // handing its daemon over: then the command and its job keep running, and the next server takes the
-                  // call over and moves the command to the background.
-                  const outcome = yield* restore(
-                    Effect.raceFirst(
-                      blocked.pipe(Effect.map((result) => ({ type: "settled" as const, result }))),
-                      Deferred.await(stopped).pipe(Effect.as({ type: "cancelled" as const })),
-                    ),
-                  ).pipe(
-                    Effect.onInterrupt(() =>
-                      shell.handoffPrepared() ? Effect.void : jobs.cancel(job.id).pipe(Effect.ignore),
-                    ),
-                  )
-                  if (outcome.type === "cancelled") return yield* cancelled(info, job.id)
-                  const result = outcome.result
-                  if (result?.type === "backgrounded") {
-                    yield* shell.timeout(info.id, 0)
-                    const elapsed = "timedOut" in result ? finalTimeout : undefined
-                    finalTimeout = 0
-                    yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-                    return backgroundResult(info, yield* Clock.currentTimeMillis, elapsed)
-                  }
-                  if (result?.info.status === "error")
-                    return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
-                  if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
+                            ),
+                          )
+                        : waiting
+                    const outcome = yield* owned(blocked)
+                    if (Option.isNone(outcome)) return yield* interrupted(job.id)
+                    const result = outcome.value
+                    if (result?.type === "backgrounded") {
+                      yield* shell.timeout(info.id, 0)
+                      const elapsed = "timedOut" in result ? finalTimeout : undefined
+                      finalTimeout = 0
+                      yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                      return backgroundResult(info, yield* Clock.currentTimeMillis, elapsed)
+                    }
+                    if (result?.info.status === "error")
+                      return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
+                    if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
 
-                  return yield* Deferred.await(settled)
+                    return yield* Deferred.await(settled)
+                  }).pipe(
+                    Effect.onExit((exit) => {
+                      if (Exit.isSuccess(exit) || handedOff(exit) || userStopped) return Effect.void
+                      // This invocation owns the shell until its final result or a successful background handoff.
+                      return shell
+                        .cancel(info.id)
+                        .pipe(
+                          Effect.ignore,
+                          Effect.ensuring(jobAttempted ? jobs.cancel(info.id).pipe(Effect.ignore) : Effect.void),
+                        )
+                    }),
+                  )
                 }).pipe(Effect.ensuring(listener ? Fiber.interrupt(listener) : Effect.void))
               }),
             ).pipe(
