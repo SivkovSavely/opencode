@@ -26,6 +26,20 @@ import { PersistedRevert } from "../src/session-revert.js"
 import { AbsolutePath, optional } from "../src/schema.js"
 
 describe("contract hygiene", () => {
+  test("shell output inputs preserve pagination and optional progressive waiting", () => {
+    const decode = Schema.decodeUnknownSync(Shell.OutputInput)
+    expect(decode({})).toEqual({})
+    expect(decode({ cursor: 1, limit: 2 })).toEqual({ cursor: 1, limit: 2 })
+    expect(decode({ cursor: 1, experimental: { waitForOutput: true } })).toEqual({
+      cursor: 1,
+      experimental: { waitForOutput: true },
+    })
+    expect(Schema.encodeSync(Shell.OutputInput)({ experimental: { waitForOutput: undefined } })).toEqual({
+      experimental: {},
+    })
+    expect(() => decode({ cursor: -1 })).toThrow()
+  })
+
   test("restricts agent colors to six-digit hex values", () => {
     const decode = Schema.decodeUnknownSync(ConfigAgent.Color)
     expect(decode("#ff6b6b")).toBe("#ff6b6b")

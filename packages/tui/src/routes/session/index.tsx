@@ -1505,7 +1505,9 @@ export function Session(props: {
       },
       run: () => {
         const lastAssistantMessage = messagesBeforeRevert().findLast(
-          (msg) => msg.type === "assistant" || (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
+          (msg) =>
+            msg.type === "assistant" ||
+            (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
         )
         if (!lastAssistantMessage) {
           toast.show({ message: "No assistant messages found", variant: "error" })
@@ -1849,9 +1851,7 @@ export function Session(props: {
                   onMouseOut={() => setLatestHovered(false)}
                   onMouseUp={toBottom}
                 >
-                  <text
-                    fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}
-                  >
+                  <text fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}>
                     Jump to latest ↓
                   </text>
                 </box>
@@ -1897,12 +1897,7 @@ export function Session(props: {
                     }}
                   </Show>
                 </Match>
-                <Match
-                  when={
-                    session() &&
-                    currentLocation.error?.location.directory === session()!.location.directory
-                  }
-                >
+                <Match when={session() && currentLocation.error?.location.directory === session()!.location.directory}>
                   <SessionLocationMissing
                     directory={session()!.location.directory}
                     projectID={session()!.projectID}
@@ -3248,9 +3243,7 @@ function BlockTool(props: BlockToolProps) {
               <Show
                 when={props.spinner}
                 fallback={
-                  <text
-                    fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}
-                  >
+                  <text fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}>
                     {title()}
                   </text>
                 }
@@ -3356,7 +3349,14 @@ function ShellDisplay(props: {
   let drainRequested = false
   let cursor = 0
   let wasRunning = false
+  let disposed = false
+  let request: AbortController | undefined
+  onCleanup(() => {
+    disposed = true
+    request?.abort()
+  })
   const loadBackgroundOutput = async (drain = false) => {
+    if (disposed) return
     if (props.status === "completed" && props.output !== undefined) return
     const id = props.shellID
     if (!id) return
@@ -3365,16 +3365,22 @@ function ShellDisplay(props: {
       return
     }
     loading = true
+    const controller = new AbortController()
+    request = controller
     do {
       const response = await client.api.shell
-        .output({
-          id,
-          cursor,
-          limit: SHELL_DISPLAY_LIMIT,
-          location: location ? { directory: location.directory } : undefined,
-        })
+        .output(
+          {
+            id,
+            cursor,
+            limit: SHELL_DISPLAY_LIMIT,
+            location: location ? { directory: location.directory } : undefined,
+            ...(cursor === 0 && isRunning() ? { "experimental.waitForOutput": true } : {}),
+          },
+          { signal: controller.signal },
+        )
         .catch(() => undefined)
-      if (!response) break
+      if (!response || disposed || controller.signal.aborted) break
       if (response.data.output)
         setBackgroundOutput((output) => {
           const next = stripAnsi(output + response.data.output)
@@ -3392,7 +3398,7 @@ function ShellDisplay(props: {
       }
     } while (true)
     loading = false
-    if (drainRequested) {
+    if (drainRequested && !disposed) {
       drainRequested = false
       void loadBackgroundOutput(true)
     }
@@ -3408,7 +3414,10 @@ function ShellDisplay(props: {
     if (props.background && !expanded()) return
     void loadBackgroundOutput()
     const interval = setInterval(() => void loadBackgroundOutput(), 1_000)
-    onCleanup(() => clearInterval(interval))
+    onCleanup(() => {
+      clearInterval(interval)
+      request?.abort()
+    })
   })
   const output = createMemo(() => {
     if (props.status === "streaming") return ""
@@ -3450,11 +3459,7 @@ function ShellDisplay(props: {
           <Show
             when={isRunning()}
             fallback={
-              <text
-                fg={theme.text.base}
-                wrapMode={expanded() ? "word" : "char"}
-                maxHeight={expanded() ? undefined : 2}
-              >
+              <text fg={theme.text.base} wrapMode={expanded() ? "word" : "char"} maxHeight={expanded() ? undefined : 2}>
                 {limitedInput()}
               </text>
             }
@@ -3555,7 +3560,9 @@ function Read(props: ToolProps) {
         Read {pathFormatter.format(stringValue(props.input.path))}
         <Show when={props.input.offset !== undefined || props.input.limit !== undefined}>
           :{finiteNumber(props.input.offset) || 1}-
-          {props.input.limit ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1 : ""}
+          {props.input.limit
+            ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1
+            : ""}
         </Show>
       </InlineTool>
       <For each={loaded()}>

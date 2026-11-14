@@ -6183,6 +6183,7 @@ export type ShellOutputInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
   readonly cursor?: number | undefined
   readonly limit?: number | undefined
+  readonly "experimental.waitForOutput"?: boolean | undefined
 }
 
 export type ShellOutputOutput = {

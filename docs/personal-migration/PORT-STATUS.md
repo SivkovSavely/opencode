@@ -1,3 +1,28 @@
+## Current F033 parent integration - 2026-11-14
+
+The bounded [ordinary Shell lifecycle baseline](shell-output-lifecycle.md) retains
+native capture/cancellation ownership and real GUI/TUI cold reads, with one
+initial association rather than per-chunk durable publication. Native Job start
+and foreground cleanup, late close/publication failures, no-deadline inherited
+pipes and retained cancellation have concrete regressions. The complete 43-row
+partition is 36 executed, two source/diagnostic and five preserved boundaries.
+
+Fresh qualified parent selections: Core 530 pass/11 PowerShell-availability
+skips, Server 19 pass, TUI 5 pass and GUI cursor 4 pass, zero failures: 558 passes,
+3,690 assertions across 21 files. Core official types and canonical root check
+pass: 35/35 tasks, 29 cached, main lint 2,211 warnings/zero errors, catalog191.
+Full Core remains 530 pass/11 skip/one known recovery-fixture failure; retained
+full TUI remains 46 pass/two reused-Response failures, with earlier startup
+attribution unresolved. These are not full-suite greens or neutrality claims.
+
+All three independent reviews are exhausted. Final review returned NEEDS CHANGES;
+its foreground Job-cleanup correction is tested and parent-inspected, NOT
+independently re-reviewed. Six historical AST errors, incomplete browser receipts
+and all earlier non-greens remain disclosed. No accepted F032-or-older entry or
+closed algorithm changed. The known F024 failedSettlement veto remains unfixed;
+this is not a whole-machine, production/platform, containment or exactly-once
+certificate. Local acceptance is limited to this documented native evidence.
+
 ## Current F032 parent integration - 2026-11-13
 
 The bounded [SQLite permit matrix](sqlite-permit-contention.md) characterizes the

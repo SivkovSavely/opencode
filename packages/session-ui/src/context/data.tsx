@@ -127,7 +127,7 @@ export const {
     /** Whether message meta names the agent; the app follows its Show agent setting. Defaults to true. */
     agents?: boolean
     shellRunning?: (id: string) => boolean
-    shellOutput?: (input: ShellOutputInput) => Promise<ShellOutputOutput>
+    shellOutput?: (input: ShellOutputInput, options?: { signal?: AbortSignal }) => Promise<ShellOutputOutput>
     turnDiff?: TurnDiffSource
     readMedia?: ReadMediaUrlFn
     peekMedia?: PeekMediaUrlFn

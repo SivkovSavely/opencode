@@ -23,7 +23,7 @@ export function createShellFollower(input: {
   id: string
   directory: string
   running: boolean
-  load: (input: ShellOutputInput) => Promise<ShellOutputOutput>
+  load: (input: ShellOutputInput, options?: { signal?: AbortSignal }) => Promise<ShellOutputOutput>
   onOutput: (output: string) => void
 }) {
   const cached = outputs.get(input.id)
@@ -32,6 +32,8 @@ export function createShellFollower(input: {
   const initial = createShellFollowerState({ cached, missing: missing.has(input.id), running: input.running })
   let state = initial.state
   let timer: ReturnType<typeof setTimeout> | undefined
+  let controller: AbortController | undefined
+  let cold = input.running && !cached?.cursor
 
   const dispatch = (event: ShellFollowerEvent) => {
     const next = transitionShellFollower(state, event)
@@ -51,6 +53,8 @@ export function createShellFollower(input: {
     if (effect.type === "cache-missing") return remember(missing, input.id, true, 512)
     clearTimeout(timer)
     timer = undefined
+    controller?.abort()
+    controller = undefined
 
     if (effect.type === "cancel") return
 
@@ -61,11 +65,19 @@ export function createShellFollower(input: {
     }
 
     const attempt = effect.attempt
+    controller = new AbortController()
+    const wait = cold
+    cold = false
     timer = setTimeout(() => dispatch({ type: "read.failed", attempt }), SHELL_READ_TIMEOUT_MS)
-    void input.load({ id: input.id, location: { directory: input.directory }, cursor: effect.cursor }).then(
-      (response) => dispatch({ type: "read.succeeded", attempt, page: response.data }),
-      (cause: unknown) => dispatch({ type: isShellNotFoundError(cause) ? "read.missing" : "read.failed", attempt }),
-    )
+    void input
+      .load(
+        { id: input.id, location: { directory: input.directory }, cursor: effect.cursor, "experimental.waitForOutput": wait ? true : undefined },
+        { signal: controller.signal },
+      )
+      .then(
+        (response) => dispatch({ type: "read.succeeded", attempt, page: response.data }),
+        (cause: unknown) => dispatch({ type: isShellNotFoundError(cause) ? "read.missing" : "read.failed", attempt }),
+      )
   }
 
   initial.effects.forEach(run)

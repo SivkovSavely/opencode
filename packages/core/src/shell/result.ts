@@ -10,7 +10,15 @@ export type Result = {
   capture: { output: string; truncated: boolean; killed?: string } | undefined
 }
 
-type Output = { output: string; truncated: boolean; exit?: number; signal?: string; timeout?: boolean; killed?: string }
+type Output = {
+  output: string
+  truncated: boolean
+  exit?: number
+  signal?: string
+  timeout?: boolean
+  cancelled?: boolean
+  killed?: string
+}
 
 /** What the model reads for a command that printed nothing; the output itself stays empty. A failed exit has its own notice. */
 export const noOutput = (exit?: number) => (exit === 0 ? "(no output, exit code 0)" : "(no output)")
@@ -31,6 +39,7 @@ export function output(result: Result): Output {
     ...(result.info.signal !== undefined ? { signal: result.info.signal } : {}),
     ...(result.info.status === "timeout" ? { timeout: true } : {}),
     ...(result.capture?.killed !== undefined ? { killed: result.capture.killed } : {}),
+    ...(result.info.status === "killed" ? { cancelled: true } : {}),
   }
 }
 
@@ -51,10 +60,11 @@ export function interrupted(result: Result) {
   return { output, notice, message: output ? `${output}\n\n${notice}` : notice }
 }
 
-export function notice(output: Pick<Output, "exit" | "signal" | "timeout" | "killed">, timeout?: number) {
+export function notice(output: Pick<Output, "exit" | "signal" | "timeout" | "killed" | "cancelled">, timeout?: number) {
   if (output.killed !== undefined) return output.killed
   if (output.timeout)
     return `Command timed out${timeout ? ` after ${timeout / 1_000} seconds` : ""}. If it needs longer and isn't waiting for input, rerun with a larger timeout.\nExit code: ${exitCode(output)}`
+  if (output.cancelled) return "Command cancelled"
   if (output.signal !== undefined || (output.exit !== undefined && output.exit !== 0))
     return `Exit code: ${exitCode(output)}`
 }
@@ -73,6 +83,7 @@ export function metadata(output: Output) {
     ...(output.signal !== undefined ? { signal: output.signal } : {}),
     ...(output.timeout !== undefined ? { timeout: output.timeout } : {}),
     ...(output.killed !== undefined ? { killed: true } : {}),
+    ...(output.cancelled !== undefined ? { cancelled: output.cancelled } : {}),
   }
 }
 

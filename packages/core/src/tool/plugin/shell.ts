@@ -478,7 +478,7 @@ export const Plugin = {
 
     // Stops the command of a call the user asked to stop, and fails the call with the output so far. The command
     // stays observable, output file included.
-    const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, jobID: string) {
+    const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, jobID?: string) {
       yield* shell.stop(info.id, "killed").pipe(Effect.ignore)
       // The stop escalates to SIGKILL on its own; the session does not wait for that to settle the call.
       const result = yield* shell.result(info, { wait: INTERRUPT_WAIT })

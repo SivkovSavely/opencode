@@ -178,7 +178,16 @@ describe("Shell on the process daemon", () => {
             output: "",
             cursor: 1,
           })
+          const waiting = yield* shell
+            .output(info.id, {
+              cursor: page.cursor,
+              limit: 1,
+              experimental: { waitForOutput: true },
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          expect(waiting.pollUnsafe()).toBeUndefined()
           yield* Effect.promise(() => appendFile(info.file, Buffer.from([0x98, 0x80, 0xe0, 0x80, 0xe2])))
+          expect(yield* Fiber.join(waiting)).toEqual({ output: "😀", cursor: 5, size: 8, truncated: false })
           const rest = yield* shell.output(info.id, { cursor: page.cursor })
           expect(rest).toEqual({ output: "😀��", cursor: 7, size: 8, truncated: false })
           env.daemon.exit(1, 0)
@@ -216,6 +225,7 @@ describe("Shell on the process daemon", () => {
             info: { status: "exited", exit: 1 },
             capture: {
               output: `kept\n\n[output file ${failed.file} stopped early: No space left on device]`,
+              truncated: true,
             },
           })
 
@@ -637,7 +647,7 @@ const real = binary !== undefined && existsSync(binary) ? it.live : it.live.skip
 
 describe("Shell on a real process daemon", () => {
   real(
-    "starts the daemon on the first command, never on boot or sweep, and runs it with the server's environment",
+    "starts the daemon only on first command, captures its environment and allows independent progressive reads",
     () =>
       Effect.gen(function* () {
         const data = (yield* tmpdirScoped()).path
@@ -671,6 +681,28 @@ describe("Shell on a real process daemon", () => {
             capture: {
               output: `unset|xterm-256color|${realpathSync(directory)}\ntail`,
             },
+          })
+
+          const running = yield* shell.create({
+            shell: info.shell,
+            command: windows ? "[Console]::Out.Write('ready'); Start-Sleep -Seconds 60" : "printf ready; exec sleep 60",
+          })
+          const page = yield* shell
+            .output(running.id, { experimental: { waitForOutput: true } })
+            .pipe(Effect.timeout("5 seconds"))
+          expect(page).toEqual({ output: "ready", cursor: 5, size: 5, truncated: false })
+          const next = shell.output(running.id, { cursor: page.cursor, experimental: { waitForOutput: true } })
+          const abandoned = yield* next.pipe(Effect.forkScoped({ startImmediately: true }))
+          expect(abandoned.pollUnsafe()).toBeUndefined()
+          yield* Fiber.interrupt(abandoned)
+          expect((yield* shell.get(running.id)).status).toBe("running")
+          expect(yield* pty.listPipes()).toContainEqual(expect.objectContaining({ pid: running.pid }))
+          const resumed = yield* next.pipe(Effect.forkScoped({ startImmediately: true }))
+          yield* shell.cancel(running.id)
+          expect(yield* Fiber.join(resumed)).toEqual({ output: "", cursor: 5, size: 5, truncated: false })
+          expect(yield* shell.result(running)).toMatchObject({
+            info: { status: "killed" },
+            capture: { output: "ready" },
           })
         }).pipe(
           Effect.scoped,

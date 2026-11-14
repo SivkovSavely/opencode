@@ -2593,7 +2593,12 @@ const EndpointShellOutput = (raw: RawClient["server.shell"]) => (input: ShellOut
   preserveEffect<ShellOutputOutput>()(
     raw["shell.output"]({
       params: { id: input["id"] },
-      query: { location: input["location"], cursor: input["cursor"], limit: input["limit"] },
+      query: {
+        location: input["location"],
+        cursor: input["cursor"],
+        limit: input["limit"],
+        "experimental.waitForOutput": input["experimental.waitForOutput"],
+      },
     }).pipe(Effect.mapError(mapClientError)),
   )
 

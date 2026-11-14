@@ -1,18 +1,23 @@
 import { describe, expect, setDefaultTimeout } from "bun:test"
 import fs from "fs/promises"
+import { watch } from "node:fs"
 import path from "path"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schedule, Stream, Tracer } from "effect"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
+import { Config } from "@opencode/core/config"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { RuntimeDrainingError, SessionRetirement } from "@opencode/core/session/retirement"
 import { ManagedProfile } from "@opencode/core/managed-profile"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Location } from "@opencode/core/location"
+import { Instance } from "@opencode/core/instance/service"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Plugin } from "@opencode/core/plugin"
+import { PersistentPty } from "@opencode/core/persistent-pty"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionShell } from "@opencode/core/session/shell"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
@@ -20,6 +25,7 @@ import { Shell } from "@opencode/core/shell"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { location } from "./fixture/location"
 import { offlineModels } from "./fixture/models"
+import { disabledPersistentPtyLayer } from "./fixture/persistent-pty"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
@@ -62,16 +68,28 @@ const executionLayer = Layer.effect(
   }),
 )
 
-const it = testEffect(
-  AppNodeBuilder.build(
-    LayerNode.group([Bus.node, Database.node, Session.node, SessionExecution.node, LocationServiceMap.node]),
-    [
-      Bus.node.replace(Bus.configured({ persist: true })),
-      SessionExecution.node.replace(executionLayer.pipe(Layer.provide(controlLayer))),
-      offlineModels,
-    ],
-  ).pipe(Layer.provideMerge(controlLayer)),
-)
+const shellTests = (replacements: LayerNode.Replacements) =>
+  testEffect(
+    AppNodeBuilder.build(
+      LayerNode.group([
+        Bus.node,
+        Database.node,
+        Session.node,
+        SessionExecution.node,
+        LocationServiceMap.node,
+        Instance.node,
+      ]),
+      [
+        Config.node.replace(Config.configured({ system: false, global: false, project: false, claude: false })),
+        Bus.node.replace(Bus.configured({ persist: true })),
+        SessionExecution.node.replace(executionLayer.pipe(Layer.provide(controlLayer))),
+        offlineModels,
+        ...replacements,
+      ],
+    ).pipe(Layer.provideMerge(controlLayer)),
+  )
+const it = shellTests([])
+const spawned = shellTests([PersistentPty.node.replace(disabledPersistentPtyLayer)])
 
 const setup = Effect.gen(function* () {
   const tmp = yield* tmpdirScoped()
@@ -132,6 +150,51 @@ const launch = Effect.fn(function* (fixture: Effect.Success<typeof setup>, name:
 })
 
 describe("Session.shell", () => {
+  // POSIX inherited descriptors are needed to keep the output pipe open after parent exit.
+  const inheritedTest = process.platform === "win32" ? spawned.live.skip : spawned.live
+  inheritedTest("SessionShell.start bounds inherited output after its direct parent exits", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const child = [
+        'const fs = require("node:fs")',
+        'const finish = () => { if (fs.existsSync("session-release")) { watcher.close(); fs.writeFileSync("session-child-finished", "") } }',
+        'const watcher = fs.watch(".", finish); process.stdout.write("session-partial"); finish()',
+      ].join("; ")
+      const code = `require("node:child_process").spawn(process.execPath, ["--no-env-file", "-e", ${JSON.stringify(child)}], { stdio: ["ignore", 1, 2] }).unref()`
+      const started = yield* SessionShell.start({
+        session: fixture.created,
+        command: `exec ${JSON.stringify(process.execPath)} --no-env-file -e ${JSON.stringify(code)}`,
+      })
+      yield* Effect.gen(function* () {
+        const result = yield* started.result.pipe(Effect.timeout("2500 millis"))
+        expect(result.info).toMatchObject({ status: "exited", exit: 0 })
+        expect(result.capture).toMatchObject({
+          output: "session-partial\n\n[output capture stopped before EOF]",
+          truncated: true,
+        })
+        expect(yield* Effect.promise(() => fs.readFile(started.info.file, "utf8"))).toBe("session-partial")
+        yield* fixture.shell.cancel(started.info.id)
+      }).pipe(
+        Effect.ensuring(
+          Effect.promise(async () => {
+            const finished = Promise.withResolvers<void>()
+            const watcher = watch(fixture.tmp.path, (_event, name) => {
+              if (name === "session-child-finished") finished.resolve()
+            })
+            const timer = setTimeout(() => finished.reject(new Error("Session child completion not observed")), 5000)
+            try {
+              await fs.writeFile(path.join(fixture.tmp.path, "session-release"), "")
+              if (!(await Bun.file(path.join(fixture.tmp.path, "session-child-finished")).exists()))
+                await finished.promise
+            } finally {
+              clearTimeout(timer)
+              watcher.close()
+            }
+          }),
+        ),
+      )
+    }),
+  )
   it.live("managed Session shells refuse host fallback without recording a synthetic failure", () =>
     Effect.gen(function* () {
       const fixture = yield* setup
@@ -370,7 +433,7 @@ describe("Session.shell", () => {
       status: "killed",
       state: "cancelled",
       text: "Cancelled",
-      output: "Shell command output is no longer available.",
+      output: "killed started",
     },
     {
       status: "timeout",
@@ -384,7 +447,7 @@ describe("Session.shell", () => {
         const fixture = yield* setup
         const command = yield* launch(fixture, outcome.status)
         yield* outcome.status === "killed"
-          ? fixture.shell.remove(command.shellID)
+          ? fixture.shell.cancel(command.shellID)
           : fixture.shell.timeout(command.shellID, 1)
         yield* Fiber.join(command.caller).pipe(Effect.timeout("5 seconds"))
         expect(yield* fixture.session.messages({ sessionID: fixture.created.id })).toMatchObject([

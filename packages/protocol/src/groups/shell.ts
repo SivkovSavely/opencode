@@ -1,6 +1,6 @@
 import { Shell } from "@opencode/schema/shell"
 import { Location } from "@opencode/schema/location"
-import { Schema } from "effect"
+import { Schema, SchemaGetter } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
 import { ServiceUnavailableError, ShellNotFoundError } from "../errors.js"
 import { LocationQuery, locationQueryOpenApi } from "./location.js"
@@ -56,7 +56,22 @@ export const ShellGroup = HttpApiGroup.make("server.shell")
   .add(
     HttpApiEndpoint.get("shell.output", "/api/shell/:id/output", {
       params: { id: Shell.ID },
-      query: Schema.Struct({ ...LocationQuery.fields, ...Shell.OutputInput.fields }),
+      query: Schema.Struct({
+        ...LocationQuery.fields,
+        cursor: Shell.OutputInput.fields.cursor,
+        limit: Shell.OutputInput.fields.limit,
+        "experimental.waitForOutput": Schema.optional(
+          Schema.Literals(["true", "false"]).pipe(
+            Schema.decodeTo(Schema.Boolean, {
+              decode: SchemaGetter.transform((value) => value === "true"),
+              encode: SchemaGetter.transform((value): "true" | "false" => (value ? "true" : "false")),
+            }),
+          ),
+        ).annotate({
+          description:
+            "Experimental: may change without compatibility guarantees. Wait for readable bytes or terminal settlement.",
+        }),
+      }),
       success: Location.response(Shell.Output),
       error: ShellNotFoundError,
     })
@@ -65,7 +80,8 @@ export const ShellGroup = HttpApiGroup.make("server.shell")
         OpenApi.annotations({
           identifier: "shell.output",
           summary: "Read shell output",
-          description: "Page through captured combined output by absolute byte cursor.",
+          description:
+            "Page through captured combined output by absolute byte cursor. Experimental: waitForOutput may change without compatibility guarantees; when opted in, wait for readable bytes or terminal settlement.",
         }),
       ),
   )

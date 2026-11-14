@@ -272,6 +272,7 @@ const fakeDaemonLayer = AppNodeBuilder.build(nodes, [
 const fakeDaemonIt = testEffect(fakeDaemonLayer.pipe(Layer.provide(noFlagOverrides)))
 const permissionIt = testEffect(
   AppNodeBuilder.build(LayerNode.group([nodes, PermissionSaved.node]), [
+    Config.node.replace(Config.configured({ system: false, global: false, project: true, claude: false })),
     SessionExecution.node.replace(executionNode),
     Global.node.replace(tempGlobalLayer),
     PluginSupervisor.node.replace(shellPluginSupervisor),
@@ -2163,7 +2164,7 @@ describe("ShellTool", () => {
             ),
           ),
         ).pipe(
-          Effect.andThen((settled) =>
+          Effect.tap((settled) =>
             Effect.sync(() => {
               expect(settled.metadata).toMatchObject({
                 exit: 3,
@@ -2183,6 +2184,15 @@ describe("ShellTool", () => {
                 ),
                 { type: "text", text: "Exit code: 3" },
               ])
+            }),
+          ),
+          Effect.tap((settled) =>
+            Effect.gen(function* () {
+              const saved = settled.output.fullOutputPath
+              if (!saved) return yield* Effect.die(new Error("Expected saved output reference"))
+              expect(yield* Effect.promise(() => fs.readFile(saved, "utf8"))).toBe(
+                `output-start${"x".repeat(ToolOutput.MAX_BYTES + 1024)}output-end`,
+              )
             }),
           ),
         )
@@ -2587,6 +2597,11 @@ describe("ShellTool", () => {
         // Windows shells emit CRLF; the assertion targets line limits, not line endings.
         expect(content.text.replaceAll("\r\n", "\n")).toMatch(
           /^one\n\n\[line 2 of 3 cut \(\d+ bytes\); full output saved to [^\]]+\]\n\nthree$/,
+        )
+        const saved = settled.output.fullOutputPath
+        if (!saved) return yield* Effect.die(new Error("Expected saved output reference"))
+        expect(yield* Effect.promise(() => fs.readFile(saved))).toEqual(
+          Buffer.from(isWindows ? "one\r\ntwo\r\nthree" : "one\ntwo\nthree"),
         )
       })
     }),
@@ -3016,6 +3031,371 @@ describe("ShellTool", () => {
   )
 
   const signalTest = isWindows ? it.live.skip : it.live
+  signalTest("F033 interruption kills before SQLite-blocked foreground Job cleanup", () =>
+    Effect.gen(function* () {
+      const blocked = yield* Deferred.make<string>()
+      const release = yield* Deferred.make<void>()
+      const locked = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      const observed = makeGlobalNode({
+        service: Job.Service,
+        deps: [Database.node],
+        layer: Layer.effect(
+          Job.Service,
+          Effect.gen(function* () {
+            const jobs = yield* Job.make
+            return Job.Service.of({
+              ...jobs,
+              block: (input) =>
+                Effect.scoped(
+                  Effect.gen(function* () {
+                    const waiting = yield* jobs.block(input).pipe(Effect.forkScoped({ startImmediately: true }))
+                    yield* Deferred.succeed(blocked, input.id)
+                    return yield* Fiber.join(waiting)
+                  }),
+                ),
+            })
+          }),
+        ),
+      })
+      yield* Effect.gen(function* () {
+        reset()
+        const tmp = yield* tmpdirScoped()
+        const signals = yield* watchCommand(tmp.path)
+        const database = yield* Database.Service
+        const scope = yield* Scope.Scope
+        yield* withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const shell = yield* Shell.Service
+            const jobs = yield* Job.Service
+            const execution = yield* executeTool(registry, {
+              ...call({ command: lifecycleCommand, timeout: 0 }),
+              progress: () => Deferred.await(signals.ready),
+            }).pipe(Effect.forkScoped({ startImmediately: true }))
+            const id = ID.make(yield* Deferred.await(blocked))
+            yield* database.db
+              .transaction(() => Deferred.succeed(locked, undefined).pipe(Effect.andThen(Deferred.await(release))))
+              .pipe(Effect.orDie, Effect.forkIn(scope, { startImmediately: true }))
+            yield* Deferred.await(locked)
+            const background = yield* jobs
+              .backgroundAll({ sessionID })
+              .pipe(Effect.forkScoped({ startImmediately: true }))
+            const contender = yield* jobs
+              .cancel("missing-registry-probe")
+              .pipe(Effect.forkScoped({ startImmediately: true }))
+            yield* Effect.yieldNow
+            expect(background.pollUnsafe()).toBeUndefined()
+            expect(contender.pollUnsafe()).toBeUndefined()
+            const interruption = yield* Fiber.interrupt(execution).pipe(Effect.forkScoped({ startImmediately: true }))
+            yield* Deferred.await(signals.terminated).pipe(Effect.timeout("5 seconds"))
+            expect(Deferred.isDoneUnsafe(release)).toBe(false)
+            expect((yield* shell.wait(id)).status).toBe("killed")
+            yield* Deferred.succeed(release, undefined)
+            yield* Fiber.join(background)
+            yield* Fiber.join(contender)
+            yield* Fiber.join(interruption)
+            expect(Exit.isFailure(yield* Fiber.await(execution))).toBe(true)
+            expect((yield* jobs.get(id))?.status).not.toBe("running")
+            expect((yield* shell.output(id)).output).toBe("ready\nfinal\n")
+            const sessions = yield* Session.Service
+            expect(yield* sessions.messages({ sessionID })).toEqual([])
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined))),
+        )
+      }).pipe(
+        Effect.provide(
+          AppNodeBuilder.build(nodes, [
+            Config.node.replace(Config.configured({ system: false, global: false, project: false, claude: false })),
+            ...replacements.slice(1),
+            PluginSupervisor.node.replace(shellPluginSupervisor),
+            Job.node.replace(observed),
+          ]),
+        ),
+      )
+    }),
+  )
+  signalTest("F033 interruption kills through an actual SQLite-blocked native Job start", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<string>()
+      const release = yield* Deferred.make<void>()
+      const locked = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      const observed = makeGlobalNode({
+        service: Job.Service,
+        deps: [Database.node],
+        layer: Layer.effect(
+          Job.Service,
+          Effect.gen(function* () {
+            const jobs = yield* Job.make
+            return Job.Service.of({
+              ...jobs,
+              start: (input) => Deferred.succeed(started, input.id).pipe(Effect.andThen(jobs.start(input))),
+            })
+          }),
+        ),
+      })
+      yield* Effect.gen(function* () {
+        reset()
+        const tmp = yield* tmpdirScoped()
+        const signals = yield* watchCommand(tmp.path)
+        const database = yield* Database.Service
+        const scope = yield* Scope.Scope
+        yield* withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const shell = yield* Shell.Service
+            const admitted = yield* Deferred.make<ID>()
+            const execution = yield* executeTool(registry, {
+              ...call({ command: lifecycleCommand, timeout: 0 }),
+              progress: (update) =>
+                Effect.gen(function* () {
+                  if (typeof update.shellID !== "string") return yield* Effect.die(new Error("Expected shell ID"))
+                  yield* Deferred.succeed(admitted, ID.make(update.shellID))
+                  yield* Deferred.await(signals.ready)
+                  yield* database.db
+                    .transaction(() =>
+                      Deferred.succeed(locked, undefined).pipe(Effect.andThen(Deferred.await(release))),
+                    )
+                    .pipe(Effect.orDie, Effect.forkIn(scope, { startImmediately: true }))
+                  yield* Deferred.await(locked)
+                }),
+            }).pipe(Effect.forkScoped({ startImmediately: true }))
+            const id = yield* Deferred.await(admitted)
+            expect(yield* Deferred.await(started)).toBe(id)
+            const interruption = yield* Fiber.interrupt(execution).pipe(Effect.forkScoped({ startImmediately: true }))
+            yield* Deferred.await(signals.terminated).pipe(Effect.timeout("5 seconds"))
+            expect(Deferred.isDoneUnsafe(release)).toBe(false)
+            expect((yield* shell.wait(id)).status).toBe("killed")
+            yield* Fiber.join(interruption)
+            expect(Exit.isFailure(yield* Fiber.await(execution))).toBe(true)
+            yield* Deferred.succeed(release, undefined)
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined))),
+        )
+      }).pipe(
+        Effect.provide(
+          AppNodeBuilder.build(nodes, [
+            ...replacements,
+            PluginSupervisor.node.replace(shellPluginSupervisor),
+            Job.node.replace(observed),
+          ]),
+        ),
+      )
+    }),
+  )
+
+  signalTest("F033 initial callback failure escalates a real TERM-ignoring child", () =>
+    Effect.gen(function* () {
+      reset()
+      const tmp = yield* tmpdirScoped()
+      const signals = yield* watchCommand(tmp.path)
+      yield* withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const shell = yield* Shell.Service
+          const admitted = yield* Deferred.make<ID>()
+          const failure = new Error("initial publication failed while TERM ignored")
+          const command = `exec ${JSON.stringify(process.execPath)} --no-env-file -e ${JSON.stringify(
+            [
+              'const fs = require("node:fs")',
+              'process.on("SIGTERM", () => { process.stdout.write("term-ignored"); fs.writeFileSync("terminated", "") })',
+              'process.stdout.write("ready"); fs.writeFileSync("ready", ""); setInterval(() => {}, 60000)',
+            ].join("; "),
+          )}`
+          const execution = yield* executeTool(registry, {
+            ...call({ command, timeout: 0 }),
+            progress: (update) =>
+              Effect.gen(function* () {
+                if (typeof update.shellID !== "string") return yield* Effect.die(new Error("Expected shell ID"))
+                yield* Deferred.succeed(admitted, ID.make(update.shellID))
+                yield* Deferred.await(signals.ready)
+                return yield* Effect.die(failure)
+              }),
+          }).pipe(Effect.forkScoped({ startImmediately: true }))
+          const id = yield* Deferred.await(admitted)
+          yield* Deferred.await(signals.terminated)
+          const exit = yield* Fiber.await(execution)
+          expect(Exit.isFailure(exit)).toBe(true)
+          if (Exit.isFailure(exit))
+            expect(exit.cause.reasons.some((reason) => Cause.isDieReason(reason) && reason.defect === failure)).toBe(
+              true,
+            )
+          expect((yield* shell.wait(id)).status).toBe("killed")
+          expect((yield* shell.output(id)).output).toBe("readyterm-ignored")
+          yield* shell.cancel(id)
+        }),
+      )
+    }),
+  )
+
+  signalTest("F033 retained native cancellation has an explicit tool notice and readable file", () =>
+    Effect.gen(function* () {
+      reset()
+      const tmp = yield* tmpdirScoped()
+      const signals = yield* watchCommand(tmp.path)
+      yield* withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const shell = yield* Shell.Service
+          const admitted = yield* Deferred.make<ID>()
+          const execution = yield* executeTool(registry, {
+            ...call({ command: lifecycleCommand, timeout: 0 }),
+            progress: (update) =>
+              typeof update.shellID === "string"
+                ? Deferred.succeed(admitted, ID.make(update.shellID)).pipe(Effect.asVoid)
+                : Effect.die(new Error("Expected shell ID")),
+          }).pipe(Effect.forkScoped({ startImmediately: true }))
+          const id = yield* Deferred.await(admitted)
+          yield* Deferred.await(signals.ready)
+          yield* shell.cancel(id)
+          const result = yield* Fiber.join(execution)
+          expect(result.content).toEqual([
+            { type: "text", text: "ready\nfinal\n" },
+            { type: "text", text: "Command cancelled" },
+          ])
+          expect(result.metadata).toMatchObject({ cancelled: true })
+          const info = yield* shell.get(id)
+          expect(info.status).toBe("killed")
+          expect((yield* shell.output(id)).output).toBe("ready\nfinal\n")
+          expect(yield* Effect.promise(() => fs.readFile(info.file, "utf8"))).toBe("ready\nfinal\n")
+          yield* shell.remove(id)
+          expect(yield* Effect.promise(() => Bun.file(info.file).exists())).toBe(false)
+        }),
+      )
+    }),
+  )
+
+  signalTest("F033 failed native Job background admission retains invocation ownership", () =>
+    Effect.gen(function* () {
+      reset()
+      const tmp = yield* tmpdirScoped()
+      const signals = yield* watchCommand(tmp.path)
+      const database = yield* Database.Service
+      yield* withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const shell = yield* Shell.Service
+          const admitted = yield* Deferred.make<ID>()
+          const execution = yield* executeTool(registry, {
+            ...call({ command: lifecycleCommand, timeout: 0, background: true }),
+            progress: (update) =>
+              Effect.gen(function* () {
+                if (typeof update.shellID !== "string") return yield* Effect.die(new Error("Expected shell ID"))
+                yield* Deferred.succeed(admitted, ID.make(update.shellID))
+                yield* Deferred.await(signals.ready)
+                yield* database.db.run("PRAGMA query_only = ON").pipe(Effect.orDie)
+              }),
+          }).pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }))
+          const id = yield* Deferred.await(admitted)
+          yield* Effect.gen(function* () {
+            const exit = yield* Fiber.join(execution)
+            expect(Exit.isFailure(exit)).toBe(true)
+            if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("readonly")
+            yield* Deferred.await(signals.terminated).pipe(Effect.timeout("5 seconds"))
+            expect((yield* shell.wait(id)).status).toBe("killed")
+            expect((yield* shell.output(id)).output).toBe("ready\nfinal\n")
+            const jobs = yield* Job.Service
+            expect((yield* jobs.get(id))?.status).toBe("cancelled")
+          }).pipe(Effect.ensuring(database.db.run("PRAGMA query_only = OFF").pipe(Effect.orDie)))
+        }),
+      )
+    }),
+  )
+
+  it.live("F033 burst cursors advance independently of blocked progress and concurrent commands", () =>
+    Effect.gen(function* () {
+      reset()
+      const tmp = yield* tmpdirScoped()
+      yield* withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const shell = yield* Shell.Service
+          const admitted = yield* Deferred.make<ID>()
+          const release = yield* Deferred.make<void>()
+          const updates: Metadata[] = []
+          const code = (prefix: string) =>
+            [
+              'const fs = require("node:fs")',
+              "let next = 1",
+              `process.stdout.write(${JSON.stringify(prefix + "0|")})`,
+              `const emit = () => { while (fs.existsSync("burst" + next)) { process.stdout.write(${JSON.stringify(prefix)} + next + "|" + ${JSON.stringify(prefix.toLowerCase())}.repeat(512) + "\\n"); next++; } if (next > 48) watcher.close(); }`,
+              'const watcher = fs.watch(".", emit); emit()',
+            ].join("; ")
+          const command = (prefix: string) =>
+            isWindows
+              ? `& '${process.execPath.replaceAll("'", "''")}' --no-env-file -e 'eval(Buffer.from("${Buffer.from(code(prefix)).toString("base64")}","base64").toString())'`
+              : `exec ${JSON.stringify(process.execPath)} --no-env-file -e ${JSON.stringify(code(prefix))}`
+          const execution = yield* executeTool(registry, {
+            ...call({
+              command: command("A"),
+              timeout: 5000,
+            }),
+            progress: (update) =>
+              Effect.gen(function* () {
+                updates.push(update)
+                if (typeof update.shellID !== "string") return yield* Effect.die(new Error("Expected shell ID"))
+                yield* Deferred.succeed(admitted, ID.make(update.shellID))
+                yield* Deferred.await(release)
+              }),
+          }).pipe(Effect.forkScoped({ startImmediately: true }))
+          const id = yield* Deferred.await(admitted)
+          yield* Effect.gen(function* () {
+            const first = yield* shell.output(id, { experimental: { waitForOutput: true } })
+            expect(first).toMatchObject({ output: "A0|", cursor: 3, size: 3 })
+            const secondID = yield* Deferred.make<ID>()
+            const secondUpdates: Metadata[] = []
+            const concurrent = yield* executeTool(registry, {
+              ...call(
+                {
+                  command: command("B"),
+                  timeout: 5000,
+                },
+                "call-concurrent-burst",
+              ),
+              progress: (update) =>
+                Effect.gen(function* () {
+                  secondUpdates.push(update)
+                  if (typeof update.shellID !== "string")
+                    return yield* Effect.die(new Error("Expected second shell ID"))
+                  yield* Deferred.succeed(secondID, ID.make(update.shellID))
+                }),
+            }).pipe(Effect.forkScoped({ startImmediately: true }))
+            const second = yield* Deferred.await(secondID)
+            expect((yield* shell.output(second, { experimental: { waitForOutput: true } })).output).toBe("B0|")
+            let cursor = first.cursor
+            let collected = first.output
+            let secondCursor = 3
+            let secondCollected = "B0|"
+            for (let next = 1; next <= 48; next++) {
+              yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, `burst${next}`), ""))
+              const [page, other] = yield* Effect.all(
+                [
+                  shell.output(id, { cursor, experimental: { waitForOutput: true } }),
+                  shell.output(second, { cursor: secondCursor, experimental: { waitForOutput: true } }),
+                ],
+                { concurrency: "unbounded" },
+              )
+              expect(page.output).toBe(`A${next}|${"a".repeat(512)}\n`)
+              expect(other.output).toBe(`B${next}|${"b".repeat(512)}\n`)
+              expect(page.cursor).toBe(cursor + Buffer.byteLength(page.output))
+              expect(other.cursor).toBe(secondCursor + Buffer.byteLength(other.output))
+              cursor = page.cursor
+              collected += page.output
+              secondCursor = other.cursor
+              secondCollected += other.output
+            }
+            expect((yield* Fiber.join(concurrent)).content).toEqual([{ type: "text", text: secondCollected }])
+            expect(secondUpdates).toEqual([{ shellID: second }])
+            const secondInfo = yield* shell.get(second)
+            expect(yield* Effect.promise(() => fs.readFile(secondInfo.file, "utf8"))).toBe(secondCollected)
+            expect((yield* shell.wait(id)).status).toBe("exited")
+            expect(updates).toEqual([{ shellID: id }])
+            yield* Deferred.succeed(release, undefined)
+            const settled = yield* Fiber.join(execution)
+            expect(settled.content).toEqual([{ type: "text", text: collected }])
+            const info = yield* shell.get(id)
+            expect(yield* Effect.promise(() => fs.readFile(info.file, "utf8"))).toBe(collected)
+            yield* shell.cancel(id)
+            expect(updates).toEqual([{ shellID: id }])
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        }),
+      )
+    }),
+  )
+
   for (const background of [false, true]) {
     for (const mode of ["defect", "throw", "interruption"] as const) {
       signalTest(`cleans up ${background ? "background" : "foreground"} shell after initial progress ${mode}`, () =>
@@ -3074,6 +3454,48 @@ describe("ShellTool", () => {
       )
     }
   }
+
+  signalTest("interrupts independently of uninterruptible initial progress and retains partial output", () =>
+    Effect.gen(function* () {
+      reset()
+      const tmp = yield* tmpdirScoped()
+      const signals = yield* watchCommand(tmp.path)
+      yield* withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const shell = yield* Shell.Service
+          const admitted = yield* Deferred.make<ID>()
+          const publishing = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const execution = yield* executeTool(registry, {
+            ...call({ command: lifecycleCommand, timeout: 0 }),
+            progress: (update) =>
+              Effect.gen(function* () {
+                if (typeof update.shellID !== "string") return yield* Effect.die(new Error("Expected shell ID"))
+                yield* Deferred.succeed(admitted, ID.make(update.shellID))
+                yield* Deferred.await(signals.ready)
+                yield* Deferred.succeed(publishing, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.uninterruptible,
+                )
+              }),
+          }).pipe(Effect.forkScoped({ startImmediately: true }))
+          const id = yield* Deferred.await(admitted)
+          yield* Effect.gen(function* () {
+            yield* Deferred.await(publishing)
+            const interrupted = yield* Fiber.interrupt(execution).pipe(Effect.forkScoped({ startImmediately: true }))
+            yield* Deferred.await(signals.terminated).pipe(Effect.timeout("5 seconds"))
+            expect((yield* shell.wait(id)).status).toBe("killed")
+            expect((yield* shell.output(id)).output).toBe("ready\nfinal\n")
+            yield* Deferred.succeed(release, undefined)
+            yield* Fiber.join(interrupted)
+            expect(Exit.isFailure(yield* Fiber.await(execution))).toBe(true)
+          }).pipe(
+            Effect.ensuring(Deferred.succeed(release, undefined).pipe(Effect.andThen(shell.remove(id)), Effect.ignore)),
+          )
+        }),
+      )
+    }),
+  )
 
   signalTest("times out independently of blocked initial progress and retains TERM-handler output", () =>
     Effect.gen(function* () {
