@@ -11,7 +11,7 @@ import { SessionID } from "./session-id.js"
 import { SessionMetadata } from "./session-metadata.js"
 import { Location } from "./location.js"
 import { SessionMessage } from "./session-message.js"
-import { Revert } from "./session-revert.js"
+import { Revert, RevertV1 } from "./session-revert.js"
 import { Shell as ShellSchema } from "./shell.js"
 import { SessionError } from "./session-error.js"
 import { Instruction } from "./instruction.js"
@@ -25,6 +25,7 @@ import { SessionInbox } from "./session-inbox.js"
 import { Project } from "./project.js"
 import { SessionFork } from "./session-fork.js"
 import { Permission } from "./permission.js"
+import { FileDiff } from "./file-diff.js"
 
 const Base = {
   sessionID: SessionID,
@@ -170,6 +171,58 @@ export const MessageContentUpdated = Event.durable({
   },
 })
 export type MessageContentUpdated = typeof MessageContentUpdated.Type
+
+/** Experimental: may change without compatibility guarantees. Historical admission is not provider dispatch. */
+export const HistoricalMessageImported = Event.durable({
+  type: "session.experimental.history.message.imported",
+  ...options,
+  schema: {
+    ...Base,
+    message: SessionMessage.InfoEncoded.annotate({
+      description:
+        "Experimental: may change without compatibility guarantees. A settled historical message, not executable work.",
+    }),
+  },
+})
+export type HistoricalMessageImported = typeof HistoricalMessageImported.Type
+
+/** Experimental: may change without compatibility guarantees. Application time is not historical mutation time. */
+export const HistoricalStateApplied = Event.durable({
+  type: "session.experimental.history.state.applied",
+  ...options,
+  schema: {
+    ...Base,
+    deleted: Schema.Boolean,
+    keep: SessionMessage.ID.pipe(optional),
+    revert: Schema.NullOr(RevertV1).pipe(optional),
+    state: Schema.Struct({
+      placement: Schema.Struct({
+        projectID: Project.ID,
+        location: Location.Ref,
+        parentID: Schema.NullOr(SessionID),
+        subpath: RelativePath.pipe(optional),
+      }).pipe(optional),
+      title: Schema.String,
+      slug: Schema.String,
+      version: Schema.String,
+      bookmarked: Schema.Boolean,
+      agent: Agent.ID.pipe(optional),
+      model: Model.Ref.pipe(optional),
+      metadata: SessionMetadata.pipe(optional),
+      messageMetadata: Schema.Record(SessionMessage.ID, Schema.Record(Schema.String, Schema.Unknown)).pipe(optional),
+      cost: Money.USD.pipe(optional),
+      tokens: TokenUsage.Info.pipe(optional),
+      shareURL: Schema.String.pipe(optional),
+      summary: Schema.Struct({ additions: Schema.Finite, deletions: Schema.Finite, files: Schema.Finite }).pipe(
+        optional,
+      ),
+      summaryDiffs: Schema.Array(FileDiff.LegacyInfo).pipe(optional),
+      revert: RevertV1.pipe(optional),
+      time: Schema.Struct({ created: Schema.Finite, updated: Schema.Finite, archived: Schema.Finite.pipe(optional) }),
+    }).pipe(optional),
+  },
+})
+export type HistoricalStateApplied = typeof HistoricalStateApplied.Type
 
 export const UsageRecorded = Event.durable({
   type: "session.usage.recorded",
@@ -688,6 +741,8 @@ export const Definitions = Event.inventory(
   Viewed,
   Archived,
   Unarchived,
+  HistoricalMessageImported,
+  HistoricalStateApplied,
   UsageUpdated,
   Deleted,
   Forked,

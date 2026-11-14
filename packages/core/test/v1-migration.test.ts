@@ -32,10 +32,14 @@ const makeDb = EffectDrizzleSqlite.makeWithDefaults()
 const run = <A, E>(effect: Effect.Effect<A, E, SqlClient | Scope.Scope | Global.Service>) =>
   Effect.runPromise(
     Effect.scoped(
-      effect.pipe(
-        Effect.provideService(Global.Service, Global.make({ data: path.join(process.cwd(), ".test-data") })),
-        Effect.provide(SqliteClient.layer({ filename: ":memory:", disableWAL: true })),
-      ),
+      Effect.gen(function* () {
+        const directory = yield* Effect.promise(() => tmpdir())
+        yield* Effect.addFinalizer(() => Effect.promise(() => directory[Symbol.asyncDispose]()))
+        return yield* effect.pipe(
+          Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+          Effect.provide(SqliteClient.layer({ filename: ":memory:", disableWAL: true })),
+        )
+      }),
     ),
   )
 

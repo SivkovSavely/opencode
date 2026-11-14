@@ -2686,6 +2686,36 @@
         ],
         "additionalProperties": false
       },
+      "FileDiff.LegacyInfo": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "patch": {
+            "type": "string"
+          },
+          "additions": {
+            "type": "number"
+          },
+          "deletions": {
+            "type": "number"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "added",
+              "deleted",
+              "modified"
+            ]
+          }
+        },
+        "required": [
+          "additions",
+          "deletions"
+        ],
+        "additionalProperties": false
+      },
       "FileNotFoundErrorEncoded": {
         "type": "object",
         "properties": {
@@ -10043,6 +10073,12 @@
             "$ref": "#/components/schemas/session.unarchived"
           },
           {
+            "$ref": "#/components/schemas/session.experimental.history.message.imported"
+          },
+          {
+            "$ref": "#/components/schemas/session.experimental.history.state.applied"
+          },
+          {
             "$ref": "#/components/schemas/session.deleted"
           },
           {
@@ -11359,6 +11395,44 @@
           }
         ]
       },
+      "Session.Message.Info.Encoded": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Session.Message.AgentSelected"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.ModelSelected"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.LocationSwitched_1"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.User"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.Synthetic"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.System"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.Skill"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.Shell_1"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.Assistant"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.Compaction"
+          },
+          {
+            "$ref": "#/components/schemas/Session.Message.Idle"
+          }
+        ],
+        "description": "Experimental: may change without compatibility guarantees. A settled historical message, not executable work."
+      },
       "Session.Message.LocationSwitched": {
         "type": "object",
         "properties": {
@@ -11419,6 +11493,69 @@
                 "type": "null"
               }
             ]
+          }
+        },
+        "required": [
+          "id",
+          "time",
+          "type",
+          "location"
+        ],
+        "additionalProperties": false
+      },
+      "Session.Message.LocationSwitched_1": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "time": {
+            "type": "object",
+            "properties": {
+              "created": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "created"
+            ],
+            "additionalProperties": false
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "location-switched"
+            ]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "subpath": {
+            "$ref": "#/components/schemas/RelativePath"
+          },
+          "previous": {
+            "type": "object",
+            "properties": {
+              "location": {
+                "$ref": "#/components/schemas/Location.Ref"
+              },
+              "projectID": {
+                "$ref": "#/components/schemas/Project.ID"
+              },
+              "subpath": {
+                "$ref": "#/components/schemas/RelativePath"
+              }
+            },
+            "required": [
+              "location"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -11516,7 +11653,8 @@
               "running",
               "exited",
               "timeout",
-              "killed"
+              "killed",
+              "historical"
             ]
           },
           "exit": {
@@ -11530,6 +11668,106 @@
                   "Infinity",
                   "-Infinity",
                   "NaN"
+                ]
+              }
+            ]
+          },
+          "output": {
+            "type": "object",
+            "properties": {
+              "output": {
+                "type": "string"
+              },
+              "cursor": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "output",
+              "cursor",
+              "size",
+              "truncated"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "time",
+          "type",
+          "shellID",
+          "command",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "Session.Message.Shell_1": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "time": {
+            "type": "object",
+            "properties": {
+              "created": {
+                "type": "number"
+              },
+              "completed": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "created"
+            ],
+            "additionalProperties": false
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "shell"
+            ]
+          },
+          "shellID": {
+            "$ref": "#/components/schemas/Shell.ID"
+          },
+          "command": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "exited",
+              "timeout",
+              "killed",
+              "historical"
+            ]
+          },
+          "exit": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "NaN",
+                  "Infinity",
+                  "-Infinity"
                 ]
               }
             ]
@@ -11944,6 +12182,22 @@
           "messageID": {
             "$ref": "#/components/schemas/Session.Message.ID"
           },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "boundary": {
+                "type": "string",
+                "enum": [
+                  "after"
+                ]
+              }
+            },
+            "required": [
+              "boundary"
+            ],
+            "additionalProperties": false,
+            "description": "Experimental: may change without compatibility guarantees. Preserve the imported historical boundary message when committing."
+          },
           "partID": {
             "type": "string"
           },
@@ -11954,6 +12208,79 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/FileDiff.Info"
+            }
+          }
+        },
+        "required": [
+          "messageID"
+        ],
+        "additionalProperties": false
+      },
+      "Session.RevertV1": {
+        "type": "object",
+        "properties": {
+          "messageID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "boundary": {
+                "type": "string",
+                "enum": [
+                  "after"
+                ]
+              }
+            },
+            "required": [
+              "boundary"
+            ],
+            "additionalProperties": false,
+            "description": "Experimental: may change without compatibility guarantees. Preserve the imported historical boundary message when committing."
+          },
+          "partID": {
+            "type": "string"
+          },
+          "snapshot": {
+            "type": "string"
+          },
+          "diff": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "added",
+                    "modified",
+                    "deleted"
+                  ]
+                },
+                "additions": {
+                  "type": "number"
+                },
+                "deletions": {
+                  "type": "number"
+                },
+                "patch": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "status",
+                "additions",
+                "deletions",
+                "patch"
+              ],
+              "additionalProperties": false
             }
           }
         },
@@ -14771,6 +15098,12 @@
           },
           {
             "$ref": "#/components/schemas/session.unarchived"
+          },
+          {
+            "$ref": "#/components/schemas/session.experimental.history.message.imported"
+          },
+          {
+            "$ref": "#/components/schemas/session.experimental.history.state.applied"
           },
           {
             "$ref": "#/components/schemas/session.usage.updated"
@@ -18366,6 +18699,283 @@
             },
             "required": [
               "sessionID"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "created",
+          "type",
+          "durable",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "session.experimental.history.message.imported": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "session.experimental.history.message.imported"
+            ]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "$ref": "#/components/schemas/Event.Seq"
+              },
+              "version": {
+                "$ref": "#/components/schemas/Event.VersionEncoded_c77c5abcb68d"
+              }
+            },
+            "required": [
+              "aggregateID",
+              "seq",
+              "version"
+            ],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "message": {
+                "$ref": "#/components/schemas/Session.Message.Info.Encoded"
+              }
+            },
+            "required": [
+              "sessionID",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "created",
+          "type",
+          "durable",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "session.experimental.history.state.applied": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "session.experimental.history.state.applied"
+            ]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "$ref": "#/components/schemas/Event.Seq"
+              },
+              "version": {
+                "$ref": "#/components/schemas/Event.VersionEncoded_c77c5abcb68d"
+              }
+            },
+            "required": [
+              "aggregateID",
+              "seq",
+              "version"
+            ],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "deleted": {
+                "type": "boolean"
+              },
+              "keep": {
+                "$ref": "#/components/schemas/Session.Message.ID"
+              },
+              "revert": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Session.RevertV1"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "type": "object",
+                "properties": {
+                  "placement": {
+                    "type": "object",
+                    "properties": {
+                      "projectID": {
+                        "$ref": "#/components/schemas/Project.ID"
+                      },
+                      "location": {
+                        "$ref": "#/components/schemas/Location.Ref"
+                      },
+                      "parentID": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/Session.ID"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "subpath": {
+                        "$ref": "#/components/schemas/RelativePath"
+                      }
+                    },
+                    "required": [
+                      "projectID",
+                      "location",
+                      "parentID"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "slug": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "string"
+                  },
+                  "bookmarked": {
+                    "type": "boolean"
+                  },
+                  "agent": {
+                    "$ref": "#/components/schemas/Agent.ID"
+                  },
+                  "model": {
+                    "$ref": "#/components/schemas/Model.Ref"
+                  },
+                  "metadata": {
+                    "$ref": "#/components/schemas/Session.Metadata"
+                  },
+                  "messageMetadata": {
+                    "type": "object",
+                    "patternProperties": {
+                      "^msg_": {
+                        "type": "object"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "cost": {
+                    "$ref": "#/components/schemas/Money.USD"
+                  },
+                  "tokens": {
+                    "$ref": "#/components/schemas/TokenUsage.Info"
+                  },
+                  "shareURL": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "object",
+                    "properties": {
+                      "additions": {
+                        "type": "number"
+                      },
+                      "deletions": {
+                        "type": "number"
+                      },
+                      "files": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "additions",
+                      "deletions",
+                      "files"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "summaryDiffs": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/FileDiff.LegacyInfo"
+                    }
+                  },
+                  "revert": {
+                    "$ref": "#/components/schemas/Session.RevertV1"
+                  },
+                  "time": {
+                    "type": "object",
+                    "properties": {
+                      "created": {
+                        "type": "number"
+                      },
+                      "updated": {
+                        "type": "number"
+                      },
+                      "archived": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "created",
+                      "updated"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "title",
+                  "slug",
+                  "version",
+                  "bookmarked",
+                  "time"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "sessionID",
+              "deleted"
             ],
             "additionalProperties": false
           }
@@ -22639,6 +23249,8 @@
                   "session.viewed",
                   "session.archived",
                   "session.unarchived",
+                  "session.experimental.history.message.imported",
+                  "session.experimental.history.state.applied",
                   "session.usage.updated",
                   "session.deleted",
                   "session.forked",
@@ -22755,6 +23367,8 @@
                         "session.viewed",
                         "session.archived",
                         "session.unarchived",
+                        "session.experimental.history.message.imported",
+                        "session.experimental.history.state.applied",
                         "session.usage.updated",
                         "session.deleted",
                         "session.forked",

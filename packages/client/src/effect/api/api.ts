@@ -787,6 +787,113 @@ export type ExperimentalSessionLogOutput =
           readonly id: Event.ID
           readonly created: number
           readonly metadata?: { readonly [x: string]: unknown } | undefined
+          readonly type: "session.experimental.history.message.imported"
+          readonly durable: { readonly aggregateID: string; readonly seq: Event.Seq; readonly version: Event.Version }
+          readonly location?:
+            | { readonly directory: AbsolutePath; readonly workspaceID?: Workspace.ID | undefined }
+            | undefined
+          readonly data: { readonly sessionID: Session.ID; readonly message: SessionMessage.InfoEncoded }
+        }
+      | {
+          readonly id: Event.ID
+          readonly created: number
+          readonly metadata?: { readonly [x: string]: unknown } | undefined
+          readonly type: "session.experimental.history.state.applied"
+          readonly durable: { readonly aggregateID: string; readonly seq: Event.Seq; readonly version: Event.Version }
+          readonly location?:
+            | { readonly directory: AbsolutePath; readonly workspaceID?: Workspace.ID | undefined }
+            | undefined
+          readonly data: {
+            readonly sessionID: Session.ID
+            readonly deleted: boolean
+            readonly keep?: SessionMessage.ID | undefined
+            readonly revert?:
+              | {
+                  readonly messageID: SessionMessage.ID
+                  readonly experimental?: { readonly boundary: "after" } | undefined
+                  readonly partID?: string | undefined
+                  readonly snapshot?: string | undefined
+                  readonly diff?: string | undefined
+                  readonly files?:
+                    | ReadonlyArray<{
+                        readonly path: string
+                        readonly status: "added" | "modified" | "deleted"
+                        readonly additions: number
+                        readonly deletions: number
+                        readonly patch: string
+                      }>
+                    | undefined
+                }
+              | null
+              | undefined
+            readonly state?:
+              | {
+                  readonly placement?:
+                    | {
+                        readonly projectID: Project.ID
+                        readonly location: {
+                          readonly directory: AbsolutePath
+                          readonly workspaceID?: Workspace.ID | undefined
+                        }
+                        readonly parentID: Session.ID | null
+                        readonly subpath?: RelativePath | undefined
+                      }
+                    | undefined
+                  readonly title: string
+                  readonly slug: string
+                  readonly version: string
+                  readonly bookmarked: boolean
+                  readonly agent?: Agent.ID | undefined
+                  readonly model?: Model.Ref | undefined
+                  readonly metadata?: Session.Metadata | undefined
+                  readonly messageMetadata?:
+                    | { readonly [x: SessionMessage.ID]: { readonly [x: string]: unknown } }
+                    | undefined
+                  readonly cost?: Money.USD | undefined
+                  readonly tokens?:
+                    | {
+                        readonly input: number
+                        readonly output: number
+                        readonly reasoning: number
+                        readonly cache: { readonly read: number; readonly write: number }
+                      }
+                    | undefined
+                  readonly shareURL?: string | undefined
+                  readonly summary?:
+                    | { readonly additions: number; readonly deletions: number; readonly files: number }
+                    | undefined
+                  readonly summaryDiffs?: ReadonlyArray<FileDiff.LegacyInfo> | undefined
+                  readonly revert?:
+                    | {
+                        readonly messageID: SessionMessage.ID
+                        readonly experimental?: { readonly boundary: "after" } | undefined
+                        readonly partID?: string | undefined
+                        readonly snapshot?: string | undefined
+                        readonly diff?: string | undefined
+                        readonly files?:
+                          | ReadonlyArray<{
+                              readonly path: string
+                              readonly status: "added" | "modified" | "deleted"
+                              readonly additions: number
+                              readonly deletions: number
+                              readonly patch: string
+                            }>
+                          | undefined
+                      }
+                    | undefined
+                  readonly time: {
+                    readonly created: number
+                    readonly updated: number
+                    readonly archived?: number | undefined
+                  }
+                }
+              | undefined
+          }
+        }
+      | {
+          readonly id: Event.ID
+          readonly created: number
+          readonly metadata?: { readonly [x: string]: unknown } | undefined
           readonly type: "session.deleted"
           readonly durable: { readonly aggregateID: string; readonly seq: Event.Seq; readonly version: Event.Version }
           readonly location?:
@@ -2162,6 +2269,8 @@ export type EventSubscribeInput = {
         | "session.viewed"
         | "session.archived"
         | "session.unarchived"
+        | "session.experimental.history.message.imported"
+        | "session.experimental.history.state.applied"
         | "session.usage.updated"
         | "session.deleted"
         | "session.forked"

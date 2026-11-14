@@ -95,7 +95,8 @@ const context = (field: "agent" | "model.id" | "model.providerID") =>
       AND a.type IN ('assistant','${field === "agent" ? "agent-switched" : "model-switched"}') ORDER BY a.seq DESC LIMIT 1)) END`)
 
 const visible = sql`m.type IN ('user','assistant','shell') AND m.seq < coalesce(
-  (SELECT r.seq FROM session_message r WHERE r.id = json_extract(s.revert,'$.messageID') AND r.session_id = s.id),
+  (SELECT r.seq + CASE WHEN json_extract(s.revert,'$.experimental.boundary') = 'after' THEN 1 ELSE 0 END
+    FROM session_message r WHERE r.id = json_extract(s.revert,'$.messageID') AND r.session_id = s.id),
   9223372036854775807) AND coalesce(json_extract(m.data,'$.metadata.hidden'),0) = 0
   AND coalesce(json_extract(m.data,'$.metadata.queueImportHidden'),0) = 0
   AND NOT EXISTS(SELECT 1 FROM session_queue_legacy_import q,json_each(q.hidden) h WHERE q.session_id=m.session_id AND h.value=m.id)`
@@ -291,7 +292,8 @@ export const make = Effect.gen(function* () {
           THEN json_extract(a.data,'$.experimental.parentMessageID') = json_extract(m.data,'$.experimental.parentMessageID')
           ELSE a.seq < coalesce((SELECT min(b.seq) FROM session_message b WHERE b.session_id = m.session_id
           AND b.seq > m.seq AND b.type = 'idle'),9223372036854775807) END)
-        AND a.seq < coalesce((SELECT r.seq FROM session_message r WHERE r.id = json_extract(s.revert,'$.messageID')),9223372036854775807)))`)
+        AND a.seq < coalesce((SELECT r.seq + CASE WHEN json_extract(s.revert,'$.experimental.boundary') = 'after' THEN 1 ELSE 0 END
+          FROM session_message r WHERE r.id = json_extract(s.revert,'$.messageID')),9223372036854775807)))`)
     if (cursor)
       filters.push(
         sort === "newest"

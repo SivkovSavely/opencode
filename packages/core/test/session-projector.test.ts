@@ -44,11 +44,13 @@ import {
 import { testEffect } from "./lib/effect"
 import { makeDurableObjectStorage } from "./fixture/durable-object-storage"
 import { Snapshot } from "@opencode/core/snapshot"
+import { offlineModels } from "./fixture/models"
+import { Config } from "@opencode/core/config"
 
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionInbox.node, SessionStore.node]),
-    [Bus.node.replace(Bus.configured({ persist: true }))],
+    [Bus.node.replace(Bus.configured({ persist: true })), Config.node.replace(Config.testLayer([])), offlineModels],
   ),
 )
 // Durable Object SQLite, which rejects statements that bind more than 100 parameters.
@@ -57,13 +59,19 @@ const durableIt = testEffect(
     LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionInbox.node, SessionStore.node]),
     [
       Bus.node.replace(Bus.configured({ persist: true })),
+      Config.node.replace(Config.testLayer([])),
+      offlineModels,
       Database.node.replace(
         Database.configuredClient(Layer.suspend(() => sqliteLayer({ storage: makeDurableObjectStorage() }))),
       ),
     ],
   ),
 )
-const sessionsLayer = AppNodeBuilder.build(Session.node, [SessionExecution.node.replace(SessionExecution.noopLayer)])
+const sessionsLayer = AppNodeBuilder.build(Session.node, [
+  SessionExecution.node.replace(SessionExecution.noopLayer),
+  Config.node.replace(Config.testLayer([])),
+  offlineModels,
+])
 const sessionID = Session.ID.make("ses_projector_test")
 const created = DateTime.makeUnsafe(0)
 const model = { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") }

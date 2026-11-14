@@ -8,6 +8,7 @@ import { Database } from "./database/database.js"
 import { EventSequenceTable, EventTable } from "./event/sql.js"
 import type { Location } from "@opencode/schema/location"
 import { KeyedMutex } from "./effect/keyed-mutex.js"
+import { AfterCommit } from "./database/after-commit.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { isDeepStrictEqual } from "node:util"
 import { isSqlError } from "effect/sql/SqlError"
@@ -197,6 +198,15 @@ export interface Interface {
     event: SerializedEvent,
     options?: { readonly publish?: boolean; readonly ownerID?: string; readonly strictOwner?: boolean },
   ) => Effect.Effect<void>
+  /** Import-only batch: owns the outer transaction and dispatches bookkeeping after commit, before unlocking. */
+  readonly replayDeferred: (
+    events: readonly (SerializedEvent & { readonly created: number })[],
+    options?: {
+      readonly database?: Database.Interface["db"]
+      readonly validate?: Effect.Effect<void>
+      readonly commit?: Effect.Effect<void>
+    },
+  ) => Effect.Effect<void>
   readonly remove: (aggregateID: string) => Effect.Effect<void>
   readonly claim: (aggregateID: string, ownerID: string) => Effect.Effect<void>
 }
@@ -252,7 +262,12 @@ export function configured(options?: Options) {
               resolved.set(event, [event.location ?? event.data.location])
               continue
             }
-            if (event.location && event.type !== "session.forked" && event.type !== "session.moved") {
+            if (
+              event.location &&
+              event.type !== "session.forked" &&
+              event.type !== "session.moved" &&
+              event.type !== "session.experimental.history.state.applied"
+            ) {
               if (event.type === "session.deleted") updates.set(id, undefined)
               continue
             }
@@ -270,11 +285,17 @@ export function configured(options?: Options) {
                 : undefined
               updates.set(owner, ref)
             }
-            if (event.type === "session.moved") {
+            const destination =
+              event.type === "session.moved"
+                ? event.data.location
+                : event.type === "session.experimental.history.state.applied"
+                  ? event.data.state?.placement?.location
+                  : undefined
+            if (destination) {
               // Both owners need the transition, even if the producer supplied
               // an envelope location. Later events use only the destination.
-              updates.set(id, event.data.location)
-              resolved.set(event, ref ? [ref, event.data.location] : [event.data.location])
+              updates.set(id, destination)
+              resolved.set(event, ref ? [ref, destination] : [destination])
               continue
             }
             if (event.type === "session.forked") updates.set(id, ref)
@@ -316,6 +337,7 @@ export function configured(options?: Options) {
             readonly aggregateID: string
             readonly ownerID?: string
             readonly strictOwner?: boolean
+            readonly interruptible?: boolean
           },
           commit?: (seq: number) => Effect.Effect<void, E>,
         ) {
@@ -332,7 +354,7 @@ export function configured(options?: Options) {
               )
             }
             const list = projectors.get(versionedType(definition.type, durable.version)) ?? []
-            return yield* Effect.uninterruptible(
+            return yield* (input?.interruptible ? Effect.interruptible : Effect.uninterruptible)(
               Effect.gen(function* () {
                 const committed = yield* db
                   .transaction(
@@ -760,6 +782,66 @@ export function configured(options?: Options) {
           })
         }
 
+        function replayDeferred(
+          events: readonly (SerializedEvent & { readonly created: number })[],
+          options?: {
+            readonly database?: Database.Interface["db"]
+            readonly validate?: Effect.Effect<void>
+            readonly commit?: Effect.Effect<void>
+          },
+        ) {
+          return Effect.gen(function* () {
+            if (!persist) return yield* Effect.die(new Error("Deferred replay requires a persistence-enabled Bus"))
+            if ((yield* Effect.serviceOption(db.$client.transactionService))._tag === "Some")
+              return yield* Effect.die(new Error("Deferred replay refuses an ambient transaction"))
+            if (options?.database && options.database !== db)
+              return yield* Effect.die(new Error("Deferred replay Database must be the Bus Database"))
+            const { SessionProjector } = yield* Effect.promise(() => import("./session/projector.js"))
+            if (!SessionProjector.isRegistered(service, db))
+              return yield* Effect.die(new Error("Deferred replay requires the actual SessionProjector on this Bus"))
+            const prepared = events.map((event) => {
+              if (!Number.isSafeInteger(event.seq) || event.seq < 0 || !Number.isFinite(event.created))
+                throw new InvalidDurableEventError({ type: event.type, message: "Invalid historical sequence/time" })
+              Schema.decodeUnknownSync(Event.ID)(event.id)
+              const definition = Durable.get(event.type)
+              if (!definition?.durable || !projectors.get(event.type)?.length)
+                throw new InvalidDurableEventError({
+                  type: event.type,
+                  message: "Missing durable definition/projector",
+                })
+              return { serialized: event, definition, payload: decodeSerializedEvent(event) }
+            })
+            const transaction = db
+              .transaction(
+                () =>
+                  Effect.gen(function* () {
+                    if (options?.validate) yield* options.validate
+                    const committed = yield* Effect.forEach(prepared, (event) =>
+                      commitDurableEvent(event.definition, event.payload, {
+                        seq: event.serialized.seq,
+                        aggregateID: event.serialized.aggregateID,
+                        strictOwner: true,
+                        interruptible: true,
+                      }),
+                    )
+                    if (options?.commit) yield* options.commit
+                    yield* AfterCommit.add(
+                      Effect.forEach(committed, (event) => (event ? dispatchCommitted(event) : Effect.void), {
+                        discard: true,
+                      }),
+                    )
+                  }),
+                { behavior: "immediate" },
+              )
+              .pipe(Effect.orDie)
+            // Lock before opening the writer transaction: a publisher holding a durable lock may be waiting on SQLite.
+            const dispatched = AfterCommit.withNative(transaction, db.$client.afterCommit)
+            yield* [...new Set(events.map((event) => event.aggregateID))]
+              .sort()
+              .reduceRight((effect, aggregate) => durableLocks.withLock(aggregate)(effect), dispatched)
+          })
+        }
+
         function remove(aggregateID: string) {
           return db
             .transaction(() => removeRows(aggregateID))
@@ -963,7 +1045,7 @@ export function configured(options?: Options) {
             projectors.set(key, list)
           })
 
-        return Service.of({
+        const service = Service.of({
           publish,
           publishAll,
           record,
@@ -972,9 +1054,11 @@ export function configured(options?: Options) {
           listen,
           project,
           replay,
+          replayDeferred,
           remove,
           claim,
         })
+        return service
       }),
     ),
   })

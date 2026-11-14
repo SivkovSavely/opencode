@@ -18,7 +18,7 @@ import { databaseHistory, previousDatabaseHistory, previousV2Migrations } from "
 import { failedCleanupProbe, identifierProbe, resultNamesProbe, snapshotProbe } from "./fixture/database-probe"
 import { it } from "./lib/effect"
 
-for (const state of ["native", "retirement", "managed", "historical", "task"] as const)
+for (const state of ["native", "retirement", "managed", "historical", "task", "access"] as const)
   it.live(`upgrades native automation from ${state} lineage`, () =>
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()
@@ -43,16 +43,18 @@ for (const state of ["native", "retirement", "managed", "historical", "task"] as
         "20261113003400_managed_task_claim_guards",
       ])
       const access = new Set(["20261113133253_managed_read_only", "20261113133300_managed_read_only_guards"])
+      const receipt = "20261114025056_event_import_receipt"
       yield* Effect.gen(function* () {
         const db = yield* EffectDrizzleSqlite.makeWithDefaults()
         yield* DatabaseMigration.applyOnly(
           db,
           migrations.filter(
             (migration) =>
-              !access.has(migration.id) &&
-              (state === "task" || !task.has(migration.id)) &&
-              (state === "historical" || state === "task" || !historical.has(migration.id)) &&
-              (state === "managed" || state === "historical" || state === "task" || !managed.has(migration.id)) &&
+              migration.id !== receipt &&
+              (state === "access" || !access.has(migration.id)) &&
+              (["task", "access"].includes(state) || !task.has(migration.id)) &&
+              (["historical", "task", "access"].includes(state) || !historical.has(migration.id)) &&
+              (["managed", "historical", "task", "access"].includes(state) || !managed.has(migration.id)) &&
               (state !== "native" || !retirement.has(migration.id)),
           ),
         )
@@ -71,9 +73,9 @@ for (const state of ["native", "retirement", "managed", "historical", "task"] as
         const database = yield* Service
         expect(
           yield* database.db.all(
-            "SELECT id FROM migration WHERE id LIKE '20261112%' OR id LIKE '20261113%' ORDER BY id",
+            "SELECT id FROM migration WHERE id LIKE '20261112%' OR id LIKE '20261113%' OR id LIKE '20261114%' ORDER BY id",
           ),
-        ).toEqual([...retirement, ...managed, ...historical, ...task, ...access].sort().map((id) => ({ id })))
+        ).toEqual([...retirement, ...managed, ...historical, ...task, ...access, receipt].sort().map((id) => ({ id })))
         expect(
           yield* database.db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'automation'"),
         ).toEqual([{ name: "automation" }])
@@ -102,6 +104,11 @@ for (const state of ["native", "retirement", "managed", "historical", "task"] as
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('managed_read_only_delete', 'managed_read_only_update') ORDER BY name",
           ),
         ).toEqual([{ name: "managed_read_only_delete" }, { name: "managed_read_only_update" }])
+        expect(
+          yield* database.db.all(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'event_import_receipt'",
+          ),
+        ).toEqual([{ name: "event_import_receipt" }])
       }).pipe(
         Effect.provide(layer({ path: filename })),
         Effect.provideService(Global.Service, Global.make({ data: directory.path })),
@@ -732,6 +739,18 @@ const incompatibleStages = [
     through: "20261113003400_managed_task_claim_guards",
     change: "CREATE TABLE managed_read_only (session_id TEXT PRIMARY KEY)",
     reason: ["managed_read_only", "20261113133253_managed_read_only"],
+  },
+  {
+    name: "missing completed event import receipt",
+    through: "20261114025056_event_import_receipt",
+    change: "DROP TABLE event_import_receipt",
+    reason: ["event_import_receipt", "20261114025056_event_import_receipt"],
+  },
+  {
+    name: "event import receipt ahead of journal",
+    through: "20261113133300_managed_read_only_guards",
+    change: "CREATE TABLE event_import_receipt (aggregate_id TEXT PRIMARY KEY)",
+    reason: ["event_import_receipt", "20261114025056_event_import_receipt"],
   },
   {
     name: "schema ahead of its migration journal",

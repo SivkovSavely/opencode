@@ -100,6 +100,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
       "session.bookmark.changed": () => Effect.void,
       "session.message.content.updated": (event) =>
         adapter.replaceAssistantParts(event.data.messageID, decodeAssistantContent(event.data.content)),
+      "session.experimental.history.message.imported": (event) =>
+        adapter.appendMessage(Schema.decodeUnknownSync(SessionMessage.Info)(event.data.message)),
+      "session.experimental.history.state.applied": () => Effect.void,
       "session.usage.recorded": () => Effect.void,
       "session.agent.selected": (event) =>
         Effect.gen(function* () {
