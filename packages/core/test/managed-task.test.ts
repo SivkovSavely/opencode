@@ -30,11 +30,66 @@ import { SessionChild } from "../src/session/child.js"
 import { createLLMEventPublisher } from "../src/session/runner/publish-llm-event.js"
 import { tmpdirScoped } from "./fixture/tmpdir.js"
 import { testEffect } from "./lib/effect.js"
+import SQLite from "bun:sqlite"
+import { EventImport } from "../src/database/event-import.js"
+import { EventTable } from "../src/event/sql.js"
+import { EventImportReceiptTable } from "../src/database/event-import.sql.js"
+import { sourceDDL, membershipSQL, payloads } from "./fixture/event-source.js"
 
 const nodes = LayerNode.group([Database.node, Bus.node, SessionStore.node, SessionProjector.node, SessionInbox.node])
 const it = testEffect(Layer.succeed(ManagedAccess.Policy, []))
 const agent = Agent.ID.make("reviewer")
 const policy = [{ action: "shell", resource: "blocked*", effect: "deny" as const }]
+
+it.live("historical import cannot consume a real native managed Task reservation or its creation authority", () =>
+  Effect.gen(function* () {
+    const temporary = yield* tmpdirScoped()
+    const first = yield* connection(path.join(temporary.path, "target.sqlite"), temporary.path, true)
+    const root = yield* seed(first, temporary.path)
+    const call = yield* captured(first, root)
+    yield* reserve(first, call)
+    const source = path.join(temporary.path, "source.sqlite")
+    const sqlite = new SQLite(source)
+    try {
+      sqlite.exec(
+        sourceDDL + membershipSQL.replaceAll("ses_test", call.input.sessionID).replaceAll("/synthetic", temporary.path),
+      )
+      sqlite.query("UPDATE session SET directory=?").run(temporary.path)
+      sqlite.query("INSERT INTO event VALUES (?,?,?,?,?)").run(
+        "evt_managed_import",
+        call.input.sessionID,
+        0,
+        "session.created.1",
+        JSON.stringify({
+          sessionID: call.input.sessionID,
+          info: {
+            ...payloads["session.created.1"].info,
+            id: call.input.sessionID,
+            directory: temporary.path,
+            time: { created: 1, updated: 1 },
+          },
+        }),
+      )
+      sqlite.query("INSERT INTO event_sequence VALUES (?,?,?)").run(call.input.sessionID, 0, "source-owner")
+    } finally {
+      sqlite.close()
+    }
+    const before = yield* first.db.select().from(EventTable)
+    const result = yield* EventImport.run({
+      source: { path: source, maxBytes: 65536 },
+      scope: { projectID: Project.ID.global, directory: AbsolutePath.make(temporary.path) },
+    }).pipe(
+      Effect.provideService(Database.Service, { db: first.db }),
+      Effect.provideService(Bus.Service, first.bus),
+      Effect.exit,
+    )
+    expect(Exit.isFailure(result)).toBe(true)
+    expect(String(result)).toContain("retirement/authority barrier")
+    expect((yield* ManagedTask.read(first.db, call.input.sessionID))?.projected).toBe(false)
+    expect(yield* first.db.select().from(EventTable)).toEqual(before)
+    expect(yield* first.db.select().from(EventImportReceiptTable)).toEqual([])
+  }),
+)
 
 it.live("native Task reservations inherit positive root restrictions across reopen and identity replacement", () =>
   Effect.gen(function* () {
@@ -48,7 +103,10 @@ it.live("native Task reservations inherit positive root restrictions across reop
     const call = yield* captured(first, root)
     yield* reserve(first, call)
     expect(yield* ManagedAccess.recorded(first.db, call.input.sessionID)).toBe(true)
-    expect((yield* ManagedTask.read(first.db, call.input.sessionID))?.policy).toEqual([...call.input.policy, ManagedAccess.ceiling])
+    expect((yield* ManagedTask.read(first.db, call.input.sessionID))?.policy).toEqual([
+      ...call.input.policy,
+      ManagedAccess.ceiling,
+    ])
     yield* Scope.close(first.scope, Exit.void)
     const reopened = yield* connection(filename, temporary.path)
     expect(yield* ManagedAccess.classify(reopened.db, root, { agent: "build", policies: [] })).toBe(true)
@@ -384,13 +442,14 @@ for (const boundary of ["admission", "run"] as const)
         }),
     )
 
-function connection(filename: string, data: string) {
+function connection(filename: string, data: string, persist = false) {
   return Effect.gen(function* () {
     const scope = yield* Scope.make()
     yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
     const context = yield* Layer.buildWithScope(
       AppNodeBuilder.build(nodes, [
         Database.node.replace(Database.configured({ path: filename })),
+        Bus.node.replace(Bus.configured({ persist })),
         Global.node.replace(Layer.succeed(Global.Service, Global.make({ data }))),
       ]),
       scope,

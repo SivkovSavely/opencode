@@ -97,6 +97,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
         updateOwnedAssistant(event.data.messageID, (draft) => {
           draft.content = castDraft(decodeAssistantContent(event.data.content))
         }),
+      "session.experimental.history.message.imported": (event) =>
+        adapter.appendMessage(Schema.decodeUnknownSync(SessionMessage.Info)(event.data.message)),
+      "session.experimental.history.state.applied": () => Effect.void,
       "session.usage.recorded": () => Effect.void,
       "session.agent.selected": (event) =>
         Effect.gen(function* () {

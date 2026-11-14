@@ -161,21 +161,29 @@ export type EventSeq = number
 
 export type WorkspaceID = string
 
-export type InstructionKey = string
-
-export type InstructionHash = string
-
-export type SessionInboxSyntheticPayload1 = { text: string; description?: string; metadata?: { [x: string]: any } }
-
 export type SessionMessageNative1 = { [x: string]: any }
-
-export type ToolFileContent1 = { type: "file"; uri: string; mime: string; name?: string | undefined }
 
 export type SessionMessageToolStateRunning1 = {
   status: "running"
   input: { [x: string]: any }
   metadata: { [x: string]: JsonValue }
 }
+
+export type ToolFileContent1 = { type: "file"; uri: string; mime: string; name?: string | undefined }
+
+export type FileDiffLegacyInfo = {
+  file?: string
+  patch?: string
+  additions: number
+  deletions: number
+  status?: "added" | "deleted" | "modified"
+}
+
+export type InstructionKey = string
+
+export type InstructionHash = string
+
+export type SessionInboxSyntheticPayload1 = { text: string; description?: string; metadata?: { [x: string]: any } }
 
 export type ModelType = "chat" | "decision" | "image" | (string & {})
 
@@ -568,12 +576,65 @@ export type SessionMessageCompactionRunning = {
   summary: string
 }
 
+export type SessionMessageAgentSelected1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  type: "agent-switched"
+  agent: AgentID
+  previous?: AgentID
+}
+
+export type SessionMessageSynthetic1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  text: string
+  description?: string
+  type: "synthetic"
+}
+
+export type SessionMessageSystem1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  type: "system"
+  text: string
+  description?: string
+}
+
+export type SessionMessageCompactionRunning1 = {
+  type: "compaction"
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  status: "running"
+  reason: "auto" | "manual"
+  summary: string
+}
+
+export type SessionRevertV1 = {
+  messageID: SessionMessageID
+  experimental?: { boundary: "after" }
+  partID?: string
+  snapshot?: string
+  diff?: string
+  files?: Array<{
+    path: string
+    status: "added" | "modified" | "deleted"
+    additions: number
+    deletions: number
+    patch: string
+  }>
+}
+
 export type UsageLimitsBudgetModel = { providerID: ProviderID; modelID: string; name: string; spent?: MoneyUSD }
 
 export type FileSystemEntry = { path: RelativePath; type: "file" | "directory" }
 
 export type SessionRevert = {
   messageID: SessionMessageID
+  experimental?: { boundary: "after" }
   partID?: string
   snapshot?: SnapshotID
   files?: Array<FileDiffInfo>
@@ -607,6 +668,16 @@ export type PromptSkillAttachment = { id: SkillID; name: SkillName; text?: strin
 export type SessionMessageSkill = {
   id: SessionMessageID
   metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  type: "skill"
+  skill: SkillID
+  name: SkillName
+  text: string
+}
+
+export type SessionMessageSkill1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
   time: { created: number }
   type: "skill"
   skill: SkillID
@@ -648,8 +719,20 @@ export type SessionMessageShell = {
   type: "shell"
   shellID: ShellID
   command: string
-  status: "running" | "exited" | "timeout" | "killed"
+  status: "running" | "exited" | "timeout" | "killed" | "historical"
   exit?: number | "Infinity" | "-Infinity" | "NaN"
+  output?: { output: string; cursor: number; size: number; truncated: boolean }
+}
+
+export type SessionMessageShell1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number; completed?: number }
+  type: "shell"
+  shellID: ShellID
+  command: string
+  status: "running" | "exited" | "timeout" | "killed" | "historical"
+  exit?: number
   output?: { output: string; cursor: number; size: number; truncated: boolean }
 }
 
@@ -714,6 +797,27 @@ export type SessionMessageCompactionFailed = {
 export type SessionMessageIdle = {
   id: SessionMessageID
   metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  type: "idle"
+  outcome: "succeeded" | "failed" | "interrupted"
+  error?: SessionStructuredError
+}
+
+export type SessionMessageCompactionFailed1 = {
+  type: "compaction"
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  status: "failed"
+  reason: "auto" | "manual"
+  error: SessionStructuredError
+  cost?: MoneyUSD
+  tokens?: TokenUsageInfo
+}
+
+export type SessionMessageIdle1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
   time: { created: number }
   type: "idle"
   outcome: "succeeded" | "failed" | "interrupted"
@@ -1159,6 +1263,29 @@ export type SessionMessageCompactionCompleted = {
 
 export type SessionStatsModelUsage = { model: ModelRef; steps: number; tokens: TokenUsageInfo; cost: MoneyUSD }
 
+export type SessionMessageModelSelected1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  type: "model-switched"
+  model: ModelRef
+  previous?: ModelRef
+}
+
+export type SessionMessageCompactionCompleted1 = {
+  type: "compaction"
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  status: "completed"
+  reason: "auto" | "manual"
+  model?: ModelRef
+  native?: SessionMessageNative1
+  summary: string
+  cost?: MoneyUSD
+  tokens?: TokenUsageInfo
+}
+
 export type ProviderSettings = {
   timeout?: number | false
   headerTimeout?: number | false
@@ -1241,6 +1368,22 @@ export type SessionInboxUserPayload = {
 export type SessionMessageUser = {
   id: SessionMessageID
   metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  text: string
+  files?: Array<PromptFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  skills?: Array<PromptSkillAttachment>
+  experimental?: {
+    textParts?: Array<{ id: string; text: string; timeCreated: number }>
+    filePartIDs?: Array<string>
+    fileParts?: Array<{ id: string; name?: string; unavailable?: string; timeCreated?: number }>
+  }
+  type: "user"
+}
+
+export type SessionMessageUser1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
   time: { created: number }
   text: string
   files?: Array<PromptFileAttachment>
@@ -1378,6 +1521,50 @@ export type SessionUnarchived = {
   durable: { aggregateID: string; seq: EventSeq; version: 1 }
   location?: LocationRef
   data: { sessionID: SessionID }
+}
+
+export type SessionMessageLocationSwitched1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  type: "location-switched"
+  location: LocationRef
+  projectID?: ProjectID
+  subpath?: RelativePath
+  previous?: { location: LocationRef; projectID?: ProjectID; subpath?: RelativePath }
+}
+
+export type SessionExperimentalHistoryStateApplied = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.experimental.history.state.applied"
+  durable: { aggregateID: string; seq: EventSeq; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: SessionID
+    deleted: boolean
+    keep?: SessionMessageID
+    revert?: SessionRevertV1 | null
+    state?: {
+      placement?: { projectID: ProjectID; location: LocationRef; parentID: SessionID | null; subpath?: RelativePath }
+      title: string
+      slug: string
+      version: string
+      bookmarked: boolean
+      agent?: AgentID
+      model?: ModelRef
+      metadata?: SessionMetadata
+      messageMetadata?: { [x: SessionMessageID]: { [x: string]: any } }
+      cost?: MoneyUSD
+      tokens?: TokenUsageInfo
+      shareURL?: string
+      summary?: { additions: number; deletions: number; files: number }
+      summaryDiffs?: Array<FileDiffLegacyInfo>
+      revert?: SessionRevertV1
+      time: { created: number; updated: number; archived?: number }
+    }
+  }
 }
 
 export type SessionDeleted = {
@@ -2266,6 +2453,21 @@ export type McpResourcesChanged = {
   data: { server: string }
 }
 
+export type SessionMessageToolStateCompleted1 = {
+  status: "completed"
+  input: { [x: string]: any }
+  content: [ToolContent1, ...Array<ToolContent1>]
+  metadata?: { [x: string]: JsonValue }
+}
+
+export type SessionMessageToolStateError1 = {
+  status: "error"
+  input: { [x: string]: any }
+  error: SessionStructuredError
+  content?: [ToolContent1, ...Array<ToolContent1>]
+  metadata?: { [x: string]: JsonValue }
+}
+
 export type SessionToolSuccess = {
   id: EventID
   created: number
@@ -2301,21 +2503,6 @@ export type SessionToolFailed = {
     executed: boolean
     native?: SessionMessageNative1
   }
-}
-
-export type SessionMessageToolStateCompleted1 = {
-  status: "completed"
-  input: { [x: string]: any }
-  content: [ToolContent1, ...Array<ToolContent1>]
-  metadata?: { [x: string]: JsonValue }
-}
-
-export type SessionMessageToolStateError1 = {
-  status: "error"
-  input: { [x: string]: any }
-  error: SessionStructuredError
-  content?: [ToolContent1, ...Array<ToolContent1>]
-  metadata?: { [x: string]: JsonValue }
 }
 
 export type GenerateDecisionAnswer =
@@ -2432,6 +2619,11 @@ export type SessionStatsInfo = {
   activity: Array<SessionStatsActivity>
   models: Array<SessionStatsModelUsage>
 }
+
+export type SessionMessageCompaction1 =
+  | SessionMessageCompactionRunning1
+  | SessionMessageCompactionCompleted1
+  | SessionMessageCompactionFailed1
 
 export type ProviderRequest = {
   settings: ProviderSettings
@@ -2931,6 +3123,25 @@ export type SessionInboxEnqueued = {
   data: { sessionID: SessionID; inboxID: SessionMessageID; item: SessionInboxItem }
 }
 
+export type SessionMessageAssistant1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number; streamed?: number; completed?: number }
+  type: "assistant"
+  experimental?: { parentMessageID: string }
+  agent: AgentID
+  model: ModelRef
+  content: Array<SessionMessageAssistantText1 | SessionMessageAssistantReasoning1 | SessionMessageAssistantTool1>
+  snapshot?: { start?: SnapshotID; end?: SnapshotID; files?: Array<RelativePath> }
+  finish?: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
+  rawFinish?: string
+  native?: SessionMessageNative1
+  cost?: MoneyUSD
+  tokens?: TokenUsageInfo
+  error?: SessionStructuredError
+  retry?: SessionMessageAssistantRetry
+}
+
 export type SessionMessageAssistantContentEncoded =
   | SessionMessageAssistantText1
   | SessionMessageAssistantReasoning1
@@ -2969,6 +3180,19 @@ export type IntegrationMethod =
   | IntegrationExternalMethod
   | IntegrationEnvMethod
 
+export type SessionMessageInfoEncoded =
+  | SessionMessageAgentSelected1
+  | SessionMessageModelSelected1
+  | SessionMessageLocationSwitched1
+  | SessionMessageUser1
+  | SessionMessageSynthetic1
+  | SessionMessageSystem1
+  | SessionMessageSkill1
+  | SessionMessageShell1
+  | SessionMessageAssistant1
+  | SessionMessageCompaction1
+  | SessionMessageIdle1
+
 export type SessionMessageContentUpdated = {
   id: EventID
   created: number
@@ -3003,6 +3227,16 @@ export type IntegrationInfo = {
   connections: Array<ConnectionInfo>
 }
 
+export type SessionExperimentalHistoryMessageImported = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.experimental.history.message.imported"
+  durable: { aggregateID: string; seq: EventSeq; version: 1 }
+  location?: LocationRef
+  data: { sessionID: SessionID; message: SessionMessageInfoEncoded }
+}
+
 export type SessionEventDurable =
   | SessionCreated
   | SessionAgentSelected
@@ -3015,6 +3249,8 @@ export type SessionEventDurable =
   | SessionViewed
   | SessionArchived
   | SessionUnarchived
+  | SessionExperimentalHistoryMessageImported
+  | SessionExperimentalHistoryStateApplied
   | SessionDeleted
   | SessionForked
   | SessionInboxDelivered
@@ -3074,6 +3310,8 @@ export type V2Event =
   | SessionViewed
   | SessionArchived
   | SessionUnarchived
+  | SessionExperimentalHistoryMessageImported
+  | SessionExperimentalHistoryStateApplied
   | SessionUsageUpdated
   | SessionDeleted
   | SessionForked
@@ -4073,6 +4311,7 @@ export type ExperimentalSessionImportInput = {
     }>
     readonly revert?: {
       readonly messageID: string
+      readonly experimental?: { readonly boundary: "after" }
       readonly partID?: string
       readonly snapshot?: string
       readonly files?: ReadonlyArray<{
@@ -4606,6 +4845,8 @@ export type EventSubscribeInput = {
         | "session.viewed"
         | "session.archived"
         | "session.unarchived"
+        | "session.experimental.history.message.imported"
+        | "session.experimental.history.state.applied"
         | "session.usage.updated"
         | "session.deleted"
         | "session.forked"

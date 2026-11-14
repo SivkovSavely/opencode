@@ -42,14 +42,19 @@ import {
 } from "@opencode/core/session/sql"
 import { testEffect } from "./lib/effect"
 import { Snapshot } from "@opencode/core/snapshot"
+import { offlineModels } from "./fixture/models"
 
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionInbox.node, SessionStore.node]),
-    [Bus.node.replace(Bus.configured({ persist: true }))],
+    [Bus.node.replace(Bus.configured({ persist: true })), Config.node.replace(Config.testLayer([])), offlineModels],
   ),
 )
-const sessionsLayer = AppNodeBuilder.build(Session.node, [SessionExecution.node.replace(SessionExecution.noopLayer)])
+const sessionsLayer = AppNodeBuilder.build(Session.node, [
+  SessionExecution.node.replace(SessionExecution.noopLayer),
+  Config.node.replace(Config.testLayer([])),
+  offlineModels,
+])
 const sessionID = Session.ID.make("ses_projector_test")
 const created = DateTime.makeUnsafe(0)
 const model = { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") }
@@ -1146,7 +1151,14 @@ describe("SessionProjector", () => {
             time_created: 1,
             data: {
               text: "user attachment",
-              files: [SessionStored.FileRef.make({ uri, mime: "application/pdf", source: { type: "inline" }, name: "spec.pdf" })],
+              files: [
+                SessionStored.FileRef.make({
+                  uri,
+                  mime: "application/pdf",
+                  source: { type: "inline" },
+                  name: "spec.pdf",
+                }),
+              ],
               time: { created: 1 },
             },
           },
@@ -1191,7 +1203,14 @@ describe("SessionProjector", () => {
           type: "user",
           payload: {
             text: "queued attachment",
-            files: [SessionStored.FileRef.make({ uri, mime: "application/pdf", source: { type: "inline" }, name: "queued.pdf" })],
+            files: [
+              SessionStored.FileRef.make({
+                uri,
+                mime: "application/pdf",
+                source: { type: "inline" },
+                name: "queued.pdf",
+              }),
+            ],
           },
           delivery: "queue",
           enqueued_seq: 3,
@@ -1216,7 +1235,12 @@ describe("SessionProjector", () => {
             state: {
               status: "completed",
               content: [
-                { type: "file", uri: `data:application/pdf;base64,${base64}`, mime: "application/pdf", name: "spec.pdf" },
+                {
+                  type: "file",
+                  uri: `data:application/pdf;base64,${base64}`,
+                  mime: "application/pdf",
+                  name: "spec.pdf",
+                },
                 { type: "file", uri: pathUri, mime: "application/pdf", name: "path.pdf" },
               ],
             },
@@ -1361,7 +1385,11 @@ describe("SessionProjector", () => {
       const store = yield* SessionStore.Service
       const userID = SessionMessage.ID.make("msg_kept_user")
       const compactionID = SessionMessage.ID.make("msg_kept_compaction")
-      const { id: _, type: __, ...compaction } = encodeMessage(
+      const {
+        id: _,
+        type: __,
+        ...compaction
+      } = encodeMessage(
         SessionMessage.CompactionCompleted.make({
           id: compactionID,
           type: "compaction",
@@ -1698,7 +1726,11 @@ describe("SessionProjector", () => {
       expect((yield* store.message(assistantMessageID))?.message).toMatchObject({
         content: [
           { type: "text", text: "before rollback" },
-          { type: "tool", id: "call_a", state: { status: "completed", content: [{ type: "text", text: "export {}" }] } },
+          {
+            type: "tool",
+            id: "call_a",
+            state: { status: "completed", content: [{ type: "text", text: "export {}" }] },
+          },
           { type: "text", text: "after rollback" },
           { type: "tool", id: "call_b", state: { status: "streaming" } },
         ],

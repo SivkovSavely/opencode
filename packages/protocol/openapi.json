@@ -10931,6 +10931,8 @@
                     "session.viewed",
                     "session.archived",
                     "session.unarchived",
+                    "session.experimental.history.message.imported",
+                    "session.experimental.history.state.applied",
                     "session.usage.updated",
                     "session.deleted",
                     "session.forked",
@@ -11043,6 +11045,8 @@
                           "session.viewed",
                           "session.archived",
                           "session.unarchived",
+                          "session.experimental.history.message.imported",
+                          "session.experimental.history.state.applied",
                           "session.usage.updated",
                           "session.deleted",
                           "session.forked",
@@ -26272,7 +26276,7 @@
           },
           "status": {
             "type": "string",
-            "enum": ["running", "exited", "timeout", "killed"]
+            "enum": ["running", "exited", "timeout", "killed", "historical"]
           },
           "exit": {
             "anyOf": [
@@ -26615,6 +26619,18 @@
         "properties": {
           "messageID": {
             "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "boundary": {
+                "type": "string",
+                "enum": ["after"]
+              }
+            },
+            "required": ["boundary"],
+            "additionalProperties": false,
+            "description": "Experimental: may change without compatibility guarantees. Preserve the imported historical boundary message when committing."
           },
           "partID": {
             "type": "string"

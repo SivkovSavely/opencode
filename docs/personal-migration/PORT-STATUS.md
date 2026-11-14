@@ -1,3 +1,217 @@
+## Current F034 Documented Native Baseline - 2026-11-14
+
+Parent integrated the [bounded codec/import baseline](durable-event-codec.md):
+strict isolated TEXT/OCEZ scanning, all35 pinned logical folds or precise refusals,
+meaningful native history/media and atomic persistent replay with provenance.
+No automatic production import, BLOB writer, downgrade conversion or execution
+authority is added. Existing B04/F026 refusal remains intact.
+
+Fresh final-byte parent validation passes570 complete Core cases plus one actual
+authenticated HTTP/generated-Client case:571 distinct tests across18 files,
+4,306 Bun assertions, zero failures; joined Node assertions are additional.
+The Core selection includes full native revert and queue-runtime owners.
+Six affected packages pass separate official typechecks. Canonical root check
+passes35/35 uncached tasks, main lint2,211 warnings/zero errors, catalog191.
+All41 contribution hashes,31 pinned source objects,10,058 preserved artifacts,
+13 generated outputs,91 old/current92 migrations and the historical ledger
+suffix were independently verified. Only acceptance documentation changed later.
+
+All three F034 review rounds are exhausted. Final verdict was NEEDS CHANGES;
+all seven final findings have owning-tested, parent-inspected corrections,
+NOT an independent rereview or clean verdict. Historical unknown terminals,
+AST/full-suite non-greens, E2E13/null benchmarks and the F024 failedSettlement
+veto remain unrepaired. This is not a real-history, release or cutover certificate.
+
+## Current F034 Phase C2 Corrections - 2026-11-14
+
+The [codec/import guide](durable-event-codec.md) records the five remaining final
+round3 corrections: witness metadata stays provenance, typed machine results and
+empty display replay faithfully, imported exclusive revert boundaries survive
+later native commit/prompt/compaction, and ordered revert cancellation consumes
+removed unpromoted admissions without executable work. C1 Bus/AfterCommit files
+remain byte-identical. All seven final findings now have owning-tested corrections,
+not an independently rereviewed clean verdict or full F034 acceptance.
+
+The complete focused set passes110 distinct tests in three repetitions (330/0).
+Complete adjacent owners pass346/0 and four F006 canonical-revert controls pass4/0:
+460 distinct tests across17 files, not a sum of repeated/overlapping executions.
+Core, Schema, Protocol, Client and Server pass separate Bun/official checks.
+Native experimental revert schema generation ran Protocol -> Client -> CLI twice,
+with13 identical outputs and191 operation identities; no DDL change is required.
+Original91/current92 migrations, full historical suffix, plan and prior evidence
+remain intact. All three reviews are exhausted; parent intake/root verification
+remain pending. Known F024 veto and historical non-greens remain unrepaired.
+
+## Current F034 Phase C1 Transaction Corrections - 2026-11-14
+
+Only the first two final-round3 findings are corrected: deferred projection can
+cancel while a native projector gate remains held, and successful commit protects
+AfterCommit callbacks plus routing/durable-follow bookkeeping under aggregate
+locks. Callback defects propagate after bookkeeping; ordinary Bus/AfterCommit
+semantics remain controls. The five other round3 findings are unchanged: witness
+authority, empty hosted success, typed-result wrapping, pending exclusive revert
+and reverted-away admission handling. Full F034 remains unaccepted.
+
+Focused owners pass 106 distinct tests in three repetitions (318 executions),
+plus 346 disjoint complete adjacent tests: 452 distinct tests across 16 files.
+Nine overlapping lifecycle/routing/acquisition cases pass ten repetitions.
+Original reviewed bytes fail three regression assertions; the ordinary rollback
+control already passes. Diagnostic failures/timeouts remain in private receipts.
+No public/generated/storage/dependency change or generation is needed. All three
+reviews are exhausted, with no fourth review, independent rereview or clean
+verdict. Parent intake/root remains pending; no Git writes or F035/F036 work.
+
+## Current F034 Phase B Review Corrections - 2026-11-14
+
+All five remaining Round2 consumer findings have owning corrections: actual
+provider replay state, hosted structured success/failure results, native finish
+states, legacy model visibility/order and actual transcript-search exclusions.
+The six Phase A fixes and the failed-input correction remain covered. Ordinary
+native result metadata is not reinterpreted as an imported machine result.
+
+Focused owners pass 103 distinct tests in three repetitions (309 executions),
+with 346 disjoint complete adjacent/model-consumer tests: 449 distinct tests in
+16 files. Three overlapping risk owners also pass ten repetitions. All failures,
+including an intermediate ordinary-native regression, remain in private receipts.
+No public schema/generated/storage/dependency change or generation is required.
+Parent fresh intake/root/final review3 remains pending; two of three rounds are
+consumed, with no reset, acceptance, Git writes or F035/F036 work.
+
+## Current F034 Phase A Review Corrections - 2026-11-14
+
+Six authorized round2 findings are corrected: imported observations lower as
+user-role synthetic history, compaction recent text reaches the native consumer
+with collision protection, historical placement updates native routing, replay
+bookkeeping completes under aggregate locks after commit, ambient transactions
+refuse before scan/locking/writes, and ordered snapshots supply correct prior
+selection state without elevating ignored bookmark fields. Ordinary system and
+publication behavior and the failed-string-input-to-empty-record fix remain.
+
+Fresh focused owners pass 100 distinct tests in three repetitions (300 pass);
+nine complete adjacent/model-consumer owners pass 346 tests. These are 446
+distinct tests across sixteen files, with eight overlapping risk cases repeated
+ten times, not added to that total. Actual reopened native history, canonical
+model lowering, OpenResponses roles, global Session rename and real transaction
+rollback controls are exercised. Core Bun/official types pass. Public/generated,
+storage, dependencies, all 91 old migrations and 191 API identities are unchanged.
+
+Phase B remains pending: provider replay metadata, provider-executed structured
+results, native finishes, legacy model visibility/order and transcript-search
+visibility. B04 round1 and independent round2 are consumed; parent owns final
+round3 and root validation. No full F034 acceptance, new review, Git writes or
+F035/F036 work is claimed. All historical suffix evidence and F024 veto remain.
+
+## Current F034 Failed-Input Correction - 2026-11-14
+
+Parent intake verified a narrow source-valid failure bug: uncalled raw tool input
+was parsed as a JSON object. The historical failed branch now mirrors pinned V1:
+string input becomes structured `{}`, while an actual called-input record remains.
+Raw text and original source envelopes are retained exactly. Six owning cases
+cover absent/partial/null/array/complete-object raw input and the called control,
+including real file target reopen and unchanged source bytes/modes. Five cases
+failed on the unchanged candidate before the fix; the called control already
+passed. Fresh correction receipts distinguish this TDD evidence from the earlier
+successful diagnostic. Phase4 and parent pre-correction results remain immutable;
+parent owns fresh root verification, reviews and acceptance. No public/generated
+or storage surface changed, and the complete prior ledger suffix is preserved.
+
+## Current F034 Native Import Candidate - 2026-11-14
+
+The [codec/import guide](durable-event-codec.md) now covers executable folds for
+all 35 pinned types: full legacy state/messages/parts/removals/deleted aggregates,
+next assistant/tool/context/shell/retry/compaction/revert history, complete source
+witness reconciliation, trusted local parent/move placement and self-contained
+media. Import application times are distinguished from unknown mutation times;
+source authority/pending work never becomes native execution or cleanup authority.
+Foreign/workspace placement, external resources, unsettled tools and unsupported
+standalone assistant-file content refuse explicitly before writes.
+
+Seven focused owners pass 87 distinct tests repeated three times (261 executions,
+seed3414). Eight complete adjacent owners pass 317 tests, including full native
+Bus/SessionProjector/V1 migration/database/F032/transcript/blob/managed-task owners.
+That is 404 distinct tests across 15 disjoint files, not repetition totals. Actual
+production HTTP with authorization and the generated Client returns reopened
+native message/media history; source bytes/modes and rollback/cancellation controls
+remain covered. Core, Schema, Protocol, Client and Server pass separate Bun and
+official package types. Protocol -> Client -> CLI generation is byte-identical
+across two rounds (13 files, 191 unchanged operation identities). Native storage
+freshness passes; all 91 old migrations remain unchanged, with 92 native modules.
+
+Fresh Phase4 receipts retain every red/intermediate failure and expected negative
+diagnostic. Focused source AST passes after correcting four writer-owned test
+defects; pre-existing schema aliases/older test string defects remain baseline
+non-greens, not silently green. Parent owns canonical root verification and the
+two remaining full-candidate reviews. No full F034 acceptance, Git writes,
+F035/F036 work or retired F027 restrictions are claimed. All prior ledger bytes,
+the F024 failed-settlement veto and historical broader non-greens remain intact.
+
+## Current F034 Historical Fold Candidate - 2026-11-14
+
+The [codec/import guide](durable-event-codec.md) now records full bounded coherent
+source payload scanning and genuine native historical assistant/tool/compaction
+projection, retaining original input, progress checkpoints, partial failure,
+reasoning provider metadata, known usage and absent unknown facts. Source scan
+cancellation joins SQLite closure; target interruption rolls back before dispatch.
+This is not full F034 acceptance: legacy/state/removal/deletion, context/shell/retry,
+ancestry/placement, media and complete witness reconciliation remain engineering.
+
+The six focused owners pass 64 distinct tests in three randomized repetitions
+(192 executions). Disjoint adjacent selections cover 60 Bus, 126 database/F032,
+18 V1 refusal and 3 projector tests: 271 distinct tests across 12 files overall.
+Core, Schema and Client pass separate Bun/official types. Native generation ran
+Protocol -> Client -> CLI twice with 13 byte-identical outputs; the catalog still
+has 191 operations. Storage freshness and focused lint pass. Core Effect AST
+checks pass; the wider schema AST scan reports four pre-existing HEAD import
+aliases, retained as a non-green diagnostic rather than silently excluded.
+
+All earlier evidence, the complete prior ledger suffix, historical non-greens and
+the F024 failed-settlement veto remain intact. No root check, independent review,
+Git writes, F035/F036 work or retired F027 restrictions were performed. Parent
+owns fresh intake and the two remaining full-candidate review rounds.
+
+## Current F034 Limited Import Candidate - 2026-11-14
+
+The [codec/import guide](durable-event-codec.md) now records the corrected raw/typed
+source boundary, executable 35-type support/refusal registry, actual native
+deferred replay, limited atomic import and generated additive receipt migration.
+Original 91 migrations and public contracts remain unchanged. Completed
+prompt/synthetic/revert history replays through the real persistent Bus and
+SessionProjector, with logical TEXT control, source identity/time correspondence,
+opposite-codec retry and target reopen. Legacy/assistant/tool/part historical
+folds and broader transport/placement coverage remain unresolved; this is not
+full F034 acceptance or archive-only parity.
+
+The six focused owners pass 58 distinct tests across five randomized repetitions
+(290 executions). Disjoint adjacent selections cover 60 Bus, 126 database/F032,
+18 V1 refusal and 3 projector tests. Separate Bun/official Core types, focused
+lint/Effect style and storage freshness pass. Earlier reds, fixture/type errors
+and expected negative diagnostics remain in private Phase2 receipts. Parent owns
+canonical root verification and the two remaining review rounds. All historical
+non-greens and the F024 failed-settlement veto below remain unrepaired.
+
+## Current F034 writer Phase1 - 2026-11-14
+
+The [durable event codec/source boundary](durable-event-codec.md) strictly decodes
+isolated mixed TEXT/OCEZ history and validates all 35 pinned V1 type/version
+payloads in one raw read-only SQLite snapshot. The guide contains the complete
+42-row authority partition and a 35-type native mapping design, not an import
+or native projection-parity claim. Native writes remain JSON TEXT; ordinary
+B04/F026 non-TEXT refusal and all 91 migrations remain unchanged.
+
+The focused 43 tests pass ten randomized repetitions (430 executions, not 430
+distinct tests), including actual Bun/non-Bun Node adapter interoperability.
+Twenty selected ordinary refusal/admission regressions pass across two adjacent
+owner files. Initial reds, intermediate syntax/types and the timed-out Bun
+already-running-promise matcher attempt remain retained in the private evidence
+bundle; the cancellation test now explicitly joins before asserting. No full
+suite/root-check or new independent-review result is claimed by this phase.
+
+Native mapping/replay, atomic provenance storage, authoritative missing facts,
+target reopen/transport parity and the two remaining full-candidate review rounds
+remain Phase2/parent work. F024's failedSettlement veto, earlier full-suite
+non-greens, E2E13/null benchmarks and all accepted boundaries remain unrepaired
+and unneutralized. Phase1 stops for parent intake without a commit.
+
 ## Current F033 parent integration - 2026-11-14
 
 The bounded [ordinary Shell lifecycle baseline](shell-output-lifecycle.md) retains
