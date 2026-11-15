@@ -75,6 +75,16 @@ const withCategory = (category: string) => {
 
 // Loads a dialog's chunk and returns its renderer.
 async function loadDialog(kind: SessionDialogKind, context: SessionCommandContext): Promise<() => JSX.Element> {
+  if (kind === "schedules") {
+    const { DialogSchedules } = await import("@/session/schedules/dialog")
+
+    return () => {
+      const info = context.session.data.info()
+      if (!info || info.id !== context.session.identity.params.id || info.parentID) return null
+      return <DialogSchedules sessionID={info.id} projectID={info.projectID} directory={info.location.directory} />
+    }
+  }
+
   if (kind === "jump") {
     const { DialogJumpToMessage } = await import("./dialog-jump-to-message")
 
@@ -643,6 +653,22 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
         !actions.session.identity.params.id ||
         exporter.exporting({ server: server.key, sessionID: actions.session.identity.params.id }),
       onSelect: exportSession,
+    }),
+    sessionCommand({
+      id: "session.schedules",
+      title: language.t("schedules.title"),
+      slash: "schedules",
+      disabled:
+        !actions.session.identity.params.id ||
+        actions.session.data.info()?.id !== actions.session.identity.params.id ||
+        !!actions.session.data.info()?.parentID,
+      onSelect: () => {
+        const sessionID = actions.session.identity.params.id
+        const info = actions.session.data.info()
+
+        if (!sessionID || info?.id !== sessionID || info.parentID) return
+        openDialog("schedules")
+      },
     }),
     sessionCommand({
       id: "session.bookmark",

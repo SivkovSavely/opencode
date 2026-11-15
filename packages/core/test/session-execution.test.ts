@@ -84,6 +84,9 @@ import { eq, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { retirementDatabase, retireFromConnection } from "./fixture/retirement"
 import { proof } from "./fixture/historical-fence"
+import { Config } from "@opencode/core/config"
+import { Watcher } from "@opencode/core/filesystem/watcher"
+import { offlineModels } from "./fixture/models"
 
 const fixture = (database = Database.node, bus = Bus.node) =>
   AppNodeBuilder.build(
@@ -99,12 +102,77 @@ const fixture = (database = Database.node, bus = Bus.node) =>
       Session.node,
       SessionQueueRuntime.node,
     ]),
-    [Database.node.replace(database), Bus.node.replace(bus)],
+    [
+      Database.node.replace(database),
+      Bus.node.replace(bus),
+      Config.node.replace(Config.testLayer([])),
+      Watcher.node.replace(Watcher.configured({ enabled: false })),
+      offlineModels,
+    ],
   )
 const it = testEffect(fixture())
 const retirementIt = testEffect(fixture(retirementDatabase, Bus.configured({ persist: true })))
 
 describe("SessionExecution lifecycle", () => {
+  for (const mode of ["resume", "wake"] as const)
+    it.effect(`native ${mode} starts after guarded SQL admission, with independent Session progress`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const root = Session.ID.create()
+        const other = Session.ID.create()
+        yield* seedSessions(database, [root, other])
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const otherRan = yield* Deferred.make<void>()
+        const rootRan = yield* Deferred.make<void>()
+        const execution = Context.get(
+          yield* buildExecution(scope, ({ sessionID }) =>
+            sessionID === other
+              ? Deferred.succeed(otherRan, undefined)
+              : Effect.gen(function* () {
+                  const row = yield* database.db.select().from(SessionTable).where(eq(SessionTable.id, root)).get()
+                  expect(row?.title).toBe("admission committed")
+                  yield* Deferred.succeed(rootRan, undefined)
+                }).pipe(Effect.orDie),
+          ),
+          SessionExecution.Service,
+        )
+        const admitting = yield* execution
+          .withAdmission(root, (active) =>
+            Effect.gen(function* () {
+              expect(active).toBe(false)
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              expect(yield* execution.isActive(root)).toBe(false)
+              yield* database.db.transaction(
+                () =>
+                  database.db
+                    .update(SessionTable)
+                    .set({ title: "admission committed" })
+                    .where(eq(SessionTable.id, root))
+                    .run(),
+                { behavior: "immediate" },
+              )
+            }).pipe(Effect.orDie),
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(entered)
+        const competing = yield* (mode === "resume" ? execution.resume(root) : execution.wake(root, true)).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* execution.resume(other)
+        yield* Deferred.await(otherRan)
+        expect(competing.pollUnsafe()).toBeUndefined()
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(admitting)
+        yield* Fiber.join(competing)
+        yield* Deferred.await(rootRan)
+        yield* execution.awaitIdle(root)
+      }),
+    )
+
   for (const remove of [false, true])
     retirementIt.live(`prune joins an already cancelling standalone job${remove ? " after result removal" : ""}`, () =>
       Effect.gen(function* () {
@@ -4419,7 +4487,12 @@ function buildExecution(
         Layer.provide(Layer.succeed(SessionInbox.Service, inbox)),
         // Do not reuse the outer harness's selector with its already-captured Location map.
         Layer.provide(
-          AppNodeBuilder.build(Instance.node, [LocationServiceMap.node.replace(locations)]).pipe(Layer.fresh),
+          AppNodeBuilder.build(Instance.node, [
+            LocationServiceMap.node.replace(locations),
+            Config.node.replace(Config.testLayer([])),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            offlineModels,
+          ]).pipe(Layer.fresh),
         ),
       ),
       scope,

@@ -17,6 +17,7 @@ import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionQueueEntryTable } from "./queue.sql.js"
+import { ScheduleOccurrence } from "../schedule/occurrence.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable, type SessionPartData } from "./sql.js"
@@ -1267,7 +1268,7 @@ function projectSession(
         })
         // The delivery event still owns the transcript sequence; creation belongs to admission.
         const time = { created: DateTime.makeUnsafe(input.timeCreated) }
-        if (input.type === "user")
+        if (input.type === "user") {
           yield* insertMessage(db, event, {
             id: input.id,
             type: "user",
@@ -1278,6 +1279,8 @@ function projectSession(
             skills: input.payload.skills,
             time,
           })
+          yield* ScheduleOccurrence.delivered(db, event.data.sessionID, input.id)
+        }
         if (input.type === "synthetic")
           yield* insertMessage(db, event, {
             id: input.id,

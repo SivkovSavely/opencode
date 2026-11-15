@@ -44,6 +44,7 @@ import { Push } from "@opencode/schema/push"
 import { PtyTicket } from "@opencode/schema/pty-ticket"
 import { Question } from "@opencode/schema/question"
 import { Reference } from "@opencode/schema/reference"
+import { Schedule } from "@opencode/schema/schedule"
 import { AbsolutePath, RelativePath } from "@opencode/schema/schema"
 import { Session } from "@opencode/schema/session"
 import { SessionContextUsage } from "@opencode/schema/session-context-usage"
@@ -110,6 +111,7 @@ const effectTypeReferences = [
   ...namespaceTypes("PtyTicket", "@opencode/schema/pty-ticket", PtyTicket),
   ...namespaceTypes("Question", "@opencode/schema/question", Question),
   ...namespaceTypes("Reference", "@opencode/schema/reference", Reference),
+  ...namespaceTypes("Schedule", "@opencode/schema/schedule", Schedule),
   ...namespaceTypes("Session", "@opencode/schema/session", Session),
   ...namespaceTypes("SessionContextUsage", "@opencode/schema/session-context-usage", SessionContextUsage),
   ...namespaceTypes("SessionMessage", "@opencode/schema/session-message", SessionMessage),

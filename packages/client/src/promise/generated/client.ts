@@ -288,6 +288,24 @@ import type {
   ExperimentalAutomationRunOutput,
   ExperimentalAutomationDeleteInput,
   ExperimentalAutomationDeleteOutput,
+  ExperimentalAutomationRecurringPreviewInput,
+  ExperimentalAutomationRecurringPreviewOutput,
+  ExperimentalAutomationRecurringCreateInput,
+  ExperimentalAutomationRecurringCreateOutput,
+  ExperimentalAutomationRecurringListInput,
+  ExperimentalAutomationRecurringListOutput,
+  ExperimentalAutomationRecurringGetInput,
+  ExperimentalAutomationRecurringGetOutput,
+  ExperimentalAutomationRecurringUpdateInput,
+  ExperimentalAutomationRecurringUpdateOutput,
+  ExperimentalAutomationRecurringHistoryInput,
+  ExperimentalAutomationRecurringHistoryOutput,
+  ExperimentalAutomationRecurringPauseInput,
+  ExperimentalAutomationRecurringPauseOutput,
+  ExperimentalAutomationRecurringResumeInput,
+  ExperimentalAutomationRecurringResumeOutput,
+  ExperimentalAutomationRecurringDeleteInput,
+  ExperimentalAutomationRecurringDeleteOutput,
   ExperimentalArtifactsProvidersInput,
   ExperimentalArtifactsProvidersOutput,
   ExperimentalArtifactsListInput,
@@ -1929,6 +1947,147 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        recurring: {
+          preview: (input: ExperimentalAutomationRecurringPreviewInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalAutomationRecurringPreviewOutput }>(
+              {
+                method: "POST",
+                path: `/api/experimental/automation/recurring/preview`,
+                body: {
+                  sessionID: input["sessionID"],
+                  when: input["when"],
+                  conditional: input["conditional"],
+                  from: input["from"],
+                  anchor: input["anchor"],
+                  count: input["count"],
+                },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          create: (input: ExperimentalAutomationRecurringCreateInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalAutomationRecurringCreateOutput }>(
+              {
+                method: "POST",
+                path: `/api/experimental/automation/recurring`,
+                body: {
+                  sessionID: input["sessionID"],
+                  sessionState: input["sessionState"],
+                  missed: input["missed"],
+                  deferUntilIdle: input["deferUntilIdle"],
+                  limit: input["limit"],
+                  name: input["name"],
+                  when: input["when"],
+                  if: input["if"],
+                  until: input["until"],
+                  ends: input["ends"],
+                  prompt: input["prompt"],
+                },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          list: (input: ExperimentalAutomationRecurringListInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalAutomationRecurringListOutput }>(
+              {
+                method: "GET",
+                path: `/api/experimental/automation/recurring`,
+                query: { sessionID: input["sessionID"] },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          get: (input: ExperimentalAutomationRecurringGetInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalAutomationRecurringGetOutput }>(
+              {
+                method: "GET",
+                path: `/api/experimental/automation/recurring/${encodeURIComponent(input.scheduleID)}`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          update: (input: ExperimentalAutomationRecurringUpdateInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalAutomationRecurringUpdateOutput }>(
+              {
+                method: "PATCH",
+                path: `/api/experimental/automation/recurring/${encodeURIComponent(input.scheduleID)}`,
+                body: {
+                  sessionState: input["sessionState"],
+                  missed: input["missed"],
+                  deferUntilIdle: input["deferUntilIdle"],
+                  limit: input["limit"],
+                  revision: input["revision"],
+                  name: input["name"],
+                  when: input["when"],
+                  action: input["action"],
+                },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          history: (input: ExperimentalAutomationRecurringHistoryInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalAutomationRecurringHistoryOutput }>(
+              {
+                method: "GET",
+                path: `/api/experimental/automation/recurring/${encodeURIComponent(input.scheduleID)}/history`,
+                query: {
+                  sessionID: input["sessionID"],
+                  projectID: input["projectID"],
+                  directory: input["directory"],
+                  workspaceID: input["workspaceID"],
+                  before: input["before"],
+                  limit: input["limit"],
+                },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          pause: (input: ExperimentalAutomationRecurringPauseInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalAutomationRecurringPauseOutput }>(
+              {
+                method: "POST",
+                path: `/api/experimental/automation/recurring/${encodeURIComponent(input.scheduleID)}/pause`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          resume: (input: ExperimentalAutomationRecurringResumeInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalAutomationRecurringResumeOutput }>(
+              {
+                method: "POST",
+                path: `/api/experimental/automation/recurring/${encodeURIComponent(input.scheduleID)}/resume`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          delete: (input: ExperimentalAutomationRecurringDeleteInput, requestOptions?: RequestOptions) =>
+            request<ExperimentalAutomationRecurringDeleteOutput>(
+              {
+                method: "DELETE",
+                path: `/api/experimental/automation/recurring/${encodeURIComponent(input.scheduleID)}`,
+                successStatus: 204,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: true,
+              },
+              requestOptions,
+            ),
+        },
       },
       artifacts: {
         providers: (input?: ExperimentalArtifactsProvidersInput, requestOptions?: RequestOptions) =>

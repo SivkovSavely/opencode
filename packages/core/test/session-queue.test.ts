@@ -20,6 +20,8 @@ import { SessionQueueDecisionTable, SessionQueueEntryTable } from "@opencode/cor
 import { testEffect } from "./lib/effect"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { ManagedProfile } from "@opencode/core/managed-profile"
+import { Schedule } from "@opencode/schema/schedule"
+import { ScheduleOccurrenceTable } from "@opencode/core/schedule/sql"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node])))
 const scope = {
@@ -49,6 +51,81 @@ const setup = Effect.gen(function* () {
 })
 
 describe("strict experimental queue storage", () => {
+  it.effect("queue receipt and occurrence association commit or roll back together before invalidation", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const database = yield* Database.Service
+      const notifications: number[] = []
+      const queue = SessionQueueStore.make(database.db, (_sessionID, revision) =>
+        Effect.sync(() => {
+          notifications.push(revision)
+        }),
+      )
+      const scheduleID = Schedule.ID.make("sch_atomic_queue")
+      const occurrenceID = Schedule.OccurrenceID.create(scheduleID, 0)
+      const associate = (receipt: SessionQueue.Entry) =>
+        database.db
+          .insert(ScheduleOccurrenceTable)
+          .values({
+            id: occurrenceID,
+            schedule_id: scheduleID,
+            session_id: scope.sessionID,
+            scheduled_at: 0,
+            revision: 1,
+            status: "accepted",
+            queue_id: receipt.id,
+            text: "future input",
+            directory: AbsolutePath.make(scope.directory),
+            project_id: scope.projectID,
+            time_created: 0,
+            time_updated: 0,
+          })
+          .run()
+          .pipe(Effect.orDie)
+      const failed = yield* queue
+        .submit(scope, { id: occurrenceID, payload }, (receipt, existing) => {
+          expect(existing).toBe(false)
+          return associate(receipt).pipe(Effect.andThen(Effect.fail("refused after insertion")))
+        })
+        .pipe(Effect.result)
+      expect(failed).toMatchObject({ _tag: "Failure", failure: "refused after insertion" })
+      expect((yield* queue.snapshot(scope)).items).toEqual([])
+      expect(yield* database.db.select().from(ScheduleOccurrenceTable)).toEqual([])
+      expect(notifications).toEqual([])
+      const accepted = yield* queue.submit(scope, { id: occurrenceID, payload }, (receipt, existing) => {
+        expect(existing).toBe(false)
+        return associate(receipt)
+      })
+      expect(accepted.id).toBe(occurrenceID)
+      expect((yield* database.db.select().from(ScheduleOccurrenceTable))[0]?.queue_id).toBe(occurrenceID)
+      expect(notifications).toEqual([1])
+      const retry = yield* queue.submit(scope, { id: occurrenceID, payload }, (receipt, existing) =>
+        Effect.sync(() => {
+          expect(existing).toBe(true)
+          expect(receipt).toEqual(accepted)
+        }),
+      )
+      expect(retry).toEqual(accepted)
+      expect(notifications).toEqual([1])
+    }),
+  )
+
+  it.effect(
+    "a bound admission can reject an identical pre-existing queue receipt without changing ordinary retries",
+    () =>
+      Effect.gen(function* () {
+        const queue = yield* setup
+        const admitted = yield* queue.submit(scope, { id: "pre-existing", payload })
+        const rejected = yield* queue
+          .submit(scope, { id: "pre-existing", payload }, (_receipt, existing) =>
+            existing ? Effect.fail("unassociated receipt") : Effect.void,
+          )
+          .pipe(Effect.result)
+        expect(rejected).toMatchObject({ _tag: "Failure", failure: "unassociated receipt" })
+        expect(yield* queue.submit(scope, { id: "pre-existing", payload })).toEqual(admitted)
+      }),
+  )
+
   it.effect(
     "managed durable queue refuses unsafe input before inserting any receipt",
     Effect.gen(function* () {

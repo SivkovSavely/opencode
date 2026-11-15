@@ -139,6 +139,8 @@ export interface CheckInput {
   readonly mode?: CodeModeTool.Mode
   readonly tools: ReadonlyArray<string>
   readonly bindings: Readonly<Record<string, CodeMode.DataValue>>
+  /** Checks with a fixed set of authorized tools can disable the standalone fetch extension. */
+  readonly fetch?: boolean
   readonly policy: PermissionPolicy.Policy
   readonly limits: CodeMode.ExecutionLimits
   readonly services?: Context.Context<CodeModeTool.Services>

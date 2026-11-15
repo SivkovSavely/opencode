@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
 import { Database } from "bun:sqlite"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
-import { chmodSync, mkdirSync } from "node:fs"
+import { chmodSync, mkdirSync, statSync } from "node:fs"
 import path from "node:path"
 import { Cause, Effect, Exit, Layer, Schema } from "effect"
 import { layer, Service } from "@opencode/core/database/database"
@@ -18,67 +18,43 @@ import { databaseHistory, previousDatabaseHistory, previousV2Migrations } from "
 import { failedCleanupProbe, identifierProbe, resultNamesProbe, snapshotProbe } from "./fixture/database-probe"
 import { it } from "./lib/effect"
 
-for (const state of ["native", "retirement", "managed", "historical", "task", "access"] as const)
+const sharedTip = "20261030054400_job"
+const automation = "20261116043204_automation"
+const foundation = "20261114144445_recurring_schedule_foundation"
+const delivery = "20261114180048_schedule_delivery_lookup"
+
+for (const state of ["native", "queue", "retirement", "managed", "historical", "task", "access", "foundation"] as const)
   it.live(`upgrades native automation from ${state} lineage`, () =>
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()
       const filename = path.join(directory.path, "native.sqlite")
-      const retirement = new Set([
-        "20261112030338_session_retirement",
-        "20261112030400_retirement_guards",
-        "20261112040341_retirement_coverage",
-        "20261112040400_retirement_coverage_guards",
-      ])
-      const managed = new Set(["20261112101954_managed_commands", "20261112120000_managed_command_guards"])
-      const historical = new Set([
-        "20261112162425_historical_fence",
-        "20261112162500_historical_fence_guards",
-        "20261112174537_session_prune",
-        "20261112174600_prune_guards",
-      ])
-      const task = new Set([
-        "20261112235943_managed_task",
-        "20261113000000_managed_task_guards",
-        "20261113003352_managed_task_claim",
-        "20261113003400_managed_task_claim_guards",
-      ])
-      const access = new Set(["20261113133253_managed_read_only", "20261113133300_managed_read_only_guards"])
-      const receipt = "20261114025056_event_import_receipt"
-      yield* Effect.gen(function* () {
-        const db = yield* EffectDrizzleSqlite.makeWithDefaults()
-        yield* DatabaseMigration.applyOnly(
-          db,
-          migrations.filter(
-            (migration) =>
-              migration.id !== receipt &&
-              (state === "access" || !access.has(migration.id)) &&
-              (["task", "access"].includes(state) || !task.has(migration.id)) &&
-              (["historical", "task", "access"].includes(state) || !historical.has(migration.id)) &&
-              (["managed", "historical", "task", "access"].includes(state) || !managed.has(migration.id)) &&
-              (state !== "native" || !retirement.has(migration.id)),
-          ),
-        )
-      }).pipe(
-        Effect.provide(SqliteClient.layer({ filename, disableWAL: true })),
-        Effect.provideService(Global.Service, Global.make({ data: directory.path })),
-        Effect.scoped,
-      )
+      const tip = {
+        native: sharedTip,
+        queue: "20261108133446_queue_legacy",
+        retirement: "20261112040400_retirement_coverage_guards",
+        managed: "20261112120000_managed_command_guards",
+        historical: "20261112174600_prune_guards",
+        task: "20261113003400_managed_task_claim_guards",
+        access: "20261113133300_managed_read_only_guards",
+        foundation,
+      }[state]
+      yield* nativeAutomationHistory(filename, tip)
       const before = yield* Effect.promise(() => Bun.file(filename).bytes())
       yield* DatabaseCompatibility.preflight(
         filename,
         sqliteLayer({ filename, readonly: true, create: false, disableWAL: true }),
       )
       expect(Buffer.from(yield* Effect.promise(() => Bun.file(filename).bytes())).equals(before)).toBe(true)
-      yield* Effect.gen(function* () {
+      const read = Effect.gen(function* () {
         const database = yield* Service
-        expect(
-          yield* database.db.all(
-            "SELECT id FROM migration WHERE id LIKE '20261112%' OR id LIKE '20261113%' OR id LIKE '20261114%' ORDER BY id",
-          ),
-        ).toEqual([...retirement, ...managed, ...historical, ...task, ...access, receipt].sort().map((id) => ({ id })))
-        expect(
-          yield* database.db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'automation'"),
-        ).toEqual([{ name: "automation" }])
+        expect(yield* database.db.all("SELECT id FROM migration ORDER BY id")).toEqual(
+          migrations.map(({ id }) => ({ id })),
+        )
+        expect(yield* database.db.all(`SELECT id, run_count, last_run_at, last_output FROM automation`)).toEqual([
+          { id: "aut_native", run_count: 7, last_run_at: 20, last_output: "native run output" },
+        ])
+        expect(yield* database.db.all("SELECT id FROM schedule")).toEqual([])
+        expect(yield* database.db.all("SELECT id FROM schedule_occurrence")).toEqual([])
         expect(
           yield* database.db.all(
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'retirement_coverage_session_insert'",
@@ -114,6 +90,122 @@ for (const state of ["native", "retirement", "managed", "historical", "task", "a
         Effect.provideService(Global.Service, Global.make({ data: directory.path })),
         Effect.scoped,
       )
+      yield* read
+      yield* read
+    }),
+  )
+
+function nativeAutomationHistory(filename: string, forkTip = sharedTip) {
+  return Effect.gen(function* () {
+    const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+    yield* db.run("PRAGMA synchronous = OFF")
+    yield* DatabaseMigration.applyOnly(
+      db,
+      migrations.filter(({ id }) => id <= forkTip),
+    )
+    yield* DatabaseMigration.applyOnly(
+      db,
+      migrations.filter(({ id }) => id >= automation),
+    )
+    // The target shipped without the schedule table after applying automation. An interrupted
+    // upgrade has it again only once F035's foundation was committed.
+    if (forkTip < foundation) yield* db.run("DROP TABLE IF EXISTS schedule")
+    yield* db.run(`
+      INSERT INTO automation(id, project_id, directory, name, "trigger", tz, action, run_count, last_run_at, last_output, time_created, time_updated)
+      VALUES ('aut_native', 'prj_native', '/synthetic', 'Native', '{"type":"manual"}', 'UTC', '{}', 7, 20, 'native run output', 1, 21)
+    `)
+  }).pipe(
+    Effect.provide(SqliteClient.layer({ filename, disableWAL: true })),
+    Effect.provideService(Global.Service, Global.make({ data: path.dirname(filename) })),
+    Effect.scoped,
+  )
+}
+
+it.live("rolls back the target-native schedule rebuild when its journal write fails", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const filename = path.join(directory.path, "native.sqlite")
+    yield* nativeAutomationHistory(filename, "20261114025056_event_import_receipt")
+    yield* Effect.gen(function* () {
+      const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+      yield* db.run(`
+        CREATE TRIGGER _reject_foundation BEFORE INSERT ON migration WHEN NEW.id = '${foundation}'
+        BEGIN SELECT RAISE(ABORT, 'fixture journal write failure'); END
+      `)
+      const exit = yield* DatabaseMigration.apply(db).pipe(Effect.exit)
+      expect(Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "opened").toContain("fixture journal write failure")
+      expect(yield* db.all("SELECT name FROM sqlite_master WHERE name LIKE 'schedule%'")).toEqual([])
+      expect(yield* db.all(`SELECT id FROM migration WHERE id IN ('${foundation}', '${delivery}')`)).toEqual([])
+      expect(yield* db.all("SELECT id, run_count FROM automation")).toEqual([{ id: "aut_native", run_count: 7 }])
+    }).pipe(
+      Effect.provide(SqliteClient.layer({ filename, disableWAL: true })),
+      Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+      Effect.scoped,
+    )
+  }),
+)
+
+for (const [label, change, reason] of [
+  ["unknown ID", "INSERT INTO migration VALUES ('future_f035', 1)", "future_f035"],
+  ["fork hole", `INSERT INTO migration VALUES ('${delivery}', 1)`, foundation],
+  [
+    "target hole",
+    "DELETE FROM migration WHERE id = '20261116181958_automation_event_position'",
+    "automation_event_position",
+  ],
+  ["missing common migration", "DELETE FROM migration WHERE id = '20261029165540_schedule_checks'", "schedule_checks"],
+  [
+    "malformed journal entry",
+    "UPDATE migration SET time_completed = 'broken' WHERE id = '20261116043204_automation'",
+    "journal",
+  ],
+  [
+    "legacy journal claiming target lineage",
+    "CREATE TABLE __drizzle_migrations AS SELECT id AS name FROM migration; DROP TABLE migration",
+    "requires the current migration journal",
+  ],
+  ["missing automation", "DROP TABLE automation", "Missing automation"],
+  ["malformed automation", "ALTER TABLE automation DROP COLUMN last_run_at", "Incompatible automation columns"],
+  ["unexpected schedule", "CREATE TABLE schedule (id TEXT)", "Unexpected schedule"],
+  [
+    "non-TEXT event",
+    "INSERT INTO event (id, aggregate_id, seq, type, data) VALUES ('evt_f035', 'ses_f035', 1, 'f035', X'7B7D')",
+    "non-TEXT",
+  ],
+] as const)
+  it.live(`refuses F035 upgrade with ${label} before writable open`, () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const filename = path.join(directory.path, "native.sqlite")
+      yield* nativeAutomationHistory(
+        filename,
+        label === "fork hole" ? "20261114025056_event_import_receipt" : sharedTip,
+      )
+      const native = yield* Effect.acquireRelease(
+        Effect.sync(() => new Database(filename)),
+        (db) => Effect.sync(() => db.close()),
+      )
+      native.exec(`PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; ${change}`)
+      const files = [filename, `${filename}-wal`, `${filename}-shm`]
+      if (process.platform !== "win32") files.forEach((file) => chmodSync(file, 0o640))
+      // Establish SQLite's volatile WAL read mark before comparing the sidecars.
+      using reader = new Database(filename, { readonly: true })
+      reader.query("SELECT name FROM sqlite_master LIMIT 1").get()
+      const snapshot = () =>
+        Promise.all(
+          files.map(async (file) => ({
+            mode: statSync(file).mode,
+            bytes: Buffer.from(await Bun.file(file).bytes()),
+          })),
+        )
+      const before = yield* Effect.promise(snapshot)
+      const exit = yield* Layer.build(layer({ path: filename })).pipe(
+        Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+        Effect.scoped,
+        Effect.exit,
+      )
+      expect(Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "opened").toContain(reason)
+      expect(yield* Effect.promise(snapshot)).toEqual(before)
     }),
   )
 

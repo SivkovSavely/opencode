@@ -67,6 +67,7 @@ const it = testEffect(
             ),
           tools: () => Effect.succeed([]),
           awaitStartup: () => Effect.void,
+          closeAuthorization: Effect.void,
         }),
       ),
       Config.node.replace(
@@ -84,6 +85,7 @@ const it = testEffect(
       Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
       SessionExecution.node.replace(
         Layer.mock(SessionExecution.Service, {
+          awaitPrepared: () => Effect.void,
           active: Effect.succeed(new Set<Session.ID>()),
           wake: (id) =>
             Effect.sync(() => {

@@ -41,6 +41,7 @@ import type { OpenCodeEvent } from "@opencode/protocol/groups/event"
 import type { Pty } from "@opencode/schema/pty"
 import type { BlobStore } from "@opencode/schema/blob-store"
 import type { Automation } from "@opencode/schema/automation"
+import type { Schedule } from "@opencode/schema/schedule"
 import type { Artifact } from "@opencode/schema/artifact"
 import type { EnvSecret } from "@opencode/schema/env-secret"
 import type { Job } from "@opencode/schema/job"
@@ -2385,6 +2386,7 @@ export type EventSubscribeInput = {
         | "session.revert.cleared"
         | "session.revert.committed"
         | "session.queue.changed"
+        | "schedule.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"
@@ -2773,6 +2775,97 @@ export type ExperimentalAutomationDeleteOutput = void
 export type ExperimentalAutomationDeleteOperation<E = never> = (
   input: ExperimentalAutomationDeleteInput,
 ) => Effect.Effect<ExperimentalAutomationDeleteOutput, E>
+
+export type ExperimentalAutomationRecurringPreviewInput = {
+  readonly sessionID: Session.ID
+  readonly when: Schedule.When
+  readonly conditional?: boolean | undefined
+  readonly from?: DateTime.Utc | undefined
+  readonly anchor?: DateTime.Utc | undefined
+  readonly count?: number | undefined
+}
+export type ExperimentalAutomationRecurringPreviewOutput = ReadonlyArray<DateTime.Utc>
+export type ExperimentalAutomationRecurringPreviewOperation<E = never> = (
+  input: ExperimentalAutomationRecurringPreviewInput,
+) => Effect.Effect<ExperimentalAutomationRecurringPreviewOutput, E>
+
+export type ExperimentalAutomationRecurringCreateInput = {
+  readonly sessionID: Session.ID
+  readonly sessionState?: Schedule.SessionState | undefined
+  readonly missed?: Schedule.Missed | undefined
+  readonly deferUntilIdle?: boolean | undefined
+  readonly limit?: Schedule.DeliveryLimit | undefined
+  readonly name?: string | undefined
+  readonly when?: Schedule.WhenInput | undefined
+  readonly if?: Schedule.ConditionInput | undefined
+  readonly until?: Schedule.ConditionInput | undefined
+  readonly ends?: Schedule.Ends | undefined
+  readonly prompt: string
+}
+export type ExperimentalAutomationRecurringCreateOutput = Schedule.Info
+export type ExperimentalAutomationRecurringCreateOperation<E = never> = (
+  input: ExperimentalAutomationRecurringCreateInput,
+) => Effect.Effect<ExperimentalAutomationRecurringCreateOutput, E>
+
+export type ExperimentalAutomationRecurringListInput = { readonly sessionID: Session.ID }
+export type ExperimentalAutomationRecurringListOutput = ReadonlyArray<Schedule.Info>
+export type ExperimentalAutomationRecurringListOperation<E = never> = (
+  input: ExperimentalAutomationRecurringListInput,
+) => Effect.Effect<ExperimentalAutomationRecurringListOutput, E>
+
+export type ExperimentalAutomationRecurringGetInput = { readonly scheduleID: Schedule.ID }
+export type ExperimentalAutomationRecurringGetOutput = Schedule.Info
+export type ExperimentalAutomationRecurringGetOperation<E = never> = (
+  input: ExperimentalAutomationRecurringGetInput,
+) => Effect.Effect<ExperimentalAutomationRecurringGetOutput, E>
+
+export type ExperimentalAutomationRecurringUpdateInput = {
+  readonly scheduleID: Schedule.ID
+  readonly sessionState?: Schedule.SessionState | undefined
+  readonly missed?: Schedule.Missed | undefined
+  readonly deferUntilIdle?: boolean | undefined
+  readonly limit?: Schedule.DeliveryLimit | null | undefined
+  readonly revision?: number | undefined
+  readonly name?: string | undefined
+  readonly when?: Schedule.When | undefined
+  readonly action?: Schedule.Action | undefined
+}
+export type ExperimentalAutomationRecurringUpdateOutput = Schedule.Info
+export type ExperimentalAutomationRecurringUpdateOperation<E = never> = (
+  input: ExperimentalAutomationRecurringUpdateInput,
+) => Effect.Effect<ExperimentalAutomationRecurringUpdateOutput, E>
+
+export type ExperimentalAutomationRecurringHistoryInput = {
+  readonly scheduleID: Schedule.ID
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly before?: number
+  readonly limit?: number | undefined
+}
+export type ExperimentalAutomationRecurringHistoryOutput = Schedule.History
+export type ExperimentalAutomationRecurringHistoryOperation<E = never> = (
+  input: ExperimentalAutomationRecurringHistoryInput,
+) => Effect.Effect<ExperimentalAutomationRecurringHistoryOutput, E>
+
+export type ExperimentalAutomationRecurringPauseInput = { readonly scheduleID: Schedule.ID }
+export type ExperimentalAutomationRecurringPauseOutput = Schedule.Info
+export type ExperimentalAutomationRecurringPauseOperation<E = never> = (
+  input: ExperimentalAutomationRecurringPauseInput,
+) => Effect.Effect<ExperimentalAutomationRecurringPauseOutput, E>
+
+export type ExperimentalAutomationRecurringResumeInput = { readonly scheduleID: Schedule.ID }
+export type ExperimentalAutomationRecurringResumeOutput = Schedule.Info
+export type ExperimentalAutomationRecurringResumeOperation<E = never> = (
+  input: ExperimentalAutomationRecurringResumeInput,
+) => Effect.Effect<ExperimentalAutomationRecurringResumeOutput, E>
+
+export type ExperimentalAutomationRecurringDeleteInput = { readonly scheduleID: Schedule.ID }
+export type ExperimentalAutomationRecurringDeleteOutput = void
+export type ExperimentalAutomationRecurringDeleteOperation<E = never> = (
+  input: ExperimentalAutomationRecurringDeleteInput,
+) => Effect.Effect<ExperimentalAutomationRecurringDeleteOutput, E>
 
 export type ExperimentalArtifactsProvidersInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
@@ -3436,6 +3529,17 @@ export interface ExperimentalApi<E = never> {
     readonly resume: ExperimentalAutomationResumeOperation<E>
     readonly run: ExperimentalAutomationRunOperation<E>
     readonly delete: ExperimentalAutomationDeleteOperation<E>
+    readonly recurring: {
+      readonly preview: ExperimentalAutomationRecurringPreviewOperation<E>
+      readonly create: ExperimentalAutomationRecurringCreateOperation<E>
+      readonly list: ExperimentalAutomationRecurringListOperation<E>
+      readonly get: ExperimentalAutomationRecurringGetOperation<E>
+      readonly update: ExperimentalAutomationRecurringUpdateOperation<E>
+      readonly history: ExperimentalAutomationRecurringHistoryOperation<E>
+      readonly pause: ExperimentalAutomationRecurringPauseOperation<E>
+      readonly resume: ExperimentalAutomationRecurringResumeOperation<E>
+      readonly delete: ExperimentalAutomationRecurringDeleteOperation<E>
+    }
   }
   readonly artifacts: {
     readonly providers: ExperimentalArtifactsProvidersOperation<E>

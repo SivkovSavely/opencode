@@ -82,6 +82,156 @@ describe("DatabaseMigration", () => {
     }
   })
 
+  test("bootstraps both scheduling stores on a fresh database with the exact migration journal", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.apply(db, { legacyCredentials: false })
+        const journal = yield* db.all<{ id: string }>(sql`SELECT id FROM migration ORDER BY id`)
+        expect(journal.map((entry) => entry.id)).toEqual([
+          ...historicalMigrationIDs,
+          "20261125001949_artifact",
+          "20261125002931_artifact-provider",
+          "20261130201611_blob_catalog",
+          "20261201211559_inbox_wake_on_restart",
+          "20261202041631_blob_hash",
+          "20261202051500_blob_hash_cleanup",
+          "20261203211648_session_parent_time_updated",
+          "20261206024613_codemode_repl",
+          "20261206082423_codemode_repl_metadata",
+          "20261209143635_add_env_secret",
+          "20261211154827_deleted_child_report",
+        ])
+        for (const table of ["schedule", "schedule_occurrence", "automation"]) {
+          expect(yield* db.all(sql`SELECT id FROM ${sql.identifier(table)}`)).toEqual([])
+        }
+        expect(
+          yield* db.all("SELECT name FROM pragma_index_info('schedule_occurrence_queue_idx') ORDER BY seqno"),
+        ).toEqual([{ name: "queue_id" }, { name: "session_id" }])
+        expect(yield* db.all("SELECT name FROM pragma_index_info('automation_active_idx') ORDER BY seqno")).toEqual([
+          { name: "next_due_at" },
+        ])
+      }),
+    )
+  })
+
+  test("upgrades native schedules additively and retains unique occurrence audit across file reopen and projection deletion", async () => {
+    await using directory = await tmpdir("f035-storage-")
+    const filename = path.join(directory.path, "schedule.sqlite")
+    const global = Global.make({ data: directory.path })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        const foundation = migrations.findIndex(
+          (migration) => migration.id === "20261114144445_recurring_schedule_foundation",
+        )
+        expect(foundation).toBe(92)
+        yield* DatabaseMigration.applyOnly(db, migrations.slice(0, foundation))
+        yield* db.run(
+          sql`INSERT INTO project(id, worktree, sandboxes, time_created, time_updated) VALUES ('f035', '/synthetic', '[]', 0, 0)`,
+        )
+        yield* db.run(
+          sql`INSERT INTO session_v2(id, project_id, directory, slug, version, time_created, time_updated) VALUES ('ses_f035', 'f035', '/synthetic', 'synthetic', 'fixture', 0, 0)`,
+        )
+        yield* db.run(
+          sql`INSERT INTO schedule(id, session_id, action, "when", tz, remaining_runs, run_count, time_created, time_updated) VALUES ('sch_f035', 'ses_f035', '{"type":"prompt","prompt":"fixture"}', '{"type":"every","every":"1 hour"}', 'UTC', 2, 3, 0, 0)`,
+        )
+      }).pipe(
+        Effect.provideService(Global.Service, global),
+        Effect.provide(SqliteClient.layer({ filename })),
+        Effect.scoped,
+      ),
+    )
+    const use = <A, E>(effect: Effect.Effect<A, E, Database.Service>) =>
+      Effect.runPromise(
+        effect.pipe(
+          Effect.provide(Database.layer({ path: filename })),
+          Effect.provideService(Global.Service, global),
+          Effect.scoped,
+        ),
+      )
+    await use(
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        expect(
+          yield* database.db.get(
+            sql`SELECT revision, anchor, session_state, missed, defer_until_idle, delivery_limit, delivered_count, remaining_runs, run_count FROM schedule WHERE id = 'sch_f035'`,
+          ),
+        ).toEqual({
+          revision: 1,
+          anchor: null,
+          session_state: "always",
+          missed: "latest",
+          defer_until_idle: 0,
+          delivery_limit: null,
+          delivered_count: 0,
+          remaining_runs: 2,
+          run_count: 3,
+        })
+        expect(
+          yield* database.db.all(
+            sql`SELECT name FROM pragma_index_info('schedule_occurrence_queue_idx') ORDER BY seqno`,
+          ),
+        ).toEqual([{ name: "queue_id" }, { name: "session_id" }])
+        yield* database.db.run(
+          sql`INSERT INTO schedule_occurrence(id, schedule_id, session_id, scheduled_at, revision, status, directory, project_id, time_created, time_updated) VALUES ('occ_sch_f035_1', 'sch_f035', 'ses_f035', 1, 1, 'accepted', '/synthetic', 'f035', 0, 0)`,
+        )
+        const duplicate = yield* database.db
+          .run(
+            sql`INSERT INTO schedule_occurrence(id, schedule_id, session_id, scheduled_at, revision, status, directory, project_id, time_created, time_updated) VALUES ('another', 'sch_f035', 'ses_f035', 1, 2, 'accepted', '/synthetic', 'f035', 0, 0)`,
+          )
+          .pipe(Effect.result)
+        expect(duplicate._tag).toBe("Failure")
+        const rollback = yield* database.db
+          .transaction(() =>
+            Effect.gen(function* () {
+              yield* database.db.run(sql`UPDATE schedule_occurrence SET status = 'delivered'`)
+              return yield* Effect.fail("synthetic rollback")
+            }),
+          )
+          .pipe(Effect.result)
+        expect(rollback._tag).toBe("Failure")
+        expect(yield* database.db.get(sql`SELECT status FROM schedule_occurrence`)).toEqual({ status: "accepted" })
+        yield* database.db.run(sql`DELETE FROM session_v2 WHERE id = 'ses_f035'`)
+        expect(yield* database.db.get(sql`SELECT id FROM schedule`)).toBeUndefined()
+        expect(yield* database.db.get(sql`SELECT id, status FROM schedule_occurrence`)).toEqual({
+          id: "occ_sch_f035_1",
+          status: "accepted",
+        })
+      }),
+    )
+    const raced = await Promise.all(
+      ["left", "right"].map((side) =>
+        use(
+          Effect.gen(function* () {
+            const database = yield* Database.Service
+            return yield* database.db
+              .run(
+                sql`INSERT INTO schedule_occurrence(id, schedule_id, session_id, scheduled_at, revision, status, directory, project_id, time_created, time_updated) VALUES (${`race_${side}`}, 'sch_f035', 'ses_f035', 2, 1, 'discarded', '/synthetic', 'f035', 0, 0)`,
+              )
+              .pipe(Effect.result)
+          }),
+        ),
+      ),
+    )
+    expect(raced.map((result) => result._tag).sort()).toEqual(["Failure", "Success"])
+    await use(
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        expect(
+          yield* database.db.get(
+            sql`SELECT id, status, directory, project_id FROM schedule_occurrence WHERE scheduled_at = 1`,
+          ),
+        ).toEqual({
+          id: "occ_sch_f035_1",
+          status: "accepted",
+          directory: "/synthetic",
+          project_id: "f035",
+        })
+      }),
+    )
+  })
+
   test("defaults missing workspace names while preserving legacy workspace data", async () => {
     await run(
       Effect.gen(function* () {
@@ -631,7 +781,7 @@ describe("DatabaseMigration", () => {
     )
   })
 
-  test("moves plain live schedules to automations and drops the schedule table", async () => {
+  test("retains schedules without converting even eligible rows to automations", async () => {
     await run(
       Effect.gen(function* () {
         const db = yield* makeDb
@@ -659,41 +809,19 @@ describe("DatabaseMigration", () => {
 
         yield* DatabaseMigration.applyOnly(db, [automationMigration, automationEventPosition, automationActiveIndex])
 
+        expect(yield* db.all(sql`SELECT id, event_position FROM automation`)).toEqual([])
+        expect(yield* db.all(sql`SELECT id, status, remaining_runs FROM schedule ORDER BY id`)).toEqual([
+          { id: "sch_counted", status: "active", remaining_runs: 2 },
+          { id: "sch_cron", status: "active", remaining_runs: null },
+          { id: "sch_done", status: "done", remaining_runs: null },
+          { id: "sch_gated", status: "active", remaining_runs: null },
+          { id: "sch_in", status: "paused", remaining_runs: null },
+        ])
         expect(
           yield* db.all(
-            sql`SELECT id, project_id, session_id, directory, name, "trigger", action, status, next_due_at, run_count, last_message_id, event_position FROM automation ORDER BY id`,
+            sql`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'schedule_%' ORDER BY name`,
           ),
-        ).toEqual([
-          {
-            id: "aut_cron",
-            project_id: "prj_1",
-            session_id: "ses_1",
-            directory: "/repo",
-            name: "morning",
-            trigger: '{"type":"cron","cron":"0 9 * * *"}',
-            action: '{"type":"prompt","prompt":"check the build","to":{"session":"ses_1"}}',
-            status: "active",
-            next_due_at: 60000,
-            run_count: 2,
-            last_message_id: "msg_sch_cron_2",
-            event_position: null,
-          },
-          {
-            id: "aut_in",
-            project_id: "prj_1",
-            session_id: "ses_1",
-            directory: "/repo",
-            name: "check the build",
-            trigger: '{"type":"at","at":"1970-01-01T00:01:00.000Z"}',
-            action: '{"type":"prompt","prompt":"check the build","to":{"session":"ses_1"}}',
-            status: "paused",
-            next_due_at: 60000,
-            run_count: 2,
-            last_message_id: "msg_sch_in_2",
-            event_position: null,
-          },
-        ])
-        expect(yield* db.all(sql`SELECT name FROM sqlite_master WHERE name LIKE 'schedule%'`)).toEqual([])
+        ).toEqual([{ name: "schedule_due_idx" }, { name: "schedule_session_idx" }])
       }),
     )
   })

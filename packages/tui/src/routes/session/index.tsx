@@ -62,6 +62,7 @@ import { useDialog } from "../../ui/dialog"
 import { clickedLink } from "../../ui/link"
 import { DialogSelect } from "../../ui/dialog-select"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
+import { DialogSchedules } from "../../component/dialog-schedules"
 import { TodoItem } from "../../component/todo-item"
 import { DialogImagePreview } from "../../component/dialog-image-preview"
 import { createMediaSource } from "../../component/media-source"
@@ -1263,6 +1264,19 @@ export function Session(props: {
   ]
 
   const baseCommands = createMemo(() => [
+    {
+      title: "Recurring schedules",
+      id: "session.recurring",
+      group: "Session",
+      slash: { name: "recurring" },
+      run: () => {
+        const info = session()
+        if (!info) return
+        dialog.replace(() => (
+          <DialogSchedules sessionID={info.id} projectID={info.projectID} directory={info.location.directory} />
+        ))
+      },
+    },
     {
       title: "Rename session",
       id: "session.rename",

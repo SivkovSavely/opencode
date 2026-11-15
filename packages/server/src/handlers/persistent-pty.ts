@@ -55,6 +55,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const mediaGet = yield* makeMediaGet
     const blob = yield* makeBlob
     const automation = yield* makeAutomation
+    const recurring = yield* makeRecurringAutomation
     const machine = yield* makeMachine
     const machineLink = yield* makeMachineLink
     const browserTunnel = yield* makeBrowserTunnel
@@ -157,6 +158,15 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handle("automation.resume", (ctx) => automation.resume(ctx.params.automationID))
       .handle("automation.run", (ctx) => automation.run(ctx.params.automationID))
       .handle("automation.delete", (ctx) => automation.remove(ctx.params.automationID))
+      .handle("automation.recurring.create", (ctx) => recurring.create(ctx.payload))
+      .handle("automation.recurring.list", (ctx) => recurring.list(ctx.query.sessionID))
+      .handle("automation.recurring.get", (ctx) => recurring.get(ctx.params.scheduleID))
+      .handle("automation.recurring.update", (ctx) => recurring.update(ctx.params.scheduleID, ctx.payload))
+      .handle("automation.recurring.preview", (ctx) => recurring.preview(ctx.payload))
+      .handle("automation.recurring.history", (ctx) => recurring.history(ctx.params.scheduleID, ctx.query))
+      .handle("automation.recurring.pause", (ctx) => recurring.pause(ctx.params.scheduleID))
+      .handle("automation.recurring.resume", (ctx) => recurring.resume(ctx.params.scheduleID))
+      .handle("automation.recurring.delete", (ctx) => recurring.remove(ctx.params.scheduleID))
       .handle(
         "persistentPty.read",
         Effect.fnUntraced(function* (ctx) {

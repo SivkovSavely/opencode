@@ -35,11 +35,80 @@ import { EventImport } from "../src/database/event-import.js"
 import { EventTable } from "../src/event/sql.js"
 import { EventImportReceiptTable } from "../src/database/event-import.sql.js"
 import { sourceDDL, membershipSQL, payloads } from "./fixture/event-source.js"
+import { Schedule } from "../src/schedule.js"
+import { Session } from "../src/session.js"
+import { SessionExecution } from "../src/session/execution.js"
+import { Instance } from "../src/instance/service.js"
+import { ScheduleTable } from "../src/schedule/sql.js"
 
 const nodes = LayerNode.group([Database.node, Bus.node, SessionStore.node, SessionProjector.node, SessionInbox.node])
 const it = testEffect(Layer.succeed(ManagedAccess.Policy, []))
 const agent = Agent.ID.make("reviewer")
 const policy = [{ action: "shell", resource: "blocked*", effect: "deny" as const }]
+
+it.live("Schedule refuses a genuinely reserved and projected native managed child before Location preparation", () =>
+  Effect.gen(function* () {
+    const temporary = yield* tmpdirScoped()
+    const first = yield* connection(path.join(temporary.path, "schedule-managed.sqlite"), temporary.path)
+    const root = yield* seed(first, temporary.path)
+    const call = yield* captured(first, root)
+    yield* pending(first, call)
+    expect((yield* ManagedTask.read(first.db, call.input.sessionID))?.projected).toBe(true)
+    const context = yield* Layer.buildWithScope(
+      LayerNode.compile(Schedule.node, {
+        replacements: [
+          Database.node.replace(Layer.succeed(Database.Service, { db: first.db })),
+          Bus.node.replace(Layer.succeed(Bus.Service, first.bus)),
+          Session.node.replace(
+            Layer.mock(Session.Service, {
+              revert: {
+                stage: () => Effect.die("unused revert"),
+                clear: () => Effect.die("unused revert"),
+                commit: () => Effect.die("unused revert"),
+              },
+              get: (sessionID) =>
+                first.store
+                  .get(sessionID)
+                  .pipe(
+                    Effect.flatMap((session) =>
+                      session ? Effect.succeed(session) : Effect.fail(new Session.NotFoundError({ sessionID })),
+                    ),
+                  ),
+            }),
+          ),
+          SessionExecution.node.replace(Layer.succeed(SessionExecution.Service, SessionExecution.noop())),
+          Instance.node.replace(
+            Layer.mock(Instance.Service, {
+              provide: () => () => Effect.die("Managed child must not prepare a Location"),
+            }),
+          ),
+        ],
+      }),
+      first.scope,
+    )
+    const schedules = Context.get(context, Schedule.Service)
+    const result = yield* schedules
+      .create({
+        sessionID: call.input.sessionID,
+        when: { type: "every", every: "1 minute" },
+        action: { type: "prompt", prompt: "must not prepare" },
+      })
+      .pipe(Effect.exit)
+    expect(Exit.isFailure(result)).toBe(true)
+    expect(String(result)).toContain("Managed Task membership cannot own schedules")
+    const conditional = yield* schedules
+      .create({
+        sessionID: call.input.sessionID,
+        when: { type: "every", every: "1 minute" },
+        if: { type: "shell", run: "must never reach the host" },
+        action: { type: "prompt", prompt: "must not prepare a managed check" },
+      })
+      .pipe(Effect.exit)
+    expect(Exit.isFailure(conditional)).toBe(true)
+    expect(String(conditional)).toContain("Managed Task membership cannot own schedules")
+    expect(yield* first.db.select().from(ScheduleTable)).toEqual([])
+  }),
+)
 
 it.live("historical import cannot consume a real native managed Task reservation or its creation authority", () =>
   Effect.gen(function* () {

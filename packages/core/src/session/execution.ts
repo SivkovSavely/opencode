@@ -1261,6 +1261,7 @@ export const layer = Layer.effect(
         }),
       active: coordinator.active,
       isActive: coordinator.isActive,
+      withAdmission: coordinator.withAdmission,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
           HangDiagnostics.diagnostics.mark("stop.requested", { sessionID, phase, cause: "user" })
@@ -1475,6 +1476,7 @@ export const noop = () =>
     recoverChild: () => Effect.succeed(false),
     active: Effect.succeed(new Set()),
     isActive: () => Effect.succeed(false),
+    withAdmission: (_sessionID, admit) => Effect.suspend(() => admit(false)),
     resume: () => Effect.void,
     wake: () => Effect.void,
     retryNow: () => Effect.succeed(false),

@@ -28,6 +28,7 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { ReferenceInstructions } from "@opencode/core/reference/instructions"
 import { Session } from "@opencode/core/session"
+import { Schedule } from "@opencode/core/schedule"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
 import { SessionQueueMessageTable } from "@opencode/core/session/queue.sql"
@@ -65,6 +66,10 @@ import { testEffect } from "./lib/effect"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { host } from "./plugin/host"
+import { Watcher } from "@opencode/core/filesystem/watcher"
+import { LocationLifecycle } from "@opencode/core/location-lifecycle"
+import { ScheduleTable } from "@opencode/core/schedule/sql"
+import { SessionQueue } from "@opencode/schema/session-queue"
 
 class QueueBusFixture extends Context.Service<
   QueueBusFixture,
@@ -73,6 +78,7 @@ class QueueBusFixture extends Context.Service<
     afterTransaction: Effect.Effect<void>
     beforeContext: Effect.Effect<void>
     beforeSelect: Effect.Effect<void>
+    beforeResolve: Effect.Effect<void>
     nativeCompaction: boolean
   }
 >()("test/QueueBus") {}
@@ -81,6 +87,7 @@ const queueBusLayer = Layer.sync(QueueBusFixture, () => ({
   afterTransaction: Effect.void,
   beforeContext: Effect.void,
   beforeSelect: Effect.void,
+  beforeResolve: Effect.void,
   nativeCompaction: false,
 }))
 const queueBusNode = Node.makeGlobalNode({
@@ -219,6 +226,7 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
   AppNodeBuilder.build(
     LayerNode.group([
       Session.node,
+      Schedule.node,
       SessionQueueRuntime.node,
       SessionExecution.node,
       SessionRetirement.node,
@@ -237,6 +245,7 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
     [
       offlineModels,
       Bus.node.replace(observedBus),
+      Watcher.node.replace(Watcher.configured({ enabled: false })),
       Database.node.replace(
         Database.node.mapLayer((layer) =>
           Layer.effect(
@@ -264,6 +273,7 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
           Schema.decodeUnknownSync(Document)({
             type: "document",
             info: {
+              experimental: { schedules: true },
               commands: {
                 review: { agent: "reviewer", template: "Review $ARGUMENTS" },
                 override: { agent: "reviewer", model: "queue-fixture/command-model", template: "Override $ARGUMENTS" },
@@ -324,30 +334,36 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
                     }),
                   ),
                 resolve: (session) =>
-                  Effect.succeed(
-                    SessionRunnerModel.resolved(
-                      probe.nativeCompaction
-                        ? LanguageModel.update(nativeCompaction, {
-                            id: session.model?.id ?? ref.id,
-                            route: nativeCompaction.route.with({
-                              compact: { endpoint: nativeCompaction.route.compact.endpoint },
+                  probe.beforeResolve.pipe(
+                    Effect.as(
+                      SessionRunnerModel.resolved(
+                        probe.nativeCompaction
+                          ? LanguageModel.update(nativeCompaction, {
+                              id: session.model?.id ?? ref.id,
+                              route: nativeCompaction.route.with({
+                                compact: { endpoint: nativeCompaction.route.compact.endpoint },
+                              }),
+                            })
+                          : LanguageModel.make({
+                              id: session.model?.id ?? ref.id,
+                              provider: session.model?.providerID ?? providerID,
+                              route: OpenAIChat.route.with({
+                                temperature:
+                                  session.model?.variant === "low"
+                                    ? 0.1
+                                    : session.model?.variant === "high"
+                                      ? 0.9
+                                      : 0.5,
+                              }),
                             }),
-                          })
-                        : LanguageModel.make({
-                            id: session.model?.id ?? ref.id,
-                            provider: session.model?.providerID ?? providerID,
-                            route: OpenAIChat.route.with({
-                              temperature:
-                                session.model?.variant === "low" ? 0.1 : session.model?.variant === "high" ? 0.9 : 0.5,
-                            }),
-                          }),
-                      {
-                        capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
-                        cost: [],
-                        limit: { context: 200_000, output: 1000 },
-                        variant: session.model?.variant,
-                        ...(probe.nativeCompaction ? { compaction: { type: "native" as const } } : {}),
-                      },
+                        {
+                          capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+                          cost: [],
+                          limit: { context: 200_000, output: 1000 },
+                          variant: session.model?.variant,
+                          ...(probe.nativeCompaction ? { compaction: { type: "native" as const } } : {}),
+                        },
+                      ),
                     ),
                   ),
               }
@@ -460,6 +476,203 @@ it.effect("a captured queue-to-steer prompt keeps its native admission creation 
     ])
   }),
 )
+
+for (const barrier of ["disposed", "disposed-error", "draining", "retired"] as const)
+  it.effect(`actual scheduled selection cannot admit after the native runtime is ${barrier}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const schedules = yield* Schedule.Service
+      const execution = yield* SessionExecution.Service
+      const probe = yield* QueueBusFixture
+      const instances = yield* Instance.Service
+      const client = yield* TestLLM.Test
+      const database = yield* Database.Service
+      const scheduled = yield* schedules.create({
+        sessionID: fixture.session.id,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "lifecycle fence" },
+      })
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      probe.beforeResolve = Deferred.succeed(entered, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+        Effect.andThen(barrier === "disposed-error" ? Effect.die("selection failed after disposal") : Effect.void),
+      )
+      const firing = yield* schedules.tick.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      if (barrier.startsWith("disposed"))
+        yield* LocationLifecycle.Service.use((lifecycle) => lifecycle.shutdown).pipe(instances.provide(fixture.session))
+      if (barrier === "draining") {
+        yield* execution.configureRuntime(false)
+        yield* execution.requestRuntime("shutdown")
+      }
+      if (barrier === "retired") yield* execution.retire(fixture.session.id)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(firing)
+      expect((yield* schedules.history({ scheduleID: scheduled.id, sessionID: fixture.session.id })).items).toEqual([])
+      expect((yield* schedules.get(scheduled.id)).runCount).toBe(0)
+      expect(yield* client.requests()).toHaveLength(0)
+      if (barrier.startsWith("disposed"))
+        expect(
+          yield* database.db
+            .select({ outcome: ScheduleTable.last_outcome, retry: ScheduleTable.retry_at })
+            .from(ScheduleTable)
+            .where(eq(ScheduleTable.id, scheduled.id))
+            .get(),
+        ).toEqual({ outcome: null, retry: null })
+    }),
+  )
+
+it.effect("a Location already closed before selected-path acquisition cannot record a scheduled retry", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    const schedules = yield* Schedule.Service
+    const instances = yield* Instance.Service
+    const database = yield* Database.Service
+    const scheduled = yield* schedules.create({
+      sessionID: fixture.session.id,
+      when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+      action: { type: "prompt", prompt: "disposed before lifecycle acquisition" },
+    })
+    yield* LocationLifecycle.Service.use((lifecycle) => lifecycle.shutdown).pipe(instances.provide(fixture.session))
+    yield* schedules.tick
+    expect(
+      yield* database.db
+        .select({ outcome: ScheduleTable.last_outcome, retry: ScheduleTable.retry_at })
+        .from(ScheduleTable)
+        .where(eq(ScheduleTable.id, scheduled.id))
+        .get(),
+    ).toEqual({ outcome: null, retry: null })
+    expect((yield* schedules.history({ scheduleID: scheduled.id, sessionID: fixture.session.id })).items).toEqual([])
+  }),
+)
+
+for (const barrier of ["disposed", "draining", "retired"] as const)
+  it.effect(`a pending native conditional check cannot admit after ${barrier}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const schedules = yield* Schedule.Service
+      const instances = yield* Instance.Service
+      const execution = yield* SessionExecution.Service
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      let checking = false
+      yield* Effect.gen(function* () {
+        const agents = yield* Agent.Service
+        yield* agents.transform((editor) =>
+          editor.update(Agent.ID.make("build"), (agent) => {
+            agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+          }),
+        )
+        const tools = yield* Tool.Service
+        yield* tools.transform((editor) =>
+          editor.add({
+            name: "scheduled_check",
+            description: "Private synthetic conditional barrier",
+            input: Schema.Struct({}),
+            output: Schema.Boolean,
+            execute: () =>
+              Effect.gen(function* () {
+                if (checking) {
+                  yield* Deferred.succeed(entered, undefined)
+                  yield* Deferred.await(release)
+                }
+                return { output: true }
+              }),
+          }),
+        )
+      }).pipe(instances.provide(fixture.session))
+      const schedule = yield* schedules.create({
+        sessionID: fixture.session.id,
+        when: { type: "every", every: "1 minute" },
+        if: { type: "code", code: "return await tools.scheduled_check({})" },
+        action: { type: "prompt", prompt: "conditional lifecycle" },
+      })
+      checking = true
+      yield* TestClock.adjust("1 minute")
+      const firing = yield* schedules.tick.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      if (barrier === "disposed")
+        yield* LocationLifecycle.Service.use((lifecycle) => lifecycle.shutdown).pipe(instances.provide(fixture.session))
+      if (barrier === "draining") {
+        yield* execution.configureRuntime(false)
+        yield* execution.requestRuntime("shutdown")
+      }
+      if (barrier === "retired") yield* execution.retire(fixture.session.id)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(firing)
+      expect((yield* schedules.get(schedule.id)).runCount).toBe(0)
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID: fixture.session.id })).items).toEqual([])
+      expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+    }),
+  )
+
+for (const outcome of ["success", "model-error"] as const)
+  it.effect(`scheduled captured selection reaches the native materializer after defaults change with ${outcome}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const schedules = yield* Schedule.Service
+      const execution = yield* SessionExecution.Service
+      const client = yield* TestLLM.Test
+      const bus = yield* Bus.Service
+      yield* fixture.queue.update(
+        fixture.scope,
+        {
+          revision: 0,
+          mutation: { action: "pause", paused: true },
+        },
+        { wake: false },
+      )
+      const scheduled = yield* schedules.create({
+        sessionID: fixture.session.id,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "Original scheduled input" },
+        limit: 1,
+      })
+      yield* schedules.tick
+      yield* execution.awaitIdle(fixture.session.id)
+      const accepted = (yield* schedules.history({ scheduleID: scheduled.id, sessionID: fixture.session.id })).items[0]
+      expect(accepted).toMatchObject({ status: "accepted", selection: { agent: "build", model: ref } })
+      expect(yield* client.requests()).toHaveLength(0)
+      yield* bus.publish(SessionEvent.AgentSelected, {
+        sessionID: fixture.session.id,
+        agent: Agent.ID.make("reviewer"),
+      })
+      yield* bus.publish(SessionEvent.ModelSelected, {
+        sessionID: fixture.session.id,
+        model: { ...ref, id: Model.ID.make("changed-default"), variant: Model.VariantID.make("high") },
+      })
+      yield* client.push(
+        outcome === "success"
+          ? TestLLM.text("Scheduled answer", "scheduled-answer")
+          : Stream.fail(
+              RequestExecutor.httpFailure({
+                message: "Synthetic model failure",
+                url: "https://provider.test/chat",
+                status: 400,
+              }),
+            ),
+      )
+      yield* fixture.queue.resume(fixture.scope)
+      yield* execution.awaitIdle(fixture.session.id)
+      const messages = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
+      expect(messages.filter((message) => message.type === "user")).toMatchObject([
+        { text: "Original scheduled input" },
+      ])
+      const requests = yield* client.requests()
+      expect(requests).toHaveLength(1)
+      const request = requests[0]
+      if (!request) return yield* Effect.die("No captured scheduled request")
+      expect(String(request.model.id)).toBe(String(ref.id))
+      expect((yield* compileRequest(request)).body).toMatchObject({ temperature: 0.1 })
+      expect(yield* schedules.get(scheduled.id)).toMatchObject({ status: "done", deliveredCount: 1, runCount: 1 })
+      expect(
+        (yield* schedules.history({ scheduleID: scheduled.id, sessionID: fixture.session.id })).items[0],
+      ).toMatchObject({ id: accepted.id, queueID: accepted.queueID, status: "delivered" })
+    }),
+  )
 
 const compactionIt = testEffect(layer(compactionClient).pipe(Layer.provideMerge(compactionHTTP)))
 for (const reason of ["manual", "queued", "queued-stop", "queued-steer", "auto", "overflow", "native"] as const)
@@ -1705,6 +1918,141 @@ it.effect("runtime drain lets an already-delivered manual compaction finish its 
       ),
     ).toMatchObject({ type: "compaction", status: "completed" })
     expect(yield* execution.runtimeStatus).toMatchObject({ phase: "stopping", active: 0, parked: 1 })
+  }),
+)
+
+it.live("scheduled admission releases SQL and its gate with native queue operations and a Job finalizer held", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    const schedules = yield* Schedule.Service
+    const instances = yield* Instance.Service
+    const execution = yield* SessionExecution.Service
+    const database = yield* Database.Service
+    const probe = yield* QueueBusFixture
+    const jobs = yield* Job.Service
+    const jobStarted = yield* Deferred.make<void>()
+    const finalizing = yield* Deferred.make<void>()
+    const releaseJob = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(releaseJob, undefined))
+    yield* jobs.start({
+      id: "scheduled-held-native-job",
+      type: "private-synthetic",
+      run: Deferred.succeed(jobStarted, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.ensuring(Deferred.succeed(finalizing, undefined).pipe(Effect.andThen(Deferred.await(releaseJob)))),
+      ),
+    })
+    yield* Deferred.await(jobStarted)
+    const cancellation = yield* jobs
+      .cancel("scheduled-held-native-job")
+      .pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(finalizing)
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+    yield* Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "prompt", () =>
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      )
+    }).pipe(instances.provide(fixture.session))
+    const ordinary = yield* fixture.queue
+      .submit(
+        fixture.scope,
+        {
+          id: "held-native-queue-operation",
+          delivery: "steer",
+          payload: { kind: "prompt", agent: Agent.ID.make("build"), model: ref, text: "ordinary held hook" },
+        },
+        { wake: false },
+      )
+      .pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(entered)
+    const schedule = yield* schedules.create({
+      sessionID: fixture.session.id,
+      when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+      action: { type: "prompt", prompt: "scheduled alongside held operation" },
+    })
+    let observed = false
+    probe.before = (type) =>
+      type !== SessionQueue.Changed.type
+        ? Effect.void
+        : Effect.gen(function* () {
+            probe.before = () => Effect.void
+            // Re-entry would deadlock if notification still owned the admission gate or SQL writer.
+            yield* execution
+              .withAdmission(fixture.session.id, () =>
+                database.db.transaction(
+                  () =>
+                    Effect.gen(function* () {
+                      expect((yield* schedules.get(schedule.id)).runCount).toBe(1)
+                      expect(yield* jobs.get("scheduled-held-native-job")).toMatchObject({ status: "cancelled" })
+                      observed = true
+                    }),
+                  { behavior: "immediate" },
+                ),
+              )
+              .pipe(Effect.orDie)
+            yield* Deferred.succeed(release, undefined)
+            yield* Deferred.succeed(releaseJob, undefined)
+          })
+    yield* schedules.tick
+    yield* Fiber.join(ordinary)
+    yield* Fiber.join(cancellation)
+    yield* execution.awaitIdle(fixture.session.id)
+    expect(observed).toBe(true)
+    expect((yield* schedules.get(schedule.id)).runCount).toBe(1)
+  }),
+)
+
+it.live("scheduled idle deferral observes real terminal settlement through successor wake and cleanup", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    const schedules = yield* Schedule.Service
+    const execution = yield* SessionExecution.Service
+    const client = yield* TestLLM.Test
+    const bus = yield* Bus.Service
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+    let held = false
+    const unsubscribe = yield* bus.listen((event) => {
+      if (held || event.type !== SessionEvent.Execution.Succeeded.type) return Effect.void
+      held = true
+      return Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+    })
+    yield* client.push(TestLLM.text("first settled", "scheduled-first-settlement"))
+    yield* fixture.sessions.prompt({ sessionID: fixture.session.id, text: "initial", resume: false })
+    const work = yield* execution.resume(fixture.session.id).pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(entered)
+    expect(yield* execution.isActive(fixture.session.id)).toBe(true)
+    const schedule = yield* schedules.create({
+      sessionID: fixture.session.id,
+      when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+      sessionState: "idle",
+      deferUntilIdle: true,
+      limit: 1,
+      action: { type: "prompt", prompt: "after terminal cleanup" },
+    })
+    yield* schedules.tick
+    const deferred = (yield* schedules.history({ scheduleID: schedule.id, sessionID: fixture.session.id })).items
+    expect(deferred).toMatchObject([{ status: "deferred" }])
+    expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+    // This native wake coalesces on the settling execution; it must not expose an idle gap.
+    yield* execution.wake(fixture.session.id)
+    expect(yield* execution.isActive(fixture.session.id)).toBe(true)
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(work)
+    yield* execution.awaitIdle(fixture.session.id)
+    yield* unsubscribe
+    expect(yield* execution.isActive(fixture.session.id)).toBe(false)
+    yield* client.push(TestLLM.text("scheduled delivered", "scheduled-after-settlement"))
+    yield* schedules.tick
+    yield* execution.awaitIdle(fixture.session.id)
+    expect((yield* schedules.history({ scheduleID: schedule.id, sessionID: fixture.session.id })).items).toMatchObject([
+      { id: deferred[0]?.id, status: "delivered" },
+    ])
+    expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "done", deliveredCount: 1 })
   }),
 )
 

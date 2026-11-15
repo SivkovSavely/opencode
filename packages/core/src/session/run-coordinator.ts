@@ -3,6 +3,7 @@ export * as SessionRunCoordinator from "./run-coordinator.js"
 import { withoutParentSpan } from "@opencode/util/observability/tracing"
 import { Deferred, Effect, Exit, Fiber, FiberSet, Scope } from "effect"
 import type { Promotable } from "./inbox.js"
+import { KeyedMutex } from "../effect/keyed-mutex.js"
 
 /** Serializes execution for each key while allowing different keys to run concurrently. */
 export interface Coordinator<Key, E, Reason = never> {
@@ -12,13 +13,22 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly draining: Effect.Effect<ReadonlySet<Key>>
   /** Checks ownership for one key, including cleanup and terminal settlement. */
   readonly isActive: (key: Key) => Effect.Effect<boolean>
-  /**
-   * Starts an execution while idle, or joins the active execution and returns its exit.
-   * `continued` starts it inside an interrupted turn instead of at fresh work.
-   */
-  readonly run: (key: Key, options?: { readonly continued?: boolean }) => Effect.Effect<void, E>
-  /** Rings the doorbell: an idle key starts an execution; an active one drains again before settling. */
-  readonly wake: (key: Key, scope?: Promotable) => Effect.Effect<void>
+  /** Short admission only: no execution joins, preparation, queue operations or wake inside. */
+  readonly withAdmission: <A, E2, R>(
+    key: Key,
+    admit: (active: boolean) => Effect.Effect<A, E2, R>,
+  ) => Effect.Effect<A, E2, R>
+  /** Run a short operation with either no local owner or a fully started local owner. */
+  readonly withStarted: <A, E2, R>(
+    key: Key,
+    admit: (active: boolean) => Effect.Effect<A, E2, R>,
+  ) => Effect.Effect<A, E2, R>
+  /** Joins the current period, authorizing and forcing an unopened start, or reserves a successor after Stop or refusal. */
+  readonly run: (key: Key, user?: boolean, continued?: boolean) => Effect.Effect<void, E>
+  /** After local settlement, checks readiness and reserves an idle execution under admission. */
+  readonly runWhenIdle: (key: Key, prepare: Effect.Effect<(() => void) | undefined, E>) => Effect.Effect<boolean, E>
+  /** Rings the doorbell. User authorization travels only with this start or pending wake. */
+  readonly wake: (key: Key, scope?: Promotable, user?: boolean) => Effect.Effect<void>
   /**
    * Stops the active execution and clears its doorbell. No-op when idle. Resolves once the
    * interruption is accepted, not when cleanup settles: the execution fiber finishes its
@@ -64,8 +74,8 @@ type Execution<E, Reason> = {
  */
 export const make = <Key, E, Reason = never>(options: {
   readonly drain: (key: Key, force: boolean, scope: Promotable, continued: boolean) => Effect.Effect<void, E>
-  /** Runs once when a process-local busy period begins, before its first drain. */
-  readonly started?: (key: Key) => Effect.Effect<void>
+  /** Runs before the first drain. Consume intent when deciding whether the durable claim can open. */
+  readonly started?: (key: Key, claimUserIntent: (required?: boolean) => Effect.Effect<boolean>) => Effect.Effect<void>
   /**
    * Runs in the execution fiber for every exit, including interruption, after the final
    * drain and before the execution settles (waiters resolve after it completes).
@@ -74,6 +84,7 @@ export const make = <Key, E, Reason = never>(options: {
 }): Effect.Effect<Coordinator<Key, E, Reason>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const executions = new Map<Key, Execution<E, Reason>>()
+    const admission = KeyedMutex.makeUnsafe<Key>()
     const fork = yield* FiberSet.makeRuntime<never, void, never>().pipe(withoutParentSpan)
 
     const loop = (
@@ -94,7 +105,7 @@ export const make = <Key, E, Reason = never>(options: {
         ),
       )
 
-    const start = (key: Key, force: boolean, scope: Promotable, continued = false) => {
+    const start = (key: Key, force: boolean, scope: Promotable, user = false, continued = false) => {
       const execution: Execution<E, Reason> = {
         done: Deferred.makeUnsafe<void, E>(),
         scope,
@@ -106,14 +117,26 @@ export const make = <Key, E, Reason = never>(options: {
       // Drains start one tick after wake; callers observe progress through events or run.
       execution.owner = fork(
         Effect.yieldNow.pipe(
-          Effect.andThen(Effect.uninterruptible(options.started?.(key) ?? Effect.void)),
-          Effect.andThen(loop(key, execution, force, continued)),
+          Effect.andThen(
+            Effect.uninterruptible(
+              (options.started?.(key, claimUserIntent) ?? Effect.void).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    execution.startUser = undefined
+                    execution.started = true
+                    Deferred.doneUnsafe(execution.ready, Effect.void)
+                  }),
+                ),
+              ),
+            ),
+          ),
+          Effect.andThen(Effect.suspend(() => loop(key, execution, execution.forceFirstDrain, continued))),
           Effect.onExit((exit) =>
             Effect.sync(() => {
               execution.owner = undefined
             }).pipe(Effect.andThen(options.settled?.(key, exit, execution.interruptionReason) ?? Effect.void)),
           ),
-          Effect.onExit((exit) => Effect.sync(() => settle(key, execution, exit))),
+          Effect.onExit((exit) => admission.withLock(key)(Effect.sync(() => settle(key, execution, exit)))),
           Effect.exit,
           Effect.asVoid,
         ),
@@ -131,30 +154,53 @@ export const make = <Key, E, Reason = never>(options: {
 
     const isActive = (key: Key) => Effect.sync(() => executions.has(key))
 
-    const run = (key: Key, runOptions?: { readonly continued?: boolean }): Effect.Effect<void, E> =>
+    const run = (key: Key, user = false, continued = false): Effect.Effect<void, E> =>
       Effect.suspend(() => {
-        const execution = executions.get(key)
-        if (execution !== undefined) {
-          // A stopping execution refuses joiners, and so does one whose drains already ended: its settled hook has
-          // decided and reported its outcome without this caller's work. Wait it out, then run fresh, joining the
-          // successor a late doorbell starts.
-          if (execution.stopping || execution.owner === undefined)
-            return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key, runOptions)))
-          return Deferred.await(execution.done)
-        }
-        return Deferred.await(start(key, true, "input", runOptions?.continued).done)
-      })
+        let unregister: (() => void) | undefined
+        return admission
+          .withLock(key)(
+            Effect.sync(() => {
+              const execution = executions.get(key) ?? start(key, true, "input", user, continued)
+              // Settlement has already decided its result; late work belongs to the successor.
+              if (execution.owner && !execution.stopping && !(user && execution.advisoryRefused)) {
+                if (user && !execution.started) {
+                  // A successful claim can consume authorization before the start hook finishes.
+                  if (execution.startUser !== undefined) execution.startUser = true
+                  execution.forceFirstDrain = true
+                  execution.scope = "input"
+                }
+                return Deferred.await(execution.done)
+              }
+              if (!user)
+                return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key, false, continued)))
+              // A fresh user request after a refusal waits for one authorized successor, not the refused exit.
+              const waiter = Deferred.makeUnsafe<void, E>()
+              const resumes = (execution.pendingResumes ??= new Set())
+              resumes.add(waiter)
+              unregister = () => void resumes.delete(waiter)
+              return Deferred.await(waiter)
+            }),
+          )
+          .pipe(
+            // Never hold admission while joining a busy period or its cleanup.
+            execution.stopping
+              ? Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key)))
+              : Deferred.await(execution.done),
+          ),
+        )
 
     const wake = (key: Key, scope: Promotable = "input") =>
-      Effect.sync(() => {
-        const execution = executions.get(key)
-        if (execution !== undefined) {
-          // Coalesced wakes keep the widest scope: "input" subsumes "steer".
-          execution.pendingWake = execution.pendingWake === "input" ? "input" : scope
-          return
-        }
-        start(key, false, scope)
-      })
+      admission.withLock(key)(
+        Effect.sync(() => {
+          const execution = executions.get(key)
+          if (execution !== undefined) {
+            // Coalesced wakes keep the widest scope: "input" subsumes "steer".
+            execution.pendingWake = execution.pendingWake === "input" ? "input" : scope
+            return
+          }
+          start(key, false, scope)
+        }),
+      )
 
     const interrupt = (key: Key, reason?: Reason): Effect.Effect<boolean> =>
       Effect.sync(() => {
@@ -203,7 +249,11 @@ export const make = <Key, E, Reason = never>(options: {
         const execution = executions.get(key)
         return execution
           ? Effect.gen(function* () {
-              if (executions.get(key) === execution) yield* interrupt(key, reason)
+              yield* admission.withLock(key)(
+                Effect.suspend(() =>
+                  executions.get(key) === execution ? interrupt(key, reason) : Effect.succeed(false),
+                ),
+              )
               yield* Deferred.await(execution.done).pipe(Effect.ignoreCause)
             })
           : Effect.void
@@ -212,6 +262,7 @@ export const make = <Key, E, Reason = never>(options: {
       active: Effect.sync(() => new Set(executions.keys())),
       draining,
       isActive,
+      withAdmission: (key, admit) => admission.withLock(key)(Effect.suspend(() => admit(executions.has(key)))),
       run,
       wake,
       interrupt,

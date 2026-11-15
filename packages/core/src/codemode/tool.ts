@@ -190,8 +190,8 @@ export type Inventory = {
   readonly definitions?: ReadonlyMap<string, ToolDefinition>
 }
 
-const runExtensions = (mode: Mode) => [
-  CodeModeFetch.extension,
+const runExtensions = (mode: Mode, fetch = true) => [
+  ...(fetch ? [CodeModeFetch.extension] : []),
   ...(mode.full ? [CodeModePath.extension, CodeModeBun.extension] : []),
   ...(mode.agents ? [CodeModeAgents.extension] : []),
 ]
@@ -1236,6 +1236,7 @@ export const check = (
     readonly code: string
     readonly mode: Mode
     readonly bindings: Readonly<Record<string, CodeMode.DataValue>>
+    readonly fetch?: boolean
     readonly limits: CodeMode.ExecutionLimits
     readonly context: ToolContext
     readonly permission: Permission.Interface
@@ -1261,7 +1262,7 @@ export const check = (
     limits: input.limits,
   })
     .execute(program.script, program.inputs ? { ...input.bindings, inputs: program.inputs } : input.bindings, {
-      extensions: runExtensions(input.mode),
+      extensions: runExtensions(input.mode, input.fetch),
     })
     .pipe(
       Effect.provideService(Run, {

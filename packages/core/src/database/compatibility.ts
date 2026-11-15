@@ -4,6 +4,7 @@ import { statSync } from "node:fs"
 import { Cause, Effect, Exit, Layer, Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import { migrations } from "./migration.gen.js"
+import type { DatabaseMigration } from "./migration.js"
 
 const previousV2 = "20260730195856_optional_session_title"
 const splitV2 = "20260804233008_loose_psylocke"
@@ -11,6 +12,11 @@ const workspaceFields = "20260303231226_add_workspace_fields"
 const workspaceName = "20260410174513_workspace-name"
 const workspaceDomain = "20260808023530_workspace_domain"
 const workspaceBinding = "20260823191254_nullable_workspace_binding"
+const sharedTip = "20261030054400_job"
+const foundation = "20261114144445_recurring_schedule_foundation"
+const automation = "20261116043204_automation"
+const automationEventPosition = "20261116181958_automation_event_position"
+const targetTip = "20261123115523_space"
 // 0fbe489e35 removed these migrations, but supported native V2 journals retain their IDs.
 const retiredV2 = new Set([
   "20260702134641_add_session_context_entry",
@@ -95,7 +101,8 @@ const stages: { id: string; add?: string[]; remove?: string[] }[] = [
   { id: "20261113003352_managed_task_claim", add: ["managed_task_claim"] },
   { id: "20261113133253_managed_read_only", add: ["managed_read_only"] },
   { id: "20261114025056_event_import_receipt", add: ["event_import_receipt"] },
-  { id: "20261116043204_automation", add: ["automation"], remove: ["schedule"] },
+  { id: foundation, add: ["schedule_occurrence"] },
+  { id: automation, add: ["automation"] },
   { id: "20261119211416_machine", add: ["machine"] },
   { id: "20261123115523_space", add: ["space"] },
 ]
@@ -156,6 +163,10 @@ function inspect(sql: SqlClient.SqlClient) {
     if (completed.size === 0)
       return yield* Effect.die(new Error("Existing database has no supported migration journal"))
     yield* Effect.sync(() => requireTables(tables, completed))
+    if (usesDroppedScheduleBase(completed)) {
+      const columns = yield* sql.unsafe<AutomationColumn>(automationColumnsSql)
+      yield* Effect.sync(() => requireAutomationColumns(columns, completed))
+    }
 
     if (tables.has("workspace")) yield* inspectWorkspace(sql, completed)
     yield* inspectForeignKeys(sql, tables, completed)
@@ -178,38 +189,21 @@ function requireJournal(completed: Set<string>) {
     (id) => !retiredV2.has(id) && !migrations.some((migration) => migration.id === id),
   )
   if (unknown !== undefined) throw new Error(`Unknown database migration ${unknown}`)
-  const last = completed.has(previousV2)
-    ? Math.max(
-        migrations.findLastIndex((migration) => completed.has(migration.id)),
-        migrations.findIndex((migration) => migration.id === splitV2) - 1,
-      )
-    : migrations.findLastIndex((migration) => completed.has(migration.id))
-  // These migrations were developed on a parallel lineage before native automation shipped.
-  const pendingParallel = completed.has("20261116043204_automation")
-    ? new Set([
-        "20261112030338_session_retirement",
-        "20261112030400_retirement_guards",
-        "20261112040341_retirement_coverage",
-        "20261112040400_retirement_coverage_guards",
-        "20261112101954_managed_commands",
-        "20261112120000_managed_command_guards",
-        "20261112162425_historical_fence",
-        "20261112162500_historical_fence_guards",
-        "20261112174537_session_prune",
-        "20261112174600_prune_guards",
-        "20261112235943_managed_task",
-        "20261113000000_managed_task_guards",
-        "20261113003352_managed_task_claim",
-        "20261113003400_managed_task_claim_guards",
-        "20261113133253_managed_read_only",
-        "20261113133300_managed_read_only_guards",
-        "20261114025056_event_import_receipt",
-      ])
-    : new Set<string>()
-  const missing = migrations
-    .slice(0, last + 1)
-    .find((migration) => !completed.has(migration.id) && !pendingParallel.has(migration.id))
-  if (missing) throw new Error(`Inconsistent migration journal: missing required earlier migration ${missing.id}`)
+  const ids = migrations.map((migration) => migration.id)
+  const last = ids.findLast((id) => completed.has(id))
+  const through = completed.has(previousV2) && (!last || last < splitV2) ? ids[ids.indexOf(splitV2) - 1] : last
+  if (!through) return
+  // The target shipped independently of the fork. An interrupted backfill may have a
+  // prefix on each lane, but neither lane can have holes or skip a common prerequisite.
+  const fork = (id: string) => id > sharedTip && id < automation
+  const forkTip = ids.findLast((id) => fork(id) && completed.has(id))
+  const missing = ids.find(
+    (id) =>
+      id <= through &&
+      !completed.has(id) &&
+      (!fork(id) || through > targetTip || (forkTip !== undefined && id <= forkTip)),
+  )
+  if (missing) throw new Error(`Inconsistent migration journal: missing required earlier migration ${missing}`)
 }
 
 function requireTables(tables: Set<string>, completed: Set<string>) {
@@ -220,6 +214,12 @@ function requireTables(tables: Set<string>, completed: Set<string>) {
       stage.remove?.forEach((table) => required.delete(table))
       stage.add?.forEach((table) => required.set(table, stage.id))
     })
+  if (usesDroppedScheduleBase(completed)) {
+    // The already-shipped automation migration removed this table. It cannot coexist
+    // with an unjournaled replacement; only the foundation may restore it.
+    required.delete("schedule")
+    if (tables.has("schedule")) throw new Error(`Unexpected schedule table before completed migration ${foundation}`)
+  }
   if (completed.has(previousV2)) {
     // The retained pre-split V2 lineage had already retired these V1/projection tables.
     ;["part", "todo", "session_share", "data_migration", "session_input", "session_context_epoch"].forEach((table) =>
@@ -252,6 +252,67 @@ function requireTables(tables: Set<string>, completed: Set<string>) {
     )
     .find((entry) => tables.has(entry.table))
   if (removed) throw new Error(`Unexpected ${removed.table} table after completed removal migration ${removed.id}`)
+}
+
+function usesDroppedScheduleBase(completed: Set<string>) {
+  return completed.has(automation) && !completed.has(foundation)
+}
+
+const automationColumnsSql = "SELECT name, type FROM pragma_table_xinfo('automation')"
+type AutomationColumn = { name: string; type: string }
+
+function requireAutomationColumns(columns: readonly AutomationColumn[], completed: Set<string>) {
+  const text = [
+    "id",
+    "project_id",
+    "session_id",
+    "directory",
+    "name",
+    "trigger",
+    "tz",
+    "action",
+    "status",
+    "last_message_id",
+    "last_outcome",
+    "last_output",
+    "state",
+    ...(completed.has(automationEventPosition) ? ["event_position"] : []),
+  ]
+  const integer = [
+    "next_due_at",
+    "expires_at",
+    "run_count",
+    "failures",
+    "last_run_at",
+    "retry_at",
+    "time_created",
+    "time_updated",
+  ]
+  if (
+    columns.length !== text.length + integer.length ||
+    columns.some(
+      ({ name, type }) =>
+        type.toUpperCase() !== (text.includes(name) ? "TEXT" : integer.includes(name) ? "INTEGER" : undefined),
+    )
+  )
+    throw new Error(`Incompatible automation columns for the recorded ${automation} lineage`)
+}
+
+// Recheck the journal and table lifecycle on the migration transaction itself. A
+// missing table alone is not permission to rebuild it (including on injected clients).
+export function requireDroppedScheduleBase(tx: DatabaseMigration.Transaction) {
+  return Effect.gen(function* () {
+    const tables = new Set(
+      (yield* tx.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")).map((row) => row.name),
+    )
+    const completed = currentJournal(yield* tx.all<JournalRow>(currentJournalSql))
+    requireJournal(completed)
+    requireTables(tables, completed)
+    if (!usesDroppedScheduleBase(completed) || tables.has("schedule"))
+      throw new Error(`Cannot restore missing schedule table without the recognized ${automation} lineage`)
+    requireJournal(completed.add(foundation))
+    requireAutomationColumns(yield* tx.all<AutomationColumn>(automationColumnsSql), completed)
+  })
 }
 
 function inspectWorkspace(sql: SqlClient.SqlClient, completed: Set<string>) {
@@ -402,6 +463,20 @@ function identifier(value: string) {
   return value.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
 }
 
+const currentJournalSql = "SELECT id, typeof(id) AS id_type, typeof(time_completed) AS time_type FROM migration"
+type JournalRow = { id: unknown; id_type: string; time_type: string }
+
+function currentJournal(rows: readonly JournalRow[]) {
+  const completed = new Set<string>()
+  for (const row of rows) {
+    const id = requireMigrationID(row.id, "migration")
+    if (row.id_type !== "text" || row.time_type !== "integer" || completed.has(id))
+      throw new Error(`Malformed migration journal entry ${id}`)
+    completed.add(id)
+  }
+  return completed
+}
+
 function journal(sql: SqlClient.SqlClient, tables: Set<string>) {
   return Effect.gen(function* () {
     if (tables.has("migration")) {
@@ -413,10 +488,19 @@ function journal(sql: SqlClient.SqlClient, tables: Set<string>) {
         return yield* Effect.die(
           new Error("Unsupported migration journal format: expected migration(id TEXT, time_completed INTEGER)"),
         )
-      const current = yield* sql<{ id: unknown }>`SELECT id FROM migration`
-      if (current.length > 0) return new Set(current.map((row) => requireMigrationID(row.id, "migration")))
+      const current = yield* sql.unsafe<JournalRow>(currentJournalSql)
+      if (current.length > 0) return currentJournal(current)
     }
     if (!tables.has("__drizzle_migrations")) return new Set<string>()
+    const completed = yield* legacyJournal(sql)
+    if (completed.has(automation))
+      return yield* Effect.die(new Error(`Database with ${automation} requires the current migration journal`))
+    return completed
+  })
+}
+
+function legacyJournal(sql: SqlClient.SqlClient) {
+  return Effect.gen(function* () {
     const columns = yield* sql<{ name: string }>`SELECT name FROM pragma_table_info('__drizzle_migrations')`
     if (columns.some((column) => column.name === "name"))
       return new Set(

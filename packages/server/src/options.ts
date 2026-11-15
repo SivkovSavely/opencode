@@ -30,6 +30,8 @@ export const AppOptions = Schema.Struct({
   config: Schema.optional(
     Schema.Struct({
       directory: Schema.optional(Schema.String),
+      global: Schema.optional(Schema.Boolean),
+      system: Schema.optional(Schema.Union([Schema.Boolean, Schema.String])),
       project: Schema.optional(Schema.Boolean),
       claude: Schema.optional(Schema.Boolean),
       file: Schema.optional(Schema.String),
