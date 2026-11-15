@@ -24,6 +24,7 @@ import { makeArtifact } from "./artifact"
 import { makeBlobGet } from "./blob"
 import { makeBrowserTunnel } from "./experimental/browser-tunnel"
 import { makeAutomation } from "./automation"
+import { makeRecurringAutomation } from "./recurring-automation"
 import { makeJob } from "./job"
 import { makeMachine, makeMachineLink } from "./machine"
 import { makeMediaGet } from "./media"
@@ -46,6 +47,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const mediaGet = yield* makeMediaGet
     const blobGet = yield* makeBlobGet
     const automation = yield* makeAutomation
+    const recurring = yield* makeRecurringAutomation
     const machine = yield* makeMachine
     const machineLink = yield* makeMachineLink
     const browserTunnel = yield* makeBrowserTunnel
@@ -134,6 +136,15 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handle("automation.pause", (ctx) => automation.pause(ctx.params.automationID))
       .handle("automation.resume", (ctx) => automation.resume(ctx.params.automationID))
       .handle("automation.delete", (ctx) => automation.remove(ctx.params.automationID))
+      .handle("automation.recurring.create", (ctx) => recurring.create(ctx.payload))
+      .handle("automation.recurring.list", (ctx) => recurring.list(ctx.query.sessionID))
+      .handle("automation.recurring.get", (ctx) => recurring.get(ctx.params.scheduleID))
+      .handle("automation.recurring.update", (ctx) => recurring.update(ctx.params.scheduleID, ctx.payload))
+      .handle("automation.recurring.preview", (ctx) => recurring.preview(ctx.payload))
+      .handle("automation.recurring.history", (ctx) => recurring.history(ctx.params.scheduleID, ctx.query))
+      .handle("automation.recurring.pause", (ctx) => recurring.pause(ctx.params.scheduleID))
+      .handle("automation.recurring.resume", (ctx) => recurring.resume(ctx.params.scheduleID))
+      .handle("automation.recurring.delete", (ctx) => recurring.remove(ctx.params.scheduleID))
       .handle(
         "persistentPty.read",
         Effect.fn(function* (ctx) {

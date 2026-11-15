@@ -10,8 +10,517 @@ import {
 } from "../utils/command-palette"
 import { REMOTE_SERVER, SERVER, sessionHref } from "../utils/app"
 import { mockRemoteServer, mockWorkspace } from "../utils/workspace"
+import { scheduleBackend } from "../utils/schedule-backend"
+import { UnauthorizedError } from "../../../protocol/src/errors"
 
 test.use({ serviceWorkers: "block", permissions: ["clipboard-read", "clipboard-write"] })
+
+test("native TUI calendar input rejects incomplete clock text and preserves valid create and edit controls", async () => {
+  await using backend = await scheduleBackend()
+  const target = await backend.api.session.create({ location: { directory: backend.directory } })
+  await backend.tui(target.id, "clock-input")
+})
+
+for (const action of ["selection-local", "selection-remote"] as const)
+  test(`native TUI ${action} deletion reconciles selection without opening an implicit new editor`, async () => {
+    await using backend = await scheduleBackend()
+    const target = await backend.api.session.create({ location: { directory: backend.directory } })
+    await backend.api.experimental.automation.recurring.create({
+      sessionID: target.id,
+      name: "record A",
+      prompt: "A input",
+      when: { type: "interval", amount: 15, unit: "minutes", immediate: false, tz: "UTC" },
+    })
+    await backend.tui(target.id, "seed")
+    await backend.api.experimental.automation.recurring.create({
+      sessionID: target.id,
+      name: "record B",
+      prompt: "B input",
+      when: { type: "interval", amount: 15, unit: "minutes", immediate: false, tz: "UTC" },
+    })
+    await backend.tui(target.id, action)
+    expect(await backend.api.experimental.automation.recurring.list({ sessionID: target.id })).toEqual([])
+  })
+
+test("a pending schedule error cannot retarget or close the next server's production manager", async ({ page }) => {
+  const arrived = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const mutations: { server: string; sessionID: string }[] = []
+
+  const view = await openRuntimeWorkspace(page, async (server, request) => {
+    if (request.method === "GET") return Response.json({ data: [] })
+
+    if (new URL(request.url).pathname.endsWith("/preview")) return Response.json({ data: [60000] })
+    mutations.push({ server, sessionID: (await request.json()).sessionID })
+    arrived.resolve()
+    await release.promise
+
+    return Response.json(new UnauthorizedError({ message: "old server authentication failure" }), { status: 401 })
+  })
+
+  try {
+    await page.keyboard.press("Control+Shift+P")
+    await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+    await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+    const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+    await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+    await manager.getByLabel("Prompt", { exact: true }).fill("server A input")
+    await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+    await arrived.promise
+    await page
+      .locator(`a[href="${sessionHref(view.b.id, REMOTE_SERVER)}"]`)
+      .evaluate((link: HTMLAnchorElement) => link.click())
+    await expect(page).toHaveURL(sessionHref(view.b.id, REMOTE_SERVER))
+    await expect(manager).toHaveCount(0)
+    await page.keyboard.press("Control+Shift+P")
+    await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+    await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+    await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+    await manager.getByLabel("Prompt", { exact: true }).fill("server B draft")
+
+    const oldResponse = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" && new URL(response.url()).pathname === "/api/experimental/automation/recurring",
+    )
+
+    release.resolve()
+    await oldResponse
+    await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("server B draft")
+    await expect(manager.getByRole("alert")).toHaveCount(0)
+    expect(mutations).toEqual([{ server: SERVER, sessionID: view.a.id }])
+    await page.keyboard.press("Escape")
+  } finally {
+    release.resolve()
+    view.release()
+  }
+})
+
+test("Web DST preview displays the exact native server spring-gap calculation", async ({ page }) => {
+  await using backend = await scheduleBackend({ now: Date.parse("2026-03-07T08:00:00Z") })
+  const target = await backend.open(page)
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+  await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+  await manager.getByRole("combobox", { name: "Timing", exact: true }).selectOption("daily")
+  await manager.getByLabel("IANA time zone", { exact: true }).fill("America/New_York")
+  await manager.getByLabel("Local time", { exact: true }).fill("02:30")
+
+  const response = page.waitForResponse(
+    (value) =>
+      new URL(value.url()).pathname === "/api/experimental/automation/recurring/preview" &&
+      value.request().postDataJSON().when.type === "calendar",
+  )
+
+  await manager.getByRole("button", { name: "Preview on server", exact: true }).click()
+  const wire = await (await response).json()
+
+  const native = await backend.api.experimental.automation.recurring.preview({
+    sessionID: target.id,
+    when: { type: "calendar", rule: { type: "daily" }, hour: 2, minute: 30, tz: "America/New_York" },
+    count: 5,
+  })
+
+  expect(wire.data).toEqual(native)
+  expect(native.map((value) => new Date(value).toISOString())).toEqual([
+    "2026-03-09T06:30:00.000Z",
+    "2026-03-10T06:30:00.000Z",
+    "2026-03-11T06:30:00.000Z",
+    "2026-03-12T06:30:00.000Z",
+    "2026-03-13T06:30:00.000Z",
+  ])
+  await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveText(
+    native.map((value) => new Date(value).toISOString()),
+  )
+  await page.keyboard.press("Escape")
+  await page.unrouteAll({ behavior: "wait" })
+})
+
+test("calendar and cron forms use server preview and stale preview errors cannot replace an edited draft", async ({
+  page,
+}) => {
+  await using backend = await scheduleBackend()
+  const target = await backend.open(page)
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+
+  for (const kind of ["daily", "weekdays", "monthday", "lastday", "cron"]) {
+    await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+    await manager.getByLabel("Name", { exact: true }).fill(kind)
+    await manager.getByLabel("Prompt", { exact: true }).fill(`input ${kind}`)
+    await manager.getByRole("combobox", { name: "Timing", exact: true }).selectOption(kind)
+    await manager.getByLabel("IANA time zone", { exact: true }).fill("UTC")
+    await manager.getByRole("button", { name: "Preview on server", exact: true }).click()
+    await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveCount(5)
+    await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+    await expect(manager.getByLabel("Prompt", { exact: true })).toHaveCount(0)
+  }
+
+  const rows = await backend.api.experimental.automation.recurring.list({ sessionID: target.id })
+  expect(rows).toHaveLength(5)
+
+  for (const kind of ["daily", "weekdays", "monthday", "lastday"])
+    expect(rows.find((row) => row.name === kind)?.when).toMatchObject({
+      type: "calendar",
+      rule: { type: kind },
+      tz: "UTC",
+    })
+  expect(rows.find((row) => row.name === "cron")?.when).toMatchObject({ type: "cron", cron: "0 9 * * *", tz: "UTC" })
+  await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+
+  const barrier = backend.holdResponse(
+    "preview",
+    Response.json(new UnauthorizedError({ message: "late preview auth failure" }), { status: 401 }),
+  )
+
+  await manager.getByRole("button", { name: "Preview on server", exact: true }).click()
+  await barrier.arrived
+  await manager.getByLabel("Prompt", { exact: true }).fill("newer draft")
+  const received = page.waitForResponse(/\/api\/experimental\/schedule\/preview/)
+  barrier.release()
+  await received
+  await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("newer draft")
+  await expect(manager.getByRole("alert")).toHaveCount(0)
+  await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await page.unrouteAll({ behavior: "wait" })
+})
+
+test("native advanced edits preserve conditions and paged audit remains visible after TUI deletion", async ({
+  page,
+}) => {
+  await using backend = await scheduleBackend()
+  const target = await backend.open(page)
+
+  const original = await backend.api.experimental.automation.recurring.create({
+    sessionID: target.id,
+    prompt: "advanced input",
+    when: { every: "15 minutes" },
+    if: { run: "false" },
+    ends: { times: 7 },
+  })
+
+  await backend.tui(target.id, "seed")
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+  await manager.getByRole("button", { name: "Edit", exact: true }).click()
+  await manager.getByLabel("Name", { exact: true }).fill("web advanced")
+  await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+  await expect(manager.getByLabel("Prompt", { exact: true })).toHaveCount(0)
+  expect(await backend.api.experimental.automation.recurring.get({ scheduleID: original.id })).toMatchObject({
+    when: original.when,
+    if: original.if,
+    remainingRuns: 7,
+  })
+
+  const staleHistory = backend.holdResponse(
+    "history",
+    Response.json(new UnauthorizedError({ message: "disposed history response" }), { status: 401 }),
+  )
+
+  await manager.getByRole("button", { name: "Occurrence history", exact: true }).click()
+  await staleHistory.arrived
+  await page.keyboard.press("Escape")
+  await expect(manager).toHaveCount(0)
+  const historyResponse = page.waitForResponse(/\/api\/experimental\/schedule\/[^/]+\/history/)
+  staleHistory.release()
+  await historyResponse
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  await expect(manager.getByRole("alert")).toHaveCount(0)
+  await manager.getByRole("button", { name: "Occurrence history", exact: true }).click()
+  await expect(manager.getByText("captured audit 20", { exact: true })).toBeVisible()
+  await manager.getByRole("button", { name: "Older occurrences", exact: true }).click()
+  await expect(manager.getByText("captured audit 0", { exact: true })).toBeVisible()
+  await backend.tui(target.id, "advanced")
+  await expect(manager.getByText("No schedules for this Session.", { exact: true })).toBeVisible()
+  await expect(manager.getByText("captured audit 0", { exact: true })).toBeVisible()
+  expect(await backend.api.experimental.automation.recurring.list({ sessionID: target.id })).toEqual([])
+  await page.keyboard.press("Escape")
+  await page.unrouteAll({ behavior: "wait" })
+})
+
+for (const surface of ["Web", "TUI"] as const)
+  test(`post-save reload cannot retarget the ${surface} editor from B back to A`, async ({ page }) => {
+    await using backend = await scheduleBackend()
+    const target = await backend.open(page)
+
+    const a = await backend.api.experimental.automation.recurring.create({
+      sessionID: target.id,
+      name: "record A",
+      when: { every: "15 minutes" },
+      prompt: "A input",
+    })
+
+    const b = await backend.api.experimental.automation.recurring.create({
+      sessionID: target.id,
+      name: "record B",
+      when: { every: "15 minutes" },
+      prompt: "B input",
+    })
+
+    if (surface === "TUI") {
+      await backend.tui(target.id, "editor-switch")
+    }
+
+    if (surface === "Web") {
+      await page.keyboard.press("Control+Shift+P")
+      await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+      await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+      const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+
+      const record = (name: string) =>
+        manager.getByRole("article").filter({ has: page.getByRole("heading", { name, exact: true }) })
+
+      await record("record A").getByRole("button", { name: "Edit", exact: true }).click()
+      const barrier = backend.holdReload()
+      await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+      await barrier.arrived
+      await record("record B").getByRole("button", { name: "Edit", exact: true }).click()
+      await manager.getByLabel("Prompt", { exact: true }).fill("B next update")
+      barrier.release()
+      await expect(manager.getByRole("button", { name: "New schedule", exact: true })).toBeEnabled()
+      await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("B next update")
+      await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+      await expect(manager.getByLabel("Prompt", { exact: true })).toHaveCount(0)
+      await page.keyboard.press("Escape")
+    }
+
+    expect((await backend.api.experimental.automation.recurring.get({ scheduleID: a.id })).action.prompt).toBe("A input")
+    expect((await backend.api.experimental.automation.recurring.get({ scheduleID: b.id })).action.prompt).toContain("B next update")
+    await page.unrouteAll({ behavior: "wait" })
+  })
+
+test("weekday blanks remain visible without mutation in both production managers", async ({ page }) => {
+  await using backend = await scheduleBackend()
+  const target = await backend.open(page)
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+  await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+  await manager.getByLabel("Prompt", { exact: true }).fill("weekday draft")
+  await manager.getByRole("combobox", { name: "Timing", exact: true }).selectOption("weekdays")
+  await manager.getByLabel("Weekdays (0 Sunday through 6 Saturday, comma separated)", { exact: true }).fill("1,,3")
+  await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+  await expect(manager.getByRole("alert")).toContainText("Weekdays must not contain empty entries")
+  await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("weekday draft")
+  expect(await backend.api.experimental.automation.recurring.list({ sessionID: target.id })).toEqual([])
+  await backend.tui(target.id, "weekday-invalid")
+  await page.keyboard.press("Escape")
+  await page.unrouteAll({ behavior: "wait" })
+})
+
+test("another-client deletion renders a resource error without disabling schedule capability", async ({ page }) => {
+  await using backend = await scheduleBackend()
+  const target = await backend.open(page)
+
+  const stale = await backend.api.experimental.automation.recurring.create({
+    sessionID: target.id,
+    when: { every: "15 minutes" },
+    prompt: "web input",
+  })
+
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+  await manager.getByRole("button", { name: "Edit", exact: true }).click()
+  await backend.api.experimental.automation.recurring.delete({ scheduleID: stale.id })
+  await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+  await expect(manager.getByRole("alert")).toContainText("Schedule not found")
+  await expect(manager.getByRole("alert")).not.toContainText("Schedules are unavailable")
+  await expect(manager.getByRole("button", { name: "New schedule", exact: true })).toBeEnabled()
+  await backend.api.experimental.automation.recurring.create({
+    sessionID: target.id,
+    when: { every: "15 minutes" },
+    prompt: "web input",
+  })
+  await backend.tui(target.id, "resource-error")
+  expect(await backend.api.experimental.automation.recurring.list({ sessionID: target.id })).toEqual([])
+  await page.keyboard.press("Escape")
+  await page.unrouteAll({ behavior: "wait" })
+})
+
+test("native deletion invalidation preserves the resource alert during and after automatic reload", async ({
+  page,
+}) => {
+  await using backend = await scheduleBackend()
+  const target = await backend.open(page)
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+  await expect(manager.getByRole("button", { name: "New schedule", exact: true })).toBeEnabled()
+  await expect(manager.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0)
+  const creation = backend.holdScheduleChanged(target.id)
+
+  const row = await backend.api.experimental.automation.recurring.create({
+    sessionID: target.id,
+    when: { every: "15 minutes" },
+    prompt: "retained input",
+  })
+
+  await creation.arrived
+  creation.release()
+  await creation.forwarded
+  await manager.getByRole("button", { name: "Edit", exact: true }).click()
+  await expect(manager.getByRole("button", { name: "Save schedule", exact: true })).toBeEnabled()
+  const invalidation = backend.holdScheduleChanged(target.id)
+  const reload = backend.holdReload()
+  const patches: string[] = []
+  page.on("request", (request) => {
+    if (request.method() === "PATCH" && new URL(request.url()).pathname.endsWith(`/${row.id}`))
+      patches.push(request.url())
+  })
+
+  try {
+    await backend.api.experimental.automation.recurring.delete({ scheduleID: row.id })
+    await invalidation.arrived
+
+    const failed = page.waitForResponse(
+      (response) => response.request().method() === "PATCH" && new URL(response.url()).pathname.endsWith(`/${row.id}`),
+    )
+
+    await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+    expect((await failed).status()).toBe(404)
+    await expect(manager.getByRole("alert")).toContainText(`Schedule not found: ${row.id}`)
+    invalidation.release()
+    await invalidation.forwarded
+    await reload.arrived
+    await expect(manager.getByRole("button", { name: "New schedule", exact: true })).toBeDisabled()
+    await expect(manager.getByRole("alert")).toContainText(`Schedule not found: ${row.id}`)
+    reload.release()
+    await expect(manager.getByRole("button", { name: "New schedule", exact: true })).toBeEnabled()
+    await expect(manager.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0)
+    await expect(manager.getByRole("alert")).toContainText(`Schedule not found: ${row.id}`)
+    await expect(manager.getByRole("alert")).not.toContainText("Schedules are unavailable")
+    await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("retained input")
+    expect(patches).toHaveLength(1)
+    expect(await backend.api.experimental.automation.recurring.list({ sessionID: target.id })).toEqual([])
+  } finally {
+    invalidation.release()
+    reload.release()
+    await page.keyboard.press("Escape")
+    await page.unrouteAll({ behavior: "wait" })
+  }
+})
+
+test("schedule acknowledgment preserves input edited while the native create response is held", async ({ page }) => {
+  await using backend = await scheduleBackend()
+  const target = await backend.open(page)
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+  await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+  await manager.getByLabel("Prompt", { exact: true }).fill("first input")
+  const barrier = backend.holdMutation()
+  await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+  await barrier.arrived
+  await manager.getByLabel("Prompt", { exact: true }).fill("edited while saving")
+  barrier.release()
+  await expect(manager.getByRole("button", { name: "Save schedule", exact: true })).toBeEnabled()
+  await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("edited while saving")
+  const first = await backend.api.experimental.automation.recurring.list({ sessionID: target.id })
+  expect(first).toHaveLength(1)
+  expect(first[0].action.prompt).toBe("first input")
+  await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+  await expect(manager.getByLabel("Prompt", { exact: true })).toHaveCount(0)
+  const final = await backend.api.experimental.automation.recurring.list({ sessionID: target.id })
+  expect(final).toHaveLength(1)
+  expect(final[0]).toMatchObject({ id: first[0].id, action: { prompt: "edited while saving" } })
+  await page.keyboard.press("Escape")
+  await page.unrouteAll({ behavior: "wait" })
+})
+
+test("Web and full-screen TUI manage the same native schedule in both directions", async ({ page }) => {
+  await using backend = await scheduleBackend()
+  const target = await backend.open(page)
+  await page.keyboard.press("Control+Shift+P")
+  await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+  await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+  await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+  await manager.getByLabel("Prompt", { exact: true }).fill("web input")
+  await manager.getByLabel("IANA time zone", { exact: true }).fill("UTC")
+  await manager.getByLabel("Actual delivered-message limit (empty means unlimited)", { exact: true }).fill("2")
+  await manager.getByRole("button", { name: "Preview on server", exact: true }).click()
+  await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveCount(5)
+  await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+
+  const record = manager
+    .getByRole("article")
+    .filter({ has: page.getByRole("heading", { name: "web input", exact: true }) })
+
+  await expect(record).toBeVisible()
+  const original = await backend.api.experimental.automation.recurring.list({ sessionID: target.id })
+  expect(original).toHaveLength(1)
+  expect(original[0]).toMatchObject({
+    limit: 2,
+    sessionState: "always",
+    when: { type: "interval", amount: 15, unit: "minutes", immediate: false, tz: "UTC" },
+  })
+  await backend.tui(target.id, "watch", async () => {
+    await record.getByRole("button", { name: "Pause", exact: true }).click()
+    await expect(record).toContainText("Paused")
+  })
+  await record.getByRole("button", { name: "Resume", exact: true }).click()
+  await expect(record).toContainText("Active")
+  await backend.tui(target.id, "pause")
+  await expect(record).toContainText("Paused")
+  expect(await backend.api.experimental.automation.recurring.get({ scheduleID: original[0].id })).toMatchObject({
+    id: original[0].id,
+    sessionState: "busy",
+    status: "paused",
+    limit: 2,
+  })
+  await record.getByRole("button", { name: "Delete schedule", exact: true }).click()
+  await manager.getByRole("alertdialog").getByRole("button", { name: "Confirm deletion", exact: true }).click()
+  await expect(record).toHaveCount(0)
+  await backend.tui(target.id, "create")
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.locator("html").evaluate((element) => element.setAttribute("dir", "rtl"))
+
+  const reverse = manager
+    .getByRole("article")
+    .filter({ has: page.getByRole("heading", { name: "tui input second line", exact: true }) })
+
+  await expect(reverse).toBeVisible()
+  await reverse.getByRole("button", { name: "Edit", exact: true }).click()
+  await manager.getByLabel("Session state at admission").selectOption("idle")
+  await manager.getByLabel("Defer the original slot until idle").check()
+  await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+  await expect(manager.getByLabel("Prompt", { exact: true })).toHaveCount(0)
+  const remaining = await backend.api.experimental.automation.recurring.list({ sessionID: target.id })
+  expect(remaining).toHaveLength(1)
+  expect(remaining[0]).toMatchObject({
+    action: { prompt: "tui input\nsecond line" },
+    sessionState: "idle",
+    deferUntilIdle: true,
+  })
+  await page.keyboard.press("Escape")
+  await expect(manager).toHaveCount(0)
+  await page.unrouteAll({ behavior: "wait" })
+})
+
+test("Session schedules opens the production manager and reports unavailable capability without a mutation", async ({
+  page,
+}) => {
+  const { dialog, input } = await openCommandPalette(page)
+  await input.fill("Session schedules")
+  await dialog.getByRole("option", { name: "Session schedules", exact: true }).click()
+  const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+  await expect(manager).toBeVisible()
+  await expect(manager.getByRole("alert")).toContainText("Schedules are unavailable")
+  await expect(manager.getByRole("button", { name: "Save schedule", exact: true })).toBeDisabled()
+})
 
 test("runtime palette command captures server A before status awaits even when its tab changes to B", async ({
   page,

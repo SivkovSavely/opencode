@@ -4,6 +4,48 @@ import { directory, json } from "./fixture/tui-client"
 import { tmpdir } from "./fixture/fixture"
 import { createAppFixture } from "./fixture/app"
 
+test("Recurring schedules is reachable from its distinct command and closing unavailable capability does not mutate", async () => {
+  await using state = await tmpdir()
+  const session = {
+    id: "ses_schedules_ui",
+    projectID: "project",
+    title: "Schedules",
+    agent: "build",
+    model: { providerID: "demo", id: "first" },
+    location: { directory },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 0, updated: 0 },
+  }
+  const mutations: string[] = []
+  const scheduleRead = Promise.withResolvers<void>()
+  await using setup = await createAppFixture({
+    state: state.path,
+    width: 44,
+    height: 28,
+    args: { sessionID: session.id },
+    fetch: async (url, request) => {
+      if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
+      if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+        return json({ data: [], cursor: {} })
+      if (!url.pathname.startsWith("/api/experimental/automation/recurring")) return
+      scheduleRead.resolve()
+      if (request.method !== "GET") mutations.push(url.pathname)
+      return json({ _tag: "ForbiddenError", message: "experimental.schedules is not enabled" }, { status: 403 })
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame(() => setup.renderer.currentFocusedRenderable instanceof TextareaRenderable)
+  await setup.mockInput.typeText("/recurring")
+  await setup.waitForFrame((frame) => frame.includes("/recurring") && frame.includes("Recurring schedul"))
+  setup.mockInput.pressEnter()
+  await scheduleRead.promise
+  await setup.waitForFrame((frame) => frame.includes("Schedules are unavailable"))
+  setup.mockInput.pressEscape()
+  await setup.waitForFrame(() => setup.renderer.currentFocusedRenderable instanceof TextareaRenderable)
+  expect(mutations).toEqual([])
+})
+
 test("full-screen registry discovers both runtime slash commands and keeps app exit separate", async () => {
   await using state = await tmpdir()
   const mutations: string[] = []

@@ -21,7 +21,7 @@ import { useClipboard } from "../context/clipboard"
 import { useConfig, useNewDesigns } from "../config"
 import { copy, copyOnSelectRelease } from "../util/selection"
 
-export type DialogSize = "medium" | "large" | "xlarge"
+export type DialogSize = "medium" | "large" | "xlarge" | "fullscreen"
 
 export const DIALOG_INSET = 3
 // List rows reserve a 1-cell gutter for the ▌ bar / ● marker.
@@ -64,7 +64,7 @@ export function Dialog(
         justifyContent={props.centered ? "center" : undefined}
         position="absolute"
         zIndex={3000}
-        paddingTop={props.centered ? 0 : dimensions().height / 4}
+        paddingTop={props.centered || props.size === "fullscreen" ? 0 : dimensions().height / 4}
         left={0}
         top={0}
         backgroundColor={RGBA.fromInts(0, 0, 0, 150)}
@@ -77,8 +77,9 @@ export function Dialog(
             dismiss = false
             e.stopPropagation()
           }}
-          width={dialogWidth(props.size ?? "medium")}
-          maxWidth={dimensions().width - 2}
+          width={props.size === "fullscreen" ? dimensions().width : dialogWidth(props.size ?? "medium")}
+          height={props.size === "fullscreen" ? dimensions().height : undefined}
+          maxWidth={props.size === "fullscreen" ? dimensions().width : dimensions().width - 2}
           backgroundColor={theme.background.base}
           paddingTop={1}
         >
@@ -497,7 +498,7 @@ function init() {
     get key() {
       return store.stack.at(-1)?.key
     },
-    setSize(size: "medium" | "large" | "xlarge") {
+    setSize(size: DialogSize) {
       setStore("size", size)
     },
     setCentered(centered: boolean) {

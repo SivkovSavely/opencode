@@ -53,6 +53,8 @@ import { ManagedProfile } from "@opencode/core/managed-profile"
 import { SessionPrompt } from "@opencode/core/session/prompt"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Instance } from "@opencode/core/instance/service"
+import { Watcher } from "@opencode/core/filesystem/watcher"
+import { offlineModels } from "./fixture/models"
 
 const executionCalls: Session.ID[] = []
 const interruptCalls: Session.ID[] = []
@@ -109,6 +111,8 @@ const locations = makeGlobalNode({
                 App.node.replace(Layer.succeed(App.Service, app)),
                 Bus.node.replace(Layer.succeed(Bus.Service, bus)),
                 Config.node.replace(ref.directory === mediaDirectory ? mediaBlob : Config.testLayer([])),
+                offlineModels,
+                Watcher.node.replace(Watcher.configured({ enabled: false })),
               ],
             }),
             Layer.mock(Image.Service, {
@@ -145,6 +149,9 @@ const harness = (channel?: string) =>
         Instance.node,
       ]),
       [
+        Config.node.replace(Config.testLayer([])),
+        offlineModels,
+        Watcher.node.replace(Watcher.configured({ enabled: false })),
         Bus.node.replace(Bus.configured({ persist: true })),
         SessionExecution.node.replace(execution),
         LocationServiceMap.node.replace(locations),

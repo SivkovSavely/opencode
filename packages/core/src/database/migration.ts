@@ -18,7 +18,7 @@ import { ManagedTaskGuards } from "./managed-task-guards.js"
 import { ManagedAccessGuards } from "./managed-access-guards.js"
 
 type Database = EffectDrizzleSqlite.EffectSQLiteDatabase & { readonly $client?: SqlClient.SqlClient }
-type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
+export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
 
 export type Migration = {
   id: string

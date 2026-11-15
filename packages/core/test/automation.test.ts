@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { FileSystem } from "@opencode/core/filesystem"
-import { Clock, DateTime, Effect, Fiber, Latch, Layer, Queue, Schema, Stream } from "effect"
+import { Clock, DateTime, Duration, Effect, Fiber, Latch, Layer, Queue, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { eq } from "drizzle-orm"
 import { Agent } from "@opencode/core/agent"
@@ -313,6 +313,22 @@ const setup = (directory = enabledDirectory) =>
   })
 
 const setTime = (iso: string) => TestClock.setTime(Date.parse(iso))
+// TestClock can only advance timers that have registered. Signal after the sleep starts, not after a guessed number of yields.
+const observeTimers = Effect.gen(function* () {
+  const base = yield* Clock.Clock
+  const armed = yield* Queue.unbounded<number>()
+  const clock: Clock.Clock = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+    sleep: Effect.fnUntraced(function* (duration: Duration.Duration) {
+      const sleeping = yield* Effect.forkChild(base.sleep(duration), { startImmediately: true })
+      yield* Queue.offer(armed, Duration.toMillis(duration))
+      return yield* Fiber.join(sleeping)
+    }),
+  })
+  return {
+    clock,
+    wait: (millis: number) => Queue.take(armed).pipe(Effect.repeat({ until: (duration) => duration === millis })),
+  }
+})
 const failures = (id: Automation.ID) =>
   Database.Service.use(({ db }) =>
     db
@@ -1127,17 +1143,22 @@ describe("Automation", () => {
   it.effect("run sleeps until the next automation is due", () =>
     Effect.gen(function* () {
       const automations = yield* setup()
-      const fiber = yield* Effect.forkChild(automations.run)
+      const timers = yield* observeTimers
+      const delivered = yield* Latch.make()
+      duringWake = delivered.open
+      const fiber = yield* Effect.forkChild(automations.run.pipe(Effect.provideService(Clock.Clock, timers.clock)))
+      yield* timers.wait(30_000)
       const automation = yield* automations.create({
         sessionID,
         name: "soon",
         trigger: { type: "at", at: "in 10 seconds" },
         action: prompt("soon"),
       })
+      yield* timers.wait(10_000)
       yield* TestClock.adjust("9 seconds")
       expect(yield* pendingIDs).toEqual([])
       yield* TestClock.adjust("1 second")
-      yield* Effect.yieldNow
+      yield* delivered.await
       expect(yield* pendingIDs).toEqual([messageID(automation, 1)])
       yield* Fiber.interrupt(fiber)
     }),
@@ -1247,8 +1268,9 @@ describe("Automation", () => {
     Effect.gen(function* () {
       const primary = yield* setup()
       const { db } = yield* Database.Service
-      const runner = yield* Effect.forkChild(primary.run)
-      yield* Effect.repeat(Effect.yieldNow, { times: 5 })
+      const timers = yield* observeTimers
+      const runner = yield* Effect.forkChild(primary.run.pipe(Effect.provideService(Clock.Clock, timers.clock)))
+      yield* timers.wait(30_000)
 
       // Insert directly into SQLite, so primary's in-memory doorbell is never opened.
       const now = yield* Clock.currentTimeMillis
@@ -1273,9 +1295,10 @@ describe("Automation", () => {
 
       // Bounded MAX_SLEEP (30s) wakes the idle loop, claims leadership, and runs the row.
       yield* TestClock.adjust("30 seconds")
-      yield* Effect.repeat(Effect.yieldNow, { times: 5 })
-      yield* Fiber.interrupt(runner)
+      // The next idle sleep starts only after the tick completes.
+      yield* timers.wait(30_000)
       expect(yield* primary.get(externalID)).toMatchObject({ status: "done", runCount: 1, lastOutcome: "fired" })
+      yield* Fiber.interrupt(runner)
     }),
   )
 
@@ -2000,7 +2023,8 @@ describe("Automation", () => {
       Effect.gen(function* () {
         const automations = yield* setup()
         const gate = yield* Latch.make()
-        activationGate = gate.await
+        const authorizing = yield* Latch.make()
+        activationGate = authorizing.open.pipe(Effect.andThen(gate.await))
         const creating = yield* Effect.forkChild(
           automations.create({
             sessionID,
@@ -2009,7 +2033,7 @@ describe("Automation", () => {
             action: code(`await tools.slack.read_thread({})`),
           }),
         )
-        yield* Effect.repeat(Effect.yieldNow, { times: 5 })
+        yield* authorizing.await
         expect(yield* automations.list()).toEqual([])
         yield* gate.open
         const automation = yield* Fiber.join(creating)
@@ -2017,7 +2041,12 @@ describe("Automation", () => {
 
         yield* gate.close
         yield* TestClock.adjust("1 minute")
-        const running = yield* Effect.forkChild(automations.tick, { startImmediately: true })
+        const activating = yield* Latch.make()
+        activationGate = activating.open.pipe(Effect.andThen(gate.await))
+        const timers = yield* observeTimers
+        const running = yield* Effect.forkChild(automations.tick.pipe(Effect.provideService(Clock.Clock, timers.clock)))
+        yield* activating.await
+        yield* timers.wait(30_000)
         yield* TestClock.adjust("30 seconds")
         yield* Fiber.join(running)
         expect(yield* automations.get(automation.id)).toMatchObject({

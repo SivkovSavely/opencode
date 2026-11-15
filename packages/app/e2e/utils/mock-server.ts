@@ -11,6 +11,7 @@ import { Effect, Layer, Option, Predicate, Schema } from "effect"
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SERVER } from "./app"
+import { ForbiddenError } from "../../../protocol/src/errors"
 import {
   MockApi,
   MockBadRequest,
@@ -51,6 +52,7 @@ export type MockFileContent =
   | undefined
 
 export interface MockServerConfig {
+  scheduleFetch?: (request: Request) => Promise<Response>
   queue?: (input: {
     action: "snapshot" | "submit" | "update" | "resume" | "flush"
     sessionID: string
@@ -434,6 +436,30 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
     }
 
     const body = route.request().postDataBuffer()
+
+    if (url.pathname.startsWith("/api/experimental/automation/recurring")) {
+      if (config.scheduleFetch) {
+        const response = await config.scheduleFetch(
+          new Request(url, {
+            method: route.request().method(),
+            headers: route.request().headers(),
+            body: body ? Uint8Array.from(body) : undefined,
+          }),
+        )
+
+        return route.fulfill({
+          status: response.status,
+          headers: { ...Object.fromEntries(response.headers), ...corsHeaders },
+          body: Buffer.from(await response.arrayBuffer()),
+        })
+      }
+
+      return route.fulfill({
+        status: 403,
+        headers: corsHeaders,
+        json: new ForbiddenError({ message: "experimental.schedules is not enabled" }),
+      })
+    }
 
     const response = await transport.handler(
       new Request(url, {

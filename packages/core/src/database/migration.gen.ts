@@ -91,12 +91,14 @@ import m88 from "./migration/20261113003400_managed_task_claim_guards.js"
 import m89 from "./migration/20261113133253_managed_read_only.js"
 import m90 from "./migration/20261113133300_managed_read_only_guards.js"
 import m91 from "./migration/20261114025056_event_import_receipt.js"
-import m92 from "./migration/20261116043204_automation.js"
-import m93 from "./migration/20261116181958_automation_event_position.js"
-import m94 from "./migration/20261116213417_automation_active_index.js"
-import m95 from "./migration/20261119211416_machine.js"
-import m96 from "./migration/20261120004954_machine-key.js"
-import m97 from "./migration/20261123115523_space.js"
+import m92 from "./migration/20261114144445_recurring_schedule_foundation.js"
+import m93 from "./migration/20261114180048_schedule_delivery_lookup.js"
+import m94 from "./migration/20261116043204_automation.js"
+import m95 from "./migration/20261116181958_automation_event_position.js"
+import m96 from "./migration/20261116213417_automation_active_index.js"
+import m97 from "./migration/20261119211416_machine.js"
+import m98 from "./migration/20261120004954_machine-key.js"
+import m99 from "./migration/20261123115523_space.js"
 
 export const migrations = [
   m00,
@@ -197,4 +199,6 @@ export const migrations = [
   m95,
   m96,
   m97,
+  m98,
+  m99,
 ] satisfies DatabaseMigration.Migration[]

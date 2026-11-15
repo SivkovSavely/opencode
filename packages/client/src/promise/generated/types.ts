@@ -376,6 +376,56 @@ export type AutomationStatus = "active" | "paused" | "done"
 
 export type AutomationOutcome = "fired" | "late" | "skipped" | "disabled" | "failed" | "expired"
 
+export type ScheduleID = string
+
+export type ScheduleDuration = string
+
+export type ScheduleWhenAt = { type: "at"; at: string; tz?: string }
+
+export type ScheduleWhenCron = { type: "cron"; cron: string; tz?: string }
+
+export type ScheduleWhenInterval = {
+  type: "interval"
+  amount: number
+  unit: "minutes" | "hours" | "days" | "weeks"
+  immediate: boolean
+  tz: string
+}
+
+export type ScheduleCalendarRule =
+  | { type: "daily" }
+  | { type: "weekdays"; days: Array<number> }
+  | { type: "monthday"; day: number }
+  | { type: "lastday" }
+
+export type ScheduleConditionShell = { type: "shell"; run: string; is?: string; matches?: string; changes?: boolean }
+
+export type ScheduleConditionCode = { type: "code"; code: string }
+
+export type ScheduleActionPrompt = { type: "prompt"; prompt: string }
+
+export type ScheduleStatus = "active" | "paused" | "done"
+
+export type ScheduleSessionState = "always" | "busy" | "idle"
+
+export type ScheduleMissed = "latest" | "all" | "none"
+
+export type ScheduleDeliveryLimit = number
+
+export type ScheduleOutcome = "fired" | "late" | "checked" | "expired" | "skipped" | "disabled" | "failed"
+
+export type ScheduleOccurrenceID = string
+
+export type ScheduleOccurrenceStatus =
+  | "admission"
+  | "accepted"
+  | "uncertain"
+  | "delivered"
+  | "failed"
+  | "skipped"
+  | "deferred"
+  | "discarded"
+
 export type ArtifactCapability = "static" | "server-code" | "sqlite" | "durable-objects"
 
 export type ArtifactID = string
@@ -1298,6 +1348,40 @@ export type FormAnswer1 = { [x: string]: FormValue1 }
 export type SpaceEntry = { key: SpaceKey; value: SpaceValue }
 
 export type AutomationTriggerEvery = { type: "every"; every: AutomationDuration; tz?: string }
+
+export type ScheduleWhenIn = { type: "in"; in: ScheduleDuration; tz?: string }
+
+export type ScheduleWhenEvery = { type: "every"; every: ScheduleDuration; tz?: string }
+
+export type ScheduleWhenCalendar = {
+  type: "calendar"
+  rule: ScheduleCalendarRule
+  hour: number
+  minute: number
+  tz: string
+}
+
+export type ScheduleCondition = ScheduleConditionShell | ScheduleConditionCode
+
+export type ScheduleAction = ScheduleActionPrompt
+
+export type ScheduleOccurrence = {
+  id: ScheduleOccurrenceID
+  scheduleID: ScheduleID
+  sessionID: SessionID
+  scheduledAt: number
+  revision: number
+  status: ScheduleOccurrenceStatus
+  queueID?: string
+  messageID?: string
+  text?: string
+  selection?: JsonValue
+  directory: AbsolutePath
+  projectID: ProjectID
+  workspaceID?: WorkspaceID
+  reason?: string
+  time: { created: number; updated: number }
+}
 
 export type ArtifactProvider = { id: string; name: string; capabilities: Array<ArtifactCapability>; default: boolean }
 
@@ -2287,6 +2371,15 @@ export type SessionQueueChanged = {
   data: { sessionID: SessionID; revision: number }
 }
 
+export type ScheduleChanged = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "schedule.changed"
+  location?: LocationRef
+  data: { sessionID: SessionID }
+}
+
 export type FilesystemChanged = {
   id: EventID
   created: number
@@ -2831,6 +2924,16 @@ export type AutomationTrigger =
   | AutomationTriggerCron
   | AutomationTriggerEvent
 
+export type ScheduleWhen =
+  | ScheduleWhenIn
+  | ScheduleWhenAt
+  | ScheduleWhenEvery
+  | ScheduleWhenCron
+  | ScheduleWhenInterval
+  | ScheduleWhenCalendar
+
+export type ScheduleHistory = { items: Array<ScheduleOccurrence>; next?: number }
+
 export type ArtifactContent = { info: ArtifactInfo; files: { [x: string]: string } }
 
 export type MachineInfo = { id: string; status: MachineStatus }
@@ -3175,6 +3278,7 @@ export type ConfigEntry =
           codemode_vm?: boolean
           all_flags?: boolean
           todo?: boolean
+          schedules?: boolean
           media_blob?: boolean
           artifacts?: boolean
           console_watches?: boolean
@@ -3327,6 +3431,33 @@ export type ExperimentalJobUpdated = {
 export type FormFields1 = [FormField1, ...Array<FormField1>]
 
 export type SpacePage = SpaceSnapshot | SpaceDelta
+
+export type ScheduleInfo = {
+  id: ScheduleID
+  sessionID?: SessionID
+  name?: string
+  when: ScheduleWhen
+  tz: string
+  if?: ScheduleCondition
+  until?: ScheduleCondition
+  action: ScheduleAction
+  status: ScheduleStatus
+  nextDueAt?: number
+  endsAt?: number
+  remainingRuns?: number
+  runCount: number
+  revision: number
+  anchor: number
+  sessionState: ScheduleSessionState
+  missed: ScheduleMissed
+  deferUntilIdle: boolean
+  limit?: ScheduleDeliveryLimit
+  deliveredCount: number
+  lastFiredAt?: number
+  lastOutcome?: ScheduleOutcome
+  lastOutput?: string
+  time: { created: number; updated: number }
+}
 
 export type PushInfo = { settings: PushSettings; devices: Array<PushDevice>; sessions: { [x: string]: PushBell } }
 
@@ -3665,6 +3796,7 @@ export type V2Event =
   | SessionRevertCleared
   | SessionRevertCommitted
   | SessionQueueChanged
+  | ScheduleChanged
   | FilesystemChanged
   | ReferenceUpdated
   | PermissionAsked
@@ -4037,6 +4169,14 @@ export type AutomationNotFoundError = {
 }
 export const isAutomationNotFoundError = (value: unknown): value is AutomationNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "AutomationNotFoundError"
+
+export type ScheduleNotFoundError = {
+  readonly _tag: "ScheduleNotFoundError"
+  readonly scheduleID: string
+  readonly message: string
+}
+export const isScheduleNotFoundError = (value: unknown): value is ScheduleNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ScheduleNotFoundError"
 
 export type ArtifactNotFoundError = {
   readonly _tag: "ArtifactNotFoundError"
@@ -5282,6 +5422,7 @@ export type EventSubscribeInput = {
         | "session.revert.cleared"
         | "session.revert.committed"
         | "session.queue.changed"
+        | "schedule.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"
@@ -5489,6 +5630,209 @@ export type ExperimentalAutomationResumeOutput = { data: AutomationInfo }["data"
 export type ExperimentalAutomationDeleteInput = { readonly automationID: string }
 
 export type ExperimentalAutomationDeleteOutput = void
+
+export type ExperimentalAutomationRecurringPreviewInput = {
+  readonly sessionID: string
+  readonly when:
+    | { readonly type: "in"; readonly in: string; readonly tz?: string }
+    | { readonly type: "at"; readonly at: string; readonly tz?: string }
+    | { readonly type: "every"; readonly every: string; readonly tz?: string }
+    | { readonly type: "cron"; readonly cron: string; readonly tz?: string }
+    | {
+        readonly type: "interval"
+        readonly amount: number
+        readonly unit: "minutes" | "hours" | "days" | "weeks"
+        readonly immediate: boolean
+        readonly tz: string
+      }
+    | {
+        readonly type: "calendar"
+        readonly rule:
+          | { readonly type: "daily" }
+          | { readonly type: "weekdays"; readonly days: ReadonlyArray<number> }
+          | { readonly type: "monthday"; readonly day: number }
+          | { readonly type: "lastday" }
+        readonly hour: number
+        readonly minute: number
+        readonly tz: string
+      }
+  readonly conditional?: boolean | undefined
+  readonly from?: number | undefined
+  readonly anchor?: number | undefined
+  readonly count?: number | undefined
+}
+
+export type ExperimentalAutomationRecurringPreviewOutput = { data: Array<number> }["data"]
+
+export type ExperimentalAutomationRecurringCreateInput = {
+  readonly sessionID: string
+  readonly sessionState?: ("always" | "busy" | "idle") | undefined
+  readonly missed?: ("latest" | "all" | "none") | undefined
+  readonly deferUntilIdle?: boolean | undefined
+  readonly limit?: number | undefined
+  readonly name?: string | undefined
+  readonly when?:
+    | (
+        | {
+            readonly type: "interval"
+            readonly amount: number
+            readonly unit: "minutes" | "hours" | "days" | "weeks"
+            readonly immediate: boolean
+            readonly tz: string
+          }
+        | {
+            readonly type: "calendar"
+            readonly rule:
+              | { readonly type: "daily" }
+              | { readonly type: "weekdays"; readonly days: ReadonlyArray<number> }
+              | { readonly type: "monthday"; readonly day: number }
+              | { readonly type: "lastday" }
+            readonly hour: number
+            readonly minute: number
+            readonly tz: string
+          }
+        | {
+            readonly in: string
+            readonly at?: never
+            readonly every?: never
+            readonly cron?: never
+            readonly tz?: string
+          }
+        | {
+            readonly at: string
+            readonly in?: never
+            readonly every?: never
+            readonly cron?: never
+            readonly tz?: string
+          }
+        | {
+            readonly every: string
+            readonly in?: never
+            readonly at?: never
+            readonly cron?: never
+            readonly tz?: string
+          }
+        | {
+            readonly cron: string
+            readonly in?: never
+            readonly at?: never
+            readonly every?: never
+            readonly tz?: string
+          }
+      )
+    | undefined
+  readonly if?:
+    | (
+        | {
+            readonly run: string
+            readonly is?: string
+            readonly matches?: string
+            readonly changes?: boolean
+            readonly code?: never
+          }
+        | {
+            readonly code: string
+            readonly run?: never
+            readonly is?: never
+            readonly matches?: never
+            readonly changes?: never
+          }
+      )
+    | undefined
+  readonly until?:
+    | (
+        | {
+            readonly run: string
+            readonly is?: string
+            readonly matches?: string
+            readonly changes?: boolean
+            readonly code?: never
+          }
+        | {
+            readonly code: string
+            readonly run?: never
+            readonly is?: never
+            readonly matches?: never
+            readonly changes?: never
+          }
+      )
+    | undefined
+  readonly ends?: { readonly after?: string; readonly at?: string; readonly times?: number } | undefined
+  readonly prompt: string
+}
+
+export type ExperimentalAutomationRecurringCreateOutput = { data: ScheduleInfo }["data"]
+
+export type ExperimentalAutomationRecurringListInput = { readonly sessionID: string }
+
+export type ExperimentalAutomationRecurringListOutput = { data: Array<ScheduleInfo> }["data"]
+
+export type ExperimentalAutomationRecurringGetInput = { readonly scheduleID: string }
+
+export type ExperimentalAutomationRecurringGetOutput = { data: ScheduleInfo }["data"]
+
+export type ExperimentalAutomationRecurringUpdateInput = {
+  readonly scheduleID: string
+  readonly sessionState?: ("always" | "busy" | "idle") | undefined
+  readonly missed?: ("latest" | "all" | "none") | undefined
+  readonly deferUntilIdle?: boolean | undefined
+  readonly limit?: number | null | undefined
+  readonly revision?: number | undefined
+  readonly name?: string | undefined
+  readonly when?:
+    | (
+        | { readonly type: "in"; readonly in: string; readonly tz?: string }
+        | { readonly type: "at"; readonly at: string; readonly tz?: string }
+        | { readonly type: "every"; readonly every: string; readonly tz?: string }
+        | { readonly type: "cron"; readonly cron: string; readonly tz?: string }
+        | {
+            readonly type: "interval"
+            readonly amount: number
+            readonly unit: "minutes" | "hours" | "days" | "weeks"
+            readonly immediate: boolean
+            readonly tz: string
+          }
+        | {
+            readonly type: "calendar"
+            readonly rule:
+              | { readonly type: "daily" }
+              | { readonly type: "weekdays"; readonly days: ReadonlyArray<number> }
+              | { readonly type: "monthday"; readonly day: number }
+              | { readonly type: "lastday" }
+            readonly hour: number
+            readonly minute: number
+            readonly tz: string
+          }
+      )
+    | undefined
+  readonly action?: { readonly type: "prompt"; readonly prompt: string } | undefined
+}
+
+export type ExperimentalAutomationRecurringUpdateOutput = { data: ScheduleInfo }["data"]
+
+export type ExperimentalAutomationRecurringHistoryInput = {
+  readonly scheduleID: string
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+  readonly before?: number | undefined
+  readonly limit?: number | undefined
+}
+
+export type ExperimentalAutomationRecurringHistoryOutput = { data: ScheduleHistory }["data"]
+
+export type ExperimentalAutomationRecurringPauseInput = { readonly scheduleID: string }
+
+export type ExperimentalAutomationRecurringPauseOutput = { data: ScheduleInfo }["data"]
+
+export type ExperimentalAutomationRecurringResumeInput = { readonly scheduleID: string }
+
+export type ExperimentalAutomationRecurringResumeOutput = { data: ScheduleInfo }["data"]
+
+export type ExperimentalAutomationRecurringDeleteInput = { readonly scheduleID: string }
+
+export type ExperimentalAutomationRecurringDeleteOutput = void
 
 export type ExperimentalArtifactsProvidersInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined

@@ -19,6 +19,15 @@ Call any endpoint below from Code Mode with `fetch("opencode:///api/...")`. Each
 - DELETE /api/experimental/automation/{automationID} (experimental): Delete automation
 - POST /api/experimental/automation/{automationID}/pause (experimental): Pause automation
 - POST /api/experimental/automation/{automationID}/resume (experimental): Resume automation
+- POST /api/experimental/automation/recurring/preview (experimental): Preview schedule
+- GET /api/experimental/automation/recurring (experimental): List schedules
+- POST /api/experimental/automation/recurring (experimental): Create schedule
+- GET /api/experimental/automation/recurring/{scheduleID} (experimental): Get schedule
+- PATCH /api/experimental/automation/recurring/{scheduleID} (experimental): Update schedule
+- DELETE /api/experimental/automation/recurring/{scheduleID} (experimental): Delete schedule
+- GET /api/experimental/automation/recurring/{scheduleID}/history (experimental): Schedule history
+- POST /api/experimental/automation/recurring/{scheduleID}/pause (experimental): Pause schedule
+- POST /api/experimental/automation/recurring/{scheduleID}/resume (experimental): Resume schedule
 
 ## api/blob.md
 

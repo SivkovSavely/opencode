@@ -6,6 +6,7 @@ import { Bus } from "@opencode/core/bus"
 import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Automation } from "@opencode/core/automation"
+import { Schedule } from "@opencode/core/schedule"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { InstallationEvent } from "@opencode/schema/installation-event"
@@ -150,6 +151,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     }
     // Automations run from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
     if (!binding) yield* Effect.forkIn(Context.get(context, Automation.Service).run, applicationScope)
+    if (!binding) yield* Effect.forkIn(Context.get(context, Schedule.Service).run, applicationScope)
     // Likewise the one-time session search build, once a location has sqlite_fts on.
     yield* Effect.forkIn(Context.get(context, SessionSearchBuild.Service).run, applicationScope)
     const boundAddress = bound.server.address()

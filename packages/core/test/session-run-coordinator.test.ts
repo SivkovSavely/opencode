@@ -7,6 +7,38 @@ import { testEffect } from "./lib/effect"
 const it = testEffect(Layer.empty)
 
 describe("SessionRunCoordinator", () => {
+  it.effect("orders idle admission before a competing wake without blocking another Session", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const other = yield* Deferred.make<void>()
+      const drained = yield* Deferred.make<void>()
+      const coordinator = yield* SessionRunCoordinator.make({
+        drain: (key: string) => Deferred.succeed(key === "other" ? other : drained, undefined),
+      })
+      const admission = yield* coordinator
+        .withAdmission("session", (active) =>
+          Effect.gen(function* () {
+            expect(active).toBe(false)
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            expect(yield* coordinator.isActive("session")).toBe(false)
+          }),
+        )
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      const waking = yield* coordinator.wake("session").pipe(Effect.forkChild({ startImmediately: true }))
+      yield* coordinator.wake("other")
+      yield* Deferred.await(other)
+      expect(waking.pollUnsafe()).toBeUndefined()
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(admission)
+      yield* Fiber.join(waking)
+      yield* Deferred.await(drained)
+      yield* coordinator.awaitIdle("session")
+    }),
+  )
+
   it.effect("captured stop does not interrupt a later same-key execution", () =>
     Effect.gen(function* () {
       const original = yield* Deferred.make<void>()
@@ -31,6 +63,138 @@ describe("SessionRunCoordinator", () => {
       yield* Deferred.succeed(successor, undefined)
       yield* Fiber.join(second)
       expect(runs).toBe(2)
+    }),
+  )
+
+  it.effect("observes a competing start and releases admission before run joins cleanup", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const coordinator = yield* SessionRunCoordinator.make({
+        drain: (_key: string) => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      })
+      const running = yield* coordinator.run("session").pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      const joining = yield* coordinator.run("session").pipe(Effect.forkChild({ startImmediately: true }))
+      yield* coordinator.withAdmission("session", (active) => Effect.sync(() => expect(active).toBe(true)))
+      expect(joining.pollUnsafe()).toBeUndefined()
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(running)
+      yield* Fiber.join(joining)
+      yield* coordinator.withAdmission("session", (active) => Effect.sync(() => expect(active).toBe(false)))
+    }),
+  )
+
+  for (const successorWake of [false, true])
+    it.effect(`fences final ${successorWake ? "coalesced successor" : "idle deletion"}, not the settled hook`, () =>
+      Effect.gen(function* () {
+        const settling = yield* Deferred.make<void>()
+        const settle = yield* Deferred.make<void>()
+        const hookEnded = yield* Deferred.make<void>()
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const other = yield* Deferred.make<void>()
+        const successor = yield* Deferred.make<void>()
+        const finish = yield* Deferred.make<void>()
+        let runs = 0
+        const coordinator = yield* SessionRunCoordinator.make({
+          drain: (key: string) => {
+            if (key === "other") return Deferred.succeed(other, undefined)
+            if (++runs === 1) return Effect.void
+            return Deferred.succeed(successor, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+          },
+          settled: (key) =>
+            key === "session" && runs === 1
+              ? Deferred.succeed(settling, undefined).pipe(
+                  Effect.andThen(Deferred.await(settle)),
+                  Effect.andThen(Deferred.succeed(hookEnded, undefined)),
+                )
+              : Effect.void,
+        })
+        yield* coordinator.wake("session")
+        yield* Deferred.await(settling)
+        if (successorWake) {
+          yield* coordinator.wake("session", "steer")
+          yield* coordinator.wake("session", "input")
+        }
+        const admission = yield* coordinator
+          .withAdmission("session", (active) =>
+            Effect.gen(function* () {
+              expect(active).toBe(true)
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              expect(runs).toBe(1)
+              expect(yield* coordinator.isActive("session")).toBe(true)
+            }),
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(entered)
+        yield* Deferred.succeed(settle, undefined)
+        yield* Deferred.await(hookEnded)
+        yield* coordinator.wake("other")
+        yield* Deferred.await(other)
+        expect(runs).toBe(1)
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(admission)
+        if (successorWake) {
+          yield* Deferred.await(successor)
+          expect(runs).toBe(2)
+          yield* Deferred.succeed(finish, undefined)
+        }
+        yield* coordinator.awaitIdle("session")
+        expect(yield* coordinator.isActive("session")).toBe(false)
+      }),
+    )
+
+  it.effect("cancellation and failure release a held admission without starting an execution", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      const coordinator = yield* SessionRunCoordinator.make({ drain: (_key: string) => Effect.void })
+      const holder = yield* coordinator
+        .withAdmission("session", () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)))
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      yield* Fiber.interrupt(holder)
+      expect(yield* coordinator.withAdmission("session", (active) => Effect.succeed(active))).toBe(false)
+      const failed = yield* coordinator
+        .withAdmission("session", () => Effect.fail("precommit failed"))
+        .pipe(Effect.result)
+      expect(failed).toMatchObject({ _tag: "Failure", failure: "precommit failed" })
+      yield* coordinator.run("session")
+      expect(yield* coordinator.isActive("session")).toBe(false)
+    }),
+  )
+
+  it.effect("cancelled gate waiters cannot start late work or strand later admissions", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let runs = 0
+      const coordinator = yield* SessionRunCoordinator.make({
+        drain: (_key: string) =>
+          Effect.sync(() => {
+            runs++
+          }),
+      })
+      const admission = yield* coordinator
+        .withAdmission("session", () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      const waking = yield* coordinator.wake("session").pipe(Effect.forkChild({ startImmediately: true }))
+      const running = yield* coordinator.run("session").pipe(Effect.forkChild({ startImmediately: true }))
+      const waiting = yield* coordinator
+        .withAdmission("session", () => Effect.die(new Error("cancelled admission ran")))
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Fiber.interrupt(waking)
+      yield* Fiber.interrupt(running)
+      yield* Fiber.interrupt(waiting)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(admission)
+      expect(runs).toBe(0)
+      yield* coordinator.run("session")
+      expect(runs).toBe(1)
     }),
   )
 

@@ -99,6 +99,8 @@ import { QuestionTool } from "../tool/plugin/question.js"
 import { ReadTool } from "../tool/plugin/read.js"
 import { ArtifactTools } from "../tool/plugin/artifact.js"
 import { AutomationTools } from "../tool/plugin/automation.js"
+import { Schedule } from "../schedule.js"
+import { ScheduleTools } from "../tool/plugin/schedule.js"
 import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
 import { SessionSearchTools } from "../tool/plugin/session-search.js"
 import { ShellTool } from "../tool/plugin/shell.js"
@@ -189,6 +191,7 @@ const nodes = [
   WebSearch.node,
   Ripgrep.node,
   Automation.node,
+  Schedule.node,
   Session.node,
   SessionCompaction.node,
   SessionInstructions.node,
@@ -257,6 +260,7 @@ const pre = [
   ReadTool.Plugin,
   ArtifactTools.Plugin,
   AutomationTools.Plugin,
+  ScheduleTools.Plugin,
   CdTool.Plugin,
   MachineTools.Plugin,
   SessionInterruptTool.Plugin,

@@ -112,8 +112,8 @@ const extensions = [
   CodeModeBun.extension,
   CodeModeAgents.extension,
 ] as const
-const runExtensions = (full: boolean, agents: boolean) => [
-  CodeModeFetch.extension,
+const runExtensions = (full: boolean, agents: boolean, fetch = true) => [
+  ...(fetch ? [CodeModeFetch.extension] : []),
   ...(full ? [CodeModePath.extension, CodeModeBun.extension] : []),
   ...(agents ? [CodeModeAgents.extension] : []),
 ]
@@ -413,6 +413,7 @@ export const check = (
   input: {
     readonly code: string
     readonly bindings: Readonly<Record<string, CodeMode.DataValue>>
+    readonly fetch?: boolean
     readonly limits: CodeMode.ExecutionLimits
     readonly context: ToolContext
     readonly permission: Permission.Interface
@@ -426,7 +427,9 @@ export const check = (
     hooks: runHooks,
     limits: input.limits,
   })
-    .execute(input.code, input.bindings, { extensions: runExtensions(input.services !== undefined, false) })
+    .execute(input.code, input.bindings, {
+      extensions: runExtensions(input.services !== undefined, false, input.fetch),
+    })
     .pipe(
       Effect.provideService(Run, {
         executeTool: (name, tool, input) => executeTool(name, tool, input).pipe(Effect.map(resultValue)),

@@ -264,6 +264,24 @@ import type {
   ExperimentalAutomationResumeOutput,
   ExperimentalAutomationDeleteInput,
   ExperimentalAutomationDeleteOutput,
+  ExperimentalAutomationRecurringPreviewInput,
+  ExperimentalAutomationRecurringPreviewOutput,
+  ExperimentalAutomationRecurringCreateInput,
+  ExperimentalAutomationRecurringCreateOutput,
+  ExperimentalAutomationRecurringListInput,
+  ExperimentalAutomationRecurringListOutput,
+  ExperimentalAutomationRecurringGetInput,
+  ExperimentalAutomationRecurringGetOutput,
+  ExperimentalAutomationRecurringUpdateInput,
+  ExperimentalAutomationRecurringUpdateOutput,
+  ExperimentalAutomationRecurringHistoryInput,
+  ExperimentalAutomationRecurringHistoryOutput,
+  ExperimentalAutomationRecurringPauseInput,
+  ExperimentalAutomationRecurringPauseOutput,
+  ExperimentalAutomationRecurringResumeInput,
+  ExperimentalAutomationRecurringResumeOutput,
+  ExperimentalAutomationRecurringDeleteInput,
+  ExperimentalAutomationRecurringDeleteOutput,
   ExperimentalArtifactsProvidersInput,
   ExperimentalArtifactsProvidersOutput,
   ExperimentalArtifactsListInput,
@@ -1778,6 +1796,131 @@ const EndpointExperimentalAutomationDelete =
       ),
     )
 
+const EndpointExperimentalAutomationRecurringPreview =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringPreviewInput) =>
+    preserveEffect<ExperimentalAutomationRecurringPreviewOutput>()(
+      raw["automation.recurring.preview"]({
+        payload: {
+          sessionID: input["sessionID"],
+          when: input["when"],
+          conditional: input["conditional"],
+          from: input["from"],
+          anchor: input["anchor"],
+          count: input["count"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalAutomationRecurringCreate =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringCreateInput) =>
+    preserveEffect<ExperimentalAutomationRecurringCreateOutput>()(
+      raw["automation.recurring.create"]({
+        payload: {
+          sessionID: input["sessionID"],
+          sessionState: input["sessionState"],
+          missed: input["missed"],
+          deferUntilIdle: input["deferUntilIdle"],
+          limit: input["limit"],
+          name: input["name"],
+          when: input["when"],
+          if: input["if"],
+          until: input["until"],
+          ends: input["ends"],
+          prompt: input["prompt"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalAutomationRecurringList =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringListInput) =>
+    preserveEffect<ExperimentalAutomationRecurringListOutput>()(
+      raw["automation.recurring.list"]({ query: { sessionID: input["sessionID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalAutomationRecurringGet =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringGetInput) =>
+    preserveEffect<ExperimentalAutomationRecurringGetOutput>()(
+      raw["automation.recurring.get"]({ params: { scheduleID: input["scheduleID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalAutomationRecurringUpdate =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringUpdateInput) =>
+    preserveEffect<ExperimentalAutomationRecurringUpdateOutput>()(
+      raw["automation.recurring.update"]({
+        params: { scheduleID: input["scheduleID"] },
+        payload: {
+          sessionState: input["sessionState"],
+          missed: input["missed"],
+          deferUntilIdle: input["deferUntilIdle"],
+          limit: input["limit"],
+          revision: input["revision"],
+          name: input["name"],
+          when: input["when"],
+          action: input["action"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalAutomationRecurringHistory =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringHistoryInput) =>
+    preserveEffect<ExperimentalAutomationRecurringHistoryOutput>()(
+      raw["automation.recurring.history"]({
+        params: { scheduleID: input["scheduleID"] },
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+          before: input["before"],
+          limit: input["limit"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalAutomationRecurringPause =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringPauseInput) =>
+    preserveEffect<ExperimentalAutomationRecurringPauseOutput>()(
+      raw["automation.recurring.pause"]({ params: { scheduleID: input["scheduleID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalAutomationRecurringResume =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringResumeInput) =>
+    preserveEffect<ExperimentalAutomationRecurringResumeOutput>()(
+      raw["automation.recurring.resume"]({ params: { scheduleID: input["scheduleID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalAutomationRecurringDelete =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalAutomationRecurringDeleteInput) =>
+    preserveEffect<ExperimentalAutomationRecurringDeleteOutput>()(
+      raw["automation.recurring.delete"]({ params: { scheduleID: input["scheduleID"] } }).pipe(
+        Effect.mapError(mapClientError),
+      ),
+    )
+
 const EndpointExperimentalArtifactsProviders =
   (raw: RawClient["server.experimental"]) => (input?: ExperimentalArtifactsProvidersInput) =>
     preserveEffect<ExperimentalArtifactsProvidersOutput>()(
@@ -2218,6 +2361,17 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     pause: EndpointExperimentalAutomationPause(raw),
     resume: EndpointExperimentalAutomationResume(raw),
     delete: EndpointExperimentalAutomationDelete(raw),
+    recurring: {
+      preview: EndpointExperimentalAutomationRecurringPreview(raw),
+      create: EndpointExperimentalAutomationRecurringCreate(raw),
+      list: EndpointExperimentalAutomationRecurringList(raw),
+      get: EndpointExperimentalAutomationRecurringGet(raw),
+      update: EndpointExperimentalAutomationRecurringUpdate(raw),
+      history: EndpointExperimentalAutomationRecurringHistory(raw),
+      pause: EndpointExperimentalAutomationRecurringPause(raw),
+      resume: EndpointExperimentalAutomationRecurringResume(raw),
+      delete: EndpointExperimentalAutomationRecurringDelete(raw),
+    },
   },
   artifacts: {
     providers: EndpointExperimentalArtifactsProviders(raw),

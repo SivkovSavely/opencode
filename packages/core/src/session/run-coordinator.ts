@@ -2,6 +2,7 @@ export * as SessionRunCoordinator from "./run-coordinator.js"
 
 import { Deferred, Effect, Exit, Fiber, FiberSet, Scope } from "effect"
 import type { Promotable } from "./inbox.js"
+import { KeyedMutex } from "../effect/keyed-mutex.js"
 
 /** Serializes execution for each key while allowing different keys to run concurrently. */
 export interface Coordinator<Key, E, Reason = never> {
@@ -11,6 +12,11 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly draining: Effect.Effect<ReadonlySet<Key>>
   /** Checks ownership for one key, including cleanup and terminal settlement. */
   readonly isActive: (key: Key) => Effect.Effect<boolean>
+  /** Short admission only: no execution joins, preparation, queue operations or wake inside. */
+  readonly withAdmission: <A, E2, R>(
+    key: Key,
+    admit: (active: boolean) => Effect.Effect<A, E2, R>,
+  ) => Effect.Effect<A, E2, R>
   /** Starts an execution while idle, or joins the active execution and returns its exit. */
   readonly run: (key: Key) => Effect.Effect<void, E>
   /** Rings the doorbell: an idle key starts an execution; an active one drains again before settling. */
@@ -70,6 +76,7 @@ export const make = <Key, E, Reason = never>(options: {
 }): Effect.Effect<Coordinator<Key, E, Reason>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const executions = new Map<Key, Execution<E, Reason>>()
+    const admission = KeyedMutex.makeUnsafe<Key>()
     const fork = yield* FiberSet.makeRuntime<never, void, never>()
 
     const loop = (key: Key, execution: Execution<E, Reason>, force: boolean): Effect.Effect<void, E> =>
@@ -104,7 +111,7 @@ export const make = <Key, E, Reason = never>(options: {
               execution.owner = undefined
             }).pipe(Effect.andThen(options.settled?.(key, exit, execution.interruptionReason) ?? Effect.void)),
           ),
-          Effect.onExit((exit) => Effect.sync(() => settle(key, execution, exit))),
+          Effect.onExit((exit) => admission.withLock(key)(Effect.sync(() => settle(key, execution, exit)))),
           Effect.exit,
           Effect.asVoid,
         ),
@@ -123,27 +130,34 @@ export const make = <Key, E, Reason = never>(options: {
     const isActive = (key: Key) => Effect.sync(() => executions.has(key))
 
     const run = (key: Key): Effect.Effect<void, E> =>
-      Effect.suspend(() => {
-        const execution = executions.get(key)
-        if (execution !== undefined) {
-          // A stopping execution refuses joiners: wait out its cleanup, then run fresh.
-          if (execution.stopping)
-            return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key)))
-          return Deferred.await(execution.done)
-        }
-        return Deferred.await(start(key, true, "input").done)
-      })
+      admission
+        .withLock(key)(
+          Effect.sync(() => {
+            const execution = executions.get(key) ?? start(key, true, "input")
+            return { done: execution.done, stopping: execution.stopping }
+          }),
+        )
+        .pipe(
+          Effect.flatMap((execution) =>
+            // Never hold admission while joining a busy period or its cleanup.
+            execution.stopping
+              ? Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key)))
+              : Deferred.await(execution.done),
+          ),
+        )
 
     const wake = (key: Key, scope: Promotable = "input") =>
-      Effect.sync(() => {
-        const execution = executions.get(key)
-        if (execution !== undefined) {
-          // Coalesced wakes keep the widest scope: "input" subsumes "steer".
-          execution.pendingWake = execution.pendingWake === "input" ? "input" : scope
-          return
-        }
-        start(key, false, scope)
-      })
+      admission.withLock(key)(
+        Effect.sync(() => {
+          const execution = executions.get(key)
+          if (execution !== undefined) {
+            // Coalesced wakes keep the widest scope: "input" subsumes "steer".
+            execution.pendingWake = execution.pendingWake === "input" ? "input" : scope
+            return
+          }
+          start(key, false, scope)
+        }),
+      )
 
     const interrupt = (key: Key, reason?: Reason): Effect.Effect<boolean> =>
       Effect.sync(() => {
@@ -192,7 +206,11 @@ export const make = <Key, E, Reason = never>(options: {
         const execution = executions.get(key)
         return execution
           ? Effect.gen(function* () {
-              if (executions.get(key) === execution) yield* interrupt(key, reason)
+              yield* admission.withLock(key)(
+                Effect.suspend(() =>
+                  executions.get(key) === execution ? interrupt(key, reason) : Effect.succeed(false),
+                ),
+              )
               yield* Deferred.await(execution.done).pipe(Effect.ignoreCause)
             })
           : Effect.void
@@ -201,6 +219,7 @@ export const make = <Key, E, Reason = never>(options: {
       active: Effect.sync(() => new Set(executions.keys())),
       draining,
       isActive,
+      withAdmission: (key, admit) => admission.withLock(key)(Effect.suspend(() => admit(executions.has(key)))),
       run,
       wake,
       interrupt,
