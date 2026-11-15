@@ -1,17 +1,20 @@
 export * as Schedule from "./schedule.js"
 
 import { randomUUID } from "node:crypto"
-import { and, asc, eq, gt, isNull, lte, min, or, sql } from "drizzle-orm"
-import { Cause, Clock, Context, Cron, DateTime, Effect, Latch, Layer, Option, Result, Schedule as EffectSchedule, Schema } from "effect"
+import { isDeepStrictEqual } from "node:util"
+import { and, asc, eq, getTableColumns, gt, isNull, lte, min, or, sql } from "drizzle-orm"
+import { Cause, Clock, Context, DateTime, Effect, Latch, Layer, Option, Result, Schedule, Schema } from "effect"
 import { Node, makeGlobalNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import {
   Condition,
+  Changed,
   ConditionInput,
   CreateInput,
   durationMillis,
   type Ends,
   ID,
+  OccurrenceID,
   Info,
   Outcome,
   Request,
@@ -19,6 +22,10 @@ import {
   type StoredCheck,
   toCreateInput,
   When,
+  type UpdateInput,
+  type PreviewInput,
+  type HistoryInput,
+  type History,
 } from "@opencode/schema/schedule"
 import { Config } from "./config.js"
 import { Database } from "./database/database.js"
@@ -30,11 +37,26 @@ import { Session } from "./session.js"
 import { SessionExecution } from "./session/execution.js"
 import { SessionMessage } from "./session/message.js"
 import { SessionSchema } from "./session/schema.js"
-import { SessionInboxTable } from "./session/sql.js"
+import { SessionInboxTable, SessionMessageTable, SessionTable } from "./session/sql.js"
 import { ScheduleCheck } from "./schedule/check.js"
-import { ScheduleTable } from "./schedule/sql.js"
+import { ScheduleOccurrenceTable, ScheduleTable } from "./schedule/sql.js"
+import { ScheduleTime } from "./schedule/time.js"
+import { SessionRetirement } from "./session/retirement.js"
+import { ManagedProfile } from "./managed-profile.js"
+import { Location } from "./location.js"
+import { Agent } from "./agent.js"
+import { Model } from "./model.js"
+import { Bus } from "./bus.js"
+import { SessionQueue } from "@opencode/schema/session-queue"
+import { SessionQueueStore } from "./session/queue-store.js"
+import { SessionRunnerModel } from "./session/runner/model.js"
+import { SessionExecutionTable } from "./session/execution/sql.js"
+import { LocationLifecycle } from "./location-lifecycle.js"
+import { SessionQueueEntryTable } from "./session/queue.sql.js"
+import { ScheduleOccurrence } from "./schedule/occurrence.js"
+import { SessionQueueProcess } from "./session/queue-process.js"
 
-export { ID, Info, CreateInput, Request, Condition, ConditionInput, When, Status, Outcome, toCreateInput }
+export { ID, OccurrenceID, Info, CreateInput, Request, Condition, ConditionInput, When, Status, Outcome, toCreateInput }
 
 export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Schedule.NotFoundError", {
   scheduleID: ID,
@@ -67,6 +89,9 @@ export interface Interface {
   readonly pause: (id: ID) => Effect.Effect<Info, NotFoundError>
   readonly resume: (id: ID) => Effect.Effect<Info, NotFoundError>
   readonly remove: (id: ID) => Effect.Effect<void, NotFoundError>
+  readonly update: (id: ID, input: UpdateInput) => Effect.Effect<Info, NotFoundError | InvalidError>
+  readonly preview: (input: PreviewInput) => Effect.Effect<DateTime.Utc[], InvalidError>
+  readonly history: (input: HistoryInput) => Effect.Effect<History, NotFoundError | InvalidError>
   /** Whether experimental.schedules is on in the config where the Session lives. */
   readonly enabled: (sessionID: SessionSchema.ID) => Effect.Effect<boolean, Session.NotFoundError>
   /** Fires every schedule that is due now, at most once each. */
@@ -85,8 +110,6 @@ type Row = typeof ScheduleTable.$inferSelect
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
-const MIN_INTERVAL = MINUTE
-const MIN_CHECK_INTERVAL = 15_000
 const DEFAULT_UNTIL_EVERY: When = { type: "every", every: "30 seconds" }
 const DEFAULT_UNTIL_AFTER = 24 * HOUR
 /** A firing this far past its due time is marked late. */
@@ -102,7 +125,8 @@ const FAILED_RETRY = 5 * MINUTE
 /** How long a schedule whose check failed waits before trying again, up to MAX_CHECK_FAILURES. */
 const CHECK_FAILED_RETRY = MINUTE
 const MAX_CHECK_FAILURES = 3
-const TICK_CONCURRENCY = 4
+const TICK_BATCH = 32
+const CURSOR_KEY = "schedule:cursor"
 
 const duration = (value: string) =>
   Option.match(durationMillis(value), {
@@ -113,49 +137,9 @@ const duration = (value: string) =>
         : Effect.fail(new InvalidError({ reason: `Duration must be positive: ${value}` })),
   })
 
-/** Stored durations were validated on create. */
-const millis = (value: string) =>
-  Option.getOrThrowWith(durationMillis(value), () => new Error(`Invalid duration: ${value}`))
-
-const OFFSET = /\d(?:z|[+-]\d{2}:?\d{2})$/i
-
-/** Parses an instant with an offset, or a wall-clock time in `zone`. */
-const parseAt = (input: string, zone: DateTime.TimeZone) =>
-  Option.map(
-    OFFSET.test(input) ? DateTime.make(input) : DateTime.makeZoned(input, { timeZone: zone, adjustForTimeZone: true }),
-    DateTime.toEpochMillis,
-  )
-
-const cronNext = Option.liftThrowable(Cron.next)
-
-/**
- * The first slot strictly after `now`, or undefined if the expression never matches a date. When clocks fall back,
- * Cron.next maps a repeated wall-clock time to its first occurrence, which is already past during the repeated hour,
- * so no slot fires twice: step past each such slot until one lands after `now`.
- */
-const nextCron = (cron: Cron.Cron, now: number, from = now): number | undefined => {
-  const next = cronNext(cron, new Date(from))
-  if (Option.isNone(next)) return undefined
-  const at = next.value.getTime()
-  return at > now ? at : nextCron(cron, now, at + HOUR)
-}
-
 /** The first slot strictly after `now`, or undefined for one-shots. */
-const following = (row: Pick<Row, "when" | "tz" | "next_due_at">, now: number) => {
-  switch (row.when.type) {
-    case "in":
-    case "at":
-      return undefined
-    case "every": {
-      // Keep the phase: skip every missed slot rather than firing them in a burst.
-      const every = millis(row.when.every)
-      const due = row.next_due_at ?? now
-      return due + (Math.floor((now - due) / every) + 1) * every
-    }
-    case "cron":
-      return nextCron(Cron.parseUnsafe(row.when.cron, row.tz), now)
-  }
-}
+const following = (row: Row, now: number) =>
+  ScheduleTime.following(row.when, row.tz, row.anchor ?? row.next_due_at ?? row.time_created, now)
 
 const finished = (row: Pick<Row, "ends_at">, next: number | undefined, remaining: number | null) =>
   next === undefined || (remaining !== null && remaining <= 0) || (row.ends_at !== null && next > row.ends_at)
@@ -182,6 +166,61 @@ const resolveStoredCheck = (input: CreateInput): Effect.Effect<StoredCheck | und
   return Effect.succeed(check)
 }
 
+function checkResult(
+  row: Row,
+  outcome: ScheduleCheck.Outcome | undefined,
+  next: number | undefined,
+  now: number,
+): {
+  quiet: boolean
+  text: string
+  values: Partial<Row>
+} {
+  if (!outcome) return { quiet: false, text: row.action.prompt, values: {} }
+  if (!outcome.ok) {
+    const failures = row.failures + 1
+    const quiet = !outcome.invalid && failures < MAX_CHECK_FAILURES
+    const note = outcome.invalid
+      ? `[Schedule paused after invalid check: ${outcome.error}]`
+      : `[Schedule paused after ${failures} failed checks: ${outcome.error}]`
+    return {
+      quiet,
+      text: `${row.action.prompt}\n\n${note}`,
+      values: {
+        failures,
+        last_outcome: "failed",
+        retry_at: quiet ? now + CHECK_FAILED_RETRY : null,
+        ...(quiet ? {} : { status: "paused" }),
+      },
+    }
+  }
+  const values = { checks: row.checks + 1, failures: 0, state: outcome.state, retry_at: null }
+  if (outcome.wake)
+    return {
+      quiet: false,
+      text: promptText(row.action.prompt, outcome.message),
+      values: {
+        ...values,
+        ...(row.check?.mode === "until" ? { status: "done", remaining_runs: 0, next_due_at: null } : {}),
+      },
+    }
+  const ended = next === undefined || (row.ends_at !== null && next > row.ends_at)
+  const expired = row.check?.mode === "until" && ended
+  return {
+    quiet: !expired,
+    text:
+      expired && row.check
+        ? `${row.action.prompt}\n\n[Schedule timed out without matching: ${ScheduleCheck.describe(row.check.condition)}]`
+        : row.action.prompt,
+    values: {
+      ...values,
+      last_outcome: expired ? "expired" : "checked",
+      ...(ended ? { status: "done", next_due_at: null } : { next_due_at: next }),
+      ...(expired ? { remaining_runs: 0 } : {}),
+    },
+  }
+}
+
 const toInfo = (row: Row, lastOutput?: string): Info => ({
   id: row.id,
   sessionID: row.session_id ?? undefined,
@@ -196,6 +235,13 @@ const toInfo = (row: Row, lastOutput?: string): Info => ({
   endsAt: optionalTime(row.ends_at),
   remainingRuns: row.remaining_runs ?? undefined,
   runCount: row.run_count,
+  revision: row.revision,
+  anchor: DateTime.makeUnsafe(row.anchor ?? row.time_created),
+  sessionState: row.session_state,
+  missed: row.missed,
+  deferUntilIdle: row.defer_until_idle,
+  limit: row.delivery_limit ?? undefined,
+  deliveredCount: row.delivered_count,
   lastFiredAt: optionalTime(row.last_fired_at),
   lastOutcome: row.last_outcome ?? undefined,
   ...(lastOutput === undefined ? {} : { lastOutput }),
@@ -210,7 +256,74 @@ const layer = Layer.effect(
     const sessions = yield* Session.Service
     const instances = yield* Instance.Service
     const execution = yield* SessionExecution.Service
+    const bus = yield* Bus.Service
+    const notify = Effect.fnUntraced(function* (sessionID: SessionSchema.ID | null | undefined) {
+      if (!sessionID) return
+      const session = yield* sessions.get(sessionID).pipe(Effect.option)
+      if (Option.isNone(session)) return
+      yield* bus
+        .publish(Changed, { sessionID }, { location: session.value.location })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("schedule invalidation failed", { cause }),
+          ),
+        )
+    })
     const doorbell = yield* Latch.make()
+    const startup = yield* Clock.currentTimeMillis
+    const nextSlot = (row: Row, due: number, now: number) =>
+      following(row, row.missed === "all" || due < startup ? due : now)
+
+    const eligible = Effect.fnUntraced(function* (session: SessionSchema.Info, conditional = false) {
+      const scope = yield* Effect.serviceOption(Location.Service)
+      if (
+        Option.isSome(scope) &&
+        (scope.value.project.id !== session.projectID ||
+          scope.value.directory !== session.location.directory ||
+          scope.value.workspaceID !== session.location.workspaceID)
+      )
+        return yield* new InvalidError({ reason: "Schedule target is outside the bound Location" })
+      const target = yield* db
+        .select()
+        .from(SessionTable)
+        .where(eq(SessionTable.id, session.id))
+        .get()
+        .pipe(Effect.orDie)
+      const child = yield* db
+        .get(sql`SELECT 1 FROM session_child WHERE child_id = ${session.id} LIMIT 1`)
+        .pipe(Effect.orDie)
+      const member = yield* db
+        .get(
+          sql`SELECT 1 FROM managed_task WHERE session_id = ${session.id} UNION SELECT 1 FROM managed_task_claim WHERE session_id = ${session.id} LIMIT 1`,
+        )
+        .pipe(Effect.orDie)
+      if (member) return yield* new InvalidError({ reason: "Managed Task membership cannot own schedules" })
+      if (!target || target.time_archived !== null || target.parent_id !== null || child)
+        return yield* new InvalidError({
+          reason: "Schedules require an existing unarchived root Session outside managed membership",
+        })
+      if (
+        target.project_id !== session.projectID ||
+        target.directory !== session.location.directory ||
+        (target.workspace_id ?? undefined) !== session.location.workspaceID
+      )
+        return yield* new InvalidError({ reason: "Schedule target placement changed" })
+      yield* SessionRetirement.assertOpen(db, session.id).pipe(
+        Effect.mapError(() => new InvalidError({ reason: "Schedule target is retired" })),
+      )
+      if (conditional && (yield* ManagedProfile.Policy).enabled)
+        return yield* new InvalidError({ reason: "Managed profiles refuse native conditional schedule execution" })
+    })
+
+    const discardDeferred = (id: ID, now: number) =>
+      db
+        .update(ScheduleOccurrenceTable)
+        .set({ status: "discarded", reason: "Schedule lifecycle changed", time_updated: now })
+        .where(and(eq(ScheduleOccurrenceTable.schedule_id, id), eq(ScheduleOccurrenceTable.status, "deferred")))
+        .run()
+        .pipe(Effect.orDie)
 
     // Config is per location, so a schedule follows the config where its Session lives.
     const settings = (session: SessionSchema.Info) =>
@@ -239,8 +352,44 @@ const layer = Layer.effect(
       db
         .update(ScheduleTable)
         .set(values)
-        .where(and(eq(ScheduleTable.id, row.id), eq(ScheduleTable.status, "active")))
+        .where(
+          and(
+            eq(ScheduleTable.id, row.id),
+            eq(ScheduleTable.status, "active"),
+            eq(ScheduleTable.revision, row.revision),
+          ),
+        )
         .run()
+        .pipe(Effect.orDie)
+
+    const record = (row: Row, generation: string, values: Partial<Row>) =>
+      db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              if (!(yield* ownsLease(generation, yield* Clock.currentTimeMillis))) return
+              if ((yield* execution.runtimeStatus).phase !== "running") return
+              const current = yield* db
+                .select()
+                .from(ScheduleTable)
+                .where(eq(ScheduleTable.id, row.id))
+                .get()
+                .pipe(Effect.orDie)
+              if (
+                !current ||
+                current.status !== "active" ||
+                current.revision !== row.revision ||
+                current.run_count !== row.run_count ||
+                current.checks !== row.checks ||
+                current.next_due_at !== row.next_due_at ||
+                current.retry_at !== row.retry_at ||
+                current.failures !== row.failures
+              )
+                return
+              yield* update(row, values)
+            }),
+          { behavior: "immediate" },
+        )
         .pipe(Effect.orDie)
 
     const pending = (id: SessionMessage.ID) =>
@@ -254,205 +403,489 @@ const layer = Layer.effect(
           Effect.map((row) => row !== undefined),
         )
 
-    const admitWake = Effect.fnUntraced(function* (
-      row: Row,
-      sessionID: SessionSchema.ID,
-      run: number,
-      due: number,
-      late: boolean,
-      text: string,
-      checkMeta?: Record<string, unknown>,
-    ) {
-      // The id is derived from `run_count`, so retrying after a crash reconciles with the earlier admission.
-      const id = SessionMessage.ID.make(`msg_${row.id}_${run}`)
-      yield* sessions.prompt({
-        sessionID,
-        id,
-        text,
-        delivery: "steer",
-        metadata: {
-          schedule: {
-            id: row.id,
-            name: row.name ?? undefined,
-            run,
-            dueAt: due,
-            late,
-            ...(checkMeta === undefined ? {} : { check: checkMeta }),
-          },
-        },
-      })
-      return id
+    const activity = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, active: boolean) {
+      const runtime = yield* execution.runtimeStatus
+      if (runtime.phase !== "running") return
+      const persisted = yield* db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      // Committed foreign/recovery claims do not prove either idle or locally owned busy.
+      if (
+        persisted &&
+        (persisted.desired_active || !["completed", "failed"].includes(persisted.state)) &&
+        (!active || persisted.owner !== runtime.instance || persisted.lineage !== runtime.lineage)
+      )
+        return
+      return active
     })
 
-    const fire = Effect.fnUntraced(function* (row: Row, session: SessionSchema.Info, due: number, now: number) {
-      const late = now - due >= LATE_AFTER
-      const next = following(row, now)
-
-      if (row.check !== null) {
-        const check = row.check
-        const checkMessageID = SessionMessage.ID.make(`msg_${row.id}_check_${row.checks + 1}`)
-        const outcome = yield* ScheduleCheck.evaluate(session, check, row.state ?? null, {
-          messageID: checkMessageID,
-          now,
-          checks: row.checks,
-        }).pipe(instances.provide(session))
-
-        if (!outcome.ok) {
-          const strikes = row.failures + 1
-          if (!outcome.invalid && strikes < MAX_CHECK_FAILURES) {
-            yield* update(row, {
-              failures: strikes,
-              last_outcome: "failed",
-              retry_at: now + CHECK_FAILED_RETRY,
-              time_updated: now,
-            })
-            return
-          }
-          const run = row.run_count + 1
-          const note = outcome.invalid
-            ? `[Schedule paused after invalid check: ${outcome.error}]`
-            : `[Schedule paused after ${strikes} failed checks: ${outcome.error}]`
-          const id = yield* admitWake(
-            row,
-            session.id,
-            run,
-            due,
-            late,
-            `${row.action.prompt}\n\n${note}`,
-            { error: outcome.error, failures: strikes },
-          )
-          yield* db
-            .update(ScheduleTable)
-            .set({
-              status: "paused",
-              failures: strikes,
-              run_count: run,
-              last_message_id: id,
-              last_fired_at: now,
-              last_outcome: "failed",
-              retry_at: null,
-              time_updated: now,
-            })
-            .where(eq(ScheduleTable.id, row.id))
-            .run()
-            .pipe(Effect.orDie)
-          return
-        }
-
-        if (!outcome.wake) {
-          const checks = row.checks + 1
-          const ended = next === undefined || (row.ends_at !== null && next > row.ends_at)
-          if (check.mode === "until" && ended) {
-            const run = row.run_count + 1
-            const id = yield* admitWake(
-              row,
-              session.id,
-              run,
-              due,
-              late,
-              `${row.action.prompt}\n\n[Schedule timed out without matching: ${ScheduleCheck.describe(check.condition)}]`,
-              { expired: true },
-            )
-            yield* db
-              .update(ScheduleTable)
-              .set({
-                status: "done",
-                checks,
-                failures: 0,
-                state: outcome.state,
-                run_count: run,
-                last_message_id: id,
-                last_fired_at: now,
-                last_outcome: "expired",
-                next_due_at: null,
-                remaining_runs: 0,
-                retry_at: null,
-                time_updated: now,
-              })
-              .where(eq(ScheduleTable.id, row.id))
-              .run()
-              .pipe(Effect.orDie)
-            return
-          }
-          yield* update(row, {
-            checks,
-            failures: 0,
-            state: outcome.state,
-            last_outcome: "checked",
-            retry_at: null,
-            ...(ended ? { status: "done" as const, next_due_at: null } : { next_due_at: next }),
-            time_updated: now,
-          })
-          return
-        }
-
-        const run = row.run_count + 1
-        const id = yield* admitWake(
-          row,
-          session.id,
-          run,
-          due,
-          late,
-          promptText(row.action.prompt, outcome.message),
-          outcome.message === undefined ? {} : { message: outcome.message },
+    const dispatch = Effect.fnUntraced(function* (
+      row: Row,
+      session: SessionSchema.Info,
+      due: number,
+      generation: string,
+      deferred = false,
+    ) {
+      const id = OccurrenceID.create(row.id, due)
+      const notifications: Effect.Effect<void>[] = []
+      const store = SessionQueueStore.make(db, (sessionID, revision) =>
+        Effect.sync(() => {
+          notifications.push(bus.publish(SessionQueue.Changed, { sessionID, revision }, { location: session.location }))
+        }),
+      )
+      const scope = { sessionID: session.id, projectID: session.projectID, ...session.location }
+      const commit = Effect.fnUntraced(function* (
+        selection: SessionQueue.Selection,
+        text: string,
+        values: Partial<Row>,
+      ) {
+        const now = yield* Clock.currentTimeMillis
+        const current = yield* find(row.id).pipe(
+          Effect.mapError(() => new SessionQueueStore.Error({ code: "conflict", message: "Schedule was removed" })),
         )
+        const run = current.run_count + 1
         const remaining =
-          check.mode === "until" ? 0 : row.remaining_runs === null ? null : row.remaining_runs - 1
-        const done = check.mode === "until" || finished(row, next, remaining)
-        // Record the run even if a pause landed during the prompt, or the next firing would reuse this message id.
-        yield* db
-          .update(ScheduleTable)
-          .set({
-            run_count: run,
-            checks: row.checks + 1,
-            failures: 0,
-            state: outcome.state,
-            last_message_id: id,
-            last_fired_at: now,
-            last_outcome: late ? "late" : "fired",
-            retry_at: null,
-            remaining_runs: remaining,
-            ...(done ? { status: "done" as const } : {}),
-            next_due_at: done ? null : next,
+          values.status === "paused"
+            ? current.remaining_runs
+            : values.remaining_runs !== undefined
+              ? values.remaining_runs
+              : current.remaining_runs === null
+                ? null
+                : current.remaining_runs - 1
+        const next = deferred ? (current.next_due_at ?? undefined) : nextSlot(current, due, now)
+        const done = finished(current, next, remaining)
+        const capture = {
+          revision: row.revision,
+          status: "accepted" as const,
+          queue_id: id,
+          text,
+          selection,
+          reason: null,
+          time_updated: now,
+        }
+        const accepted = yield* db
+          .insert(ScheduleOccurrenceTable)
+          .values({
+            id,
+            schedule_id: row.id,
+            session_id: session.id,
+            scheduled_at: due,
+            ...capture,
+            directory: session.location.directory,
+            project_id: session.projectID,
+            workspace_id: session.location.workspaceID ?? null,
+            time_created: now,
             time_updated: now,
           })
-          .where(eq(ScheduleTable.id, row.id))
-          .run()
+          .onConflictDoUpdate({
+            target: ScheduleOccurrenceTable.id,
+            set: capture,
+            where: and(eq(ScheduleOccurrenceTable.status, "deferred"), isNull(ScheduleOccurrenceTable.queue_id)),
+          })
+          .returning()
+          .get()
           .pipe(Effect.orDie)
-        return
-      }
-
-      const run = row.run_count + 1
-      const id = yield* admitWake(row, session.id, run, due, late, row.action.prompt)
-      const remaining = row.remaining_runs === null ? null : row.remaining_runs - 1
-      const done = finished(row, next, remaining)
-      yield* db
-        .update(ScheduleTable)
-        .set({
+        if (!accepted)
+          return yield* new SessionQueueStore.Error({ code: "conflict", message: "Scheduled slot is already owned" })
+        yield* update(row, {
           run_count: run,
-          last_message_id: id,
-          last_fired_at: now,
-          last_outcome: late ? "late" : "fired",
-          retry_at: null,
           remaining_runs: remaining,
-          ...(done ? { status: "done" as const } : {}),
+          last_message_id: null,
+          last_fired_at: now,
+          last_outcome: now - due >= LATE_AFTER ? "late" : "fired",
+          retry_at: null,
+          status: done ? "done" : "active",
           next_due_at: done ? null : next,
           time_updated: now,
+          ...values,
+          ...(values.checks === undefined ? {} : { checks: current.checks + 1 }),
         })
-        .where(eq(ScheduleTable.id, row.id))
-        .run()
-        .pipe(Effect.orDie)
+        if (done || values.status === "paused" || values.status === "done") yield* discardDeferred(row.id, now)
+      })
+      const decide = (
+        prepared?: Result.Result<Effect.Effect<"accepted" | "checked", SessionQueueStore.Failure>, InvalidError>,
+        closed?: () => boolean,
+      ) =>
+        execution.withAdmission(session.id, (active) =>
+          db
+            .transaction(
+              () =>
+                Effect.gen(function* () {
+                  const now = yield* Clock.currentTimeMillis
+                  const lease = yield* ownsLease(generation, now)
+                  const current = yield* db
+                    .select()
+                    .from(ScheduleTable)
+                    .where(eq(ScheduleTable.id, row.id))
+                    .get()
+                    .pipe(Effect.orDie)
+                  if (
+                    !lease ||
+                    !current ||
+                    current.status !== "active" ||
+                    current.revision !== row.revision ||
+                    current.checks !== row.checks ||
+                    current.failures !== row.failures ||
+                    current.retry_at !== row.retry_at ||
+                    (!deferred && current.next_due_at !== due) ||
+                    closed?.()
+                  )
+                    return
+                  const occurrence = yield* db
+                    .select()
+                    .from(ScheduleOccurrenceTable)
+                    .where(eq(ScheduleOccurrenceTable.id, id))
+                    .get()
+                    .pipe(Effect.orDie)
+                  if (
+                    deferred
+                      ? !occurrence ||
+                        occurrence.status !== "deferred" ||
+                        occurrence.session_id !== session.id ||
+                        occurrence.directory !== session.location.directory ||
+                        occurrence.project_id !== session.projectID ||
+                        (occurrence.workspace_id ?? undefined) !== session.location.workspaceID
+                      : !!occurrence
+                  )
+                    return
+                  yield* eligible(session, row.check !== null)
+                  // An upgrade may find the old native admission committed without its cursor update.
+                  // Its deterministic ID is evidence of ambiguity, not a trusted queue association.
+                  const legacyID = SessionMessage.ID.make(`msg_${row.id}_${current.run_count + 1}`)
+                  const legacy = yield* db
+                    .get(
+                      sql`SELECT 1 FROM ${SessionInboxTable} WHERE id = ${legacyID} AND session_id = ${session.id}
+                      UNION ALL SELECT 1 FROM ${SessionMessageTable} WHERE id = ${legacyID} AND session_id = ${session.id} LIMIT 1`,
+                    )
+                    .pipe(Effect.orDie)
+                  if (legacy) {
+                    yield* db
+                      .insert(ScheduleOccurrenceTable)
+                      .values({
+                        id,
+                        schedule_id: row.id,
+                        session_id: session.id,
+                        scheduled_at: due,
+                        revision: current.revision,
+                        status: "uncertain",
+                        message_id: legacyID,
+                        reason: "Pre-queue native admission requires reconciliation; no queue association is proven",
+                        directory: session.location.directory,
+                        project_id: session.projectID,
+                        workspace_id: session.location.workspaceID ?? null,
+                        time_created: now,
+                        time_updated: now,
+                      })
+                      .onConflictDoNothing()
+                      .run()
+                      .pipe(Effect.orDie)
+                    yield* update(current, { status: "paused", time_updated: now })
+                    yield* discardDeferred(row.id, now)
+                    return
+                  }
+                  const target = yield* db
+                    .select()
+                    .from(SessionTable)
+                    .where(eq(SessionTable.id, session.id))
+                    .get()
+                    .pipe(Effect.orDie)
+                  if (
+                    !target ||
+                    target.agent !== (session.agent ?? null) ||
+                    !isDeepStrictEqual(
+                      target.model && { ...target.model, variant: target.model.variant ?? "default" },
+                      session.model ?? null,
+                    ) ||
+                    !isDeepStrictEqual(target.permission, session.permissions ?? null)
+                  )
+                    return
+                  const followingMissed = following(current, due)
+                  if (
+                    !deferred &&
+                    due < startup &&
+                    (current.missed === "none" ||
+                      (current.missed === "latest" &&
+                        followingMissed !== undefined &&
+                        followingMissed < startup &&
+                        (current.ends_at === null || followingMissed <= current.ends_at)))
+                  ) {
+                    yield* db
+                      .insert(ScheduleOccurrenceTable)
+                      .values({
+                        id,
+                        schedule_id: row.id,
+                        session_id: session.id,
+                        scheduled_at: due,
+                        revision: current.revision,
+                        status: "discarded",
+                        reason: `Missed-slot policy: ${current.missed}`,
+                        directory: session.location.directory,
+                        project_id: session.projectID,
+                        workspace_id: session.location.workspaceID ?? null,
+                        time_created: now,
+                        time_updated: now,
+                      })
+                      .run()
+                      .pipe(Effect.orDie)
+                    const done = finished(current, followingMissed, current.remaining_runs)
+                    yield* update(current, {
+                      next_due_at: done ? null : followingMissed,
+                      status: done ? "done" : "active",
+                      time_updated: now,
+                    })
+                    if (done) yield* discardDeferred(row.id, now)
+                    return
+                  }
+                  const busy = yield* activity(session.id, active)
+                  if (busy === undefined) return
+                  const mismatch = row.session_state === "busy" ? !busy : row.session_state === "idle" && busy
+                  if (mismatch) {
+                    const next = deferred ? (current.next_due_at ?? undefined) : nextSlot(current, due, now)
+                    const retain = row.session_state === "idle" && row.defer_until_idle
+                    const done = !retain && finished(current, next, current.remaining_runs)
+                    yield* db
+                      .insert(ScheduleOccurrenceTable)
+                      .values({
+                        id,
+                        schedule_id: row.id,
+                        session_id: session.id,
+                        scheduled_at: due,
+                        revision: row.revision,
+                        status: retain ? "deferred" : "skipped",
+                        reason: busy ? "Session is busy" : "Session is idle",
+                        directory: session.location.directory,
+                        project_id: session.projectID,
+                        workspace_id: session.location.workspaceID ?? null,
+                        time_created: now,
+                        time_updated: now,
+                      })
+                      .onConflictDoUpdate({
+                        target: ScheduleOccurrenceTable.id,
+                        set: {
+                          revision: row.revision,
+                          status: retain ? "deferred" : "skipped",
+                          reason: busy ? "Session is busy" : "Session is idle",
+                          time_updated: now,
+                        },
+                        where: and(
+                          eq(ScheduleOccurrenceTable.status, "deferred"),
+                          isNull(ScheduleOccurrenceTable.queue_id),
+                        ),
+                      })
+                      .run()
+                      .pipe(Effect.orDie)
+                    yield* update(row, {
+                      next_due_at: done ? null : (next ?? null),
+                      status: done ? "done" : "active",
+                      last_outcome: "skipped",
+                      time_updated: now,
+                    })
+                    if (done) yield* discardDeferred(row.id, now)
+                    return
+                  }
+                  const reserved = yield* db
+                    .get<{
+                      count: number
+                    }>(
+                      sql`SELECT count(*) AS count FROM ${ScheduleOccurrenceTable} WHERE schedule_id = ${row.id} AND status IN ('admission','accepted','uncertain')`,
+                    )
+                    .pipe(Effect.orDie)
+                  if (
+                    current.delivery_limit !== null &&
+                    current.delivered_count + (reserved?.count ?? 0) >= current.delivery_limit
+                  )
+                    return
+                  const previous = yield* db
+                    .select({ id: ScheduleOccurrenceTable.id })
+                    .from(ScheduleOccurrenceTable)
+                    .innerJoin(SessionQueueEntryTable, eq(SessionQueueEntryTable.id, ScheduleOccurrenceTable.queue_id))
+                    .where(
+                      and(
+                        eq(ScheduleOccurrenceTable.schedule_id, row.id),
+                        eq(ScheduleOccurrenceTable.status, "accepted"),
+                        eq(SessionQueueEntryTable.state, "pending"),
+                      ),
+                    )
+                    .limit(1)
+                    .get()
+                    .pipe(Effect.orDie)
+                  if (previous && row.missed !== "all") {
+                    if (deferred) return
+                    const next = nextSlot(current, due, now)
+                    const done = finished(current, next, current.remaining_runs)
+                    yield* db
+                      .insert(ScheduleOccurrenceTable)
+                      .values({
+                        id,
+                        schedule_id: row.id,
+                        session_id: session.id,
+                        scheduled_at: due,
+                        revision: row.revision,
+                        status: "skipped",
+                        reason: "Previous scheduled prompt is pending",
+                        directory: session.location.directory,
+                        project_id: session.projectID,
+                        workspace_id: session.location.workspaceID ?? null,
+                        time_created: now,
+                        time_updated: now,
+                      })
+                      .run()
+                      .pipe(Effect.orDie)
+                    yield* update(row, {
+                      last_outcome: "skipped",
+                      next_due_at: done ? null : (next ?? null),
+                      status: done ? "done" : "active",
+                      time_updated: now,
+                    })
+                    if (done) yield* discardDeferred(row.id, now)
+                    return
+                  }
+                  if (!prepared) return "prepare" as const
+                  if (Result.isFailure(prepared)) return yield* Effect.fail(prepared.failure)
+                  const result = yield* prepared.success
+                  if (
+                    closed?.() ||
+                    (yield* execution.runtimeStatus).phase !== "running" ||
+                    !(yield* ownsLease(generation, yield* Clock.currentTimeMillis))
+                  )
+                    return yield* new InvalidError({
+                      reason: "Runtime or lease admission closed before schedule commit",
+                    })
+                  return result
+                }),
+              { behavior: "immediate" },
+            )
+            .pipe(Effect.catchTag("SqlError", Effect.die)),
+        )
+      if ((yield* decide()) !== "prepare") return
+      const closed = yield* Effect.serviceOption(LocationLifecycle.Service).pipe(
+        Effect.map(Option.match({ onNone: () => undefined, onSome: (lifecycle) => lifecycle.isClosed })),
+        instances.provide(session),
+      )
+      const prepared = yield* Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis
+        const next = deferred ? (row.next_due_at ?? undefined) : nextSlot(row, due, now)
+        const outcome =
+          row.check === null
+            ? undefined
+            : yield* ScheduleCheck.evaluate(session, row.check, row.state ?? null, {
+                messageID: SessionMessage.ID.make(`msg_${row.id}_check_${row.checks + 1}`),
+                now,
+                checks: row.checks,
+              }).pipe(instances.provide(session))
+        const checked = checkResult(row, outcome, next, now)
+        if (checked.quiet)
+          return {
+            admission: Effect.gen(function* () {
+              if (outcome?.ok)
+                yield* db
+                  .insert(ScheduleOccurrenceTable)
+                  .values({
+                    id,
+                    schedule_id: row.id,
+                    session_id: session.id,
+                    scheduled_at: due,
+                    revision: row.revision,
+                    status: "skipped",
+                    reason: "Condition did not match",
+                    directory: session.location.directory,
+                    project_id: session.projectID,
+                    workspace_id: session.location.workspaceID ?? null,
+                    time_created: now,
+                    time_updated: now,
+                  })
+                  .onConflictDoUpdate({
+                    target: ScheduleOccurrenceTable.id,
+                    set: { status: "skipped", reason: "Condition did not match", time_updated: now },
+                    where: eq(ScheduleOccurrenceTable.status, "deferred"),
+                  })
+                  .run()
+                  .pipe(Effect.orDie)
+              yield* update(row, { ...checked.values, time_updated: now })
+              if (checked.values.status === "done") yield* discardDeferred(row.id, now)
+              return "checked" as const
+            }),
+            closed,
+          }
+        const selected = yield* Effect.gen(function* () {
+          const agents = yield* Agent.Service
+          const models = yield* Model.Service
+          const resolver = yield* SessionRunnerModel.Service
+          const lifecycle = yield* Effect.serviceOption(LocationLifecycle.Service)
+          const agent = yield* agents.select(session.agent)
+          if (!agent.info) return yield* new InvalidError({ reason: "Scheduled agent is unavailable" })
+          const model = yield* resolver.resolve({ ...session, agent: agent.id }, models.available)
+          return {
+            selection: { agent: agent.id, model: model.ref },
+            closed: Option.isSome(lifecycle) ? lifecycle.value.isClosed : () => false,
+          }
+        }).pipe(instances.provide(session))
+        const admission = yield* store.prepareSubmit(
+          scope,
+          { id, delivery: "queue", payload: { kind: "prompt", ...selected.selection, text: checked.text } },
+          (_receipt, existing) =>
+            Effect.gen(function* () {
+              // Queue identity alone is insufficient, even for an identical forged payload.
+              if (existing)
+                return yield* new SessionQueueStore.Error({
+                  code: "conflict",
+                  message: "Scheduled queue ID has no trusted occurrence association",
+                })
+              yield* commit(selected.selection, checked.text, checked.values)
+            }),
+        )
+        return { admission: admission.pipe(Effect.as("accepted" as const)), closed: selected.closed }
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.interrupt
+            : Effect.fail(new InvalidError({ reason: String(Cause.squash(cause)) })),
+        ),
+        Effect.result,
+      )
+      const result = Result.isSuccess(prepared)
+        ? yield* decide(Result.succeed(prepared.success.admission), prepared.success.closed)
+        : yield* decide(Result.fail(prepared.failure), closed)
+      yield* Effect.forEach(notifications, (notify) => notify, { discard: true }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Scheduled queue invalidation failed after commit", { cause }),
+        ),
+      )
+      if (result === "accepted")
+        yield* execution
+          .wake(session.id)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterrupts(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Scheduled queue wake failed after commit", { cause }),
+            ),
+          )
     })
 
     const step = Effect.fnUntraced(function* (row: Row, now: number) {
-      const due = row.next_due_at
+      const retained = yield* db
+        .select()
+        .from(ScheduleOccurrenceTable)
+        .where(and(eq(ScheduleOccurrenceTable.schedule_id, row.id), eq(ScheduleOccurrenceTable.status, "deferred")))
+        .orderBy(asc(ScheduleOccurrenceTable.scheduled_at))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      const due = retained?.scheduled_at ?? row.next_due_at
       if (due === null || row.session_id === null) return
-      if (!(yield* claimLeader(yield* Clock.currentTimeMillis))) return
+      const generation = yield* claimLeader(yield* Clock.currentTimeMillis)
+      if (!generation) return
       const session = yield* sessions.get(row.session_id)
       if (!(yield* settings(session)).enabled) {
         // Reading the flag boots the Session's location, so check again in an hour rather than every tick. The row
         // keeps its due time, so once the flag is back on it catches up like any missed slot.
-        yield* update(row, { last_outcome: "disabled", retry_at: now + DISABLED_RETRY, time_updated: now })
+        yield* record(row, generation, { last_outcome: "disabled", retry_at: now + DISABLED_RETRY, time_updated: now })
         return
       }
       if (row.last_message_id !== null && (yield* pending(row.last_message_id))) {
@@ -460,7 +893,7 @@ const layer = Layer.effect(
         yield* execution.wake(session.id)
         const next = following(row, now)
         const done = finished(row, next, row.remaining_runs)
-        yield* update(row, {
+        yield* record(row, generation, {
           last_outcome: "skipped",
           retry_at: null,
           status: done ? "done" : "active",
@@ -469,47 +902,139 @@ const layer = Layer.effect(
         })
         return
       }
-      yield* fire(row, session, due, now)
+      if (retained) return yield* dispatch(row, session, due, generation, true)
+      yield* dispatch(row, session, due, generation)
     })
 
+    let reconcileAfter = ""
+    const reconcile = Effect.gen(function* () {
+      // Native OS identity probes are preparation, never part of the SQL writer or admission gate.
+      const candidates = yield* ScheduleOccurrence.page(db, reconcileAfter)
+      const owners = new Map<string, SessionQueueProcess.Liveness>()
+      for (const item of candidates) {
+        if (item.queue_id === null) continue
+        const queued = yield* db
+          .select()
+          .from(SessionQueueEntryTable)
+          .where(eq(SessionQueueEntryTable.id, item.queue_id))
+          .get()
+          .pipe(Effect.orDie)
+        if (!queued?.owner || queued.state !== "claimed" || owners.has(queued.owner)) continue
+        owners.set(queued.owner, yield* SessionQueueProcess.liveness(queued.owner))
+      }
+      const result = yield* db
+        .transaction(() => ScheduleOccurrence.reconcile(db, reconcileAfter, owners), { behavior: "immediate" })
+        .pipe(Effect.orDie)
+      reconcileAfter = result.after
+      yield* Effect.forEach(
+        result.wake,
+        (sessionID) =>
+          Effect.gen(function* () {
+            const session = yield* sessions.get(sessionID).pipe(Effect.option)
+            if (Option.isNone(session)) return
+            const allowed = yield* execution.withAdmission(sessionID, (active) =>
+              db
+                .transaction(
+                  () =>
+                    Effect.gen(function* () {
+                      yield* eligible(session.value)
+                      return (yield* activity(sessionID, active)) !== undefined
+                    }),
+                  { behavior: "immediate" },
+                )
+                .pipe(
+                  Effect.catchTag("SqlError", Effect.die),
+                  Effect.catchTag("Schedule.InvalidError", () => Effect.succeed(false)),
+                ),
+            )
+            if (allowed) yield* execution.wake(sessionID)
+          }),
+        { discard: true },
+      )
+    })
     const tickAt = Effect.fnUntraced(function* (now: number) {
-      const due = yield* db
-        .select()
+      const generation = yield* claimLeader(yield* Clock.currentTimeMillis)
+      if (!generation) return
+      yield* reconcile
+      const cursor = yield* db.select().from(KVTable).where(eq(KVTable.key, CURSOR_KEY)).get().pipe(Effect.orDie)
+      const after = typeof cursor?.value === "string" ? cursor.value : ""
+      const ranked = db
+        .select({
+          ...getTableColumns(ScheduleTable),
+          position: sql<number>`row_number() OVER (PARTITION BY ${ScheduleTable.session_id}
+            ORDER BY CASE WHEN ${ScheduleTable.id} > ${after} THEN 0 ELSE 1 END, ${ScheduleTable.id})`.as("position"),
+        })
         .from(ScheduleTable)
         .where(
           and(
             eq(ScheduleTable.status, "active"),
-            lte(ScheduleTable.next_due_at, now),
+            or(
+              lte(ScheduleTable.next_due_at, now),
+              sql`EXISTS (SELECT 1 FROM ${ScheduleOccurrenceTable} WHERE schedule_id = ${ScheduleTable.id} AND status = 'deferred')`,
+            ),
             or(isNull(ScheduleTable.retry_at), lte(ScheduleTable.retry_at, now)),
           ),
         )
-        .orderBy(asc(ScheduleTable.next_due_at))
+        .as("ranked_schedule")
+      // Include other Sessions before filling a page with one Session's remainder.
+      const due = yield* db
+        .select()
+        .from(ranked)
+        .orderBy(asc(ranked.position), sql`CASE WHEN ${ranked.id} > ${after} THEN 0 ELSE 1 END`, asc(ranked.id))
+        .limit(TICK_BATCH)
         .all()
         .pipe(Effect.orDie)
+      // Rotate the bounded scan before preparation, so a blocked Session cannot pin the next batch.
+      const last = due.at(-1)
+      if (last)
+        yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                if (!(yield* ownsLease(generation, yield* Clock.currentTimeMillis))) return
+                yield* db
+                  .insert(KVTable)
+                  .values({ key: CURSOR_KEY, value: last.id, time_created: now, time_updated: now })
+                  .onConflictDoUpdate({ target: KVTable.key, set: { value: last.id, time_updated: now } })
+                  .run()
+                  .pipe(Effect.orDie)
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie)
       yield* Effect.forEach(
-        due,
-        (row) =>
-          step(row, now).pipe(
-            Effect.catchCause((cause) => {
-              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
-              if (Cause.squash(cause) instanceof FileSystem.DirectoryNotFoundError) {
-                // The Session's folder (e.g. a removed worktree) is gone; pause rather than retrying every 5 minutes.
-                return update(row, {
-                  status: "paused",
-                  last_outcome: "failed",
-                  retry_at: null,
-                  time_updated: now,
-                })
-              }
-              // Back off rather than retrying a failing prompt on every tick.
-              return Effect.logWarning("schedule failed to fire", { scheduleID: row.id, cause }).pipe(
-                Effect.andThen(
-                  update(row, { last_outcome: "failed", retry_at: now + FAILED_RETRY, time_updated: now }),
-                ),
-              )
-            }),
-          ),
-        { discard: true, concurrency: due.length > 1 ? TICK_CONCURRENCY : 1 },
+        [...Map.groupBy(due, (row) => row.session_id).values()],
+        (rows) =>
+          Effect.forEach(
+            rows,
+            (row) =>
+              step(row, now).pipe(
+                Effect.catchCause((cause) => {
+                  if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
+                  if (Cause.squash(cause) instanceof FileSystem.DirectoryNotFoundError) {
+                    // The Session's folder (e.g. a removed worktree) is gone; pause rather than retrying every 5 minutes.
+                    return record(row, generation, {
+                      status: "paused",
+                      last_outcome: "failed",
+                      retry_at: null,
+                      time_updated: now,
+                    })
+                  }
+                  // Back off rather than retrying a failing prompt on every tick.
+                  return Effect.logWarning("schedule failed to fire", { scheduleID: row.id, cause }).pipe(
+                    Effect.andThen(
+                      record(row, generation, {
+                        last_outcome: "failed",
+                        retry_at: now + FAILED_RETRY,
+                        time_updated: now,
+                      }),
+                    ),
+                  )
+                }),
+              ),
+            { discard: true, concurrency: 1 },
+          ).pipe(Effect.andThen(notify(rows[0]?.session_id))),
+        { discard: true, concurrency: 4 },
       )
     }, Effect.withSpan("Schedule.tick"))
 
@@ -530,26 +1055,29 @@ const layer = Layer.effect(
 
     // A crash between admitting a prompt and its Session claiming the work leaves the prompt unclaimed and the
     // Session asleep, so wake every Session whose last scheduled prompt is still pending.
-    const rewake = db
-      .selectDistinct({ sessionID: ScheduleTable.session_id })
-      .from(ScheduleTable)
-      .innerJoin(SessionInboxTable, eq(SessionInboxTable.id, ScheduleTable.last_message_id))
-      .all()
-      .pipe(
-        Effect.orDie,
-        Effect.flatMap((rows) =>
-          Effect.forEach(rows, (row) => (row.sessionID === null ? Effect.void : execution.wake(row.sessionID)), {
-            discard: true,
-          }),
-        ),
-      )
+    const rewake = reconcile.pipe(
+      Effect.andThen(
+        db
+          .selectDistinct({ sessionID: ScheduleTable.session_id })
+          .from(ScheduleTable)
+          .innerJoin(SessionInboxTable, eq(SessionInboxTable.id, ScheduleTable.last_message_id))
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.flatMap((rows) =>
+              Effect.forEach(rows, (row) => (row.sessionID === null ? Effect.void : execution.wake(row.sessionID)), {
+                discard: true,
+              }),
+            ),
+          ),
+      ),
+    )
 
     const hasActiveRows = db
-      .select({ id: ScheduleTable.id })
-      .from(ScheduleTable)
-      .where(eq(ScheduleTable.status, "active"))
-      .limit(1)
-      .get()
+      .get(
+        sql`SELECT 1 FROM ${ScheduleTable} WHERE status = 'active'
+        UNION ALL SELECT 1 FROM ${ScheduleOccurrenceTable} WHERE status IN ('accepted','uncertain') LIMIT 1`,
+      )
       .pipe(
         Effect.orDie,
         Effect.map((row) => row !== undefined),
@@ -559,20 +1087,36 @@ const layer = Layer.effect(
     let leading = false
     let bootChecked = false
 
+    const ownsLease = (generation: string, now: number) =>
+      db
+        .get(
+          sql`SELECT 1 FROM ${KVTable} WHERE key = ${LEADER_KEY}
+      AND json_extract(value, '$.owner') = ${ownerID}
+      AND json_extract(value, '$.generation') = ${generation}
+      AND json_extract(value, '$.until') > ${now}`,
+        )
+        .pipe(Effect.orDie)
+
     const claimLeader = Effect.fnUntraced(function* (now: number) {
-      const value = { owner: ownerID, until: now + LEADER_TTL }
+      const value = { owner: ownerID, generation: randomUUID(), until: now + LEADER_TTL }
       const claimed = yield* db
         .insert(KVTable)
         .values({ key: LEADER_KEY, value, time_created: now, time_updated: now })
         .onConflictDoUpdate({
           target: KVTable.key,
-          set: { value, time_updated: now },
+          set: {
+            value: sql`CASE WHEN json_extract(${KVTable.value}, '$.owner') = ${ownerID}
+            AND json_extract(${KVTable.value}, '$.until') > ${now}
+            AND json_extract(${KVTable.value}, '$.generation') IS NOT NULL
+            THEN json_set(${KVTable.value}, '$.until', ${now + LEADER_TTL}) ELSE ${JSON.stringify(value)} END`,
+            time_updated: now,
+          },
           where: sql`json_extract(${KVTable.value}, '$.owner') = ${ownerID} or json_extract(${KVTable.value}, '$.until') <= ${now}`,
         })
-        .returning({ key: KVTable.key })
+        .returning({ generation: sql<string>`json_extract(${KVTable.value}, '$.generation')` })
         .get()
         .pipe(Effect.orDie)
-      return claimed !== undefined
+      return claimed?.generation
     })
 
     const releaseLeader = Effect.sync(() => {
@@ -590,7 +1134,7 @@ const layer = Layer.effect(
     const heartbeat = Clock.currentTimeMillis.pipe(
       Effect.flatMap(claimLeader),
       Effect.ignore,
-      Effect.schedule(EffectSchedule.spaced(LEADER_TTL / 3)),
+      Effect.schedule(Schedule.spaced(LEADER_TTL / 3)),
     )
 
     const loop = Effect.gen(function* () {
@@ -645,41 +1189,10 @@ const layer = Layer.effect(
       })
     }
 
-    const firstDue = Effect.fnUntraced(function* (
-      when: When,
-      hasCheck: boolean,
-      zone: DateTime.TimeZone,
-      now: number,
-    ) {
-      switch (when.type) {
-        case "in":
-          return now + (yield* duration(when.in))
-        case "at": {
-          const at = parseAt(when.at, zone)
-          if (Option.isNone(at)) return yield* new InvalidError({ reason: `Invalid time: ${when.at}` })
-          if (at.value <= now) return yield* new InvalidError({ reason: `Time is in the past: ${when.at}` })
-          return at.value
-        }
-        case "every": {
-          const every = yield* duration(when.every)
-          const minInterval = hasCheck ? MIN_CHECK_INTERVAL : MIN_INTERVAL
-          if (every < minInterval) {
-            return yield* new InvalidError({
-              reason: hasCheck ? "every must be at least 15 seconds" : "every must be at least 1 minute",
-            })
-          }
-          return now + every
-        }
-        case "cron": {
-          const cron = Cron.parse(when.cron, zone)
-          if (Result.isFailure(cron)) return yield* new InvalidError({ reason: cron.failure.message })
-          if (cron.success.seconds.size !== 1)
-            return yield* new InvalidError({ reason: "cron must fire at most once a minute" })
-          const next = nextCron(cron.success, now)
-          if (next === undefined) return yield* new InvalidError({ reason: `cron never fires: ${when.cron}` })
-          return next
-        }
-      }
+    const firstDue = Effect.fnUntraced(function* (when: When, hasCheck: boolean, zone: DateTime.TimeZone, now: number) {
+      const result = ScheduleTime.first(when, zone, now, hasCheck)
+      if (Result.isFailure(result)) return yield* new InvalidError({ reason: result.failure })
+      return result.success
     })
 
     const endsAt = Effect.fnUntraced(function* (
@@ -693,7 +1206,7 @@ const layer = Layer.effect(
         if (after !== undefined) return after
         return isUntil ? now + DEFAULT_UNTIL_AFTER : null
       }
-      const at = parseAt(ends.at, zone)
+      const at = ScheduleTime.parseAt(ends.at, zone)
       if (Option.isNone(at)) return yield* new InvalidError({ reason: `Invalid time: ${ends.at}` })
       return Math.min(at.value, after ?? at.value)
     })
@@ -701,16 +1214,18 @@ const layer = Layer.effect(
     return Service.of({
       create: Effect.fn("Schedule.create")(function* (input) {
         const session = yield* sessions.get(input.sessionID)
+        yield* eligible(session, input.if !== undefined || input.until !== undefined)
         const config = yield* settings(session).pipe(
           Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
-            Effect.fail(new InvalidError({ reason: `Session directory does not exist: ${session.location.directory}` })),
+            Effect.fail(
+              new InvalidError({ reason: `Session directory does not exist: ${session.location.directory}` }),
+            ),
           ),
         )
         if (!config.enabled) return yield* new DisabledError()
         const check = yield* resolveStoredCheck(input)
         const when = input.when ?? (check?.mode === "until" ? DEFAULT_UNTIL_EVERY : undefined)
-        if (when === undefined)
-          return yield* new InvalidError({ reason: "when is required unless until is set" })
+        if (when === undefined) return yield* new InvalidError({ reason: "when is required unless until is set" })
         const zone = yield* resolveZone(when.tz ?? config.timezone)
         const now = yield* Clock.currentTimeMillis
         const due = yield* firstDue(when, check !== undefined, zone, now)
@@ -721,6 +1236,13 @@ const layer = Layer.effect(
           return yield* new InvalidError({ reason: "The schedule ends before it first fires" })
 
         const scheduleID = ID.create()
+        const foundation = {
+          anchor: now,
+          session_state: input.sessionState ?? "always",
+          missed: input.missed ?? "latest",
+          defer_until_idle: input.sessionState === "idle" && input.deferUntilIdle === true,
+          delivery_limit: input.limit ?? null,
+        }
         const seeded =
           check === undefined
             ? { matched: false as const, state: null as Schema.Json, checks: 0 }
@@ -753,7 +1275,8 @@ const layer = Layer.effect(
                 )
                 if (!init.ok) {
                   // A code check that throws or fails at creation is broken (e.g. wrong MCP response field); fail right away.
-                  if (init.invalid || check.condition.type === "code") return yield* new InvalidError({ reason: init.error })
+                  if (init.invalid || check.condition.type === "code")
+                    return yield* new InvalidError({ reason: init.error })
                   return { matched: false as const, state: null as Schema.Json, checks: 0 }
                 }
                 if (check.mode === "until" && init.wake)
@@ -761,59 +1284,72 @@ const layer = Layer.effect(
                 return { matched: false as const, state: init.state, checks: 1 }
               })
 
-        if (seeded.matched) {
-          const row = yield* db
-            .insert(ScheduleTable)
-            .values({
-              id: scheduleID,
-              session_id: session.id,
-              name: input.name ?? null,
-              check: check ?? null,
-              state: seeded.state,
-              checks: 1,
-              action: input.action,
-              when,
-              tz: DateTime.zoneToString(zone),
-              status: "done",
-              next_due_at: null,
-              ends_at: ends,
-              remaining_runs: 0,
-              run_count: 1,
-              last_fired_at: now,
-              last_outcome: "fired",
-              time_created: now,
-              time_updated: now,
-            })
-            .returning()
-            .get()
-            .pipe(Effect.orDie)
-          return toInfo(row, seeded.message)
-        }
+        const result = yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                yield* eligible(session, check !== undefined)
+                if (seeded.matched) {
+                  const row = yield* db
+                    .insert(ScheduleTable)
+                    .values({
+                      ...foundation,
+                      id: scheduleID,
+                      session_id: session.id,
+                      name: input.name ?? null,
+                      check: check ?? null,
+                      state: seeded.state,
+                      checks: 1,
+                      action: input.action,
+                      when,
+                      tz: DateTime.zoneToString(zone),
+                      status: "done",
+                      next_due_at: null,
+                      ends_at: ends,
+                      remaining_runs: 0,
+                      run_count: 1,
+                      last_fired_at: now,
+                      last_outcome: "fired",
+                      time_created: now,
+                      time_updated: now,
+                    })
+                    .returning()
+                    .get()
+                    .pipe(Effect.orDie)
+                  return toInfo(row, seeded.message)
+                }
 
-        const remaining = check?.mode === "until" ? 1 : (input.ends?.times ?? null)
-        const row = yield* db
-          .insert(ScheduleTable)
-          .values({
-            id: scheduleID,
-            session_id: session.id,
-            name: input.name ?? null,
-            check: check ?? null,
-            state: seeded.state,
-            checks: seeded.checks,
-            action: input.action,
-            when,
-            tz: DateTime.zoneToString(zone),
-            next_due_at: due,
-            ends_at: ends,
-            remaining_runs: remaining,
-            time_created: now,
-            time_updated: now,
-          })
-          .returning()
-          .get()
-          .pipe(Effect.orDie)
+                const remaining = check?.mode === "until" ? 1 : (input.ends?.times ?? null)
+                const row = yield* db
+                  .insert(ScheduleTable)
+                  .values({
+                    ...foundation,
+                    id: scheduleID,
+                    session_id: session.id,
+                    name: input.name ?? null,
+                    check: check ?? null,
+                    state: seeded.state,
+                    checks: seeded.checks,
+                    action: input.action,
+                    when,
+                    tz: DateTime.zoneToString(zone),
+                    next_due_at: due,
+                    ends_at: ends,
+                    remaining_runs: remaining,
+                    time_created: now,
+                    time_updated: now,
+                  })
+                  .returning()
+                  .get()
+                  .pipe(Effect.orDie)
+                return toInfo(row)
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.catchTag("SqlError", Effect.die))
         yield* doorbell.open
-        return toInfo(row)
+        yield* notify(result.sessionID)
+        return result
       }),
       list: Effect.fn("Schedule.list")(function* (input) {
         const rows = yield* db
@@ -829,38 +1365,251 @@ const layer = Layer.effect(
         return toInfo(yield* find(id))
       }),
       pause: Effect.fn("Schedule.pause")(function* (id) {
-        const row = yield* find(id)
-        if (row.status !== "active") return toInfo(row)
         const now = yield* Clock.currentTimeMillis
-        yield* update(row, { status: "paused", time_updated: now })
-        return toInfo(yield* find(id))
+        const result = yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const row = yield* find(id)
+                if (row.status !== "active") return toInfo(row)
+                yield* discardDeferred(id, now)
+                yield* update(row, { status: "paused", revision: row.revision + 1, time_updated: now })
+                return toInfo(yield* find(id))
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.catchTag("SqlError", Effect.die))
+        yield* notify(result.sessionID)
+        return result
       }),
       resume: Effect.fn("Schedule.resume")(function* (id) {
-        const row = yield* find(id)
-        if (row.status !== "paused") return toInfo(row)
         const now = yield* Clock.currentTimeMillis
-        // A one-shot that fell due while paused fires once, late; a repeating schedule resumes at its next slot.
-        const next =
-          row.next_due_at === null || row.next_due_at > now ? row.next_due_at : (following(row, now) ?? row.next_due_at)
-        const done = next === null || finished(row, next, row.remaining_runs)
-        yield* db
-          .update(ScheduleTable)
-          .set({
-            status: done ? "done" : "active",
-            next_due_at: done ? null : next,
-            failures: 0,
-            retry_at: null,
-            time_updated: now,
-          })
-          .where(and(eq(ScheduleTable.id, id), eq(ScheduleTable.status, "paused")))
-          .run()
-          .pipe(Effect.orDie)
+        const result = yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const row = yield* find(id)
+                if (row.status !== "paused") return toInfo(row)
+                yield* discardDeferred(id, now)
+                // A one-shot that fell due while paused fires once, late; a repeating schedule resumes at its next slot.
+                const next = following(row, now) ?? row.next_due_at
+                const done = next === null || finished(row, next, row.remaining_runs)
+                yield* db
+                  .update(ScheduleTable)
+                  .set({
+                    status: done ? "done" : "active",
+                    next_due_at: done ? null : next,
+                    failures: 0,
+                    retry_at: null,
+                    time_updated: now,
+                    revision: row.revision + 1,
+                  })
+                  .where(and(eq(ScheduleTable.id, id), eq(ScheduleTable.status, "paused")))
+                  .run()
+                  .pipe(Effect.orDie)
+                return toInfo(yield* find(id))
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.catchTag("SqlError", Effect.die))
         yield* doorbell.open
-        return toInfo(yield* find(id))
+        yield* notify(result.sessionID)
+        return result
       }),
       remove: Effect.fn("Schedule.remove")(function* (id) {
-        yield* find(id)
-        yield* db.delete(ScheduleTable).where(eq(ScheduleTable.id, id)).run().pipe(Effect.orDie)
+        const target = yield* find(id)
+        const now = yield* Clock.currentTimeMillis
+        yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                yield* find(id)
+                yield* discardDeferred(id, now)
+                yield* db.delete(ScheduleTable).where(eq(ScheduleTable.id, id)).run().pipe(Effect.orDie)
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.catchTag("SqlError", Effect.die))
+        yield* notify(target.session_id)
+      }),
+      preview: Effect.fn("Schedule.preview")(function* (input) {
+        const zone = yield* resolveZone(input.when.tz)
+        const now = input.from === undefined ? yield* Clock.currentTimeMillis : DateTime.toEpochMillis(input.from)
+        const result = ScheduleTime.preview(
+          input.when,
+          zone,
+          now,
+          input.anchor === undefined ? now : DateTime.toEpochMillis(input.anchor),
+          input.count,
+          input.conditional,
+        )
+        if (Result.isFailure(result)) return yield* new InvalidError({ reason: result.failure })
+        return result.success.map(DateTime.makeUnsafe)
+      }),
+      update: Effect.fn("Schedule.update")(function* (id, input) {
+        const current = yield* find(id)
+        if (current.session_id === null) return yield* new InvalidError({ reason: "Schedule target no longer exists" })
+        const session = yield* sessions
+          .get(current.session_id)
+          .pipe(Effect.mapError(() => new InvalidError({ reason: "Schedule target no longer exists" })))
+        const now = yield* Clock.currentTimeMillis
+        const result = yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const row = yield* find(id)
+                if (input.revision !== undefined && input.revision !== row.revision)
+                  return yield* new InvalidError({ reason: "Schedule changed; refresh before editing" })
+                yield* eligible(session, row.check !== null)
+                const when = input.when ?? row.when
+                const zone = yield* resolveZone(when.tz ?? row.tz)
+                const changed = !isDeepStrictEqual(ScheduleTime.grid(when, zone), ScheduleTime.grid(row.when, row.tz))
+                const due = changed ? yield* firstDue(when, row.check !== null, zone, now) : row.next_due_at
+                if (changed && row.ends_at !== null && due !== null && due > row.ends_at)
+                  return yield* new InvalidError({ reason: "The schedule ends before it first fires" })
+                const reserved = yield* db
+                  .select()
+                  .from(ScheduleOccurrenceTable)
+                  .where(
+                    and(
+                      eq(ScheduleOccurrenceTable.schedule_id, id),
+                      or(
+                        eq(ScheduleOccurrenceTable.status, "admission"),
+                        eq(ScheduleOccurrenceTable.status, "accepted"),
+                        eq(ScheduleOccurrenceTable.status, "uncertain"),
+                      ),
+                    ),
+                  )
+                  .all()
+                  .pipe(Effect.orDie)
+                if (
+                  input.limit !== undefined &&
+                  input.limit !== null &&
+                  input.limit < row.delivered_count + reserved.length
+                )
+                  return yield* new InvalidError({ reason: "Delivery limit is below delivered and reserved work" })
+                const limit = input.limit === undefined ? row.delivery_limit : input.limit
+                const done = row.status === "done" || (limit !== null && row.delivered_count >= limit)
+                if (changed || done) yield* discardDeferred(id, now)
+                const sessionState = input.sessionState ?? row.session_state
+                yield* db
+                  .update(ScheduleTable)
+                  .set({
+                    name: input.name ?? row.name,
+                    action: input.action ?? row.action,
+                    when,
+                    tz: DateTime.zoneToString(zone),
+                    revision: row.revision + 1,
+                    anchor: changed ? now : row.anchor,
+                    status: done ? "done" : row.status,
+                    next_due_at: done ? null : due,
+                    session_state: sessionState,
+                    missed: input.missed ?? row.missed,
+                    defer_until_idle: sessionState === "idle" && (input.deferUntilIdle ?? row.defer_until_idle),
+                    delivery_limit: limit,
+                    time_updated: now,
+                  })
+                  .where(eq(ScheduleTable.id, id))
+                  .run()
+                  .pipe(Effect.orDie)
+                return toInfo(yield* find(id))
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.catchTag("SqlError", Effect.die))
+        yield* doorbell.open
+        yield* notify(result.sessionID)
+        return result
+      }),
+      history: Effect.fn("Schedule.history")(function* (input) {
+        const scope = yield* Effect.serviceOption(Location.Service)
+        const row = yield* db
+          .select()
+          .from(ScheduleTable)
+          .where(eq(ScheduleTable.id, input.scheduleID))
+          .get()
+          .pipe(Effect.orDie)
+        if (row && row.session_id !== input.sessionID) return yield* new NotFoundError({ scheduleID: input.scheduleID })
+        const binding = row
+          ? yield* db
+              .select({
+                project_id: SessionTable.project_id,
+                directory: SessionTable.directory,
+                workspace_id: SessionTable.workspace_id,
+              })
+              .from(SessionTable)
+              .where(eq(SessionTable.id, input.sessionID))
+              .get()
+              .pipe(Effect.orDie)
+          : yield* db
+              .select({
+                project_id: ScheduleOccurrenceTable.project_id,
+                directory: ScheduleOccurrenceTable.directory,
+                workspace_id: ScheduleOccurrenceTable.workspace_id,
+              })
+              .from(ScheduleOccurrenceTable)
+              .where(
+                and(
+                  eq(ScheduleOccurrenceTable.schedule_id, input.scheduleID),
+                  eq(ScheduleOccurrenceTable.session_id, input.sessionID),
+                ),
+              )
+              .limit(1)
+              .get()
+              .pipe(Effect.orDie)
+        if (
+          !binding ||
+          (!row && Option.isNone(scope)) ||
+          (Option.isSome(scope) &&
+            (binding.project_id !== scope.value.project.id ||
+              binding.directory !== scope.value.directory ||
+              (binding.workspace_id ?? undefined) !== scope.value.workspaceID))
+        )
+          return yield* new NotFoundError({ scheduleID: input.scheduleID })
+        const rows = yield* db
+          .select()
+          .from(ScheduleOccurrenceTable)
+          .where(
+            and(
+              eq(ScheduleOccurrenceTable.schedule_id, input.scheduleID),
+              eq(ScheduleOccurrenceTable.session_id, input.sessionID),
+              input.before === undefined
+                ? undefined
+                : sql`${ScheduleOccurrenceTable.scheduled_at} < ${DateTime.toEpochMillis(input.before)}`,
+            ),
+          )
+          .orderBy(sql`${ScheduleOccurrenceTable.scheduled_at} DESC`)
+          .limit((input.limit ?? 50) + 1)
+          .all()
+          .pipe(Effect.orDie)
+        if (
+          Option.isSome(scope) &&
+          rows.some(
+            (item) =>
+              item.project_id !== scope.value.project.id ||
+              item.directory !== scope.value.directory ||
+              (item.workspace_id ?? undefined) !== scope.value.workspaceID,
+          )
+        )
+          return yield* new NotFoundError({ scheduleID: input.scheduleID })
+        const items = rows.slice(0, input.limit ?? 50).map((item) => ({
+          id: item.id,
+          scheduleID: item.schedule_id,
+          sessionID: item.session_id,
+          scheduledAt: DateTime.makeUnsafe(item.scheduled_at),
+          revision: item.revision,
+          status: item.status,
+          queueID: item.queue_id ?? undefined,
+          messageID: item.message_id ?? undefined,
+          text: item.text ?? undefined,
+          selection: item.selection ?? undefined,
+          directory: item.directory,
+          projectID: item.project_id,
+          workspaceID: item.workspace_id ?? undefined,
+          reason: item.reason ?? undefined,
+          time: { created: DateTime.makeUnsafe(item.time_created), updated: DateTime.makeUnsafe(item.time_updated) },
+        }))
+        return { items, next: rows.length > items.length ? items.at(-1)?.scheduledAt : undefined }
       }),
       enabled: Effect.fn("Schedule.enabled")(function* (sessionID) {
         const session = yield* sessions.get(sessionID)
@@ -878,5 +1627,5 @@ const layer = Layer.effect(
 export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.global> = makeGlobalNode({
   service: Service,
   layer,
-  deps: [Database.node, Session.node, SessionExecution.node, Instance.node],
+  deps: [Database.node, Session.node, SessionExecution.node, Instance.node, Bus.node],
 })

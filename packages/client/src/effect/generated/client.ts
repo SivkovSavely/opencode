@@ -247,12 +247,18 @@ import type {
   ExperimentalPersistentPtyRemoveOutput,
   ExperimentalPersistentPtyConnectTokenInput,
   ExperimentalPersistentPtyConnectTokenOutput,
+  ExperimentalSchedulePreviewInput,
+  ExperimentalSchedulePreviewOutput,
   ExperimentalScheduleCreateInput,
   ExperimentalScheduleCreateOutput,
   ExperimentalScheduleListInput,
   ExperimentalScheduleListOutput,
   ExperimentalScheduleGetInput,
   ExperimentalScheduleGetOutput,
+  ExperimentalScheduleUpdateInput,
+  ExperimentalScheduleUpdateOutput,
+  ExperimentalScheduleHistoryInput,
+  ExperimentalScheduleHistoryOutput,
   ExperimentalSchedulePauseInput,
   ExperimentalSchedulePauseOutput,
   ExperimentalScheduleResumeInput,
@@ -1640,12 +1646,34 @@ const EndpointExperimentalPersistentPtyConnectToken =
       ),
     )
 
+const EndpointExperimentalSchedulePreview =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalSchedulePreviewInput) =>
+    preserveEffect<ExperimentalSchedulePreviewOutput>()(
+      raw["schedule.preview"]({
+        payload: {
+          sessionID: input["sessionID"],
+          when: input["when"],
+          conditional: input["conditional"],
+          from: input["from"],
+          anchor: input["anchor"],
+          count: input["count"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const EndpointExperimentalScheduleCreate =
   (raw: RawClient["server.experimental"]) => (input: ExperimentalScheduleCreateInput) =>
     preserveEffect<ExperimentalScheduleCreateOutput>()(
       raw["schedule.create"]({
         payload: {
           sessionID: input["sessionID"],
+          sessionState: input["sessionState"],
+          missed: input["missed"],
+          deferUntilIdle: input["deferUntilIdle"],
+          limit: input["limit"],
           name: input["name"],
           when: input["when"],
           if: input["if"],
@@ -1672,6 +1700,46 @@ const EndpointExperimentalScheduleGet =
   (raw: RawClient["server.experimental"]) => (input: ExperimentalScheduleGetInput) =>
     preserveEffect<ExperimentalScheduleGetOutput>()(
       raw["schedule.get"]({ params: { scheduleID: input["scheduleID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalScheduleUpdate =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalScheduleUpdateInput) =>
+    preserveEffect<ExperimentalScheduleUpdateOutput>()(
+      raw["schedule.update"]({
+        params: { scheduleID: input["scheduleID"] },
+        payload: {
+          sessionState: input["sessionState"],
+          missed: input["missed"],
+          deferUntilIdle: input["deferUntilIdle"],
+          limit: input["limit"],
+          revision: input["revision"],
+          name: input["name"],
+          when: input["when"],
+          action: input["action"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalScheduleHistory =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalScheduleHistoryInput) =>
+    preserveEffect<ExperimentalScheduleHistoryOutput>()(
+      raw["schedule.history"]({
+        params: { scheduleID: input["scheduleID"] },
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+          before: input["before"],
+          limit: input["limit"],
+        },
+      }).pipe(
         Effect.mapError(mapClientError),
         Effect.map((value) => value.data),
       ),
@@ -1969,9 +2037,12 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     connectToken: EndpointExperimentalPersistentPtyConnectToken(raw),
   },
   schedule: {
+    preview: EndpointExperimentalSchedulePreview(raw),
     create: EndpointExperimentalScheduleCreate(raw),
     list: EndpointExperimentalScheduleList(raw),
     get: EndpointExperimentalScheduleGet(raw),
+    update: EndpointExperimentalScheduleUpdate(raw),
+    history: EndpointExperimentalScheduleHistory(raw),
     pause: EndpointExperimentalSchedulePause(raw),
     resume: EndpointExperimentalScheduleResume(raw),
     delete: EndpointExperimentalScheduleDelete(raw),

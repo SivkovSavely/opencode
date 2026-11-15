@@ -247,12 +247,18 @@ import type {
   ExperimentalPersistentPtyConnectTokenOutput,
   ExperimentalMediaGetInput,
   ExperimentalMediaGetOutput,
+  ExperimentalSchedulePreviewInput,
+  ExperimentalSchedulePreviewOutput,
   ExperimentalScheduleCreateInput,
   ExperimentalScheduleCreateOutput,
   ExperimentalScheduleListInput,
   ExperimentalScheduleListOutput,
   ExperimentalScheduleGetInput,
   ExperimentalScheduleGetOutput,
+  ExperimentalScheduleUpdateInput,
+  ExperimentalScheduleUpdateOutput,
+  ExperimentalScheduleHistoryInput,
+  ExperimentalScheduleHistoryOutput,
   ExperimentalSchedulePauseInput,
   ExperimentalSchedulePauseOutput,
   ExperimentalScheduleResumeInput,
@@ -1569,6 +1575,25 @@ export function make(options: ClientOptions) {
           ),
       },
       schedule: {
+        preview: (input: ExperimentalSchedulePreviewInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalSchedulePreviewOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/schedule/preview`,
+              body: {
+                sessionID: input["sessionID"],
+                when: input["when"],
+                conditional: input["conditional"],
+                from: input["from"],
+                anchor: input["anchor"],
+                count: input["count"],
+              },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
         create: (input: ExperimentalScheduleCreateInput, requestOptions?: RequestOptions) =>
           request<{ readonly data: ExperimentalScheduleCreateOutput }>(
             {
@@ -1576,6 +1601,10 @@ export function make(options: ClientOptions) {
               path: `/api/experimental/schedule`,
               body: {
                 sessionID: input["sessionID"],
+                sessionState: input["sessionState"],
+                missed: input["missed"],
+                deferUntilIdle: input["deferUntilIdle"],
+                limit: input["limit"],
                 name: input["name"],
                 when: input["when"],
                 if: input["if"],
@@ -1606,6 +1635,46 @@ export function make(options: ClientOptions) {
             {
               method: "GET",
               path: `/api/experimental/schedule/${encodeURIComponent(input.scheduleID)}`,
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        update: (input: ExperimentalScheduleUpdateInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalScheduleUpdateOutput }>(
+            {
+              method: "PATCH",
+              path: `/api/experimental/schedule/${encodeURIComponent(input.scheduleID)}`,
+              body: {
+                sessionState: input["sessionState"],
+                missed: input["missed"],
+                deferUntilIdle: input["deferUntilIdle"],
+                limit: input["limit"],
+                revision: input["revision"],
+                name: input["name"],
+                when: input["when"],
+                action: input["action"],
+              },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        history: (input: ExperimentalScheduleHistoryInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalScheduleHistoryOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/schedule/${encodeURIComponent(input.scheduleID)}/history`,
+              query: {
+                sessionID: input["sessionID"],
+                projectID: input["projectID"],
+                directory: input["directory"],
+                workspaceID: input["workspaceID"],
+                before: input["before"],
+                limit: input["limit"],
+              },
               successStatus: 200,
               declaredStatuses: [400, 401, 403, 404],
               empty: false,

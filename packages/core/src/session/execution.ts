@@ -59,6 +59,8 @@ export interface Interface {
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  /** Short SQL admission fenced against this process's start and final idle transitions. */
+  readonly withAdmission: SessionRunCoordinator.Coordinator<SessionSchema.ID, never>["withAdmission"]
   /** Starts execution while idle or joins the active execution. */
   readonly resume: (sessionID: SessionSchema.ID) => Effect.Effect<void, SessionRunner.RunError>
   /** Registers newly recorded work. Repeated wakeups may coalesce. */
@@ -1013,6 +1015,7 @@ export const layer = Layer.effect(
         }),
       active: coordinator.active,
       isActive: coordinator.isActive,
+      withAdmission: coordinator.withAdmission,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
           HangDiagnostics.diagnostics.mark("stop.requested", { sessionID, phase, cause: "user" })
@@ -1145,6 +1148,7 @@ export const noop = () =>
     recoverChild: () => Effect.succeed(false),
     active: Effect.succeed(new Set()),
     isActive: () => Effect.succeed(false),
+    withAdmission: (_sessionID, admit) => Effect.suspend(() => admit(false)),
     resume: () => Effect.void,
     wake: () => Effect.void,
     retryNow: () => Effect.succeed(false),

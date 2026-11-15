@@ -430,6 +430,26 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       onSelect: exportSession,
     }),
     sessionCommand({
+      id: "session.schedules",
+      title: language.t("schedules.title"),
+      slash: "schedules",
+      disabled:
+        !actions.session.identity.params.id ||
+        actions.session.data.info()?.id !== actions.session.identity.params.id ||
+        !!actions.session.data.info()?.parentID,
+      onSelect: () => {
+        const sessionID = actions.session.identity.params.id
+        const info = actions.session.data.info()
+
+        if (!sessionID || info?.id !== sessionID || info.parentID) return
+        const placement = { sessionID, projectID: info.projectID, directory: info.location.directory }
+        void openDialog(
+          () => import("@/session/schedules/dialog"),
+          (value) => dialog.show(() => <value.DialogSchedules {...placement} />),
+        )
+      },
+    }),
+    sessionCommand({
       id: "session.bookmark",
       title: language.t(
         actions.session.data.info()?.experimental?.bookmarked

@@ -1,10 +1,25 @@
 import { describe, expect } from "bun:test"
 import { FileSystem } from "@opencode/core/filesystem"
-import { Clock, DateTime, Effect, Fiber, Latch, Layer, LayerMap, Queue, Schema, Sink, Stream } from "effect"
+import {
+  Clock,
+  Context,
+  DateTime,
+  Deferred,
+  Effect,
+  Fiber,
+  Latch,
+  Layer,
+  LayerMap,
+  Option,
+  Queue,
+  Schema,
+  Sink,
+  Stream,
+} from "effect"
 import { ChildProcessSpawner } from "effect/process"
 import { ExitCode, makeHandle, ProcessId } from "effect/process/ChildProcessSpawner"
 import { TestClock } from "effect/testing"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -22,13 +37,13 @@ import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Schedule } from "@opencode/core/schedule"
-import { ScheduleTable } from "@opencode/core/schedule/sql"
+import { ScheduleOccurrenceTable, ScheduleTable } from "@opencode/core/schedule/sql"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
-import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { ShellSelect } from "@opencode/core/shell/select"
 import { Tool } from "@opencode/core/tool"
@@ -45,31 +60,73 @@ import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { location } from "./fixture/location"
 import { testEffect } from "./lib/effect"
 import { imagePassthrough } from "./lib/image"
+import { offlineModels } from "./fixture/models"
+import { Watcher } from "@opencode/core/filesystem/watcher"
+import { ManagedProfile } from "@opencode/core/managed-profile"
+import { SessionQueueEntryTable } from "@opencode/core/session/queue.sql"
+import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { Model } from "@opencode/core/model"
+import { LanguageModel } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { KVTable } from "@opencode/core/kv/sql"
+import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import { Provider } from "@opencode/schema/provider"
+import { SessionQueueProcess } from "@opencode/core/session/queue-process"
+import { tmpdirScoped } from "./fixture/tmpdir"
+import { Global } from "@opencode/util/global"
 
 const enabledDirectory = "/enabled"
 const disabledDirectory = "/disabled"
 const toggleDirectory = "/toggle"
 const missingDirectory = "/missing"
+// Only this OS identity proof needs Linux /proc; unknown-claim safety below is portable.
+const nativeIdentity = await Effect.runPromise(SessionQueueProcess.capture)
 
 const wakes: Session.ID[] = []
 /** Runs inside the next wake, which happens while a schedule is firing. */
 let duringWake: Effect.Effect<void> = Effect.void
-const execution = Layer.succeed(
+let duringRun: Effect.Effect<void> = Effect.void
+let beforeSelection: Effect.Effect<void> = Effect.void
+let beforeSettings: Effect.Effect<void> = Effect.void
+let beforeLocation: Effect.Effect<void> = Effect.void
+let beforeAdmission = (_sessionID: Session.ID): Effect.Effect<void> => Effect.void
+const execution = Layer.effect(
   SessionExecution.Service,
-  SessionExecution.Service.of({
-    ...SessionExecution.noop(),
-    active: Effect.sync(() => new Set()),
-    isActive: () => Effect.succeed(false),
-    resume: () => Effect.void,
-    interrupt: () => Effect.succeed(false),
-    wake: (sessionID) =>
-      Effect.suspend(() => {
-        wakes.push(sessionID)
-        const effect = duringWake
-        duringWake = Effect.void
-        return effect
+  Effect.gen(function* () {
+    const coordinator = yield* SessionRunCoordinator.make<Session.ID, never>({
+      drain: () => Effect.suspend(() => duringRun),
+    })
+    return SessionExecution.Service.of({
+      ...SessionExecution.noop(),
+      runtimeStatus: Effect.succeed({
+        phase: "running",
+        available: true,
+        restartSupported: false,
+        lineage: "synthetic",
+        instance: "synthetic",
+        active: 0,
+        parked: 0,
+        settlementFailures: 0,
       }),
-    awaitIdle: () => Effect.void,
+      active: coordinator.active,
+      isActive: coordinator.isActive,
+      withAdmission: (sessionID, admit) =>
+        Effect.suspend(() => beforeAdmission(sessionID)).pipe(
+          Effect.andThen(coordinator.withAdmission(sessionID, admit)),
+        ),
+      resume: coordinator.run,
+      interrupt: () => Effect.succeed(false),
+      wake: (sessionID) =>
+        Effect.suspend(() => {
+          wakes.push(sessionID)
+          const effect = duringWake
+          duringWake = Effect.void
+          return effect
+        }),
+      awaitIdle: coordinator.awaitIdle,
+    })
   }),
 )
 const enabledEntries = [
@@ -97,10 +154,14 @@ const toggled = Layer.succeed(
   Config.Service,
   Config.Service.of({
     entries: () =>
-      Effect.sync(() => {
-        toggle.reads++
-        return toggle.on ? enabledEntries : disabledEntries
-      }),
+      beforeSettings.pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            toggle.reads++
+            return toggle.on ? enabledEntries : disabledEntries
+          }),
+        ),
+      ),
     changes: () => Stream.empty,
   }),
 )
@@ -230,6 +291,7 @@ const locations = makeGlobalNode({
           }
           // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
           return Layer.mergeAll(
+            Layer.effectDiscard(Effect.suspend(() => beforeLocation)),
             ref.directory === enabledDirectory || ref.directory === missingDirectory
               ? enabled
               : ref.directory === toggleDirectory
@@ -250,6 +312,9 @@ const locations = makeGlobalNode({
                   ]),
                   {
                     replacements: [
+                      Config.node.replace(enabled),
+                      offlineModels,
+                      Watcher.node.replace(Watcher.configured({ enabled: false })),
                       Bus.node.replace(Layer.succeed(Bus.Service, bus)),
                       SessionStore.node.replace(Layer.succeed(SessionStore.Service, store)),
                       PermissionSaved.node.replace(Layer.succeed(PermissionSaved.Service, saved)),
@@ -262,6 +327,22 @@ const locations = makeGlobalNode({
               ),
             ),
             Layer.mock(McpTool.Service, { flush: Effect.void }),
+            Layer.mock(Model.Service, { available: () => Effect.succeed([]) }),
+            Layer.mock(SessionRunnerModel.Service, {
+              resolve: () =>
+                Effect.suspend(() => beforeSelection).pipe(
+                  Effect.as(
+                    SessionRunnerModel.resolved(
+                      LanguageModel.make({ id: "synthetic", provider: "synthetic", route: OpenAIChat.route }),
+                      {
+                        capabilities: { tools: true, input: ["text"], output: ["text"] },
+                        cost: [],
+                        limit: { context: 1000, output: 100 },
+                      },
+                    ),
+                  ),
+                ),
+            }),
             Layer.succeed(
               ShellSelect.Service,
               ShellSelect.Service.of({
@@ -281,7 +362,7 @@ const locations = makeGlobalNode({
   ),
   deps: [Bus.node, SessionStore.node, PermissionSaved.node],
 })
-const it = testEffect(
+const graph = (path = ":memory:") =>
   AppNodeBuilder.build(
     LayerNode.group([
       Database.node,
@@ -290,16 +371,20 @@ const it = testEffect(
       SessionStore.node,
       Session.node,
       Schedule.node,
+      SessionExecution.node,
       Instance.node,
       LocationServiceMap.node,
     ]),
     [
+      Database.node.replace(Database.configured({ path })),
+      offlineModels,
+      Watcher.node.replace(Watcher.configured({ enabled: false })),
       Bus.node.replace(Bus.configured({ persist: true })),
       SessionExecution.node.replace(execution),
       LocationServiceMap.node.replace(locations),
     ],
-  ),
-)
+  )
+const it = testEffect(graph())
 
 const sessionID = Session.ID.make("ses_schedule_test")
 
@@ -319,6 +404,11 @@ const setup = (directory = enabledDirectory) =>
       .pipe(Effect.orDie)
     wakes.length = 0
     duringWake = Effect.void
+    duringRun = Effect.void
+    beforeSelection = Effect.void
+    beforeSettings = Effect.void
+    beforeLocation = Effect.void
+    beforeAdmission = () => Effect.void
     toggle.on = false
     toggle.reads = 0
     shellState.exitCode = 0
@@ -347,15 +437,1796 @@ const pending = Database.Service.use(({ db }) =>
       Effect.map((rows) => rows.map((row) => row.id)),
     ),
 )
+const queued = Database.Service.use(({ db }) =>
+  db
+    .select({ id: SessionQueueEntryTable.id })
+    .from(SessionQueueEntryTable)
+    .where(eq(SessionQueueEntryTable.state, "pending"))
+    .orderBy(SessionQueueEntryTable.position)
+    .all()
+    .pipe(
+      Effect.orDie,
+      Effect.map((rows) => rows.map((row) => row.id)),
+    ),
+)
+const queueItem = (id: string) =>
+  Database.Service.use(({ db }) =>
+    db.select().from(SessionQueueEntryTable).where(eq(SessionQueueEntryTable.id, id)).get().pipe(Effect.orDie),
+  )
 /** Moves pending prompts into the transcript, as a running Session would. */
 const deliver = Effect.gen(function* () {
   const { db } = yield* Database.Service
-  yield* SessionInbox.promote(db, yield* Bus.Service, sessionID, "steer")
+  const bus = yield* Bus.Service
+  const sessions = yield* Session.Service
+  const queue = SessionQueueStore.make(db)
+  const scope = { sessionID, projectID: Project.ID.global, directory: enabledDirectory }
+  const fence = { owner: "synthetic-delivery", intent: "synthetic-delivery" }
+  for (;;) {
+    const item = yield* queue.claim(scope, { ...fence, delivery: "queue" })
+    if (!item) break
+    if (item.payload.kind !== "prompt") return yield* Effect.die("Unexpected non-prompt fixture")
+    const id = SessionMessage.ID.make(`msg_${item.id}`)
+    yield* sessions.prompt({ sessionID, id, text: item.payload.text, resume: false })
+    yield* SessionInbox.promote(db, bus, sessionID, "steer")
+    yield* queue.deliver(scope, { ...fence, id: item.id, messageID: id })
+  }
+  yield* SessionInbox.promote(db, bus, sessionID, "steer")
 })
 const messageID = (schedule: Schedule.Info, run: number) => SessionMessage.ID.make(`msg_${schedule.id}_${run}`)
 const iso = (time: DateTime.Utc | undefined) => time && DateTime.formatIso(time)
 
 describe("Schedule", () => {
+  it.effect("native conditional preview accepts 15/30 second cadence without relaxing ordinary admission", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      shellState.exitCode = 1
+      const until = yield* schedules.create({
+        sessionID,
+        until: { type: "shell", run: "false" },
+        action: { type: "prompt", prompt: "native short check" },
+      })
+      expect(until.when).toMatchObject({ type: "every", every: "30 seconds" })
+      const runs = shellState.runs.length
+      for (const seconds of [15, 30]) {
+        const when = { type: "every" as const, every: `${seconds} seconds` }
+        expect(
+          (yield* schedules.preview({ when, from: DateTime.makeUnsafe(0), conditional: true, count: 2 })).map(
+            DateTime.toEpochMillis,
+          ),
+        ).toEqual([seconds * 1000, seconds * 2000])
+        expect(yield* schedules.preview({ when, count: 1 }).pipe(Effect.flip)).toBeInstanceOf(Schedule.InvalidError)
+        expect(
+          yield* schedules
+            .create({ sessionID, when, action: { type: "prompt", prompt: "ordinary invalid" } })
+            .pipe(Effect.flip),
+        ).toBeInstanceOf(Schedule.InvalidError)
+      }
+      expect(shellState.runs).toHaveLength(runs)
+      expect(
+        yield* schedules.preview({ when: { type: "every", every: "14 seconds" }, conditional: true }).pipe(Effect.flip),
+      ).toBeInstanceOf(Schedule.InvalidError)
+      expect(yield* schedules.list({ sessionID })).toHaveLength(1)
+    }),
+  )
+
+  for (const mode of ["ordinary", "if", "until"] as const)
+    it.effect(`a ${mode} timing edit cannot move first due beyond its retained native end`, () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        shellState.exitCode = 1
+        const runtime = yield* SessionExecution.Service
+        const started = yield* Deferred.make<void>()
+        const stop = yield* Deferred.make<void>()
+        duringRun = Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(stop)))
+        const running = yield* runtime.resume(sessionID).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(started)
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "every", every: "1 minute" },
+          ...(mode === "if" ? { if: { type: "shell" as const, run: "false" } } : {}),
+          ...(mode === "until" ? { until: { type: "shell" as const, run: "false" } } : {}),
+          ends: { after: "10 minutes", times: 4 },
+          sessionState: "idle",
+          deferUntilIdle: true,
+          action: { type: "prompt", prompt: "retained end" },
+        })
+        yield* TestClock.adjust("1 minute")
+        yield* schedules.tick
+        const database = yield* Database.Service
+        const before = yield* database.db.select().from(ScheduleTable).where(eq(ScheduleTable.id, schedule.id)).get()
+        const history = yield* schedules.history({ sessionID, scheduleID: schedule.id })
+        expect(history.items[0]).toMatchObject({ status: "deferred" })
+        const error = yield* schedules
+          .update(schedule.id, { when: { type: "every", every: "1 hour" } })
+          .pipe(Effect.flip)
+        expect(error).toBeInstanceOf(Schedule.InvalidError)
+        expect(yield* database.db.select().from(ScheduleTable).where(eq(ScheduleTable.id, schedule.id)).get()).toEqual(
+          before,
+        )
+        expect(yield* schedules.history({ sessionID, scheduleID: schedule.id })).toEqual(history)
+        expect(yield* queued).toEqual([])
+        const valid = yield* schedules.update(schedule.id, { when: { type: "every", every: "5 minutes" } })
+        expect(iso(valid.nextDueAt)).toBe("1970-01-01T00:06:00.000Z")
+        expect((yield* schedules.history({ sessionID, scheduleID: schedule.id })).items[0]).toMatchObject({
+          id: history.items[0].id,
+          status: "discarded",
+        })
+        const equal = yield* schedules.update(schedule.id, { when: { type: "every", every: "9 minutes" } })
+        expect(equal.nextDueAt).toEqual(equal.endsAt)
+        expect(equal.runCount).toBe(schedule.runCount)
+        expect(equal.remainingRuns).toBe(schedule.remainingRuns)
+        expect(equal.deliveredCount).toBe(0)
+        yield* Deferred.succeed(stop, undefined)
+        yield* Fiber.join(running)
+        yield* runtime.awaitIdle(sessionID)
+      }),
+    )
+
+  for (const changed of ["unchanged", "revision", "lease"] as const)
+    it.effect(`a real Location acquisition exception before predicate capture respects ${changed} ownership`, () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup(toggleDirectory)
+        toggle.on = true
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+          action: { type: "prompt", prompt: "before acquisition failure" },
+        })
+        const database = yield* Database.Service
+        const map = yield* LocationServiceMap.Service
+        const context = yield* Effect.context<Schedule.Service | Database.Service>()
+        beforeSettings = Effect.gen(function* () {
+          beforeSettings = Effect.void
+          beforeLocation = Effect.gen(function* () {
+            if (changed === "revision")
+              yield* schedules.update(schedule.id, { action: { type: "prompt", prompt: "new revision" } })
+            if (changed === "lease")
+              yield* database.db
+                .update(KVTable)
+                .set({ value: { owner: "successor", generation: "successor", until: 120_000 } })
+                .where(eq(KVTable.key, "schedule:leader"))
+            return yield* Effect.die("Location initializer failed before lifecycle predicate acquisition")
+          }).pipe(Effect.provide(context), Effect.orDie)
+          yield* map.invalidate(Location.Ref.make({ directory: AbsolutePath.make(toggleDirectory) }))
+        })
+        yield* schedules.tick
+        expect(yield* queued).toEqual([])
+        expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toEqual([])
+        const current = yield* database.db
+          .select()
+          .from(ScheduleTable)
+          .where(eq(ScheduleTable.id, schedule.id))
+          .get()
+          .pipe(Effect.orDie)
+        expect(current?.run_count).toBe(0)
+        expect(current?.last_outcome).toBe(changed === "unchanged" ? "failed" : null)
+        expect(current?.retry_at).toBe(changed === "unchanged" ? 300_000 : null)
+      }),
+    )
+
+  for (const selectionFails of [false, true])
+    it.effect(
+      `busy-to-idle resampling skips the slot even when selection ${selectionFails ? "fails" : "succeeds"}`,
+      () =>
+        Effect.gen(function* () {
+          const schedules = yield* setup()
+          const runtime = yield* SessionExecution.Service
+          const started = yield* Deferred.make<void>()
+          const stop = yield* Deferred.make<void>()
+          const selecting = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          duringRun = Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(stop)))
+          const running = yield* runtime.resume(sessionID).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.await(started)
+          const schedule = yield* schedules.create({
+            sessionID,
+            sessionState: "busy",
+            when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+            action: { type: "prompt", prompt: "only while busy" },
+          })
+          beforeSelection = Deferred.succeed(selecting, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(selectionFails ? Effect.die("selection failed after execution settled") : Effect.void),
+          )
+          const ticking = yield* schedules.tick.pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.await(selecting)
+          yield* Deferred.succeed(stop, undefined)
+          yield* Fiber.join(running)
+          yield* runtime.awaitIdle(sessionID)
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(ticking)
+          expect(yield* queued).toEqual([])
+          expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+            { id: Schedule.OccurrenceID.create(schedule.id, 0), status: "skipped" },
+          ])
+          expect(yield* schedules.get(schedule.id)).toMatchObject({ runCount: 0, deliveredCount: 0 })
+        }),
+    )
+
+  for (const edit of ["disable deferral", "busy filter", "retain deferral"] as const)
+    it.effect(`a same-grid ${edit} edit settles the original deferred slot without replay`, () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        const runtime = yield* SessionExecution.Service
+        const started = yield* Deferred.make<void>()
+        const stop = yield* Deferred.make<void>()
+        duringRun = Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(stop)))
+        const running = yield* runtime.resume(sessionID).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(started)
+        const schedule = yield* schedules.create({
+          sessionID,
+          sessionState: "idle",
+          deferUntilIdle: true,
+          when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+          action: { type: "prompt", prompt: "original deferred input" },
+          ends: { times: 4 },
+          limit: 2,
+        })
+        yield* schedules.tick
+        const id = Schedule.OccurrenceID.create(schedule.id, 0)
+        expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+          { id, scheduledAt: DateTime.makeUnsafe(0), status: "deferred" },
+        ])
+        if (edit === "busy filter") {
+          yield* Deferred.succeed(stop, undefined)
+          yield* Fiber.join(running)
+          yield* runtime.awaitIdle(sessionID)
+        }
+        yield* schedules.update(
+          schedule.id,
+          edit === "disable deferral"
+            ? { deferUntilIdle: false }
+            : edit === "busy filter"
+              ? { sessionState: "busy" }
+              : { action: { type: "prompt", prompt: "updated deferred input" } },
+        )
+        yield* schedules.tick
+        expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+          { id, scheduledAt: DateTime.makeUnsafe(0), status: edit === "retain deferral" ? "deferred" : "skipped" },
+        ])
+        expect(yield* schedules.get(schedule.id)).toMatchObject({
+          runCount: 0,
+          deliveredCount: 0,
+          remainingRuns: 4,
+          limit: 2,
+        })
+        if (edit === "busy filter") {
+          const startedAgain = yield* Deferred.make<void>()
+          const stopAgain = yield* Deferred.make<void>()
+          duringRun = Deferred.succeed(startedAgain, undefined).pipe(Effect.andThen(Deferred.await(stopAgain)))
+          const again = yield* runtime.resume(sessionID).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.await(startedAgain)
+          yield* schedules.tick
+          yield* Deferred.succeed(stopAgain, undefined)
+          yield* Fiber.join(again)
+          yield* runtime.awaitIdle(sessionID)
+        }
+        if (edit !== "busy filter") {
+          yield* Deferred.succeed(stop, undefined)
+          yield* Fiber.join(running)
+          yield* runtime.awaitIdle(sessionID)
+          yield* schedules.tick
+        }
+        expect(yield* queued).toEqual(edit === "retain deferral" ? [id] : [])
+        expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+          { id, scheduledAt: DateTime.makeUnsafe(0), status: edit === "retain deferral" ? "accepted" : "skipped" },
+        ])
+      }),
+    )
+
+  it.effect("idle-only without deferral skips busy slots and never replays them after settlement", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const runtime = yield* SessionExecution.Service
+      const started = yield* Deferred.make<void>()
+      const stop = yield* Deferred.make<void>()
+      duringRun = Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(stop)))
+      const running = yield* runtime.resume(sessionID).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(started)
+      const schedule = yield* schedules.create({
+        sessionID,
+        sessionState: "idle",
+        deferUntilIdle: false,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "never replay skipped input" },
+      })
+      beforeSelection = Effect.die("State mismatch must precede selection")
+      yield* schedules.tick
+      yield* Deferred.succeed(stop, undefined)
+      yield* Fiber.join(running)
+      yield* runtime.awaitIdle(sessionID)
+      yield* schedules.tick
+      expect(yield* queued).toEqual([])
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+        { id: Schedule.OccurrenceID.create(schedule.id, 0), status: "skipped" },
+      ])
+      expect(yield* schedules.get(schedule.id)).toMatchObject({ runCount: 0, deliveredCount: 0 })
+    }),
+  )
+
+  it.effect(
+    "an uncertain orphan can establish actual delivery after schedule deletion without resurrection or downgrade",
+    () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        const database = yield* Database.Service
+        const sessions = yield* Session.Service
+        const bus = yield* Bus.Service
+        const queue = SessionQueueStore.make(database.db)
+        const scope = { sessionID, projectID: Project.ID.global, directory: enabledDirectory }
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "in", in: "1 minute" },
+          action: { type: "prompt", prompt: "orphan" },
+          limit: 1,
+        })
+        yield* TestClock.adjust("1 minute")
+        yield* schedules.tick
+        const id = Schedule.OccurrenceID.create(schedule.id, 60_000)
+        const fence = { owner: "unverifiable-test-owner", intent: "orphan-test-intent" }
+        yield* queue.claim(scope, { ...fence, id, delivery: "queue" })
+        yield* schedules.tick
+        expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+          { status: "uncertain" },
+        ])
+        yield* schedules.remove(schedule.id)
+        const messageID = SessionMessage.ID.make(`msg_${id}`)
+        yield* sessions.prompt({ sessionID, id: messageID, text: "orphan", resume: false })
+        yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
+        yield* queue.deliver(scope, { ...fence, id, messageID })
+        const history = schedules
+          .history({ scheduleID: schedule.id, sessionID })
+          .pipe(Effect.provideService(Location.Service, location({ directory: AbsolutePath.make(enabledDirectory) })))
+        expect((yield* history).items).toMatchObject([{ id, status: "delivered", messageID }])
+        yield* database.db.delete(SessionMessageTable).where(eq(SessionMessageTable.id, messageID))
+        yield* schedules.tick
+        yield* schedules.tick
+        expect((yield* history).items).toMatchObject([{ id, status: "delivered", messageID }])
+        expect(yield* database.db.select().from(ScheduleTable).all()).toEqual([])
+        expect(yield* queued).toEqual([])
+      }),
+  )
+
+  it.effect("native queue deletion discards an accepted orphan without recreating its schedule or payload", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const queue = SessionQueueStore.make(database.db)
+      const scope = { sessionID, projectID: Project.ID.global, directory: enabledDirectory }
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "in", in: "1 minute" },
+        action: { type: "prompt", prompt: "deleted orphan" },
+      })
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      const id = Schedule.OccurrenceID.create(schedule.id, 60_000)
+      yield* schedules.remove(schedule.id)
+      const snapshot = yield* queue.snapshot(scope)
+      yield* queue.update(scope, { revision: snapshot.revision, mutation: { action: "delete", id } })
+      wakes.length = 0
+      yield* schedules.tick
+      yield* schedules.tick
+      expect(
+        (yield* schedules
+          .history({ scheduleID: schedule.id, sessionID })
+          .pipe(Effect.provideService(Location.Service, location({ directory: AbsolutePath.make(enabledDirectory) }))))
+          .items,
+      ).toMatchObject([{ id, status: "discarded" }])
+      expect(yield* queued).toEqual([])
+      expect(wakes).toEqual([])
+      expect(yield* database.db.select().from(ScheduleTable).all()).toEqual([])
+    }),
+  )
+
+  for (const evidence of ["execution", "lease"] as const)
+    for (const before of [true, false])
+      it.effect(
+        `a separate file connection commits ${evidence} ${before ? "before" : "after"} actual scheduled admission`,
+        () =>
+          Effect.gen(function* () {
+            const directory = yield* tmpdirScoped("f035-connection-order-")
+            const path = `${directory.path}/schedule.sqlite`
+            yield* Effect.gen(function* () {
+              const schedules = yield* setup()
+              const schedule = yield* schedules.create({
+                sessionID,
+                when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+                action: { type: "prompt", prompt: "committed order" },
+              })
+              const write = Effect.gen(function* () {
+                const independent = yield* Database.Service
+                const entries = yield* independent.db.select().from(SessionQueueEntryTable).all()
+                expect(entries).toHaveLength(before ? 0 : 1)
+                if (evidence === "execution")
+                  yield* independent.db.insert(SessionExecutionTable).values({
+                    session_id: sessionID,
+                    id: "foreign-committed-execution",
+                    lineage: "foreign",
+                    owner: "foreign",
+                    fence: 1,
+                    desired_active: true,
+                    state: "recovery_needed",
+                    directory: enabledDirectory,
+                  })
+                if (evidence === "lease")
+                  yield* independent.db
+                    .update(KVTable)
+                    .set({ value: { owner: "successor", generation: "successor", until: 120_000 } })
+                    .where(eq(KVTable.key, "schedule:leader"))
+              }).pipe(
+                Effect.provide(Database.layer({ path })),
+                Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+                Effect.scoped,
+                Effect.orDie,
+              )
+              if (before) beforeSelection = write
+              if (!before) duringWake = write
+              yield* schedules.tick
+              expect(yield* queued).toEqual(before ? [] : [Schedule.OccurrenceID.create(schedule.id, 0)])
+              expect((yield* schedules.get(schedule.id)).runCount).toBe(before ? 0 : 1)
+              expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toHaveLength(
+                before ? 0 : 1,
+              )
+            }).pipe(Effect.provide(graph(path).pipe(Layer.fresh)), Effect.scoped)
+          }),
+      )
+
+  it.effect("file graph close/reopen preserves deferred slots, edited input and the saturated scan cursor", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped("f035-file-reopen-")
+      const path = `${directory.path}/schedule.sqlite`
+      const initial = yield* Effect.gen(function* () {
+        const schedules = yield* setup()
+        const runtime = yield* SessionExecution.Service
+        const started = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        duringRun = Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)))
+        const running = yield* runtime.resume(sessionID).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(started)
+        const ids = yield* Effect.forEach(Array.from({ length: 34 }), () =>
+          schedules
+            .create({
+              sessionID,
+              when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+              sessionState: "idle",
+              deferUntilIdle: true,
+              missed: "all",
+              action: { type: "prompt", prompt: "before restart" },
+            })
+            .pipe(Effect.map((x) => x.id)),
+        )
+        ids.sort()
+        const first = ids[0]
+        if (!first) return yield* Effect.die("Missing first deferred schedule")
+        yield* schedules.tick
+        expect((yield* schedules.history({ scheduleID: first, sessionID })).items).toMatchObject([
+          { id: Schedule.OccurrenceID.create(first, 0), status: "deferred" },
+        ])
+        const database = yield* Database.Service
+        const cursor = yield* database.db.select().from(KVTable).where(eq(KVTable.key, "schedule:cursor")).get()
+        expect(cursor?.value).toBe(ids[31])
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(running)
+        yield* runtime.awaitIdle(sessionID)
+        return { ids, cursor: cursor?.value }
+      }).pipe(Effect.provide(graph(path).pipe(Layer.fresh)), Effect.scoped)
+      // The first graph and its real file connection have closed; allow its persisted lease to expire.
+      yield* TestClock.adjust("61 seconds")
+      yield* Effect.gen(function* () {
+        const schedules = yield* Schedule.Service
+        const database = yield* Database.Service
+        const cursor = yield* database.db.select().from(KVTable).where(eq(KVTable.key, "schedule:cursor")).get()
+        expect(cursor?.value).toBe(initial.cursor)
+        const id = initial.ids[0]
+        if (!id) return yield* Effect.die("Missing original deferred schedule")
+        yield* schedules.update(id, { action: { type: "prompt", prompt: "after restart" } })
+        yield* schedules.tick
+        const entries = yield* database.db
+          .select()
+          .from(SessionQueueEntryTable)
+          .orderBy(SessionQueueEntryTable.position)
+          .all()
+        expect(entries.slice(0, 2).map((x) => x.id)).toEqual(
+          initial.ids.slice(32).map((x) => Schedule.OccurrenceID.create(x, 0)),
+        )
+        expect(entries).toHaveLength(32)
+        expect(yield* queueItem(Schedule.OccurrenceID.create(id, 0))).toMatchObject({
+          payload: { text: "after restart" },
+        })
+        expect((yield* schedules.history({ scheduleID: id, sessionID })).items).toMatchObject([
+          { id: Schedule.OccurrenceID.create(id, 0), status: "accepted" },
+        ])
+      }).pipe(Effect.provide(graph(path).pipe(Layer.fresh)), Effect.scoped)
+    }),
+  )
+
+  it.effect("scheduled admission releases its gate before a competing real coordinator start", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const runtime = yield* SessionExecution.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "admit before start" },
+        sessionState: "idle",
+      })
+      const ran = yield* Deferred.make<void>()
+      const context = yield* Effect.context<Database.Service>()
+      duringRun = Effect.gen(function* () {
+        expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 0)])
+        yield* Deferred.succeed(ran, undefined)
+      }).pipe(Effect.provide(context))
+      duringWake = runtime.resume(sessionID).pipe(Effect.orDie)
+      yield* schedules.tick
+      yield* Deferred.await(ran)
+      yield* runtime.awaitIdle(sessionID)
+      expect((yield* schedules.get(schedule.id)).runCount).toBe(1)
+    }),
+  )
+
+  it.effect("cancelling a scheduled gate waiter cannot admit late work after release", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const runtime = yield* SessionExecution.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "cancel waiter" },
+      })
+      const held = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const waiting = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      const owner = yield* runtime
+        .withAdmission(sessionID, () => Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))))
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(held)
+      beforeAdmission = () => Deferred.succeed(waiting, undefined).pipe(Effect.asVoid)
+      const tick = yield* schedules.tick.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(tick)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(owner)
+      expect(yield* queued).toEqual([])
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toEqual([])
+      expect((yield* schedules.get(schedule.id)).runCount).toBe(0)
+      yield* schedules.tick
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 0)])
+    }),
+  )
+
+  for (const change of ["revision", "lease"] as const)
+    it.effect(`a settings failure cannot write through a newer ${change}`, () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup(toggleDirectory)
+        const database = yield* Database.Service
+        toggle.on = true
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "in", in: "1 minute" },
+          action: { type: "prompt", prompt: "original" },
+        })
+        const context = yield* Effect.context<Database.Service | Schedule.Service>()
+        beforeSettings = Effect.gen(function* () {
+          beforeSettings = Effect.void
+          if (change === "revision")
+            yield* schedules.update(schedule.id, { action: { type: "prompt", prompt: "new input" } }).pipe(Effect.orDie)
+          if (change === "lease")
+            yield* database.db
+              .update(KVTable)
+              .set({ value: { owner: "successor", generation: "successor", until: 120_000 } })
+              .where(eq(KVTable.key, "schedule:leader"))
+          return yield* Effect.die(new Error("old settings failure"))
+        }).pipe(Effect.provide(context), Effect.orDie)
+        yield* TestClock.adjust("1 minute")
+        yield* schedules.tick
+        expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "active", runCount: 0 })
+        expect((yield* schedules.get(schedule.id)).lastOutcome).toBeUndefined()
+        expect(
+          yield* database.db
+            .select({ retry: ScheduleTable.retry_at })
+            .from(ScheduleTable)
+            .where(eq(ScheduleTable.id, schedule.id))
+            .get(),
+        ).toEqual({ retry: null })
+        expect(yield* queued).toEqual([])
+      }),
+    )
+
+  for (const saturated of [false, true])
+    it.effect(
+      `a held Session gate cannot block ${saturated ? "the next bounded cursor batch" : "another Session in the same tick"}`,
+      () =>
+        Effect.gen(function* () {
+          const schedules = yield* setup()
+          const database = yield* Database.Service
+          const runtime = yield* SessionExecution.Service
+          const other = Session.ID.make("ses_schedule_other")
+          yield* database.db.insert(SessionTable).values({
+            id: other,
+            project_id: Project.ID.global,
+            slug: "other",
+            directory: enabledDirectory,
+            title: "other",
+            version: "test",
+          })
+          const ids = yield* Effect.forEach(Array.from({ length: saturated ? 33 : 2 }), () =>
+            schedules
+              .create({
+                sessionID,
+                when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+                action: { type: "prompt", prompt: "independent" },
+                missed: "all",
+              })
+              .pipe(Effect.map((x) => x.id)),
+          )
+          ids.sort()
+          const last = ids.at(-1)
+          if (!last) return yield* Effect.die("Missing last schedule")
+          yield* database.db.update(ScheduleTable).set({ session_id: other }).where(eq(ScheduleTable.id, last))
+          const held = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const admitted = yield* Deferred.make<void>()
+          yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+          const owner = yield* runtime
+            .withAdmission(sessionID, () =>
+              Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            )
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.await(held)
+          const waiting = yield* Deferred.make<void>()
+          beforeAdmission = (id) =>
+            id === sessionID ? Deferred.succeed(waiting, undefined).pipe(Effect.asVoid) : Effect.void
+          duringWake = Deferred.succeed(admitted, undefined)
+          const first = yield* schedules.tick.pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.await(waiting)
+          const second = saturated
+            ? yield* schedules.tick.pipe(Effect.forkChild({ startImmediately: true }))
+            : undefined
+          // A real-clock deadline bounds a deadlock assertion, not scheduler throughput.
+          const progressed = yield* TestClock.withLive(Deferred.await(admitted).pipe(Effect.timeoutOption("5 seconds")))
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(owner)
+          yield* Fiber.join(first)
+          if (second) yield* Fiber.join(second)
+          expect(Option.isSome(progressed)).toBe(true)
+          expect(yield* schedules.get(last)).toMatchObject({ runCount: 1 })
+          expect((yield* schedules.history({ scheduleID: last, sessionID: other })).items).toHaveLength(1)
+        }),
+    )
+
+  it.effect("the normal run reaches another Session beyond a saturated page while preparation is held", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const other = Session.ID.make("ses_schedule_normal_run_other")
+      yield* database.db.insert(SessionTable).values({
+        id: other,
+        project_id: Project.ID.global,
+        slug: "normal-run-other",
+        directory: enabledDirectory,
+        title: "normal run other",
+        version: "test",
+      })
+      const ids = yield* Effect.forEach(Array.from({ length: 33 }), () =>
+        schedules
+          .create({
+            sessionID,
+            when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+            missed: "all",
+            action: { type: "prompt", prompt: "normal run fairness" },
+          })
+          .pipe(Effect.map((schedule) => schedule.id)),
+      )
+      ids.sort()
+      const last = ids.at(-1)
+      if (!last) return yield* Effect.die("Missing last schedule")
+      yield* database.db.update(ScheduleTable).set({ session_id: other }).where(eq(ScheduleTable.id, last))
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const admitted = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+      // Exactly one selected-path preparation is held. B uses the same real resolver after it enters.
+      beforeSelection = Effect.sync(() => {
+        beforeSelection = Effect.void
+      }).pipe(Effect.andThen(Deferred.succeed(entered, undefined)), Effect.andThen(Deferred.await(release)))
+      duringWake = Deferred.succeed(admitted, undefined)
+      const running = yield* schedules.run.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      const progressed = yield* TestClock.withLive(Deferred.await(admitted).pipe(Effect.timeoutOption("5 seconds")))
+      const otherBeforeRelease = yield* schedules.get(last)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.interrupt(running)
+      expect(Option.isSome(progressed)).toBe(true)
+      expect(otherBeforeRelease.runCount).toBe(1)
+      expect((yield* schedules.history({ scheduleID: last, sessionID: other })).items).toMatchObject([
+        { id: Schedule.OccurrenceID.create(last, 0), scheduledAt: DateTime.makeUnsafe(0), status: "accepted" },
+      ])
+    }),
+  )
+
+  for (const edit of ["pause", "remove", "grid"] as const)
+    it.effect(`an actual ${edit} during scheduled preparation prevents the old slot admission`, () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+          action: { type: "prompt", prompt: "old preparation" },
+        })
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        beforeSelection = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+        const firing = yield* schedules.tick.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(entered)
+        if (edit === "pause") yield* schedules.pause(schedule.id)
+        if (edit === "remove") yield* schedules.remove(schedule.id)
+        if (edit === "grid")
+          yield* schedules.update(schedule.id, {
+            when: { type: "interval", amount: 2, unit: "minutes", immediate: false, tz: "UTC" },
+          })
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(firing)
+        expect(yield* queued).toEqual([])
+        if (edit === "remove") {
+          expect(yield* schedules.get(schedule.id).pipe(Effect.flip)).toBeInstanceOf(Schedule.NotFoundError)
+          return
+        }
+        expect(yield* schedules.get(schedule.id)).toMatchObject({
+          runCount: 0,
+          deliveredCount: 0,
+          status: edit === "pause" ? "paused" : "active",
+        })
+        expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toEqual([])
+      }),
+    )
+
+  it.effect("managed runtime policy refuses a previously created conditional before any host check", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "every", every: "1 minute" },
+        if: { type: "shell", run: "synthetic managed runtime check" },
+        action: { type: "prompt", prompt: "must not execute in managed runtime" },
+      })
+      const seeded = shellState.runs.length
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick.pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]")))
+      expect(shellState.runs).toHaveLength(seeded)
+      expect(yield* queued).toEqual([])
+      expect((yield* schedules.get(schedule.id)).runCount).toBe(0)
+    }),
+  )
+
+  it.effect("real accepted and uncertain reservations reject limit reductions without mutating captured payloads", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        missed: "all",
+        limit: 2,
+        ends: { times: 7 },
+        action: { type: "prompt", prompt: "immutable accepted text" },
+      })
+      yield* schedules.tick
+      const first = Schedule.OccurrenceID.create(schedule.id, 0)
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      const scope = { sessionID, projectID: Project.ID.global, directory: AbsolutePath.make(enabledDirectory) }
+      yield* SessionQueueStore.make(database.db)
+        .claim(scope, {
+          id: first,
+          owner: "unverifiable-limit-owner",
+          intent: "uncertain-limit-control",
+          delivery: "queue",
+        })
+        .pipe(Effect.orDie)
+      yield* schedules.tick
+      // Reconciliation wraps its bounded persisted-ID scan before revisiting the changed claim.
+      yield* schedules.tick
+      expect(
+        (yield* schedules.history({ scheduleID: schedule.id, sessionID })).items.map((item) => item.status).sort(),
+      ).toEqual(["accepted", "uncertain"])
+      expect(yield* schedules.update(schedule.id, { limit: 1 }).pipe(Effect.flip)).toBeInstanceOf(Schedule.InvalidError)
+      expect(
+        yield* schedules.update(schedule.id, { limit: null, action: { type: "prompt", prompt: "future edited text" } }),
+      ).toMatchObject({ limit: undefined, runCount: 2, deliveredCount: 0, remainingRuns: 5 })
+      expect((yield* queueItem(first))?.payload).toMatchObject({ text: "immutable accepted text" })
+      expect((yield* queueItem(Schedule.OccurrenceID.create(schedule.id, 60_000)))?.payload).toMatchObject({
+        text: "immutable accepted text",
+      })
+    }),
+  )
+
+  it.effect("native target removal retains accepted audit without resurrecting its Schedule or queue", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const sessions = yield* Session.Service
+      const database = yield* Database.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "retained target deletion audit" },
+      })
+      yield* schedules.tick
+      yield* sessions.remove(sessionID)
+      yield* schedules.tick
+      yield* schedules.tick
+      expect(yield* database.db.select().from(ScheduleTable)).toEqual([])
+      expect(yield* database.db.select().from(SessionQueueEntryTable)).toEqual([])
+      expect(yield* database.db.select().from(ScheduleOccurrenceTable)).toMatchObject([
+        { id: Schedule.OccurrenceID.create(schedule.id, 0), status: "uncertain", session_id: sessionID },
+      ])
+    }),
+  )
+
+  it.effect("keeps native time stop constraints when an activity mismatch skips the final slot", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "every", every: "1 minute" },
+        sessionState: "busy",
+        ends: { after: "1 minute", times: 7 },
+        action: { type: "prompt", prompt: "last skipped slot" },
+      })
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      expect(yield* schedules.get(schedule.id)).toMatchObject({
+        status: "done",
+        nextDueAt: undefined,
+        runCount: 0,
+        remainingRuns: 7,
+        deliveredCount: 0,
+      })
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+        { status: "skipped" },
+      ])
+      expect(yield* queued).toEqual([])
+    }),
+  )
+
+  it.effect("consumes a deferred conditional slot once an idle check does not match", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const runtime = yield* SessionExecution.Service
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      shellState.exitCode = 1
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "every", every: "1 minute" },
+        until: { type: "shell", run: "synthetic check" },
+        sessionState: "idle",
+        deferUntilIdle: true,
+        action: { type: "prompt", prompt: "deferred condition" },
+      })
+      duringRun = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      const running = yield* Effect.forkChild(runtime.resume(sessionID))
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(running)
+      yield* schedules.tick
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+        { scheduledAt: DateTime.makeUnsafe(60_000), status: "skipped" },
+      ])
+      const checked = shellState.runs.length
+      yield* schedules.tick
+      expect(shellState.runs).toHaveLength(checked)
+      shellState.exitCode = 0
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 120_000)])
+    }),
+  )
+
+  it.effect("rechecks delivered counters during preparation and admits only the remaining delivery allowance", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        missed: "all",
+        limit: 2,
+        ends: { times: 7 },
+        action: { type: "prompt", prompt: "two deliveries" },
+      })
+      yield* schedules.tick
+      yield* TestClock.adjust("1 minute")
+      beforeSelection = deliver.pipe(
+        Effect.provide(yield* Effect.context<Database.Service | Bus.Service | Session.Service>()),
+        Effect.orDie,
+      )
+      yield* schedules.tick
+      expect(yield* schedules.get(schedule.id)).toMatchObject({ deliveredCount: 1, runCount: 2, remainingRuns: 5 })
+      beforeSelection = Effect.die("Limit completion must block further preparation")
+      yield* deliver
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      expect(yield* schedules.get(schedule.id)).toMatchObject({
+        status: "done",
+        deliveredCount: 2,
+        runCount: 2,
+        remainingRuns: 5,
+      })
+      expect(yield* queued).toEqual([])
+    }),
+  )
+
+  it.effect("completes a lowered delivery limit at the delivered count and discards retained deferrals", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const runtime = yield* SessionExecution.Service
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        sessionState: "idle",
+        deferUntilIdle: true,
+        action: { type: "prompt", prompt: "limit edit" },
+      })
+      yield* schedules.tick
+      yield* deliver
+      duringRun = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      const running = yield* Effect.forkChild(runtime.resume(sessionID))
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items[0]?.status).toBe("deferred")
+      expect(yield* schedules.update(schedule.id, { limit: 1 })).toMatchObject({
+        status: "done",
+        deliveredCount: 1,
+        nextDueAt: undefined,
+      })
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items[0]?.status).toBe("discarded")
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(running)
+    }),
+  )
+
+  for (const afterCommit of [false, true])
+    it.effect(
+      `cancellation ${afterCommit ? "after queue commit" : "during selection"} preserves the admission boundary`,
+      () =>
+        Effect.gen(function* () {
+          const schedules = yield* setup()
+          const entered = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const hold = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+          const schedule = yield* schedules.create({
+            sessionID,
+            when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+            action: { type: "prompt", prompt: "cancellation" },
+          })
+          if (afterCommit) duringWake = hold
+          if (!afterCommit) beforeSelection = hold
+          const firing = yield* Effect.forkChild(schedules.tick)
+          yield* Deferred.await(entered)
+          yield* Fiber.interrupt(firing)
+          expect(yield* queued).toEqual(afterCommit ? [Schedule.OccurrenceID.create(schedule.id, 0)] : [])
+          expect(yield* schedules.get(schedule.id)).toMatchObject({ runCount: afterCommit ? 1 : 0, deliveredCount: 0 })
+          expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toHaveLength(
+            afterCommit ? 1 : 0,
+          )
+        }),
+    )
+  ;(nativeIdentity ? it.effect : it.effect.skip)(
+    "retains a verifiably live native queue claim without replaying it (requires Linux /proc identity)",
+    () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        const database = yield* Database.Service
+        const identity = yield* SessionQueueProcess.capture
+        if (!identity) return yield* Effect.die("This native liveness proof requires an owned Linux process identity")
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "in", in: "1 minute" },
+          action: { type: "prompt", prompt: "live claim" },
+        })
+        yield* TestClock.adjust("1 minute")
+        yield* schedules.tick
+        const id = Schedule.OccurrenceID.create(schedule.id, 60_000)
+        yield* SessionQueueStore.make(database.db).claim(
+          { sessionID, projectID: Project.ID.global, directory: enabledDirectory },
+          { owner: JSON.stringify(identity), intent: "owned-test-claim", delivery: "queue", id },
+        )
+        wakes.length = 0
+        yield* schedules.tick
+        expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+          { status: "accepted" },
+        ])
+        expect(wakes).toEqual([])
+        expect(yield* queueItem(id)).toMatchObject({ state: "claimed", intent: "owned-test-claim" })
+      }),
+  )
+
+  it.effect("an unverifiable native queue claim becomes uncertain and is never replayed", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "in", in: "1 minute" },
+        action: { type: "prompt", prompt: "unknown claim" },
+      })
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      const id = Schedule.OccurrenceID.create(schedule.id, 60_000)
+      yield* SessionQueueStore.make(database.db).claim(
+        { sessionID, projectID: Project.ID.global, directory: enabledDirectory },
+        { owner: "unverifiable-test-owner", intent: "unknown-test-claim", delivery: "queue", id },
+      )
+      wakes.length = 0
+      yield* schedules.tick
+      yield* schedules.tick
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+        { id, status: "uncertain" },
+      ])
+      expect(wakes).toEqual([])
+      expect(yield* queued).toEqual([])
+      expect(yield* queueItem(id)).toMatchObject({ state: "claimed", intent: "unknown-test-claim" })
+      expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(0)
+    }),
+  )
+
+  it.effect("bounds each tick and durably rotates its schedule cursor across a saturated batch", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const ids = yield* Effect.forEach(Array.from({ length: 34 }), () =>
+        schedules
+          .create({
+            sessionID,
+            when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+            missed: "all",
+            action: { type: "prompt", prompt: "bounded" },
+          })
+          .pipe(Effect.map((schedule) => schedule.id)),
+      )
+      yield* schedules.tick
+      expect(yield* queued).toHaveLength(32)
+      yield* schedules.tick
+      expect(yield* queued).toHaveLength(34)
+      expect(
+        (yield* schedules.list()).filter((schedule) => ids.includes(schedule.id)).map((schedule) => schedule.runCount),
+      ).toEqual(Array.from({ length: 34 }, () => 1))
+    }),
+  )
+
+  for (const missed of ["latest", "all", "none"] as const)
+    it.effect(`reopens the scheduler graph with ${missed} missed slots and keeps exact startup separate`, () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "every", every: "1 minute" },
+          missed,
+          action: { type: "prompt", prompt: "catch up" },
+        })
+        const database = yield* Database.Service
+        const sessions = yield* Session.Service
+        const runtime = yield* SessionExecution.Service
+        const instances = yield* Instance.Service
+        const bus = yield* Bus.Service
+        yield* TestClock.adjust("3 minutes")
+        const reopened = Context.get(
+          yield* Layer.build(
+            LayerNode.compile(Schedule.node, {
+              replacements: [
+                Database.node.replace(Layer.succeed(Database.Service, database)),
+                Session.node.replace(Layer.succeed(Session.Service, sessions)),
+                SessionExecution.node.replace(Layer.succeed(SessionExecution.Service, runtime)),
+                Instance.node.replace(Layer.succeed(Instance.Service, instances)),
+                Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+              ],
+            }).pipe(Layer.fresh),
+          ),
+          Schedule.Service,
+        )
+        for (const _ of [1, 2, 3]) {
+          yield* reopened.tick
+          yield* deliver
+        }
+        const history = (yield* reopened.history({ scheduleID: schedule.id, sessionID })).items
+        expect(
+          history
+            .filter((item) => item.status === "delivered")
+            .map((item) => DateTime.toEpochMillis(item.scheduledAt))
+            .sort((a, b) => a - b),
+        ).toEqual(missed === "all" ? [60_000, 120_000, 180_000] : missed === "latest" ? [120_000, 180_000] : [180_000])
+        expect(
+          history
+            .filter((item) => item.status === "discarded")
+            .map((item) => DateTime.toEpochMillis(item.scheduledAt))
+            .sort((a, b) => a - b),
+        ).toEqual(missed === "all" ? [] : missed === "latest" ? [60_000] : [60_000, 120_000])
+        expect((yield* reopened.get(schedule.id)).nextDueAt).toEqual(DateTime.makeUnsafe(240_000))
+      }),
+    )
+
+  it.effect("reserves conditional prompts in the native queue and counts actual delivery", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      shellState.exitCode = 1
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "every", every: "1 minute" },
+        until: { type: "shell", run: "synthetic check" },
+        limit: 1,
+        action: { type: "prompt", prompt: "condition met" },
+      })
+      shellState.exitCode = 0
+      shellState.stdout = "matched"
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 60_000)])
+      expect(yield* pending).toEqual([])
+      expect(yield* schedules.get(schedule.id)).toMatchObject({ runCount: 1, deliveredCount: 0, remainingRuns: 0 })
+      yield* deliver
+      expect(yield* schedules.get(schedule.id)).toMatchObject({ deliveredCount: 1, status: "done" })
+    }),
+  )
+
+  it.effect("defers a conditional slot before running its host check while busy", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const runtime = yield* SessionExecution.Service
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      shellState.exitCode = 1
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "every", every: "1 minute" },
+        until: { type: "shell", run: "synthetic check" },
+        sessionState: "idle",
+        deferUntilIdle: true,
+        action: { type: "prompt", prompt: "condition met" },
+      })
+      duringRun = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      const running = yield* Effect.forkChild(runtime.resume(sessionID))
+      yield* Deferred.await(entered)
+      const seededRuns = shellState.runs.length
+      yield* TestClock.adjust("1 minute")
+      yield* schedules.tick
+      expect(shellState.runs).toHaveLength(seededRuns)
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+        { scheduledAt: DateTime.makeUnsafe(60_000), status: "deferred" },
+      ])
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(running)
+      yield* runtime.awaitIdle(sessionID)
+      shellState.exitCode = 0
+      yield* schedules.tick
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 60_000)])
+    }),
+  )
+
+  it.effect("keeps the committed admission when its advisory wake fails", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "accepted before wake" },
+      })
+      duringWake = Effect.die("synthetic advisory wake failure")
+      yield* schedules.tick
+      expect(yield* schedules.get(schedule.id)).toMatchObject({
+        runCount: 1,
+        deliveredCount: 0,
+        lastOutcome: "fired",
+        nextDueAt: DateTime.makeUnsafe(60_000),
+      })
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 0)])
+      yield* schedules.tick
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 0)])
+      expect(wakes).toEqual([sessionID, sessionID])
+    }),
+  )
+  it.effect("fences preparation after the same owner expires and reacquires its lease", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup(toggleDirectory)
+      const database = yield* Database.Service
+      toggle.on = true
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "stale preparation" },
+      })
+      beforeSelection = Effect.gen(function* () {
+        const first = yield* database.db
+          .select()
+          .from(KVTable)
+          .where(eq(KVTable.key, "schedule:leader"))
+          .get()
+          .pipe(Effect.orDie)
+        beforeSelection = Effect.void
+        yield* TestClock.adjust("60 seconds")
+        toggle.on = false
+        yield* schedules.tick
+        toggle.on = true
+        const second = yield* database.db
+          .select()
+          .from(KVTable)
+          .where(eq(KVTable.key, "schedule:leader"))
+          .get()
+          .pipe(Effect.orDie)
+        const lease = Schema.decodeUnknownSync(Schema.Struct({ owner: Schema.String, generation: Schema.String }))
+        expect(lease(first?.value).owner).toBe(lease(second?.value).owner)
+        expect(lease(first?.value).generation).not.toBe(lease(second?.value).generation)
+      })
+      yield* schedules.tick
+      expect(yield* queued).toEqual([])
+      expect(yield* database.db.select().from(ScheduleOccurrenceTable).all().pipe(Effect.orDie)).toEqual([])
+      expect((yield* schedules.get(schedule.id)).runCount).toBe(0)
+    }),
+  )
+  for (const state of ["parked", "recovery_needed", "retry_wait"] as const)
+    it.effect(`does not mistake committed ${state} evidence for idle or qualifying busy`, () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        const database = yield* Database.Service
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+          action: { type: "prompt", prompt: "blocked" },
+        })
+        yield* database.db
+          .insert(SessionExecutionTable)
+          .values({
+            session_id: sessionID,
+            id: "synthetic-execution",
+            lineage: "unknown-lineage",
+            owner: "unknown-owner",
+            fence: 1,
+            desired_active: true,
+            state,
+            directory: enabledDirectory,
+          })
+          .run()
+          .pipe(Effect.orDie)
+        beforeSelection = Effect.die("Blocked evidence must be checked before selection")
+        yield* schedules.tick
+        expect(yield* queued).toEqual([])
+        expect(yield* database.db.select().from(ScheduleOccurrenceTable).all().pipe(Effect.orDie)).toEqual([])
+        expect((yield* schedules.get(schedule.id)).runCount).toBe(0)
+      }),
+    )
+  it.effect("refuses an identical queue ID without trusted occurrence ownership", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "forged" },
+      })
+      const scope = { sessionID, projectID: Project.ID.global, directory: enabledDirectory }
+      const id = Schedule.OccurrenceID.create(schedule.id, 0)
+      yield* SessionQueueStore.make(database.db).submit(scope, {
+        id,
+        delivery: "queue",
+        payload: {
+          kind: "prompt",
+          agent: Agent.defaultID,
+          model: Model.Ref.make({ id: Model.ID.make("synthetic"), providerID: Provider.ID.make("synthetic") }),
+          text: "forged",
+        },
+      })
+      yield* schedules.tick
+      expect(yield* queued).toEqual([id])
+      expect(yield* database.db.select().from(ScheduleOccurrenceTable).all().pipe(Effect.orDie)).toEqual([])
+      expect((yield* schedules.get(schedule.id)).runCount).toBe(0)
+    }),
+  )
+  it.effect("counts only an associated native user delivery once and completes the independent limit", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const sessions = yield* Session.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        limit: 1,
+        ends: { times: 7 },
+        action: { type: "prompt", prompt: "once" },
+      })
+      yield* schedules.tick
+      expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(0)
+      const id = Schedule.OccurrenceID.create(schedule.id, 0)
+      const scope = { sessionID, projectID: Project.ID.global, directory: enabledDirectory }
+      const queue = SessionQueueStore.make(database.db)
+      const fence = { owner: "synthetic-owner", intent: "synthetic-intent" }
+      expect(yield* queue.claim(scope, { ...fence, delivery: "queue", id })).toMatchObject({ id, state: "claimed" })
+      const messageID = SessionMessage.ID.make("msg_scheduled_delivery")
+      yield* sessions.prompt({ sessionID, id: messageID, text: "once", resume: false })
+      yield* deliver
+      expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(0)
+      yield* queue.deliver(scope, { ...fence, id, messageID })
+      expect(yield* schedules.get(schedule.id)).toMatchObject({
+        deliveredCount: 1,
+        status: "done",
+        remainingRuns: 6,
+        runCount: 1,
+      })
+      expect(yield* database.db.select().from(ScheduleOccurrenceTable).all().pipe(Effect.orDie)).toMatchObject([
+        { status: "delivered", message_id: messageID },
+      ])
+      yield* schedules.tick
+      expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(1)
+    }),
+  )
+  it.effect("rechecks actual coordinator activity after selection and defers before a preparation error", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const runtime = yield* SessionExecution.Service
+      const database = yield* Database.Service
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const scope = yield* Effect.scope
+      duringRun = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        sessionState: "idle",
+        deferUntilIdle: true,
+        action: { type: "prompt", prompt: "later" },
+      })
+      beforeSelection = Effect.gen(function* () {
+        yield* runtime.resume(sessionID).pipe(Effect.forkIn(scope))
+        yield* Deferred.await(entered)
+        return yield* Effect.die("Selection invalidated while Session became busy")
+      })
+      yield* schedules.tick
+      const occurrences = yield* database.db.select().from(ScheduleOccurrenceTable).all().pipe(Effect.orDie)
+      expect(occurrences).toMatchObject([{ schedule_id: schedule.id, scheduled_at: 0, status: "deferred" }])
+      expect(yield* database.db.select().from(SessionQueueEntryTable).all().pipe(Effect.orDie)).toEqual([])
+      expect((yield* schedules.get(schedule.id)).runCount).toBe(0)
+      yield* Deferred.succeed(release, undefined)
+      yield* runtime.awaitIdle(sessionID)
+      beforeSelection = Effect.void
+      yield* schedules.update(schedule.id, { action: { type: "prompt", prompt: "updated before acceptance" } })
+      yield* schedules.tick
+      expect(yield* database.db.select().from(SessionQueueEntryTable).all().pipe(Effect.orDie)).toMatchObject([
+        { id: Schedule.OccurrenceID.create(schedule.id, 0), payload: { text: "updated before acceptance" } },
+      ])
+    }),
+  )
+  it.effect("atomically reserves the native queue and original slot before waking", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "captured" },
+      })
+      duringWake = Effect.gen(function* () {
+        const queued = yield* database.db.select().from(SessionQueueEntryTable).all().pipe(Effect.orDie)
+        const occurrences = yield* database.db.select().from(ScheduleOccurrenceTable).all().pipe(Effect.orDie)
+        expect(queued).toHaveLength(1)
+        expect(queued[0]).toMatchObject({
+          id: Schedule.OccurrenceID.create(schedule.id, 0),
+          session_id: sessionID,
+          delivery: "queue",
+          state: "pending",
+          payload: {
+            kind: "prompt",
+            text: "captured",
+            agent: Agent.defaultID,
+            model: { id: "synthetic", providerID: "synthetic" },
+          },
+        })
+        expect(occurrences).toMatchObject([
+          {
+            id: Schedule.OccurrenceID.create(schedule.id, 0),
+            queue_id: Schedule.OccurrenceID.create(schedule.id, 0),
+            status: "accepted",
+            scheduled_at: 0,
+          },
+        ])
+        expect((yield* schedules.get(schedule.id).pipe(Effect.orDie)).runCount).toBe(1)
+      })
+      yield* schedules.tick
+      expect(wakes).toEqual([sessionID])
+      expect(yield* pending).toEqual([])
+      expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(0)
+      yield* schedules.tick
+      expect(yield* database.db.select().from(SessionQueueEntryTable).all().pipe(Effect.orDie)).toHaveLength(1)
+    }),
+  )
+  it.effect("normalizes hidden deferral and resets the anchor only for a timing-grid edit", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "every", every: "15 minutes" },
+        ends: { times: 3 },
+        sessionState: "idle",
+        deferUntilIdle: true,
+        action: { type: "prompt", prompt: "preserved" },
+      })
+      yield* database.db
+        .insert(ScheduleOccurrenceTable)
+        .values({
+          id: Schedule.OccurrenceID.create(schedule.id, 0),
+          schedule_id: schedule.id,
+          session_id: sessionID,
+          scheduled_at: 0,
+          revision: 1,
+          status: "deferred",
+          directory: AbsolutePath.make(enabledDirectory),
+          project_id: Project.ID.global,
+          time_created: 0,
+          time_updated: 0,
+        })
+        .run()
+        .pipe(Effect.orDie)
+      yield* TestClock.adjust("1 minute")
+      expect(yield* schedules.update(schedule.id, { sessionState: "busy", deferUntilIdle: true })).toMatchObject({
+        deferUntilIdle: false,
+        anchor: schedule.anchor,
+        remainingRuns: 3,
+        action: schedule.action,
+      })
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items[0]?.status).toBe("deferred")
+      const changed = yield* schedules.update(schedule.id, { when: { type: "every", every: "20 minutes" } })
+      expect(iso(changed.anchor)).toBe("1970-01-01T00:01:00.000Z")
+      expect(iso(changed.nextDueAt)).toBe("1970-01-01T00:21:00.000Z")
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items[0]?.status).toBe("discarded")
+    }),
+  )
+
+  it.effect(
+    "keeps delivery limits separate from native counters and refuses reductions below accepted uncertainty",
+    () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        const database = yield* Database.Service
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "every", every: "1 minute" },
+          ends: { times: 7 },
+          limit: 2,
+          action: { type: "prompt", prompt: "limits" },
+        })
+        for (const [index, status] of (["accepted", "uncertain", "skipped", "deferred"] as const).entries()) {
+          yield* database.db
+            .insert(ScheduleOccurrenceTable)
+            .values({
+              id: Schedule.OccurrenceID.create(schedule.id, index),
+              schedule_id: schedule.id,
+              session_id: sessionID,
+              scheduled_at: index,
+              revision: 1,
+              status,
+              directory: AbsolutePath.make(enabledDirectory),
+              project_id: Project.ID.global,
+              time_created: 0,
+              time_updated: 0,
+            })
+            .run()
+            .pipe(Effect.orDie)
+        }
+        expect(yield* schedules.update(schedule.id, { limit: 1 }).pipe(Effect.result)).toMatchObject({
+          _tag: "Failure",
+        })
+        expect(yield* schedules.update(schedule.id, { limit: 2 })).toMatchObject({
+          limit: 2,
+          deliveredCount: 0,
+          remainingRuns: 7,
+          runCount: 0,
+        })
+        expect(yield* schedules.update(schedule.id, { limit: null })).toMatchObject({
+          limit: undefined,
+          deliveredCount: 0,
+          remainingRuns: 7,
+          runCount: 0,
+        })
+      }),
+  )
+
+  it.effect("validates all typed units, calendar weekdays, leap last-day, unsafe arithmetic and strict cron", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      for (const [unit, millis] of [
+        ["minutes", 60_000],
+        ["hours", 3_600_000],
+        ["days", 86_400_000],
+        ["weeks", 604_800_000],
+      ] as const) {
+        const result = yield* schedules.preview({
+          when: { type: "interval", unit, amount: 2, immediate: false, tz: "UTC" },
+          count: 2,
+        })
+        expect(result.map(DateTime.toEpochMillis)).toEqual([millis * 2, millis * 4])
+      }
+      yield* setTime("2024-02-27T12:00:00Z")
+      expect(
+        (yield* schedules.preview({
+          when: { type: "calendar", rule: { type: "lastday" }, hour: 9, minute: 0, tz: "UTC" },
+          count: 1,
+        })).map(DateTime.formatIso),
+      ).toEqual(["2024-02-29T09:00:00.000Z"])
+      expect(
+        (yield* schedules.preview({
+          when: { type: "calendar", rule: { type: "weekdays", days: [1, 5] }, hour: 9, minute: 0, tz: "UTC" },
+          count: 2,
+        })).map(DateTime.formatIso),
+      ).toEqual(["2024-03-01T09:00:00.000Z", "2024-03-04T09:00:00.000Z"])
+      expect(
+        (yield* schedules.preview({
+          when: { type: "calendar", rule: { type: "daily" }, hour: 9, minute: 0, tz: "UTC" },
+          count: 1,
+        })).map(DateTime.formatIso),
+      ).toEqual(["2024-02-28T09:00:00.000Z"])
+      for (const when of [
+        { type: "interval", unit: "weeks", amount: Number.MAX_SAFE_INTEGER, immediate: false, tz: "UTC" },
+        { type: "interval", unit: "minutes", amount: 0, immediate: false, tz: "UTC" },
+        { type: "cron", cron: "0 0 0 * * *", tz: "UTC" },
+        { type: "cron", cron: "0 0 31 2 *", tz: "UTC" },
+        { type: "calendar", rule: { type: "daily" }, hour: 9, minute: 0, tz: "Not/AZone" },
+      ] as const) {
+        expect(
+          yield* schedules
+            .create({ sessionID, when, action: { type: "prompt", prompt: "refused" } })
+            .pipe(Effect.result),
+        ).toMatchObject({ _tag: "Failure" })
+      }
+      expect(yield* schedules.list()).toEqual([])
+    }),
+  )
+
+  it.effect(
+    "rechecks target after conditional authorization and denies explicit foreign placement and managed checks",
+    () =>
+      Effect.gen(function* () {
+        const schedules = yield* setup()
+        const database = yield* Database.Service
+        const input: Schedule.CreateInput = {
+          sessionID,
+          when: { type: "every", every: "1 minute" },
+          action: { type: "prompt", prompt: "never" },
+          until: { type: "shell", run: "true" },
+        }
+        expect(
+          yield* schedules
+            .create(input)
+            .pipe(
+              Effect.provideService(Location.Service, location({ directory: AbsolutePath.make("/foreign") })),
+              Effect.result,
+            ),
+        ).toMatchObject({ _tag: "Failure" })
+        expect(
+          yield* schedules
+            .create(input)
+            .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", "[]")), Effect.result),
+        ).toMatchObject({ _tag: "Failure" })
+        expect(shellState.runs).toEqual([])
+        activationGate = database.db
+          .update(SessionTable)
+          .set({ time_archived: 1 })
+          .where(eq(SessionTable.id, sessionID))
+          .run()
+          .pipe(Effect.orDie, Effect.asVoid)
+        expect(yield* schedules.create(input).pipe(Effect.result)).toMatchObject({ _tag: "Failure" })
+        expect(yield* schedules.list()).toEqual([])
+        expect(yield* database.db.select().from(ScheduleOccurrenceTable).all().pipe(Effect.orDie)).toEqual([])
+      }),
+  )
+
+  it.effect("refuses native child evidence and retired targets without any schedule row", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const input: Schedule.CreateInput = {
+        sessionID,
+        when: { type: "every", every: "1 minute" },
+        action: { type: "prompt", prompt: "refused" },
+      }
+      yield* database.db
+        .insert(SessionTable)
+        .values({
+          id: Session.ID.make("ses_parent"),
+          project_id: Project.ID.global,
+          directory: enabledDirectory,
+          slug: "parent",
+          version: "fixture",
+        })
+        .run()
+        .pipe(Effect.orDie)
+      yield* database.db
+        .run(
+          sql`INSERT INTO session_child(prompt_id, child_id, parent_id, parent_message_id, parent_call_id, directory, agent, model, description, source, input, mode, notification_id) VALUES ('msg_child', ${sessionID}, 'ses_parent', 'msg_parent', 'call_parent', '/enabled', 'fixture', '{"providerID":"fixture","modelID":"fixture"}', 'fixture', 'tool', '{}', 'foreground', 'msg_notice')`,
+        )
+        .pipe(Effect.orDie)
+      expect(yield* schedules.create(input).pipe(Effect.result)).toMatchObject({ _tag: "Failure" })
+      yield* database.db.run(sql`DELETE FROM session_child`).pipe(Effect.orDie)
+      yield* database.db
+        .run(sql`INSERT INTO session_retirement(root_id, time_created) VALUES (${sessionID}, 0)`)
+        .pipe(Effect.orDie)
+      yield* database.db
+        .run(sql`INSERT INTO session_retirement_member(root_id, session_id) VALUES (${sessionID}, ${sessionID})`)
+        .pipe(Effect.orDie)
+      expect(yield* schedules.create(input).pipe(Effect.result)).toMatchObject({ _tag: "Failure" })
+      expect(yield* schedules.list()).toEqual([])
+    }),
+  )
+
+  it.effect("keeps same-grid deferrals, discards only on lifecycle transitions, and retains deleted audit", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 15, unit: "minutes", immediate: false, tz: "UTC" },
+        action: { type: "prompt", prompt: "original" },
+        sessionState: "idle",
+        deferUntilIdle: true,
+        limit: 2,
+      })
+      const insert = (slot: number, status: "deferred" | "accepted") =>
+        database.db
+          .insert(ScheduleOccurrenceTable)
+          .values({
+            id: Schedule.OccurrenceID.create(schedule.id, slot),
+            schedule_id: schedule.id,
+            session_id: sessionID,
+            scheduled_at: slot,
+            revision: 1,
+            status,
+            directory: AbsolutePath.make(enabledDirectory),
+            project_id: Project.ID.global,
+            time_created: 0,
+            time_updated: 0,
+          })
+          .run()
+          .pipe(Effect.orDie)
+      yield* insert(1, "deferred")
+      yield* insert(2, "accepted")
+      const changed = yield* schedules.update(schedule.id, {
+        when: { tz: "UTC", immediate: true, unit: "minutes", amount: 15, type: "interval" },
+        action: { type: "prompt", prompt: "updated" },
+      })
+      expect(changed.anchor).toEqual(schedule.anchor)
+      expect(changed).toMatchObject({ deliveredCount: 0, limit: 2, runCount: 0 })
+      yield* schedules.update(schedule.id, { when: { type: "every", every: "15 minutes", tz: "UTC" } })
+      expect(
+        (yield* schedules.history({ scheduleID: schedule.id, sessionID })).items.map((item) => item.status),
+      ).toEqual(["accepted", "deferred"])
+      yield* schedules.pause(schedule.id)
+      expect(
+        (yield* schedules.history({ scheduleID: schedule.id, sessionID })).items.map((item) => item.status),
+      ).toEqual(["accepted", "discarded"])
+      yield* insert(3, "deferred")
+      yield* schedules.pause(schedule.id)
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items[0]?.status).toBe("deferred")
+      yield* TestClock.adjust("32 minutes")
+      const resumed = yield* schedules.resume(schedule.id)
+      expect(iso(resumed.nextDueAt)).toBe("1970-01-01T00:45:00.000Z")
+      expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items[0]?.status).toBe("discarded")
+      yield* insert(4, "deferred")
+      yield* schedules.remove(schedule.id)
+      expect(yield* schedules.history({ scheduleID: schedule.id, sessionID }).pipe(Effect.result)).toMatchObject({
+        _tag: "Failure",
+      })
+      const history = yield* schedules
+        .history({ scheduleID: schedule.id, sessionID })
+        .pipe(Effect.provideService(Location.Service, location({ directory: AbsolutePath.make(enabledDirectory) })))
+      expect(history.items.map((item) => item.status)).toEqual(["discarded", "discarded", "accepted", "discarded"])
+      expect(
+        (yield* schedules
+          .history({ scheduleID: schedule.id, sessionID, before: DateTime.makeUnsafe(0) })
+          .pipe(Effect.provideService(Location.Service, location({ directory: AbsolutePath.make(enabledDirectory) }))))
+          .items,
+      ).toEqual([])
+      expect(
+        yield* schedules
+          .history({ scheduleID: schedule.id, sessionID, before: DateTime.makeUnsafe(0) })
+          .pipe(
+            Effect.provideService(Location.Service, location({ directory: AbsolutePath.make("/foreign") })),
+            Effect.result,
+          ),
+      ).toMatchObject({ _tag: "Failure" })
+      expect(
+        yield* schedules
+          .history({ scheduleID: schedule.id, sessionID: Session.ID.make("ses_other") })
+          .pipe(Effect.result),
+      ).toMatchObject({ _tag: "Failure" })
+      expect(yield* schedules.list()).toEqual([])
+    }),
+  )
+
+  it.effect("authorizes empty history pages from the owning Session rather than returned items", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "every", every: "15 minutes" },
+        action: { type: "prompt", prompt: "private" },
+      })
+      const input = { scheduleID: schedule.id, sessionID, before: DateTime.makeUnsafe(0) }
+      expect((yield* schedules.history(input)).items).toEqual([])
+      expect(
+        yield* schedules
+          .history(input)
+          .pipe(
+            Effect.provideService(Location.Service, location({ directory: AbsolutePath.make("/foreign") })),
+            Effect.result,
+          ),
+      ).toMatchObject({ _tag: "Failure", failure: { _tag: "Schedule.NotFoundError" } })
+    }),
+  )
+
+  it.effect("shares preview and dispatch timing for interval and calendar rules", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      yield* setTime("2026-01-30T12:00:00Z")
+      for (const [when, expected] of [
+        [
+          { type: "calendar", rule: { type: "monthday", day: 31 }, hour: 9, minute: 0, tz: "UTC" },
+          ["2026-01-31T09:00:00.000Z", "2026-03-31T09:00:00.000Z"],
+        ],
+        [
+          { type: "calendar", rule: { type: "lastday" }, hour: 9, minute: 0, tz: "UTC" },
+          ["2026-01-31T09:00:00.000Z", "2026-02-28T09:00:00.000Z"],
+        ],
+        [
+          { type: "interval", amount: 15, unit: "minutes", immediate: true, tz: "UTC" },
+          ["2026-01-30T12:00:00.000Z", "2026-01-30T12:15:00.000Z"],
+        ],
+      ] as const) {
+        const preview = yield* schedules.preview({ when, count: 2 })
+        expect(preview.map(DateTime.formatIso)).toEqual([...expected])
+        const schedule = yield* schedules.create({ sessionID, when, action: { type: "prompt", prompt: "timing" } })
+        expect(schedule.nextDueAt).toEqual(preview[0])
+      }
+    }),
+  )
+
+  it.effect("refuses archived and child targets before creating a row", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      for (const values of [{ time_archived: 1 }, { time_archived: null, parent_id: Session.ID.make("ses_parent") }]) {
+        yield* database.db
+          .update(SessionTable)
+          .set(values)
+          .where(eq(SessionTable.id, sessionID))
+          .run()
+          .pipe(Effect.orDie)
+        const result = yield* schedules
+          .create({ sessionID, when: { type: "every", every: "1 minute" }, action: { type: "prompt", prompt: "no" } })
+          .pipe(Effect.result)
+        expect(result._tag).toBe("Failure")
+        expect(yield* schedules.list()).toEqual([])
+      }
+    }),
+  )
+
+  it.effect("decodes typed interval and calendar timing without rewriting native formats", () =>
+    Effect.sync(() => {
+      const decode = Schema.decodeUnknownOption(Schedule.When)
+      expect(decode({ type: "interval", amount: 15, unit: "minutes", immediate: true, tz: "UTC" })._tag).toBe("Some")
+      expect(decode({ type: "calendar", rule: { type: "lastday" }, hour: 9, minute: 30, tz: "UTC" })._tag).toBe("Some")
+      expect(decode({ type: "interval", amount: 0, unit: "minutes", immediate: false, tz: "UTC" })._tag).toBe("None")
+      expect(
+        decode({ type: "interval", amount: Number.MAX_SAFE_INTEGER + 1, unit: "minutes", immediate: false, tz: "UTC" })
+          ._tag,
+      ).toBe("None")
+      expect(decode({ type: "every", every: "30 seconds" })._tag).toBe("Some")
+    }),
+  )
+
   it.effect("fires an in schedule once", () =>
     Effect.gen(function* () {
       const schedules = yield* setup()
@@ -372,12 +2243,16 @@ describe("Schedule", () => {
 
       yield* TestClock.adjust("1 minute")
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 1)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 300_000)])
       expect(wakes).toEqual([sessionID])
       const { db } = yield* Database.Service
-      expect(yield* SessionInbox.find(db, messageID(schedule, 1))).toMatchObject({
-        type: "user",
-        delivery: "steer",
+      expect(
+        yield* SessionQueueStore.make(db).read(
+          { sessionID, projectID: Project.ID.global, directory: enabledDirectory },
+          Schedule.OccurrenceID.create(schedule.id, 300_000),
+        ),
+      ).toMatchObject({
+        delivery: "queue",
         payload: { text: "check the build" },
       })
       expect(yield* schedules.get(schedule.id)).toMatchObject({
@@ -389,7 +2264,7 @@ describe("Schedule", () => {
 
       yield* TestClock.adjust("10 minutes")
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 1)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 300_000)])
     }),
   )
 
@@ -415,7 +2290,7 @@ describe("Schedule", () => {
 
       yield* setTime("2026-11-02T08:30:00Z")
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 1)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, Date.parse("2026-11-02T08:30:00Z"))])
       expect((yield* schedules.get(schedule.id)).status).toBe("done")
     }),
   )
@@ -488,11 +2363,16 @@ describe("Schedule", () => {
       yield* setTime("2026-10-26T13:05:00Z")
       yield* schedules.tick
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 1)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, Date.parse("2026-10-26T12:10:00Z"))])
       const { db } = yield* Database.Service
-      expect(yield* SessionInbox.find(db, messageID(schedule, 1))).toMatchObject({
-        payload: { metadata: { schedule: { id: schedule.id, run: 1, late: true } } },
-      })
+      expect(
+        yield* db
+          .select()
+          .from(ScheduleOccurrenceTable)
+          .where(eq(ScheduleOccurrenceTable.schedule_id, schedule.id))
+          .all()
+          .pipe(Effect.orDie),
+      ).toMatchObject([{ scheduled_at: Date.parse("2026-10-26T12:10:00Z"), status: "accepted" }])
       expect(yield* schedules.get(schedule.id)).toMatchObject({ runCount: 1, lastOutcome: "late" })
       expect(iso((yield* schedules.get(schedule.id)).nextDueAt)).toBe("2026-10-26T13:10:00.000Z")
     }),
@@ -510,7 +2390,7 @@ describe("Schedule", () => {
       yield* schedules.tick
       yield* TestClock.adjust("1 minute")
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 1)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 60_000)])
       expect(yield* schedules.get(schedule.id)).toMatchObject({ runCount: 1, lastOutcome: "skipped" })
       // The skip wakes the Session again in case the wake after admission was lost.
       expect(wakes).toEqual([sessionID, sessionID])
@@ -518,27 +2398,60 @@ describe("Schedule", () => {
       yield* deliver
       yield* TestClock.adjust("1 minute")
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 2)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 180_000)])
     }),
   )
 
-  it.effect("does not duplicate a prompt admitted before a crash", () =>
+  for (const materialized of [false, true])
+    it.effect(
+      `does not duplicate a prompt admitted before a crash (${materialized ? "materialized" : "pending"})`,
+      () =>
+        Effect.gen(function* () {
+          const schedules = yield* setup()
+          const sessions = yield* Session.Service
+          const database = yield* Database.Service
+          const bus = yield* Bus.Service
+          const schedule = yield* schedules.create({
+            sessionID,
+            when: { type: "in", in: "1 minute" },
+            action: { type: "prompt", prompt: "once" },
+          })
+          yield* TestClock.adjust("1 minute")
+          // Native pre-F035 admission committed, but its schedule cursor did not.
+          yield* sessions.prompt({ sessionID, id: messageID(schedule, 1), text: "once", resume: false })
+          if (materialized) yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
+          yield* schedules.tick
+          expect(yield* queued).toEqual([])
+          expect(yield* pending).toEqual(materialized ? [] : [messageID(schedule, 1)])
+          expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "paused", runCount: 0, deliveredCount: 0 })
+          expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items).toMatchObject([
+            { status: "uncertain", messageID: messageID(schedule, 1), queueID: undefined },
+          ])
+          yield* schedules.tick
+          expect(yield* queued).toEqual([])
+        }),
+    )
+
+  it.effect("does not recreate an accepted queue receipt that becomes missing", () =>
     Effect.gen(function* () {
       const schedules = yield* setup()
-      const sessions = yield* Session.Service
+      const database = yield* Database.Service
       const schedule = yield* schedules.create({
         sessionID,
         when: { type: "in", in: "1 minute" },
         action: { type: "prompt", prompt: "once" },
       })
       yield* TestClock.adjust("1 minute")
-      // The previous process admitted run 1 and died before advancing the row.
-      yield* sessions.prompt({ sessionID, id: messageID(schedule, 1), text: "once", resume: false })
-
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 1)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 60_000)])
+      yield* database.db.delete(SessionQueueEntryTable).run().pipe(Effect.orDie)
+      yield* schedules.tick
+      expect(yield* queued).toEqual([])
       expect(wakes).toEqual([sessionID])
-      expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "done", runCount: 1 })
+      expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "done", runCount: 1, deliveredCount: 0 })
+      expect(yield* database.db.select().from(ScheduleOccurrenceTable).all().pipe(Effect.orDie)).toMatchObject([
+        { status: "uncertain" },
+      ])
     }),
   )
 
@@ -631,7 +2544,7 @@ describe("Schedule", () => {
       toggle.on = true
       yield* TestClock.adjust("2 minutes")
       yield* schedules.tick
-      expect(yield* pending).toEqual([SessionMessage.ID.make(`msg_${id}_1`)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(id, 60_000)])
       expect(yield* schedules.get(id)).toMatchObject({
         status: "active",
         runCount: 1,
@@ -679,13 +2592,15 @@ describe("Schedule", () => {
       yield* schedules.resume(schedule.id)
       yield* TestClock.adjust("1 minute")
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 2)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 120_000)])
     }),
   )
 
   it.effect("run sleeps until the next schedule is due", () =>
     Effect.gen(function* () {
       const schedules = yield* setup()
+      const fired = yield* Deferred.make<void>()
+      duringWake = Deferred.succeed(fired, undefined).pipe(Effect.asVoid)
       const fiber = yield* Effect.forkChild(schedules.run)
       const schedule = yield* schedules.create({
         sessionID,
@@ -695,8 +2610,8 @@ describe("Schedule", () => {
       yield* TestClock.adjust("9 seconds")
       expect(yield* pending).toEqual([])
       yield* TestClock.adjust("1 second")
-      yield* Effect.yieldNow
-      expect(yield* pending).toEqual([messageID(schedule, 1)])
+      yield* Deferred.await(fired)
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 10_000)])
       yield* Fiber.interrupt(fiber)
     }),
   )
@@ -715,7 +2630,7 @@ describe("Schedule", () => {
       yield* deliver
       yield* TestClock.adjust(600_001)
       yield* schedules.tick
-      expect(yield* pending).toEqual([messageID(schedule, 2)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 1_200_000)])
       expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "done", runCount: 2, lastOutcome: "fired" })
     }),
   )
@@ -766,7 +2681,7 @@ describe("Schedule", () => {
       yield* setTime("2026-03-08T06:55:00Z")
       const schedules = yield* setup()
       expect(iso((yield* cron(schedules, "*/10 * * * *")).nextDueAt)).toBe("2026-03-08T07:00:00.000Z")
-      expect(iso((yield* cron(schedules, "30 2 * * *")).nextDueAt)).toBe("2026-03-08T07:30:00.000Z")
+      expect(iso((yield* cron(schedules, "30 2 * * *")).nextDueAt)).toBe("2026-03-09T06:30:00.000Z")
     }),
   )
 
@@ -796,8 +2711,10 @@ describe("Schedule", () => {
       yield* schedules.tick
       // The process died before the Session claimed the prompt, so that wake was lost.
       wakes.length = 0
+      const rewoken = yield* Deferred.make<void>()
+      duringWake = Deferred.succeed(rewoken, undefined).pipe(Effect.asVoid)
       const fiber = yield* Effect.forkChild(schedules.run)
-      yield* Effect.yieldNow
+      yield* Deferred.await(rewoken)
       expect(wakes).toEqual([sessionID])
       yield* Fiber.interrupt(fiber)
     }),
@@ -840,15 +2757,18 @@ describe("Schedule", () => {
       yield* TestClock.adjust("10 seconds")
       // Without moving the clock again, the loop must tick a second time on its own.
       const ids = yield* Effect.yieldNow.pipe(
-        Effect.andThen(pending),
+        Effect.andThen(queued),
         Effect.repeat({ until: (ids) => ids.length >= 2, times: 1000 }),
       )
-      expect(ids).toEqual([messageID(first, 1), messageID(second, 1)])
+      expect(ids).toEqual([
+        Schedule.OccurrenceID.create(first.id, 10_000),
+        Schedule.OccurrenceID.create(second.id, 10_500),
+      ])
       yield* Fiber.interrupt(fiber)
     }),
   )
 
-  it.effect("backs off for five minutes when a prompt fails, then fires once", () =>
+  it.effect("backs off for five minutes when selection fails, then admits once", () =>
     Effect.gen(function* () {
       const schedules = yield* setup()
       const schedule = yield* schedules.create({
@@ -857,9 +2777,10 @@ describe("Schedule", () => {
         action: { type: "prompt", prompt: "flaky" },
       })
       yield* TestClock.adjust("1 minute")
-      duringWake = Effect.die("wake failed")
+      beforeSelection = Effect.die("selection failed")
       yield* schedules.tick
       expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "active", runCount: 0, lastOutcome: "failed" })
+      beforeSelection = Effect.void
 
       // Not retried on every tick.
       wakes.length = 0
@@ -870,7 +2791,7 @@ describe("Schedule", () => {
       yield* TestClock.adjust("1 minute")
       yield* schedules.tick
       expect(wakes).toEqual([sessionID])
-      expect(yield* pending).toEqual([messageID(schedule, 1)])
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 60_000)])
       expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "done", runCount: 1, lastOutcome: "late" })
     }),
   )
@@ -946,12 +2867,10 @@ describe("Schedule", () => {
         shellState.stdout = "20 pass\n"
         yield* TestClock.adjust("30 seconds")
         yield* schedules.tick
-        expect(yield* pending).toEqual([messageID(schedule, 1)])
-        const { db } = yield* Database.Service
-        expect(yield* SessionInbox.find(db, messageID(schedule, 1))).toMatchObject({
+        expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 60_000)])
+        expect(yield* queueItem(Schedule.OccurrenceID.create(schedule.id, 60_000))).toMatchObject({
           payload: {
             text: "CI passed.\n\n20 pass",
-            metadata: { schedule: { id: schedule.id, run: 1, check: { message: "20 pass" } } },
           },
         })
         expect(yield* schedules.get(schedule.id)).toMatchObject({
@@ -982,12 +2901,10 @@ describe("Schedule", () => {
 
         yield* TestClock.adjust("30 seconds")
         yield* schedules.tick
-        expect(yield* pending).toEqual([messageID(schedule, 1)])
-        const { db } = yield* Database.Service
-        expect(yield* SessionInbox.find(db, messageID(schedule, 1))).toMatchObject({
+        expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 60_000)])
+        expect(yield* queueItem(Schedule.OccurrenceID.create(schedule.id, 60_000))).toMatchObject({
           payload: {
             text: expect.stringContaining("[Schedule timed out without matching: curl -sf http://localhost:3000]"),
-            metadata: { schedule: { id: schedule.id, run: 1, check: { expired: true } } },
           },
         })
         expect(yield* schedules.get(schedule.id)).toMatchObject({
@@ -1026,7 +2943,7 @@ describe("Schedule", () => {
         shellState.stdout = "sha-2\n"
         yield* TestClock.adjust("15 seconds")
         yield* schedules.tick
-        expect(yield* pending).toEqual([messageID(schedule, 1)])
+        expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 30_000)])
         expect(yield* schedules.get(schedule.id)).toMatchObject({
           status: "active",
           runCount: 1,
@@ -1045,7 +2962,7 @@ describe("Schedule", () => {
         shellState.stdout = "sha-3\n"
         yield* TestClock.adjust("15 seconds")
         yield* schedules.tick
-        expect(yield* pending).toEqual([messageID(schedule, 2)])
+        expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 60_000)])
         expect(yield* schedules.get(schedule.id)).toMatchObject({
           status: "done",
           runCount: 2,
@@ -1083,7 +3000,10 @@ describe("Schedule", () => {
         shellState.stdout = "MERGED\n"
         yield* TestClock.adjust("20 seconds")
         yield* schedules.tick
-        expect(yield* pending).toEqual([messageID(exact, 1), messageID(regex, 1)])
+        expect(yield* queued).toEqual([
+          Schedule.OccurrenceID.create(exact.id, 40_000),
+          Schedule.OccurrenceID.create(regex.id, 40_000),
+        ])
       }),
     )
 
@@ -1156,9 +3076,8 @@ describe("Schedule", () => {
           lastOutcome: "failed",
           runCount: 1,
         })
-        expect(yield* pending).toEqual([messageID(schedule, 1)])
-        const { db } = yield* Database.Service
-        expect(yield* SessionInbox.find(db, messageID(schedule, 1))).toMatchObject({
+        expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 120_000)])
+        expect(yield* queueItem(Schedule.OccurrenceID.create(schedule.id, 120_000))).toMatchObject({
           payload: { text: expect.stringContaining("[Schedule paused after 3 failed checks:") },
         })
       }),
@@ -1245,51 +3164,51 @@ describe("Schedule", () => {
       }
     `
 
-    it.effect("seeds initial state at t=0 so replies before the first tick are caught, and counts ends.times by wakes", () =>
-      Effect.gen(function* () {
-        const schedules = yield* setup()
-        slack.replies = 3
-        const schedule = yield* schedules.create({
-          sessionID,
-          name: "thread",
-          when: { type: "every", every: "2 minutes" },
-          if: { type: "code", code: watchThread },
-          ends: { times: 1 },
-          action: { type: "prompt", prompt: "New thread activity." },
-        })
-        // Seeded at creation (t=0): 1 read, baseline state = { replies: 3, runs: 0 }.
-        expect(slack.reads).toBe(1)
+    it.effect(
+      "seeds initial state at t=0 so replies before the first tick are caught, and counts ends.times by wakes",
+      () =>
+        Effect.gen(function* () {
+          const schedules = yield* setup()
+          slack.replies = 3
+          const schedule = yield* schedules.create({
+            sessionID,
+            name: "thread",
+            when: { type: "every", every: "2 minutes" },
+            if: { type: "code", code: watchThread },
+            ends: { times: 1 },
+            action: { type: "prompt", prompt: "New thread activity." },
+          })
+          // Seeded at creation (t=0): 1 read, baseline state = { replies: 3, runs: 0 }.
+          expect(slack.reads).toBe(1)
 
-        // Quiet tick at +2m (still 3 replies): remainingRuns stays 1!
-        yield* TestClock.adjust("2 minutes")
-        yield* schedules.tick
-        expect(yield* pending).toEqual([])
-        expect(yield* schedules.get(schedule.id)).toMatchObject({
-          status: "active",
-          runCount: 0,
-          remainingRuns: 1,
-          lastOutcome: "checked",
-        })
+          // Quiet tick at +2m (still 3 replies): remainingRuns stays 1!
+          yield* TestClock.adjust("2 minutes")
+          yield* schedules.tick
+          expect(yield* pending).toEqual([])
+          expect(yield* schedules.get(schedule.id)).toMatchObject({
+            status: "active",
+            runCount: 0,
+            remainingRuns: 1,
+            lastOutcome: "checked",
+          })
 
-        // Reply arrives -> wakes once and stops because ends.times = 1.
-        slack.replies = 4
-        yield* TestClock.adjust("2 minutes")
-        yield* schedules.tick
-        expect(yield* pending).toEqual([messageID(schedule, 1)])
-        const { db } = yield* Database.Service
-        expect(yield* SessionInbox.find(db, messageID(schedule, 1))).toMatchObject({
-          payload: {
-            text: "New thread activity.\n\n4 replies",
-            metadata: { schedule: { id: schedule.id, run: 1, check: { message: "4 replies" } } },
-          },
-        })
-        expect(yield* schedules.get(schedule.id)).toMatchObject({
-          status: "done",
-          runCount: 1,
-          remainingRuns: 0,
-          lastOutcome: "fired",
-        })
-      }),
+          // Reply arrives -> wakes once and stops because ends.times = 1.
+          slack.replies = 4
+          yield* TestClock.adjust("2 minutes")
+          yield* schedules.tick
+          expect(yield* queued).toEqual([Schedule.OccurrenceID.create(schedule.id, 240_000)])
+          expect(yield* queueItem(Schedule.OccurrenceID.create(schedule.id, 240_000))).toMatchObject({
+            payload: {
+              text: "New thread activity.\n\n4 replies",
+            },
+          })
+          expect(yield* schedules.get(schedule.id)).toMatchObject({
+            status: "done",
+            runCount: 1,
+            remainingRuns: 0,
+            lastOutcome: "fired",
+          })
+        }),
     )
 
     it.effect("supports boolean and state-free returns for until checks, including immediate t=0 match", () =>
@@ -1325,7 +3244,7 @@ describe("Schedule", () => {
         slack.replies = 2
         yield* TestClock.adjust("30 seconds")
         yield* schedules.tick
-        expect(yield* pending).toEqual([messageID(waiting, 1)])
+        expect(yield* queued).toEqual([Schedule.OccurrenceID.create(waiting.id, 30_000)])
         expect(yield* schedules.get(waiting.id)).toMatchObject({ status: "done", lastOutcome: "fired" })
       }),
     )
@@ -1436,45 +3355,46 @@ describe("Schedule", () => {
       }),
     )
 
-    it.effect("fails schedule_create when a t=0 code run throws, and pauses on strike 1 when a later tick returns an invalid shape", () =>
-      Effect.gen(function* () {
-        const schedules = yield* setup()
-        const thrown = yield* Effect.flip(
-          schedules.create({
+    it.effect(
+      "fails schedule_create when a t=0 code run throws, and pauses on strike 1 when a later tick returns an invalid shape",
+      () =>
+        Effect.gen(function* () {
+          const schedules = yield* setup()
+          const thrown = yield* Effect.flip(
+            schedules.create({
+              sessionID,
+              when: { type: "cron", cron: "0 9 * * *" },
+              if: {
+                type: "code",
+                code: `const t = await tools.slack.read_thread({}); return t.nonexistent.length > 0`,
+              },
+              action: { type: "prompt", prompt: "Morning check." },
+            }),
+          )
+          expect(thrown).toMatchObject({ _tag: "Schedule.InvalidError" })
+
+          // First run (state === null) returns valid { wake: false, state: { ok: true } };
+          // first scheduled tick (state !== null) returns an invalid string, pausing immediately on strike 1.
+          const schedule = yield* schedules.create({
             sessionID,
-            when: { type: "cron", cron: "0 9 * * *" },
+            when: { type: "every", every: "1 minute" },
             if: {
               type: "code",
-              code: `const t = await tools.slack.read_thread({}); return t.nonexistent.length > 0`,
+              code: `if (state === null) return { wake: false, state: { ok: true } }; return "not-a-check-result"`,
             },
-            action: { type: "prompt", prompt: "Morning check." },
-          }),
-        )
-        expect(thrown).toMatchObject({ _tag: "Schedule.InvalidError" })
-
-        // First run (state === null) returns valid { wake: false, state: { ok: true } };
-        // first scheduled tick (state !== null) returns an invalid string, pausing immediately on strike 1.
-        const schedule = yield* schedules.create({
-          sessionID,
-          when: { type: "every", every: "1 minute" },
-          if: {
-            type: "code",
-            code: `if (state === null) return { wake: false, state: { ok: true } }; return "not-a-check-result"`,
-          },
-          action: { type: "prompt", prompt: "Watch." },
-        })
-        yield* TestClock.adjust("1 minute")
-        yield* schedules.tick
-        expect(yield* schedules.get(schedule.id)).toMatchObject({
-          status: "paused",
-          lastOutcome: "failed",
-          runCount: 1,
-        })
-        const { db } = yield* Database.Service
-        expect(yield* SessionInbox.find(db, messageID(schedule, 1))).toMatchObject({
-          payload: { text: expect.stringContaining("[Schedule paused after invalid check:") },
-        })
-      }),
+            action: { type: "prompt", prompt: "Watch." },
+          })
+          yield* TestClock.adjust("1 minute")
+          yield* schedules.tick
+          expect(yield* schedules.get(schedule.id)).toMatchObject({
+            status: "paused",
+            lastOutcome: "failed",
+            runCount: 1,
+          })
+          expect(yield* queueItem(Schedule.OccurrenceID.create(schedule.id, 60_000))).toMatchObject({
+            payload: { text: expect.stringContaining("[Schedule paused after invalid check:") },
+          })
+        }),
     )
 
     it.effect("picks up a schedule created by another process sharing the DB while idle", () =>
@@ -1482,7 +3402,8 @@ describe("Schedule", () => {
         const primary = yield* setup()
         const { db } = yield* Database.Service
         const runner = yield* Effect.forkChild(primary.run)
-        yield* Effect.repeat(Effect.yieldNow, { times: 5 })
+        // Let real SQLite work settle before advancing the idle loop's virtual timer.
+        yield* TestClock.withLive(Effect.sleep("1 millis"))
 
         // Insert directly into SQLite (bypassing primary.create so primary's in-memory doorbell is never opened)
         // to simulate a short-lived `opencode serve` / `--standalone` writing a schedule and exiting.
@@ -1512,7 +3433,10 @@ describe("Schedule", () => {
 
         // Bounded MAX_SLEEP (30s) wakes the idle loop, claims leadership, and fires the row.
         yield* TestClock.adjust("30 seconds")
-        yield* Effect.repeat(Effect.yieldNow, { times: 5 })
+        yield* primary.get(externalID).pipe(
+          Effect.tap(() => Effect.yieldNow),
+          Effect.repeat({ until: (value) => value.runCount === 1 }),
+        )
         yield* Fiber.interrupt(runner)
 
         expect(yield* primary.get(externalID)).toMatchObject({

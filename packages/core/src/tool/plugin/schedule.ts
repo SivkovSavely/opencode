@@ -84,8 +84,7 @@ export const Plugin = {
             schedules.create(Schedule.toCreateInput(context.sessionID, input)).pipe(
               Effect.map((info) => {
                 const view = toView(info)
-                const prefix =
-                  view.status === "done" && view.until !== undefined ? "Matched immediately" : "Scheduled"
+                const prefix = view.status === "done" && view.until !== undefined ? "Matched immediately" : "Scheduled"
                 return { output: view, content: `${prefix}: ${summary(view)}` }
               }),
               Effect.mapError(failure),
@@ -194,7 +193,11 @@ function summary(view: View) {
         ? `at ${when.at}`
         : when.type === "every"
           ? `every ${when.every}`
-          : `cron "${when.cron}"`
+          : when.type === "cron"
+            ? `cron "${when.cron}"`
+            : when.type === "interval"
+              ? `every ${when.amount} ${when.unit}${when.immediate ? " (immediate first)" : ""}`
+              : `${when.rule.type} at ${String(when.hour).padStart(2, "0")}:${String(when.minute).padStart(2, "0")}`
   const gate =
     view.until !== undefined
       ? `until ${formatCondition(view.until)}`

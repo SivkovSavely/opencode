@@ -14,6 +14,7 @@ import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
 import { SessionInbox } from "./inbox.js"
+import { ScheduleOccurrence } from "../schedule/occurrence.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable, type SessionPartData } from "./sql.js"
@@ -951,6 +952,7 @@ const layer = Layer.effectDiscard(
             skills: input.payload.skills,
             time,
           })
+        if (input.type === "user") yield* ScheduleOccurrence.delivered(db, event.data.sessionID, input.id)
         if (input.type === "synthetic")
           yield* insertMessage(db, event, {
             id: input.id,

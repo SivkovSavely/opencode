@@ -51,6 +51,8 @@ import { ManagedProfile } from "@opencode/core/managed-profile"
 import { SessionPrompt } from "@opencode/core/session/prompt"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Instance } from "@opencode/core/instance/service"
+import { Watcher } from "@opencode/core/filesystem/watcher"
+import { offlineModels } from "./fixture/models"
 
 const executionCalls: Session.ID[] = []
 const interruptCalls: Session.ID[] = []
@@ -103,7 +105,12 @@ const locations = makeGlobalNode({
             ref.directory === mediaDirectory ? mediaBlob : Config.testLayer([]),
             ref.directory === brokenDirectory ? Layer.effectDiscard(Effect.die("instance boot failed")) : Layer.empty,
             LayerNode.compile(LayerNode.group([PluginHooks.node, Skill.node]), {
-              replacements: [Bus.node.replace(Layer.succeed(Bus.Service, bus))],
+              replacements: [
+                Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+                Config.node.replace(ref.directory === mediaDirectory ? mediaBlob : Config.testLayer([])),
+                offlineModels,
+                Watcher.node.replace(Watcher.configured({ enabled: false })),
+              ],
             }),
             Layer.mock(Image.Service, {
               normalize: (resource, content) =>
@@ -137,6 +144,9 @@ const it = testEffect(
       Instance.node,
     ]),
     [
+      Config.node.replace(Config.testLayer([])),
+      offlineModels,
+      Watcher.node.replace(Watcher.configured({ enabled: false })),
       Bus.node.replace(Bus.configured({ persist: true })),
       SessionExecution.node.replace(execution),
       LocationServiceMap.node.replace(locations),

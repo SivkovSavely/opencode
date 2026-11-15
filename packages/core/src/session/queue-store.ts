@@ -22,6 +22,7 @@ import { SessionQueuePrepared } from "./queue-prepared.js"
 import type { SessionMessage } from "./message.js"
 import { AfterCommit } from "../database/after-commit.js"
 import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
+import { ScheduleOccurrence } from "../schedule/occurrence.js"
 
 export interface Scope {
   readonly sessionID: SessionSchema.ID
@@ -172,61 +173,84 @@ export function make(
     ),
   )
 
-  const submit = Effect.fn("SessionQueue.submit")((scope: Scope, input: SessionQueue.Submit) =>
-    transact(
+  const prepareSubmit = Effect.fn("SessionQueue.prepareSubmit")(
+    <E = never, R = never>(
+      scope: Scope,
+      input: SessionQueue.Submit,
+      /** SQL-only ownership/cursor callback; notifications and wake belong after the admission gate. */
+      commit?: (receipt: SessionQueue.Entry, existing: boolean) => Effect.Effect<void, E, R>,
+    ) =>
       Effect.gen(function* () {
+        const { ManagedTask } = yield* Effect.promise(() => import("./managed-task.js"))
         yield* ManagedInput.assert(input.payload).pipe(
           Effect.mapError(
             () => new Error({ code: "forbidden", message: "Managed queue refuses unsafe prompt authority" }),
           ),
         )
-        const { ManagedTask } = yield* Effect.promise(() => import("./managed-task.js"))
-        yield* ManagedTask.reject(db, scope.sessionID)
-        yield* SessionRetirement.assertOpen(db, scope.sessionID)
-        yield* checkScope(scope)
         const request = yield* validate(input)
-        const identity = canonical({ ...request, delivery: request.delivery ?? "queue", front: request.front ?? false })
-        const existing = yield* db
-          .select()
-          .from(SessionQueueEntryTable)
-          .where(eq(SessionQueueEntryTable.id, request.id))
-          .get()
-          .pipe(Effect.orDie)
-        if (existing) {
-          if (existing.session_id !== scope.sessionID || existing.identity !== identity)
-            return yield* new Error({
-              code: "conflict",
-              message: "Queue ID already belongs to another immutable admission",
+        return transact(
+          Effect.gen(function* () {
+            yield* ManagedTask.reject(db, scope.sessionID)
+            yield* SessionRetirement.assertOpen(db, scope.sessionID)
+            yield* checkScope(scope)
+            const identity = canonical({
+              ...request,
+              delivery: request.delivery ?? "queue",
+              front: request.front ?? false,
             })
-          return entry(existing)
-        }
-        const delivery = request.delivery ?? "queue"
-        const group = (yield* rows(scope.sessionID)).filter(
-          (row) => row.delivery === delivery && row.state === "pending",
+            const existing = yield* db
+              .select()
+              .from(SessionQueueEntryTable)
+              .where(eq(SessionQueueEntryTable.id, request.id))
+              .get()
+              .pipe(Effect.orDie)
+            if (existing) {
+              if (existing.session_id !== scope.sessionID || existing.identity !== identity)
+                return yield* new Error({
+                  code: "conflict",
+                  message: "Queue ID already belongs to another immutable admission",
+                })
+              const receipt = entry(existing)
+              if (commit) yield* commit(receipt, true)
+              return receipt
+            }
+            const delivery = request.delivery ?? "queue"
+            const group = (yield* rows(scope.sessionID)).filter(
+              (row) => row.delivery === delivery && row.state === "pending",
+            )
+            const row: Row = {
+              id: request.id,
+              session_id: scope.sessionID,
+              identity,
+              payload: request.payload,
+              delivery,
+              state: "pending",
+              position: request.front
+                ? Math.min(0, ...group.map((row) => row.position)) - 1
+                : Math.max(-1, ...group.map((row) => row.position)) + 1,
+              created: yield* Clock.currentTimeMillis,
+              message_id: null,
+              owner: null,
+              intent: null,
+              prepared: null,
+              attempt: 0,
+              effect: null,
+            }
+            yield* db.insert(SessionQueueEntryTable).values(row).run().pipe(Effect.orDie)
+            const receipt = entry(row)
+            if (commit) yield* commit(receipt, false)
+            yield* bump(scope.sessionID)
+            return receipt
+          }),
         )
-        const row: Row = {
-          id: request.id,
-          session_id: scope.sessionID,
-          identity,
-          payload: request.payload,
-          delivery,
-          state: "pending",
-          position: request.front
-            ? Math.min(0, ...group.map((row) => row.position)) - 1
-            : Math.max(-1, ...group.map((row) => row.position)) + 1,
-          created: yield* Clock.currentTimeMillis,
-          message_id: null,
-          owner: null,
-          intent: null,
-          prepared: null,
-          attempt: 0,
-          effect: null,
-        }
-        yield* db.insert(SessionQueueEntryTable).values(row).run().pipe(Effect.orDie)
-        yield* bump(scope.sessionID)
-        return entry(row)
       }),
-    ),
+  )
+  const submit = Effect.fn("SessionQueue.submit")(
+    <E = never, R = never>(
+      scope: Scope,
+      input: SessionQueue.Submit,
+      commit?: (receipt: SessionQueue.Entry, existing: boolean) => Effect.Effect<void, E, R>,
+    ) => Effect.flatten(prepareSubmit(scope, input, commit)),
   )
 
   const update = Effect.fn("SessionQueue.update")((scope: Scope, input: SessionQueue.Update) =>
@@ -485,6 +509,7 @@ export function make(
         .values({ message_id: messageID, entry_id: id, session_id: scope.sessionID })
         .run()
         .pipe(Effect.orDie)
+    yield* ScheduleOccurrence.delivered(db, scope.sessionID, messageID)
   })
 
   const deliver = Effect.fn("SessionQueue.deliver")(
@@ -705,7 +730,21 @@ export function make(
       ),
   )
 
-  return { snapshot, submit, update, claim, deliver, defer, abandon, block, read, stage, settle, completeEffect }
+  return {
+    snapshot,
+    submit,
+    prepareSubmit,
+    update,
+    claim,
+    deliver,
+    defer,
+    abandon,
+    block,
+    read,
+    stage,
+    settle,
+    completeEffect,
+  }
 }
 
 export function validate(input: SessionQueue.Submit) {

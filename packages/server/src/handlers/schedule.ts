@@ -1,9 +1,10 @@
 import { Permission } from "@opencode/core/permission"
 import { Schedule } from "@opencode/core/schedule"
+import { Location } from "@opencode/core/location"
 import type { Session } from "@opencode/core/session"
 import { ForbiddenError, InvalidRequestError, ScheduleNotFoundError } from "@opencode/protocol/errors"
-import type { CreatePayload } from "@opencode/protocol/groups/schedule"
-import { Effect } from "effect"
+import type { CreatePayload, PreviewPayload, HistoryQuery } from "@opencode/protocol/groups/schedule"
+import { DateTime, Effect } from "effect"
 import { HttpApiSchema } from "effect/http-api"
 import { missingSession } from "./session-error"
 
@@ -49,6 +50,43 @@ export const makeSchedule = Effect.gen(function* () {
         Effect.map((data) => ({ data })),
       ),
     get: (id: Schedule.ID) => find(id).pipe(Effect.map((data) => ({ data }))),
+    update: (id: Schedule.ID, input: Parameters<typeof schedules.update>[1]) =>
+      find(id).pipe(
+        Effect.andThen(schedules.update(id, input)),
+        Effect.map((data) => ({ data })),
+        Effect.catchTags({
+          "Schedule.NotFoundError": (error) => Effect.fail(missingSchedule(error)),
+          "Schedule.InvalidError": (error) => Effect.fail(invalid(error)),
+        }),
+      ),
+    preview: (input: PreviewPayload) =>
+      allowed(input.sessionID).pipe(
+        Effect.andThen(schedules.preview(input)),
+        Effect.map((data) => ({ data })),
+        Effect.catchTag("Schedule.InvalidError", (error) => Effect.fail(invalid(error))),
+      ),
+    history: (id: Schedule.ID, input: HistoryQuery) =>
+      allowed(input.sessionID).pipe(
+        // Deleted targets have no config to resolve; Core still requires exact retained placement evidence.
+        Effect.catchTag("SessionNotFoundError", () => Effect.void),
+        Effect.andThen(
+          schedules.history({
+            ...input,
+            before: input.before === undefined ? undefined : DateTime.makeUnsafe(input.before),
+            scheduleID: id,
+          }),
+        ),
+        Effect.provideService(Location.Service, {
+          directory: input.directory,
+          workspaceID: input.workspaceID,
+          project: { id: input.projectID, directory: input.directory, canonical: input.directory },
+        }),
+        Effect.map((data) => ({ data })),
+        Effect.catchTags({
+          "Schedule.NotFoundError": (error) => Effect.fail(missingSchedule(error)),
+          "Schedule.InvalidError": (error) => Effect.fail(invalid(error)),
+        }),
+      ),
     pause: (id: Schedule.ID) =>
       find(id).pipe(
         Effect.andThen(schedules.pause(id).pipe(Effect.mapError(missingSchedule))),
@@ -73,4 +111,8 @@ function missingSchedule(error: { readonly scheduleID: Schedule.ID }) {
 
 function disabled() {
   return new ForbiddenError({ message: new Schedule.DisabledError().message })
+}
+
+function invalid(error: Schedule.InvalidError) {
+  return new InvalidRequestError({ message: error.message, kind: "schedule" })
 }

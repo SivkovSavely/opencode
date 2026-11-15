@@ -43,17 +43,24 @@ import {
 import { testEffect } from "./lib/effect"
 import { Snapshot } from "@opencode/core/snapshot"
 import { offlineModels } from "./fixture/models"
+import { Watcher } from "@opencode/core/filesystem/watcher"
 
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionInbox.node, SessionStore.node]),
-    [Bus.node.replace(Bus.configured({ persist: true })), Config.node.replace(Config.testLayer([])), offlineModels],
+    [
+      Bus.node.replace(Bus.configured({ persist: true })),
+      Config.node.replace(Config.testLayer([])),
+      offlineModels,
+      Watcher.node.replace(Watcher.configured({ enabled: false })),
+    ],
   ),
 )
 const sessionsLayer = AppNodeBuilder.build(Session.node, [
   SessionExecution.node.replace(SessionExecution.noopLayer),
   Config.node.replace(Config.testLayer([])),
   offlineModels,
+  Watcher.node.replace(Watcher.configured({ enabled: false })),
 ])
 const sessionID = Session.ID.make("ses_projector_test")
 const created = DateTime.makeUnsafe(0)

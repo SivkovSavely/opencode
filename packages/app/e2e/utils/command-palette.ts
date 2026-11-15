@@ -62,7 +62,10 @@ export async function openPaletteWorkspace(page: Page, home = false, sessions = 
   return mock
 }
 
-export async function openRuntimeWorkspace(page: Page) {
+export async function openRuntimeWorkspace(
+  page: Page,
+  scheduleFetch?: (server: string, request: Request) => Promise<Response>,
+) {
   const ready = Promise.withResolvers<void>()
   const arrived = Promise.withResolvers<void>()
   const mutations: { server: string; action: RuntimeLifecycle.Action }[] = []
@@ -85,11 +88,13 @@ export async function openRuntimeWorkspace(page: Page) {
             provider: NO_PROVIDER,
             sessions: [item],
             pageMessages: () => ({ items: [] }),
+            scheduleFetch: scheduleFetch ? (request) => scheduleFetch(server, request) : undefined,
             runtime: async (action: "status" | RuntimeLifecycle.Action) => {
               if (action === "status") {
                 arrived.resolve()
                 await ready.promise
               } else mutations.push({ server, action })
+
               return {
                 phase: action === "status" ? "running" : "draining",
                 available: true,
@@ -110,5 +115,6 @@ export async function openRuntimeWorkspace(page: Page) {
   await seed(page, { servers: [REMOTE_SERVER], tabs: [a.id, { session: b.id, server: REMOTE_SERVER }] })
   await page.goto(sessionHref(a.id))
   await expect(page.locator('[data-component="composer-editor"]')).toBeEditable({ timeout: APP_READY_TIMEOUT })
+
   return { mutations, arrived: arrived.promise, release: ready.resolve, a, b }
 }

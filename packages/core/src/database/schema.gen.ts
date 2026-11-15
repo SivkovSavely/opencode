@@ -340,6 +340,26 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`schedule_occurrence\` (
+          \`id\` text PRIMARY KEY,
+          \`schedule_id\` text NOT NULL,
+          \`session_id\` text NOT NULL,
+          \`scheduled_at\` integer NOT NULL,
+          \`revision\` integer NOT NULL,
+          \`status\` text NOT NULL,
+          \`queue_id\` text,
+          \`message_id\` text,
+          \`text\` text,
+          \`selection\` text,
+          \`directory\` text NOT NULL,
+          \`project_id\` text NOT NULL,
+          \`workspace_id\` text,
+          \`reason\` text,
+          \`time_created\` integer NOT NULL,
+          \`time_updated\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`schedule\` (
           \`id\` text PRIMARY KEY,
           \`session_id\` text,
@@ -353,6 +373,13 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
           \`ends_at\` integer,
           \`remaining_runs\` integer,
           \`run_count\` integer DEFAULT 0 NOT NULL,
+          \`revision\` integer DEFAULT 1 NOT NULL,
+          \`anchor\` integer,
+          \`session_state\` text DEFAULT 'always' NOT NULL,
+          \`missed\` text DEFAULT 'latest' NOT NULL,
+          \`defer_until_idle\` integer DEFAULT false NOT NULL,
+          \`delivery_limit\` integer,
+          \`delivered_count\` integer DEFAULT 0 NOT NULL,
           \`checks\` integer DEFAULT 0 NOT NULL,
           \`failures\` integer DEFAULT 0 NOT NULL,
           \`last_fired_at\` integer,
@@ -641,6 +668,15 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
       yield* tx.run(`CREATE INDEX \`job_id_idx\` ON \`job\` (\`id\`);`)
       yield* tx.run(
         `CREATE UNIQUE INDEX \`permission_project_action_resource_idx\` ON \`permission\` (\`project_id\`,\`action\`,\`resource\`);`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`schedule_occurrence_slot_idx\` ON \`schedule_occurrence\` (\`schedule_id\`,\`scheduled_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`schedule_occurrence_session_idx\` ON \`schedule_occurrence\` (\`session_id\`,\`scheduled_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`schedule_occurrence_queue_idx\` ON \`schedule_occurrence\` (\`queue_id\`,\`session_id\`);`,
       )
       yield* tx.run(`CREATE INDEX \`schedule_session_idx\` ON \`schedule\` (\`session_id\`);`)
       yield* tx.run(

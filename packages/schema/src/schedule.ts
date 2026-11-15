@@ -2,8 +2,15 @@ export * as Schedule from "./schedule.js"
 
 import { Duration, Option, Schema } from "effect"
 import { ascending } from "./identifier.js"
-import { DateTimeUtcFromMillis, NonNegativeInt, PositiveInt, optional, statics } from "./schema.js"
+import { AbsolutePath, DateTimeUtcFromMillis, NonNegativeInt, PositiveInt, optional, statics } from "./schema.js"
 import { SessionID } from "./session-id.js"
+import { ProjectID } from "./project-id.js"
+import { WorkspaceID } from "./workspace-id.js"
+import { Event } from "./event.js"
+
+/** Advisory registry/audit invalidation; consumers refetch authoritative state. */
+export const Changed = Event.ephemeral({ type: "schedule.changed", schema: { sessionID: SessionID } })
+export const Definitions = Event.inventory(Changed)
 
 export const ID = Schema.String.check(Schema.isStartingWith("sch_")).pipe(
   Schema.brand("Schedule.ID"),
@@ -13,6 +20,15 @@ export const ID = Schema.String.check(Schema.isStartingWith("sch_")).pipe(
   })),
 )
 export type ID = typeof ID.Type
+
+export const OccurrenceID = Schema.String.check(Schema.isStartingWith("occ_")).pipe(
+  Schema.brand("Schedule.OccurrenceID"),
+  Schema.annotate({ identifier: "Schedule.OccurrenceID" }),
+  statics((schema) => ({
+    create: (scheduleID: ID, scheduledAt: number) => schema.make(`occ_${scheduleID}_${scheduledAt}`),
+  })),
+)
+export type OccurrenceID = typeof OccurrenceID.Type
 
 const decodeDuration = Schema.decodeUnknownOption(Schema.DurationFromString)
 
@@ -45,7 +61,36 @@ export const Cron = Schema.Struct({ type: Schema.tag("cron"), cron: Schema.Strin
   identifier: "Schedule.When.Cron",
 })
 
-export const When = Schema.Union([In, At, Every, Cron]).pipe(
+export const Interval = Schema.Struct({
+  type: Schema.tag("interval"),
+  amount: PositiveInt.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER)),
+  unit: Schema.Literals(["minutes", "hours", "days", "weeks"]),
+  immediate: Schema.Boolean,
+  tz: Schema.String,
+}).annotate({ identifier: "Schedule.When.Interval" })
+export interface Interval extends Schema.Schema.Type<typeof Interval> {}
+
+export const CalendarRule = Schema.Union([
+  Schema.Struct({ type: Schema.tag("daily") }),
+  Schema.Struct({
+    type: Schema.tag("weekdays"),
+    days: Schema.Array(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 6 }))).check(Schema.isMinLength(1)),
+  }),
+  Schema.Struct({ type: Schema.tag("monthday"), day: PositiveInt.check(Schema.isLessThanOrEqualTo(31)) }),
+  Schema.Struct({ type: Schema.tag("lastday") }),
+]).pipe(Schema.toTaggedUnion("type"), Schema.annotate({ identifier: "Schedule.CalendarRule" }))
+export type CalendarRule = typeof CalendarRule.Type
+
+export const Calendar = Schema.Struct({
+  type: Schema.tag("calendar"),
+  rule: CalendarRule,
+  hour: NonNegativeInt.check(Schema.isLessThanOrEqualTo(23)),
+  minute: NonNegativeInt.check(Schema.isLessThanOrEqualTo(59)),
+  tz: Schema.String,
+}).annotate({ identifier: "Schedule.When.Calendar" })
+export interface Calendar extends Schema.Schema.Type<typeof Calendar> {}
+
+export const When = Schema.Union([In, At, Every, Cron, Interval, Calendar]).pipe(
   Schema.toTaggedUnion("type"),
   Schema.annotate({ identifier: "Schedule.When" }),
 )
@@ -114,6 +159,65 @@ export type StoredCheck = typeof StoredCheck.Type
 export const Status = Schema.Literals(["active", "paused", "done"]).annotate({ identifier: "Schedule.Status" })
 export type Status = typeof Status.Type
 
+export const SessionState = Schema.Literals(["always", "busy", "idle"]).annotate({
+  identifier: "Schedule.SessionState",
+})
+export type SessionState = typeof SessionState.Type
+export const Missed = Schema.Literals(["latest", "all", "none"]).annotate({ identifier: "Schedule.Missed" })
+export type Missed = typeof Missed.Type
+export const DeliveryLimit = PositiveInt.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER)).annotate({
+  identifier: "Schedule.DeliveryLimit",
+})
+export type DeliveryLimit = typeof DeliveryLimit.Type
+const policy = {
+  sessionState: SessionState.pipe(optional),
+  missed: Missed.pipe(optional),
+  deferUntilIdle: Schema.Boolean.pipe(optional),
+  limit: DeliveryLimit.pipe(optional),
+}
+
+export const OccurrenceStatus = Schema.Literals([
+  "admission",
+  "accepted",
+  "uncertain",
+  "delivered",
+  "failed",
+  "skipped",
+  "deferred",
+  "discarded",
+]).annotate({ identifier: "Schedule.OccurrenceStatus" })
+export type OccurrenceStatus = typeof OccurrenceStatus.Type
+export const Occurrence = Schema.Struct({
+  id: OccurrenceID,
+  scheduleID: ID,
+  sessionID: SessionID,
+  scheduledAt: DateTimeUtcFromMillis,
+  revision: PositiveInt,
+  status: OccurrenceStatus,
+  queueID: Schema.String.pipe(optional),
+  messageID: Schema.String.pipe(optional),
+  text: Schema.String.pipe(optional),
+  selection: Schema.Json.pipe(optional),
+  directory: AbsolutePath,
+  projectID: ProjectID,
+  workspaceID: WorkspaceID.pipe(optional),
+  reason: Schema.String.pipe(optional),
+  time: Schema.Struct({ created: DateTimeUtcFromMillis, updated: DateTimeUtcFromMillis }),
+}).annotate({ identifier: "Schedule.Occurrence" })
+export interface Occurrence extends Schema.Schema.Type<typeof Occurrence> {}
+export const HistoryInput = Schema.Struct({
+  scheduleID: ID,
+  sessionID: SessionID,
+  before: DateTimeUtcFromMillis.pipe(optional),
+  limit: PositiveInt.check(Schema.isLessThanOrEqualTo(100)).pipe(optional),
+}).annotate({ identifier: "Schedule.HistoryInput" })
+export interface HistoryInput extends Schema.Schema.Type<typeof HistoryInput> {}
+export const History = Schema.Struct({
+  items: Schema.Array(Occurrence),
+  next: DateTimeUtcFromMillis.pipe(optional),
+}).annotate({ identifier: "Schedule.History" })
+export interface History extends Schema.Schema.Type<typeof History> {}
+
 export const Outcome = Schema.Literals([
   "fired",
   "late",
@@ -141,6 +245,13 @@ export const Info = Schema.Struct({
   endsAt: DateTimeUtcFromMillis.pipe(optional),
   remainingRuns: NonNegativeInt.pipe(optional),
   runCount: NonNegativeInt,
+  revision: PositiveInt,
+  anchor: DateTimeUtcFromMillis,
+  sessionState: SessionState,
+  missed: Missed,
+  deferUntilIdle: Schema.Boolean,
+  limit: policy.limit,
+  deliveredCount: NonNegativeInt,
   lastFiredAt: DateTimeUtcFromMillis.pipe(optional),
   lastOutcome: Outcome.pipe(optional),
   lastOutput: Schema.String.pipe(optional),
@@ -149,6 +260,7 @@ export const Info = Schema.Struct({
 export type Info = typeof Info.Type
 
 export const CreateInput = Schema.Struct({
+  ...policy,
   sessionID: SessionID,
   name: Schema.String.pipe(optional),
   when: When.pipe(optional),
@@ -159,11 +271,36 @@ export const CreateInput = Schema.Struct({
 }).annotate({ identifier: "Schedule.CreateInput" })
 export type CreateInput = typeof CreateInput.Type
 
+export const UpdateInput = Schema.Struct({
+  ...policy,
+  revision: PositiveInt.pipe(optional).annotate({
+    description: "Reject the edit if the schedule revision has changed.",
+  }),
+  limit: Schema.NullOr(DeliveryLimit).pipe(optional),
+  name: Schema.String.pipe(optional),
+  when: When.pipe(optional),
+  action: Action.pipe(optional),
+}).annotate({ identifier: "Schedule.UpdateInput" })
+export interface UpdateInput extends Schema.Schema.Type<typeof UpdateInput> {}
+export const PreviewInput = Schema.Struct({
+  when: When,
+  conditional: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "Use native conditional cadence validation for this pure timing preview. Does not authorize or execute checks.",
+  }),
+  from: DateTimeUtcFromMillis.pipe(optional),
+  anchor: DateTimeUtcFromMillis.pipe(optional),
+  count: PositiveInt.check(Schema.isLessThanOrEqualTo(100)).pipe(optional),
+}).annotate({ identifier: "Schedule.PreviewInput" })
+export interface PreviewInput extends Schema.Schema.Type<typeof PreviewInput> {}
+
 /** Declares a variant field absent, so `{ in, every }` or `{ run, code }` fails instead of silently dropping one. */
 const absent = Schema.optionalKey(Schema.Never)
 
 /** The `when` callers write: exactly one of `in`, `at`, `every` or `cron`, with an optional `tz`. */
 export const WhenInput = Schema.Union([
+  Interval,
+  Calendar,
   Schema.Struct({ in: In.fields.in, at: absent, every: absent, cron: absent, ...zone }),
   Schema.Struct({ at: At.fields.at, in: absent, every: absent, cron: absent, ...zone }),
   Schema.Struct({ every: Every.fields.every, in: absent, at: absent, cron: absent, ...zone }),
@@ -212,6 +349,7 @@ export type ConditionInput = typeof ConditionInput.Type
 
 /** A schedule as callers describe it: when it fires, optional condition, when it stops, and the prompt it sends. */
 export const Request = Schema.Struct({
+  ...policy,
   name: Schema.String.pipe(optional).annotate({ description: "A short label for the schedule." }),
   when: WhenInput.pipe(optional).annotate({
     description:
@@ -235,6 +373,10 @@ export const Request = Schema.Struct({
 export type Request = typeof Request.Type
 
 export const toCreateInput = (sessionID: SessionID, request: Request): CreateInput => ({
+  sessionState: request.sessionState,
+  missed: request.missed,
+  deferUntilIdle: request.deferUntilIdle,
+  limit: request.limit,
   sessionID,
   name: request.name,
   when: request.when === undefined ? undefined : toWhen(request.when),
@@ -256,6 +398,7 @@ const toCondition = (condition: ConditionInput): Condition => {
 }
 
 const toWhen = (when: WhenInput): When => {
+  if ("type" in when) return when
   if (when.in !== undefined) return { type: "in", in: when.in, tz: when.tz }
   if (when.at !== undefined) return { type: "at", at: when.at, tz: when.tz }
   if (when.every !== undefined) return { type: "every", every: when.every, tz: when.tz }

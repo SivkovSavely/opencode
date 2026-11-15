@@ -14,6 +14,8 @@ import type { CommandDefinition } from "@opencode/plugin/effect/command"
 import { testEffect } from "./lib/effect"
 import { imagePassthrough } from "./lib/image"
 import { permissionLayer } from "./lib/permission"
+import { offlineModels } from "./fixture/models"
+import { Watcher } from "@opencode/core/filesystem/watcher"
 import { codeModeListings, executeTool, registerToolPlugin, toolIdentity } from "./lib/tool"
 
 const sessionID = Session.ID.make("ses_schedule_tool_test")
@@ -24,7 +26,13 @@ const names = ["schedule_create", "schedule_list", "schedule_pause", "schedule_r
 )
 
 const it = testEffect(
-  AppNodeBuilder.build(Tool.node, [Image.node.replace(imagePassthrough), Permission.node.replace(permissionLayer())]),
+  AppNodeBuilder.build(Tool.node, [
+    Image.node.replace(imagePassthrough),
+    Permission.node.replace(permissionLayer()),
+    Config.node.replace(Config.testLayer()),
+    offlineModels,
+    Watcher.node.replace(Watcher.configured({ enabled: false })),
+  ]),
 )
 
 /** An in-memory Schedule service. The real one is covered in schedule.test.ts; this exercises the tool layer. */
@@ -58,6 +66,12 @@ const memory = () => {
           status: "active",
           nextDueAt: DateTime.add(now, { minutes: 20 }),
           runCount: 0,
+          revision: 1,
+          anchor: now,
+          sessionState: "always",
+          missed: "latest",
+          deferUntilIdle: false,
+          deliveredCount: 0,
           time: { created: now, updated: now },
         }
         rows.set(info.id, info)
@@ -71,6 +85,9 @@ const memory = () => {
     enabled: () => Effect.sync(() => flag.enabled),
     tick: Effect.void,
     run: Effect.never,
+    update: () => Effect.die("unused"),
+    preview: () => Effect.die("unused"),
+    history: () => Effect.die("unused"),
   })
   return { rows, flag, service }
 }

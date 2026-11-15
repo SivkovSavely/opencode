@@ -1,3 +1,136 @@
+## Current F035 Native Baseline - 2026-11-15
+
+The [recurring-schedules baseline](recurring-schedules.md) implements Tasks1-6 through the existing
+Schedule loop, coordinator admission gate and atomic native queue/occurrence/delivery boundaries.
+Typed calendar/interval policies, retained audit, native experimental CRUD/preview/history, production
+Web/TUI management and the owned same-file serving-process replacement have bounded synthetic proof.
+All3 independent rounds are EXHAUSTED, last NEEDS CHANGES; final clock/selection and reproduced refresh
+corrections are owning-tested and parent-validated, NOT independently re-reviewed. No fourth review,
+clean final verdict, clustered ownership, production, released-Serve, platform or provider certificate.
+
+Fresh parent final source: complete Core606PASS/1FAIL/4128assert; SAME13 owners/seed350228 excluding ONLY
+`authorized pre-start recovery parks on drain` gives606PASS/1FILTERED/0FAIL/4123assert. Disjoint qualified
+Core/Server/Client/TUI/Schema/Protocol:752PASS/1FILTERED/0FAIL/4787assert/29files. All15 F035 production-built
+Web keepers pass, max2workers/retries0; nine separate official package checks pass. Canonical root35/35,
+ALLuncached17.279s, mainlint2209warnings/0errors/catalog194. Complete Web31/5old titlebar failures and
+App E2E13outside-file diagnostics/exit2 remain NOT GREEN; no whole-suite or neutrality claim.
+
+Parent readback verifies62canonical intended paths,430actual-HEAD/current audits,94migrations,46metadata,
+12generated outputs/194IDs,64crosswalk rows and61641indexed evidence payloads. Only this prepend and
+the guide acceptance section change after final executable validation; all implementation/test/plan
+bytes remain sealed. Current parent evidence: `/tmp/opencode/f035-parent.x95NH4/alert-parent-results.json`
+SHA256 `af4c0d60e6732427e3e22e6c4f26db5c2892add668ae7f144e5b8af225a5ef8b`.
+All following F035 sections are historical snapshots. Earlier Core/Web/E2E/null-benchmark failures,
+unknown terminal/cleanup outcomes, F024's failed-settlement veto and retired F027 remain unchanged.
+
+## Current F035 Automatic Refresh Correction Pending Parent Validation - 2026-11-15
+
+The [recurring-schedules candidate](recurring-schedules.md) now has the separately authorized correction
+for the reproduced automatic-refresh error-loss mechanism. A local shared Client error-owner marker
+keeps action/mutation failures visible through metadata reload start/success/failure, while successful
+read retry clears its own error and explicit new mutation/reset can clear the action outcome. No event
+suppression, replay, debounce, backend/API/DDL/dependency or TUI production change. Exact frozen Client
+and production Web/native event barriers have genuine reds/greens; the unchanged natural keeper passes.
+Final Client500/0, TUI65/0, six packages' separate Bun/official types and scoped checks pass, with one OLD
+warning. ALL15F035built keepers x2=30/0; complete Web31/5old titlebar failures; E2E13/exit2 remain.
+All3 independent reviews EXHAUSTED, last NEEDS CHANGES. Final corrections NOT independently re-reviewed;
+IMPLEMENTED-UNVERIFIED/PENDING parent final validation/cached inspection/acceptance, NOT clean PASS.
+Only six current paths differ from FINAL candidate; exact62scope, plan/suffix/64rows,94migrations,
+46metadata/12generated/194IDs and all61347+19old indexed payloads/parent anchors are preserved. No Core/
+Server suite/benchmark rerun, neutrality, production certificate, fourth review, rootcanonical, staging,
+commit or F036. Evidence: `/tmp/opencode/f035-alert.P65W4Ybc`. All following F035 sections are preserved
+historical snapshots: full29/6, earlier30/5/resource-only2/0, diagnostic characterization, old Core/E2E/
+null benchmarks and unknown terminal/cleanup observations remain distinct and unneutralized.
+
+## Current F035 Final Corrections Pending Parent Validation - 2026-11-15
+
+Runtime/API/UI [recurring-schedules candidate](recurring-schedules.md), Tasks1-6 implemented at bounded
+native boundaries, NOT parent acceptance, a clean review or a production certificate:
+Independent reviews are EXHAUSTED3/3, last NEEDS CHANGES. Final corrections are tested, NOT independently
+re-reviewed: IMPLEMENTED-UNVERIFIED/PENDING parent validation/cached inspection, no clean PASS/fourth review.
+Complete local HH:MM text is validated before conversion; malformed native TUI input stays visible and
+cannot create a coerced time. Local and actual SSE deletion reconcile TUI selection; Enter requires a real
+row, empty Enter never opens New, explicit New and separately retained deleted audit remain available.
+An open deletion confirmation is cancelled when its row disappears; it cannot retarget the remaining row.
+Genuine frozen-parser and local/remote-selection reds, valid create/edit/history controls and exact
+source preservation are recorded in the guide. Final Client350/0, TUI65/0, Server5/0 and six packages'
+separate Bun/official checks pass. Final whole Web29/6 includes five old titlebar failures PLUS a missing
+resource-error alert; earlier pre-confirmation30/5 and separate resource diagnostic2/0 remain distinct,
+NOT a resolution/neutrality claim. Selected16/0, E2E13/exit2 and prior null benchmarks remain. One OLD
+scoped warning remains. No unrelated source/assertion, Core/benchmark rerun or neutrality claim.
+The previous round2 fixes remain: timing edits reject
+first-due beyond retained ends atomically, with ordinary/if/until before/equality/refusal controls.
+Pure conditional preview context preserves native15/30second cadence without relaxing ordinary limits
+or authorizing checks; canonical native generation ran twice byte-identically. Actual production Web
+DST preview displays the exact native server calculation across the New York spring gap. All194IDs,
+other operation shapes,94migrations and46metadata stay unchanged; only preview input evolves.
+All five round1 fixes remain. Deferred same-grid mismatches now
+terminally skip without replay; Web/TUI save receipts fence editor identity separately from draft edits;
+same-grid server preview keeps original anchor; empty weekday tokens cannot become Sunday; typed native
+resource-not-found stays a visible resource error, not unsupported capability. Actual owning reds/greens
+and both production A/B surfaces/native HTTP controls are recorded in the guide. No new review invoked.
+Round2 final source: complete Core607/0, selected risk70/0, Client170/0, Server5/0, TUI65/0,
+Schema16/0, Protocol10/0; nine packages' separate Bun/official types and scoped checks pass. WholeWeb
+27/5oldtitlebar failures, selected built keepers16/0, E2E13/exit2 and null benchmarks remain honest.
+Parent Core602/1 versus exactqualified602/1filtered and root35/mainlint2209/catalog194 are PRE-CORRECTION.
+ordinary and conditional/diagnostic prompts share the real gate and atomic native queue/occurrence/
+cursor callback. Strict-before-startup latest/all/none, bounded batches of32, per-Session serialization
+and four independent groups are implemented. Session-ranked selection now proves actual normal-run
+progress beyond a saturated A page while A preparation is held, without another manual tick. Actual file cursor/deferral reopen
+is tested. Legacy pending/materialized crash windows conservatively pause uncertain slots;
+proven-live native claims are retained. Actual materialization preserves captured model/variant after
+defaults change and counts user delivery despite later model failure. Stale settings and real disposal-error
+retry writes have reproduced regressions/fixes. Independent file-connection orders, scheduled cancellation
+and orphan controls pass. Real held terminal settlement/successor, native queue-operation/Job-finalizer/SQL
+progress and pending conditional lifecycle guards are tested. Direct real Location acquisition exceptions
+respect current revision/lease; busy-to-idle and explicit no-deferral controls pass. Owned children are
+killed/joined at actual admission, user/counter transaction and committed boundaries; dead native claims
+stay uncertain without replay. Two live file-backed Schedule services fence held old preparation on takeover.
+The finite Phase2 list is implemented/proven at these bounded boundaries. Phase3 adds native experimental
+update/preview/history; both generated SDKs share actual handlers, revision refusal and retained paging.
+Production Web and fullscreen TUI managers now share the public contract and actual native backend:
+Web-create/TUI-edit-pause/history and TUI-create/Web-edit keep stable identity/policy. Narrow TUI,
+narrow RTL Web, server preview, explicit unsupported capability and strict destructive confirmation
+are exercised. Both OPEN managers now follow actual native ephemeral invalidation/SSE automatically;
+pending-create edits preserve the returned ID/revision, old-server errors cannot overwrite a new owner.
+Multiline TUI, advanced hidden native fields and populated/paged/deleted audit widgets are tested.
+An actual OWNED native serving process drains with an original deferred slot/cursor/policy, is killed
+by its verified handle and joined; a replacement process reopens the SAME file and native recovery/
+idle/admission/materialization produces exactly one associated user/counter. BOTH children now run
+the actual scoped Schedule.run loop and await committed original-slot/cursor evidence, without manual
+ticks. Simulated lease time remains explicit; this is not compiled/released Serve or a packaging certificate.
+Complete command-palette owner22pass/5existing titlebar-selector failures; six new keepers12/0 at
+two workers/retries0. Existing E2E13 and before/after benchmarks0/3/null remain. All NEW scoped lint
+warnings are resolved; five unchanged-line warnings remain. Candidate is ready for parent validation.
+
+Fresh continuation commands, final-byte owner counts and nonzeros are sealed in the linked guide's
+private handoff; prior540-pass writer evidence is not substituted for the parent's qualified results.
+Native EXPLAIN with10000 retained occurrences justifies one additive queue/session lookup index;
+all94 migration modules remain exact and original92 match HEAD. Metadata is unchanged. Native Protocol,
+Client and CLI generation repeats byte-identically including manifests; all191 prior identities remain
+with3 additive schedule operations (194 total). The new minimal schedule.changed event is ephemeral;
+native generation repeats byte-identically. Final complete Core600/0, Server5/0 plus restart repeats,
+Schema16/0, Protocol10/0, Client50/0, TUI30/0+Dialog62/0 and nine packages' separate Bun/official
+types pass. No new storage or client-side dispatcher is added.
+The narrow automatic-loop proof strengthening changes ONLY its two test files and two documents:
+fresh complete Server5/0/55assert, restart5/0/70assert, Server Bun/official and scoped lint/format pass.
+All unrelated candidate bytes stay identical; Core/UI were not rerun for this test-only strengthening.
+That preceding narrow proof remains unchanged. Latest review corrections pass complete Core603/0,
+Client150/0, Server5/0, TUI65/0; new Core cases30 repeated executions and production Web keepers12/0.
+Whole Web26/5, E2E13/exit2 and old null benchmarks remain non-green. Separate nine-package Bun/official
+checks pass; root35uncached/mainlint2209/catalog194 remains PRE-CORRECTION parent evidence. No root
+canonical check, review2, staging or commit is included. Public/storage/dependency/generated bytes stay exact.
+
+The latest parent's PRE-this-slice full seed350211 thirteen-owner run was599 pass/1 fail; qualified599/1filtered.
+Its unchanged pre-start recovery probe expected1/got0 remains; earlier557/1 and qualified557 are retained.
+The preceding parent's full seed350203 eight-owner run was408 pass/1 fail, unchanged pre-start recovery
+probe expected1/got0; qualified408-pass/1-filtered evidence does NOT establish neutrality. That failure,
+all historical non-greens, F024 veto and original Phase1 log/receipt limitations remain disclosed. The
+64-row guide states each executed native boundary. Owned OS crash, file graph and native serving restart
+are labeled separately; compiled Serve/Windows/real-provider execution is unperformed. No production,
+parity/performance/cutover certificate. Parent owns root checks/reviews0of3/integration/commit; no staging.
+The complete accepted F034-and-older suffix follows byte-identically; no veto is removed.
+
 ## Current F034 Documented Native Baseline - 2026-11-14
 
 Parent integrated the [bounded codec/import baseline](durable-event-codec.md):

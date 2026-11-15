@@ -2266,6 +2266,7 @@ export type EventSubscribeInput = {
         | "session.revert.cleared"
         | "session.revert.committed"
         | "session.queue.changed"
+        | "schedule.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"
@@ -2541,8 +2542,25 @@ export type ExperimentalPersistentPtyConnectTokenOperation<E = never> = (
   input: ExperimentalPersistentPtyConnectTokenInput,
 ) => Effect.Effect<ExperimentalPersistentPtyConnectTokenOutput, E>
 
+export type ExperimentalSchedulePreviewInput = {
+  readonly sessionID: Session.ID
+  readonly when: Schedule.When
+  readonly conditional?: boolean | undefined
+  readonly from?: DateTime.Utc | undefined
+  readonly anchor?: DateTime.Utc | undefined
+  readonly count?: number | undefined
+}
+export type ExperimentalSchedulePreviewOutput = ReadonlyArray<DateTime.Utc>
+export type ExperimentalSchedulePreviewOperation<E = never> = (
+  input: ExperimentalSchedulePreviewInput,
+) => Effect.Effect<ExperimentalSchedulePreviewOutput, E>
+
 export type ExperimentalScheduleCreateInput = {
   readonly sessionID: Session.ID
+  readonly sessionState?: Schedule.SessionState | undefined
+  readonly missed?: Schedule.Missed | undefined
+  readonly deferUntilIdle?: boolean | undefined
+  readonly limit?: Schedule.DeliveryLimit | undefined
   readonly name?: string | undefined
   readonly when?: Schedule.WhenInput | undefined
   readonly if?: Schedule.ConditionInput | undefined
@@ -2566,6 +2584,36 @@ export type ExperimentalScheduleGetOutput = Schedule.Info
 export type ExperimentalScheduleGetOperation<E = never> = (
   input: ExperimentalScheduleGetInput,
 ) => Effect.Effect<ExperimentalScheduleGetOutput, E>
+
+export type ExperimentalScheduleUpdateInput = {
+  readonly scheduleID: Schedule.ID
+  readonly sessionState?: Schedule.SessionState | undefined
+  readonly missed?: Schedule.Missed | undefined
+  readonly deferUntilIdle?: boolean | undefined
+  readonly limit?: Schedule.DeliveryLimit | null | undefined
+  readonly revision?: number | undefined
+  readonly name?: string | undefined
+  readonly when?: Schedule.When | undefined
+  readonly action?: Schedule.Action | undefined
+}
+export type ExperimentalScheduleUpdateOutput = Schedule.Info
+export type ExperimentalScheduleUpdateOperation<E = never> = (
+  input: ExperimentalScheduleUpdateInput,
+) => Effect.Effect<ExperimentalScheduleUpdateOutput, E>
+
+export type ExperimentalScheduleHistoryInput = {
+  readonly scheduleID: Schedule.ID
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly before?: number
+  readonly limit?: number | undefined
+}
+export type ExperimentalScheduleHistoryOutput = Schedule.History
+export type ExperimentalScheduleHistoryOperation<E = never> = (
+  input: ExperimentalScheduleHistoryInput,
+) => Effect.Effect<ExperimentalScheduleHistoryOutput, E>
 
 export type ExperimentalSchedulePauseInput = { readonly scheduleID: Schedule.ID }
 export type ExperimentalSchedulePauseOutput = Schedule.Info
@@ -2967,9 +3015,12 @@ export interface ExperimentalApi<E = never> {
     readonly connectToken: ExperimentalPersistentPtyConnectTokenOperation<E>
   }
   readonly schedule: {
+    readonly preview: ExperimentalSchedulePreviewOperation<E>
     readonly create: ExperimentalScheduleCreateOperation<E>
     readonly list: ExperimentalScheduleListOperation<E>
     readonly get: ExperimentalScheduleGetOperation<E>
+    readonly update: ExperimentalScheduleUpdateOperation<E>
+    readonly history: ExperimentalScheduleHistoryOperation<E>
     readonly pause: ExperimentalSchedulePauseOperation<E>
     readonly resume: ExperimentalScheduleResumeOperation<E>
     readonly delete: ExperimentalScheduleDeleteOperation<E>
