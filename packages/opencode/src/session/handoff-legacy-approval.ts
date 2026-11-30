@@ -103,7 +103,7 @@ export async function verify(
   if (!/^[0-9a-f]{32}$/.test(bootID) || !/^[0-9a-f]{32}$/.test(machineID) || uid === undefined) return undefined
   const output = await Promise.all(
     approval.resources.map(async (entry) => {
-      const resource = unknown.find(
+      const matches = unknown.filter(
         (item) =>
           item.sessionID === entry.sessionID &&
           item.assistantMessageID === entry.assistantMessageID &&
@@ -112,6 +112,7 @@ export async function verify(
           item.callID === entry.callID &&
           item.tool === entry.tool,
       )
+      const resource = matches.length === 1 ? matches[0] : undefined
       if (
         !resource ||
         !resource.command ||
@@ -120,19 +121,12 @@ export async function verify(
         entry.host !== hostname() ||
         normalizeBootID(entry.bootID) !== bootID ||
         createHash("sha256").update(resource.command).digest("hex") !== entry.commandSHA256 ||
-        !hasExactUnit(resource.command, entry.unit)
+        !("profile" in entry
+          ? isUnitWaitStatus(resource.command, entry.unit)
+          : hasExactUnit(resource.command, entry.unit))
       ) {
         return undefined
       }
-      const state = await execFile("/usr/bin/systemctl", [
-        "--user",
-        "show",
-        "--property=ActiveState",
-        "--property=InvocationID",
-        "--value",
-        entry.unit,
-      ], { timeout: commandTimeout }).catch(() => undefined)
-      if (!state || !unitIsInactive(state.stdout, entry.invocationID)) return undefined
       const manager = await execFile("/usr/bin/busctl", [
         "--user",
         "call",
@@ -175,6 +169,16 @@ export async function verify(
       ) {
         return undefined
       }
+      // Closure is historical evidence; check the current unit only after validating it.
+      const state = await execFile("/usr/bin/systemctl", [
+        "--user",
+        "show",
+        "--property=ActiveState",
+        "--property=InvocationID",
+        "--value",
+        entry.unit,
+      ], { timeout: commandTimeout }).catch(() => undefined)
+      if (!state || !unitIsInactive(state.stdout, entry.invocationID)) return undefined
       return entry
     }),
   )
@@ -298,5 +302,12 @@ export function hasExactUnit(command: string, unit: string) {
     tokens.includes("--scope") &&
     units.length === 1 &&
     (units[0] === unit || (unit.endsWith(".scope") && units[0] === unit.slice(0, -".scope".length)))
+  )
+}
+
+export function isUnitWaitStatus(command: string, unit: string) {
+  return (
+    /^[a-zA-Z0-9][a-zA-Z0-9_.@:-]*\.scope$/.test(unit) &&
+    command === `while systemctl --user is-active --quiet ${unit}; do sleep 2; done\nsystemctl --user show ${unit} --property=Id,LoadState,ActiveState,SubState,ControlGroup`
   )
 }

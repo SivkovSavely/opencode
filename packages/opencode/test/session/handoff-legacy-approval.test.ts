@@ -193,3 +193,21 @@ test("the frozen command must contain exactly one matching unit option", () => {
   expect(hasExactUnit("systemd-run --scope --unit=job -- true", "job.scope")).toBe(false)
   expect(hasExactUnit("echo --unit=job.scope", "job.scope")).toBe(false)
 })
+
+test("unit wait profile accepts only the exact two-line observation of one safe scope", () => {
+  const command = "while systemctl --user is-active --quiet job.scope; do sleep 2; done\nsystemctl --user show job.scope --property=Id,LoadState,ActiveState,SubState,ControlGroup"
+  expect(SessionHandoffLegacyApproval.isUnitWaitStatus(command, "job.scope")).toBe(true)
+  for (const changed of [
+    `${command}\ntrue`,
+    `${command} &`,
+    `true\n${command}`,
+    command.replace("sleep 2", "sleep 2; touch /tmp/effect"),
+    command.replace("show job.scope", "show other.scope"),
+    command.replace("is-active --quiet job.scope", "is-active --quiet other.scope"),
+    command.replace("\n", "\r\n"),
+    command.replace("systemctl", "/tmp/systemctl"),
+    `${command}\n`,
+  ]) expect(SessionHandoffLegacyApproval.isUnitWaitStatus(changed, "job.scope")).toBe(false)
+  expect(SessionHandoffLegacyApproval.isUnitWaitStatus(command, "other.scope")).toBe(false)
+  expect(SessionHandoffLegacyApproval.isUnitWaitStatus(command, "job.scope;true")).toBe(false)
+})

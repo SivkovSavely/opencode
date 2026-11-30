@@ -63,7 +63,7 @@ export const ChildExpectation = Schema.Struct({
 export interface ChildExpectation extends Schema.Schema.Type<typeof ChildExpectation> {}
 const SHA256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))
 const ScopeUnit = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.@:-]*\.scope$/))
-export const LegacyResourceApprovalEntry = Schema.Struct({
+const LegacyResourceEvidence = Schema.Struct({
   sessionID: ID,
   assistantMessageID: ID,
   partID: ID,
@@ -77,13 +77,24 @@ export const LegacyResourceApprovalEntry = Schema.Struct({
   bootID: ID,
   unitStarted: Schema.Literal(true),
   unitClosed: Schema.Literal(true),
-  workConfinedToUnit: Schema.Literal(true),
-  residualWrapperReadOnlyGit: Schema.Literal(true),
   historicalSourceUnproven: Schema.Literal(true),
   pidDeathUnproven: Schema.Literal(true),
   evidenceSHA256: Schema.Array(SHA256),
-}).annotate({ identifier: "SessionHandoffV1.LegacyResourceApprovalEntry", parseOptions: { onExcessProperty: "error" } })
-export interface LegacyResourceApprovalEntry extends Schema.Schema.Type<typeof LegacyResourceApprovalEntry> {}
+})
+const LegacyScopedWorkApproval = Schema.Struct({
+  ...LegacyResourceEvidence.fields,
+  workConfinedToUnit: Schema.Literal(true),
+  residualWrapperReadOnlyGit: Schema.Literal(true),
+}).annotate({ parseOptions: { onExcessProperty: "error" } })
+const LegacyUnitWaitApproval = Schema.Struct({
+  ...LegacyResourceEvidence.fields,
+  profile: Schema.Literal("systemd-user-scope-wait-status/1"),
+}).annotate({ parseOptions: { onExcessProperty: "error" } })
+export const LegacyResourceApprovalEntry = Schema.Union([LegacyScopedWorkApproval, LegacyUnitWaitApproval]).annotate({
+  identifier: "SessionHandoffV1.LegacyResourceApprovalEntry",
+  parseOptions: { onExcessProperty: "error" },
+})
+export type LegacyResourceApprovalEntry = typeof LegacyResourceApprovalEntry.Type
 export const LegacyResourceApprovalFile = Schema.Struct({
   version: Schema.Literal(1),
   expected: Schema.Struct({
@@ -110,13 +121,19 @@ export const LegacyResourceApprovalReference = Schema.Struct({
   parseOptions: { onExcessProperty: "error" },
 })
 export interface LegacyResourceApprovalReference extends Schema.Schema.Type<typeof LegacyResourceApprovalReference> {}
-export const LegacyResourceReconciliation = Schema.Struct({
+const LegacyReconciliationBinding = Schema.Struct({
   requestID: ID,
   recoveryRevision: NonNegativeInt,
   descendantDigest: ID,
-  ...LegacyResourceApprovalEntry.fields,
-}).annotate({ identifier: "SessionHandoffV1.LegacyResourceReconciliation" })
-export interface LegacyResourceReconciliation extends Schema.Schema.Type<typeof LegacyResourceReconciliation> {}
+})
+export const LegacyResourceReconciliation = Schema.Union([
+  Schema.Struct({ ...LegacyReconciliationBinding.fields, ...LegacyScopedWorkApproval.fields }),
+  Schema.Struct({ ...LegacyReconciliationBinding.fields, ...LegacyUnitWaitApproval.fields }),
+]).annotate({
+  identifier: "SessionHandoffV1.LegacyResourceReconciliation",
+  parseOptions: { onExcessProperty: "error" },
+})
+export type LegacyResourceReconciliation = typeof LegacyResourceReconciliation.Type
 export const EnrollRequest = Schema.Struct({
   requestID: ID,
   queueID: ID,

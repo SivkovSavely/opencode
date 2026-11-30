@@ -26,6 +26,39 @@ const approval = {
   resources: [],
 }
 
+test("unit wait approval and receipt retain a truthful profile without confinement or Git claims", () => {
+  const entry = {
+    profile: "systemd-user-scope-wait-status/1",
+    sessionID: "session",
+    assistantMessageID: "assistant",
+    partID: "part",
+    callID: "call",
+    tool: "bash",
+    commandSHA256: "a".repeat(64),
+    unit: "job.scope",
+    invocationID: "0123456789abcdef0123456789abcdef",
+    host: "host",
+    bootID: "boot",
+    unitStarted: true,
+    unitClosed: true,
+    historicalSourceUnproven: true,
+    pidDeathUnproven: true,
+    evidenceSHA256: ["b".repeat(64)],
+  } as const
+  expect(Schema.decodeUnknownOption(SessionHandoffV1.LegacyResourceApprovalEntry)(entry)._tag).toBe("Some")
+  const marker = { ...entry, requestID: "request", recoveryRevision: 3, descendantDigest: "descendants" }
+  expect(Schema.decodeUnknownSync(SessionHandoffV1.LegacyResourceReconciliation)(marker)).toEqual(marker)
+  for (const extra of [
+    { workConfinedToUnit: true },
+    { residualWrapperReadOnlyGit: true },
+    { profile: "arbitrary-read-only" },
+    { pidDeathUnproven: false },
+  ]) {
+    expect(Schema.decodeUnknownOption(SessionHandoffV1.LegacyResourceApprovalEntry)({ ...entry, ...extra })._tag).toBe("None")
+    expect(Schema.decodeUnknownOption(SessionHandoffV1.LegacyResourceReconciliation)({ ...marker, ...extra })._tag).toBe("None")
+  }
+})
+
 test("recovery approval reference is optional and validates its digest", () => {
   expect(Schema.decodeUnknownOption(SessionHandoffV1.RecoveryRequest)(request)._tag).toBe("Some")
   expect(
