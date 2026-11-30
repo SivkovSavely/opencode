@@ -2219,6 +2219,9 @@ export type Provider = {
 export type ExperimentalCapabilities = {
   backgroundSubagents: boolean
   legacyQueuePromptHandoffRecovery?: SessionHandoffV1Capability
+  agentReconciliationRecovery?: {
+    version: "same-action/1"
+  }
   cooperativeExecutionPause?: {
     version: "cooperative-execution-pause/1"
   }
@@ -4293,28 +4296,68 @@ export type SessionHandoffV1ControlRequest = {
   target: SessionHandoffV1Selection
 }
 
-export type SessionHandoffV1LegacyResourceReconciliation = {
-  requestID: string
-  recoveryRevision: number
-  descendantDigest: string
-  sessionID: string
-  assistantMessageID: string
-  partID: string
-  resourceRef?: string
-  callID: string
-  tool: string
-  commandSHA256: string
-  unit: string
-  invocationID: string
-  host: string
-  bootID: string
-  unitStarted: true
-  unitClosed: true
-  workConfinedToUnit: true
-  residualWrapperReadOnlyGit: true
-  historicalSourceUnproven: true
-  pidDeathUnproven: true
-  evidenceSHA256: Array<string>
+export type SessionHandoffV1LegacyResourceReconciliation =
+  | {
+      requestID: string
+      recoveryRevision: number
+      descendantDigest: string
+      sessionID: string
+      assistantMessageID: string
+      partID: string
+      resourceRef?: string
+      callID: string
+      tool: string
+      commandSHA256: string
+      unit: string
+      invocationID: string
+      host: string
+      bootID: string
+      unitStarted: true
+      unitClosed: true
+      historicalSourceUnproven: true
+      pidDeathUnproven: true
+      evidenceSHA256: Array<string>
+      workConfinedToUnit: true
+      residualWrapperReadOnlyGit: true
+    }
+  | {
+      requestID: string
+      recoveryRevision: number
+      descendantDigest: string
+      sessionID: string
+      assistantMessageID: string
+      partID: string
+      resourceRef?: string
+      callID: string
+      tool: string
+      commandSHA256: string
+      unit: string
+      invocationID: string
+      host: string
+      bootID: string
+      unitStarted: true
+      unitClosed: true
+      historicalSourceUnproven: true
+      pidDeathUnproven: true
+      evidenceSHA256: Array<string>
+      profile: "systemd-user-scope-wait-status/1"
+    }
+
+export type SessionHandoffV1AgentReconciliation = {
+  profile: "same-action/1"
+  resources: Array<SessionHandoffV1InterruptedResource>
+  dispositions: Array<{
+    recoveryRequestID: string
+    requestID: string
+    partID: string
+    disposition: "no_remaining_effect" | "unresolved"
+    evidenceCallIDs: Array<string>
+    reason: string
+    evidencePartIDs: Array<string>
+    assistantMessageID: string
+    fence: number
+    createdAt: number
+  }>
 }
 
 export type SessionHandoffV1ChildRecoveryStatus = {
@@ -4341,6 +4384,7 @@ export type SessionHandoffV1ControlReceipt = {
   recoveryFence: number | null
   interruptedResources: Array<SessionHandoffV1InterruptedResource>
   legacyResourceReconciliations?: Array<SessionHandoffV1LegacyResourceReconciliation>
+  agentReconciliation?: SessionHandoffV1AgentReconciliation
   createdAt: number
   updatedAt: number
   children: Array<SessionHandoffV1ChildRecoveryStatus>
@@ -4355,26 +4399,46 @@ export type SessionHandoffV1ChildExpectation = {
   recoveryRevision: number
 }
 
-export type SessionHandoffV1LegacyResourceApprovalEntry = {
-  sessionID: string
-  assistantMessageID: string
-  partID: string
-  resourceRef?: string
-  callID: string
-  tool: string
-  commandSHA256: string
-  unit: string
-  invocationID: string
-  host: string
-  bootID: string
-  unitStarted: true
-  unitClosed: true
-  workConfinedToUnit: true
-  residualWrapperReadOnlyGit: true
-  historicalSourceUnproven: true
-  pidDeathUnproven: true
-  evidenceSHA256: Array<string>
-}
+export type SessionHandoffV1LegacyResourceApprovalEntry =
+  | {
+      sessionID: string
+      assistantMessageID: string
+      partID: string
+      resourceRef?: string
+      callID: string
+      tool: string
+      commandSHA256: string
+      unit: string
+      invocationID: string
+      host: string
+      bootID: string
+      unitStarted: true
+      unitClosed: true
+      historicalSourceUnproven: true
+      pidDeathUnproven: true
+      evidenceSHA256: Array<string>
+      workConfinedToUnit: true
+      residualWrapperReadOnlyGit: true
+    }
+  | {
+      sessionID: string
+      assistantMessageID: string
+      partID: string
+      resourceRef?: string
+      callID: string
+      tool: string
+      commandSHA256: string
+      unit: string
+      invocationID: string
+      host: string
+      bootID: string
+      unitStarted: true
+      unitClosed: true
+      historicalSourceUnproven: true
+      pidDeathUnproven: true
+      evidenceSHA256: Array<string>
+      profile: "systemd-user-scope-wait-status/1"
+    }
 
 export type SessionHandoffV1LegacyResourceApprovalFile = {
   version: 1
@@ -4406,6 +4470,7 @@ export type SessionHandoffV1RecoveryRequest = {
   expectedDescendantDigest: string
   children: Array<SessionHandoffV1ChildExpectation>
   legacyResourceApproval?: SessionHandoffV1LegacyResourceApprovalReference
+  agentReconciliation?: "same-action/1"
 }
 
 export type SessionHandoffV1CooperativePauseReceipt = {
