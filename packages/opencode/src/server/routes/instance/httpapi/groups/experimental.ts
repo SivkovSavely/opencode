@@ -29,6 +29,7 @@ const ConsoleStateResponse = Schema.Struct({
 const CapabilitiesResponse = Schema.Struct({
   backgroundSubagents: Schema.Boolean,
   legacyQueuePromptHandoffRecovery: Schema.optionalKey(SessionHandoffV1.Capability),
+  agentReconciliationRecovery: Schema.optionalKey(Schema.Struct({ version: Schema.Literal("same-action/1") })),
   cooperativeExecutionPause: Schema.optionalKey(
     Schema.Struct({ version: Schema.Literal("cooperative-execution-pause/1") }),
   ),

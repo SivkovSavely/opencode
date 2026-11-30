@@ -1,7 +1,9 @@
 export * as SessionHandoffRecoveryQueue from "./handoff-recovery-queue"
 
 import { sql } from "drizzle-orm"
-import { Context, Effect, Schema } from "effect"
+import { Context, Effect, Option, Schema } from "effect"
+import { SessionHandoffV1 } from "@opencode-ai/schema/v1/session-handoff"
+import { isDeepStrictEqual } from "node:util"
 import { SessionHandoffStore } from "./handoff-store"
 import { SessionHandoffRecovery } from "./handoff-recovery"
 
@@ -17,6 +19,7 @@ export type Frame = {
   ownerInstance: string
   fence: number
   inputProof: string
+  agentReconciliation?: true
 }
 export const CurrentFrame = Context.Reference<Frame | undefined>("SessionHandoffRecoveryQueue/Frame", {
   defaultValue: () => undefined,
@@ -93,6 +96,7 @@ export const frame = Effect.fn("SessionHandoffRecoveryQueue.frame")(function* (
     ownerInstance: claim.owner_instance,
     fence: claim.fence,
     inputProof: yield* inputProof(database, sessionID),
+    ...(receipt.agentReconciliation ? { agentReconciliation: true as const } : {}),
   }
 })
 
@@ -184,8 +188,8 @@ export const finish = Effect.fn("SessionHandoffRecoveryQueue.finish")(function* 
     ...snapshot.interruptedResources,
     ...snapshot.descendants.flatMap((child) => child.interruptedResources),
   ]
-  if (
-    resources.some((resource) =>
+  for (const resource of resources) {
+    if (
       resource.resourceKind === "task"
         ? !snapshot.descendants.some(
             (child) =>
@@ -193,10 +197,12 @@ export const finish = Effect.fn("SessionHandoffRecoveryQueue.finish")(function* 
               child.link.parentCallID === resource.callID &&
               child.state === "terminal",
           )
-        : resource.liveness !== "dead" && resource.liveness !== "not_applicable",
+        : resource.liveness !== "dead" &&
+          resource.liveness !== "not_applicable" &&
+          !(yield* effectResolved(database, root, resource))
     )
-  )
-    return yield* finalize({ state: "held", reason: "unresolved_resource" })
+      return yield* finalize({ state: "held", reason: "unresolved_resource" })
+  }
   const members = [...new Set([root.root.sessionID, ...snapshot.descendants.map((child) => child.childSessionID)])]
   for (const id of members) {
     const pending = yield* database.db.get(
@@ -251,6 +257,155 @@ export const finish = Effect.fn("SessionHandoffRecoveryQueue.finish")(function* 
     sql`DELETE FROM session_handoff_recovery_hold WHERE root_session_id=${root.root.sessionID} AND reservation=${root.reservation}`,
   )
   return yield* finalize({ state: "restored" })
+})
+
+/** A typed effect disposition is not evidence of physical process death or tool success. */
+export const effectResolved = Effect.fn("SessionHandoffRecoveryQueue.effectResolved")(function* (
+  database: Connection,
+  frame: Frame,
+  resource: SessionHandoffRecovery.InterruptedResource,
+) {
+  if (resource.resourceKind !== "process" || resource.liveness !== "unknown") return false
+  const receipt = yield* SessionHandoffStore.receipt(database, frame.root.sessionID, frame.recoveryRequestID)
+  if (!receipt || receipt.state !== "applied" || receipt.recoveryFence !== frame.fence) return false
+  const parsed = Schema.decodeUnknownOption(SessionHandoffV1.AgentReconciliation)(receipt.agentReconciliation)
+  if (Option.isNone(parsed)) return false
+  const bound = parsed.value.resources.find((item) => item.partID === resource.partID)
+  if (!bound || !isDeepStrictEqual(bound, resource)) return false
+  const disposition = parsed.value.dispositions.findLast((item) => item.partID === resource.partID)
+  return disposition?.disposition === "no_remaining_effect" && disposition.fence === frame.fence
+})
+
+export const unresolved = Effect.fn("SessionHandoffRecoveryQueue.unresolved")(function* (
+  database: Connection,
+  frame: Frame | undefined,
+) {
+  if (!frame) return false
+  const receipt = yield* SessionHandoffStore.receipt(database, frame.root.sessionID, frame.recoveryRequestID)
+  if (!receipt?.agentReconciliation) return false
+  const parsed = yield* Schema.decodeUnknownEffect(SessionHandoffV1.AgentReconciliation)(receipt.agentReconciliation)
+  for (const resource of parsed.resources) if (!(yield* effectResolved(database, frame, resource))) return true
+  return false
+})
+
+/** Called only by the Native tool under the current continuation's non-wire frame. */
+export const recordDisposition = Effect.fn("SessionHandoffRecoveryQueue.recordDisposition")(function* (
+  database: Connection,
+  frame: Frame,
+  assistantMessageID: string,
+  request: SessionHandoffV1.AgentDispositionRequest,
+  liveness: (sessionID: string) => Effect.Effect<SessionHandoffRecovery.Liveness>,
+  probe?: SessionHandoffRecovery.ResourceProbe,
+) {
+  return yield* database.db.transaction(
+    (tx) =>
+      Effect.gen(function* () {
+        const connection = { db: tx }
+        if (
+          frame.sessionID !== frame.root.sessionID ||
+          request.recoveryRequestID !== frame.recoveryRequestID ||
+          !(yield* authentic(connection, frame, true))
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_fence" })
+        if (
+          yield* tx.get(sql`SELECT 1 FROM session_handoff_control WHERE session_id=${frame.root.sessionID}
+      AND reservation=${frame.reservation} AND pending_request_id IS NOT NULL
+      UNION ALL SELECT 1 FROM session_queue_state WHERE session_id=${frame.root.sessionID} AND paused=1
+      UNION ALL SELECT 1 FROM session_cooperative_pause WHERE session_id=${frame.root.sessionID} AND state IN ('accepted','draining','paused') LIMIT 1`)
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const receipt = yield* SessionHandoffStore.receipt(connection, frame.root.sessionID, frame.recoveryRequestID)
+        if (!receipt || receipt.state !== "applied" || receipt.recoveryFence !== frame.fence)
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const parsed = Option.getOrUndefined(
+          Schema.decodeUnknownOption(SessionHandoffV1.AgentReconciliation)(receipt.agentReconciliation),
+        )
+        if (!parsed) return yield* new SessionHandoffRecovery.RecoveryError({ code: "unresolved_resource" })
+        const history = yield* SessionHandoffStore.lookup(connection, frame.root)
+        const caller = history?.assistants.find((assistant) => assistant.messageID === assistantMessageID)
+        if (!caller || caller.controlRequestID !== frame.recoveryRequestID)
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const prior = parsed.dispositions.find((item) => item.requestID === request.requestID)
+        if (prior) {
+          if (
+            prior.recoveryRequestID !== request.recoveryRequestID ||
+            prior.partID !== request.partID ||
+            prior.disposition !== request.disposition ||
+            prior.reason !== request.reason ||
+            !isDeepStrictEqual(prior.evidenceCallIDs, request.evidenceCallIDs)
+          )
+            return yield* new SessionHandoffStore.StoreError({ code: "request_id_conflict" })
+          return prior
+        }
+        const bound = parsed.resources.find((resource) => resource.partID === request.partID)
+        const snapshot = yield* SessionHandoffRecovery.inspect(
+          connection,
+          frame.root.sessionID,
+          liveness,
+          probe,
+          frame.root,
+        )
+        const current = snapshot.interruptedResources.find((resource) => resource.partID === request.partID)
+        if (
+          !bound ||
+          !current ||
+          !isDeepStrictEqual(bound, current) ||
+          current.liveness !== "unknown" ||
+          snapshot.descendants.some(
+            (child) => child.proof !== "verified" || child.state !== "terminal" || child.resultState !== "completed",
+          )
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "unresolved_resource" })
+        const evidencePartIDs = yield* Effect.forEach(request.evidenceCallIDs, (callID) =>
+          Effect.gen(function* () {
+            // Resolve the model's call ID to its latest prior ordinary assistant in this recovery epoch.
+            const part = yield* tx.get<{ id: string; message_id: string }>(sql`SELECT p.id,p.message_id FROM part p
+        JOIN session_handoff_assistant a ON a.message_id=p.message_id AND a.session_id=p.session_id
+        WHERE p.session_id=${frame.sessionID} AND a.queue_id=${frame.root.queueID} AND a.user_message_id=${frame.root.userMessageID}
+          AND json_extract(a.data,'$.controlRequestID')=${frame.recoveryRequestID}
+          AND a.position < (SELECT position FROM session_handoff_assistant WHERE message_id=${assistantMessageID})
+          AND json_extract(p.data,'$.type')='tool' AND json_extract(p.data,'$.callID')=${callID}
+        ORDER BY a.position DESC,p.time_created DESC,p.id DESC LIMIT 1`)
+            if (
+              !part ||
+              !(yield* tx.get(sql`SELECT 1 FROM part WHERE id=${part.id}
+        AND json_extract(data,'$.state.status')='completed' AND json_extract(data,'$.tool')!='recovery_disposition'
+        AND COALESCE(json_extract(data,'$.state.metadata.interrupted'),0)=0`))
+            )
+              return yield* new SessionHandoffRecovery.RecoveryError({ code: "unresolved_resource" })
+            return part.id
+          }),
+        )
+        const disposition = {
+          ...request,
+          evidencePartIDs,
+          assistantMessageID,
+          fence: frame.fence,
+          createdAt: Date.now(),
+        }
+        const stored = yield* tx.get<{ identity: string }>(
+          sql`SELECT identity FROM session_handoff_request WHERE request_id=${frame.recoveryRequestID} AND session_id=${frame.root.sessionID}`,
+        )
+        if (!stored) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const identity = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(
+            Schema.Struct({ directory: Schema.String, payload: Schema.Record(Schema.String, Schema.Json) }),
+          ),
+        )(stored.identity)
+        yield* SessionHandoffStore.appendReceipt(
+          connection,
+          { ...frame.root, ...identity, kind: "recovery", requestID: frame.recoveryRequestID },
+          receipt,
+          {
+            ...receipt,
+            agentReconciliation: { ...parsed, dispositions: [...parsed.dispositions, disposition] },
+            updatedAt: Date.now(),
+          },
+        )
+        return disposition
+      }),
+    { behavior: "immediate" },
+  )
 })
 
 function claimed(receipt: unknown, rootSessionID: string) {

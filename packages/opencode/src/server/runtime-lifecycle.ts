@@ -110,6 +110,7 @@ export type Interface = {
     readonly lineage: string
     readonly instance: string
     readonly restartSupported: boolean
+    readonly agentReconciliation?: true
   }
   readonly bindDatabase: (database: Database.Interface) => void
   /** Short durable mutations only; acquire before the database writer lock, without nesting. */
@@ -339,6 +340,7 @@ export type MakeInput = {
   instance?: string
   restartSupported?: boolean
   startupRecovery?: boolean
+  agentReconciliation?: boolean
 }
 
 export const ProcessIdentity = Schema.Struct({
@@ -441,6 +443,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     lineage: input.lineage,
     instance: input.instance ?? randomUUID(),
     restartSupported: input.restartSupported ?? false,
+    ...(input.agentReconciliation ? { agentReconciliation: true as const } : {}),
   }
   const startupReady = input.startupRecovery ? Deferred.makeUnsafe<void>() : undefined
   const ref = SynchronizedRef.makeUnsafe<LocalState>({

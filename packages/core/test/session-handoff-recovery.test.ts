@@ -367,7 +367,14 @@ for (const [name, mutation] of [
     )
   })
 
-for (const mode of ["historical", "historical-pending", "missing", "conflict", "foreign-latest", "unknown-effect"] as const)
+for (const mode of [
+  "historical",
+  "historical-pending",
+  "missing",
+  "conflict",
+  "foreign-latest",
+  "unknown-effect",
+] as const)
   test(`cross-action child invocation membership: ${mode}`, async () => {
     await using tmp = await tmpdir()
     await run(`${tmp.path}/cross-action.db`, (db) =>
@@ -387,7 +394,9 @@ for (const mode of ["historical", "historical-pending", "missing", "conflict", "
           yield* db.run(sql`DELETE FROM session_handoff_assistant WHERE session_id='root'
             AND (message_id='assistant' OR message_id LIKE 'assistant-%')`)
           yield* db.run(sql`UPDATE message SET data=json_set(data,'$.agent','alternate') WHERE id='child-user-1'`)
-          yield* db.run(sql`UPDATE part SET data=json_set(data,'$.state.input.subagent_type','alternate') WHERE id='task-1'`)
+          yield* db.run(
+            sql`UPDATE part SET data=json_set(data,'$.state.input.subagent_type','alternate') WHERE id='task-1'`,
+          )
           yield* db.run(
             sql`UPDATE runtime_execution SET parent_message_id='assistant-9',parent_call_id='call-9' WHERE session_id='child'`,
           )
@@ -399,7 +408,8 @@ for (const mode of ["historical", "historical-pending", "missing", "conflict", "
         } else {
           const assistant = mode === "foreign-latest" ? "assistant-9" : "assistant"
           yield* db.run(sql`UPDATE message SET data=json_set(data,'$.parentID','older-user') WHERE id=${assistant}`)
-          if (mode !== "conflict") yield* db.run(sql`DELETE FROM session_handoff_assistant WHERE message_id=${assistant}`)
+          if (mode !== "conflict")
+            yield* db.run(sql`DELETE FROM session_handoff_assistant WHERE message_id=${assistant}`)
         }
         if (mode === "missing") yield* db.run(sql`DELETE FROM session_queue WHERE id='older-queue'`)
         if (mode === "unknown-effect")
@@ -779,6 +789,171 @@ test("external closed-unit claims cannot resolve current or historical unknown s
   )
 })
 
+for (const status of ["pending", "running", "error"] as const)
+  for (const command of [
+    "while test -e synthetic-gate; do sleep 1; done",
+    "until test ! -e synthetic-gate; do sleep 0.2; done",
+  ])
+    test(`explicit same-action investigation claims ${status} without command grammar or journal proof: ${command}`, async () => {
+      await using tmp = await tmpdir()
+      await run(`${tmp.path}/agent-reconciliation.db`, (db) =>
+        Effect.gen(function* () {
+          yield* seedReused(db, tmp.path)
+          yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+            ('unknown-shell','assistant-9','root',30,30,${JSON.stringify({
+              type: "tool",
+              tool: "bash",
+              callID: "unknown-shell",
+              state: {
+                status,
+                input: status === "pending" ? undefined : { command },
+                raw: '{"command":"fragment',
+                error: status === "error" ? "interrupted" : undefined,
+                metadata: { interrupted: status === "error", output: "partial output, not a result" },
+                time: { start: 30 },
+              },
+            })})`)
+          const before = yield* db.all(sql`SELECT * FROM part WHERE id!='unknown-shell' ORDER BY id`)
+          const dead = () => Effect.succeed("dead" as const)
+          const snapshot = yield* SessionHandoffRecovery.inspect({ db }, "root", dead)
+          const input = {
+            sessionID: "root",
+            expectedDescendantDigest: snapshot.descendantDigest,
+            children: [],
+            owner: { lineage: "lineage", instance: "current" },
+            requestID: "investigate",
+            recoveryRevision: 0,
+          }
+          expect(
+            yield* SessionHandoffRecovery.claim({ db }, input, dead, () => Effect.void).pipe(Effect.flip),
+          ).toMatchObject({ code: "unresolved_resource" })
+          const claimed = yield* SessionHandoffRecovery.claim(
+            { db },
+            { ...input, agentReconciliation: true },
+            dead,
+            () => Effect.void,
+          )
+          expect(claimed.records.map((record) => record.sessionID)).toEqual(["root"])
+          const part = yield* db.get<{ data: string }>(sql`SELECT data FROM part WHERE id='unknown-shell'`)
+          const value = JSON.parse(part!.data)
+          expect(value.state).toMatchObject({
+            status: "error",
+            metadata: {
+              interrupted: true,
+              crashInterrupted: true,
+              handoffRecovery: true,
+              agentReconciliationRequestID: "investigate",
+              output: "partial output, not a result",
+            },
+          })
+          expect(value.state.error).toContain("No result is known")
+          expect(value.state.error).toContain("Do not replay")
+          expect(value.state.error).toContain("recovery_disposition")
+          if (status === "pending") {
+            expect(value.state.input).toEqual({})
+            expect(value.state.metadata.crashRawInput).toBe('{"command":"fragment')
+          }
+          expect(yield* db.all(sql`SELECT * FROM part WHERE id!='unknown-shell' ORDER BY id`)).toEqual(before)
+          expect((yield* SessionHandoffRecovery.inspect({ db }, "root", dead)).interruptedResources).toMatchObject([
+            { partID: "unknown-shell", liveness: "unknown", effect: "uncertain" },
+          ])
+        }),
+      )
+    })
+
+for (const guard of [
+  "live_owner",
+  "unknown_owner",
+  "live_resource",
+  "active_child",
+  "error_child",
+  "foreign_action",
+  "missing_request",
+  "missing_revision",
+] as const)
+  test(`same-action investigation refuses ${guard} atomically`, async () => {
+    await using tmp = await tmpdir()
+    await run(`${tmp.path}/agent-guard.db`, (db) =>
+      Effect.gen(function* () {
+        yield* seedReused(db, tmp.path)
+        if (guard === "active_child") {
+          yield* db.run(sql`UPDATE part SET data=json_set(data,'$.state.status','running') WHERE id='task-9'`)
+          yield* db.run(sql`DELETE FROM message WHERE id='child-result-9'`)
+        }
+        if (guard === "error_child")
+          yield* db.run(
+            sql`UPDATE message SET data=json_set(data,'$.error',json('{"name":"UnknownError","data":{"message":"failed"}}')) WHERE id='child-result-9'`,
+          )
+        if (guard === "foreign_action")
+          yield* db.run(
+            sql`INSERT INTO message VALUES ('foreign-assistant','root',0,0,'{"role":"assistant","parentID":"foreign-user"}')`,
+          )
+        yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+        ('shell',${guard === "foreign_action" ? "foreign-assistant" : "assistant-9"},'root',30,30,${JSON.stringify({
+          type: "tool",
+          tool: "bash",
+          callID: "shell",
+          state: {
+            status: "running",
+            input: { command: "synthetic wait" },
+            metadata:
+              guard === "live_resource"
+                ? {
+                    processIdentity: {
+                      host: "host",
+                      machineID: "machine",
+                      bootID: "boot",
+                      pidNamespace: "ns",
+                      pid: 1,
+                      startTime: "1",
+                    },
+                  }
+                : {},
+          },
+        })})`)
+        const liveness = () =>
+          Effect.succeed(
+            guard === "live_owner"
+              ? ("live" as const)
+              : guard === "unknown_owner"
+                ? ("unknown" as const)
+                : ("dead" as const),
+          )
+        const snapshot = yield* SessionHandoffRecovery.inspect({ db }, "root", liveness, () => "live")
+        const before = yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)
+        const parts = yield* db.all(sql`SELECT * FROM part ORDER BY id`)
+        const result = yield* SessionHandoffRecovery.claim(
+          { db },
+          {
+            sessionID: "root",
+            expectedDescendantDigest: snapshot.descendantDigest,
+            children: snapshot.descendants.filter((child) => child.state !== "terminal").map(expectation),
+            owner: { lineage: "lineage", instance: "current" },
+            requestID: guard === "missing_request" ? undefined : "investigate",
+            recoveryRevision: guard === "missing_revision" ? undefined : 0,
+            agentReconciliation: true,
+          },
+          liveness,
+          () => Effect.die("a refused investigation cannot transition the root"),
+          () => "live",
+        ).pipe(Effect.result)
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            code:
+              guard === "live_owner"
+                ? "owner_live"
+                : guard === "unknown_owner"
+                  ? "owner_unknown"
+                  : "unresolved_resource",
+          },
+        })
+        expect(yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)).toEqual(before)
+        expect(yield* db.all(sql`SELECT * FROM part ORDER BY id`)).toEqual(parts)
+      }),
+    )
+  })
+
 test("a per-resource approval unblocks only the exact unknown shell while preserving its running part", async () => {
   await using tmp = await tmpdir()
   await run(`${tmp.path}/approved-unit.db`, (db) =>
@@ -880,19 +1055,19 @@ test("a per-resource approval unblocks only the exact unknown shell while preser
       expect(claimed.records.map((record) => record.sessionID)).toEqual(["root"])
       expect(yield* db.get(sql`SELECT data FROM part WHERE id='current-shell'`)).toEqual(before)
       const retargeted = yield* SessionHandoffRecovery.claim(
-          { db },
-          {
-            sessionID: "root",
-            expectedDescendantDigest: snapshot.descendantDigest,
-            children: [],
-            owner: { lineage: "lineage", instance: "current" },
-            requestID: "different-request",
-            recoveryRevision: 0,
-            legacyResourceReconciliations: reconciliations,
-          },
-          dead,
-          () => Effect.die("an approval cannot be retargeted"),
-        ).pipe(Effect.result)
+        { db },
+        {
+          sessionID: "root",
+          expectedDescendantDigest: snapshot.descendantDigest,
+          children: [],
+          owner: { lineage: "lineage", instance: "current" },
+          requestID: "different-request",
+          recoveryRevision: 0,
+          legacyResourceReconciliations: reconciliations,
+        },
+        dead,
+        () => Effect.die("an approval cannot be retargeted"),
+      ).pipe(Effect.result)
       expect(retargeted._tag).toBe("Failure")
     }),
   )
@@ -1160,7 +1335,9 @@ test("a uniquely proven returned Task from a delivered prior root input remains 
         (id,session_id,delivery,state,position,payload,submission,message_id,time_created)
         VALUES ('prior-queue','root','queue','delivered',0,'{"kind":"prompt"}','{}','prior-user',0)`)
       yield* db.run(sql`UPDATE part SET data=json_set(data,'$.state.status','running') WHERE id='prior-task'`)
-      yield* db.run(sql`UPDATE runtime_execution SET state='recovery_needed',desired_active=1 WHERE session_id='prior-child'`)
+      yield* db.run(
+        sql`UPDATE runtime_execution SET state='recovery_needed',desired_active=1 WHERE session_id='prior-child'`,
+      )
       yield* db.run(sql`DELETE FROM message WHERE id='prior-child-result'`)
       const pending = yield* SessionHandoffRecovery.inspect({ db }, "root", dead, undefined, {
         queueID: key.queueID,
@@ -1207,7 +1384,9 @@ test("a uniquely proven returned Task from a delivered prior root input remains 
         resultAssistantMessageID: "prior-child-result",
         resultState: "completed",
       })
-      const before = yield* db.get(sql`SELECT fence,owner_instance FROM runtime_execution WHERE session_id='prior-child'`)
+      const before = yield* db.get(
+        sql`SELECT fence,owner_instance FROM runtime_execution WHERE session_id='prior-child'`,
+      )
       const claim = yield* SessionHandoffRecovery.claim(
         { db },
         {
@@ -1220,9 +1399,9 @@ test("a uniquely proven returned Task from a delivered prior root input remains 
         () => Effect.void,
       )
       expect(claim.records.map((record) => record.sessionID)).not.toContain("prior-child")
-      expect(yield* db.get(sql`SELECT fence,owner_instance FROM runtime_execution WHERE session_id='prior-child'`)).toEqual(
-        before,
-      )
+      expect(
+        yield* db.get(sql`SELECT fence,owner_instance FROM runtime_execution WHERE session_id='prior-child'`),
+      ).toEqual(before)
     }),
   )
 })
@@ -1260,22 +1439,24 @@ test("recovery inspection bounds candidate-part visits on a large closure", asyn
             parentID: childUserMessageID,
           })})`)
         yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
-          VALUES (${`chain-task-${i}`},${parentAssistantMessageID},${parentSessionID},${500 + i},${500 + i},${JSON.stringify({
-            type: "tool",
-            tool: "task",
-            callID: parentCallID,
-            state: {
-              status: "completed",
-              metadata: {
-                sessionId: childSessionID,
-                messageID: childUserMessageID,
-                parentSessionId: parentSessionID,
-                parentMessageID: parentAssistantMessageID,
-                parentCallID,
-                background: false,
+          VALUES (${`chain-task-${i}`},${parentAssistantMessageID},${parentSessionID},${500 + i},${500 + i},${JSON.stringify(
+            {
+              type: "tool",
+              tool: "task",
+              callID: parentCallID,
+              state: {
+                status: "completed",
+                metadata: {
+                  sessionId: childSessionID,
+                  messageID: childUserMessageID,
+                  parentSessionId: parentSessionID,
+                  parentMessageID: parentAssistantMessageID,
+                  parentCallID,
+                  background: false,
+                },
               },
             },
-          })})`)
+          )})`)
       }
       const metrics = {
         candidatePartVisits: 0,
@@ -1283,11 +1464,20 @@ test("recovery inspection bounds candidate-part visits on a large closure", asyn
         messageDecodeVisits: 0,
         partDecodeVisits: 0,
       }
-      const snapshot = yield* SessionHandoffRecovery.inspect({ db }, "root", () => Effect.succeed("dead" as const), undefined, {
-        queueID: "queue",
-        userMessageID: "user",
-      }, metrics)
-      expect(snapshot.descendants.filter((child) => child.childSessionID.startsWith("bulk-child-")).length).toBe(childCount)
+      const snapshot = yield* SessionHandoffRecovery.inspect(
+        { db },
+        "root",
+        () => Effect.succeed("dead" as const),
+        undefined,
+        {
+          queueID: "queue",
+          userMessageID: "user",
+        },
+        metrics,
+      )
+      expect(snapshot.descendants.filter((child) => child.childSessionID.startsWith("bulk-child-")).length).toBe(
+        childCount,
+      )
       expect(metrics.messageDecodeVisits).toBe(2 + chainCount * 2)
       expect(metrics.partDecodeVisits).toBe(partCount + chainCount + 2)
       expect(metrics.candidatePartVisits).toBeLessThanOrEqual(chainCount + 1)

@@ -2943,6 +2943,14 @@ const layer = Layer.effect(
         const ctx = yield* InstanceState.context
         let structured: unknown
         let step = 0
+        const recoveryFrame = yield* SessionHandoffRecoveryQueue.CurrentFrame
+        const agentInvestigation =
+          recoveryFrame &&
+          (yield* SessionHandoffStore.receipt(
+            database,
+            recoveryFrame.root.sessionID,
+            recoveryFrame.recoveryRequestID,
+          ).pipe(Effect.orDie))?.agentReconciliation
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
         if (recovery || reconcile || manualRecovery) yield* queue.blockForRecovery(sessionID).pipe(Effect.orDie)
         if (reconcile) yield* reconcileCrashTools(sessionID, manualRecovery)
@@ -3021,7 +3029,8 @@ const layer = Layer.effect(
                 !isOrphanedInterruptedTool(part) &&
                 !(part.tool === "StructuredOutput" && lastAssistant?.structured !== undefined),
             ) ?? false
-          const interruptedAssistant = recovery && lastAssistant && !lastAssistant.time.completed
+          const interruptedAssistant =
+            recovery && lastAssistant && (!lastAssistant.time.completed || (agentInvestigation && step === 0))
 
           if (
             lastAssistant?.finish &&
@@ -3042,6 +3051,7 @@ const layer = Layer.effect(
               })
             }
             yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
+            if (yield* SessionHandoffRecoveryQueue.unresolved(database, recoveryFrame).pipe(Effect.orDie)) break
             if (
               !(yield* SessionHandoffNotification.terminalize(database, sessionID, snapshot.boundary).pipe(
                 Effect.orDie,
@@ -3105,6 +3115,7 @@ const layer = Layer.effect(
               overflow: task.overflow,
             })
             if (result === "stop") {
+              if (yield* SessionHandoffRecoveryQueue.unresolved(database, recoveryFrame).pipe(Effect.orDie)) break
               if (
                 !(yield* SessionHandoffNotification.terminalize(database, sessionID, snapshot.boundary).pipe(
                   Effect.orDie,
@@ -3434,6 +3445,7 @@ const layer = Layer.effect(
               .transaction(
                 () =>
                   Effect.gen(function* () {
+                    if (yield* SessionHandoffRecoveryQueue.unresolved(database, recoveryFrame)) return true
                     if (!(yield* SessionHandoffNotification.terminalize(database, sessionID, snapshot.boundary)))
                       return false
                     yield* queue.block(sessionID)
@@ -4044,3 +4056,4 @@ export const node = LayerNode.make({
 })
 
 export * as SessionPrompt from "./prompt"
+import { SessionHandoffRecoveryQueue } from "@opencode-ai/core/session/handoff-recovery-queue"

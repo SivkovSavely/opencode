@@ -118,6 +118,7 @@ const layer = Layer.effect(
     const sessionWatch = yield* SessionWatchTool
     const sessionWatchManage = yield* SessionWatchManageTool
     const sessionControl = yield* SessionControlTool
+    const recoveryDisposition = yield* RecoveryDispositionTool
     const compress = yield* CompressTool
     const read = yield* ReadTool
     const question = yield* QuestionTool
@@ -326,6 +327,7 @@ const layer = Layer.effect(
           sessionWatch: Tool.init(sessionWatch),
           sessionWatchManage: Tool.init(sessionWatchManage),
           sessionControl: Tool.init(sessionControl),
+          recoveryDisposition: Tool.init(recoveryDisposition),
           compress: Tool.init(compress),
           fetch: Tool.init(webfetch),
           todo: Tool.init(todo),
@@ -352,6 +354,7 @@ const layer = Layer.effect(
             tool.edit,
             tool.write,
             tool.task,
+            tool.recoveryDisposition,
             ...(!ManagedSkill.enabled ? [tool.sessionWatch, tool.sessionWatchManage, tool.sessionControl] : []),
             ...(process.env.OPENCODE_MANAGED_PROFILE === "1" ? [tool.compress] : []),
             tool.fetch,
@@ -418,7 +421,10 @@ const layer = Layer.effect(
     })
 
     const tools: Interface["tools"] = Effect.fn("ToolRegistry.tools")(function* (input) {
+      const frame = yield* SessionHandoffRecoveryQueue.CurrentFrame
       const filtered = (yield* all()).filter((tool) => {
+        if (tool.id === RecoveryDispositionTool.id)
+          return Boolean(frame?.agentReconciliation && frame.sessionID === input.sessionID)
         if (ManagedSkill.enabled) return ["bash", "task", "compress", "skill"].includes(tool.id)
         if (tool.id === WebSearchTool.id) {
           return webSearchEnabled(input.providerID, { exa: flags.enableExa, parallel: flags.enableParallel })
@@ -597,3 +603,5 @@ export const node = LayerNode.make({
 })
 
 export * as ToolRegistry from "./registry"
+import { RecoveryDispositionTool } from "./recovery-disposition"
+import { SessionHandoffRecoveryQueue } from "@opencode-ai/core/session/handoff-recovery-queue"

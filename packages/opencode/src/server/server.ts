@@ -105,6 +105,7 @@ const listenEffect: (opts: ListenOptions) => Effect.Effect<EffectListener, unkno
         lineage: process.env.OPENCODE_RUNTIME_LINEAGE ?? runtimeLineage(opts),
         restartSupported: process.env.OPENCODE_RUNTIME_RESTART === "1" || process.env.INVOCATION_ID !== undefined,
         startupRecovery: true,
+        agentReconciliation: process.env.OPENCODE_AGENT_RECONCILIATION === "1",
       },
       runtimeScope,
     )

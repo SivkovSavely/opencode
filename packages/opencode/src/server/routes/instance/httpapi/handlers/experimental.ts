@@ -40,7 +40,14 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const flags = yield* RuntimeFlags.Service
 
     const capabilities = Effect.fn("ExperimentalHttpApi.capabilities")(function* () {
+      const runtime = Option.getOrElse(
+        yield* Effect.serviceOption(RuntimeLifecycle.Service),
+        () => RuntimeLifecycle.current() ?? RuntimeLifecycle.unavailable(),
+      )
       return {
+        ...(runtime.identity.agentReconciliation
+          ? { agentReconciliationRecovery: { version: "same-action/1" as const } }
+          : {}),
         backgroundSubagents: flags.experimentalBackgroundSubagents,
         cooperativeExecutionPause: { version: "cooperative-execution-pause/1" },
         legacyQueuePromptHandoffRecovery: {
@@ -239,3 +246,4 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       .handle("resource", resource)
   }),
 )
+import { RuntimeLifecycle } from "@/server/runtime-lifecycle"

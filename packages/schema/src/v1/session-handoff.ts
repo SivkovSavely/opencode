@@ -140,6 +140,7 @@ export const RecoveryRequest = Schema.Struct({
   expectedDescendantDigest: ID,
   children: Schema.Array(ChildExpectation),
   legacyResourceApproval: optional(LegacyResourceApprovalReference),
+  agentReconciliation: optional(Schema.Literal("same-action/1")),
 }).annotate({ identifier: "SessionHandoffV1.RecoveryRequest", parseOptions: { onExcessProperty: "error" } })
 export interface RecoveryRequest extends Schema.Schema.Type<typeof RecoveryRequest> {}
 export const Boundary = Schema.Struct({
@@ -189,6 +190,29 @@ export const InterruptedResource = Schema.Struct({
   commandSHA256: optional(SHA256),
 }).annotate({ identifier: "SessionHandoffV1.InterruptedResource" })
 export interface InterruptedResource extends Schema.Schema.Type<typeof InterruptedResource> {}
+export const AgentDispositionRequest = Schema.Struct({
+  recoveryRequestID: ID,
+  requestID: ID,
+  partID: ID,
+  disposition: Schema.Literals(["no_remaining_effect", "unresolved"]),
+  evidenceCallIDs: Schema.Array(ID).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
+  reason: ID.check(Schema.isMaxLength(4000)),
+}).annotate({ identifier: "SessionHandoffV1.AgentDispositionRequest", parseOptions: { onExcessProperty: "error" } })
+export interface AgentDispositionRequest extends Schema.Schema.Type<typeof AgentDispositionRequest> {}
+export const AgentReconciliation = Schema.Struct({
+  profile: Schema.Literal("same-action/1"),
+  resources: Schema.Array(InterruptedResource),
+  dispositions: Schema.Array(
+    Schema.Struct({
+      ...AgentDispositionRequest.fields,
+      evidencePartIDs: Schema.Array(ID),
+      assistantMessageID: ID,
+      fence: NonNegativeInt,
+      createdAt: NonNegativeInt,
+    }),
+  ),
+}).annotate({ identifier: "SessionHandoffV1.AgentReconciliation" })
+export interface AgentReconciliation extends Schema.Schema.Type<typeof AgentReconciliation> {}
 export const ChildRecoveryStatus = Schema.Struct({
   link: TaskLink,
   priorFence: NonNegativeInt,
@@ -263,6 +287,7 @@ export const ControlReceipt = Schema.Struct({
   recoveryFence: nullableInt,
   interruptedResources: Schema.Array(InterruptedResource),
   legacyResourceReconciliations: optional(Schema.Array(LegacyResourceReconciliation)),
+  agentReconciliation: optional(AgentReconciliation),
   createdAt: NonNegativeInt,
   updatedAt: NonNegativeInt,
   children: Schema.Array(ChildRecoveryStatus),

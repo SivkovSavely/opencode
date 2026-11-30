@@ -59,6 +59,7 @@ test("only an authenticated false-to-true recovery block is restored, without di
   await run(`${tmp.path}/queue.db`, (db) =>
     Effect.gen(function* () {
       const frame = yield* seed(db, tmp.path)
+      expect(frame.agentReconciliation).toBeUndefined()
       expect(yield* SessionHandoffRecoveryQueue.block({ db }, frame)).toBe("owned")
       const owned = yield* db.get(sql`SELECT * FROM session_handoff_recovery_queue_block`)
       for (let i = 0; i < 2; i++) expect(yield* SessionHandoffRecoveryQueue.block({ db }, frame)).toBe("owned")

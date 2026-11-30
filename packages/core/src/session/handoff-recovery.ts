@@ -407,8 +407,7 @@ function indexGraph(data: Graph, full: Graph, ids: readonly string[], metrics?: 
     const messageParts = partsByMessage.get(messageKey)
     if (messageParts) messageParts.push(item)
     else partsByMessage.set(messageKey, [item])
-    if (value.type !== "tool" || value.tool !== "task" || typeof metadata.sessionId !== "string")
-      continue
+    if (value.type !== "tool" || value.tool !== "task" || typeof metadata.sessionId !== "string") continue
     if (typeof metadata.messageID === "string") {
       const key = canonical([metadata.sessionId, metadata.messageID])
       const invocationParts = taskPartsByChildInput.get(key)
@@ -728,40 +727,40 @@ export const held = Effect.fn("SessionHandoffRecovery.held")(function* (database
 
 function resources(parts: readonly IndexedPart[], probe?: ResourceProbe): InterruptedResource[] {
   return parts.flatMap((part) => {
-      const tool = part.value
-      const state = part.state
-      const metadata = part.metadata
-      const input = part.input
-      if (
-        tool.type !== "tool" ||
-        (state.status !== "running" && state.status !== "pending" && metadata.interrupted !== true)
-      )
-        return []
-      const task = tool.tool === "task"
-      const process =
-        tool.tool === "bash" || tool.tool === "shell" || metadata.pid !== undefined || metadata.processID !== undefined
-      const identity = Option.getOrNull(Schema.decodeUnknownOption(ResourceProcessIdentity)(metadata.processIdentity))
-      const liveness = task ? ("not_applicable" as const) : identity && probe ? probe(identity) : ("unknown" as const)
-      return [
-        {
-          assistantMessageID: part.row.message_id,
-          partID: part.row.id,
-          callID: typeof tool.callID === "string" ? tool.callID : part.row.id,
-          tool: typeof tool.tool === "string" ? tool.tool : "unknown",
-          resourceKind: task ? ("task" as const) : process ? ("process" as const) : ("unknown" as const),
-          resourceRef: typeof metadata.outputPath === "string" ? metadata.outputPath : null,
-          liveness,
-          effect: "uncertain" as const,
-          evidence: task
-            ? "Task result is reported separately; interrupted parent call cannot become successful"
-            : identity && probe
-              ? `verified process identity: ${liveness}`
-              : null,
-          ...(typeof input.command === "string"
-            ? { commandSHA256: createHash("sha256").update(input.command).digest("hex") }
-            : {}),
-        },
-      ]
+    const tool = part.value
+    const state = part.state
+    const metadata = part.metadata
+    const input = part.input
+    if (
+      tool.type !== "tool" ||
+      (state.status !== "running" && state.status !== "pending" && metadata.interrupted !== true)
+    )
+      return []
+    const task = tool.tool === "task"
+    const process =
+      tool.tool === "bash" || tool.tool === "shell" || metadata.pid !== undefined || metadata.processID !== undefined
+    const identity = Option.getOrNull(Schema.decodeUnknownOption(ResourceProcessIdentity)(metadata.processIdentity))
+    const liveness = task ? ("not_applicable" as const) : identity && probe ? probe(identity) : ("unknown" as const)
+    return [
+      {
+        assistantMessageID: part.row.message_id,
+        partID: part.row.id,
+        callID: typeof tool.callID === "string" ? tool.callID : part.row.id,
+        tool: typeof tool.tool === "string" ? tool.tool : "unknown",
+        resourceKind: task ? ("task" as const) : process ? ("process" as const) : ("unknown" as const),
+        resourceRef: typeof metadata.outputPath === "string" ? metadata.outputPath : null,
+        liveness,
+        effect: "uncertain" as const,
+        evidence: task
+          ? "Task result is reported separately; interrupted parent call cannot become successful"
+          : identity && probe
+            ? `verified process identity: ${liveness}`
+            : null,
+        ...(typeof input.command === "string"
+          ? { commandSHA256: createHash("sha256").update(input.command).digest("hex") }
+          : {}),
+      },
+    ]
   })
 }
 
@@ -1024,9 +1023,7 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
       )
         return true
       const input =
-        typeof candidate.metadata.messageID === "string"
-          ? historyByID.get(candidate.metadata.messageID)
-          : undefined
+        typeof candidate.metadata.messageID === "string" ? historyByID.get(candidate.metadata.messageID) : undefined
       return input?.value.role === "user"
     })
     const historyData = history.map((message) => message.row)
@@ -1037,7 +1034,11 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
     const queueStates = queueStatesBySession.get(id) ?? []
     const resultsByInput = new Map<string, IndexedMessage>()
     for (const message of history) {
-      if (message.value.role !== "assistant" || message.value.summary === true || typeof message.value.parentID !== "string")
+      if (
+        message.value.role !== "assistant" ||
+        message.value.summary === true ||
+        typeof message.value.parentID !== "string"
+      )
         continue
       const result = resultsByInput.get(message.value.parentID)
       if (!result || message.row.position > result.row.position) resultsByInput.set(message.value.parentID, message)
@@ -1059,10 +1060,14 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
         .map((message) => message.row.id),
     )
     const selected = candidates.filter(
-      (part) => part.metadata.messageID === latestInput?.id && callers.get(indexKey(part.row.session_id, part.row.message_id)) === "current",
+      (part) =>
+        part.metadata.messageID === latestInput?.id &&
+        callers.get(indexKey(part.row.session_id, part.row.message_id)) === "current",
     )
     const historical = candidates.filter(
-      (part) => part.metadata.messageID === latestInput?.id && callers.get(indexKey(part.row.session_id, part.row.message_id)) === "historical",
+      (part) =>
+        part.metadata.messageID === latestInput?.id &&
+        callers.get(indexKey(part.row.session_id, part.row.message_id)) === "historical",
     )
     const historicalPart =
       historical.length === 1 && current.length === 1 && historical[0] === current[0] ? historical[0] : undefined
@@ -1073,7 +1078,7 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
     const part =
       selected.length === 1
         ? selected[0]
-        : historicalPart ?? (candidates.length === 1 && historical.length === 0 ? candidates[0] : undefined)
+        : (historicalPart ?? (candidates.length === 1 && historical.length === 0 ? candidates[0] : undefined))
     const tool = part?.value ?? {}
     const metadata = part?.metadata ?? {}
     const parent = part && sessionsByID.get(part.row.session_id)
@@ -1131,8 +1136,7 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
       const frozen = candidate.metadata
       const caller = index.messages.get(indexKey(candidate.row.session_id, candidate.row.message_id))
       const parent = sessionsByID.get(candidate.row.session_id)
-      const input =
-        typeof frozen.messageID === "string" ? historyByID.get(frozen.messageID) : undefined
+      const input = typeof frozen.messageID === "string" ? historyByID.get(frozen.messageID) : undefined
       const user = input?.value ?? {}
       const model = object(user.model)
       const selected = object(frozen.model)
@@ -1226,9 +1230,10 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
           message.value.role === "user" ||
           (message.value.role === "assistant" && invocationIDs.has(message.value.parentID)),
       ) &&
-      historyParts.every((part) =>
-        historyByID.has(part.row.message_id) &&
-        (part.value.type !== "tool" || historyByID.get(part.row.message_id)?.value.role === "assistant"),
+      historyParts.every(
+        (part) =>
+          historyByID.has(part.row.message_id) &&
+          (part.value.type !== "tool" || historyByID.get(part.row.message_id)?.value.role === "assistant"),
       )
     )
     const latest = history.reduce<IndexedMessage | undefined>(
@@ -1391,6 +1396,7 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
     requestID?: string
     recoveryRevision?: number
     legacyResourceReconciliations?: readonly SessionHandoffV1.LegacyResourceReconciliation[]
+    agentReconciliation?: boolean
   },
   liveness: (sessionID: string) => Effect.Effect<Liveness>,
   rootTransition: (database: Connection) => Effect.Effect<A, E>,
@@ -1474,9 +1480,31 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
             ["bash", "shell"].includes(resource.tool),
         )
         const reconciliations = input.legacyResourceReconciliations ?? []
-        if (unknownShells.length !== reconciliations.length)
+        if (input.agentReconciliation) {
+          const history = yield* SessionHandoffStore.lookup(connection, {
+            sessionID: input.sessionID,
+            queueID: enrolled.queue_id,
+            userMessageID: enrolled.user_message_id,
+          })
+          if (
+            terminalRoot ||
+            !input.requestID ||
+            input.recoveryRevision === undefined ||
+            reconciliations.length ||
+            children.length ||
+            unknownShells.length === 0 ||
+            snapshot.descendants.some((child) => child.resultState !== "completed") ||
+            unknownShells.some(
+              (item) =>
+                item.sessionID !== input.sessionID ||
+                !history?.assistants.some((assistant) => assistant.messageID === item.resource.assistantMessageID),
+            )
+          )
+            return yield* new RecoveryError({ code: "unresolved_resource" })
+        }
+        if (!input.agentReconciliation && unknownShells.length !== reconciliations.length)
           return yield* new RecoveryError({ code: "unresolved_resource" })
-        for (const { sessionID, resource } of unknownShells) {
+        for (const { sessionID, resource } of input.agentReconciliation ? [] : unknownShells) {
           const matches = reconciliations.filter(
             (item) =>
               item.sessionID === sessionID &&
@@ -1549,6 +1577,40 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
           if (!part) continue
           const value = object(json(part.data))
           const state = object(value.state)
+          if (input.agentReconciliation && unknownShells.some((item) => item.resource.partID === resource.partID)) {
+            const metadata = object(state.metadata)
+            const error = [
+              `Same-action recovery investigation ${input.requestID}; interrupted call ${resource.callID} (${resource.partID}). No result is known. Effects remain uncertain and physical liveness is unknown.`,
+              "Do not replay this call or execute incomplete input fragments. Partial output is diagnostic, not success. Investigate using normal tool discipline on the original action; preserve completed evidence and validation requirements. No new operation or user authorization is granted.",
+              "Before quiet settlement, record a typed recovery_disposition for this exact call using completed inspection evidence. Ordinary text or tool output cannot settle the effect. Leave unresolved effects held.",
+              typeof metadata.output === "string" ? `Partial output (not a result):\n${metadata.output}` : "",
+              state.status === "error" && typeof state.error === "string"
+                ? `Previous interruption notice:\n${state.error}`
+                : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n")
+            yield* tx.run(
+              sql`UPDATE part SET data=${JSON.stringify({
+                ...value,
+                state: {
+                  status: "error",
+                  input: state.status === "pending" ? {} : (state.input ?? {}),
+                  error,
+                  metadata: {
+                    ...metadata,
+                    interrupted: true,
+                    crashInterrupted: true,
+                    handoffRecovery: true,
+                    agentReconciliationRequestID: input.requestID,
+                    ...(state.status === "pending" ? { crashRawInput: state.raw } : {}),
+                  },
+                  time: { ...object(state.time), end: Date.now() },
+                },
+              })}, time_updated=${Date.now()} WHERE id=${part.id}`,
+            )
+            continue
+          }
           if (state.status !== "running" && state.status !== "pending") continue
           if (unknownShells.some((item) => item.resource.partID === resource.partID)) continue
           yield* tx.run(

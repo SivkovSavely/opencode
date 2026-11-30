@@ -151,6 +151,11 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
   }
   const retry = yield* SessionHandoffStore.retryRequest(database, identity)
   if (retry) return yield* Schema.decodeUnknownEffect(SessionHandoffV1.ControlReceipt)(retry)
+  if (request.agentReconciliation && (!runtime.identity.agentReconciliation || request.legacyResourceApproval))
+    return yield* new HandoffError({
+      code: "unresolved_resource",
+      message: "Same-action investigation requires an explicitly enabled runtime and cannot combine legacy approvals",
+    })
   if (yield* SessionCooperativePause.active(database, sessionID))
     return yield* new HandoffError({
       code: "pending_conflict",
@@ -182,6 +187,18 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
             current.recoveryRevision !== request.expectedRecoveryRevision
           )
             return yield* new HandoffError({ code: "stale_context", message: "Recovery identity or revision changed" })
+          if (
+            request.agentReconciliation &&
+            (current.pendingRequestID ||
+              (yield* SessionCooperativePause.active(connection, sessionID)) ||
+              (yield* connection.db.get(
+                sql`SELECT 1 FROM session_queue_state WHERE session_id=${sessionID} AND paused=1`,
+              )))
+          )
+            return yield* new HandoffError({
+              code: "pending_conflict",
+              message: "Same-action investigation cannot overtake pending controls or pause",
+            })
           const snapshot = yield* SessionHandoffRecovery.inspect(
             connection,
             sessionID,
@@ -189,6 +206,20 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
             RuntimeLifecycle.processLiveness,
             identity,
           )
+          if (
+            request.agentReconciliation &&
+            (current.state === "terminal" ||
+              canonical(current.effectiveSelection) !== canonical(request.target) ||
+              snapshot.descendants.some(
+                (child) =>
+                  child.proof !== "verified" || child.state !== "terminal" || child.resultState !== "completed",
+              ))
+          )
+            return yield* new HandoffError({
+              code: "unresolved_resource",
+              message:
+                "Same-action investigation requires the original selection, active root, and verified completed children",
+            })
           // V1 has no qualified held-notification delivery operation. Do not claim a recovery that cannot restore.
           if (current.state !== "terminal")
             for (const child of snapshot.descendants) {
@@ -303,6 +334,17 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
             recoveryFence: null,
             interruptedResources: snapshot.interruptedResources,
             ...(legacyResourceReconciliations ? { legacyResourceReconciliations } : {}),
+            ...(request.agentReconciliation
+              ? {
+                  agentReconciliation: {
+                    profile: request.agentReconciliation,
+                    resources: snapshot.interruptedResources.filter(
+                      (resource) => resource.resourceKind === "process" && resource.liveness === "unknown",
+                    ),
+                    dispositions: [],
+                  },
+                }
+              : {}),
             children: snapshot.descendants.flatMap((child) =>
               child.link && child.fence !== null
                 ? [
@@ -368,6 +410,7 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
               requestID: request.requestID,
               recoveryRevision: request.expectedRecoveryRevision,
               legacyResourceReconciliations,
+              agentReconciliation: Boolean(request.agentReconciliation),
             },
             runtime.verifyOwner,
             (db) =>
@@ -513,15 +556,17 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
       (record) =>
         instances.provide(
           { directory: record.directory },
-          prompt
-            .recover(SessionID.make(record.sessionID), record.fence)
-            .pipe(
-              Effect.flatMap((result) =>
-                record.sessionID === sessionID && (!result || result.info.role !== "assistant" || result.info.error)
+          prompt.recover(SessionID.make(record.sessionID), record.fence).pipe(
+            Effect.flatMap((result) =>
+              Effect.gen(function* () {
+                const unresolved = yield* SessionHandoffRecoveryQueue.unresolved(database, record.recoveryQueueFrame)
+                return yield* record.sessionID === sessionID &&
+                (unresolved || !result || result.info.role !== "assistant" || result.info.error)
                   ? Effect.die(new Error("Guarded root continuation did not persist a successful assistant result"))
-                  : update(false),
-              ),
+                  : update(false)
+              }),
             ),
+          ),
         ),
       () => update(true),
       (connection) => capture(false, connection, true),
