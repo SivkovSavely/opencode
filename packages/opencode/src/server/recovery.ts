@@ -3,7 +3,9 @@ import { Cause, Context, Effect, Exit, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionHandoffNotification } from "@opencode-ai/core/session/handoff-notification"
 import { SessionHandoffRecovery } from "@opencode-ai/core/session/handoff-recovery"
+import { InstanceRef, WorkspaceRef } from "../effect/instance-ref"
 import { InstanceStore } from "../project/instance-store"
+import { Project } from "../project/project"
 import { Session } from "../session/session"
 import { SessionPrompt } from "../session/prompt"
 import { RuntimeLifecycle } from "./runtime-lifecycle"
@@ -90,10 +92,11 @@ export const foregroundSettlementComplete = Effect.fn("ServerRecovery.foreground
 export const settleForeground = Effect.fn("ServerRecovery.settleForeground")(function* (input: {
   database: Database.Interface
   sessions: Session.Interface
+  projects?: Project.Interface
   record: ForegroundTaskRecord
   result?: SessionV1.WithParts
 }) {
-  const { database, sessions, record, result } = input
+  const { database, sessions, projects, record, result } = input
   const parentID = record.parentSessionID
   const parentMessageID = record.parentMessageID
   const parentCallID = record.parentCallID
@@ -109,11 +112,26 @@ export const settleForeground = Effect.fn("ServerRecovery.settleForeground")(fun
   const databaseService = yield* Effect.promise(() => import("@opencode-ai/core/database/database"))
   const { sql } = yield* Effect.promise(() => import("drizzle-orm"))
   const { renderOutput } = yield* Effect.promise(() => import("../tool/task"))
+  const parentSessionID = SessionID.make(parentID)
   const getMessage = (sessionID: ReturnType<typeof SessionID.make>, messageID: ReturnType<typeof MessageID.make>) =>
     MessageV2.get({ sessionID, messageID }).pipe(
       Effect.provideService(databaseService.Database.Service, database),
       Effect.catchTag("NotFoundError", () => Effect.succeed(undefined)),
     )
+
+  function withParentLocation<A, E, R>(effect: Effect.Effect<A, E, R>) {
+    if (!projects) return effect
+    return Effect.gen(function* () {
+      // Resolve event routing in the same transaction as settlement, without booting the project.
+      const parent = yield* sessions.get(parentSessionID)
+      const project = yield* projects.get(parent.projectID)
+      if (!project) return yield* Effect.die(new Error("Missing project for foreground Task recovery"))
+      return yield* effect.pipe(
+        Effect.provideService(InstanceRef, { directory: parent.directory, worktree: project.worktree, project }),
+        Effect.provideService(WorkspaceRef, parent.workspaceID),
+      )
+    })
+  }
 
   yield* database.db.transaction(
     () =>
@@ -133,7 +151,6 @@ export const settleForeground = Effect.fn("ServerRecovery.settleForeground")(fun
           })
           return
         }
-        const parentSessionID = SessionID.make(parentID)
         const message = yield* getMessage(parentSessionID, MessageID.make(parentMessageID))
         if (!message || message.info.role !== "assistant") {
           yield* Effect.logWarning("foreground Task recovery could not find the original assistant message", {
@@ -311,7 +328,7 @@ export const settleForeground = Effect.fn("ServerRecovery.settleForeground")(fun
           parentCallID: record.parentCallID,
           outcome: part.state.status === "running" ? outcome.state : part.state.status,
         })
-      }),
+      }).pipe(withParentLocation),
     { behavior: "immediate" },
   )
 })
@@ -328,6 +345,7 @@ export const layer = Layer.effect(
     const database = yield* Database.Service
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
+    const projects = yield* Project.Service
     runtime.bindDatabase(database)
     return Service.of({
       initialize: Effect.gen(function* () {
@@ -353,7 +371,7 @@ export const layer = Layer.effect(
           instance: runtime.identity.instance,
           restartSupported: runtime.identity.restartSupported,
         })
-        const childPrompts = new Map<string, SessionPrompt.PromptInput>()
+        const childPrompts = new Map<string, Effect.Effect<SessionPrompt.PromptInput>>()
         // SQLite calls and already-resolved imports need not give timers a turn.
         let yieldAt = performance.now() + 10
         let records = 0
@@ -366,8 +384,8 @@ export const layer = Layer.effect(
         started = diagnostics ? performance.now() : 0
         yield* phase("stale parent reconstruction", started)
         // Reconstruction requires an existing child with this projected parent.
-        const staleParents = yield* database.db.all<{ session_id: string; directory: string }>(sql`
-          SELECT e.session_id, e.directory FROM runtime_execution e
+        const staleParents = yield* database.db.all<{ session_id: string }>(sql`
+          SELECT e.session_id FROM runtime_execution e
           WHERE e.owner_lineage = ${runtime.identity.lineage}
             AND e.desired_active = 1 AND e.state IN ('active', 'waiting_child', 'completed')
             AND EXISTS (SELECT 1 FROM session s WHERE s.parent_id = e.session_id)
@@ -381,17 +399,16 @@ export const layer = Layer.effect(
           if (protectedIDs.has(parent.session_id) || (yield* SessionHandoffRecovery.held(database, parent.session_id)))
             continue
           if ((yield* runtime.verifyOwner(parent.session_id)) !== "dead") continue
-          reconstructed += yield* store
-            .provide({ directory: parent.directory }, reconstructChildren(parent.session_id))
-            .pipe(
-              Effect.catchCause((cause) => {
-                const error = Cause.squash(cause)
-                return Effect.logWarning("Task child reconstruction failed; parent history will remain recoverable", {
-                  parentSessionID: parent.session_id,
-                  errorType: error instanceof Error ? error.name : typeof error,
-                }).pipe(Effect.as(0))
-              }),
-            )
+          // Startup must not await project plugins: their SDK may call this same HTTP handler.
+          reconstructed += yield* reconstructChildren(parent.session_id).pipe(
+            Effect.catchCause((cause) => {
+              const error = Cause.squash(cause)
+              return Effect.logWarning("Task child reconstruction failed; parent history will remain recoverable", {
+                parentSessionID: parent.session_id,
+                errorType: error instanceof Error ? error.name : typeof error,
+              }).pipe(Effect.as(0))
+            }),
+          )
         }
         yield* phase("stale parent reconstruction", started, {
           parents: staleParents.length,
@@ -459,7 +476,7 @@ export const layer = Layer.effect(
             continue
           }
           if (yield* SessionHandoffRecovery.held(database, child.session_id)) continue
-          const result = yield* store.provide({ directory: record.directory }, childResult(record)).pipe(
+          const result = yield* childResult(record).pipe(
             Effect.catchCause((cause) => {
               const error = Cause.squash(cause)
               return Effect.logWarning("completed foreground Task result could not be loaded", {
@@ -470,19 +487,17 @@ export const layer = Layer.effect(
             }),
           )
           if (result) resultsLoaded++
-          if (result)
-            yield* store
-              .provide({ directory: record.directory }, settleForeground({ database, sessions, record, result }))
-              .pipe(
-                Effect.catchCause((cause) => {
-                  const error = Cause.squash(cause)
-                  return Effect.logWarning("completed foreground Task result could not be persisted", {
-                    childSessionID: record.sessionID,
-                    parentSessionID: record.parentSessionID,
-                    errorType: error instanceof Error ? error.name : typeof error,
-                  })
-                }),
-              )
+          if (!result || !record.parentSessionID) continue
+          yield* settleForeground({ database, sessions, projects, record, result }).pipe(
+            Effect.catchCause((cause) => {
+              const error = Cause.squash(cause)
+              return Effect.logWarning("completed foreground Task result could not be persisted", {
+                childSessionID: record.sessionID,
+                parentSessionID: record.parentSessionID,
+                errorType: error instanceof Error ? error.name : typeof error,
+              })
+            }),
+          )
         }
         yield* phase("completed foreground reconciliation", started, {
           children: children.length,
@@ -501,11 +516,9 @@ export const layer = Layer.effect(
                 if (result && record.parentMode === "background") yield* notifyBackground(record, result)
                 return
               }
-              const result = yield* prompt.recover(
-                SessionID.make(record.sessionID),
-                record.fence,
-                childPrompts.get(record.sessionID),
-              )
+              const prepare = childPrompts.get(record.sessionID)
+              const input = prepare ? yield* prepare : undefined
+              const result = yield* prompt.recover(SessionID.make(record.sessionID), record.fence, input)
               if (record.parentMode === "foreground") yield* settleForeground({ database, sessions, record, result })
             }),
           ),
@@ -604,28 +617,6 @@ export const layer = Layer.effect(
                   continue
                 if (existing && metadata.background === true && existing.parent_mode !== "background")
                   yield* runtime.setParentMode(childSessionID, "background")
-                const resolved =
-                  process.env.OPENCODE_MANAGED_PROFILE === "1"
-                    ? [{ type: "text" as const, text: taskInput.prompt }]
-                    : yield* prompt.resolvePromptParts(taskInput.prompt)
-                const input = {
-                  sessionID: childID,
-                  messageID: MessageID.make(childMessageID),
-                  agent,
-                  model: { modelID: model.modelID, providerID: model.providerID },
-                  variant:
-                    metadata.inheritVariant === true
-                      ? message.info.variant
-                      : typeof metadata.variant === "string"
-                        ? metadata.variant
-                        : undefined,
-                  idempotent: true,
-                  noReply: true,
-                  parts: resolved.map((item, index) => ({
-                    ...item,
-                    id: PartID.ascending(`prt_task_recovery_${childMessageID}_${index}`),
-                  })),
-                } satisfies SessionPrompt.PromptInput
                 const recovered = existing
                   ? true
                   : yield* runtime.reconstructChild({
@@ -637,7 +628,36 @@ export const layer = Layer.effect(
                       parentMode: metadata.background === true ? "background" : "foreground",
                     })
                 if (recovered) {
-                  childPrompts.set(childSessionID, input)
+                  const template = taskInput.prompt
+                  const variant =
+                    metadata.inheritVariant === true
+                      ? message.info.variant
+                      : typeof metadata.variant === "string"
+                        ? metadata.variant
+                        : undefined
+                  const resolve: Effect.Effect<SessionPrompt.PromptInput["parts"]> =
+                    process.env.OPENCODE_MANAGED_PROFILE === "1"
+                      ? Effect.succeed([{ type: "text", text: template }])
+                      : prompt.resolvePromptParts(template)
+                  // Resolve file/agent references only inside the claimed child's project.
+                  childPrompts.set(
+                    childSessionID,
+                    resolve.pipe(
+                      Effect.map((parts) => ({
+                        sessionID: childID,
+                        messageID: MessageID.make(childMessageID),
+                        agent,
+                        model: { modelID: model.modelID, providerID: model.providerID },
+                        variant,
+                        idempotent: true,
+                        noReply: true,
+                        parts: parts.map((item, index) => ({
+                          ...item,
+                          id: PartID.ascending(`prt_task_recovery_${childMessageID}_${index}`),
+                        })),
+                      })),
+                    ),
+                  )
                   count++
                 }
               }

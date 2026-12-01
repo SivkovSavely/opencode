@@ -3,6 +3,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { Project } from "../../src/project/project"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionHandoffRecovery } from "@opencode-ai/core/session/handoff-recovery"
@@ -419,7 +420,14 @@ integration.live(
       const runtime = RuntimeLifecycle.make({ lineage: randomUUID() }, yield* Effect.scope)
       const context = yield* Layer.build(
         AppNodeBuilderV1.build(
-          LayerNode.group([Session.node, SessionPrompt.node, InstanceStore.node, Database.node, SessionProjector.node]),
+          LayerNode.group([
+            Session.node,
+            SessionPrompt.node,
+            InstanceStore.node,
+            Project.node,
+            Database.node,
+            SessionProjector.node,
+          ]),
         ).pipe(Layer.provide(Layer.succeed(RuntimeLifecycle.Service)(runtime))),
       )
       const database = Context.get(context, Database.Service)

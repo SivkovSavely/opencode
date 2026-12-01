@@ -9,8 +9,167 @@ import { reply } from "../../lib/llm-server"
 import { cliIt } from "../../lib/cli-process"
 import { testProviderConfig } from "../../lib/test-provider"
 import { createOpencodeClient } from "@opencode-ai/sdk/v2"
+import { Database } from "bun:sqlite"
+import { mkdir, writeFile } from "node:fs/promises"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
+import { RuntimeLifecycle } from "../../../src/server/runtime-lifecycle"
 
 describe("opencode run (non-interactive subprocess)", () => {
+  cliIt.live(
+    "does not bootstrap a historical project to inspect a completed Task tree",
+    ({ home, llm, opencode }) =>
+      Effect.gen(function* () {
+        const owner = RuntimeLifecycle.processIdentity()
+        if (!owner) return // Durable owner liveness requires /proc.
+        const history = path.join(home, "history")
+        const plugin = path.join(history, "startup.mjs")
+        const env = {
+          OPENCODE_CONFIG: "",
+          OPENCODE_CONFIG_DIR: "",
+          OPENCODE_DB: path.join(home, "history.sqlite"),
+          OPENCODE_PURE: "0",
+          OPENCODE_STARTUP_RECOVERY_DIAGNOSTICS: "1",
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({
+            ...testProviderConfig(llm.url),
+            command: { check: { template: "$ARGUMENTS" } },
+            plugin: [pathToFileURL(plugin).href],
+          }),
+        }
+        yield* Effect.promise(async () => {
+          const config = path.join(home, ".config", "opencode")
+          // The fixture plugin has no dependencies; keep Config's dependency check offline.
+          await mkdir(path.join(config, "node_modules"), { recursive: true })
+          await writeFile(
+            path.join(config, "package-lock.json"),
+            JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }),
+          )
+          await mkdir(history)
+          await writeFile(
+            plugin,
+            `export default { id: 'startup-test', server: async ({ directory, client }) => {
+              if (directory !== ${JSON.stringify(history)}) return {}
+              await Bun.write(${JSON.stringify(path.join(home, "plugin-started"))}, 'requesting log')
+              const { data } = await client.app.log({ body: { service: 'startup-test', level: 'info', message: 'plugin initialized' } })
+              if (data !== true) throw new Error('SDK request failed')
+              console.error('historical plugin: log returned')
+              return {}
+            } }`,
+          )
+        })
+
+        yield* llm.text("historical response")
+        opencode.expectExit(
+          yield* opencode.run("historical prompt", {
+            env,
+            extraArgs: ["--pure", "--dir", history, "--title", "Historical parent"],
+          }),
+          0,
+        )
+        // Model a completed Task tree whose embedded owner is gone (the pid was reused).
+        const parentID = yield* Effect.sync(() => {
+          using db = new Database(env.OPENCODE_DB)
+          db.run(
+            `
+              INSERT INTO runtime_execution (id, session_id, directory, owner_lineage, owner_instance,
+                owner_host, owner_machine_id, owner_boot_id, owner_pid_namespace, owner_pid, owner_start_time,
+                fence, state, desired_active, time_created, time_updated)
+              SELECT id, id, directory, ?, 'stale-owner', ?, ?, ?, ?, ?, ?,
+                1, 'completed', 1, time_created, time_updated FROM session
+              WHERE directory = ? AND title = 'Historical parent'
+            `,
+            [
+              `embedded:${env.OPENCODE_DB}`,
+              owner.host,
+              owner.machineID,
+              owner.bootID,
+              owner.pidNamespace,
+              owner.pid,
+              `${owner.startTime}0`,
+              history,
+            ],
+          )
+          db.run(
+            `
+              INSERT INTO session (id, parent_id, project_id, directory, slug, title, version, time_created, time_updated)
+              SELECT 'ses_startup_child', s.id, s.project_id, s.directory, 'child', 'Historical child', s.version,
+                     s.time_created, s.time_updated
+              FROM session s JOIN runtime_execution e ON e.session_id = s.id WHERE s.directory = ?
+            `,
+            [history],
+          )
+          const parents = db.query<{ session_id: string }, []>("SELECT session_id FROM runtime_execution").all()
+          expect(parents).toHaveLength(1)
+          return parents[0]?.session_id
+        })
+
+        yield* llm.text("pure response")
+        const pure = yield* opencode.run("check startup", {
+          env,
+          extraArgs: ["--pure", "--dir", home],
+          printLogs: true,
+        })
+        opencode.expectExit(pure, 0)
+        expect(pure.stdout).toBe("pure response\n")
+        expect(pure.stderr).toMatch(/phase="stale parent reconstruction" .*parents=1 histories=1 .*reconstructed=0/)
+
+        // Simulate the child completing before its foreground result reached the parent call.
+        yield* Effect.sync(() => {
+          using db = new Database(env.OPENCODE_DB)
+          db.exec(`
+            INSERT INTO message (id, session_id, time_created, time_updated, data)
+            SELECT 'msg_startup_child', 'ses_startup_child', time_created, time_updated, data
+            FROM message WHERE session_id = (SELECT session_id FROM runtime_execution)
+              AND json_extract(data, '$.role') = 'assistant';
+            INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+            SELECT 'prt_startup_task', id, session_id, time_created, time_updated,
+              '{"type":"tool","tool":"task","callID":"startup-task","state":{
+                "status":"running","time":{"start":1},"input":{"prompt":"Historical task"},
+                "metadata":{"sessionId":"ses_startup_child"}}}'
+            FROM message WHERE session_id = (SELECT session_id FROM runtime_execution)
+              AND json_extract(data, '$.role') = 'assistant';
+            INSERT INTO runtime_execution (id, session_id, directory, owner_lineage, owner_instance,
+              fence, state, desired_active, time_created, time_updated,
+              parent_session_id, parent_message_id, parent_call_id, parent_mode)
+            SELECT 'ses_startup_child', 'ses_startup_child', e.directory, e.owner_lineage, e.owner_instance,
+              1, 'completed', 1, e.time_created, e.time_updated, e.session_id, p.message_id, 'startup-task', 'foreground'
+            FROM runtime_execution e JOIN part p ON p.session_id = e.session_id WHERE p.id = 'prt_startup_task';
+          `)
+        })
+
+        yield* llm.text("normal response")
+        const normal = yield* opencode.run("check startup", { command: "check", env, extraArgs: ["--dir", home] })
+        opencode.expectExit(normal, 0)
+        expect(normal.stdout).toBe("normal response\n")
+        expect(yield* Effect.promise(() => Bun.file(path.join(home, "plugin-started")).exists())).toBe(false)
+        yield* Effect.sync(() => {
+          using db = new Database(env.OPENCODE_DB, { readonly: true })
+          expect(
+            db
+              .query("SELECT json_extract(data, '$.state.status') AS status FROM part WHERE id = 'prt_startup_task'")
+              .get(),
+          ).toEqual({ status: "completed" })
+        })
+
+        yield* llm.text("continued response")
+        const continued = yield* opencode.run("followup", {
+          env,
+          extraArgs: ["--dir", history, "--continue"],
+          printLogs: true,
+        })
+        opencode.expectExit(continued, 0)
+        expect(continued.stdout).toBe("continued response\n")
+        expect(continued.stderr).toContain("historical plugin: log returned")
+        yield* Effect.sync(() => {
+          using db = new Database(env.OPENCODE_DB, { readonly: true })
+          expect(db.query(`SELECT session_id FROM part WHERE json_extract(data, '$.text') = 'followup'`).all()).toEqual(
+            [{ session_id: parentID }],
+          )
+        })
+      }),
+    60_000,
+  )
+
   for (const command of [false, true]) {
     cliIt.concurrent(
       `paired model reference ${command ? "command" : "prompt"} resolves a suffix and explicit override`,

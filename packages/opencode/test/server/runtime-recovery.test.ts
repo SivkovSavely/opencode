@@ -19,6 +19,7 @@ import path from "node:path"
 import { AppNodeBuilderV1 } from "../../src/effect/app-node-builder-v1"
 import { AppRuntime } from "../../src/effect/app-runtime"
 import { InstanceStore } from "../../src/project/instance-store"
+import { Project } from "../../src/project/project"
 import { ServerRecovery } from "../../src/server/recovery"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { RuntimeLifecycle } from "../../src/server/runtime-lifecycle"
@@ -47,7 +48,14 @@ describe("startup recovery workload", () => {
         const lineage = randomUUID()
         const runtime = RuntimeLifecycle.make({ lineage, startupRecovery: true }, yield* Effect.scope)
         const app = AppNodeBuilderV1.build(
-          LayerNode.group([Session.node, Database.node, InstanceStore.node, SessionProjector.node, SessionPrompt.node]),
+          LayerNode.group([
+            Session.node,
+            Database.node,
+            InstanceStore.node,
+            Project.node,
+            SessionProjector.node,
+            SessionPrompt.node,
+          ]),
         ).pipe(Layer.provide(Layer.succeed(RuntimeLifecycle.Service)(runtime)))
         const context = yield* Layer.build(app)
         const database = Context.get(context, Database.Service)
