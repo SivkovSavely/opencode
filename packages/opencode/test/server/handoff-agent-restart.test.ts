@@ -27,7 +27,7 @@ async function poll<T>(name: string, read: () => Promise<T | undefined>, duratio
   throw new Error(`Timed out: ${name}`)
 }
 
-for (const syntax of ["while", "until"] as const)
+for (const syntax of ["while", "until", "single"] as const)
   it.live(
     `agent-led same-action investigation survives an actual crash without journal or shell matching: ${syntax}`,
     () =>
@@ -153,13 +153,11 @@ for (const syntax of ["while", "until"] as const)
         }
         const command = `printf x >> '${launches}'; ${syntax === "while" ? `while test -e '${gate}'` : `until test ! -e '${gate}'`}; do sleep 0.05; done`
         yield* llm.push(
-          reply()
-            .wait(initialGate.promise)
-            .tool("task", {
-              description: "terminal evidence 0",
-              subagent_type: "general",
-              prompt: "Return benchmark evidence 0 without tools.",
-            }),
+          reply().wait(initialGate.promise).tool("task", {
+            description: "terminal evidence 0",
+            subagent_type: "general",
+            prompt: "Return benchmark evidence 0 without tools.",
+          }),
         )
         for (let index = 0; index < 9; index++) {
           yield* llm.push(
@@ -233,19 +231,72 @@ for (const syntax of ["while", "until"] as const)
             180_000,
           ),
         )
-        for (const index of [0, 1, 2])
+        for (const index of [0, 1, 2]) {
+          const source = yield* Effect.promise(
+            async () => (await sdk.session.create({ title: `disposable watch source ${index}`, agent: "build" })).data!,
+          )
+          // Register only in this fixture-owned database; real source execution journals the event,
+          // and the production watch worker admits the notification through its normal queue path.
+          yield* Effect.sync(() => {
+            using db = new Database(database)
+            const scopes = [session, source, session].map((item) => ({
+              sessionID: item.id,
+              projectID: item.projectID,
+              directory,
+            }))
+            const watch = {
+              id: `ordinary-watch-${index}`,
+              owner: session.id,
+              source: source.id,
+              destination: session.id,
+              events: ["completed"],
+              mode: "once",
+              delivery: "auto",
+              limit: 1,
+            }
+            db.run(
+              `INSERT INTO session_watch
+              (id,owner_id,source_id,destination_id,scopes,submission,events,mode,delivery,status,after_sequence,accepted,maximum,time_created)
+              VALUES (?,?,?,?,?,?,?,'once','auto','active',0,0,1,?)`,
+              [
+                watch.id,
+                session.id,
+                source.id,
+                session.id,
+                JSON.stringify(scopes),
+                JSON.stringify(watch),
+                '["completed"]',
+                Date.now(),
+              ],
+            )
+          })
+          yield* llm.push(reply().text(`Disposable source ${index} completed`).stop())
           yield* Effect.promise(() =>
-            sdk.session.queueSubmit({
-              sessionID: session.id,
-              id: `watch-${index}`,
-              payload: {
-                kind: "prompt",
-                agent: "build",
-                model: { providerID: "test", modelID: "test-model" },
-                parts: [{ type: "text", text: `Ordinary pending watch ${index}; do not overtake.` }],
-              },
+            sdk.session.prompt({
+              sessionID: source.id,
+              agent: "build",
+              model: { providerID: "test", modelID: "test-model" },
+              parts: [{ type: "text", text: "Complete this disposable watch source without tools." }],
             }),
           )
+        }
+        yield* Effect.promise(() =>
+          poll("three actual ordinary watches accepted behind original worker", async () => {
+            using db = new Database(database, { readonly: true })
+            const rows = db
+              .query(
+                `SELECT q.id FROM session_queue q JOIN session_watch_delivery d ON d.queue_id=q.id
+            JOIN session_watch w ON w.id=d.watch_id JOIN session_watch_event e ON e.id=d.event_id
+            JOIN session_watch_execution x ON x.id=e.execution_id
+            WHERE q.session_id=? AND q.state='pending' AND d.state='accepted' AND w.delivery='auto'
+              AND e.source_id=d.source_id AND x.session_id=d.source_id`,
+              )
+              .all(session.id)
+            return rows.length === 3 ? true : undefined
+          }),
+        )
+        const beforeRecoveryCalls = (yield* llm.inputs).length
+        expect(beforeRecoveryCalls).toBe(22)
         yield* Effect.promise(async () => {
           first.child.kill("SIGKILL")
           await first.child.exited
@@ -264,6 +315,7 @@ for (const syntax of ["while", "until"] as const)
             pending: db
               .query("SELECT id,payload,position,state FROM session_queue WHERE state='pending' ORDER BY position")
               .all(),
+            watches: db.query("SELECT * FROM session_watch_delivery ORDER BY id").all(),
           }
         })
         const disabled = yield* launch(false)
@@ -323,7 +375,7 @@ for (const syntax of ["while", "until"] as const)
               return true
             }),
           )
-          expect((yield* llm.inputs).length).toBe(19)
+          expect((yield* llm.inputs).length).toBe(beforeRecoveryCalls)
           yield* Effect.promise(async () => {
             recovered.child.kill("SIGKILL")
             await recovered.child.exited
@@ -331,14 +383,14 @@ for (const syntax of ["while", "until"] as const)
           recovered = yield* launch(true)
           const retry = yield* Effect.promise(() => request(recovered.url, `/session/${session.id}/recovery`, recovery))
           expect(retry.status).toBe(200)
-          expect((yield* llm.inputs).length).toBe(19)
+          expect((yield* llm.inputs).length).toBe(beforeRecoveryCalls)
           recovery = makeRequest(yield* Effect.promise(() => view(recovered.url, session.id)))
           const response = yield* Effect.promise(() =>
             request(recovered.url, `/session/${session.id}/recovery`, recovery),
           )
           expect(response.status).toBe(200)
         }
-        yield* awaitWithTimeout(llm.wait(20), "trusted inspection dispatch", "30 seconds")
+        yield* awaitWithTimeout(llm.wait(beforeRecoveryCalls + 1), "trusted inspection dispatch", "30 seconds")
         if (syntax === "until") {
           yield* Effect.promise(() =>
             poll("missing disposition remains recovery-needed", async () => {
@@ -364,7 +416,11 @@ for (const syntax of ["while", "until"] as const)
               body: { state: "applied" },
             })
           })
-          yield* awaitWithTimeout(llm.wait(21), "explicit recovery after missing disposition", "10 seconds")
+          yield* awaitWithTimeout(
+            llm.wait(beforeRecoveryCalls + 2),
+            "explicit recovery after missing disposition",
+            "10 seconds",
+          )
         }
         const inputs = yield* llm.inputs
         yield* Effect.promise(async () => {
@@ -419,6 +475,36 @@ for (const syntax of ["while", "until"] as const)
               .query<{ state: string }, [string]>("SELECT state FROM runtime_execution WHERE session_id=?")
               .get(session.id)
             if (execution?.state !== "completed") return
+            const result = db
+              .query<{ id: string; finish: string; error: string | null; completed: number | null }, [string]>(
+                `SELECT id,json_extract(data,'$.finish') AS finish,json_extract(data,'$.error') AS error,
+                json_extract(data,'$.time.completed') AS completed FROM message
+                WHERE session_id=? AND json_extract(data,'$.role')='assistant' AND COALESCE(json_extract(data,'$.summary'),0)=0
+                ORDER BY time_created DESC,id DESC LIMIT 1`,
+              )
+              .get(session.id)
+            expect(result).toMatchObject({ finish: "stop", error: null, completed: expect.any(Number) })
+            if (!result) throw new Error("Missing completed recovery result")
+            expect(
+              db
+                .query<
+                  { text: string },
+                  [string]
+                >("SELECT json_extract(data,'$.text') AS text FROM part WHERE message_id=? AND json_extract(data,'$.type')='text'")
+                .all(result.id),
+            ).toContainEqual({
+              text: "Same operation inspected. Benchmark evidence retained. Required validation has not been adopted; pending watches remain pending.",
+            })
+            if (syntax === "single") {
+              const block = db
+                .query<
+                  { state: string; reason: string },
+                  [string]
+                >("SELECT state,reason FROM session_handoff_recovery_queue_block WHERE recovery_request_id=?")
+                .get(recovery.requestID)
+              if (block?.reason !== "queue_not_empty_or_paused") return
+              expect(block.state).toBe("owned")
+            }
             expect(
               db
                 .query<{ blocked: number }, [string]>("SELECT blocked FROM session_queue_state WHERE session_id=?")
@@ -429,6 +515,7 @@ for (const syntax of ["while", "until"] as const)
                 .query("SELECT id,payload,position,state FROM session_queue WHERE state='pending' ORDER BY position")
                 .all(),
             ).toEqual(before.pending)
+            expect(db.query("SELECT * FROM session_watch_delivery ORDER BY id").all()).toEqual(before.watches)
             expect(
               db
                 .query(
@@ -451,6 +538,44 @@ for (const syntax of ["while", "until"] as const)
         expect((yield* Effect.promise(() => view(recovered.url, session.id))).interruptedResources).toContainEqual(
           expect.objectContaining({ partID: resource.partID, liveness: "unknown", effect: "uncertain" }),
         )
+        const calls = (yield* llm.inputs).length
+        yield* Effect.promise(async () => {
+          using db = new Database(database, { readonly: true })
+          const completed = db
+            .query(
+              "SELECT state,fence,owner_lineage,owner_instance,desired_active FROM runtime_execution WHERE session_id=?",
+            )
+            .get(session.id)
+          const retry = await request(recovered.url, `/session/${session.id}/recovery`, recovery)
+          expect(retry.status).toBe(200)
+          expect(await retry.json()).toMatchObject({
+            state: "applied",
+            recoveryFence: expect.any(Number),
+            agentReconciliation: { dispositions: [expect.objectContaining({ disposition: "no_remaining_effect" })] },
+          })
+          if (syntax === "single") expect((await view(recovered.url, session.id)).state).toBe("terminal")
+          // Observe the completed owner across two watch-worker ticks, including any forked retry work.
+          for (let index = 0; index < 80; index++) {
+            await setTimeout(25)
+            expect(
+              db
+                .query(
+                  "SELECT state,fence,owner_lineage,owner_instance,desired_active FROM runtime_execution WHERE session_id=?",
+                )
+                .get(session.id),
+            ).toEqual(completed)
+          }
+          expect(await Bun.file(launches).text()).toBe("x")
+          expect(
+            db
+              .query("SELECT id,payload,position,state FROM session_queue WHERE state='pending' ORDER BY position")
+              .all(),
+          ).toEqual(before.pending)
+          expect(db.query("SELECT COUNT(*) AS count FROM session_handoff_recovery_hold").get()).toMatchObject({
+            count: 10,
+          })
+        })
+        expect((yield* llm.inputs).length).toBe(calls)
       }),
     { timeout: 300_000 },
   )

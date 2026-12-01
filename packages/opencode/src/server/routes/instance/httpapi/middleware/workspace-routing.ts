@@ -262,6 +262,44 @@ function routeHttpApiWorkspace<E>(
     if (ManagedWorkspace.directory && session && (session.workspaceID || !ManagedWorkspace.allows(session.directory))) {
       return HttpServerResponse.text("Forbidden", { status: 403 })
     }
+    if (/^\/session\/[^/]+\/recovery\/[^/]+\/settlement$/.test(url.pathname)) {
+      const directoryQuery = url.searchParams.getAll("directory")
+      const directoryHeader = request.headers["x-opencode-directory"]
+      const workspaceHeader = request.headers["x-opencode-workspace"]
+      const source = request.source
+      if (
+        url.searchParams.has("workspace") ||
+        workspaceHeader !== undefined ||
+        configuredWorkspaceID() ||
+        directoryQuery.length > 1 ||
+        (source instanceof IncomingMessage && (source.headersDistinct["x-opencode-directory"]?.length ?? 0) > 1)
+      )
+        return HttpServerResponse.text("Forbidden", { status: 403 })
+      if (!session)
+        return yield* routeWorkspace(client, effect, RequestPlan.Local({ directory: defaultDirectory(request, url) }))
+      if (!session.directory || session.workspaceID) return HttpServerResponse.text("Forbidden", { status: 403 })
+      const headerDirectory =
+        directoryHeader !== undefined
+          ? yield* Effect.try({
+              try: () => decodeURIComponent(directoryHeader),
+              catch: () => undefined,
+            }).pipe(Effect.catch(() => Effect.succeed(undefined)))
+          : undefined
+      const suppliedDirectories = [...directoryQuery, ...(headerDirectory ? [headerDirectory] : [])]
+      if (directoryHeader !== undefined && !headerDirectory)
+        return HttpServerResponse.text("Forbidden", { status: 403 })
+      const canonicalSession = yield* Effect.tryPromise(() => realpath(path.resolve(session.directory))).pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      )
+      if (canonicalSession !== session.directory) return HttpServerResponse.text("Forbidden", { status: 403 })
+      for (const directory of suppliedDirectories) {
+        const canonical = yield* Effect.tryPromise(() => realpath(path.resolve(directory))).pipe(
+          Effect.catch(() => Effect.succeed(undefined)),
+        )
+        if (canonical !== session.directory) return HttpServerResponse.text("Forbidden", { status: 403 })
+      }
+      return yield* routeWorkspace(client, effect, RequestPlan.Local({ directory: session.directory }))
+    }
     if (session && request.method === "GET" && /^\/session\/[^/]+\/dcp$/.test(url.pathname)) {
       const header = request.headers["x-opencode-directory"]
       const decoded =

@@ -160,6 +160,40 @@ export const RecoveryRequest = Schema.Struct({
   agentReconciliation: optional(Schema.Literal("same-action/1")),
 }).annotate({ identifier: "SessionHandoffV1.RecoveryRequest", parseOptions: { onExcessProperty: "error" } })
 export interface RecoveryRequest extends Schema.Schema.Type<typeof RecoveryRequest> {}
+
+export const RecoverySettlementRequest = Schema.Struct({
+  requestID: ID,
+  expected: Identity,
+  expectedRecoveryRevision: NonNegativeInt,
+  expectedDescendantDigest: ID,
+  resultAssistantMessageID: ID,
+  queues: Schema.Array(
+    Schema.Struct({
+      sessionID: ID,
+      revision: NonNegativeInt,
+      items: Schema.Array(Schema.Struct({ id: ID, payloadSHA256: SHA256 })).check(Schema.isMinLength(1)),
+    }),
+  ).check(Schema.isMinLength(1)),
+  authorizeCancellation: Schema.Literal(true),
+  reason: ID,
+}).annotate({ identifier: "SessionHandoffV1.RecoverySettlementRequest", parseOptions: { onExcessProperty: "error" } })
+export interface RecoverySettlementRequest extends Schema.Schema.Type<typeof RecoverySettlementRequest> {}
+export const RecoverySettlementReceipt = Schema.Struct({
+  requestID: ID,
+  recoveryRequestID: ID,
+  sessionID: ID,
+  directory: Schema.String,
+  state: Schema.Literal("settled"),
+  queues: Schema.Array(
+    Schema.Struct({
+      sessionID: ID,
+      priorRevision: NonNegativeInt,
+      revision: NonNegativeInt,
+      cancelled: Schema.Array(ID),
+    }),
+  ),
+}).annotate({ identifier: "SessionHandoffV1.RecoverySettlementReceipt" })
+export interface RecoverySettlementReceipt extends Schema.Schema.Type<typeof RecoverySettlementReceipt> {}
 export const Boundary = Schema.Struct({
   sequence: NonNegativeInt,
   requestID: ID,

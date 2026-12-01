@@ -36,6 +36,51 @@ describe("session handoff request schemas", () => {
     expect(() => decode({ ...request, expected: { ...request.expected, contextDigest: "" } })).toThrow()
     expect(() => decode({ ...request, expected: { ...request.expected, fence: -1 } })).toThrow()
   })
+
+  test("accepts only explicitly authorized exact-input settlement manifests", () => {
+    const decode = Schema.decodeUnknownSync(SessionHandoffV1.RecoverySettlementRequest)
+    const request = {
+      requestID: "operator-request",
+      expected: {
+        queueID: "queue",
+        userMessageID: "user",
+        ownerLineage: "lineage",
+        ownerInstance: "instance",
+        fence: 1,
+        revision: 1,
+        contextDigest: "digest",
+      },
+      expectedRecoveryRevision: 1,
+      expectedDescendantDigest: "descendants",
+      resultAssistantMessageID: "result",
+      queues: [
+        {
+          sessionID: "root",
+          revision: 2,
+          items: ["root-one", "root-two", "root-three"].map((id) => ({
+            id,
+            payloadSHA256: "a".repeat(64),
+          })),
+        },
+        ...["historical-one", "historical-two"].map((sessionID) => ({
+          sessionID,
+          revision: 3,
+          items: [{ id: `${sessionID}-pending`, payloadSHA256: "a".repeat(64) }],
+        })),
+      ],
+      authorizeCancellation: true,
+      reason: "operator reviewed this exact input",
+    } as const
+    expect(decode(request)).toEqual(request)
+    expect(() => decode({ ...request, authorizeCancellation: false })).toThrow()
+    expect(() =>
+      decode({
+        ...request,
+        queues: [{ ...request.queues[0], items: [{ id: "pending", payloadSHA256: `sha256:${"a".repeat(64)}` }] }],
+      }),
+    ).toThrow()
+    expect(() => decode({ ...request, extra: true })).toThrow()
+  })
 })
 
 const it = testEffect(Layer.mergeAll(httpApiLayer, LayerNode.compile(Database.node)))
@@ -43,7 +88,7 @@ const it = testEffect(Layer.mergeAll(httpApiLayer, LayerNode.compile(Database.no
 it.live("cooperative execution routes reject malformed payloads using handoff errors", () =>
   Effect.gen(function* () {
     const directory = yield* tmpdirScoped()
-    for (const route of ["execution/pause", "execution/resume"]) {
+    for (const route of ["execution/pause", "execution/resume", "recovery/recover/settlement"]) {
       const response = yield* requestInDirectory(`/session/ses_test/${route}`, directory, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -77,6 +122,7 @@ authenticated.live("preserves existing authentication on every handoff route", (
       ["POST", "enrollment"],
       ["POST", "model-control"],
       ["POST", "recovery"],
+      ["POST", "recovery/recover/settlement"],
     ] as const) {
       const response = yield* requestInDirectory(`/session/ses_test/${route}`, directory, { method })
       expect(response.status).toBe(401)
@@ -87,6 +133,46 @@ authenticated.live("preserves existing authentication on every handoff route", (
     })
     expect(response.status).toBe(400)
     expect(yield* response.json).toEqual({ code: "invalid_request", message: expect.any(String) })
+    const settlement = yield* requestInDirectory("/session/ses_test/recovery/recover/settlement", directory, {
+      method: "POST",
+      headers: {
+        authorization: `Basic ${Buffer.from("handoff-user:handoff-secret").toString("base64")}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        requestID: "operator-request",
+        expected: {
+          queueID: "queue",
+          userMessageID: "user",
+          ownerLineage: "lineage",
+          ownerInstance: "instance",
+          fence: 1,
+          revision: 1,
+          contextDigest: "digest",
+        },
+        expectedRecoveryRevision: 1,
+        expectedDescendantDigest: "digest",
+        resultAssistantMessageID: "result",
+        queues: [
+          {
+            sessionID: "ses_test",
+            revision: 1,
+            items: ["root-one", "root-two", "root-three"].map((id) => ({
+              id,
+              payloadSHA256: "a".repeat(64),
+            })),
+          },
+          ...["historical-one", "historical-two"].map((sessionID) => ({
+            sessionID,
+            revision: 3,
+            items: [{ id: `${sessionID}-pending`, payloadSHA256: "a".repeat(64) }],
+          })),
+        ],
+        authorizeCancellation: true,
+        reason: "operator reviewed this exact input",
+      }),
+    })
+    expect(settlement.status).toBe(404)
   }),
 )
 
@@ -137,6 +223,7 @@ if (process.env.OPENCODE_HANDOFF_MANAGED_TEST === "1") {
         ["POST", "enrollment", 400],
         ["POST", "model-control", 400],
         ["POST", "recovery", 400],
+        ["POST", "recovery/recover/settlement", 400],
       ] as const) {
         const response = yield* requestInDirectory(`/session/ses_test/${route}`, directory, { method })
         expect(response.status).toBe(status)
@@ -275,6 +362,31 @@ it.live("returns the handoff not-found envelope for unknown sessions", () =>
       expect(response.status).toBe(404)
       expect(yield* response.json).toEqual({ code: "not_found", message: expect.any(String) })
     }
+  }),
+)
+
+it.live("settlement refuses ambiguous workspace scope before forwarding and accepts opaque request path segments", () =>
+  Effect.gen(function* () {
+    const fixture = yield* retainedEnrollment
+    const path = `/session/${fixture.sessionID}/recovery/opaque%2Frequest/settlement`
+    const conflicting = yield* tmpdirScoped()
+    const denied = yield* requestInDirectory(
+      `${path}?directory=${encodeURIComponent(conflicting)}`,
+      fixture.directory,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      },
+    )
+    expect(denied.status).toBe(403)
+    const local = yield* requestInDirectory(path, fixture.directory, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    })
+    expect(local.status).toBe(400)
+    expect(yield* local.json).toMatchObject({ code: "invalid_request" })
   }),
 )
 

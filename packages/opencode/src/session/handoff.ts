@@ -608,6 +608,15 @@ export const execution = Effect.fn("SessionHandoff.execution")(function* (
         userMessageID: control.identity.userMessageID,
       })
     : undefined
+  const recoveryRequestID = control?.boundaries.findLast((boundary) => boundary.kind === "recovery")?.requestID
+  const settled =
+    control && recoveryRequestID
+      ? yield* SessionHandoffRecoveryQueue.settledEvidence(
+          database,
+          { sessionID, queueID: control.identity.queueID, userMessageID: control.identity.userMessageID },
+          recoveryRequestID,
+        )
+      : undefined
   const closure =
     current && (!selector || !evidence?.sealed)
       ? yield* SessionHandoffRecovery.inspect(
@@ -617,7 +626,9 @@ export const execution = Effect.fn("SessionHandoff.execution")(function* (
           RuntimeLifecycle.processLiveness,
           { queueID: control.identity.queueID, userMessageID: control.identity.userMessageID },
         )
-      : evidence
+      : selector && !evidence?.sealed
+        ? (settled ?? evidence)
+        : evidence
   if (control && !current && !closure)
     return yield* new HandoffError({
       code: "history_unavailable",
@@ -737,6 +748,35 @@ const scope = Effect.fn("SessionHandoff.scope")(function* (sessionID: SessionID)
       message: "Session is outside the current project or workspace",
     })
   return context
+})
+
+export const settleRecovery = Effect.fn("SessionHandoff.settleRecovery")(function* (
+  sessionID: SessionID,
+  recoveryRequestID: string,
+  input: unknown,
+) {
+  const request = yield* decode(SessionHandoffV1.RecoverySettlementRequest, input)
+  yield* scope(sessionID)
+  const runtime = yield* RuntimeLifecycle.Service
+  if (!runtime.identity.agentReconciliation)
+    return yield* new HandoffError({ code: "invalid_request", message: "Terminal recovery settlement is not enabled" })
+  const database = yield* Database.Service
+  return yield* runtime
+    .withDurableAdmission(
+      SessionHandoffRecoveryQueue.settle(
+        database,
+        { sessionID, recoveryRequestID, ...request },
+        runtime.verifyOwner,
+        RuntimeLifecycle.processLiveness,
+      ),
+    )
+    .pipe(
+      Effect.mapError((error) =>
+        error instanceof RuntimeLifecycle.RuntimeDrainingError
+          ? new HandoffError({ code: "stale_context", message: "Runtime is draining" })
+          : domainError(error),
+      ),
+    )
 })
 
 const validateSelection = Effect.fn("SessionHandoff.validateSelection")(function* (

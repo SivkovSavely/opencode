@@ -24,7 +24,7 @@ export class SchemaErrorMiddleware extends HttpApiMiddleware.Service<SchemaError
 
 export const schemaErrorLayer = HttpApiMiddleware.layerSchemaErrorTransform(SchemaErrorMiddleware, (error, context) => {
   if (
-    /^\/session\/:sessionID\/(?:execution|enrollment|model-control|recovery|handoff\/:requestID)$/.test(
+    /^\/session\/:sessionID\/(?:execution|enrollment|model-control|recovery|recovery\/:recoveryRequestID\/settlement|handoff\/:requestID)$/.test(
       context.endpoint.path,
     )
   )

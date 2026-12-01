@@ -36,7 +36,7 @@ export const managedWorkspaceMiddleware = HttpRouter.middleware(
           : request.method === "POST" &&
             (path === "/session" ||
               path === "/maintenance/historical-fence" ||
-              /^\/session\/[^/%]+\/(?:prompt_async|message|abort|retire|summarize|enrollment|model-control|recovery)$/.test(
+              /^\/session\/[^/%]+\/(?:prompt_async|message|abort|retire|summarize|enrollment|model-control|recovery|recovery\/(?:[^/%]|%[\da-fA-F]{2})+\/settlement)$/.test(
                 path,
               ) ||
               /^\/permission\/[^/%]+\/reply$/.test(path) ||

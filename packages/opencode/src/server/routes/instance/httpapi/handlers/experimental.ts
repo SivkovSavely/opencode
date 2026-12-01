@@ -46,7 +46,10 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       )
       return {
         ...(runtime.identity.agentReconciliation
-          ? { agentReconciliationRecovery: { version: "same-action/1" as const } }
+          ? {
+              agentReconciliationRecovery: { version: "same-action/1" as const },
+              terminalRecoverySettlement: { version: "exact-inputs/1" as const },
+            }
           : {}),
         backgroundSubagents: flags.experimentalBackgroundSubagents,
         cooperativeExecutionPause: { version: "cooperative-execution-pause/1" },

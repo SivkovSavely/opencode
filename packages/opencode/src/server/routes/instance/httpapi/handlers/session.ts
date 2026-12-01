@@ -227,6 +227,22 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* SessionHandoff.recover(ctx.params.sessionID, payload).pipe(Effect.mapError(handoffError))
     })
 
+    const settleRecovery = Effect.fn("SessionHttpApi.settleRecovery")(function* (ctx: {
+      params: { sessionID: SessionID; recoveryRequestID: string }
+      request: HttpServerRequest.HttpServerRequest
+    }) {
+      const payload = yield* ctx.request.json.pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(SessionHandoffV1.RecoverySettlementRequest)),
+        Effect.mapError(
+          () => new HandoffBadRequest({ code: "invalid_request", message: "Invalid recovery settlement request" }),
+        ),
+      )
+      yield* requireHandoffSession(ctx.params.sessionID)
+      return yield* SessionHandoff.settleRecovery(ctx.params.sessionID, ctx.params.recoveryRequestID, payload).pipe(
+        Effect.mapError(handoffError),
+      )
+    })
+
     const get = Effect.fn("SessionHttpApi.get")(function* (ctx: { params: { sessionID: SessionID } }) {
       return yield* requireSession(ctx.params.sessionID)
     })
@@ -748,6 +764,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     return handlers
       .handle("execution", execution)
       .handle("handoffReceipt", handoffReceipt)
+      .handleRaw("settleRecovery", settleRecovery)
       .handleRaw("cooperativePause", cooperativePause)
       .handleRaw("cooperativeResume", cooperativeResume)
       .handleRaw("enrollQueueAction", enrollQueueAction)

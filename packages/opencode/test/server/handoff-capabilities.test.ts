@@ -32,5 +32,6 @@ it.live("advertises the complete legacy queue prompt handoff recovery v4 capabil
         historicalExecution: true,
       },
     })
+    expect(body).not.toHaveProperty("terminalRecoverySettlement")
   }),
 )

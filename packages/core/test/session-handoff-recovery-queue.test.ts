@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 import { sql } from "drizzle-orm"
 import { Effect } from "effect"
 import { DatabaseMigration } from "../src/database/migration"
 import { layer } from "../src/database/sqlite.bun"
 import { SessionHandoffRecoveryQueue } from "../src/session/handoff-recovery-queue"
+import { SessionHandoffRecovery } from "../src/session/handoff-recovery"
+import { SessionHandoffStore } from "../src/session/handoff-store"
 import { tmpdir } from "./fixture/tmpdir"
 
 function run<A, E>(
@@ -21,8 +24,25 @@ function run<A, E>(
   )
 }
 
+function payloadSHA256(value: unknown) {
+  const canonical = (item: unknown): string => {
+    if (Array.isArray(item)) return `[${item.map(canonical).join(",")}]`
+    if (item !== null && typeof item === "object")
+      return `{${Object.entries(item)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, child]) => `${JSON.stringify(key)}:${canonical(child)}`)
+        .join(",")}}`
+    return JSON.stringify(item) ?? "null"
+  }
+  return createHash("sha256").update(canonical(value)).digest("hex")
+}
+
 const key = { sessionID: "root", queueID: "queue", userMessageID: "user" }
-const seed = Effect.fnUntraced(function* (db: SessionHandoffRecoveryQueue.Connection["db"], directory: string) {
+const seed = Effect.fnUntraced(function* (
+  db: SessionHandoffRecoveryQueue.Connection["db"],
+  directory: string,
+  agentReconciliation = false,
+) {
   yield* db.run(
     sql`INSERT INTO project (id,worktree,time_created,time_updated,sandboxes) VALUES ('project',${directory},1,1,'[]')`,
   )
@@ -37,12 +57,19 @@ const seed = Effect.fnUntraced(function* (db: SessionHandoffRecoveryQueue.Connec
   yield* db.run(sql`INSERT INTO session_handoff_root (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
     VALUES ('root','reservation','active','queue','user','enroll')`)
   yield* db.run(
-    sql`INSERT INTO session_handoff_action (session_id,queue_id,user_message_id,data) VALUES ('root','queue','user','{}')`,
+    sql`INSERT INTO session_handoff_action (session_id,queue_id,user_message_id,data) VALUES ('root','queue','user',${JSON.stringify(
+      {
+        ...key,
+        directory,
+        baselineSelection: { providerID: "synthetic", modelID: "test", variant: "max" },
+        createdAt: 1,
+      },
+    )})`,
   )
   yield* db.run(sql`INSERT INTO session_handoff_control (session_id,queue_id,user_message_id,reservation,state,data)
     VALUES ('root','queue','user','reservation','active','{"recoveryRevision":1,"identity":{"revision":0,"contextDigest":"context","ownerLineage":"lineage","ownerInstance":"current","fence":4}}')`)
   yield* db.run(sql`INSERT INTO session_handoff_request (request_id,session_id,queue_id,user_message_id,identity,data)
-    VALUES ('recover','root','queue','user','{}','{"kind":"recovery","state":"applied","recoveryFence":4,"children":[]}')`)
+    VALUES ('recover','root','queue','user',${JSON.stringify({ sessionID: "root", queueID: "queue", userMessageID: "user", requestID: "recover", directory, kind: "recovery", payload: { ...(agentReconciliation ? { agentReconciliation: "same-action/1" } : {}), target: { providerID: "synthetic", modelID: "test", variant: "max" } } })},${JSON.stringify({ kind: "recovery", state: "applied", recoveryFence: 4, children: [], ...(agentReconciliation ? { agentReconciliation: { profile: "same-action/1", resources: [], dispositions: [] } } : {}) })})`)
   yield* db.run(sql`INSERT INTO session_handoff_recovery_hold VALUES ('root','reservation','root')`)
   yield* db.run(sql`INSERT INTO session_queue_state (session_id) VALUES ('root')`)
   return yield* SessionHandoffRecoveryQueue.frame({ db }, key, "recover", "root")
@@ -53,6 +80,622 @@ const successful = Effect.fnUntraced(function* (db: SessionHandoffRecoveryQueue.
     ('result','root',2,2,'{"role":"assistant","parentID":"user","finish":"stop","time":{"completed":2}}')`)
   yield* db.run(sql`UPDATE runtime_execution SET state='completed' WHERE session_id='root'`)
 })
+
+test("exact-input settlement durably cancels only the authorized completed-action queue", async () => {
+  await using tmp = await tmpdir()
+  const filename = `${tmp.path}/settlement.db`
+  const saved = await run(filename, (db) =>
+    Effect.gen(function* () {
+      const frame = yield* seed(db, tmp.path, true)
+      const payload = {
+        agent: "build",
+        kind: "prompt",
+        model: { modelID: "test", providerID: "synthetic" },
+        parts: [{ text: "ordinary", type: "text" }],
+      }
+      yield* db.run(sql`INSERT INTO session_queue (id,session_id,delivery,state,position,payload,submission,time_created)
+        VALUES ('pending-one','root','queue','pending',0,${JSON.stringify(payload)},'original-one',3)`)
+      yield* SessionHandoffRecoveryQueue.block({ db }, frame)
+      yield* successful(db)
+      const selection = { providerID: "synthetic", modelID: "test", variant: "max" }
+      yield* SessionHandoffStore.appendBoundary({ db }, key, {
+        sequence: 1,
+        requestID: "recover",
+        kind: "recovery",
+        priorSelection: selection,
+        selection,
+        afterAssistantMessageID: null,
+        appliedAt: 2,
+      })
+      yield* SessionHandoffStore.appendAssistant({ db }, key, {
+        kind: "ordinary",
+        messageID: "result",
+        parentUserMessageID: "user",
+        authorizationUserMessageID: "user",
+        epochSequence: 1,
+        controlRequestID: "recover",
+        selection,
+        selectionEvidence: "normalized_dispatch",
+        dispatch: "completed",
+      })
+      const evidence = yield* SessionHandoffRecovery.inspect(
+        { db },
+        "root",
+        () => Effect.succeed("dead" as const),
+        undefined,
+        key,
+      )
+      yield* SessionHandoffRecovery.retain({ db }, key, { ...evidence, sealed: true })
+      const sealed = yield* db.get(
+        sql`SELECT revision,data FROM session_handoff_recovery_history WHERE session_id='root' AND queue_id='queue' AND user_message_id='user'`,
+      )
+      expect(
+        yield* db.get(
+          sql`SELECT state,reservation,queue_id,user_message_id FROM session_handoff_root WHERE session_id='root'`,
+        ),
+      ).toEqual({
+        state: "terminal",
+        reservation: "reservation",
+        queue_id: "queue",
+        user_message_id: "user",
+      })
+      expect(
+        yield* db.get(
+          sql`SELECT state,desired_active,owner_lineage,owner_instance,fence FROM runtime_execution WHERE session_id='root'`,
+        ),
+      ).toEqual({
+        state: "completed",
+        desired_active: 1,
+        owner_lineage: "lineage",
+        owner_instance: "current",
+        fence: 4,
+      })
+      const current = yield* db.get<{
+        revision: number
+        contextDigest: string
+        ownerLineage: string
+        ownerInstance: string
+        fence: number
+      }>(sql`SELECT
+        json_extract(data,'$.identity.revision') AS revision,json_extract(data,'$.identity.contextDigest') AS contextDigest,
+        json_extract(data,'$.identity.ownerLineage') AS ownerLineage,json_extract(data,'$.identity.ownerInstance') AS ownerInstance,
+        json_extract(data,'$.identity.fence') AS fence FROM session_handoff_control WHERE session_id='root'`)
+      expect(
+        yield* db.get(
+          sql`SELECT json_extract(data,'$.recoveryRevision') AS revision,json_extract(data,'$.identity.revision') AS identity_revision FROM session_handoff_control WHERE session_id='root'`,
+        ),
+      ).toEqual({ revision: 1, identity_revision: 1 })
+      expect(
+        yield* db.get(sql`SELECT revision,blocked,paused FROM session_queue_state WHERE session_id='root'`),
+      ).toEqual({ revision: 1, blocked: 1, paused: 0 })
+      expect(
+        yield* db.get(
+          sql`SELECT state,queue_revision,input_proof,owner_lineage,owner_instance,recovery_fence,recovery_revision FROM session_handoff_recovery_queue_block WHERE session_id='root'`,
+        ),
+      ).toMatchObject({
+        state: "owned",
+        queue_revision: 1,
+        owner_lineage: "lineage",
+        owner_instance: "current",
+        recovery_fence: 4,
+        recovery_revision: 1,
+      })
+      const request = {
+        sessionID: "root",
+        recoveryRequestID: "recover",
+        requestID: "operator-settlement",
+        expected: { queueID: "queue", userMessageID: "user", ...current! },
+        expectedRecoveryRevision: 1,
+        expectedDescendantDigest: (yield* SessionHandoffRecovery.inspect(
+          { db },
+          "root",
+          () => Effect.succeed("dead" as const),
+          undefined,
+          key,
+        )).descendantDigest,
+        resultAssistantMessageID: "result",
+        queues: [
+          {
+            sessionID: "root",
+            revision: 1,
+            items: [{ id: "pending-one", payloadSHA256: payloadSHA256(payload) }],
+          },
+        ],
+        authorizeCancellation: true,
+        reason: "operator reviewed exact pending input",
+      } as const
+      expect(
+        yield* Effect.exit(
+          SessionHandoffRecoveryQueue.settle({ db }, { ...request, resultAssistantMessageID: "unrelated-result" }, () =>
+            Effect.succeed("dead" as const),
+          ),
+        ),
+      ).toMatchObject({ _tag: "Failure" })
+      expect(yield* db.get(sql`SELECT state FROM session_queue WHERE id='pending-one'`)).toEqual({ state: "pending" })
+      expect(yield* db.get(sql`SELECT state FROM session_handoff_recovery_queue_block`)).toEqual({ state: "owned" })
+      yield* db.run(sql`CREATE TRIGGER settlement_refusal AFTER UPDATE OF state ON session_queue WHEN NEW.id='pending-one'
+        BEGIN INSERT INTO session_queue (id,session_id,delivery,state,position,payload,submission,time_created)
+          VALUES ('unexpected','root','queue','pending',1,'{}','unexpected',4); END`)
+      expect(
+        yield* Effect.exit(SessionHandoffRecoveryQueue.settle({ db }, request, () => Effect.succeed("dead" as const))),
+      ).toMatchObject({ _tag: "Failure" })
+      expect(yield* db.get(sql`SELECT state FROM session_queue WHERE id='pending-one'`)).toEqual({ state: "pending" })
+      expect(yield* db.get(sql`SELECT id FROM session_queue WHERE id='unexpected'`)).toBeUndefined()
+      expect(yield* db.get(sql`SELECT state FROM session_handoff_recovery_queue_block`)).toEqual({ state: "owned" })
+      yield* db.run(sql`DROP TRIGGER settlement_refusal`)
+      const settled = yield* SessionHandoffRecoveryQueue.settle({ db }, request, () => Effect.succeed("dead" as const))
+      expect(settled).toMatchObject({
+        requestID: "operator-settlement",
+        recoveryRequestID: "recover",
+        sessionID: "root",
+        state: "settled",
+        queues: [{ sessionID: "root", priorRevision: 1, revision: 3, cancelled: ["pending-one"] }],
+      })
+      expect(yield* db.get(sql`SELECT state FROM session_queue WHERE id='pending-one'`)).toEqual({ state: "deleted" })
+      expect(yield* db.get(sql`SELECT state FROM session_handoff_recovery_queue_block`)).toEqual({ state: "restored" })
+      const audit = yield* db.get<{
+        request_data: string
+        audit_data: string
+        response_data: string
+      }>(sql`SELECT request_data,audit_data,response_data
+        FROM session_handoff_recovery_settlement WHERE request_id='operator-settlement'`)
+      expect(JSON.parse(audit!.audit_data)).toMatchObject({
+        cancelledRows: [
+          {
+            id: "pending-one",
+            payload: JSON.stringify(payload),
+            state: "pending",
+            delivery: "queue",
+            submission: "original-one",
+          },
+        ],
+        authority: [{ state: "owned", queue_revision: 1, input_proof: expect.any(String) }],
+        recoveryReceiptSHA256: expect.stringMatching(/^sha256:/),
+        persistedReceiptSHA256: expect.stringMatching(/^sha256:/),
+      })
+      expect(JSON.parse(audit!.response_data)).toEqual(settled)
+      expect(yield* SessionHandoffRecoveryQueue.settledEvidence({ db }, key, "recover")).toMatchObject({
+        descendantDigest: JSON.parse(audit!.audit_data).evidenceAfterDigest,
+      })
+      expect((yield* SessionHandoffRecovery.retained({ db }, key))?.sealed).toBe(true)
+      expect(
+        yield* db.get(
+          sql`SELECT revision,data FROM session_handoff_recovery_history WHERE session_id='root' AND queue_id='queue' AND user_message_id='user'`,
+        ),
+      ).toEqual(sealed)
+      expect(
+        yield* SessionHandoffRecoveryQueue.settle({ db }, request, () => Effect.die("retry must not re-evaluate")),
+      ).toEqual(settled)
+      expect(
+        yield* Effect.flip(
+          SessionHandoffRecoveryQueue.settle({ db }, { ...request, reason: "different authorization" }, () =>
+            Effect.succeed("dead" as const),
+          ),
+        ),
+      ).toMatchObject({ code: "request_id_conflict" })
+      expect(yield* db.get(sql`SELECT revision FROM session_queue_state WHERE session_id='root'`)).toEqual({
+        revision: 3,
+      })
+      return { request, settled }
+    }),
+  )
+  await run(filename, (db) =>
+    Effect.gen(function* () {
+      expect(
+        yield* SessionHandoffRecoveryQueue.settle({ db }, saved.request, () =>
+          Effect.die("reopened retry must not re-evaluate"),
+        ),
+      ).toEqual(saved.settled)
+      expect(yield* db.get(sql`SELECT revision FROM session_queue_state WHERE session_id='root'`)).toEqual({
+        revision: 3,
+      })
+      expect(yield* db.all(sql`SELECT request_id FROM session_handoff_recovery_settlement`)).toEqual([
+        { request_id: "operator-settlement" },
+      ])
+      yield* db.run(sql`DELETE FROM session WHERE id='root'`)
+      expect(yield* db.all(sql`SELECT request_id FROM session_handoff_recovery_settlement`)).toEqual([
+        { request_id: "operator-settlement" },
+      ])
+    }),
+  )
+})
+
+for (const binding of ["exact", "missing_prior_delivery"] as const) {
+  test(`five exact inputs settle only with verified historical Task ancestry: ${binding}`, async () => {
+    await using tmp = await tmpdir()
+    await run(`${tmp.path}/historical.db`, (db) =>
+      Effect.gen(function* () {
+        yield* seed(db, tmp.path, true)
+        const children = [
+          "review-one",
+          "review-two",
+          "review-three",
+          "review-four",
+          "review-five",
+          "review-six",
+          "review-seven",
+          "review-eight",
+          "review-nine",
+        ]
+        yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+          ('prior-user','root',0,0,'{"role":"user","agent":"build"}'),
+          ('prior-assistant','root',0,0,'{"role":"assistant","parentID":"prior-user"}')`)
+        if (binding === "exact")
+          yield* db.run(sql`INSERT INTO session_queue
+            (id,session_id,delivery,state,position,payload,submission,message_id,time_created)
+            VALUES ('prior-queue','root','queue','delivered',0,'{"kind":"prompt"}','{}','prior-user',0)`)
+        for (const id of children) {
+          const task = {
+            parentSessionId: "root",
+            parentMessageID: "prior-assistant",
+            parentCallID: `${id}-call`,
+            messageID: `${id}-user`,
+            model: { providerID: "synthetic", modelID: "test", variant: "max" },
+            variant: "max",
+          }
+          yield* db.run(sql`INSERT INTO session
+            (id,project_id,parent_id,slug,directory,title,version,agent,metadata,permission,time_created,time_updated)
+            VALUES (${id},'project','root',${id},${tmp.path},'review','1','build',${JSON.stringify({ task })},'[]',0,0)`)
+          yield* db.run(sql`INSERT INTO runtime_execution
+            (id,session_id,directory,owner_lineage,owner_instance,fence,state,desired_active,
+              parent_session_id,parent_message_id,parent_call_id,parent_mode,time_created,time_updated)
+            VALUES (${id},${id},${tmp.path},'old-lineage','old-owner',3,'completed',0,
+              'root','prior-assistant',${task.parentCallID},'foreground',0,0)`)
+          yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+            VALUES (${`${id}-task`},'prior-assistant','root',0,0,${JSON.stringify({
+              type: "tool",
+              tool: "task",
+              callID: task.parentCallID,
+              state: {
+                status: "completed",
+                input: { prompt: "review", subagent_type: "build", task_id: id },
+                metadata: { ...task, sessionId: id },
+              },
+            })})`)
+          yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+            (${task.messageID},${id},0,0,${JSON.stringify({ role: "user", agent: "build", model: task.model, variant: "max" })}),
+            (${`${id}-result`},${id},0,0,${JSON.stringify({ role: "assistant", parentID: task.messageID, finish: "stop", time: { completed: 0 } })})`)
+          yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+            VALUES (${`${id}-text`},${task.messageID},${id},0,0,'{"type":"text","text":"review"}')`)
+          yield* db.run(sql`INSERT INTO session_queue_state (session_id,revision) VALUES (${id},3)`)
+          yield* db.run(sql`INSERT INTO session_handoff_recovery_hold VALUES ('root','reservation',${id})`)
+        }
+        for (const [position, id] of ["watch-one", "watch-two", "watch-three", "review-one", "review-two"].entries()) {
+          const sessionID = position < 3 ? "root" : id
+          yield* db.run(sql`INSERT INTO session_queue
+            (id,session_id,delivery,state,position,payload,submission,time_created)
+            VALUES (${`pending-${id}`},${sessionID},'queue','pending',${position},
+              '{"kind":"prompt","agent":"build","model":{"providerID":"synthetic","modelID":"test"},"parts":[{"type":"text","text":"ordinary caller input"}]}',${`original-${id}`},3)`)
+        }
+        const frame = yield* SessionHandoffRecoveryQueue.frame({ db }, key, "recover", "root")
+        expect(yield* SessionHandoffRecoveryQueue.block({ db }, frame)).toBe("owned")
+        yield* successful(db)
+        const selection = { providerID: "synthetic", modelID: "test", variant: "max" }
+        yield* SessionHandoffStore.appendBoundary({ db }, key, {
+          sequence: 1,
+          requestID: "recover",
+          kind: "recovery",
+          priorSelection: selection,
+          selection,
+          afterAssistantMessageID: null,
+          appliedAt: 2,
+        })
+        yield* SessionHandoffStore.appendAssistant({ db }, key, {
+          kind: "ordinary",
+          messageID: "result",
+          parentUserMessageID: "user",
+          authorizationUserMessageID: "user",
+          epochSequence: 1,
+          controlRequestID: "recover",
+          selection,
+          selectionEvidence: "normalized_dispatch",
+          dispatch: "completed",
+        })
+        const dead = () => Effect.succeed("dead" as const)
+        const before = yield* SessionHandoffRecovery.inspect({ db }, "root", dead, undefined, key)
+        if (binding === "exact") yield* SessionHandoffRecovery.retain({ db }, key, { ...before, sealed: true })
+        const sealedHistory =
+          binding === "exact"
+            ? yield* db.get(sql`SELECT revision,data FROM session_handoff_recovery_history
+                WHERE session_id='root' AND queue_id='queue' AND user_message_id='user'`)
+            : undefined
+        expect(before.descendants).toHaveLength(9)
+        expect(before.descendants.every((child) => child.state === "terminal")).toBe(true)
+        expect(before.descendants.filter((child) => child.proof === "verified")).toHaveLength(
+          binding === "exact" ? 7 : 0,
+        )
+        expect(before.descendants.filter((child) => child.proof === "ambiguous_lineage")).toHaveLength(
+          binding === "exact" ? 2 : 9,
+        )
+        expect(
+          before.descendants.every(
+            (child) => child.resultState === "completed" && child.interruptedResources.length === 0,
+          ),
+        ).toBe(true)
+        const rows = yield* db.all(sql`SELECT * FROM session_queue ORDER BY id`)
+        const queues = yield* db.all(sql`SELECT * FROM session_queue_state ORDER BY session_id`)
+        const authority = yield* db.all(sql`SELECT * FROM session_handoff_recovery_queue_block`)
+        const holds = yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold ORDER BY session_id`)
+        const outcome = yield* db
+          .transaction(
+            (tx) =>
+              Effect.gen(function* () {
+                // Counterfactual only: deleted is an existing terminal state, not the requested archival API.
+                for (const row of ["watch-one", "watch-two", "watch-three", "review-one", "review-two"])
+                  yield* tx.run(
+                    sql`UPDATE session_queue SET state='deleted' WHERE id=${`pending-${row}`} AND state='pending'`,
+                  )
+                const inspected = yield* SessionHandoffRecovery.inspect({ db: tx }, "root", dead, undefined, key)
+                expect(inspected.descendants.map((child) => child.childSessionID).sort()).toEqual([...children].sort())
+                expect(
+                  inspected.descendants.every(
+                    (child) => child.proof === (binding === "exact" ? "verified" : "ambiguous_lineage"),
+                  ),
+                ).toBe(true)
+                expect(inspected.descendantDigest).not.toBe(before.descendantDigest)
+                expect(yield* tx.get(sql`SELECT state FROM session_handoff_recovery_queue_block`)).toEqual({
+                  state: "invalidated",
+                })
+                const decision = yield* SessionHandoffRecoveryQueue.finish({ db: tx }, [frame], () => Effect.void, dead)
+                expect(decision).toEqual({
+                  state: "held",
+                  reason: binding === "exact" ? "unowned_block" : "unresolved_descendant",
+                })
+                return yield* Effect.fail(decision)
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.flip)
+        expect(outcome).toMatchObject({ state: "held" })
+        expect(yield* db.all(sql`SELECT * FROM session_queue ORDER BY id`)).toEqual(rows)
+        expect(yield* db.all(sql`SELECT * FROM session_queue_state ORDER BY session_id`)).toEqual(queues)
+        expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_queue_block`)).toEqual(authority)
+        expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold ORDER BY session_id`)).toEqual(holds)
+        const identity = yield* db.get<{
+          revision: number
+          contextDigest: string
+          ownerLineage: string
+          ownerInstance: string
+          fence: number
+        }>(sql`SELECT json_extract(data,'$.identity.revision') AS revision,json_extract(data,'$.identity.contextDigest') AS contextDigest,
+          json_extract(data,'$.identity.ownerLineage') AS ownerLineage,json_extract(data,'$.identity.ownerInstance') AS ownerInstance,
+          json_extract(data,'$.identity.fence') AS fence FROM session_handoff_control WHERE session_id='root'`)
+        const payload = {
+          agent: "build",
+          kind: "prompt",
+          model: { modelID: "test", providerID: "synthetic" },
+          parts: [{ text: "ordinary caller input", type: "text" }],
+        }
+        const request = {
+          sessionID: "root",
+          recoveryRequestID: "recover",
+          requestID: `settlement-${binding}`,
+          expected: { queueID: "queue", userMessageID: "user", ...identity! },
+          expectedRecoveryRevision: 1,
+          expectedDescendantDigest: before.descendantDigest,
+          resultAssistantMessageID: "result",
+          queues: [
+            {
+              sessionID: "root",
+              revision: 1,
+              items: ["watch-one", "watch-two", "watch-three"].map((id) => ({
+                id: `pending-${id}`,
+                payloadSHA256: payloadSHA256(payload),
+              })),
+            },
+            ...["review-one", "review-two"].map((sessionID) => ({
+              sessionID,
+              revision: 3,
+              items: [{ id: `pending-${sessionID}`, payloadSHA256: payloadSHA256(payload) }],
+            })),
+          ],
+          authorizeCancellation: true as const,
+          reason: "operator reviewed these exact five pending inputs",
+        }
+        expect(
+          yield* Effect.result(
+            SessionHandoffRecoveryQueue.settle(
+              { db },
+              { ...request, queues: request.queues.map((queue) => ({ ...queue, revision: queue.revision + 1 })) },
+              dead,
+            ),
+          ),
+        ).toMatchObject({ _tag: "Failure" })
+        expect(
+          yield* Effect.result(
+            SessionHandoffRecoveryQueue.settle(
+              {
+                db,
+              },
+              {
+                ...request,
+                queues: [
+                  ...request.queues,
+                  {
+                    sessionID: "foreign",
+                    revision: 0,
+                    items: [{ id: "foreign", payloadSHA256: payloadSHA256(payload) }],
+                  },
+                ],
+              },
+              dead,
+            ),
+          ),
+        ).toMatchObject({ _tag: "Failure" })
+        expect(
+          yield* Effect.result(
+            SessionHandoffRecoveryQueue.settle(
+              { db },
+              { ...request, expected: { ...request.expected, fence: 5 } },
+              dead,
+            ),
+          ),
+        ).toMatchObject({ _tag: "Failure" })
+        expect(
+          yield* Effect.result(
+            SessionHandoffRecoveryQueue.settle(
+              { db },
+              { ...request, expectedDescendantDigest: "sha256:v1:wrong" },
+              dead,
+            ),
+          ),
+        ).toMatchObject({ _tag: "Failure" })
+        expect(
+          yield* Effect.result(
+            SessionHandoffRecoveryQueue.settle(
+              { db },
+              {
+                ...request,
+                queues: request.queues.map((queue) =>
+                  queue.sessionID === "root"
+                    ? {
+                        ...queue,
+                        items: [...queue.items, { id: "foreign-input", payloadSHA256: payloadSHA256(payload) }],
+                      }
+                    : queue,
+                ),
+              },
+              dead,
+            ),
+          ),
+        ).toMatchObject({ _tag: "Failure" })
+        if (binding === "exact") {
+          const task = yield* db.get<{ data: string }>(sql`SELECT data FROM part WHERE id='review-one-task'`)
+          if (!task) throw new Error("Missing retained Task invocation")
+          yield* db.run(
+            sql`UPDATE part SET data=json_set(data,'$.state.metadata.parentCallID','changed-call') WHERE id='review-one-task'`,
+          )
+          expect(
+            (yield* SessionHandoffRecovery.inspect({ db }, "root", dead, undefined, key)).descendantDigest,
+          ).not.toBe(before.descendantDigest)
+          expect(yield* Effect.result(SessionHandoffRecoveryQueue.settle({ db }, request, dead))).toMatchObject({
+            _tag: "Failure",
+          })
+          expect(yield* db.all(sql`SELECT * FROM session_queue ORDER BY id`)).toEqual(rows)
+          yield* db.run(sql`UPDATE part SET data=${task.data} WHERE id='review-one-task'`)
+          expect((yield* SessionHandoffRecovery.inspect({ db }, "root", dead, undefined, key)).descendantDigest).toBe(
+            before.descendantDigest,
+          )
+        }
+        const settlement = yield* Effect.result(SessionHandoffRecoveryQueue.settle({ db }, request, dead))
+        if (binding === "exact") {
+          expect(settlement).toMatchObject({
+            _tag: "Success",
+            success: {
+              state: "settled",
+              queues: [
+                { sessionID: "root", priorRevision: 1, revision: 3 },
+                { sessionID: "review-one", priorRevision: 3, revision: 4 },
+                { sessionID: "review-two", priorRevision: 3, revision: 4 },
+              ],
+            },
+          })
+          expect(yield* db.all(sql`SELECT id,state FROM session_queue ORDER BY id`)).toEqual([
+            { id: "pending-review-one", state: "deleted" },
+            { id: "pending-review-two", state: "deleted" },
+            { id: "pending-watch-one", state: "deleted" },
+            { id: "pending-watch-three", state: "deleted" },
+            { id: "pending-watch-two", state: "deleted" },
+            { id: "prior-queue", state: "delivered" },
+          ])
+          expect(
+            yield* db.all(sql`SELECT session_id,revision,blocked FROM session_queue_state
+              WHERE session_id IN ('review-three','review-four','review-five','review-six','review-seven','review-eight','review-nine')
+              ORDER BY session_id`),
+          ).toEqual(
+            ["review-three", "review-four", "review-five", "review-six", "review-seven", "review-eight", "review-nine"]
+              .sort()
+              .map((session_id) => ({ session_id, revision: 3, blocked: 0 })),
+          )
+          expect(
+            yield* db.get(sql`SELECT state FROM session_handoff_recovery_queue_block WHERE session_id='root'`),
+          ).toEqual({ state: "restored" })
+          expect(
+            yield* db.get(sql`SELECT revision,data FROM session_handoff_recovery_history
+              WHERE session_id='root' AND queue_id='queue' AND user_message_id='user'`),
+          ).toEqual(sealedHistory)
+          const audited = yield* SessionHandoffRecoveryQueue.settledEvidence({ db }, key, "recover")
+          expect(audited?.descendantDigest).toBe(
+            JSON.parse(
+              (yield* db.get<{ audit_data: string }>(sql`SELECT audit_data FROM session_handoff_recovery_settlement
+              WHERE request_id='settlement-exact'`))!.audit_data,
+            ).evidenceAfterDigest,
+          )
+          yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+            VALUES ('later-user','review-one',5,5,'{"role":"user","agent":"build"}')`)
+          yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+            VALUES ('later-text','later-user','review-one',5,5,'{"type":"text","text":"later work"}')`)
+          const live = yield* SessionHandoffRecovery.inspect({ db }, "root", dead, undefined, key)
+          expect(live.descendantDigest).not.toBe(audited?.descendantDigest)
+          expect((yield* SessionHandoffRecoveryQueue.settledEvidence({ db }, key, "recover"))?.descendantDigest).toBe(
+            audited?.descendantDigest,
+          )
+        } else {
+          expect(settlement._tag).toBe("Failure")
+          expect(yield* db.all(sql`SELECT * FROM session_queue ORDER BY id`)).toEqual(rows)
+          expect(yield* db.all(sql`SELECT * FROM session_queue_state ORDER BY session_id`)).toEqual(queues)
+          expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_queue_block`)).toEqual(authority)
+          expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold ORDER BY session_id`)).toEqual(holds)
+        }
+      }),
+    )
+  })
+}
+
+for (const owner of ["retained", "changed"] as const) {
+  test(`completed recovery authority after reopening storage requires the persisted owner: ${owner}`, async () => {
+    await using tmp = await tmpdir()
+    const filename = `${tmp.path}/completed.db`
+    const frame = await run(filename, (db) =>
+      Effect.gen(function* () {
+        const frame = yield* seed(db, tmp.path)
+        yield* SessionHandoffRecoveryQueue.block({ db }, frame)
+        yield* successful(db)
+        return frame
+      }),
+    )
+    await run(filename, (db) =>
+      Effect.gen(function* () {
+        expect(
+          yield* SessionHandoffRecoveryQueue.frame({ db }, key, "recover", "root").pipe(Effect.flip),
+        ).toMatchObject({ code: "stale_context" })
+        expect(
+          yield* db.get(sql`SELECT owner_lineage,owner_instance,recovery_fence,input_proof
+        FROM session_handoff_recovery_queue_block WHERE session_id='root' AND recovery_request_id='recover'`),
+        ).toEqual({
+          owner_lineage: frame.ownerLineage,
+          owner_instance: frame.ownerInstance,
+          recovery_fence: frame.fence,
+          input_proof: frame.inputProof,
+        })
+        if (owner === "changed")
+          yield* db.run(sql`UPDATE runtime_execution SET owner_instance='replacement' WHERE session_id='root'`)
+        const decision = yield* db.transaction(
+          (tx) =>
+            SessionHandoffRecoveryQueue.finish(
+              { db: tx },
+              [frame],
+              () => Effect.void,
+              () => Effect.succeed("dead" as const),
+            ),
+          { behavior: "immediate" },
+        )
+        expect(decision).toEqual(
+          owner === "retained" ? { state: "restored" } : { state: "held", reason: "stale_context" },
+        )
+        expect(yield* db.get(sql`SELECT blocked FROM session_queue_state`)).toEqual({
+          blocked: owner === "retained" ? 0 : 1,
+        })
+        expect(yield* db.get(sql`SELECT state FROM session_handoff_recovery_queue_block`)).toEqual({
+          state: owner === "retained" ? "restored" : "invalidated",
+        })
+        expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toHaveLength(
+          owner === "retained" ? 0 : 1,
+        )
+      }),
+    )
+  })
+}
 
 test("only an authenticated false-to-true recovery block is restored, without dispatch", async () => {
   await using tmp = await tmpdir()

@@ -123,6 +123,7 @@ export const SessionPaths = {
   enrollment: `${root}/:sessionID/enrollment`,
   modelControl: `${root}/:sessionID/model-control`,
   recovery: `${root}/:sessionID/recovery`,
+  recoverySettlement: `${root}/:sessionID/recovery/:recoveryRequestID/settlement`,
   handoffReceipt: `${root}/:sessionID/handoff/:requestID`,
   command: `${root}/:sessionID/command`,
   shell: `${root}/:sessionID/shell`,
@@ -180,6 +181,18 @@ export const SessionApi = HttpApi.make("session")
           OpenApi.annotations({
             identifier: "session.recoverQueueAction",
             summary: "Recover an enrolled queue action",
+          }),
+        ),
+        HttpApiEndpoint.post("settleRecovery", SessionPaths.recoverySettlement, {
+          params: { sessionID: SessionID, recoveryRequestID: Schema.String.check(Schema.isNonEmpty()) },
+          query: WorkspaceRoutingQuery,
+          payload: SessionHandoffV1.RecoverySettlementRequest,
+          success: SessionHandoffV1.RecoverySettlementReceipt,
+          error: HandoffErrors,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.settleRecovery",
+            summary: "Settle an exact completed recovery queue",
           }),
         ),
         HttpApiEndpoint.get("handoffReceipt", SessionPaths.handoffReceipt, {

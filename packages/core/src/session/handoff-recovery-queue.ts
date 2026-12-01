@@ -4,6 +4,7 @@ import { sql } from "drizzle-orm"
 import { Context, Effect, Option, Schema } from "effect"
 import { SessionHandoffV1 } from "@opencode-ai/schema/v1/session-handoff"
 import { isDeepStrictEqual } from "node:util"
+import { createHash } from "node:crypto"
 import { SessionHandoffStore } from "./handoff-store"
 import { SessionHandoffRecovery } from "./handoff-recovery"
 
@@ -41,6 +42,48 @@ type Stamp = {
   internal_user_id: string | null
 }
 type Decision = { state: "restored" } | { state: "held"; reason: string }
+const SettlementRequest = Schema.Struct({
+  sessionID: Schema.String,
+  recoveryRequestID: Schema.String,
+  requestID: Schema.String,
+  expected: SessionHandoffV1.Identity,
+  expectedRecoveryRevision: Schema.Int,
+  expectedDescendantDigest: Schema.String,
+  resultAssistantMessageID: Schema.String,
+  queues: Schema.Array(
+    Schema.Struct({
+      sessionID: Schema.String,
+      revision: Schema.Int,
+      items: Schema.Array(Schema.Struct({ id: Schema.String, payloadSHA256: Schema.String })),
+    }),
+  ),
+  authorizeCancellation: Schema.Literal(true),
+  reason: Schema.String,
+})
+type SettlementRequest = typeof SettlementRequest.Type
+type SettlementResponse = {
+  requestID: string
+  recoveryRequestID: string
+  sessionID: string
+  directory: string
+  state: "settled"
+  queues: readonly { sessionID: string; priorRevision: number; revision: number; cancelled: readonly string[] }[]
+}
+const SettlementResponseSchema = Schema.Struct({
+  requestID: Schema.String,
+  recoveryRequestID: Schema.String,
+  sessionID: Schema.String,
+  directory: Schema.String,
+  state: Schema.Literal("settled"),
+  queues: Schema.Array(
+    Schema.Struct({
+      sessionID: Schema.String,
+      priorRevision: Schema.Int,
+      revision: Schema.Int,
+      cancelled: Schema.Array(Schema.String),
+    }),
+  ),
+})
 
 /** Minted in the guarded claim transaction, never from an existing blocked flag. */
 export const frame = Effect.fn("SessionHandoffRecoveryQueue.frame")(function* (
@@ -131,12 +174,13 @@ export const block = Effect.fn("SessionHandoffRecoveryQueue.block")(function* (d
 })
 
 /** Every claimed record's actual completion retries this whole-batch guard in its writer transaction. */
-export const finish = Effect.fn("SessionHandoffRecoveryQueue.finish")(function* (
+const finishCore = Effect.fn("SessionHandoffRecoveryQueue.finishCore")(function* (
   database: Connection,
   frames: readonly Frame[],
   finalizeReceipt: (database: Connection) => Effect.Effect<void>,
   liveness: (sessionID: string) => Effect.Effect<SessionHandoffRecovery.Liveness>,
   probe?: SessionHandoffRecovery.ResourceProbe,
+  settlement?: { resultAssistantMessageID: string; advancedQueues: ReadonlySet<string> },
 ): Effect.fn.Return<Decision, SessionHandoffRecovery.RecoveryError | QueryError> {
   const root = frames[0]
   if (!root) return { state: "held", reason: "no_authority" }
@@ -222,15 +266,18 @@ export const finish = Effect.fn("SessionHandoffRecoveryQueue.finish")(function* 
       const owner = yield* stamp(database, frame)
       if (
         !owner ||
-        owner.state !== "owned" ||
+        owner.state !== (settlement ? "settling" : "owned") ||
         owner.internal_user_id !== null ||
         !queue?.blocked ||
-        queue.revision !== owner.queue_revision ||
+        queue.revision !== owner.queue_revision + (settlement?.advancedQueues.has(id) ? 1 : 0) ||
         owner.input_proof !== (yield* inputProof(database, id))
       )
         return yield* finalize({ state: "held", reason: "unowned_block" })
     }
-    const result = yield* database.db.get<{ data: string }>(sql`SELECT data FROM message WHERE session_id=${id}
+    const result = yield* database.db.get<{
+      id: string
+      data: string
+    }>(sql`SELECT id,data FROM message WHERE session_id=${id}
       AND json_extract(data,'$.role')='assistant' AND COALESCE(json_extract(data,'$.summary'),0)=0
       AND json_extract(data,'$.parentID')=(SELECT id FROM message WHERE session_id=${id} AND json_extract(data,'$.role')='user' ORDER BY time_created DESC,id DESC LIMIT 1)
       ORDER BY time_created DESC,id DESC LIMIT 1`)
@@ -240,6 +287,8 @@ export const finish = Effect.fn("SessionHandoffRecoveryQueue.finish")(function* 
       AND json_extract(${result.data},'$.error') IS NULL AND (json_extract(${result.data},'$.finish')='stop'
         OR (json_extract(${result.data},'$.finish')='tool-calls' AND json_type(${result.data},'$.structured') IS NOT NULL))`))
     if (!success) return yield* finalize({ state: "held", reason: "unsuccessful_result" })
+    if (settlement && id === root.root.sessionID && result.id !== settlement.resultAssistantMessageID)
+      return yield* finalize({ state: "held", reason: "stale_context" })
   }
   // Validate every member before clearing any queue flag.
   for (const frame of frames) {
@@ -247,16 +296,446 @@ export const finish = Effect.fn("SessionHandoffRecoveryQueue.finish")(function* 
     if (!owner) return yield* Effect.die("Missing recovery queue authority after validation")
     const marked = yield* database.db
       .get(sql`UPDATE session_handoff_recovery_queue_block SET state='restored',reason=NULL
-      WHERE session_id=${frame.sessionID} AND recovery_request_id=${frame.recoveryRequestID} AND state='owned' RETURNING session_id`)
+      WHERE session_id=${frame.sessionID} AND recovery_request_id=${frame.recoveryRequestID} AND state=${settlement ? "settling" : "owned"} RETURNING session_id`)
     if (!marked) return yield* Effect.die("Recovery queue authority CAS failed")
     const restored = yield* database.db.get(sql`UPDATE session_queue_state SET blocked=0,revision=revision+1
-      WHERE session_id=${frame.sessionID} AND blocked=1 AND paused=0 AND revision=${owner.queue_revision} RETURNING session_id`)
+      WHERE session_id=${frame.sessionID} AND blocked=1 AND paused=0 AND revision=${owner.queue_revision + (settlement?.advancedQueues.has(frame.sessionID) ? 1 : 0)} RETURNING session_id`)
     if (!restored) return yield* Effect.die("Recovery queue restoration CAS failed")
   }
   yield* database.db.run(
     sql`DELETE FROM session_handoff_recovery_hold WHERE root_session_id=${root.root.sessionID} AND reservation=${root.reservation}`,
   )
   return yield* finalize({ state: "restored" })
+})
+
+export const finish = Effect.fn("SessionHandoffRecoveryQueue.finish")(function* (
+  database: Connection,
+  frames: readonly Frame[],
+  finalizeReceipt: (database: Connection) => Effect.Effect<void>,
+  liveness: (sessionID: string) => Effect.Effect<SessionHandoffRecovery.Liveness>,
+  probe?: SessionHandoffRecovery.ResourceProbe,
+) {
+  return yield* finishCore(database, frames, finalizeReceipt, liveness, probe)
+})
+
+export const settledEvidence = Effect.fn("SessionHandoffRecoveryQueue.settledEvidence")(function* (
+  database: Connection,
+  key: SessionHandoffStore.ActionKey,
+  recoveryRequestID: string,
+) {
+  const row = yield* database.db.get<{ audit_data: string }>(sql`SELECT s.audit_data
+    FROM session_handoff_recovery_settlement s JOIN session_handoff_request r ON r.request_id=s.recovery_request_id
+    WHERE s.session_id=${key.sessionID} AND s.recovery_request_id=${recoveryRequestID}
+      AND r.queue_id=${key.queueID} AND r.user_message_id=${key.userMessageID}
+    ORDER BY s.time_created DESC LIMIT 1`)
+  if (!row) return undefined
+  return yield* Schema.decodeUnknownEffect(
+    Schema.fromJsonString(
+      Schema.Struct({
+        evidenceAfter: SessionHandoffRecovery.Evidence,
+      }),
+    ),
+  )(row.audit_data).pipe(
+    Effect.map((audit) => audit.evidenceAfter),
+    Effect.mapError(() => new SessionHandoffRecovery.RecoveryError({ code: "history_unavailable" })),
+  )
+})
+
+export const settle = Effect.fn("SessionHandoffRecoveryQueue.settle")(function* (
+  database: Connection,
+  input: SettlementRequest,
+  liveness: (sessionID: string) => Effect.Effect<SessionHandoffRecovery.Liveness>,
+  probe?: SessionHandoffRecovery.ResourceProbe,
+) {
+  const request = yield* Schema.decodeUnknownEffect(SettlementRequest)(input).pipe(
+    Effect.mapError(() => new SessionHandoffStore.StoreError({ code: "invalid_provenance" })),
+  )
+  if (
+    !request.requestID ||
+    !request.reason.trim() ||
+    !request.queues.length ||
+    request.queues.some((queue) => !queue.items.length)
+  )
+    return yield* new SessionHandoffStore.StoreError({ code: "invalid_provenance" })
+  return yield* database.db.transaction(
+    (tx) =>
+      Effect.gen(function* () {
+        const connection = { db: tx }
+        const body = canonical(request)
+        const prior = yield* tx.get<{
+          request_data: string
+          response_data: string
+        }>(sql`SELECT request_data,response_data
+          FROM session_handoff_recovery_settlement WHERE request_id=${request.requestID}`)
+        if (prior) {
+          if (prior.request_data !== body)
+            return yield* new SessionHandoffStore.StoreError({ code: "request_id_conflict" })
+          return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(SettlementResponseSchema))(
+            prior.response_data,
+          ).pipe(Effect.mapError(() => new SessionHandoffStore.StoreError({ code: "history_unavailable" })))
+        }
+        const recovery = yield* SessionHandoffStore.receipt(connection, request.sessionID, request.recoveryRequestID)
+        if (!recovery || recovery.state !== "applied")
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const reconciliation = Option.getOrUndefined(
+          Schema.decodeUnknownOption(SessionHandoffV1.AgentReconciliation)(recovery.agentReconciliation),
+        )
+        if (!reconciliation) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const recoveryDigest = hash(recovery)
+        const action = yield* tx.get<{ data: string }>(sql`SELECT data FROM session_handoff_action
+          WHERE session_id=${request.sessionID} AND queue_id=${request.expected.queueID} AND user_message_id=${request.expected.userMessageID}`)
+        const control = yield* tx.get<{
+          reservation: string
+          state: string
+          data: string
+        }>(sql`SELECT reservation,state,data FROM session_handoff_control
+          WHERE session_id=${request.sessionID} AND queue_id=${request.expected.queueID} AND user_message_id=${request.expected.userMessageID}`)
+        const root = yield* tx.get<{
+          state: string
+          reservation: string
+          queue_id: string
+          user_message_id: string
+        }>(sql`SELECT state,reservation,queue_id,user_message_id
+          FROM session_handoff_root WHERE session_id=${request.sessionID} AND state IN ('active','terminal')
+            AND rowid=(SELECT MAX(rowid) FROM session_handoff_root WHERE session_id=${request.sessionID} AND state<>'aborted')`)
+        const controlData =
+          control &&
+          Option.getOrUndefined(
+            Schema.decodeUnknownOption(
+              Schema.fromJsonString(
+                Schema.Struct({
+                  recoveryRevision: Schema.Int,
+                  identity: Schema.Struct({
+                    revision: Schema.Int,
+                    contextDigest: Schema.String,
+                    ownerLineage: Schema.String,
+                    ownerInstance: Schema.String,
+                    fence: Schema.Int,
+                  }),
+                }),
+              ),
+            )(control.data),
+          )
+        const runtime = yield* tx.get<{
+          owner_lineage: string
+          owner_instance: string
+          fence: number
+          state: string
+          desired_active: number
+          directory: string
+        }>(sql`SELECT x.owner_lineage,x.owner_instance,x.fence,x.state,x.desired_active,s.directory
+          FROM runtime_execution x JOIN session s ON s.id=x.session_id WHERE x.session_id=${request.sessionID}`)
+        if (!action || !root || !control || !controlData || !runtime)
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        if (
+          root.state !== "terminal" ||
+          control.state !== "terminal" ||
+          runtime.state !== "completed" ||
+          runtime.desired_active !== 1
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        if (controlData.recoveryRevision !== request.expectedRecoveryRevision)
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_fence" })
+        if (
+          root.queue_id !== request.expected.queueID ||
+          root.user_message_id !== request.expected.userMessageID ||
+          runtime.owner_lineage !== request.expected.ownerLineage ||
+          runtime.owner_instance !== request.expected.ownerInstance ||
+          runtime.fence !== request.expected.fence ||
+          controlData.identity.revision !== request.expected.revision ||
+          controlData.identity.contextDigest !== request.expected.contextDigest ||
+          control.reservation !== root.reservation ||
+          request.expectedRecoveryRevision < 0 ||
+          !isDeepStrictEqual(request.expected, {
+            ...controlData.identity,
+            queueID: root.queue_id,
+            userMessageID: root.user_message_id,
+            ownerLineage: runtime.owner_lineage,
+            ownerInstance: runtime.owner_instance,
+            fence: runtime.fence,
+          })
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const original = claimed(recovery, request.sessionID)
+        if (!original || recovery.recoveryFence !== request.expected.fence || !original.length)
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_fence" })
+        if (new Set(request.queues.map((item) => item.sessionID)).size !== request.queues.length)
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const frames: Frame[] = []
+        const beforeRows: Record<string, unknown>[] = []
+        const beforeQueueStates: { sessionID: string; revision: number; blocked: number; paused: number }[] = []
+        for (const claim of original) {
+          const owner = yield* tx.get<Stamp>(sql`SELECT * FROM session_handoff_recovery_queue_block
+            WHERE session_id=${claim.sessionID} AND recovery_request_id=${request.recoveryRequestID}`)
+          const queue = yield* tx.get<{
+            revision: number
+            blocked: number
+            paused: number
+          }>(sql`SELECT revision,blocked,paused
+            FROM session_queue_state WHERE session_id=${claim.sessionID}`)
+          const runtimeRow = yield* tx.get<{
+            owner_lineage: string
+            owner_instance: string
+            fence: number
+            state: string
+            desired_active: number
+          }>(sql`SELECT owner_lineage,owner_instance,fence,state,desired_active
+            FROM runtime_execution WHERE session_id=${claim.sessionID}`)
+          if (!claim || !owner || !queue || !runtimeRow)
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          if (
+            owner.state !== "owned" ||
+            owner.internal_user_id !== null ||
+            owner.root_session_id !== request.sessionID ||
+            owner.queue_id !== request.expected.queueID ||
+            owner.user_message_id !== request.expected.userMessageID ||
+            owner.reservation !== root.reservation ||
+            owner.recovery_revision !== request.expectedRecoveryRevision ||
+            owner.recovery_fence !== claim.fence ||
+            owner.owner_lineage !== runtimeRow.owner_lineage ||
+            owner.owner_instance !== runtimeRow.owner_instance ||
+            owner.recovery_fence !== runtimeRow.fence
+          )
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_fence" })
+          if (
+            runtimeRow.state !== "completed" ||
+            runtimeRow.desired_active !== 1 ||
+            queue.paused ||
+            queue.blocked !== 1 ||
+            queue.revision !== owner.queue_revision
+          )
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          if (owner.input_proof !== (yield* inputProof(connection, claim.sessionID)))
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_fence" })
+          if (
+            yield* tx.get(sql`SELECT 1 FROM session_handoff_control WHERE session_id=${claim.sessionID} AND pending_request_id IS NOT NULL
+            UNION ALL SELECT 1 FROM session_cooperative_pause WHERE session_id=${claim.sessionID} AND state IN ('accepted','draining','paused')
+            UNION ALL SELECT 1 FROM runtime_retirement WHERE session_id=${claim.sessionID} LIMIT 1`)
+          )
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          frames.push({
+            root: {
+              sessionID: request.sessionID,
+              queueID: request.expected.queueID,
+              userMessageID: request.expected.userMessageID,
+            },
+            reservation: owner.reservation,
+            recoveryRequestID: request.recoveryRequestID,
+            recoveryRevision: owner.recovery_revision,
+            sessionID: claim.sessionID,
+            ownerLineage: owner.owner_lineage,
+            ownerInstance: owner.owner_instance,
+            fence: owner.recovery_fence,
+            inputProof: owner.input_proof,
+          })
+        }
+        const retained = yield* SessionHandoffRecovery.retained(connection, {
+          sessionID: request.sessionID,
+          queueID: request.expected.queueID,
+          userMessageID: request.expected.userMessageID,
+        })
+        const snapshot = yield* SessionHandoffRecovery.inspect(connection, request.sessionID, liveness, probe, {
+          queueID: request.expected.queueID,
+          userMessageID: request.expected.userMessageID,
+        })
+        if (
+          snapshot.descendantDigest !== request.expectedDescendantDigest ||
+          (retained?.sealed && retained.descendantDigest !== snapshot.descendantDigest)
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const claimedChildren = original.filter((item) => item.sessionID !== request.sessionID)
+        if (
+          claimedChildren.some(
+            (claim) =>
+              !snapshot.descendants.some(
+                (child) =>
+                  child.childSessionID === claim.sessionID && child.link?.childUserMessageID === claim.userMessageID,
+              ),
+          )
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const members = [request.sessionID, ...snapshot.descendants.map((child) => child.childSessionID)]
+        const advancedQueues = new Set<string>()
+        for (const member of members) {
+          const manifest = request.queues.find((queue) => queue.sessionID === member)
+          const queue = yield* tx.get<{
+            revision: number
+            blocked: number
+            paused: number
+          }>(sql`SELECT revision,blocked,paused
+            FROM session_queue_state WHERE session_id=${member}`)
+          if (!queue || queue.paused) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          const frame = frames.find((item) => item.sessionID === member)
+          if (queue.blocked && !frame) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          beforeQueueStates.push({ sessionID: member, ...queue })
+          if (
+            yield* tx.get(sql`SELECT 1 FROM session_handoff_control WHERE session_id=${member} AND pending_request_id IS NOT NULL
+            UNION ALL SELECT 1 FROM session_cooperative_pause WHERE session_id=${member} AND state IN ('accepted','draining','paused')
+            UNION ALL SELECT 1 FROM runtime_retirement WHERE session_id=${member} LIMIT 1`)
+          )
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          if (
+            yield* tx.get(
+              sql`SELECT 1 FROM session_queue WHERE session_id=${member} AND state IN ('claimed','uncertain') LIMIT 1`,
+            )
+          )
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          const rows = yield* tx.all<
+            Record<string, unknown> & {
+              id: string
+              payload: unknown
+              state: string
+              delivery: string
+              origin: unknown
+              message_id: string | null
+            }
+          >(sql`SELECT id,payload,state,delivery,origin,message_id,owner,submission,position,time_created,session_id
+            FROM session_queue WHERE session_id=${member} AND state='pending' ORDER BY position,id`)
+          if (!rows.length) {
+            if (manifest) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+            continue
+          }
+          if (!manifest || manifest.revision !== queue.revision)
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          if (
+            rows.some(
+              (row) =>
+                row.state !== "pending" ||
+                row.delivery !== "queue" ||
+                row.origin !== null ||
+                row.message_id !== null ||
+                row.owner !== null,
+            )
+          )
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          if (!isDeepStrictEqual(rows.map((row) => row.id).sort(), manifest.items.map((row) => row.id).sort()))
+            return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          for (const selected of manifest.items) {
+            const row = rows.find((item) => item.id === selected.id)
+            const payload =
+              typeof row?.payload === "string"
+                ? Option.getOrUndefined(Schema.decodeUnknownOption(Schema.UnknownFromJsonString)(row.payload))
+                : row?.payload
+            if (!row || payload === undefined || hash(payload) !== `sha256:${selected.payloadSHA256}`)
+              return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          }
+          beforeRows.push(...rows)
+          advancedQueues.add(member)
+        }
+        if (
+          !request.queues.length ||
+          request.queues.some((queue) => !members.includes(queue.sessionID)) ||
+          !isDeepStrictEqual(request.queues.map((queue) => queue.sessionID).sort(), [...advancedQueues].sort())
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const history = yield* SessionHandoffStore.lookup(connection, {
+          sessionID: request.sessionID,
+          queueID: request.expected.queueID,
+          userMessageID: request.expected.userMessageID,
+        })
+        if (
+          !history?.assistants.some(
+            (assistant) =>
+              assistant.messageID === request.resultAssistantMessageID &&
+              assistant.kind === "ordinary" &&
+              assistant.parentUserMessageID === request.expected.userMessageID &&
+              assistant.controlRequestID === request.recoveryRequestID,
+          )
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const receipt = yield* tx.get<{ data: string }>(
+          sql`SELECT data FROM session_handoff_receipt WHERE request_id=${request.recoveryRequestID} ORDER BY revision DESC LIMIT 1`,
+        )
+        const requestRecord = yield* tx.get<{
+          data: string
+          identity: string
+        }>(sql`SELECT data,identity FROM session_handoff_request
+          WHERE request_id=${request.recoveryRequestID} AND session_id=${request.sessionID} AND queue_id=${request.expected.queueID}
+            AND user_message_id=${request.expected.userMessageID} AND json_extract(data,'$.kind')='recovery'`)
+        const admitted =
+          requestRecord &&
+          Option.getOrUndefined(
+            Schema.decodeUnknownOption(
+              Schema.fromJsonString(
+                Schema.Struct({
+                  sessionID: Schema.String,
+                  queueID: Schema.String,
+                  userMessageID: Schema.String,
+                  requestID: Schema.String,
+                  directory: Schema.String,
+                  kind: Schema.Literal("recovery"),
+                  payload: Schema.Record(Schema.String, Schema.Json),
+                }),
+              ),
+            )(requestRecord.identity),
+          )
+        if (
+          !requestRecord ||
+          !admitted ||
+          admitted.sessionID !== request.sessionID ||
+          admitted.queueID !== request.expected.queueID ||
+          admitted.userMessageID !== request.expected.userMessageID ||
+          admitted.requestID !== request.recoveryRequestID ||
+          admitted.directory !== runtime.directory ||
+          admitted.payload.agentReconciliation !== "same-action/1"
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const oldAuthority = yield* tx.all<{ session_id: string }>(
+          sql`SELECT * FROM session_handoff_recovery_queue_block WHERE recovery_request_id=${request.recoveryRequestID} ORDER BY session_id`,
+        )
+        if (
+          !isDeepStrictEqual(
+            oldAuthority.map((item) => item.session_id),
+            frames.map((item) => item.sessionID).sort(),
+          )
+        )
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        for (const frame of frames) {
+          const changed = yield* tx.get(sql`UPDATE session_handoff_recovery_queue_block SET state='settling'
+            WHERE session_id=${frame.sessionID} AND recovery_request_id=${frame.recoveryRequestID} AND state='owned' RETURNING session_id`)
+          if (!changed) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        }
+        for (const member of request.queues) {
+          for (const selected of member.items) {
+            const changed = yield* tx.get(sql`UPDATE session_queue SET state='deleted'
+              WHERE id=${selected.id} AND session_id=${member.sessionID} AND state='pending' AND delivery='queue' RETURNING id`)
+            if (!changed) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+          }
+          const advanced = yield* tx.get(sql`UPDATE session_queue_state SET revision=revision+1
+            WHERE session_id=${member.sessionID} AND revision=${member.revision}
+              AND blocked=${frames.some((frame) => frame.sessionID === member.sessionID) ? 1 : 0} AND paused=0 RETURNING revision`)
+          if (!advanced) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        }
+        const decision = yield* finishCore(connection, frames, () => Effect.void, liveness, probe, {
+          resultAssistantMessageID: request.resultAssistantMessageID,
+          advancedQueues,
+        })
+        if (decision.state !== "restored")
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const after = yield* SessionHandoffRecovery.inspect(connection, request.sessionID, liveness, probe, {
+          queueID: request.expected.queueID,
+          userMessageID: request.expected.userMessageID,
+        })
+        const response: SettlementResponse = {
+          requestID: request.requestID,
+          recoveryRequestID: request.recoveryRequestID,
+          sessionID: request.sessionID,
+          directory: runtime.directory,
+          state: "settled",
+          queues: request.queues.map((queue) => ({
+            sessionID: queue.sessionID,
+            priorRevision: queue.revision,
+            revision: queue.revision + 1 + (frames.some((frame) => frame.sessionID === queue.sessionID) ? 1 : 0),
+            cancelled: queue.items.map((item) => item.id),
+          })),
+        }
+        yield* tx.run(sql`INSERT INTO session_handoff_recovery_settlement
+          (request_id,session_id,recovery_request_id,request_data,audit_data,response_data,time_created)
+          VALUES (${request.requestID},${request.sessionID},${request.recoveryRequestID},${body},${canonical({ cancelledRows: beforeRows, queueStatesBefore: beforeQueueStates, queueStatesAfter: response.queues, authority: oldAuthority, recoveryReceiptSHA256: recoveryDigest, persistedReceiptSHA256: hash(receipt?.data ?? recovery), originalRequestRecordSHA256: hash(requestRecord), evidenceBeforeDigest: snapshot.descendantDigest, evidenceAfterDigest: after.descendantDigest, evidenceAfter: after, retainedEvidence: retained ?? null })},${canonical(response)},${Date.now()})`)
+        return response
+      }),
+    { behavior: "immediate" },
+  )
 })
 
 /** A typed effect disposition is not evidence of physical process death or tool success. */
@@ -513,3 +992,17 @@ const inputProof = Effect.fnUntraced(function* (database: Connection, sessionID:
     FROM part p JOIN message m ON m.id=p.message_id WHERE m.session_id=${sessionID} AND json_extract(m.data,'$.role')='user' ORDER BY p.message_id,p.id`)
   return JSON.stringify({ session, runtime, messages, parts })
 })
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`
+  if (value !== null && typeof value === "object")
+    return `{${Object.entries(value)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`)
+      .join(",")}}`
+  return JSON.stringify(value) ?? "null"
+}
+
+function hash(value: unknown) {
+  return `sha256:${createHash("sha256").update(canonical(value)).digest("hex")}`
+}
