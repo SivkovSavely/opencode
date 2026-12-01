@@ -1,4 +1,5 @@
 import type { useLocal } from "@/context/local"
+import type { ComposerCategory } from "@/context/settings"
 import type { Prompt, usePrompt } from "@/context/prompt"
 import type { PromptInputHistory } from "./history-store"
 import type { FollowupDraft } from "./submit"
@@ -41,6 +42,7 @@ export type PromptInputControls = {
 
 export interface PromptInputProps {
   class?: string
+  composerCategory?: ComposerCategory
   state?: PromptInputState
   history?: PromptInputHistory
   submission?: PromptInputSubmission

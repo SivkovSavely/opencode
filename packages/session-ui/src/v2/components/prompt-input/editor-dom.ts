@@ -186,7 +186,7 @@ export function insertEditorText(editor: HTMLElement, text: string) {
   return true
 }
 
-export function revealEditorCaret(editor: HTMLElement) {
+export function revealEditorCaret(editor: HTMLElement, previousHeight?: number) {
   const selection = window.getSelection()
   if (
     !selection?.rangeCount ||
@@ -211,6 +211,8 @@ export function revealEditorCaret(editor: HTMLElement) {
   }
   if (!rect.height) return
   const view = editor.getBoundingClientRect()
+  // On resize, don't scroll to a caret the user had already scrolled out of view.
+  if (previousHeight !== undefined && (rect.top < view.top - 1 || rect.bottom > view.top + previousHeight + 1)) return
   if (rect.bottom > view.bottom) editor.scrollTop += Math.ceil(rect.bottom - view.bottom)
   if (rect.top < view.top) editor.scrollTop -= Math.ceil(view.top - rect.top)
 }

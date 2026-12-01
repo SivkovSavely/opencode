@@ -6,6 +6,11 @@ import { usePlatform } from "@/context/platform"
 
 export type TabPosition = "top" | "left"
 export type TabContent = "one-line" | "two-line"
+export type ComposerCategory = "draft" | "session"
+
+export const MAX_COMPOSER_HEIGHT = 4096
+
+const composerHeightKey = { draft: "draftComposerHeight", session: "sessionComposerHeight" } as const
 
 export interface NotificationSettings {
   agent: boolean
@@ -52,6 +57,8 @@ export interface Settings {
     tabPosition: TabPosition
     tabContent: TabContent
     tabSidebarWidth: number
+    draftComposerHeight?: number
+    sessionComposerHeight?: number
   }
   keybinds: Record<string, string>
   permissions: {
@@ -242,6 +249,12 @@ function resolveTabSidebarWidth(value: unknown) {
     : defaultSettings.appearance.tabSidebarWidth
 }
 
+function resolveComposerHeight(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 60 && value <= MAX_COMPOSER_HEIGHT
+    ? value
+    : undefined
+}
+
 export const { use: useSettings, provider: SettingsProvider } = createSimpleContext({
   name: "Settings",
   gate: false,
@@ -251,6 +264,15 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
       "settings.v3",
       createStore<Settings>(structuredClone(defaultSettings)),
     )
+    const [composerPreview, setComposerPreview] = createStore<Partial<Record<ComposerCategory, number>>>({})
+    const resizeOwner: Partial<Record<ComposerCategory, symbol>> = {}
+    const setComposerHeight = (category: ComposerCategory, value: number | undefined) => {
+      delete resizeOwner[category]
+      batch(() => {
+        setStore("appearance", { [composerHeightKey[category]]: resolveComposerHeight(value) })
+        setComposerPreview(category, undefined)
+      })
+    }
     const [launch, setLaunch, , launchReady] = persisted(
       "app-version.v1",
       createStore<{ version?: string }>({ version: undefined }),
@@ -483,6 +505,26 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
         customAgents: visible(showCustomAgents),
       },
       appearance: {
+        composerHeight: (category: ComposerCategory) =>
+          composerPreview[category] ?? resolveComposerHeight(store.appearance?.[composerHeightKey[category]]),
+        setComposerHeight,
+        beginComposerResize(category: ComposerCategory) {
+          const owner = Symbol()
+          resizeOwner[category] = owner
+          setComposerPreview(category, undefined)
+          return {
+            preview(value: number | undefined) {
+              if (resizeOwner[category] === owner) setComposerPreview(category, resolveComposerHeight(value))
+            },
+            finish(commit: boolean) {
+              if (resizeOwner[category] !== owner) return
+              const value = composerPreview[category]
+              if (commit && value !== undefined) return setComposerHeight(category, value)
+              delete resizeOwner[category]
+              setComposerPreview(category, undefined)
+            },
+          }
+        },
         tabPosition: createMemo<TabPosition>(() => (store.appearance?.tabPosition === "left" ? "left" : "top")),
         setTabPosition(value: TabPosition) {
           setStore("appearance", { tabPosition: value })

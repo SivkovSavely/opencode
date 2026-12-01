@@ -16,6 +16,7 @@ import { normalizePromptHistoryEntry, promptLength, type PromptHistoryComment } 
 import { createPersistedPromptInputHistory } from "@/components/prompt-input/history-store"
 import { promptDesignPlaceholder, promptPlaceholder } from "@/components/prompt-input/placeholder"
 import { createPromptSubmit } from "@/components/prompt-input/submit"
+import { ComposerResizeHandle, createComposerResize, type ComposerResize } from "@/components/prompt-input/resize"
 import { pendingModelSelectionEdit } from "@/context/model-selection-edit"
 import {
   activePromptSelection,
@@ -48,6 +49,7 @@ export type PromptInputV2ComposerProps = {
   class?: string
   controller: PromptInputV2ComposerController
   borderUnderlay?: boolean
+  resize?: ComposerResize
 }
 
 export type PromptInputV2ControllerProps = Omit<PromptInputProps, "class" | "submission">
@@ -60,11 +62,17 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
   const dialog = useDialog()
   const command = useCommand()
   const language = useLanguage()
+  const resize = props.resize ?? createComposerResize({ category: () => "session", min: 60 })
 
   return (
-    <div class="flex flex-col gap-3">
+    <div ref={resize.setRoot} class="relative flex flex-col gap-3">
       <PromptInputV2
         controller={props.controller}
+        editorHeight={resize.height()}
+        editorMaxHeight={resize.availableHeight()}
+        onEditorRegion={resize.setEditorRegion}
+        suggestionsMaxHeight={resize.suggestions()?.maxHeight}
+        suggestionsBelow={resize.suggestions()?.below}
         borderUnderlay={props.borderUnderlay}
         class={props.class}
         variantControlVisible={!props.controller.model.loading}
@@ -89,6 +97,7 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
           />
         }
       />
+      <ComposerResizeHandle resize={resize} />
       <Show when={props.controller.effectiveSelection}>
         {(label) => <div class="px-3 text-12-regular text-text-weak">{label()}</div>}
       </Show>

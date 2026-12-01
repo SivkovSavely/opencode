@@ -1,6 +1,8 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": {
+    "composite": false,
+    "emitDeclarationOnly": false,
     "noEmit": true,
     "rootDir": "..",
     "types": ["node", "bun"]
@@ -15,6 +17,9 @@
     "./fullstack/**/*.ts",
     "../vite.js",
     "../src/pages/session/timeline/observe-element-offset.ts",
+    "./fixtures/composer-resize.tsx",
+    "./regression/composer-height-preferences.spec.ts",
+    "./regression/composer-resize.spec.ts",
     "./regression/new-session-panel-corner.spec.ts",
     "./regression/session-timeline-context-resize.spec.ts",
     "./utils/**/*.ts"

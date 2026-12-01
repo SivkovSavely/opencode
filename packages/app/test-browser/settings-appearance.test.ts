@@ -160,3 +160,32 @@ describe("tab appearance settings", () => {
     },
   )
 })
+
+describe("composer appearance settings", () => {
+  test.each(["null", "false", '"220"', "-1", "0", "1e400", "10000000"])(
+    "ignores invalid draft height %s without losing the session height",
+    async (value) => {
+      const { settings } = await setup(`{"appearance":{"draftComposerHeight":${value},"sessionComposerHeight":220}}`)
+      expect(settings.appearance.composerHeight("draft")).toBeUndefined()
+      expect(settings.appearance.composerHeight("session")).toBe(220)
+    },
+  )
+
+  test("previews a resize reactively without writing settings until it is committed", async () => {
+    const raw = '{"appearance":{"draftComposerHeight":180,"sessionComposerHeight":230,"tabSidebarWidth":420}}'
+    const { settings, storage } = await setup(raw)
+    const drag = settings.appearance.beginComposerResize("draft")
+    drag.preview(210)
+    expect(settings.appearance.composerHeight("draft")).toBe(210)
+    expect(settings.appearance.composerHeight("session")).toBe(230)
+    expect(JSON.parse(storage.get("default.dat:settings.v3")!).appearance.draftComposerHeight).toBe(180)
+    drag.finish(true)
+    const restored = await setup(undefined, storage)
+    expect(restored.settings.appearance.composerHeight("draft")).toBe(210)
+    expect(restored.settings.appearance.composerHeight("session")).toBe(230)
+    restored.settings.appearance.setComposerHeight("session", undefined)
+    const saved = JSON.parse(storage.get("default.dat:settings.v3")!).appearance
+    expect(saved).toMatchObject({ draftComposerHeight: 210, tabSidebarWidth: 420 })
+    expect(saved).not.toHaveProperty("sessionComposerHeight")
+  })
+})

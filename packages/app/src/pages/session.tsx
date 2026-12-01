@@ -2073,7 +2073,7 @@ export default function Page() {
       <Show when={!isDesktop() && !!params.id && settings.general.newLayoutDesigns() && !mobileTabsBottom()}>
         {mobileTabs(true)}
       </Show>
-      <div class="flex-1 min-h-0 overflow-hidden">
+      <div data-composer-timeline class="flex-1 min-h-0 overflow-hidden">
         <Switch>
           <Match when={params.id && mobileContext()}>
             <div class="h-full min-h-0 flex flex-col">
@@ -2220,6 +2220,7 @@ export default function Page() {
                   when={newSessionDesign()}
                   fallback={
                     <PromptInput
+                      composerCategory={params.id ? "session" : "draft"}
                       controls={inputController()}
                       ref={(el) => {
                         inputRef = el

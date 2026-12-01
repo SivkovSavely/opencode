@@ -97,6 +97,7 @@ import {
   contemplatedPromptSelection,
 } from "./prompt-input/controls"
 import { PromptPopover, type AtOption, type SlashCommand } from "./prompt-input/slash-popover"
+import { ComposerResizeHandle, createComposerResize } from "./prompt-input/resize"
 import { PromptContextItems } from "./prompt-input/context-items"
 import { PromptImageAttachments } from "./prompt-input/image-attachments"
 import { PromptDragOverlay } from "./prompt-input/drag-overlay"
@@ -139,6 +140,9 @@ const EXAMPLES = [
 ] as const
 
 export const PromptInput: Component<PromptInputProps> = (props) => {
+  const resize = props.composerCategory
+    ? createComposerResize({ category: () => props.composerCategory!, min: 84 })
+    : undefined
   const sdk = useSDK()
   const serverSDK = useServerSDK()
 
@@ -1647,10 +1651,28 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     restoreEndOnFocus = true
     props.ref?.(el)
   }
+  createEffect(() => {
+    if (!resize || !scrollRef) return
+    let height = scrollRef.clientHeight
+    const observer = new ResizeObserver(() => {
+      const previous = height
+      height = scrollRef.clientHeight
+      if (!height || height >= previous || composing() || document.activeElement !== editorRef) return
+      const selection = window.getSelection()
+      if (!selection?.rangeCount || !selection.isCollapsed || !editorRef.contains(selection.anchorNode)) return
+      const caret = selection.getRangeAt(0).getBoundingClientRect()
+      const view = scrollRef.getBoundingClientRect()
+      if (!caret.height || caret.top < view.top - 1 || caret.bottom > view.top + previous - inset + 1) return
+      if (caret.bottom > view.bottom - inset) scrollCursorIntoView()
+    })
+    observer.observe(scrollRef)
+    onCleanup(() => observer.disconnect())
+  })
   return (
-    <div class="relative size-full flex flex-col gap-0">
+    <div ref={resize?.setRoot} class="relative size-full flex flex-col gap-0">
       {(promptReady(), null)}
       <PromptPopover
+        maxHeight={resize?.suggestions()?.maxHeight}
         popover={store.popover}
         setSlashPopoverRef={(el) => (slashPopoverRef = el)}
         atFlat={atFlat()}
@@ -1674,6 +1696,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         newLayoutDesigns={false}
         t={(key) => language.t(key as Parameters<typeof language.t>[0])}
       />
+      <Show when={resize}>{(controller) => <ComposerResizeHandle resize={controller()} />}</Show>
       <DockShellForm
         data-dock-border-underlay="legacy"
         onSubmit={handleSubmit}
@@ -1724,8 +1747,14 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         >
           <div
             class="relative max-h-[240px] overflow-y-auto no-scrollbar"
-            ref={(el) => (scrollRef = el)}
-            style={{ "scroll-padding-bottom": space }}
+            ref={(el) => {
+              scrollRef = el
+              resize?.setEditorRegion(el)
+            }}
+            style={{
+              "scroll-padding-bottom": space,
+              "max-height": resize && `${resize.height() ?? Math.min(240, resize.availableHeight())}px`,
+            }}
           >
             <div
               data-component="prompt-input"
@@ -1757,7 +1786,10 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                 "[&_[data-type=model]]:text-syntax-type [&_[data-type=variant]]:text-syntax-type [&_[data-type=skill]]:text-syntax-property": true,
                 "font-mono!": store.mode === "shell",
               }}
-              style={{ "padding-bottom": space }}
+              style={{
+                "padding-bottom": space,
+                "min-height": resize?.height() === undefined ? undefined : `${resize.height()}px`,
+              }}
             />
             <div
               class="absolute top-0 inset-x-0 pl-3 pr-2 pt-2 text-14-regular text-text-weak pointer-events-none whitespace-nowrap truncate"

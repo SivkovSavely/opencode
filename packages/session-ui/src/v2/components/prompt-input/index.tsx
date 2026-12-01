@@ -1,4 +1,4 @@
-import { createEffect, createMemo, For, Show, untrack, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js"
 import { FileIcon } from "@opencode-ai/ui/file-icon"
 import { Icon } from "@opencode-ai/ui/icon"
 import { ProviderIcon } from "@opencode-ai/ui/provider-icon"
@@ -25,6 +25,7 @@ import {
   insertEditorText,
   parsePromptInputV2Editor,
   renderPromptInputV2Editor,
+  revealEditorCaret,
   syncEditorTail,
 } from "./editor-dom"
 import "./attachments.css"
@@ -45,6 +46,11 @@ export type PromptInputV2Props = {
   readOnly?: boolean
   borderUnderlay?: boolean
   class?: string
+  editorHeight?: number
+  editorMaxHeight?: number
+  onEditorRegion?: (element: HTMLDivElement) => void
+  suggestionsMaxHeight?: number
+  suggestionsBelow?: boolean
   modelControl?: JSX.Element
   variantControlVisible?: boolean
   attachKeybind?: string[]
@@ -88,6 +94,20 @@ export function PromptInputV2(props: PromptInputV2Props) {
     renderPromptInputV2Editor(editor, parts, untrack(props.controller.cursor))
   })
 
+  createEffect(() => {
+    const target = editor
+    if (!props.onEditorRegion || !target) return
+    let height = target.clientHeight
+    const observer = new ResizeObserver(() => {
+      const previous = height
+      height = target.clientHeight
+      if (height && height < previous && !composing && document.activeElement === target)
+        revealEditorCaret(target, previous)
+    })
+    observer.observe(target)
+    onCleanup(() => observer.disconnect())
+  })
+
   return (
     <div class={`relative size-full flex flex-col gap-0 ${props.class ?? ""}`}>
       <input
@@ -104,6 +124,8 @@ export function PromptInputV2(props: PromptInputV2Props) {
       />
       <Show when={state.popover.type !== "closed"}>
         <PromptInputV2Popover
+          maxHeight={props.suggestionsMaxHeight}
+          below={props.suggestionsBelow}
           emptyLabel={i18n.t("ui.promptInput.noMatchingItems")}
           items={props.controller.suggestions()}
           activeID={state.popover.type === "closed" ? undefined : state.popover.activeID}
@@ -163,6 +185,7 @@ export function PromptInputV2(props: PromptInputV2Props) {
             ref={(element) => {
               editor = element
               props.controller.setEditor(element)
+              props.onEditorRegion?.(element)
               renderPromptInputV2Editor(element, props.controller.parts())
             }}
             data-component="prompt-input"
@@ -177,6 +200,15 @@ export function PromptInputV2(props: PromptInputV2Props) {
             autocomplete="off"
             class="relative z-10 block min-h-[60px] max-h-[180px] w-full overflow-y-auto whitespace-pre-wrap bg-transparent px-4 pt-4 pb-2 text-[13px] font-[440] leading-5 text-v2-text-text-base focus:outline-none empty:before:content-['\200B'] [&_[data-mention=file]]:text-syntax-property [&_[data-mention=agent]]:text-syntax-type [&_[data-mention=reference]]:text-syntax-keyword"
             classList={{ "font-mono!": state.mode === "shell", "opacity-50": props.disabled }}
+            style={{
+              height: props.editorHeight === undefined ? undefined : `${props.editorHeight}px`,
+              "max-height":
+                props.editorHeight !== undefined
+                  ? "none"
+                  : props.editorMaxHeight === undefined
+                    ? undefined
+                    : `${Math.min(180, props.editorMaxHeight)}px`,
+            }}
             onBeforeInput={(event) => {
               if (props.disabled || props.readOnly || composing || event.isComposing || event.defaultPrevented) return
               if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
@@ -541,6 +573,8 @@ export function PromptInputV2Select(props: {
 }
 
 export function PromptInputV2Popover(props: {
+  maxHeight?: number
+  below?: boolean
   emptyLabel: string
   items: PromptInputV2Suggestion[]
   activeID?: string
@@ -556,7 +590,9 @@ export function PromptInputV2Popover(props: {
 }) {
   return (
     <div
-      class="absolute inset-x-0 -top-2 z-40 flex max-h-80 -translate-y-full flex-col overflow-auto rounded-xl bg-v2-background-bg-base p-2 shadow-[var(--v2-elevation-raised)] no-scrollbar"
+      class="absolute inset-x-0 z-40 flex max-h-80 flex-col overflow-auto rounded-xl bg-v2-background-bg-base p-2 shadow-[var(--v2-elevation-raised)] no-scrollbar"
+      classList={{ "top-full mt-2": props.below, "-top-2 -translate-y-full": !props.below }}
+      style={{ "max-height": props.maxHeight === undefined ? undefined : `${props.maxHeight}px` }}
       onMouseDown={(event) => event.preventDefault()}
     >
       <Show when={props.search}>
