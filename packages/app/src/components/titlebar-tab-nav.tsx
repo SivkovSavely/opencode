@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type Ref } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type JSX, type Ref } from "solid-js"
 import { createStore } from "solid-js/store"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import { createMutation } from "@tanstack/solid-query"
@@ -19,6 +19,13 @@ import "./titlebar-tab-nav.css"
 // MouseEvent.button uses 1 for the middle/wheel button.
 const MIDDLE_MOUSE_BUTTON = 1
 
+export type TabGroupMenuProps = {
+  onPress?: (event: MouseEvent) => boolean
+  onMenuOpenChange?: (open: boolean) => void
+  groupMenu?: JSX.Element
+  selected?: boolean
+}
+
 export function TabNavItem(props: {
   ref?: Ref<HTMLDivElement>
   href: string
@@ -37,6 +44,10 @@ export function TabNavItem(props: {
   dragging?: boolean
   pressed?: boolean
   hidden?: boolean
+  onPress?: TabGroupMenuProps["onPress"]
+  onMenuOpenChange?: TabGroupMenuProps["onMenuOpenChange"]
+  groupMenu?: TabGroupMenuProps["groupMenu"]
+  selected?: boolean
 }) {
   const language = useLanguage()
   const [menu, setMenu] = createStore({ open: false, rename: false })
@@ -169,6 +180,8 @@ export function TabNavItem(props: {
       class="group relative flex h-7 w-full min-w-0 select-none flex-row items-center overflow-hidden whitespace-nowrap rounded-[6px] [container-type:inline-size]"
       classList={{ invisible: props.hidden }}
       data-active={props.active}
+      data-group-selected={props.selected}
+      aria-pressed={props.selected}
       data-dragging={props.dragging}
       data-state={props.active || props.pressed ? "pressed" : undefined}
       onMouseDown={(event) => {
@@ -198,6 +211,7 @@ export function TabNavItem(props: {
           // Navigate on mousedown to shave the press-release delay off tab switches.
           if (event.button !== 0) return
           if (editing()) return
+          if (props.onPress?.(event)) return
           if (props.suppressNavigation?.()) return
           props.onNavigate()
         }}
@@ -206,6 +220,7 @@ export function TabNavItem(props: {
           // Mouse navigation already happened on mousedown; detail 0 means keyboard activation.
           if (event.detail > 0) return
           if (editing()) return
+          if (props.onPress?.(event)) return
           if (props.suppressNavigation?.()) return
           props.onNavigate()
         }}
@@ -299,6 +314,7 @@ export function TabNavItem(props: {
       onOpenChange={(open) => {
         setMenu("open", open)
         if (open) setPopoverOpen(false)
+        props.onMenuOpenChange?.(open)
       }}
     >
       <TabPreviewPopover
@@ -325,6 +341,8 @@ export function TabNavItem(props: {
             openRename()
           }}
         >
+          {props.groupMenu}
+          <Show when={props.groupMenu}>{<MenuV2.Separator />}</Show>
           <MenuV2.Item disabled={!props.session() || rename.isPending} onSelect={() => setMenu("rename", true)}>
             {language.t("common.rename")}
           </MenuV2.Item>
@@ -349,99 +367,125 @@ export function DraftTabItem(props: {
   dragging?: boolean
   pressed?: boolean
   hidden?: boolean
+  onPress?: TabGroupMenuProps["onPress"]
+  onMenuOpenChange?: TabGroupMenuProps["onMenuOpenChange"]
+  groupMenu?: TabGroupMenuProps["groupMenu"]
+  selected?: boolean
 }) {
   const language = useLanguage()
+  const [menuOpen, setMenuOpen] = createSignal(false)
   const closeTab = (event: MouseEvent) => {
     event.preventDefault()
     event.stopPropagation()
     props.onClose()
   }
   return (
-    <div
-      ref={(el) => forwardTabRef(props.ref, el)}
-      data-titlebar-tab
-      data-slot="titlebar-tab-item"
-      data-active={props.active}
-      data-orientation={props.orientation}
-      data-content={props.content}
-      data-dragging={props.dragging}
-      data-state={props.active || props.pressed ? "pressed" : undefined}
-      class="group relative flex h-7 w-full min-w-0 flex-row items-center overflow-hidden rounded-[6px] [container-type:inline-size] whitespace-nowrap"
-      classList={{ invisible: props.hidden }}
-      onMouseDown={(event) => {
-        if (event.button !== MIDDLE_MOUSE_BUTTON) return
-        event.preventDefault()
-        event.stopPropagation()
-      }}
-      onAuxClick={(event) => {
-        if (event.button !== MIDDLE_MOUSE_BUTTON) return
-        closeTab(event)
+    <MenuV2.Context
+      onOpenChange={(open) => {
+        setMenuOpen(open)
+        props.onMenuOpenChange?.(open)
       }}
     >
-      <a
-        data-slot="tab-link"
-        data-titlebar-tab-link
-        href={props.href}
-        draggable={false}
-        onDragStart={(event) => {
+      <div
+        ref={(el) => forwardTabRef(props.ref, el)}
+        data-titlebar-tab
+        data-slot="titlebar-tab-item"
+        data-active={props.active}
+        data-group-selected={props.selected}
+        aria-pressed={props.selected}
+        data-orientation={props.orientation}
+        data-content={props.content}
+        data-dragging={props.dragging}
+        data-state={props.active || props.pressed ? "pressed" : undefined}
+        class="group relative flex h-7 w-full min-w-0 flex-row items-center overflow-hidden rounded-[6px] [container-type:inline-size] whitespace-nowrap"
+        classList={{ invisible: props.hidden }}
+        onMouseDown={(event) => {
+          if (event.button !== MIDDLE_MOUSE_BUTTON) return
           event.preventDefault()
           event.stopPropagation()
         }}
-        onMouseDown={(event) => {
-          // Navigate on mousedown to shave the press-release delay off tab switches.
-          if (event.button !== 0) return
-          if (props.suppressNavigation?.()) return
-          props.onNavigate()
+        onAuxClick={(event) => {
+          if (event.button !== MIDDLE_MOUSE_BUTTON) return
+          closeTab(event)
         }}
-        onClick={(event) => {
-          event.preventDefault()
-          // Mouse navigation already happened on mousedown; detail 0 means keyboard activation.
-          if (event.detail > 0) return
-          if (props.suppressNavigation?.()) return
-          props.onNavigate()
-        }}
-        class="flex h-full min-w-0 flex-1 flex-row items-center text-[13px] font-medium text-v2-text-text-faint group-data-[active='true']:text-v2-text-text-base [-webkit-user-drag:none]"
       >
-        <span data-titlebar-tab-icon class="flex shrink-0 items-center justify-center">
-          <IconV2 name="edit" />
-        </span>
-        <span data-slot="tab-labels" class="min-w-0 flex-1">
-          <span
-            data-slot="tab-title"
-            data-titlebar-tab-title
-            class="block min-w-0 overflow-hidden text-clip whitespace-nowrap outline-none leading-4"
-          >
-            {props.title}
-          </span>
-          <Show when={props.content === "two-line"}>
-            <span data-slot="tab-project" dir="auto">
-              {props.projectName}
-            </span>
-          </Show>
-        </span>
-        <Show when={props.orientation === "horizontal"}>
-          <TabTitleMeasure title={props.title} projectName={props.projectName} content={props.content} />
-        </Show>
-      </a>
-      <div data-slot="tab-close">
-        <IconButtonV2
-          size="small"
-          variant="ghost-muted"
-          onPointerDown={(event) => {
+        <MenuV2.Context.Trigger
+          as="a"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen()}
+          data-slot="tab-link"
+          data-titlebar-tab-link
+          href={props.href}
+          draggable={false}
+          onDragStart={(event) => {
             event.preventDefault()
             event.stopPropagation()
           }}
           onMouseDown={(event) => {
-            event.preventDefault()
-            event.stopPropagation()
+            // Navigate on mousedown to shave the press-release delay off tab switches.
+            if (event.button !== 0) return
+            if (props.onPress?.(event)) return
+            if (props.suppressNavigation?.()) return
+            props.onNavigate()
           }}
-          class="hover-reveal relative z-10 group-hover:opacity-100 group-data-[active=true]:opacity-100 group-data-[editing=true]:opacity-100"
-          onClick={closeTab}
-          icon={<IconV2 name="xmark-small" />}
-          aria-label={language.t("common.closeTab")}
-        />
+          onClick={(event) => {
+            event.preventDefault()
+            // Mouse navigation already happened on mousedown; detail 0 means keyboard activation.
+            if (event.detail > 0) return
+            if (props.onPress?.(event)) return
+            if (props.suppressNavigation?.()) return
+            props.onNavigate()
+          }}
+          class="flex h-full min-w-0 flex-1 flex-row items-center text-[13px] font-medium text-v2-text-text-faint group-data-[active='true']:text-v2-text-text-base [-webkit-user-drag:none]"
+        >
+          <span data-titlebar-tab-icon class="flex shrink-0 items-center justify-center">
+            <IconV2 name="edit" />
+          </span>
+          <span data-slot="tab-labels" class="min-w-0 flex-1">
+            <span
+              data-slot="tab-title"
+              data-titlebar-tab-title
+              class="block min-w-0 overflow-hidden text-clip whitespace-nowrap outline-none leading-4"
+            >
+              {props.title}
+            </span>
+            <Show when={props.content === "two-line"}>
+              <span data-slot="tab-project" dir="auto">
+                {props.projectName}
+              </span>
+            </Show>
+          </span>
+          <Show when={props.orientation === "horizontal"}>
+            <TabTitleMeasure title={props.title} projectName={props.projectName} content={props.content} />
+          </Show>
+        </MenuV2.Context.Trigger>
+        <div data-slot="tab-close">
+          <IconButtonV2
+            size="small"
+            variant="ghost-muted"
+            onPointerDown={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+            }}
+            onMouseDown={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+            }}
+            class="hover-reveal relative z-10 group-hover:opacity-100 group-data-[active=true]:opacity-100 group-data-[editing=true]:opacity-100"
+            onClick={closeTab}
+            icon={<IconV2 name="xmark-small" />}
+            aria-label={language.t("common.closeTab")}
+          />
+        </div>
+        <MenuV2.Context.Portal>
+          <MenuV2.Context.Content>
+            {props.groupMenu}
+            <Show when={props.groupMenu}>{<MenuV2.Separator />}</Show>
+            <MenuV2.Item onSelect={props.onClose}>{language.t("common.closeTab")}</MenuV2.Item>
+          </MenuV2.Context.Content>
+        </MenuV2.Context.Portal>
       </div>
-    </div>
+    </MenuV2.Context>
   )
 }
 

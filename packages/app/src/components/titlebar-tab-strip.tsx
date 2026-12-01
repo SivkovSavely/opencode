@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createRoot, For, on, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createRoot, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { DragDropProvider, PointerSensor } from "@dnd-kit/solid"
 import { isSortable, useSortable } from "@dnd-kit/solid/sortable"
@@ -8,7 +8,7 @@ import { RestrictToElement } from "@dnd-kit/dom/modifiers"
 import { arrayMove } from "@dnd-kit/helpers"
 import { tabHref, tabKey, type SessionTab, type Tab } from "@/context/tabs"
 import { ServerConnection } from "@/context/server"
-import { DraftTabItem, TabNavItem } from "@/components/titlebar-tab-nav"
+import { DraftTabItem, TabNavItem, type TabGroupMenuProps } from "@/components/titlebar-tab-nav"
 import { useGlobal, type ServerCtx } from "@/context/global"
 import { useLanguage } from "@/context/language"
 import { useCommand } from "@/context/command"
@@ -21,29 +21,49 @@ import { adjacentTabKey, mergeVisibleTabOrder } from "./titlebar-tab-order"
 import { distributeTabWidths } from "./titlebar-tab-width"
 import type { Session } from "@opencode-ai/sdk/v2"
 import type { TabContent } from "@/context/settings"
-import { displayName, projectForSession } from "@/pages/layout/helpers"
+import { displayName, projectForSessionPresentation } from "@/pages/layout/helpers"
+import { getProjectAvatarVariant } from "@/context/layout"
+import { pathKey } from "@/utils/path-key"
+import { entryKey, groupColor, groupForTab, type TabEntry, type TabGroup } from "@/context/tab-groups"
+import { TabGroupMenu, TitlebarTabGroup } from "./titlebar-tab-group"
+import { startGroupDrag } from "./titlebar-tab-group-drag"
 
-function SessionTabSlot(props: {
-  tab: SessionTab
-  id: string
-  index: () => number
-  active: () => boolean
-  forceTruncate: boolean
-  orientation: "horizontal" | "vertical"
-  content: TabContent
-  session: () => Session | undefined
-  fallbackTitle?: string
-  fallbackDirectory?: string
-  onRename: (title: string) => Promise<void>
-  onNavigate: (element: HTMLDivElement) => void
-  onClose: () => void
-}) {
+type RowProps = {
+  grouped: boolean
+  group?: TabGroup
+  onSession?: (session: Session | undefined) => void
+  interactions: TabGroupMenuProps
+}
+
+function SessionTabSlot(
+  props: RowProps & {
+    tab: SessionTab
+    id: string
+    index: () => number
+    active: () => boolean
+    forceTruncate: boolean
+    orientation: "horizontal" | "vertical"
+    content: TabContent
+    session: () => Session | undefined
+    fallbackTitle?: string
+    fallbackDirectory?: string
+    onRename: (title: string) => Promise<void>
+    onNavigate: (element: HTMLDivElement) => void
+    onClose: () => void
+  },
+) {
   const sortable = useSortable({
     get id() {
       return props.id
     },
     get index() {
       return props.index()
+    },
+    get plugins() {
+      return props.grouped ? [] : undefined
+    },
+    get disabled() {
+      return !!props.group?.collapsed
     },
   })
   let ref!: HTMLDivElement
@@ -52,12 +72,17 @@ function SessionTabSlot(props: {
     <div
       ref={sortable.ref}
       data-titlebar-tab-slot
+      data-tab-row={props.id}
       data-tab-key={props.id}
+      data-group-id={props.group?.id}
+      hidden={props.group?.collapsed}
+      style={{ "--tab-group-color": props.group && groupColor(props.group.color) }}
       data-active={props.active()}
       data-orientation={props.orientation}
       class="relative flex min-w-7 shrink-0"
     >
       <TabNavItem
+        {...props.interactions}
         ref={(el) => {
           ref = el
         }}
@@ -79,19 +104,21 @@ function SessionTabSlot(props: {
   )
 }
 
-function SessionTabEntry(props: {
-  tab: SessionTab
-  id: string
-  index: () => number
-  active: () => boolean
-  forceTruncate: boolean
-  orientation: "horizontal" | "vertical"
-  content: TabContent
-  serverCtx: () => ServerCtx | undefined
-  onVisibleChange: (visible: boolean) => void
-  onNavigate: (element: HTMLDivElement) => void
-  onClose: () => void
-}) {
+function SessionTabEntry(
+  props: RowProps & {
+    tab: SessionTab
+    id: string
+    index: () => number
+    active: () => boolean
+    forceTruncate: boolean
+    orientation: "horizontal" | "vertical"
+    content: TabContent
+    serverCtx: () => ServerCtx | undefined
+    onVisibleChange: (visible: boolean) => void
+    onNavigate: (element: HTMLDivElement) => void
+    onClose: () => void
+  },
+) {
   const tabs = useTabs()
   const language = useLanguage()
   const sdk = createMemo(() => props.serverCtx()?.sdk ?? null)
@@ -129,6 +156,8 @@ function SessionTabEntry(props: {
   }
 
   createEffect(() => props.onVisibleChange(visible()))
+  createEffect(() => props.onSession?.(session()))
+  onCleanup(() => props.onSession?.(undefined))
 
   createEffect(() => {
     const ctx = props.serverCtx()
@@ -163,6 +192,9 @@ function SessionTabEntry(props: {
   return (
     <Show when={visible()}>
       <SessionTabSlot
+        grouped={props.grouped}
+        group={props.group}
+        interactions={props.interactions}
         tab={props.tab}
         id={props.id}
         index={props.index}
@@ -181,24 +213,32 @@ function SessionTabEntry(props: {
   )
 }
 
-function DraftTabSlot(props: {
-  tab: Extract<Tab, { type: "draft" }>
-  id: string
-  index: () => number
-  active: () => boolean
-  title: string
-  projectName?: string
-  orientation: "horizontal" | "vertical"
-  content: TabContent
-  onNavigate: (element: HTMLDivElement) => void
-  onClose: () => void
-}) {
+function DraftTabSlot(
+  props: RowProps & {
+    tab: Extract<Tab, { type: "draft" }>
+    id: string
+    index: () => number
+    active: () => boolean
+    title: string
+    projectName?: string
+    orientation: "horizontal" | "vertical"
+    content: TabContent
+    onNavigate: (element: HTMLDivElement) => void
+    onClose: () => void
+  },
+) {
   const sortable = useSortable({
     get id() {
       return props.id
     },
     get index() {
       return props.index()
+    },
+    get plugins() {
+      return props.grouped ? [] : undefined
+    },
+    get disabled() {
+      return !!props.group?.collapsed
     },
   })
   let ref!: HTMLDivElement
@@ -207,12 +247,17 @@ function DraftTabSlot(props: {
     <div
       ref={sortable.ref}
       data-titlebar-tab-slot
+      data-tab-row={props.id}
       data-tab-key={props.id}
+      data-group-id={props.group?.id}
+      hidden={props.group?.collapsed}
+      style={{ "--tab-group-color": props.group && groupColor(props.group.color) }}
       data-active={props.active()}
       data-orientation={props.orientation}
       class="relative flex min-w-7 shrink-0"
     >
       <DraftTabItem
+        {...props.interactions}
         ref={(el) => {
           ref = el
         }}
@@ -230,6 +275,22 @@ function DraftTabSlot(props: {
   )
 }
 
+function GroupSlot(props: Parameters<typeof TitlebarTabGroup>[0]) {
+  const sortable = useSortable({ id: props.group.id, index: 0, plugins: [] })
+  return (
+    <div
+      ref={sortable.ref}
+      data-tab-row={props.group.id}
+      data-titlebar-tab-group
+      data-group-id={props.group.id}
+      style={{ "--tab-group-color": groupColor(props.group.color) }}
+      class="relative flex min-w-0 shrink-0"
+    >
+      <TitlebarTabGroup {...props} dragging={sortable.isDragSource()} />
+    </div>
+  )
+}
+
 export function TitlebarTabStrip(props: {
   tabs: Tab[]
   currentTab: () => Tab | undefined
@@ -239,9 +300,11 @@ export function TitlebarTabStrip(props: {
   onNavigate: (tab: Tab, el?: HTMLDivElement) => void
   onClose: (tab: Tab) => void
   onReorder: (keys: string[]) => void
+  onNewTab: (group: string) => void
   onOverflowChange: (overflowing: boolean) => void
 }) {
   const global = useGlobal()
+  const tabs = useTabs()
   const language = useLanguage()
   const command = useCommand()
   let stripRef!: HTMLDivElement
@@ -251,21 +314,133 @@ export function TitlebarTabStrip(props: {
   let observer: ResizeObserver | undefined
   let resizeFrame: number | undefined
   let dragging = false
+  let groupDrag: ReturnType<typeof startGroupDrag>
+  let dragVersion: string | undefined
+  const [projected, setProjected] = createSignal<TabEntry[]>()
+  const [selection, setSelection] = createStore({
+    keys: [] as string[],
+    anchor: undefined as string | undefined,
+    target: "",
+    editor: "",
+  })
+  const [sessions, setSessions] = createStore<Record<string, Session | undefined>>({})
   const measured = new Set<HTMLElement>()
   const [visibility, setVisibility] = createStore<Record<string, boolean>>({})
   const visibleTabs = createMemo(() => props.tabs.filter((tab) => tab.type === "draft" || visibility[tabKey(tab)]))
   const visibleTabIds = () => visibleTabs().map(tabKey)
+  const groups = createMemo(() => tabs.entries.filter((entry): entry is TabGroup => entry.type === "group"))
+  const displayed = createMemo(() => {
+    const rows = new Map<string, { group?: TabGroup; tab?: Tab }>()
+    for (const entry of projected() ?? tabs.entries) {
+      if (entry.type === "group") {
+        rows.set(entry.id, { group: entry })
+        for (const tab of entry.tabs) rows.set(tabKey(tab), { tab, group: entry })
+      } else rows.set(tabKey(entry), { tab: entry })
+    }
+    return rows
+  })
   const vertical = () => props.orientation === "vertical"
   // Reactive provider configuration must not replace the manager retained by sortable items.
   const manager = new DragDropManager()
-  onCleanup(() => manager.destroy())
+  // Measure the new layout after Solid has applied the keyed projection, not
+  // inside the Solid provider's batching of onDragMove.
+  onCleanup(
+    manager.monitor.addEventListener("dragmove", (event) => {
+      groupDrag?.move(setProjected, event.to ?? event.operation.position.current)
+    }),
+  )
+  const clearSelection = () => setSelection({ keys: [], anchor: undefined, target: "" })
+  const dismissOnEscape = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return
+    if (!selection.target && selection.keys.length) clearSelection()
+    if (groupDrag) {
+      event.preventDefault()
+      manager.actions.stop({ canceled: true, event })
+    }
+  }
+  const dismissOutside = (event: PointerEvent) => {
+    // The menu owns dismissal while open, including its portaled submenu.
+    if (selection.target || !selection.keys.length || event.composedPath().includes(stripRef)) return
+    clearSelection()
+  }
+  document.addEventListener("keydown", dismissOnEscape, true)
+  document.addEventListener("pointerdown", dismissOutside, true)
+  onCleanup(() => {
+    document.removeEventListener("keydown", dismissOnEscape, true)
+    document.removeEventListener("pointerdown", dismissOutside, true)
+    groupDrag?.dispose()
+    manager.destroy()
+  })
+  const version = createMemo(() => JSON.stringify([tabs.entries, visibleTabIds(), props.orientation, props.content]))
   createEffect(
     on(
-      () => props.orientation,
-      () => manager.actions.stop({ canceled: true }),
+      version,
+      (value) => {
+        if (dragVersion !== undefined && value !== dragVersion) manager.actions.stop({ canceled: true })
+      },
       { defer: true },
     ),
   )
+
+  const rangeOrder = () => visibleTabIds().filter((id) => !displayed().get(id)?.group?.collapsed)
+  const selected = () => selection.keys.filter((id) => rangeOrder().includes(id))
+  const menuKeys = (id: string) => new Set(selection.target === id && selected().includes(id) ? selected() : [id])
+  function press(id: string, event: MouseEvent) {
+    if (event.shiftKey || event.ctrlKey || event.metaKey) {
+      event.preventDefault()
+      const order = rangeOrder()
+      const current = props.currentTab()
+      const anchor = order.indexOf(selection.anchor ?? (current ? tabKey(current) : ""))
+      const clicked = order.indexOf(id)
+      if (event.shiftKey && anchor >= 0 && clicked >= 0) {
+        setSelection("keys", order.slice(Math.min(anchor, clicked), Math.max(anchor, clicked) + 1))
+        setSelection("anchor", order[anchor])
+        return true
+      }
+      const keys = selected()
+      setSelection("keys", keys.includes(id) ? keys.filter((key) => key !== id) : [...keys, id])
+      setSelection("anchor", id)
+      return true
+    }
+    setSelection({ keys: [], anchor: id })
+    return false
+  }
+
+  function context(tab: Tab) {
+    const conn = global.servers.list().find((conn) => ServerConnection.key(conn) === tab.server)
+    if (conn) return global.ensureServerCtx(conn)
+  }
+
+  function project(tab: Tab, ctx = context(tab)) {
+    if (!ctx) return
+    const id = tabKey(tab)
+    const session =
+      tab.type === "draft"
+        ? { projectID: "", directory: tab.worktree ?? tab.directory }
+        : (sessions[id] ??
+          ctx.sync.session.peek(tab.sessionId) ?? { projectID: "", directory: tabs.info[id]?.directory })
+    if (!session.directory) return
+    return projectForSessionPresentation(
+      { ...session, directory: session.directory },
+      ctx.projects.list(),
+      () => ctx.sync.data.project,
+    )
+  }
+
+  function groupByProject(tab: Tab) {
+    if (groupForTab(tabs.entries, tabKey(tab))) return
+    const match = project(tab)
+    if (!match) return
+    const keys = tabs.entries.flatMap((entry) => {
+      if (entry.type === "group" || entry.server !== tab.server) return []
+      const candidate = project(entry)
+      return candidate && pathKey(candidate.worktree) === pathKey(match.worktree) ? [tabKey(entry)] : []
+    })
+    tabs.createGroup(tabKey(tab), new Set(keys), {
+      name: displayName(match),
+      color: getProjectAvatarVariant(match.icon?.color) as TabGroup["color"],
+    })
+  }
 
   command.register("titlebar-tab-cycle", () => [
     {
@@ -300,9 +475,10 @@ export function TitlebarTabStrip(props: {
 
   function resizeTabs() {
     if (!stripRef || dragging || vertical()) return
-    const slots = Array.from(listRef.querySelectorAll<HTMLElement>("[data-titlebar-tab-slot]"))
+    const slots = Array.from(listRef.querySelectorAll<HTMLElement>("[data-tab-row]:not([hidden])"))
     const sizes = slots.map((slot) => slot.querySelector<HTMLElement>("[data-titlebar-tab-size]")!)
-    const minimum = slots.length ? parseFloat(getComputedStyle(slots[0]).minWidth) : 0
+    const minimum = slots.find((slot) => slot.hasAttribute("data-tab-key"))
+    const minWidth = minimum ? parseFloat(getComputedStyle(minimum).minWidth) : 28
     const gap = parseFloat(getComputedStyle(listRef).columnGap) || 0
     const gaps = Math.max(0, slots.length - 1) * gap
     // The spacer is unused tab capacity, including when the strip is currently compact.
@@ -310,7 +486,13 @@ export function TitlebarTabStrip(props: {
       parseFloat(getComputedStyle(stripRef).width) + (spacer ? parseFloat(getComputedStyle(spacer).width) : 0)
     // Preserve full glyphs at natural width; round shrinking caps down to layout units.
     const natural = sizes.map((size) => Math.ceil(parseFloat(getComputedStyle(size).width) * 64) / 64)
-    const widths = distributeTabWidths(natural, available - gaps, minimum).map((width) => Math.floor(width * 64) / 64)
+    const rowMinimums = slots.map((slot) => {
+      const size = slot.querySelector<HTMLElement>("[data-titlebar-tab-group-min-size]")
+      return size ? Math.ceil(parseFloat(getComputedStyle(size).width) * 64) / 64 : minWidth
+    })
+    const widths = distributeTabWidths(natural, available - gaps, minWidth, rowMinimums).map(
+      (width) => Math.floor(width * 64) / 64,
+    )
     const width = `${Math.min(
       available,
       widths.reduce((sum, width) => sum + width, gaps),
@@ -347,7 +529,7 @@ export function TitlebarTabStrip(props: {
   createEffect(() => {
     if (vertical()) {
       stripRef.style.removeProperty("width")
-      for (const slot of listRef.querySelectorAll<HTMLElement>("[data-titlebar-tab-slot]")) {
+      for (const slot of listRef.querySelectorAll<HTMLElement>("[data-tab-row]")) {
         slot.style.removeProperty("width")
         delete slot.dataset.shrunk
       }
@@ -371,8 +553,7 @@ export function TitlebarTabStrip(props: {
   })
 
   createEffect(() => {
-    props.tabs.length
-    visibleTabIds()
+    version()
     props.content
     scheduleResize()
   })
@@ -386,7 +567,7 @@ export function TitlebarTabStrip(props: {
     const key = tabKey(current)
     const frame = requestAnimationFrame(() => {
       if (dragging) return
-      const slot = Array.from(listRef.querySelectorAll<HTMLElement>("[data-titlebar-tab-slot]")).find(
+      const slot = Array.from(listRef.querySelectorAll<HTMLElement>("[data-titlebar-tab-slot]:not([hidden])")).find(
         (item) => item.dataset.tabKey === key,
       )
       if (!slot) return
@@ -413,6 +594,7 @@ export function TitlebarTabStrip(props: {
         data-slot="titlebar-tabs-scroll"
         class="flex min-w-0 flex-row items-center gap-1.5 overflow-x-auto no-scrollbar [app-region:no-drag]"
         ref={scrollRef}
+        onScroll={() => groupDrag?.move(setProjected)}
       >
         <DragDropProvider
           manager={manager}
@@ -421,8 +603,12 @@ export function TitlebarTabStrip(props: {
               activationConstraints: [new PointerActivationConstraints.Distance({ value: 4 })],
               preventActivation: (event) =>
                 !canStartTabDrag(event.pointerType) ||
+                event.ctrlKey ||
+                event.metaKey ||
+                event.shiftKey ||
                 isTabCloseTarget(event.target) ||
-                (event.target instanceof Element && !!event.target.closest('[contenteditable="true"]')),
+                (event.target instanceof Element &&
+                  !!event.target.closest('[contenteditable="true"], [data-no-tab-drag]')),
             }),
           ]}
           modifiers={[
@@ -432,12 +618,28 @@ export function TitlebarTabStrip(props: {
           plugins={(defaults) => [
             ...defaults.filter((plugin) => plugin !== Accessibility),
             AutoScroller.configure({ acceleration: 8, threshold: vertical() ? { x: 0, y: 0.1 } : { x: 0.05, y: 0 } }),
-            Feedback.configure({ dropAnimation: null }),
+            Feedback.configure({ dropAnimation: null, feedback: () => (groups().length ? "none" : "default") }),
           ]}
           onDragStart={(event) => {
             dragging = true
             const source = event.operation.source
             if (!source) return
+            dragVersion = version()
+            if (groups().length) {
+              groupDrag = startGroupDrag(
+                listRef,
+                scrollRef,
+                tabs.entries.slice(),
+                String(source.id),
+                vertical(),
+                event.operation.position.initial,
+              )
+              setSelection("editor", "")
+              // The distance sensor starts the drag on this event without emitting dragmove.
+              if (event.nativeEvent instanceof PointerEvent) {
+                groupDrag?.move(setProjected, { x: event.nativeEvent.clientX, y: event.nativeEvent.clientY })
+              }
+            }
             const tab = props.tabs.find((item) => tabKey(item) === source.id.toString())
             if (!tab) return
             const tabEl = source.element?.querySelector<HTMLDivElement>("[data-titlebar-tab]")
@@ -446,9 +648,20 @@ export function TitlebarTabStrip(props: {
           onDragEnd={(event) => {
             dragging = false
             scheduleResize()
+            const valid = !event.canceled && dragVersion === version()
+            dragVersion = undefined
+            if (groupDrag) {
+              const drag = groupDrag
+              groupDrag = undefined
+              drag.restoreProjectedDOM()
+              if (valid && projected()) tabs.commitOrganization(drag.result)
+              setProjected(undefined)
+              drag.settle()
+              return
+            }
             const current = visibleTabIds()
             const source = event.operation.source
-            if (event.canceled || !isSortable(source)) return
+            if (!valid || !isSortable(source)) return
 
             const { initialIndex, index } = source
             if (initialIndex !== index) {
@@ -462,65 +675,132 @@ export function TitlebarTabStrip(props: {
             }
           }}
         >
-          <div data-titlebar-tab-list class="flex w-full min-w-0 flex-row items-center" ref={listRef}>
-            <For each={props.tabs}>
-              {(tab) => {
-                const id = tabKey(tab)
-                let ref!: HTMLDivElement
-                const visibleIndex = () => visibleTabs().findIndex((item) => tabKey(item) === id)
-                useTabShortcut(visibleIndex, () => props.onNavigate(tab, ref))
-                const serverCtx = createMemo(() => {
-                  const conn = global.servers.list().find((item) => ServerConnection.key(item) === tab.server)
-                  if (conn) return global.ensureServerCtx(conn)
-                })
-
-                if (tab.type === "session") {
-                  return (
-                    <SessionTabEntry
-                      tab={tab}
-                      id={id}
-                      index={visibleIndex}
-                      active={() => props.currentTab() === tab}
-                      forceTruncate={props.forceTruncate}
-                      orientation={props.orientation}
-                      content={props.content}
-                      serverCtx={serverCtx}
-                      onVisibleChange={(visible) => setVisibility(id, visible)}
-                      onNavigate={(element) => {
-                        ref = element
-                        props.onNavigate(tab, element)
-                      }}
-                      onClose={() => props.onClose(tab)}
-                    />
-                  )
-                }
-
-                const projectName = createMemo(() => {
-                  const directory = tab.worktree ?? tab.directory
-                  const ctx = serverCtx()
-                  const session = { projectID: "", directory }
-                  return displayName(
-                    projectForSession(session, ctx?.projects.list() ?? []) ??
-                      projectForSession(session, ctx?.sync.data.project ?? []) ?? { worktree: directory },
-                  )
-                })
-
+          <div data-titlebar-tab-list class="relative flex w-full min-w-0 flex-row items-center" ref={listRef}>
+            <For each={[...displayed().keys()]}>
+              {(id) => {
+                const row = () => displayed().get(id)
+                const group = () => row()?.group
                 return (
-                  <DraftTabSlot
-                    tab={tab}
-                    id={id}
-                    index={visibleIndex}
-                    active={() => props.currentTab() === tab}
-                    title={language.t("command.session.new")}
-                    orientation={props.orientation}
-                    content={props.content}
-                    projectName={projectName()}
-                    onNavigate={(element) => {
-                      ref = element
-                      props.onNavigate(tab, element)
+                  <Show
+                    when={row()?.tab}
+                    keyed
+                    fallback={
+                      <Show when={group()}>
+                        {(group) => (
+                          <GroupSlot
+                            group={group()}
+                            count={group().tabs.length}
+                            active={group().tabs.some((tab) => tab === props.currentTab())}
+                            dragging={false}
+                            editorOpen={selection.editor === id}
+                            onEditorOpen={(open) => {
+                              if (open || selection.editor === id) setSelection("editor", open ? id : "")
+                            }}
+                            onToggle={() => tabs.editGroup(id, { collapsed: !group().collapsed })}
+                            onEdit={(patch) => tabs.editGroup(id, patch)}
+                            onNewTab={() => {
+                              setSelection("editor", "")
+                              props.onNewTab(id)
+                            }}
+                            onUngroup={() => {
+                              setSelection("editor", "")
+                              tabs.ungroup(id)
+                            }}
+                            onClose={() => {
+                              setSelection("editor", "")
+                              tabs.closeGroup(id)
+                            }}
+                          />
+                        )}
+                      </Show>
+                    }
+                  >
+                    {(tab) => {
+                      const visibleIndex = () => visibleTabs().findIndex((item) => tabKey(item) === id)
+                      useTabShortcut(visibleIndex, () => props.onNavigate(tab))
+                      const serverCtx = createMemo(() => context(tab))
+                      const interactions: TabGroupMenuProps = {
+                        onPress: (event) => press(id, event),
+                        onMenuOpenChange: (open) => {
+                          if (!open) {
+                            if (selection.target === id) clearSelection()
+                            return
+                          }
+                          if (!selected().includes(id)) setSelection({ keys: [], anchor: id })
+                          setSelection("target", id)
+                        },
+                        get selected() {
+                          return selected().includes(id)
+                        },
+                        get groupMenu() {
+                          const keys = () => menuKeys(id)
+                          return (
+                            <TabGroupMenu
+                              groups={groups()}
+                              count={keys().size}
+                              memberOf={(groupID) =>
+                                [...keys()].every((key) => groupForTab(tabs.entries, key)?.id === groupID)
+                              }
+                              removable={[...keys()].some((key) => !!groupForTab(tabs.entries, key))}
+                              byProject={!group() && project(tab, serverCtx()) ? () => groupByProject(tab) : undefined}
+                              onCreate={() => {
+                                const groupID = tabs.createGroup(id, keys(), { name: "", color: "blue" })
+                                // Let the menu finish restoring focus before focusing the new editor.
+                                requestAnimationFrame(() => {
+                                  if (listRef.isConnected) setSelection("editor", groupID)
+                                })
+                              }}
+                              onMove={(id) => tabs.moveToGroup(id, keys())}
+                              onRemove={() => tabs.removeFromGroups(keys())}
+                            />
+                          )
+                        },
+                      }
+
+                      if (tab.type === "session") {
+                        return (
+                          <SessionTabEntry
+                            tab={tab}
+                            grouped={groups().length > 0}
+                            group={group()}
+                            interactions={interactions}
+                            onSession={(value) => setSessions(id, value)}
+                            id={id}
+                            index={visibleIndex}
+                            active={() => props.currentTab() === tab}
+                            forceTruncate={props.forceTruncate}
+                            orientation={props.orientation}
+                            content={props.content}
+                            serverCtx={serverCtx}
+                            onVisibleChange={(visible) => setVisibility(id, visible)}
+                            onNavigate={(element) => props.onNavigate(tab, element)}
+                            onClose={() => props.onClose(tab)}
+                          />
+                        )
+                      }
+
+                      const projectName = () =>
+                        displayName(project(tab, serverCtx()) ?? { worktree: tab.worktree ?? tab.directory })
+
+                      return (
+                        <DraftTabSlot
+                          tab={tab}
+                          grouped={groups().length > 0}
+                          group={group()}
+                          interactions={interactions}
+                          id={id}
+                          index={visibleIndex}
+                          active={() => props.currentTab() === tab}
+                          title={language.t("command.session.new")}
+                          orientation={props.orientation}
+                          content={props.content}
+                          projectName={projectName()}
+                          onNavigate={(element) => props.onNavigate(tab, element)}
+                          onClose={() => props.onClose(tab)}
+                        />
+                      )
                     }}
-                    onClose={() => props.onClose(tab)}
-                  />
+                  </Show>
                 )
               }}
             </For>

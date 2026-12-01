@@ -337,13 +337,14 @@ describe("i18n parity", () => {
         const target = await dictionary(domain.target(locale))
         // Untranslated feature copy is deliberately served from the shared English base.
         const missing = Object.keys(source).filter(
-          (key) => !Object.hasOwn(target, key) && !(domain.name === "app" && appFallbackKeys.has(key)),
+          (key) =>
+            !Object.hasOwn(target, key) &&
+            !(domain.name === "app" && (appFallbackKeys.has(key) || key.startsWith("tabs.group."))),
         )
         const extra = Object.keys(target)
           .filter((key) => !Object.hasOwn(source, key))
           .sort()
-        const expected = pluralFamilies(source)
-          .filter((key) => domain.name !== "app" || key !== "queue.list")
+        const expected = requiredPluralFamilies(domain.name, source, target)
           .flatMap((key) => (pluralCategories.get(locale) ?? []).map((category) => `${key}.${category}`))
           .sort()
         expect({ domain: domain.name, locale, missing, extra }).toEqual({
@@ -364,15 +365,11 @@ describe("i18n parity", () => {
         const mismatched = Object.keys(source).filter(
           (key) => Object.hasOwn(target, key) && placeholders(source[key]).join() !== placeholders(target[key]).join(),
         )
-        const pluralMismatched = pluralFamilies(source)
-          .filter((key) => domain.name !== "app" || key !== "queue.list")
-          .flatMap((key) =>
-            (pluralCategories.get(locale) ?? [])
-              .map((category) => `${key}.${category}`)
-              .filter(
-                (variant) => placeholders(source[`${key}.other`]).join() !== placeholders(target[variant]).join(),
-              ),
-          )
+        const pluralMismatched = requiredPluralFamilies(domain.name, source, target).flatMap((key) =>
+          (pluralCategories.get(locale) ?? [])
+            .map((category) => `${key}.${category}`)
+            .filter((variant) => placeholders(source[`${key}.other`]).join() !== placeholders(target[variant]).join()),
+        )
         expect({ domain: domain.name, locale, mismatched, pluralMismatched }).toEqual({
           domain: domain.name,
           locale,
@@ -414,9 +411,9 @@ describe("i18n plural parity", () => {
   test("locale-specific categories exist and preserve count placeholders", async () => {
     for (const domain of domains.slice(0, 2)) {
       const source = await dictionary(domain.source)
-      const families = pluralFamilies(source).filter((key) => domain.name !== "app" || key !== "queue.list")
       for (const locale of domain.locales) {
         const target = await dictionary(domain.target(locale))
+        const families = requiredPluralFamilies(domain.name, source, target)
         const missing = families.flatMap((key) =>
           (pluralCategories.get(locale) ?? [])
             .map((category) => `${key}.${category}`)
@@ -457,6 +454,15 @@ function isDictionary(value: unknown): value is Record<string, string> {
 
 function placeholders(value: string) {
   return Array.from(value.matchAll(/{{\s*([^}]+?)\s*}}/g), (match) => match[1]).sort()
+}
+
+function requiredPluralFamilies(domain: string, source: Record<string, string>, target: Record<string, string>) {
+  return pluralFamilies(source).filter((key) => {
+    if (domain !== "app") return true
+    if (key === "queue.list") return false
+    // Entirely untranslated group labels use English plural copy; check locales that opt in.
+    return !key.startsWith("tabs.group.") || Object.keys(target).some((variant) => variant.startsWith(`${key}.`))
+  })
 }
 
 function pluralFamilies(dictionary: Record<string, string>) {

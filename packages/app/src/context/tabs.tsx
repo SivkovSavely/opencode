@@ -3,16 +3,32 @@ import { createSimpleContext } from "@opencode-ai/ui/context"
 import { createStore, produce } from "solid-js/store"
 import { Persist, persisted, removePersisted, draftPersistedKeys } from "@/utils/persist"
 import { ServerConnection, useServer } from "./server"
-import { createEffect, getOwner, onCleanup, startTransition } from "solid-js"
+import { createEffect, createMemo, getOwner, onCleanup, startTransition } from "solid-js"
 import { useLocation, useNavigate, useParams } from "@solidjs/router"
 import { usePlatform } from "./platform"
 import { uuid } from "@/utils/uuid"
 import { SessionTabsRemovedDetail } from "@/components/titlebar-session-events"
 import { sessionHref } from "@/utils/session-route"
 import { createTabMemory } from "./tab-memory"
-import { nextTabAfterClose, pushClosedTab, removeClosedTabs, takeClosedTab, type ClosedTab } from "./closed-tabs"
+import { pushClosedTab, removeClosedTabs, takeClosedTab, type ClosedTab } from "./closed-tabs"
 import { createDraftPromptSession, type PromptModel } from "./prompt-state"
-import { migrateTabs } from "./tab-migration"
+import { migrateTabEntries } from "./tab-migration"
+import {
+  addTabsToGroup,
+  createGroup,
+  flattenTabs,
+  groupForTab,
+  insertUngrouped,
+  removeFromGroups,
+  removeTabs,
+  replaceTab,
+  tabKey,
+  ungroup,
+  type TabEntry,
+  type TabGroup,
+} from "./tab-groups"
+
+export { tabKey } from "./tab-groups"
 
 export type SessionTab = {
   type: "session"
@@ -44,8 +60,6 @@ export const draftHref = (draftID: string) => `/new-session?draftId=${encodeURIC
 export const tabHref = (tab: Tab) =>
   tab.type === "draft" ? draftHref(tab.draftID) : sessionHref(tab.server, tab.sessionId)
 
-export const tabKey = (tab: Tab) => (tab.type === "draft" ? `draft:${tab.draftID}` : `${tab.server}\n${tabHref(tab)}`)
-
 export function sessionHasOpenTab(tabs: Tab[], server: ServerConnection.Key, session: Session) {
   return tabs.some((tab) => tab.type === "session" && tab.server === server && tab.sessionId === session.id)
 }
@@ -57,13 +71,14 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
     const server = useServer()
     const platform = usePlatform()
     const fallback = server.key
-    const [store, setStore, _, ready] = persisted(
+    const [entries, setEntries, _, ready] = persisted(
       {
         ...Persist.window("tabs"),
-        migrate: (value: unknown) => migrateTabs(value, fallback),
+        migrate: (value: unknown) => migrateTabEntries(value, fallback),
       },
-      createStore<Tab[]>([]),
+      createStore<TabEntry[]>([]),
     )
+    const openTabs = createMemo(() => flattenTabs(entries))
     const [recent, setRecent, , recentReady] = persisted(Persist.window("tabs.recent"), createStore<RecentTab>({}))
     const [info, setInfo] = persisted(Persist.window("tabs.info"), createStore<Record<string, TabInfo>>({}))
     const [closed, setClosed, , closedReady] = persisted(Persist.window("tabs.closed"), createStore<ClosedTab[]>([]))
@@ -121,6 +136,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
     createEffect(() => {
       if (!ready() || !recentReady()) return
       const servers = new Set(server.list.map(ServerConnection.key))
+      const store = openTabs()
       const next = store.filter((tab) => servers.has(tab.server))
       if (next.length !== store.length) {
         for (const tab of store) {
@@ -130,7 +146,9 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
             removeInfo(key)
           }
         }
-        setStore(() => next)
+        setEntries((current) =>
+          removeTabs(current, new Set(store.filter((tab) => !servers.has(tab.server)).map(tabKey))),
+        )
       }
       if (recent.key && !next.some((tab) => tabKey(tab) === recent.key)) setRecentKey(undefined)
       const keys = new Set(next.map(tabKey))
@@ -146,85 +164,143 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       if (next.length !== closed.length) setClosed(() => next)
     })
 
+    const editGroup = (id: string, patch: Partial<Pick<TabGroup, "name" | "color" | "collapsed">>) => {
+      const index = entries.findIndex((entry) => entry.type === "group" && entry.id === id)
+      if (index < 0) return
+      setEntries(
+        index,
+        produce((entry) => Object.assign(entry, patch)),
+      )
+    }
+
     const navigateTab = (tab: Tab) => {
+      const group = groupForTab(entries, tabKey(tab))
+      if (group?.collapsed) editGroup(group.id, { collapsed: false })
       const href = tabHref(tab)
       setRecentKey(tabKey(tab))
       navigate(href)
     }
 
-    const removeTab = (index: number) => {
-      const tab = store[index]
-      if (!tab) return
-      const key = tabKey(tab)
-      const draftID = tab.type === "draft" ? tab.draftID : undefined
-      const nextTab = nextTabAfterClose(store, index, recentKey() === key && location.pathname !== "/")
-      closing.add(key)
+    const close = (keys: ReadonlySet<string>, record: boolean, group?: string) => {
+      const store = openTabs()
+      const removed = store.filter((tab) => keys.has(tabKey(tab)))
+      const current = store.findIndex(
+        (tab) => recentKey() === tabKey(tab) || tabHref(tab) === location.pathname + location.search,
+      )
+      const active = store[current]
+      const next =
+        active && keys.has(tabKey(active)) && location.pathname !== "/"
+          ? (store.slice(current + 1).find((tab) => !keys.has(tabKey(tab))) ??
+            store.slice(0, current).findLast((tab) => !keys.has(tabKey(tab))) ??
+            null)
+          : undefined
+      for (const tab of removed) {
+        const key = tabKey(tab)
+        closing.add(key)
+        if (record && tab.type === "session") updateClosed((stack) => pushClosedTab(stack, tab, store.indexOf(tab)))
+      }
       void startTransition(() => {
-        setStore(
-          produce((tabs) => {
-            tabs.splice(index, 1)
-          }),
+        setEntries((current) =>
+          removeTabs(current, keys).filter((entry) => entry.type !== "group" || entry.id !== group),
         )
-        if (nextTab === null) {
+        if (next === null) {
           setRecentKey(undefined)
           navigate("/")
         }
-        if (nextTab) navigateTab(nextTab)
-      }).finally(() => closing.delete(key))
-      memory.remove(key)
-      removeInfo(key)
-      if (draftID) removeDraftPersisted(draftID)
+        if (next) navigateTab(next)
+      }).finally(() => removed.forEach((tab) => closing.delete(tabKey(tab))))
+      for (const tab of removed) {
+        memory.remove(tabKey(tab))
+        removeInfo(tabKey(tab))
+        if (tab.type === "draft") removeDraftPersisted(tab.draftID)
+      }
+    }
+
+    const removeTab = (index: number) => {
+      const tab = openTabs()[index]
+      if (tab) close(new Set([tabKey(tab)]), false)
     }
 
     const actions = {
       addSessionTab: (tab: Omit<SessionTab, "type">) => {
         const next = { type: "session" as const, ...tab }
-        const existing = store.find((item) => tabKey(item) === tabKey(next))
+        const key = tabKey(next)
+        const existing = openTabs().find((item) => tabKey(item) === key)
         if (existing) return existing
+        if (closing.has(key)) return next
         void startTransition(() => {
-          setStore(
-            produce((tabs) => {
-              if (tabs.some((item) => tabKey(item) === tabKey(next))) return
-              tabs.push(next)
-            }),
-          )
+          if (!closing.has(key) && !openTabs().some((tab) => tabKey(tab) === key)) setEntries(entries.length, next)
         })
         return next
       },
       reorder(keys: string[]) {
-        setStore(
-          produce((tabs) => {
-            const byKey = new Map(tabs.map((tab) => [tabKey(tab), tab]))
-            const next = keys.map((key) => byKey.get(key)).filter((tab): tab is Tab => !!tab)
-            if (next.length !== tabs.length) return
-            tabs.splice(0, tabs.length, ...next)
-          }),
+        if (entries.some((entry) => entry.type === "group")) return
+        const byKey = new Map(openTabs().map((tab) => [tabKey(tab), tab]))
+        const next = keys.map((key) => byKey.get(key)).filter((tab): tab is Tab => !!tab)
+        if (next.length === byKey.size && new Set(keys).size === next.length) setEntries(() => next)
+      },
+      editGroup,
+      createGroup(target: string, keys: ReadonlySet<string>, defaults: Pick<TabGroup, "name" | "color">) {
+        const id = `group:${uuid()}`
+        setEntries((current) =>
+          createGroup(current, { type: "group", id, ...defaults, collapsed: false, tabs: [] }, target, keys),
         )
+        return id
+      },
+      moveToGroup(id: string, keys: ReadonlySet<string>) {
+        setEntries((current) => addTabsToGroup(current, id, keys))
+      },
+      removeFromGroups(keys: ReadonlySet<string>) {
+        setEntries((current) => removeFromGroups(current, keys))
+      },
+      ungroup(id: string) {
+        setEntries((current) => ungroup(current, id))
+      },
+      closeGroup(id: string) {
+        const group = entries.find((entry): entry is TabGroup => entry.type === "group" && entry.id === id)
+        if (group) close(new Set(group.tabs.map(tabKey)), true, id)
+      },
+      commitOrganization(next: TabEntry[]) {
+        setEntries(() => next)
       },
       draft(draftID: string) {
-        const tab = store.find((item) => item.type === "draft" && item.draftID === draftID)
+        const tab = openTabs().find((item) => item.type === "draft" && item.draftID === draftID)
         if (!tab || tab.type !== "draft") throw new Error(`Draft not found: ${draftID}`)
         return tab
       },
-      async newDraft(draft: Omit<DraftTab, "type" | "draftID">, prompt?: string, model?: PromptModel) {
+      async newDraft(
+        draft: Omit<DraftTab, "type" | "draftID">,
+        prompt?: string,
+        model?: PromptModel,
+        groupID?: string,
+      ) {
+        if (!ready()) await ready.promise
         const draftID = uuid()
         const tab = { type: "draft" as const, draftID, ...draft }
         memory.ensure(tabKey(tab), "prompt", () => createDraftPromptSession(draftID, { prompt, model }))
         await startTransition(() => {
-          setStore(
-            produce((tabs) => {
-              tabs.push(tab)
-            }),
-          )
-          navigate(draftHref(draftID))
+          const index = groupID ? entries.findIndex((entry) => entry.type === "group" && entry.id === groupID) : -1
+          if (index < 0) setEntries(entries.length, tab)
+          if (index >= 0)
+            setEntries(
+              index,
+              produce((entry) => {
+                if (entry.type !== "group") return
+                entry.tabs.push(tab)
+                entry.collapsed = false
+              }),
+            )
+          navigateTab(tab)
         })
         return tab
       },
       updateDraft(draftID: string, draft: Partial<Omit<DraftTab, "type" | "draftID">>) {
         void startTransition(() => {
-          setStore(
-            (tab) => tab.type === "draft" && tab.draftID === draftID,
-            produce((tab) => Object.assign(tab, draft)),
+          setEntries(
+            produce((current) => {
+              const tab = flattenTabs(current).find((tab) => tab.type === "draft" && tab.draftID === draftID)
+              if (tab) Object.assign(tab, draft)
+            }),
           )
         })
       },
@@ -234,13 +310,8 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
         const active = location.pathname === "/new-session" && location.query.draftId === draftID
         const next = { type: "session" as const, ...session }
         void startTransition(() => {
-          setStore(
-            produce((tabs) => {
-              const index = tabs.findIndex((tab) => tab.type === "draft" && tab.draftID === draftID)
-              if (index !== -1) tabs[index] = next
-            }),
-          )
-          if (recent.key === `draft:${draftID}`) setRecentKey(tabKey(next))
+          setEntries((current) => replaceTab(current, `draft:${draftID}`, next))
+          if (recentKey() === `draft:${draftID}`) setRecentKey(tabKey(next))
           if (active) navigateTab(next)
         })
         memory.remove(`draft:${draftID}`)
@@ -251,44 +322,38 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       // Cleanup paths (missing sessions, archive, server removal) go through
       // removeTab and friends directly and are not recorded.
       closeTab(index: number) {
-        const tab = store[index]
-        if (!tab) return
-        if (tab.type === "session") updateClosed((stack) => pushClosedTab(stack, tab, index))
-        removeTab(index)
+        const tab = openTabs()[index]
+        if (tab) close(new Set([tabKey(tab)]), true)
       },
       reopenClosedTab() {
-        if (!closedReady()) {
-          void closedReady.promise?.then(() => actions.reopenClosedTab())
+        if (!closedReady() || !ready()) {
+          void Promise.all([closedReady.promise, ready.promise]).then(() => actions.reopenClosedTab())
           return
         }
-        const result = takeClosedTab(closed, store)
+        const result = takeClosedTab(closed, openTabs())
         if (result.stack.length === closed.length) return
         setClosed(() => result.stack)
         const entry = result.entry
         if (!entry) return
-        const index = Math.min(entry.index, store.length)
         void startTransition(() => {
-          setStore(
-            produce((tabs) => {
-              if (tabs.some((item) => tabKey(item) === tabKey(entry.tab))) return
-              tabs.splice(index, 0, entry.tab)
-            }),
-          )
+          setEntries((current) => insertUngrouped(current, entry.tab, entry.index))
           navigateTab(entry.tab)
         })
       },
       removeSessionTab(input: Omit<SessionTab, "type">) {
         updateClosed((stack) => removeClosedTabs(stack, input.server, [input.sessionId]))
-        const index = store.findIndex(
+        const index = openTabs().findIndex(
           (tab) => tab.type === "session" && tab.server === input.server && tab.sessionId === input.sessionId,
         )
         if (index !== -1) removeTab(index)
       },
       removeServer(key: ServerConnection.Key) {
         updateClosed((stack) => stack.filter((entry) => entry.tab.server !== key))
-        const drafts = store.flatMap((tab) => (tab.type === "draft" && tab.server === key ? [tab.draftID] : []))
-        const removed = store.filter((tab) => tab.server === key).map(tabKey)
-        setStore((tabs) => tabs.filter((tab) => tab.server !== key))
+        const drafts = openTabs().flatMap((tab) => (tab.type === "draft" && tab.server === key ? [tab.draftID] : []))
+        const removed = openTabs()
+          .filter((tab) => tab.server === key)
+          .map(tabKey)
+        setEntries((current) => removeTabs(current, new Set(removed)))
         for (const key of removed) memory.remove(key)
         for (const key of removed) removeInfo(key)
         if (recent.key && removed.includes(recent.key)) setRecentKey(undefined)
@@ -298,51 +363,41 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       removeSessions: (input: SessionTabsRemovedDetail) => {
         const targetServer = input.server ?? server.key
         updateClosed((stack) => removeClosedTabs(stack, targetServer, input.sessionIDs))
-        const removed = store
+        const removed = openTabs()
           .filter(
             (tab) => tab.type === "session" && tab.server === targetServer && input.sessionIDs.includes(tab.sessionId),
           )
           .map(tabKey)
         void startTransition(() => {
-          setStore(
-            produce((tabs) => {
-              const sessionIDs = new Set(input.sessionIDs)
-              const currentHref =
-                targetServer === server.key && params.dir && params.id
-                  ? tabHref({
-                      type: "session",
-                      server: targetServer,
-                      sessionId: params.id,
-                    })
-                  : undefined
-              const currentIndex = currentHref
-                ? tabs.findIndex(
-                    (tab) => tab.type === "session" && tab.server === targetServer && tabHref(tab) === currentHref,
-                  )
-                : -1
-              const currentTab = tabs[currentIndex]
-              const removedCurrent =
-                currentTab?.type === "session" &&
-                currentTab.server === targetServer &&
-                sessionIDs.has(currentTab.sessionId)
+          const tabs = openTabs()
+          const sessionIDs = new Set(input.sessionIDs)
+          const currentHref =
+            targetServer === server.key && params.dir && params.id
+              ? tabHref({
+                  type: "session",
+                  server: targetServer,
+                  sessionId: params.id,
+                })
+              : undefined
+          const currentIndex = currentHref
+            ? tabs.findIndex(
+                (tab) => tab.type === "session" && tab.server === targetServer && tabHref(tab) === currentHref,
+              )
+            : -1
+          const currentTab = tabs[currentIndex]
+          const removedCurrent =
+            currentTab?.type === "session" && currentTab.server === targetServer && sessionIDs.has(currentTab.sessionId)
 
-              for (let i = tabs.length - 1; i >= 0; i--) {
-                const tab = tabs[i]
-                if (!tab || tab.type !== "session") continue
-                if (tab.server !== targetServer) continue
-                if (!sessionIDs.has(tab.sessionId)) continue
-                tabs.splice(i, 1)
-              }
-
-              if (!removedCurrent) return
-              const nextTab =
-                tabs.slice(currentIndex).find((tab) => tab.type === "session") ??
-                tabs.slice(0, currentIndex).findLast((tab) => tab.type === "session")
-              if (nextTab) navigateTab(nextTab)
-              else navigate("/")
-            }),
-          )
-          if (recent.key && removed.includes(recent.key)) setRecentKey(undefined)
+          const keys = new Set(removed)
+          setEntries((current) => removeTabs(current, keys))
+          const recent = recentKey()
+          if (recent && keys.has(recent)) setRecentKey(undefined)
+          if (!removedCurrent) return
+          const canSelect = (tab: Tab) => tab.type === "session" && !keys.has(tabKey(tab))
+          const nextTab =
+            tabs.slice(currentIndex + 1).find(canSelect) ?? tabs.slice(0, currentIndex).findLast(canSelect)
+          if (nextTab) navigateTab(nextTab)
+          if (!nextTab) navigate("/")
         })
         for (const key of removed) memory.remove(key)
         for (const key of removed) removeInfo(key)
@@ -361,7 +416,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       },
       toggleHome(input: { home: boolean; current?: Tab }) {
         if (input.home) {
-          const tab = store.find((tab) => tabKey(tab) === recentKey())
+          const tab = openTabs().find((tab) => tabKey(tab) === recentKey())
           if (tab) navigateTab(tab)
           return
         }
@@ -380,6 +435,15 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       },
     }
 
-    return { ...actions, store, info, ready, recentReady }
+    return {
+      ...actions,
+      get store() {
+        return openTabs()
+      },
+      entries,
+      info,
+      ready,
+      recentReady,
+    }
   },
 })

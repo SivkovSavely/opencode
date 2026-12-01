@@ -215,7 +215,7 @@ export function Titlebar(props: {
             const global = useGlobal()
 
             const tabs = useTabs()
-            const tabsStore = tabs.store
+            const tabsStore = () => tabs.store
             const tabsStoreActions = tabs
             const [lineage] = createResource(
               () => {
@@ -233,13 +233,13 @@ export function Titlebar(props: {
             const matchRoute = (route: LayoutRoute) => {
               if (route.type === "home") return
               if (route.type === "draft") {
-                return tabsStore.find((item) => item.type === "draft" && item.draftID === route.draftID)
+                return tabsStore().find((item) => item.type === "draft" && item.draftID === route.draftID)
               }
               if (route.type === "session") {
                 const root = lineage()?.root
                 if (!root) return
                 const serverKey = route.server ?? server.key
-                return tabsStore.find(
+                return tabsStore().find(
                   (item) => item.type === "session" && item.server === serverKey && item.sessionId === root.id,
                 )
               }
@@ -270,7 +270,7 @@ export function Titlebar(props: {
               tabsStoreActions.removeSessions(detail)
             })
 
-            const openNewTab = () => {
+            const openNewTab = (groupID?: string) => {
               const route = layout.route()
               const activeSession = session()
               if (route.type === "session" && activeSession) {
@@ -280,14 +280,14 @@ export function Titlebar(props: {
                   sessionId: activeSession.id,
                 }
                 const model = tabs.stateValue<PromptSession>(sessionTab, "prompt")?.model.current()
-                tabs.newDraft({ server: sessionTab.server, directory: activeSession.directory }, "", model)
+                tabs.newDraft({ server: sessionTab.server, directory: activeSession.directory }, "", model, groupID)
                 return
               }
 
               const activeTab = currentTab()
               if (activeTab?.type === "draft") {
                 const model = tabs.stateValue<PromptSession>(activeTab, "prompt")?.model.current()
-                tabs.newDraft({ server: activeTab.server, directory: activeTab.directory }, "", model)
+                tabs.newDraft({ server: activeTab.server, directory: activeTab.directory }, "", model, groupID)
                 return
               }
 
@@ -301,14 +301,19 @@ export function Titlebar(props: {
                       .find((item) => item.worktree === selection.directory)
                   : undefined
                 if (conn && project) {
-                  tabs.newDraft({ server: ServerConnection.key(conn), directory: project.worktree }, "")
+                  tabs.newDraft(
+                    { server: ServerConnection.key(conn), directory: project.worktree },
+                    "",
+                    undefined,
+                    groupID,
+                  )
                   return
                 }
               }
 
               const current = layout.projects.list()[0]
               if (current) {
-                tabs.newDraft({ server: server.key, directory: current.worktree }, "")
+                tabs.newDraft({ server: server.key, directory: current.worktree }, "", undefined, groupID)
                 return
               }
 
@@ -318,7 +323,7 @@ export function Titlebar(props: {
               })[0]
               if (!fallback) return
 
-              tabs.newDraft({ server: fallback.server, directory: fallback.project.worktree }, "")
+              tabs.newDraft({ server: fallback.server, directory: fallback.project.worktree }, "", undefined, groupID)
             }
             const toggleHome = () => tabs.toggleHome({ home: layout.route().type === "home", current: currentTab() })
 
@@ -352,7 +357,7 @@ export function Titlebar(props: {
                   keybind: "mod+w",
                   hidden: true,
                   onSelect: () => {
-                    tabsStoreActions.closeTab(tabsStore.findIndex((tab) => current === tab))
+                    tabsStoreActions.closeTab(tabsStore().findIndex((tab) => current === tab))
                   },
                 },
                 {
@@ -409,7 +414,7 @@ export function Titlebar(props: {
                 <div ref={topTabsMount} class="contents" />
                 <Portal mount={props.tabsMount ?? topTabsMount} ref={(el) => (el.style.display = "contents")}>
                   <TitlebarTabStrip
-                    tabs={tabsStore}
+                    tabs={tabsStore()}
                     orientation={props.tabsMount ? "vertical" : "horizontal"}
                     content={settings.appearance.tabContent()}
                     currentTab={currentTab}
@@ -417,10 +422,11 @@ export function Titlebar(props: {
                     onOverflowChange={setTabsAreOverflowing}
                     onNavigate={(tab) => tabs.select(tab)}
                     onClose={(tab) => {
-                      const index = tabsStore.findIndex((item) => tabKey(item) === tabKey(tab))
+                      const index = tabsStore().findIndex((item) => tabKey(item) === tabKey(tab))
                       if (index !== -1) tabsStoreActions.closeTab(index)
                     }}
                     onReorder={(keys) => tabsStoreActions.reorder(keys)}
+                    onNewTab={openNewTab}
                   />
                   <div
                     classList={{
@@ -448,7 +454,7 @@ export function Titlebar(props: {
                         size="large"
                         class="shrink-0"
                         icon={<IconV2 name="plus" />}
-                        onClick={openNewTab}
+                        onClick={() => openNewTab()}
                         aria-label={language.t("command.session.new")}
                       />
                     </TooltipV2>

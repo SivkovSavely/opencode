@@ -36,6 +36,8 @@ type PluralKey =
   | "session.jumpToMessage.count"
   | "session.jumpToMessage.loadedCount"
   | "queue.list"
+  | "tabs.group.addTo"
+  | "tabs.group.toggle"
 type Source = { dict: Record<string, string> }
 
 function cookie(locale: Locale) {

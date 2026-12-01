@@ -32,6 +32,15 @@ describe("distributeTabWidths", () => {
     expect(distributeTabWidths([100, 200], -10, 28)).toEqual([28, 28])
   })
 
+  test("applies row-specific compression minimums without changing natural widths", () => {
+    expect(distributeTabWidths([100, 200, 300], 700, 28, [80, 28, 28])).toEqual([100, 200, 300])
+    expect(distributeTabWidths([100, 200, 300], 240, 28, [80, 28, 28])).toEqual([80, 80, 80])
+    const compressed = distributeTabWidths([100, 200, 300], 150, 28, [80, 28, 28])
+    expect(compressed[0]).toBe(80)
+    expect(compressed[1]).toBeCloseTo(35)
+    expect(compressed[2]).toBeCloseTo(35)
+  })
+
   test("keeps fractional widths at natural and equalization boundaries", () => {
     expect(distributeTabWidths([100.125, 200.25, 300.5], 600.875, 28)).toEqual([100.125, 200.25, 300.5])
     expect(distributeTabWidths([100.125, 200.25, 300.5], 500.625, 28)).toEqual([100.125, 200.25, 200.25])
