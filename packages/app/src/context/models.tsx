@@ -1,19 +1,31 @@
-import { type Accessor, createMemo, createResource } from "solid-js"
+import { batch, type Accessor, createMemo, createResource } from "solid-js"
 import { createStore } from "solid-js/store"
 import { DateTime } from "luxon"
 import { filter, firstBy, flat, groupBy, mapValues, pipe, uniqueBy, values } from "remeda"
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { useProviders } from "@/hooks/use-providers"
 import { Persist, persisted } from "@/utils/persist"
+import {
+  catalogModelID,
+  orderProviders,
+  reorderProviders,
+  toggleFavorite,
+  toggleGroup,
+  type ModelKey,
+} from "@/utils/model-catalog"
 
-export type ModelKey = { providerID: string; modelID: string }
+export type { ModelKey } from "@/utils/model-catalog"
 
 type Visibility = "show" | "hide"
 type User = ModelKey & { visibility: Visibility; favorite?: boolean }
+type Surface = "manage" | "selector"
 type Store = {
   user: User[]
   recent: ModelKey[]
   variant?: Record<string, string | undefined>
+  favorite: ModelKey[]
+  providerOrder: string[]
+  collapsedProviders: Record<Surface, string[]>
 }
 
 const RECENT_LIMIT = 5
@@ -22,20 +34,51 @@ function modelKey(model: ModelKey) {
   return `${model.providerID}:${model.modelID}`
 }
 
+const { use: useModelPreferences, provider: ModelPreferencesProvider } = createSimpleContext({
+  name: "ModelPreferences",
+  gate: false,
+  init: () => {
+    const [store, setStore, _, ready, refresh] = persisted(
+      { ...Persist.global("model", ["model.v1"]), syncWeb: true },
+      createStore<Store>({
+        user: [],
+        recent: [],
+        variant: {},
+        favorite: [],
+        providerOrder: [],
+        collapsedProviders: { manage: [], selector: [] },
+      }),
+    )
+    const [recentModels] = createResource(
+      async () => {
+        const recent = store.recent
+        await ready.promise
+        return recent
+      },
+      (p) => p,
+      { initialValue: [] },
+    )
+    return {
+      store,
+      ready,
+      recentModels,
+      mutate: (update: (set: typeof setStore) => void) =>
+        batch(() => {
+          refresh?.()
+          update(setStore)
+        }),
+    }
+  },
+})
+
+export { ModelPreferencesProvider }
+
 export const { use: useModels, provider: ModelsProvider } = createSimpleContext({
   name: "Models",
   gate: false,
   init: (props: { directory?: Accessor<string | undefined> } = {}) => {
     const providers = useProviders(() => props.directory?.())
-
-    const [store, setStore, _, ready] = persisted(
-      Persist.global("model", ["model.v1"]),
-      createStore<Store>({
-        user: [],
-        recent: [],
-        variant: {},
-      }),
-    )
+    const { store, mutate, ready, recentModels } = useModelPreferences()
 
     const available = createMemo(() =>
       providers.connected().flatMap((p) =>
@@ -104,12 +147,14 @@ export const { use: useModels, provider: ModelsProvider } = createSimpleContext(
     const find = (key: ModelKey) => list().find((m) => m.id === key.modelID && m.provider.id === key.providerID)
 
     function update(model: ModelKey, state: Visibility) {
-      const index = store.user.findIndex((x) => x.modelID === model.modelID && x.providerID === model.providerID)
-      if (index >= 0) {
-        setStore("user", index, (current) => ({ ...current, visibility: state }))
-        return
-      }
-      setStore("user", store.user.length, { ...model, visibility: state })
+      mutate((set) => {
+        const index = store.user.findIndex((x) => x.modelID === model.modelID && x.providerID === model.providerID)
+        if (index >= 0) {
+          set("user", index, (current) => ({ ...current, visibility: state }))
+          return
+        }
+        set("user", store.user.length, { ...model, visibility: state })
+      })
     }
 
     const visible = (model: ModelKey) => {
@@ -128,9 +173,11 @@ export const { use: useModels, provider: ModelsProvider } = createSimpleContext(
     }
 
     const push = (model: ModelKey) => {
-      const uniq = uniqueBy([model, ...store.recent], (x) => `${x.providerID}:${x.modelID}`)
-      if (uniq.length > RECENT_LIMIT) uniq.pop()
-      setStore("recent", uniq)
+      mutate((set) => {
+        const uniq = uniqueBy([model, ...store.recent], modelKey)
+        if (uniq.length > RECENT_LIMIT) uniq.pop()
+        set("recent", uniq)
+      })
     }
 
     const variantKey = (model: ModelKey) => `${model.providerID}/${model.modelID}`
@@ -138,28 +185,62 @@ export const { use: useModels, provider: ModelsProvider } = createSimpleContext(
 
     const setVariant = (model: ModelKey, value: string | undefined) => {
       const key = variantKey(model)
-      if (!store.variant) {
-        setStore("variant", { [key]: value })
-        return
-      }
-      setStore("variant", key, value)
+      mutate((set) => {
+        if (!store.variant) {
+          set("variant", { [key]: value })
+          return
+        }
+        set("variant", key, value)
+      })
     }
 
-    const [recentModels] = createResource(
-      async () => {
-        const recent = store.recent
-        await ready.promise
-        return recent
-      },
-      (p) => p,
-      { initialValue: [] },
+    const order = createMemo(() =>
+      orderProviders(
+        available().map((model) => model.provider),
+        store.providerOrder ?? [],
+      ),
     )
+    const favorites = () => store.favorite ?? []
+    const favoriteIDs = createMemo(() => new Set(favorites().map(catalogModelID)))
+    const collapsed = (surface: Surface) => store.collapsedProviders?.[surface] ?? []
     return {
       ready,
       list,
       find,
       visible,
       setVisibility,
+      catalog: {
+        order,
+        move(from: string, destination: string | { offset: -1 | 1 }) {
+          if (!ready()) return
+          mutate((set) => {
+            const ids = order()
+            const index = ids.indexOf(from)
+            if (index < 0) return
+            const to = typeof destination === "string" ? destination : ids[index + destination.offset]
+            if (to === undefined) return
+            const next = reorderProviders(store.providerOrder ?? [], ids, from, to)
+            if (next) set("providerOrder", next)
+          })
+        },
+        favorite: {
+          list: favorites,
+          has: (key: ModelKey) => favoriteIDs().has(catalogModelID(key)),
+          toggle(key: ModelKey) {
+            if (ready()) mutate((set) => set("favorite", toggleFavorite(favorites(), key)))
+          },
+        },
+        collapsed: (surface: Surface, id: string) => collapsed(surface).includes(id),
+        toggle(surface: Surface, clicked: string, siblings?: string[]) {
+          if (!ready()) return
+          mutate((set) => {
+            set("collapsedProviders", {
+              ...store.collapsedProviders,
+              [surface]: toggleGroup(collapsed(surface), clicked, siblings),
+            })
+          })
+        },
+      },
       recent: {
         list: () => recentModels()!,
         push,

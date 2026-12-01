@@ -1,8 +1,8 @@
 import { Platform, usePlatform } from "@/context/platform"
 import { makePersisted, type AsyncStorage, type SyncStorage } from "@solid-primitives/storage"
 import { checksum } from "@opencode-ai/core/util/encode"
-import { createResource, type Accessor } from "solid-js"
-import type { SetStoreFunction, Store } from "solid-js/store"
+import { createResource, onCleanup, type Accessor } from "solid-js"
+import { reconcile, type SetStoreFunction, type Store } from "solid-js/store"
 import { pathKey } from "@/utils/path-key"
 import { ScopedKey, ServerScope, type ServerScope as ServerScopeValue } from "@/utils/server-scope"
 
@@ -12,6 +12,7 @@ type PersistedWithReady<T> = [
   SetStoreFunction<T>,
   InitType,
   Accessor<boolean> & { promise: undefined | Promise<any> },
+  refresh?: () => void,
 ]
 
 type PersistTarget = {
@@ -22,6 +23,7 @@ type PersistTarget = {
   key: string
   legacy?: string[]
   migrate?: (value: unknown) => unknown
+  syncWeb?: boolean
 }
 
 const LEGACY_STORAGE = "default.dat"
@@ -600,6 +602,7 @@ export function persisted<T>(
   })()
 
   const legacyStorageNames = config.legacyStorageNames ?? []
+  let latest: string | null | undefined
 
   const storage = (() => {
     if (!isDesktop && !draft) {
@@ -623,6 +626,7 @@ export function persisted<T>(
         },
         setItem: (key, value) => {
           current.setItem(key, value)
+          latest = value
         },
         removeItem: (key) => {
           current.removeItem(key)
@@ -682,6 +686,29 @@ export function persisted<T>(
   })()
 
   const [state, setState, init] = makePersisted(store, { name: config.key, storage })
+  latest = typeof init === "string" ? init : null
+
+  // Storage events keep open tabs current; callers also refresh before edits in
+  // case the browser has not yet delivered the event.
+  const refresh =
+    config.syncWeb && !isDesktop && !draft && typeof window !== "undefined"
+      ? () => {
+          const raw = (currentStorage as SyncStorage).getItem(config.key)
+          if (raw === null || raw === latest) return
+          const normalized = normalize(defaults, raw, config.migrate)
+          if (normalized === undefined) return
+          latest = raw
+          store[1](reconcile(JSON.parse(normalized) as T))
+        }
+      : undefined
+  if (refresh) {
+    const key = config.storage ? `${config.storage}:${config.key}` : config.key
+    const sync = (event: StorageEvent) => {
+      if (event.key === key && event.storageArea === window.localStorage) refresh()
+    }
+    window.addEventListener("storage", sync)
+    onCleanup(() => window.removeEventListener("storage", sync))
+  }
 
   const isAsync = init instanceof Promise
   const [ready] = createResource(
@@ -700,5 +727,6 @@ export function persisted<T>(
     Object.assign(() => (ready.loading ? false : ready.latest === true), {
       promise: init instanceof Promise ? init : undefined,
     }),
+    refresh,
   ]
 }

@@ -4,12 +4,11 @@ import { Switch } from "@opencode-ai/ui/v2/switch-v2"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import { IconButtonV2 } from "@opencode-ai/ui/v2/icon-button-v2"
 import { TextInputV2 } from "@opencode-ai/ui/v2/text-input-v2"
-import { type Component, For, Show } from "solid-js"
+import { createMemo, type Component, For, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLanguage } from "@/context/language"
 import { useModels } from "@/context/models"
 import { useServerSDK } from "@/context/server-sdk"
-import { popularProviders } from "@/hooks/use-providers"
 import { Persist, persisted } from "@/utils/persist"
 import { SettingsListV2 } from "./parts/list"
 import { SettingsRowV2 } from "./parts/row"
@@ -34,20 +33,12 @@ export const SettingsModelsV2: Component = () => {
     filterKeys: ["provider.name", "name", "id"],
     sortBy: (a, b) => a.name.localeCompare(b.name),
     groupBy: (x) => x.provider.id,
-    sortGroupsBy: (a, b) => {
-      const aIndex = popularProviders.indexOf(a.category)
-      const bIndex = popularProviders.indexOf(b.category)
-      const aPopular = aIndex >= 0
-      const bPopular = bIndex >= 0
-
-      if (aPopular && !bPopular) return -1
-      if (!aPopular && bPopular) return 1
-      if (aPopular && bPopular) return aIndex - bIndex
-
-      const aName = a.items[0].provider.name
-      const bName = b.items[0].provider.name
-      return aName.localeCompare(bName)
-    },
+  })
+  const groups = createMemo(() => {
+    const order = new Map(models.catalog.order().map((id, index) => [id, index]))
+    return [...list.grouped.latest].sort(
+      (a, b) => (order.get(a.category) ?? Infinity) - (order.get(b.category) ?? Infinity),
+    )
   })
 
   return (
@@ -101,7 +92,7 @@ export const SettingsModelsV2: Component = () => {
               </div>
             }
           >
-            <For each={list.grouped.latest}>
+            <For each={groups()}>
               {(group) => {
                 const searching = () => list.filter().length > 0
                 const expanded = () => searching() || !store.collapsed[group.category]
@@ -110,6 +101,7 @@ export const SettingsModelsV2: Component = () => {
                   <div
                     class="settings-v2-section"
                     data-component="settings-models-provider"
+                    data-provider-id={group.category}
                     data-expanded={expanded() ? "" : undefined}
                   >
                     <h3 class="settings-v2-models-group-header">

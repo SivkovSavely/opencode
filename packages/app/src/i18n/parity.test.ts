@@ -66,6 +66,14 @@ const appLocales = [
 ] as const
 const desktopLocales = appLocales
 const appFallbackKeys = new Set([
+  "dialog.model.favorites",
+  "dialog.model.group.collapse",
+  "dialog.model.group.expand",
+  "dialog.model.provider.reorder",
+  "dialog.model.favorite.add",
+  "dialog.model.favorite.remove",
+  "dialog.model.favorite.addHidden",
+  "dialog.model.favorite.removeHidden",
   "command.config.reload",
   "toast.config.reloaded.title",
   "toast.config.reloadFailed.title",

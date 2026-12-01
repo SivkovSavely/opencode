@@ -4,10 +4,9 @@ import { Switch } from "@opencode-ai/ui/switch"
 import { Icon } from "@opencode-ai/ui/icon"
 import { IconButton } from "@opencode-ai/ui/icon-button"
 import { TextField } from "@opencode-ai/ui/text-field"
-import { type Component, For, Show } from "solid-js"
+import { createMemo, type Component, For, Show } from "solid-js"
 import { useLanguage } from "@/context/language"
 import { useModels } from "@/context/models"
-import { popularProviders } from "@/hooks/use-providers"
 import { SettingsList } from "./settings-list"
 import { SettingsServerPicker, SettingsServerScope } from "./settings-server-picker"
 
@@ -50,20 +49,12 @@ const SettingsModelsContent: Component = () => {
     filterKeys: ["provider.name", "name", "id"],
     sortBy: (a, b) => a.name.localeCompare(b.name),
     groupBy: (x) => x.provider.id,
-    sortGroupsBy: (a, b) => {
-      const aIndex = popularProviders.indexOf(a.category)
-      const bIndex = popularProviders.indexOf(b.category)
-      const aPopular = aIndex >= 0
-      const bPopular = bIndex >= 0
-
-      if (aPopular && !bPopular) return -1
-      if (!aPopular && bPopular) return 1
-      if (aPopular && bPopular) return aIndex - bIndex
-
-      const aName = a.items[0].provider.name
-      const bName = b.items[0].provider.name
-      return aName.localeCompare(bName)
-    },
+  })
+  const groups = createMemo(() => {
+    const order = new Map(models.catalog.order().map((id, index) => [id, index]))
+    return [...list.grouped.latest].sort(
+      (a, b) => (order.get(a.category) ?? Infinity) - (order.get(b.category) ?? Infinity),
+    )
   })
 
   return (
@@ -106,9 +97,9 @@ const SettingsModelsContent: Component = () => {
             when={list.flat().length > 0}
             fallback={<ListEmptyState message={language.t("dialog.model.empty")} filter={list.filter()} />}
           >
-            <For each={list.grouped.latest}>
+            <For each={groups()}>
               {(group) => (
-                <div class="flex flex-col gap-1">
+                <div class="flex flex-col gap-1" data-provider-id={group.category}>
                   <div class="flex items-center gap-2 pb-2">
                     <ProviderIcon id={group.category} class="size-5 shrink-0 icon-strong-base" />
                     <span class="text-14-medium text-text-strong">{group.items[0].provider.name}</span>
