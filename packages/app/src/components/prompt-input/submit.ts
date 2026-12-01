@@ -3,7 +3,7 @@ import { showToast } from "@/utils/toast"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { Binary } from "@opencode-ai/core/util/binary"
 import { useLocation, useNavigate, useParams, useSearchParams } from "@solidjs/router"
-import { batch, startTransition, type Accessor } from "solid-js"
+import { batch, createSignal, onCleanup, startTransition, type Accessor } from "solid-js"
 import { unwrap } from "solid-js/store"
 import { useTabs } from "@/context/tabs"
 import { useServerSync, type ServerSync } from "@/context/server-sync"
@@ -58,6 +58,18 @@ type PendingNewSession = {
 }
 
 const pending = new Map<string, PendingPrompt>()
+
+function createSubmissionRuntime() {
+  const [preparing, setPreparing] = createSignal(false)
+  return {
+    preparing,
+    setPreparing,
+    submitting: new Set<string>(),
+    activeSubmissions: new Map<string, ActiveSubmission>(),
+    pendingNewSessions: new Map<string, PendingNewSession>(),
+    queueRetries: new Map<string, { id: string; source: string; signature: string; payload: SessionQueueV1Payload }>(),
+  }
+}
 
 export type FollowupDraft = {
   selection?: PromptSelection
@@ -308,7 +320,7 @@ type PromptSubmitInput = {
   resetHistoryNavigation: () => void
   setMode: (mode: "normal" | "shell") => void
   setPopover: (popover: "at" | "slash" | null) => void
-  newSessionWorktree?: Accessor<string | undefined>
+  newSessionWorktree?: Accessor<string | undefined | Promise<string | undefined>>
   onNewSessionWorktreeReset?: () => void
   onManageQueue?: () => void
   onAbort?: () => void
@@ -334,13 +346,28 @@ export function createPromptSubmit(input: PromptSubmitInput) {
   const [search] = useSearchParams<{ draftId?: string }>()
   const tabs = useTabs()
   const pendingKey = (scope: DirectorySDK["scope"], sessionID: string) => ScopedKey.from(scope, sessionID)
-  const submitting = new Set<string>()
-  const activeSubmissions = new Map<string, ActiveSubmission>()
-  const pendingNewSessions = new Map<string, PendingNewSession>()
-  const queueRetries = new Map<
-    string,
-    { id: string; source: string; signature: string; payload: SessionQueueV1Payload }
-  >()
+  const draftTab = search.draftId ? tabs.draft(search.draftId) : undefined
+  const draftDestination = (tab: { server: string; directory: string }) => JSON.stringify([tab.server, tab.directory])
+  const destination = draftTab && draftDestination(draftTab)
+  const draftRuntimes =
+    draftTab && tabs.state(draftTab, "submission", () => new Map<string, ReturnType<typeof createSubmissionRuntime>>())
+  const runtime = (destination && draftRuntimes?.get(destination)) || createSubmissionRuntime()
+  if (draftRuntimes && destination) {
+    // Keep an in-flight lock even if the draft changes projects and then returns.
+    for (const [key, state] of draftRuntimes) {
+      if (key !== destination && state.submitting.size === 0) draftRuntimes.delete(key)
+    }
+    draftRuntimes.set(destination, runtime)
+  }
+  const { submitting, activeSubmissions, pendingNewSessions, queueRetries } = runtime
+  const setPreparing = (value: boolean) => {
+    runtime.setPreparing(value)
+    input.onPreparing?.(value)
+  }
+  let validatingWorktree: AbortController | undefined
+  // Only validation is tied to the composer mount. Once preparation or admission starts,
+  // the existing worktree and session lifecycle owns the attempt.
+  onCleanup(() => validatingWorktree?.abort())
   const destinationKey = () => JSON.stringify([location.pathname, search.draftId])
 
   const errorMessage = (err: unknown) => {
@@ -426,9 +453,9 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     }
   }
 
-  const seed = (dir: string, info: Session) => {
-    serverSync().session.remember(info)
-    const [, setStore] = serverSync().child(dir)
+  const seed = (sourceSync: ReturnType<typeof serverSync>, dir: string, info: Session) => {
+    sourceSync.session.remember(info)
+    const [, setStore] = sourceSync.child(dir)
     setStore("session", (list: Session[]) => {
       const result = Binary.search(list, info.id, (item) => item.id)
       const next = [...list]
@@ -452,7 +479,11 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     return handleSubmitBody(draftID, sourceKey, active, delivery).finally(() => {
       submitting.delete(sourceKey)
       if (activeSubmissions.get(sourceKey) === active) activeSubmissions.delete(sourceKey)
-      if (destinationKey() === sourceKey || !activeSubmissions.has(destinationKey())) input.onPreparing?.(false)
+      if (destinationKey() === sourceKey || !activeSubmissions.has(destinationKey())) setPreparing(false)
+      const current = draftID && tabs.draft(draftID)
+      if (destination && submitting.size === 0 && (!current || draftDestination(current) !== destination)) {
+        draftRuntimes?.delete(destination)
+      }
     })
   }
 
@@ -463,6 +494,15 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     delivery: "steer" | "queue",
   ) => {
     const sourceSDK = sdk()
+    const sourceSync = serverSync()
+    const initialDraft = initialDraftID ? tabs.draft(initialDraftID) : undefined
+    const initialDraftServer = initialDraft?.server
+    const initialDraftDirectory = initialDraft?.directory
+    const draftUnchanged = () => {
+      if (!initialDraftID) return true
+      const draft = tabs.draft(initialDraftID)
+      return !!draft && draft.server === initialDraftServer && draft.directory === initialDraftDirectory
+    }
     const target = prompt.capture()
     const submission = createPromptSubmissionState({
       target,
@@ -663,13 +703,38 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     }
 
     const steering = !enqueue && input.working()
-    if (!enqueue) input.onPreparing?.(true)
+    const sessionInfo = input.info()
+    const isNewSession = !params.id
+    const shouldAutoAccept = isNewSession && input.autoAccept()
+    const permissionState = permission.currentServerState()
+    if (!enqueue) setPreparing(true)
+
+    const requestedWorktree = isNewSession ? input.newSessionWorktree?.() || "main" : "main"
+    let worktreeSelection: string
+    if (typeof requestedWorktree !== "string") {
+      const controller = new AbortController()
+      active.abort = validatingWorktree = controller
+      const { promise: aborted, resolve: cancel } = Promise.withResolvers<undefined>()
+      const onAbort = () => cancel(undefined)
+      controller.signal.addEventListener("abort", onAbort, { once: true })
+      const resolved = await Promise.race([requestedWorktree, aborted]).finally(() => {
+        controller.signal.removeEventListener("abort", onAbort)
+        if (validatingWorktree === controller) validatingWorktree = undefined
+      })
+      if (controller.signal.aborted || destinationKey() !== initialKey || sdk() !== sourceSDK || !draftUnchanged())
+        return
+      if (!resolved) {
+        showToast({ title: language.t("common.requestFailed") })
+        return
+      }
+      active.abort = undefined
+      worktreeSelection = resolved
+    } else worktreeSelection = requestedWorktree
 
     input.addToHistory(currentPrompt, mode)
     input.resetHistoryNavigation()
 
     const projectDirectory = sourceSDK.directory
-    const permissionState = permission.currentServerState()
     const removeCreatedWorktree = async (directory: string) => {
       await sourceSDK.client.worktree
         .remove({
@@ -683,10 +748,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           }),
         )
     }
-    const isNewSession = !params.id
-    const shouldAutoAccept = isNewSession && input.autoAccept()
-    const worktreeSelection = input.newSessionWorktree?.() || "main"
-    const controller = isNewSession && worktreeSelection === "create" ? new AbortController() : undefined
+    const controller =
+      isNewSession && (initialDraftID || worktreeSelection === "create") ? new AbortController() : undefined
     if (controller) active.abort = controller
     let createdDirectory: string | undefined
     const cleanupCreatedWorktree = async (directory = createdDirectory) => {
@@ -779,12 +842,12 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       }
 
       if (sessionDirectory !== projectDirectory) {
-        serverSync().child(sessionDirectory)
+        sourceSync.child(sessionDirectory)
       }
     }
 
     const sessionApi = sourceSDK.apiForDirectory(sessionDirectory).session
-    let session = input.info() ?? reuse?.session
+    let session = sessionInfo ?? reuse?.session
     let createdNewSession = false
     if (!session && isNewSession) {
       const created = await sessionApi
@@ -795,6 +858,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         })
         .then(normalizeSessionInfo)
         .catch((err) => {
+          if (controller?.signal.aborted) return
           showToast({
             title: language.t("prompt.toast.sessionCreateFailed.title"),
             description: errorMessage(err),
@@ -802,7 +866,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           return undefined
         })
       if (created) {
-        seed(sessionDirectory, created)
+        seed(sourceSync, sessionDirectory, created)
         session = created
         createdNewSession = true
         pendingNewSessions.set(initialKey, {
@@ -817,11 +881,14 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     if (controller?.signal.aborted) {
       if (createdNewSession && session) {
         await sessionApi.remove({ sessionID: session.id, directory: sessionDirectory }).catch(() => {})
-        pendingNewSessions.set(initialKey, {
-          projectDirectory,
-          selection: worktreeSelection,
-          directory: sessionDirectory,
-        })
+        if (worktreeSelection === "create") {
+          pendingNewSessions.set(initialKey, {
+            projectDirectory,
+            selection: worktreeSelection,
+            directory: sessionDirectory,
+            ready: worktreeReady,
+          })
+        } else pendingNewSessions.delete(initialKey)
       }
       return
     }
@@ -868,12 +935,13 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           model,
           variant: variant ?? null,
         })
-        if (clearInput(true) && enqueue) clearContext(submission.target())
+        if (draftUnchanged() && clearInput(true) && enqueue) clearContext(submission.target())
         if (pendingNewSessions.get(initialKey)?.session?.id === session.id) {
           pendingNewSessions.delete(initialKey)
         }
         return
       }
+      if (!draftUnchanged()) return
       const unchanged = submission.unchanged()
       submission.retarget(prompt.capture({ dir: base64Encode(sessionDirectory), id: session.id }))
       if (!enqueue || unchanged) {
@@ -900,13 +968,13 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           model,
           variant: variant ?? null,
         })
-        if (destinationKey() !== initialKey) return
+        if (destinationKey() !== initialKey || !draftUnchanged()) return
         layout.handoff.setTabs(base64Encode(sessionDirectory), session.id)
-        if (initialDraftID)
-          tabs.promoteDraft(initialDraftID, { server: tabs.draft(initialDraftID).server, sessionId: session.id })
+        if (initialDraftID && initialDraftServer)
+          tabs.promoteDraft(initialDraftID, { server: initialDraftServer, sessionId: session.id })
         else navigate(`/${base64Encode(sessionDirectory)}/session/${session.id}`)
       })
-      input.onNewSessionWorktreeReset?.()
+      if (!initialDraftID) input.onNewSessionWorktreeReset?.()
       if (pendingNewSessions.get(initialKey)?.session?.id === session.id) {
         pendingNewSessions.delete(initialKey)
       }
@@ -941,6 +1009,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
                   },
                 ),
               }
+        if (controller?.signal.aborted) return
         queueRetries.set(key, admission)
         const result = await sourceSDK.client.session.queueSubmit({
           sessionID: session.id,
@@ -1145,6 +1214,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
   }
 
   return {
+    preparing: runtime.preparing,
     abort,
     handleSubmit,
   }

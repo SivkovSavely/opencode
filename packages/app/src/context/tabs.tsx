@@ -265,8 +265,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       },
       draft(draftID: string) {
         const tab = openTabs().find((item) => item.type === "draft" && item.draftID === draftID)
-        if (!tab || tab.type !== "draft") throw new Error(`Draft not found: ${draftID}`)
-        return tab
+        return tab?.type === "draft" ? tab : undefined
       },
       async newDraft(
         draft: Omit<DraftTab, "type" | "draftID">,

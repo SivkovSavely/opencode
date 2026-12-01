@@ -14,6 +14,7 @@ import { useLanguage } from "@/context/language"
 import { useCommand } from "@/context/command"
 import { useTabs } from "@/context/tabs"
 import { createTabPromptState } from "@/context/prompt"
+import { createDraftPromptSession } from "@/context/prompt-state"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { showToast } from "@/utils/toast"
 import { canStartTabDrag, isTabCloseTarget } from "./titlebar-tab-gesture"
@@ -21,12 +22,13 @@ import { adjacentTabKey, mergeVisibleTabOrder } from "./titlebar-tab-order"
 import { distributeTabWidths } from "./titlebar-tab-width"
 import type { Session } from "@opencode-ai/sdk/v2"
 import type { TabContent } from "@/context/settings"
-import { displayName, projectForSessionPresentation } from "@/pages/layout/helpers"
+import { displayName, draftProjectName, projectForSessionPresentation } from "@/pages/layout/helpers"
 import { getProjectAvatarVariant } from "@/context/layout"
 import { pathKey } from "@/utils/path-key"
 import { entryKey, groupColor, groupForTab, type TabEntry, type TabGroup } from "@/context/tab-groups"
 import { TabGroupMenu, TitlebarTabGroup } from "./titlebar-tab-group"
 import { startGroupDrag } from "./titlebar-tab-group-drag"
+import { draftTitle } from "./draft-title"
 
 type RowProps = {
   grouped: boolean
@@ -779,8 +781,12 @@ export function TitlebarTabStrip(props: {
                         )
                       }
 
-                      const projectName = () =>
-                        displayName(project(tab, serverCtx()) ?? { worktree: tab.worktree ?? tab.directory })
+                      const prompt = tabs.state(tab, "prompt", () => createDraftPromptSession(tab.draftID))
+                      const title = createMemo(() => (prompt.ready() ? draftTitle(prompt.current()) : undefined))
+                      const projectName = createMemo(() => {
+                        const ctx = serverCtx()
+                        return draftProjectName(tab, ctx?.projects.list() ?? [], ctx?.sync.data.project ?? [])
+                      })
 
                       return (
                         <DraftTabSlot
@@ -791,7 +797,7 @@ export function TitlebarTabStrip(props: {
                           id={id}
                           index={visibleIndex}
                           active={() => props.currentTab() === tab}
-                          title={language.t("command.session.new")}
+                          title={title() ?? language.t("command.session.new")}
                           orientation={props.orientation}
                           content={props.content}
                           projectName={projectName()}

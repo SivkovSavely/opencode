@@ -341,7 +341,8 @@ beforeAll(async () => {
 
   mock.module("@/context/tabs", () => ({
     useTabs: () => ({
-      draft: () => ({ server: "project-server" }),
+      draft: () => ({ server: "project-server", directory: "/repo" }),
+      state: (_tab: unknown, _name: string, init: () => unknown) => init(),
       promoteDraft: (draftID: string, session: { server: string; sessionId: string }) => {
         promotedDrafts.push({ draftID, ...session })
       },

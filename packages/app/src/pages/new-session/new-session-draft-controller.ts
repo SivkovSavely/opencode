@@ -10,7 +10,7 @@ import { createPromptModelSelection } from "@/pages/session/composer/prompt-mode
 import { useSessionKey } from "@/pages/session/session-layout"
 import { useComposerCommands } from "@/pages/session/use-composer-commands"
 
-export function createNewSessionDraftController(workspace: { worktree: () => string; resetWorktree: () => void }) {
+export function createNewSessionDraftController(workspace: { worktree: () => string | Promise<string | undefined> }) {
   const prompt = usePrompt()
   const serverSync = useServerSync()
   const comments = useComments()
@@ -32,10 +32,7 @@ export function createNewSessionDraftController(workspace: { worktree: () => str
     get controls() {
       return controls()
     },
-    get newSessionWorktree() {
-      return workspace.worktree()
-    },
-    onNewSessionWorktreeReset: workspace.resetWorktree,
+    resolveNewSessionWorktree: workspace.worktree,
     onSubmit: comments.clear,
   })
 

@@ -52,7 +52,9 @@ export type PromptInputV2ComposerProps = {
   resize?: ComposerResize
 }
 
-export type PromptInputV2ControllerProps = Omit<PromptInputProps, "class" | "submission">
+export type PromptInputV2ControllerProps = Omit<PromptInputProps, "class" | "submission"> & {
+  resolveNewSessionWorktree?: () => string | Promise<string | undefined>
+}
 export type PromptInputV2ComposerController = PromptInputV2Interaction & {
   readonly model: PromptInputProps["controls"]["model"]
   readonly effectiveSelection: string | undefined
@@ -143,7 +145,6 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
       }),
     )
   })
-  const [submitState, setSubmitState] = createStore({ preparing: false })
   let editor: HTMLDivElement | undefined
 
   const interaction = createPromptInputV2State()
@@ -166,9 +167,6 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
     }, [])
   })
   const info = createMemo(() => (props.controls.session.id ? sync().session.get(props.controls.session.id) : undefined))
-  const working = createMemo(
-    () => submitState.preparing || sync().data.session_working(props.controls.session.id ?? ""),
-  )
   const attachments = createMemo(() =>
     prompt.current().filter((part): part is ImageAttachmentPart => part.type === "image"),
   )
@@ -184,7 +182,6 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
       prompt.context.items().length === 0
     )
   })
-  const stopping = createMemo(() => submitState.preparing || (working() && blank()))
   const placeholder = createMemo(() =>
     promptPlaceholder({
       mode: mode(),
@@ -259,7 +256,7 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
     commentCount,
     autoAccept: accepting,
     mode,
-    working,
+    working: () => working(),
     editor: () => editor,
     queueScroll: () => requestAnimationFrame(() => editor?.scrollIntoView({ block: "nearest" })),
     promptLength,
@@ -269,18 +266,19 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
     setPopover: (popover) => {
       if (!popover) controller.dispatch({ type: "popover.close" })
     },
-    newSessionWorktree: () => props.newSessionWorktree,
+    newSessionWorktree: props.resolveNewSessionWorktree ?? (() => props.newSessionWorktree),
     onNewSessionWorktreeReset: props.onNewSessionWorktreeReset,
     onManageQueue: props.onManageQueue,
     onAbort: props.onAbort,
     onSubmit: props.onSubmit,
-    onPreparing: (value) => {
-      setSubmitState("preparing", value)
-      props.onPreparing?.(value)
-    },
+    onPreparing: props.onPreparing,
     model: props.controls.model.selection,
     skills: () => (skills.latest ?? []).map((skill) => skill.name),
   })
+  const working = createMemo(
+    () => submission.preparing() || sync().data.session_working(props.controls.session.id ?? ""),
+  )
+  const stopping = createMemo(() => submission.preparing() || (working() && blank()))
 
   const referenceDescription = (reference: ReferenceInfo) =>
     reference.source.type === "git" ? reference.source.repository : reference.source.path

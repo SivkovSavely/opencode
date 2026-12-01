@@ -50,6 +50,16 @@ export const childSessionOnPath = (sessions: Session[] | undefined, rootID: stri
 export const displayName = (project: { name?: string; worktree: string }) =>
   project.name || getFilename(project.worktree) || project.worktree
 
+export function draftProjectName(
+  draft: { directory: string; worktree?: string },
+  opened: { name?: string; worktree: string; sandboxes?: string[] }[],
+  stored: { name?: string; worktree: string; sandboxes?: string[] }[],
+) {
+  const session = { projectID: "", directory: draft.directory }
+  const project = projectForSession(session, opened) ?? projectForSession(session, stored)
+  return displayName(project ?? { worktree: draft.directory })
+}
+
 export function toggleHomeProjectSelection(
   current: HomeProjectSelection | undefined,
   server: ServerConnection.Key,

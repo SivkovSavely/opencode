@@ -87,11 +87,14 @@ export function createPromptProjectControls() {
   const selectProject = (worktree: string, serverKey?: string) => {
     const conn = serverKey ? server.list.find((conn) => ServerConnection.key(conn) === serverKey) : projectServer()
     if (search.draftId) {
-      if (!conn) return
+      const draft = tabs.draft(search.draftId)
+      if (!conn || !draft) return
       const target = global.ensureServerCtx(conn)
       target.projects.open(worktree)
       target.projects.touch(worktree)
-      tabs.updateDraft(search.draftId, { server: ServerConnection.key(conn), directory: worktree })
+      const key = ServerConnection.key(conn)
+      if (draft.server === key && pathKey(draft.directory) === pathKey(worktree)) return
+      tabs.updateDraft(draft.draftID, { server: key, directory: worktree, worktree: undefined })
       return
     }
 

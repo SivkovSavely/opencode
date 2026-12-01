@@ -1,6 +1,8 @@
 import { createPromptProjectController } from "@/components/prompt-project-selector"
 import { useTitlebarRightMount } from "@/components/titlebar"
 import { useSettings } from "@/context/settings"
+import { useTabs } from "@/context/tabs"
+import { useSearchParams } from "@solidjs/router"
 import { createEffect, createResource } from "solid-js"
 import { createNewSessionDraftController } from "./new-session/new-session-draft-controller"
 import { NewSessionStatus, NewSessionView } from "./new-session/new-session-view"
@@ -11,10 +13,26 @@ import { useNewSessionCommands } from "./new-session/use-new-session-commands"
 export default function NewSessionPage() {
   const settings = useSettings()
   const rightMount = useTitlebarRightMount()
-  const workspace = createNewSessionWorkspaceController()
+  const tabs = useTabs()
+  const [search] = useSearchParams<{ draftId?: string }>()
+  // DraftRoute keys the page by draft, server, and directory.
+  const draftID = search.draftId
+  const stored = draftID ? tabs.draft(draftID) : undefined
+  const draftServer = stored?.server
+  const draftDirectory = stored?.directory
+  const currentDraft = () => {
+    const tab = draftID ? tabs.draft(draftID) : undefined
+    if (tab?.server === draftServer && tab?.directory === draftDirectory) return tab
+  }
+  const workspace = createNewSessionWorkspaceController({
+    selectedWorktree: () => currentDraft()?.worktree,
+    setSelectedWorktree: (worktree) => {
+      const tab = currentDraft()
+      if (tab) tabs.updateDraft(tab.draftID, { worktree })
+    },
+  })
   const draft = createNewSessionDraftController({
-    worktree: workspace.selection.value,
-    resetWorktree: workspace.selection.reset,
+    worktree: workspace.selection.resolveSubmission,
   })
   const project = createPromptProjectController({
     controls: draft.project.controls,

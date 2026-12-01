@@ -25,12 +25,14 @@ describe("new session workspace selection", () => {
     })
 
     expect(workspaces.workspaces()).toEqual(["/project/registered"])
+    expect(workspaces.discovered()).toBeUndefined()
     const first = workspaces.refresh()
     expect(workspaces.refresh()).toBe(first)
     expect(requests).toBe(1)
     responses[0]?.(["/project/registered", "/external/feature"])
     await first
     expect(workspaces.workspaces()).toEqual(["/project/registered", "/external/feature"])
+    expect(workspaces.discovered()).toEqual(["/project/registered", "/external/feature"])
 
     const second = workspaces.refresh()
     expect(requests).toBe(2)
@@ -124,6 +126,7 @@ describe("new session workspace selection", () => {
     expect(workspaces.workspaces()).toEqual(["/project/registered", "/project/new-registered"])
     await workspaces.refresh()
     expect(workspaces.workspaces()).toEqual(["/project/registered", "/project/new-registered"])
+    expect(workspaces.discovered()).toBeUndefined()
   })
 
   test("uses main when the workspace bar is unavailable", () => {
@@ -147,6 +150,23 @@ describe("new session workspace selection", () => {
   })
 
   test("falls back to local when the selected worktree disappears", () => {
+    expect(
+      resolveNewSessionWorktree({
+        enabled: true,
+        selected: "/external/unverified",
+        directory: "/project",
+        projectWorktree: "/project",
+      }),
+    ).toBe("/external/unverified")
+    expect(
+      resolveNewSessionWorktree({
+        enabled: true,
+        selected: "main",
+        directory: "/project/feature",
+        projectWorktree: "/project",
+        workspaces: [],
+      }),
+    ).toBe("main")
     expect(
       resolveNewSessionWorktree({
         enabled: true,

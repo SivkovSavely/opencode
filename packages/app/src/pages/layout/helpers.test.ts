@@ -12,6 +12,7 @@ import {
   closeHomeProject,
   compareSessionTime,
   displayName,
+  draftProjectName,
   effectiveWorkspaceOrder,
   errorMessage,
   hasProjectPermissions,
@@ -250,6 +251,17 @@ describe("layout workspace helpers", () => {
     expect(displayName({ worktree: "/tmp/app" })).toBe("app")
     expect(displayName({ worktree: "/tmp/app", name: "My App" })).toBe("My App")
     expect(displayName({ worktree: "/" })).toBe("/")
+  })
+
+  test("uses the selected draft directory instead of its worktree sentinel", () => {
+    expect(
+      draftProjectName(
+        { directory: "/repo/sandbox", worktree: "/repo" },
+        [{ worktree: "/repo", name: "Repository", sandboxes: ["/repo/sandbox"] }],
+        [],
+      ),
+    ).toBe("Repository")
+    expect(draftProjectName({ directory: "/repo/selected", worktree: "/repo" }, [], [])).toBe("selected")
   })
 
   test("scopes home project selection by server", () => {
