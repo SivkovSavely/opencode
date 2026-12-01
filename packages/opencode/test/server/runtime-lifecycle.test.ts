@@ -964,6 +964,59 @@ describe("runtime lifecycle", () => {
     }),
   )
 
+  it.effect("releases startup recovery setup slots after preparation while runs remain active", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const scope = yield* Scope.Scope
+      const lineage = randomUUID()
+      const old = RuntimeLifecycle.make({ lineage }, scope, database)
+      const sessions: string[] = yield* Effect.forEach([0, 1, 2], () => seedSession(database))
+      for (const sessionID of sessions) {
+        yield* old.admit({ sessionID, directory: "/tmp" })
+        yield* database.db.run(sql`UPDATE runtime_execution SET owner_start_time = ${"0"} WHERE session_id = ${sessionID}`)
+      }
+      const runtime = RuntimeLifecycle.make({ lineage, instance: randomUUID(), startupRecovery: true }, scope, database)
+      const started = yield* Ref.make<string[]>([])
+      const prepared = yield* Effect.forEach(sessions, () => Deferred.make<void>())
+      const startSignals = yield* Effect.forEach(sessions, () => Deferred.make<void>())
+      const finish = yield* Deferred.make<void>()
+      yield* runtime.recover((record) =>
+        Effect.gen(function* () {
+          const index = yield* Ref.modify(
+            started,
+            (items): readonly [number, string[]] => [items.length, [...items, record.sessionID]],
+          )
+          const signal = startSignals[index]
+          if (signal) yield* Deferred.succeed(signal, undefined)
+          yield* runtime.recoveryPrepared(record.sessionID)
+          const ready = prepared[sessions.indexOf(record.sessionID)]
+          if (ready) yield* Deferred.succeed(ready, undefined)
+          yield* Deferred.await(finish)
+        }),
+      )
+      const firstSignal = startSignals[0]
+      if (firstSignal) yield* Deferred.await(firstSignal)
+      const firstSession = (yield* Ref.get(started))[0]
+      const firstPrepared = firstSession ? prepared[sessions.indexOf(firstSession)] : undefined
+      if (firstPrepared) yield* Deferred.await(firstPrepared)
+      expect(yield* Ref.get(started)).toHaveLength(1)
+      if (firstSession) expect(yield* execution(database, firstSession)).toMatchObject({ state: "active" })
+      yield* TestClock.adjust(Duration.seconds(2))
+      const secondSignal = startSignals[1]
+      if (secondSignal) yield* Deferred.await(secondSignal)
+      const secondSession = (yield* Ref.get(started))[1]
+      const secondPrepared = secondSession ? prepared[sessions.indexOf(secondSession)] : undefined
+      if (secondPrepared) yield* Deferred.await(secondPrepared)
+      expect(yield* Ref.get(started)).toHaveLength(2)
+      if (secondSession) expect(yield* execution(database, secondSession)).toMatchObject({ state: "active" })
+      yield* TestClock.adjust(Duration.seconds(2))
+      const thirdSignal = startSignals[2]
+      if (thirdSignal) yield* Deferred.await(thirdSignal)
+      expect(yield* Ref.get(started)).toHaveLength(3)
+      yield* Deferred.succeed(finish, undefined)
+    }),
+  )
+
   it.effect("allows only one replacement runtime to claim a crash execution", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

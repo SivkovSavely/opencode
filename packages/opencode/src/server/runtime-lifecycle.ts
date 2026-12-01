@@ -460,6 +460,10 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
   const draining = Deferred.makeUnsafe<void>()
   const stopped = Deferred.makeUnsafe<{ action: Action }>()
   const recoveryPermits = Semaphore.makeUnsafe(2)
+  const notificationPermits = Semaphore.makeUnsafe(2)
+  const recoverySetupPermits = new Set<string>()
+  const recoveryStartPacing = Semaphore.makeUnsafe(1)
+  let lastRecoveryStart: number | undefined
   const durableAdmission = Semaphore.makeUnsafe(1)
   const withDurablePermit = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.flatMap(Effect.service(References.PreventSchedulerYield), (prevent) =>
@@ -481,6 +485,10 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
   const idleWaiters = new Map<string, Deferred.Deferred<boolean>>()
   const retryWakes = new Map<string, { attempt: number; retryAt: number; deferred: Deferred.Deferred<void> }>()
   const recoveryPreparedSessions = new Set<string>()
+  const releaseRecoverySetup = Effect.fnUntraced(function* (sessionID: string) {
+    if (!recoverySetupPermits.delete(sessionID)) return
+    yield* recoveryPermits.release(1)
+  })
   const databaseRef: { current?: Database.Interface } = { current: database }
   const managed = new Map<string, { sessionID: string; cancel: () => void }>()
   const executionPermits = new Map<string, ManagedCommand.Permit>()
@@ -1241,6 +1249,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         RETURNING session_id
       `))
     if (prepared) recoveryPreparedSessions.add(sessionID)
+    if (prepared) yield* releaseRecoverySetup(sessionID)
     yield* settleStartupPending(sessionID, prepared)
   })
 
@@ -2011,7 +2020,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       if (pending) yield* Deferred.await(pending)
       if (!(yield* waitForParentIdle(parentSessionID))) return
       if (yield* SessionHandoffRecovery.held(database, parentSessionID)) return
-      yield* recoveryPermits.withPermit(effect)
+      yield* notificationPermits.withPermit(effect)
     }).pipe(Effect.scoped, Effect.forkIn(scope, { startImmediately: true }), Effect.asVoid)
   })
 
@@ -3136,14 +3145,34 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
               return false
             }
 
-            if (row.state === "active" || row.state === "waiting_child")
-              return yield* recoveryPermits.withPermit(
+            if (row.state === "active" || row.state === "waiting_child") {
+              return yield* Effect.uninterruptibleMask((restore) =>
                 Effect.gen(function* () {
-                  const record = yield* claimForRecovery(row)
-                  if (!record) return false
-                  return yield* runClaimed(record, true)
-                }),
+                  yield* recoveryPermits.take(1)
+                  recoverySetupPermits.add(row.session_id)
+                  return yield* restore(
+                    Effect.gen(function* () {
+                      const claim = () => claimForRecovery(row)
+                      const record = startupReady
+                        ? yield* recoveryStartPacing.withPermit(
+                            Effect.gen(function* () {
+                              const now = yield* Clock.currentTimeMillis
+                              const wait =
+                                lastRecoveryStart === undefined ? 0 : Math.max(0, lastRecoveryStart + 2_000 - now)
+                              if (wait > 0) yield* Effect.sleep(Duration.millis(wait))
+                              const record = yield* claim()
+                              if (record) lastRecoveryStart = yield* Clock.currentTimeMillis
+                              return record
+                            }),
+                          )
+                        : yield* claim()
+                      if (!record) return false
+                      return yield* runClaimed(record, true)
+                    }),
+                  )
+                }).pipe(Effect.ensuring(releaseRecoverySetup(row.session_id))),
               )
+            }
             const record = yield* claimForRecovery(row)
             if (!record) return false
             return yield* runClaimed(record, false)
