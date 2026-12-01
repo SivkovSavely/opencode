@@ -360,6 +360,21 @@ describe("query keys", () => {
     expect(result).toEqual([{ name: "review", template: "Review files" /* source: "command" */ }])
   })
 
+  test("preserves slashes in V1 command model IDs", async () => {
+    const legacy = {
+      command: {
+        list: async () => ({
+          data: [{ name: "review", template: "Review files", hints: [], model: "openrouter/qwen/qwen3-coder" }],
+        }),
+      },
+    } as unknown as OpencodeClient
+    const current = { list: () => Promise.reject(new Error("V1 should use the legacy command list")) }
+
+    const [command] = await loadCommands("/repo", current, legacy, Promise.resolve("v1"))
+
+    expect(command.model).toEqual({ providerID: "openrouter", id: "qwen/qwen3-coder" })
+  })
+
   test("loads projects from the current endpoint", async () => {
     const api = {
       list: async () => [

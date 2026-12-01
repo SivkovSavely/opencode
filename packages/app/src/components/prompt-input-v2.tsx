@@ -16,6 +16,7 @@ import { normalizePromptHistoryEntry, promptLength, type PromptHistoryComment } 
 import { createPersistedPromptInputHistory } from "@/components/prompt-input/history-store"
 import { promptDesignPlaceholder, promptPlaceholder } from "@/components/prompt-input/placeholder"
 import { createPromptSubmit } from "@/components/prompt-input/submit"
+import { pendingModelSelectionEdit } from "@/context/model-selection-edit"
 import {
   activePromptSelection,
   contemplatedPromptSelection,
@@ -332,7 +333,7 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
         modelID: model.id,
         variant: props.controls.model.selection.variant.current(),
       },
-      selection: clean.selection,
+      selection: { ...clean.selection, inheritActive: !pendingModelSelectionEdit(sdk(), id) },
       active: id
         ? activePromptSelection(
             sync().data.message[id] ?? [],

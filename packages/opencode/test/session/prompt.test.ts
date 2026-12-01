@@ -1718,7 +1718,7 @@ it.instance("composer selection inherits admitted parent pairs without changing 
     expect((yield* sessions.get(chat.id)).model).toMatchObject({ id: "sol", variant: "xhigh" })
     yield* Deferred.succeed(first, undefined)
     yield* llm.wait(2)
-    expect((yield* llm.hits)[1].body.model).toBe("luna")
+    expect((yield* llm.hits)[1].body).toMatchObject({ model: "luna", reasoning_effort: "high" })
     yield* Deferred.succeed(second, undefined)
     yield* Fiber.join(running)
     expect((yield* llm.hits)[2].body.model).toBe("sol")
@@ -1764,6 +1764,120 @@ it.instance("composer selection inherits admitted parent pairs without changing 
     expect((yield* sessions.get(chat.id)).model).toMatchObject({ id: "sol", variant: "xhigh" })
   }),
 )
+
+for (const [modelID, variant] of [
+  ["sol", "xhigh"],
+  ["sol", "default"],
+  ["luna", "default"],
+] as const) {
+  it.instance(`composer Web steer from luna#high to ${modelID}#${variant} applies at the next tool boundary`, () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig((url) => {
+        const { test } = composerConfig(url).provider
+        return {
+          provider: {
+            test: { ...test, options: { ...test.options, queryParams: { provider: "test" } } },
+            alternate: {
+              ...test,
+              id: "alternate",
+              options: { ...test.options, queryParams: { provider: "alternate" } },
+              models: {
+                // Inheriting high by mistake must not pass the default case via unsupported-variant fallback.
+                sol: { ...test.models.sol, variants: { ...test.models.luna.variants, ...test.models.sol.variants } },
+              },
+            },
+          },
+        }
+      })
+      const { prompt, sessions, chat } = yield* boot()
+      const luna = { providerID: ref.providerID, modelID: ModelV2.ID.make("luna") }
+      const target =
+        modelID === "luna" ? luna : { providerID: ProviderV2.ID.make("alternate"), modelID: ModelV2.ID.make(modelID) }
+      const initial = Promise.withResolvers<void>()
+      const selected = Promise.withResolvers<void>()
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          initial.resolve()
+          selected.resolve()
+        }),
+      )
+      const before = path.join(dir, "before.txt")
+      const after = path.join(dir, "after.txt")
+      yield* writeText(before, "initial tool result")
+      yield* writeText(after, "selected tool result")
+      yield* llm.push(reply().wait(initial.promise).tool("read", { filePath: before }))
+      yield* llm.tool("read", { filePath: after })
+      yield* llm.hold("selected continuation", selected.promise)
+      yield* llm.text("inherited response")
+
+      const submit = Effect.fnUntraced(function* (
+        text: string,
+        model: typeof luna,
+        variant: string,
+        selection?: SessionPrompt.PromptInput["selection"],
+      ) {
+        const id = MessageID.ascending()
+        const admission = yield* Deferred.make<void, RuntimeLifecycle.RuntimeDrainingError | SessionPrompt.InputError>()
+        const fiber = yield* prompt
+          .prompt(
+            {
+              sessionID: chat.id,
+              messageID: id,
+              model,
+              variant,
+              selection,
+              parts: [{ type: "text", text }],
+            },
+            { admission },
+          )
+          .pipe(Effect.forkChild)
+        yield* awaitWithTimeout(Deferred.await(admission), `prompt not admitted: ${text}`)
+        return { id, fiber }
+      })
+      const first = yield* submit("initial prompt", luna, "high")
+      yield* awaitWithTimeout(llm.wait(1), "initial provider request did not start")
+      const saved = { providerID: target.providerID, id: target.modelID, variant }
+      yield* sessions.setAgentModel({ sessionID: chat.id, agent: "build", model: saved, time: Date.now() })
+      const steer = yield* submit("explicit steer", target, variant, { inheritActive: false, model: target, variant })
+      expect(yield* llm.calls).toBe(1)
+      initial.resolve()
+      yield* awaitWithTimeout(llm.wait(3), "selected tool continuation did not start", "5 seconds")
+      const plain = yield* submit("ordinary steer", target, variant, { inheritActive: true })
+      expect(yield* llm.calls).toBe(3)
+      selected.resolve()
+      yield* Effect.forEach([first, steer, plain], ({ fiber }) => Fiber.join(fiber))
+
+      const effort = variant === "default" ? undefined : variant
+      const requests = yield* llm.hits
+      expect(
+        requests.map(({ url, body }) => [url.searchParams.get("provider"), body.model, body.reasoning_effort]),
+      ).toEqual([
+        ["test", "luna", "high"],
+        [target.providerID, modelID, effort],
+        [target.providerID, modelID, effort],
+        [target.providerID, modelID, effort],
+      ])
+      for (const [index, result] of ["initial tool result", "selected tool result"].entries()) {
+        expect(requests[index + 1].body.messages).toContainEqual(
+          expect.objectContaining({ role: "tool", content: expect.stringContaining(result) }),
+        )
+      }
+      const messages = (yield* sessions.messages({ sessionID: chat.id })).map((msg) => msg.info)
+      expect(messages.filter((info) => info.role === "user")).toMatchObject([
+        { id: first.id, model: { ...luna, variant: "high" } },
+        { id: steer.id, model: { ...target, variant } },
+        { id: plain.id, model: { ...target, variant } },
+      ])
+      expect(messages.filter((info) => info.role === "assistant")).toMatchObject([
+        { parentID: first.id, ...luna, variant: "high", finish: "tool-calls" },
+        { parentID: steer.id, ...target, variant, finish: "tool-calls" },
+        { parentID: steer.id, ...target, variant, finish: "stop" },
+        { parentID: plain.id, ...target, variant, finish: "stop" },
+      ])
+      expect((yield* sessions.get(chat.id)).model).toEqual(saved)
+    }),
+  )
+}
 
 withTerminalGap.instance(
   "composer late admission uses saved selection after terminal persistence before runner cleanup",
@@ -2013,6 +2127,120 @@ it.instance("composer queue conversion publishes selection before an immediate p
     expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["sol", "luna"])
     expect((yield* queue.get(chat.id, "converted-luna")).state).toBe("delivered")
     expect((yield* sessions.get(chat.id)).model).toBeUndefined()
+  }),
+)
+
+it.instance("composer requeued steer no longer selects the model for an ordinary steer", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(composerConfig)
+    const { prompt, sessions, chat } = yield* boot()
+    const queue = yield* SessionQueue.Service
+    const luna = { providerID: ref.providerID, modelID: ModelV2.ID.make("luna") }
+    const sol = { providerID: ref.providerID, modelID: ModelV2.ID.make("sol") }
+    const release = yield* Deferred.make<void>()
+    yield* llm.hold("original response", deferredAsPromise(release))
+    yield* llm.text("ordinary response")
+    yield* llm.text("queued response")
+    const original = MessageID.ascending()
+    const running = yield* prompt
+      .prompt({
+        sessionID: chat.id,
+        messageID: original,
+        model: luna,
+        variant: "high",
+        parts: [{ type: "text", text: "original input" }],
+      })
+      .pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    const explicit = yield* prompt.prompt({
+      sessionID: chat.id,
+      noReply: true,
+      model: sol,
+      variant: "xhigh",
+      selection: { inheritActive: false, model: sol, variant: "xhigh" },
+      parts: [{ type: "text", text: "requeued input" }],
+    })
+    yield* prompt.queueUpdate(chat.id, {
+      revision: (yield* queue.list(chat.id)).revision,
+      mutation: { action: "convert", id: explicit.info.id, delivery: "queue" },
+    })
+    const plain = yield* prompt.prompt({
+      sessionID: chat.id,
+      noReply: true,
+      model: sol,
+      variant: "xhigh",
+      selection: { inheritActive: true },
+      parts: [{ type: "text", text: "ordinary input" }],
+    })
+    expect(yield* llm.calls).toBe(1)
+    expect(yield* queue.get(chat.id, explicit.info.id)).toMatchObject({ delivery: "queue", state: "pending" })
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(running)
+
+    const requests = yield* llm.inputs
+    expect(JSON.stringify(requests[1].messages)).toContain("ordinary input")
+    expect(JSON.stringify(requests[1].messages)).not.toContain("requeued input")
+    expect(JSON.stringify(requests[2].messages)).toContain("requeued input")
+    expect(requests.map((body) => [body.model, body.reasoning_effort])).toEqual([
+      ["luna", "high"],
+      ["luna", "high"],
+      ["sol", "xhigh"],
+    ])
+    const queued = yield* queue.get(chat.id, explicit.info.id)
+    const messages = (yield* sessions.messages({ sessionID: chat.id })).map((msg) => msg.info)
+    expect(messages.filter((info) => info.role === "user")).toMatchObject([
+      { id: original, model: { ...luna, variant: "high" } },
+      { id: plain.info.id, model: { ...luna, variant: "high" } },
+      { id: queued.messageID, model: { ...sol, variant: "xhigh" } },
+    ])
+    expect(messages.filter((info) => info.role === "assistant")).toMatchObject([
+      { parentID: original, ...luna, variant: "high", finish: "stop" },
+      { parentID: plain.info.id, ...luna, variant: "high", finish: "stop" },
+      { parentID: queued.messageID, ...sol, variant: "xhigh", finish: "stop" },
+    ])
+  }),
+)
+
+it.instance("composer out-of-order steer removals retain the newest survivor then the original parent", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(composerConfig)
+    const { prompt, chat } = yield* boot()
+    const queue = yield* SessionQueue.Service
+    const luna = { providerID: ref.providerID, modelID: ModelV2.ID.make("luna") }
+    const sol = { providerID: ref.providerID, modelID: ModelV2.ID.make("sol") }
+    const release = yield* Deferred.make<void>()
+    yield* llm.hold("original response", deferredAsPromise(release))
+    yield* llm.text("ordinary response")
+    const running = yield* prompt
+      .prompt({ sessionID: chat.id, model: luna, variant: "high", parts: [{ type: "text", text: "original" }] })
+      .pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    const steer = (text: string, variant?: string) =>
+      prompt.prompt({
+        sessionID: chat.id,
+        noReply: true,
+        model: sol,
+        variant: "default",
+        selection: variant ? { model: sol, variant } : { inheritActive: true },
+        parts: [{ type: "text", text }],
+      })
+    const remove = Effect.fnUntraced(function* (id: MessageID) {
+      yield* prompt.queueUpdate(chat.id, {
+        revision: (yield* queue.list(chat.id)).revision,
+        mutation: { action: "delete", id },
+      })
+    })
+    const older = yield* steer("older", "default")
+    const newer = yield* steer("newer", "xhigh")
+    yield* remove(older.info.id)
+    const survivor = yield* steer("inherit newer")
+    expect(survivor.info).toMatchObject({ role: "user", model: { ...sol, variant: "xhigh" } })
+    yield* remove(newer.info.id)
+    yield* remove(survivor.info.id)
+    const ordinary = yield* steer("inherit original")
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(running)
+    expect(ordinary.info).toMatchObject({ role: "user", model: { ...luna, variant: "high" } })
   }),
 )
 
@@ -3656,37 +3884,62 @@ it.instance("native queue conversion removes the steer bubble before the next bo
   }),
 )
 
-it.instance("native queue conversion to steer bypasses queue pause but not the running turn", () =>
-  Effect.gen(function* () {
-    const { llm } = yield* useServerConfig(providerCfg)
-    const { prompt, sessions, chat } = yield* boot()
-    const queue = yield* SessionQueue.Service
-    const ready = yield* Deferred.make<void>()
-    yield* llm.hold("initial result", deferredAsPromise(ready))
-    yield* llm.text("converted result")
-    const running = yield* prompt
-      .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "initial" }] })
-      .pipe(Effect.forkChild)
-    yield* llm.wait(1)
-    yield* prompt.queueSubmit(chat.id, { id: "converted", payload: queuedPrompt("converted-input") })
-    yield* prompt.queueUpdate(chat.id, {
-      revision: (yield* queue.list(chat.id)).revision,
-      mutation: { action: "pause", paused: true },
-    })
-    yield* prompt.queueUpdate(chat.id, {
-      revision: (yield* queue.list(chat.id)).revision,
-      mutation: { action: "convert", id: "converted", delivery: "steer" },
-    })
-    expect(
-      (yield* sessions.messages({ sessionID: chat.id })).some((message) => message.info.id === "msg_queue_converted"),
-    ).toBe(true)
-    expect(yield* llm.calls).toBe(1)
-    yield* Deferred.succeed(ready, undefined)
-    yield* Fiber.join(running)
-    expect(JSON.stringify((yield* llm.hits)[1].body)).toContain("converted-input")
-    expect((yield* queue.get(chat.id, "converted")).state).toBe("delivered")
-  }),
-)
+for (const delivery of ["queue", "steer"] as const) {
+  it.instance(`native queue dispatch as ${delivery} preserves explicit Default after the running turn`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({
+        ...composerConfig(url),
+        agent: { build: { model: "test/luna", variant: "high" } },
+      }))
+      const { prompt, sessions, chat } = yield* boot()
+      const queue = yield* SessionQueue.Service
+      const luna = { providerID: ref.providerID, modelID: ModelV2.ID.make("luna") }
+      const ready = yield* Deferred.make<void>()
+      yield* llm.hold("initial result", deferredAsPromise(ready))
+      yield* llm.text("follow-up result")
+      const running = yield* prompt
+        .prompt({ sessionID: chat.id, agent: "build", model: luna, parts: [{ type: "text", text: "initial" }] })
+        .pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      const pending = yield* prompt.queueSubmit(chat.id, {
+        id: "followup",
+        payload: {
+          ...queuedPrompt("follow-up input"),
+          model: luna,
+          variant: "default",
+          selection: { variant: "default" },
+        },
+      })
+      if (delivery === "steer") {
+        const paused = yield* prompt.queueUpdate(chat.id, {
+          revision: pending.revision,
+          mutation: { action: "pause", paused: true },
+        })
+        yield* prompt.queueUpdate(chat.id, {
+          revision: paused.revision,
+          mutation: { action: "convert", id: "followup", delivery },
+        })
+      }
+      const parentID = MessageID.make("msg_queue_followup")
+      expect((yield* sessions.messages({ sessionID: chat.id })).some((message) => message.info.id === parentID)).toBe(
+        delivery === "steer",
+      )
+      expect(yield* llm.calls).toBe(1)
+      yield* Deferred.succeed(ready, undefined)
+      yield* Fiber.join(running)
+      const requests = yield* llm.inputs
+      expect(requests.map((body) => [body.model, body.reasoning_effort])).toEqual([
+        ["luna", "high"],
+        ["luna", undefined],
+      ])
+      expect(JSON.stringify(requests[1].messages)).toContain("follow-up input")
+      expect(yield* queue.get(chat.id, "followup")).toMatchObject({ state: "delivered", delivery, messageID: parentID })
+      expect((yield* sessions.messages({ sessionID: chat.id })).map((msg) => msg.info)).toContainEqual(
+        expect.objectContaining({ role: "assistant", parentID, ...luna, variant: "default", finish: "stop" }),
+      )
+    }),
+  )
+}
 
 it.instance("native queue wakes retain pending steering when a paused enqueue replaces a shell advisory", () =>
   Effect.gen(function* () {

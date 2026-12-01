@@ -91,6 +91,7 @@ export const createDirSyncContext = (
           serverSync.session.optimistic.remove(input)
         },
       },
+      confirmLegacyUser: serverSync.session.confirmLegacyUser,
       addOptimisticMessage(input: {
         sessionID: string
         messageID: string

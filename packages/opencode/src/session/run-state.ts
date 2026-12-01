@@ -14,6 +14,11 @@ export interface Interface {
     sessionID: SessionID,
     prepare: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User, E>,
   ) => Effect.Effect<void, E>
+  readonly withdraw: <E>(
+    sessionID: SessionID,
+    messageID: SessionV1.User["id"],
+    mutation: Effect.Effect<void, E>,
+  ) => Effect.Effect<void, E>
   readonly observe: (sessionID: SessionID, parent: SessionV1.User, visible: ReadonlySet<string>) => Effect.Effect<void>
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
@@ -59,7 +64,12 @@ const layer = Layer.effect(
       Effect.fn("SessionRunState.state")(function* () {
         const scope = yield* Scope.Scope
         const runners = new Map<SessionID, Runner.Runner<SessionV1.WithParts>>()
-        const selections = new Map<SessionID, SessionV1.User>()
+        const selections = new Map<SessionID, SessionV1.User[]>()
+        const select = (parent: SessionV1.User) => {
+          const admitted = selections.get(parent.sessionID)
+          if (admitted) admitted.push(parent)
+          else selections.set(parent.sessionID, [parent])
+        }
         yield* Effect.addFinalizer(
           Effect.fnUntraced(function* () {
             yield* Effect.forEach(runners.values(), (runner) => runner.cancelWithReason("scope"), {
@@ -69,7 +79,7 @@ const layer = Layer.effect(
             runners.clear()
           }),
         )
-        return { runners, selections, scope }
+        return { runners, selections, select, scope }
       }),
     )
 
@@ -139,7 +149,7 @@ const layer = Layer.effect(
     const activeModel = Effect.fn("SessionRunState.activeModel")(function* (sessionID: SessionID, active: boolean) {
       if (!active) return
       const data = yield* InstanceState.get(state)
-      const parent = data.selections.get(sessionID)
+      const parent = data.selections.get(sessionID)?.at(-1)
       if (!parent) return
       const response = yield* sessions
         .findMessage(sessionID, (message) => message.info.role === "assistant" && message.info.parentID === parent.id)
@@ -183,7 +193,7 @@ const layer = Layer.effect(
             ? (active) =>
                 activeModel(sessionID, active).pipe(
                   Effect.flatMap(prepare),
-                  Effect.tap((parent) => Effect.sync(() => data.selections.set(sessionID, parent))),
+                  Effect.tap((parent) => Effect.sync(() => data.select(parent))),
                   Effect.asVoid,
                 )
             : undefined,
@@ -201,10 +211,31 @@ const layer = Layer.effect(
       yield* current.admit((active) =>
         activeModel(sessionID, active).pipe(
           Effect.flatMap(prepare),
-          Effect.tap((parent) => Effect.sync(() => data.selections.set(sessionID, parent))),
+          Effect.tap((parent) => Effect.sync(() => data.select(parent))),
         ),
       )
     })
+
+    const withdraw: Interface["withdraw"] = Effect.fn("SessionRunState.withdraw")(
+      function* (sessionID, messageID, mutation) {
+        const data = yield* InstanceState.get(state)
+        const current = yield* runner(sessionID)
+        yield* current.admit(() =>
+          mutation.pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                const admitted = data.selections.get(sessionID)
+                if (admitted)
+                  data.selections.set(
+                    sessionID,
+                    admitted.filter((parent) => parent.id !== messageID),
+                  )
+              }),
+            ),
+          ),
+        )
+      },
+    )
 
     const observe = Effect.fn("SessionRunState.observe")(function* (
       sessionID: SessionID,
@@ -215,9 +246,10 @@ const layer = Layer.effect(
       const current = yield* runner(sessionID)
       yield* current.admit(() =>
         Effect.sync(() => {
-          const admitted = data.selections.get(sessionID)
-          // Never replace a steer admitted after this history snapshot was read.
-          if (!admitted || visible.has(admitted.id)) data.selections.set(sessionID, parent)
+          const admitted = data.selections.get(sessionID) ?? []
+          // Keep the observed parent as fallback for admissions made after this snapshot.
+          const seen = admitted.findLastIndex((item) => visible.has(item.id))
+          data.selections.set(sessionID, [parent, ...admitted.slice(seen + 1)])
         }),
       )
     })
@@ -242,7 +274,17 @@ const layer = Layer.effect(
       return yield* (yield* runner(sessionID)).startIfIdle(work, prepare)
     })
 
-    return Service.of({ admit, observe, assertNotBusy, cancel, ensureRunning, enqueue, startShell, startIfIdle })
+    return Service.of({
+      admit,
+      withdraw,
+      observe,
+      assertNotBusy,
+      cancel,
+      ensureRunning,
+      enqueue,
+      startShell,
+      startIfIdle,
+    })
   }),
 )
 

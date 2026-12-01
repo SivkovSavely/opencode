@@ -1,7 +1,7 @@
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { useParams } from "@solidjs/router"
-import { batch, createEffect, createMemo, startTransition } from "solid-js"
+import { batch, createEffect, createMemo, on, onCleanup, startTransition } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useModels } from "@/context/models"
 import { useSettings } from "@/context/settings"
@@ -10,6 +10,7 @@ import { resolveDefaultModel } from "@/hooks/provider-catalog"
 import { Persist, persisted } from "@/utils/persist"
 import { hasCustomAgent, resolveAgent, resolveChildAgent, resolveChildModel } from "./local-agent"
 import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "./model-variant"
+import { markModelSelectionEdit, pendingModelSelectionEdit } from "./model-selection-edit"
 import { useSDK } from "./sdk"
 import { useSync } from "./sync"
 import { useServerSDK } from "./server-sdk"
@@ -21,6 +22,7 @@ type State = {
   agent?: string
   model?: ModelKey
   variant?: string | null
+  pendingEdit?: string | { revision: string; messageIDs: string[] }
 }
 
 type Saved = {
@@ -78,15 +80,92 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       if (info?.parentID) return info
     })
 
+    const workspace = sdk()
     const [saved, setSaved, , savedReady] = persisted(
       {
-        ...Persist.serverWorkspace(serverSDK().scope, sdk().directory, "model-selection", ["model-selection.v1"]),
+        ...Persist.serverWorkspace(workspace.scope, workspace.directory, "model-selection", ["model-selection.v1"]),
         migrate,
       },
       createStore<Saved>({
         session: {},
       }),
     )
+
+    const markEdit = (session: string, revision?: string) =>
+      markModelSelectionEdit(
+        workspace,
+        session,
+        () => setSaved("session", session, "pendingEdit", undefined),
+        revision,
+        (messageID, submitted) => {
+          const edit = saved.session[session]?.pendingEdit
+          if (!edit) return
+          const messageIDs = typeof edit === "string" ? [] : edit.messageIDs
+          if (messageIDs.includes(messageID) === submitted) return
+          setSaved("session", session, "pendingEdit", {
+            revision: typeof edit === "string" ? edit : edit.revision,
+            messageIDs: submitted ? [...messageIDs, messageID] : messageIDs.filter((id) => id !== messageID),
+          })
+        },
+      )
+
+    createEffect(
+      on(savedReady, (ready) => {
+        if (!ready) return
+        for (const [session, state] of Object.entries(saved.session)) {
+          const edit = state?.pendingEdit
+          if (edit) markEdit(session, typeof edit === "string" ? edit : edit.revision)
+        }
+      }),
+    )
+
+    let reconcilingEdit: Promise<void> | undefined
+    createEffect(
+      on([savedReady, id], ([ready, session]) => {
+        if (!ready || !session) return
+        const edit = saved.session[session]?.pendingEdit
+        if (!edit || typeof edit === "string" || !edit.messageIDs.length) return
+        const acknowledge = pendingModelSelectionEdit(workspace, session)
+        const timeline = sync().session
+        const controller = new AbortController()
+        onCleanup(() => {
+          controller.abort()
+          reconcilingEdit = undefined
+        })
+        reconcilingEdit = Promise.allSettled(
+          edit.messageIDs.map(async (messageID) => {
+            const protocol = await workspace.protocol
+            const input = { sessionID: session, messageID }
+            const options = { signal: controller.signal }
+            const legacy = protocol === "v1" ? (await workspace.client.session.message(input, options)).data : undefined
+            const admitted =
+              protocol === "v1"
+                ? legacy?.info.role === "user" && legacy.info.id === messageID && legacy.info.sessionID === session
+                : await workspace.api.session.message(input, options).then((message) => {
+                    return message.type === "user" && message.id === messageID
+                  })
+            if (!admitted || controller.signal.aborted) return
+            if (legacy) timeline.confirmLegacyUser(legacy)
+            acknowledge?.()
+          }),
+        ).then(() => {
+          if (!controller.signal.aborted) reconcilingEdit = undefined
+        })
+      }),
+    )
+
+    createEffect(() => {
+      const session = id()
+      if (!session) return
+      const edit = saved.session[session]?.pendingEdit
+      if (!edit || typeof edit === "string") return
+      if (
+        sync().data.session_message?.[session]?.some(
+          (item) => item.type === "user" && edit.messageIDs.includes(item.id),
+        )
+      )
+        pendingModelSelectionEdit(workspace, session)?.()
+    })
 
     const [store, setStore] = createStore<{
       current?: string
@@ -241,8 +320,15 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const current = () => {
       const child = childSession()
       const item = child
-        ? firstModel(() => scope()?.model, () => resolveChildModel(child.model))
-        : firstModel(() => scope()?.model, () => agent.current()?.model, fallback)
+        ? firstModel(
+            () => scope()?.model,
+            () => resolveChildModel(child.model),
+          )
+        : firstModel(
+            () => scope()?.model,
+            () => agent.current()?.model,
+            fallback,
+          )
       if (!item) return
       return models.find(item)
     }
@@ -275,7 +361,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       } satisfies State
     }
 
-    const write = (next: Partial<State>) => {
+    const write = (next: Partial<State>, restore?: boolean) => {
       const state = {
         ...(scope() ?? { agent: agent.current()?.name }),
         ...next,
@@ -283,6 +369,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       const session = id()
       if (session) {
+        if (!restore) state.pendingEdit = markEdit(session)
         setSaved("session", session, state)
         return
       }
@@ -312,7 +399,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         if (!entry) return
         model.set({ providerID: entry.provider.id, modelID: entry.id })
       },
-      set(item: ModelKey | undefined, options?: { recent?: boolean }) {
+      set(item: ModelKey | undefined, options?: { recent?: boolean; restore?: boolean }) {
+        if (options?.restore && scope()?.pendingEdit) return
         startTransition(() =>
           batch(() => {
             setStore("last", {
@@ -321,7 +409,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               model: item ?? null,
               variant: selected(),
             })
-            write({ model: item })
+            write({ model: item }, options?.restore)
             if (!item) return
             models.setVisibility(item, true)
             if (!options?.recent) return
@@ -340,7 +428,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         selected,
         current() {
           const selected = this.selected()
-          if (childSession() && selected === null) return
+          if (selected === null) return
           const resolved = resolveModelVariant({
             variants: this.list(),
             selected,
@@ -357,7 +445,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (!item?.variants) return []
           return Object.keys(item.variants)
         },
-        set(value: string | undefined) {
+        set(value: string | undefined, options?: { restore?: boolean }) {
+          if (options?.restore && scope()?.pendingEdit) return
           startTransition(() =>
             batch(() => {
               const model = current()
@@ -367,7 +456,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
                 model: model ? { providerID: model.provider.id, modelID: model.id } : null,
                 variant: value ?? null,
               })
-              write({ variant: value ?? null })
+              write({ variant: value ?? null }, options?.restore)
               if (model) {
                 models.variant.set({ providerID: model.provider.id, modelID: model.id }, value ?? undefined)
               }
@@ -394,6 +483,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       agent,
       session: {
         ready: savedReady,
+        reconcilingEdit: () => reconcilingEdit,
         reset() {
           setStore({ draft: undefined, promoting: undefined })
         },
@@ -411,18 +501,21 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           setStore("draft", undefined)
         },
         restore(msg: { sessionID: string; agent: string; model: ModelKey }) {
-          const session = id()
-          if (!session) return
-          if (msg.sessionID !== session) return
-          if (saved.session[session] !== undefined) return
-          if (handoff.has(handoffKey(serverSDK().scope, sdk().directory, session))) return
+          const restore = () => {
+            const session = id()
+            if (!session || msg.sessionID !== session) return
+            if (saved.session[session] !== undefined) return
+            if (handoff.has(handoffKey(workspace.scope, workspace.directory, session))) return
 
-          const selected = current()
-          setSaved("session", session, {
-            agent: msg.agent,
-            model: selected ? { providerID: selected.provider.id, modelID: selected.id } : undefined,
-            variant: model.variant.current() ?? null,
-          })
+            const selected = current()
+            setSaved("session", session, {
+              agent: msg.agent,
+              model: selected ? { providerID: selected.provider.id, modelID: selected.id } : undefined,
+              variant: model.variant.current() ?? null,
+            })
+          }
+          if (savedReady.promise && !savedReady()) return void savedReady.promise.then(restore)
+          restore()
         },
       },
     }

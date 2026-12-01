@@ -1063,6 +1063,19 @@ export function createServerSession(
           setData("message", info.sessionID, [info])
           return
         }
+        // The server assigns the persisted creation time at admission, which
+        // can differ from the optimistic row's time for the same ID.
+        const prior = item ? messages.findIndex((message) => message.id === info.id) : -1
+        if (prior !== -1 && messageKey(messages[prior]!) !== messageKey(info)) {
+          setData(
+            "message",
+            info.sessionID,
+            reconcile([...messages.filter((message) => message.id !== info.id), info].sort(compareMessages), {
+              key: "id",
+            }),
+          )
+          return
+        }
         const result = Binary.search(messages, messageKey(info), messageKey)
         if (result.found) setData("message", info.sessionID, result.index, reconcile(info))
         if (!result.found)
@@ -1438,6 +1451,15 @@ export function createServerSession(
       if (count && count > 1) pinned.set(sessionID, count - 1)
     },
     apply,
+    confirmLegacyUser(message: { info: Message; parts: Part[] }) {
+      const { info } = message
+      if (info.role !== "user" || removedMessages.get(info.sessionID)?.has(info.id)) return
+      if (data.session_message[info.sessionID]?.some((item) => item.id === info.id)) return
+      batch(() => {
+        apply({ type: "message.updated", properties: { info } })
+        for (const part of message.parts) apply({ type: "message.part.updated", properties: { part } })
+      })
+    },
     applyV2,
   }
 }

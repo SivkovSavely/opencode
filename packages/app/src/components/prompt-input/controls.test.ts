@@ -10,6 +10,7 @@ import {
   replacePromptTrigger,
   parseQueueCommand,
   contemplatedPromptSelection,
+  trackPromptAdmission,
 } from "./controls"
 import { buildRequestParts } from "./build-request-parts"
 import { queuePayload } from "./queue-payload"
@@ -27,6 +28,24 @@ const draft = {
 }
 
 describe("prompt controls", () => {
+  test("the acknowledged first user turn supplies the selection before its assistant arrives", () => {
+    const user = {
+      id: "first",
+      sessionID: "root",
+      role: "user",
+      model: { providerID: "first", modelID: "override", variant: "high" },
+    } as Extract<Message, { role: "user" }>
+    const acknowledge = trackPromptAdmission(user)
+    const optimistic = { ...user, id: "second", model: { providerID: "wrong", modelID: "wrong" } }
+    const messages = [user, optimistic]
+    expect(activePromptSelection(messages, true, "root")).toBeUndefined()
+    expect(activePromptSelection(messages, true, "root", [{ id: user.id, type: "user" }])).toEqual(user.model)
+    acknowledge()
+    expect(activePromptSelection(messages, true, "root")).toEqual(user.model)
+    expect(activePromptSelection(messages, true, "child")).toBeUndefined()
+    expect(activePromptSelection(messages, false, "root")).toBeUndefined()
+  })
+
   test("accepted steers update the current running parent pair without trusting optimistic or child messages", () => {
     const parent = {
       id: "a",
@@ -93,6 +112,7 @@ describe("prompt controls", () => {
     ]
     const input = { base, active, commands, selection: {} }
     expect(contemplatedPromptSelection({ ...input, text: "hello" })).toEqual(active)
+    expect(contemplatedPromptSelection({ ...input, text: "hello", selection: { inheritActive: false } })).toEqual(base)
     expect(contemplatedPromptSelection({ ...input, text: " /queue hello" })).toEqual(base)
     expect(contemplatedPromptSelection({ ...input, text: "hello", queue: true })).toEqual(base)
     expect(contemplatedPromptSelection({ ...input, text: "/review args" })).toEqual({
@@ -591,7 +611,13 @@ describe("prompt controls", () => {
     ] satisfies { name: string; messages: Message[]; running: boolean; parts: Record<string, Part[]> }[])(
       "returns persistent selection for $name",
       ({ messages, running, parts }) => {
-        const active = activePromptSelection(messages, running, "root", admitted, parts)
+        const active = activePromptSelection(
+          messages,
+          running,
+          "root",
+          [...admitted, { id: assistant.id, type: "assistant" }],
+          parts,
+        )
         expect(active).toBeUndefined()
         const execution = contemplatedPromptSelection({ ...input, active })
         expect(execution).toEqual(base)

@@ -1,7 +1,8 @@
-import { beforeAll, beforeEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test"
 import { createStore } from "solid-js/store"
 import type { ContextItem, ImageAttachmentPart, Prompt, PromptScope, PromptStore } from "@/context/prompt"
 import type { ModelSelection } from "@/context/local"
+import { markModelSelectionEdit, pendingModelSelectionEdit } from "@/context/model-selection-edit"
 import { ServerScope } from "@/utils/server-scope"
 import { Worktree as WorktreeState } from "@/utils/worktree"
 import type { Message } from "@opencode-ai/sdk/v2/client"
@@ -26,11 +27,7 @@ const enabledAutoAccept: Array<{ server: string; sessionID: string; directory: s
 const optimistic: Array<{
   directory?: string
   sessionID?: string
-  message: {
-    agent: string
-    model: { providerID: string; modelID: string }
-    variant?: string
-  }
+  message: Extract<Message, { role: "user" }>
 }> = []
 const optimisticSeeded: boolean[] = []
 const storedSessions: Record<string, Array<{ id: string; title?: string }>> = {}
@@ -69,6 +66,8 @@ let params: { id?: string } = {}
 let search: { draftId?: string } = {}
 let selected = "/repo/worktree-a"
 let variant: string | undefined
+let selectedVariant: string | null | undefined
+let admittedModel: Extract<Message, { role: "user" }>["model"] | undefined
 let parentID: string | undefined
 let permissionServer = "server-a"
 let createSessionGate: Promise<void> | undefined
@@ -223,6 +222,12 @@ const clientFor = (directory: string) => {
       queueFlush: async (input: unknown) => {
         queueMutations.push(input)
       },
+      message: async ({ messageID, sessionID }: { messageID: string; sessionID: string }) => ({
+        data: admittedModel && {
+          info: { id: messageID, sessionID, role: "user", time: { created: 3 }, agent: "agent", model: admittedModel },
+          parts: [],
+        },
+      }),
       command: async () => ({ data: undefined }),
       abort: async () => ({ data: undefined }),
     },
@@ -307,12 +312,13 @@ beforeAll(async () => {
       model: {
         current: () => ({ id: "model", provider: { id: "provider" } }),
         list: () => availableModels,
-        variant: { current: () => variant },
+        variant: { current: () => variant, selected: () => selectedVariant },
       },
       agent: {
         current: () => ({ name: "agent" }),
       },
       session: {
+        reconcilingEdit: () => undefined,
         promote(directory: string, sessionID: string) {
           promoted.push({ directory, sessionID })
         },
@@ -358,6 +364,7 @@ beforeAll(async () => {
     useSDK: () => {
       const sdk = {
         scope: "local",
+        protocol: Promise.resolve("v1"),
         directory: "/repo/main",
         client: rootClient,
         api: rootClient.api,
@@ -382,12 +389,12 @@ beforeAll(async () => {
       },
       session: {
         get: () => (parentID ? { parentID } : undefined),
+        confirmLegacyUser: ({ info }: { info: Message }) => {
+          projectedAdmissions.push({ id: info.id, type: "user" })
+          projectedMessages = [...projectedMessages.filter((message) => message.id !== info.id), info]
+        },
         optimistic: {
-          add: (value: {
-            directory?: string
-            sessionID?: string
-            message: { agent: string; model: { providerID: string; modelID: string; variant?: string } }
-          }) => {
+          add: (value: (typeof optimistic)[number]) => {
             optimistic.push(value)
             optimisticSeeded.push(
               !!value.directory &&
@@ -452,6 +459,7 @@ beforeAll(async () => {
 })
 
 beforeEach(() => {
+  admittedModel = undefined
   runtimeWorking = false
   projectedMessages = []
   projectedAdmissions = []
@@ -495,6 +503,7 @@ beforeEach(() => {
   syncedDirectories.length = 0
   selected = "/repo/worktree-a"
   variant = undefined
+  selectedVariant = undefined
   parentID = undefined
   permissionServer = "server-a"
   createSessionGate = undefined
@@ -553,6 +562,205 @@ const model = {
 }
 const control = { type: "variant" as const, variant: "low", content: "@variant:low", start: 0, end: 12 }
 const text = (content: string) => ({ type: "text" as const, content, start: 0, end: content.length })
+
+describe("pending model selection edits", () => {
+  const workspace = { scope: ServerScope.local, directory: "/repo/main" }
+  const saved = { providerID: "provider", modelID: "model" }
+  const chosen = { providerID: "override", modelID: "chosen" }
+  const submitBusy = () => createSubmit({ working: () => true })
+
+  beforeEach(() => {
+    params.id = "ses_edit"
+    currentPathname = `${workspace.directory}/session/${params.id}`
+    runtimeWorking = true
+    projectedMessages = [
+      {
+        id: "parent",
+        role: "user",
+        sessionID: params.id,
+        model: { providerID: "draft-provider", modelID: "draft-model", variant: "draft-variant" },
+      } as Message,
+      {
+        id: "streaming",
+        role: "assistant",
+        sessionID: params.id,
+        parentID: "parent",
+        providerID: "draft-provider",
+        modelID: "draft-model",
+        time: { created: 2 },
+      } as Message,
+    ]
+    markModelSelectionEdit(workspace, params.id)
+  })
+
+  afterEach(() => {
+    pendingModelSelectionEdit(workspace, "ses_edit")?.()
+    pendingModelSelectionEdit(workspace, "ses_other")?.()
+  })
+
+  test.each(["high", "default"])(
+    "queue snapshots the saved %s variant without consuming the next steer's edit",
+    async (expected) => {
+      variant = expected === "default" ? undefined : expected
+      const submit = submitBusy()
+      await submit.handleSubmit(new Event("submit"), "queue")
+      expect(pendingModelSelectionEdit(workspace, params.id)).toBeDefined()
+      expect(queuedInputs[0]).toMatchObject({ payload: { model: saved, variant: expected } })
+      expect(queuedInputs[0]).not.toMatchObject({ payload: { selection: { inheritActive: true } } })
+
+      promptValue = [text("steer")]
+      await submit.handleSubmit(new Event("submit"))
+      expect(promptInputs[0]).toHaveProperty("selection", { inheritActive: false, model: saved, variant: expected })
+      expect(optimistic[0]?.message.model).toEqual({ ...saved, variant })
+      expect(pendingModelSelectionEdit(workspace, params.id)).toBeUndefined()
+    },
+  )
+
+  test("a delayed admission uses the submit-time snapshot and leaves a newer edit pending", async () => {
+    const started = Promise.withResolvers<void>()
+    const admission = Promise.withResolvers<void>()
+    onPromptStarted = started.resolve
+    promptGate = admission.promise
+    const submit = submitBusy()
+    const request = submit.handleSubmit(new Event("submit"))
+    variant = "low"
+    markModelSelectionEdit(workspace, params.id)
+    const newer = pendingModelSelectionEdit(workspace, params.id)
+    await started.promise
+    admission.resolve()
+    await request
+    expect(promptInputs[0]).toHaveProperty("selection", { inheritActive: false, model: saved, variant: "default" })
+    expect(pendingModelSelectionEdit(workspace, params.id)).toBe(newer)
+
+    promptValue = [text("use the newer edit")]
+    await submit.handleSubmit(new Event("submit"))
+    expect(promptInputs[1]).toHaveProperty("selection", { inheritActive: false, model: saved, variant: "low" })
+    expect(pendingModelSelectionEdit(workspace, params.id)).toBeUndefined()
+  })
+
+  test("queue snapshots saved Default after an acknowledged steer consumes the edit", async () => {
+    selectedVariant = null
+    const submit = submitBusy()
+    await submit.handleSubmit(new Event("submit"))
+    expect(promptInputs[0]).toHaveProperty("selection.variant", "default")
+    expect(pendingModelSelectionEdit(workspace, params.id)).toBeUndefined()
+
+    promptValue = [text("queue using the saved Default")]
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs[0]).toHaveProperty("payload.variant", "default")
+  })
+
+  test("ordinary prompts use saved Default as the fallback after the active turn ends", async () => {
+    selectedVariant = null
+    await submitBusy().handleSubmit(new Event("submit"))
+    runtimeWorking = false
+    promptValue = [text("start another turn with the saved Default")]
+    await createSubmit().handleSubmit(new Event("submit"))
+    expect(promptInputs[1]).toHaveProperty("variant", "default")
+    expect(promptInputs[1]).toHaveProperty("selection", { inheritActive: true })
+    expect(optimistic[1]?.message.model).toEqual({ ...saved, variant: undefined })
+  })
+
+  test("failed admission preserves the edit for retry", async () => {
+    const submit = submitBusy()
+    const edit = pendingModelSelectionEdit(workspace, params.id)
+    promptError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"))
+    expect(toasts).toContainEqual(expect.objectContaining({ description: "offline" }))
+    expect(pendingModelSelectionEdit(workspace, params.id)).toBe(edit)
+
+    promptError = undefined
+    await submit.handleSubmit(new Event("submit"))
+    expect(promptInputs[1]).toHaveProperty("selection", { inheritActive: false, model: saved, variant: "default" })
+    expect(pendingModelSelectionEdit(workspace, params.id)).toBeUndefined()
+  })
+
+  test("admission after switching tabs consumes only the originating session's edit", async () => {
+    const started = Promise.withResolvers<void>()
+    const admission = Promise.withResolvers<void>()
+    onPromptStarted = started.resolve
+    promptGate = admission.promise
+    const submit = submitBusy()
+    const request = submit.handleSubmit(new Event("submit"))
+    await started.promise
+    const inFlight = pendingModelSelectionEdit(workspace, params.id)
+    params.id = "ses_other"
+    currentPathname = `${workspace.directory}/session/${params.id}`
+    promptValue = [text("other tab")]
+    promptGate = undefined
+    await submit.handleSubmit(new Event("submit"))
+    markModelSelectionEdit(workspace, params.id)
+    const other = pendingModelSelectionEdit(workspace, params.id)
+    admission.resolve()
+    await request
+    expect(inFlight).toBeDefined()
+    expect(promptInputs[1]).toHaveProperty("selection", { inheritActive: true })
+    expect(pendingModelSelectionEdit(workspace, "ses_edit")).toBeUndefined()
+    expect(pendingModelSelectionEdit(workspace, params.id)).toBe(other)
+  })
+
+  test("ordinary steer inherits the acknowledged explicit steer before its SSE arrives", async () => {
+    variant = "captured" // Supported by the saved model, not the model chip.
+    promptValue = [model, text("switch")]
+    const submit = submitBusy()
+    await submit.handleSubmit(new Event("submit"))
+    expect(promptInputs[0]).toHaveProperty("selection", { inheritActive: false, model: chosen, variant: "default" })
+    expect(optimistic[0]?.message.model).toEqual(chosen)
+
+    // The local optimistic row is visible, but the server projection has not advanced.
+    projectedMessages.push(optimistic[0]!.message)
+    promptValue = [text("continue")]
+    await submit.handleSubmit(new Event("submit"))
+    expect(promptInputs[1]).toHaveProperty("selection", { inheritActive: true })
+    expect(optimistic[1]?.message.model).toEqual(chosen)
+  })
+
+  test("a variant chip follows an admitted model chip rather than the earlier selector edit before SSE", async () => {
+    availableModels.find((item) => item.id === chosen.modelID)!.variants.max = {}
+    const submit = submitBusy()
+    await submit.handleSubmit(new Event("submit"))
+    expect(promptInputs[0]).toHaveProperty("selection", { inheritActive: false, model: saved, variant: "default" })
+    expect(optimistic[0]?.message.model).toEqual(saved)
+
+    // The chip-only request can reach admission after the old turn has ended. Its
+    // inherited effort is decided on the server, not by the optimistic preview.
+    projectedMessages.push(optimistic[0]!.message)
+    promptValue = [model, text("switch")]
+    admittedModel = { ...chosen, variant: "low" }
+    await submit.handleSubmit(new Event("submit"))
+    expect(promptInputs[1]).toHaveProperty("selection", { inheritActive: true, model: chosen })
+    expect(optimistic[1]?.message.model).toEqual(chosen)
+
+    expect(projectedMessages.find((row) => row.id === optimistic[1]?.message.id)).toMatchObject({
+      model: admittedModel,
+    })
+    promptValue = [text("inherit the persisted effort")]
+    await submit.handleSubmit(new Event("submit"))
+    expect(optimistic[2]?.message.model).toEqual(admittedModel)
+
+    promptValue = [{ ...control, variant: "max", content: "@variant:max" }, text("continue")]
+    await submit.handleSubmit(new Event("submit"))
+    expect(toasts).toEqual([])
+    expect(promptInputs[3]).toHaveProperty("selection", { inheritActive: true, variant: "max" })
+    expect(optimistic[3]?.message.model).toEqual({ ...chosen, variant: "max" })
+  })
+
+  test.each([
+    ["configured command", false, [], { inheritActive: false, variant: "cmd-only" }],
+    ["subtask parent", true, [], { inheritActive: false, variant: "high" }],
+    ["command with a model chip", false, [model], { inheritActive: false, model: chosen, variant: "default" }],
+    ["subtask with both chips", true, [model, control], { inheritActive: false, model: chosen, variant: "low" }],
+  ] as const)("%s resolves the variant without inventing a model chip", async (_, subtask, chips, selection) => {
+    variant = "high"
+    availableModels.push({ id: "cmd", provider: { id: "command" }, variants: { "cmd-only": {} } })
+    commands.push({ name: "review", subtask, model: { providerID: "command", id: "cmd", variant: "cmd-only" } })
+    promptValue = [...chips, text("/review changes")]
+    await submitBusy().handleSubmit(new Event("submit"))
+    expect(sentCommands[0]).toMatchObject({ command: "review", arguments: "changes" })
+    expect(sentCommands[0]).toHaveProperty("selection", selection)
+    expect(pendingModelSelectionEdit(workspace, params.id)).toBeUndefined()
+  })
+})
 
 describe("structured prompt controls", () => {
   test("a confirmed newer steer supplies variant validation and optimistic metadata while the old assistant streams", async () => {
@@ -841,7 +1049,7 @@ describe("native queue submission", () => {
     const release = Promise.withResolvers<void>()
     createSessionGate = release.promise
     const submit = createSubmit({
-      model: { current: () => current, variant: { current: () => variant } } as unknown as ModelSelection,
+      model: { current: () => current, variant: { current: () => variant, selected: () => variant } } as ModelSelection,
     })
     const request = submit.handleSubmit(new Event("submit"), "queue")
     current.id = "edited-model"
@@ -2071,7 +2279,7 @@ describe("prompt submit worktree selection", () => {
     params = { id: "session-1" }
     const model = {
       current: () => ({ id: "draft-model", provider: { id: "draft-provider" } }),
-      variant: { current: () => "draft-variant" },
+      variant: { current: () => "draft-variant", selected: () => "draft-variant" },
     } as unknown as ModelSelection
     const submit = createPromptSubmit({
       prompt,

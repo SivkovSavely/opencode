@@ -71,6 +71,22 @@ const singleResponse = (info: Message, parts: Part[] = []): SingleMessageRespons
 
 const deferredResponse = () => Promise.withResolvers<MessageResponse>()
 
+test("an admitted V1 user replaces its optimistic row even when the server timestamp differs", () => {
+  const store = createServerSession(messageClient())
+  const optimistic = userMessage("steer", { time: { created: 1 } })
+  const persisted = userMessage("steer", {
+    time: { created: 5 },
+    model: { providerID: "provider", modelID: "model", variant: "low" },
+  })
+  store.remember(session("child"))
+  store.optimistic.add({ sessionID: "child", message: optimistic, parts: [] })
+  store.confirmLegacyUser({ info: persisted, parts: [] })
+  expect(store.data.message.child).toEqual([persisted])
+  store.apply({ type: "message.removed", properties: { sessionID: "child", messageID: persisted.id } })
+  store.confirmLegacyUser({ info: persisted, parts: [] })
+  expect(store.data.message.child).toEqual([])
+})
+
 function messageClient(...responses: Array<MessageResponse | Promise<MessageResponse>>) {
   let index = 0
   const requests: unknown[] = []

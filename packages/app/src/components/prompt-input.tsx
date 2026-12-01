@@ -87,6 +87,7 @@ import {
   type PromptInputSubmission,
 } from "./prompt-input/contracts"
 import { createPromptSubmit } from "./prompt-input/submit"
+import { pendingModelSelectionEdit } from "@/context/model-selection-edit"
 import {
   activePromptSelection,
   materializePrompt,
@@ -325,7 +326,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     const pair = base
       ? contemplatedPromptSelection({
           text: clean.text,
-          selection: clean.selection,
+          selection: { ...clean.selection, inheritActive: !pendingModelSelectionEdit(sdk(), id) },
           base: {
             providerID: base.provider.id,
             modelID: base.id,
@@ -1899,6 +1900,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                         options={props.controls.agents.options}
                         current={props.controls.agents.current}
                         onSelect={(value) => {
+                          if (!value || value === props.controls.agents.current) return
                           props.controls.agents.select(value)
                           restoreFocus()
                         }}
@@ -2016,6 +2018,9 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                               })
                             }
                             onSelect={(value) => {
+                              // The controlled Select also reports its current value on mount.
+                              if (!value || value === (props.controls.model.selection.variant.current() ?? "default"))
+                                return
                               props.controls.model.selection.variant.set(value === "default" ? undefined : value)
                               restoreFocus()
                             }}

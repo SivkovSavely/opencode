@@ -14,6 +14,7 @@ import {
   userID,
   userMessage,
   assistantMessage,
+  textPart,
 } from "../performance/timeline-stability/fixture"
 
 const payload = {
@@ -36,11 +37,24 @@ const entry = (id: string, delivery = "queue", state = "pending", messageID?: st
   ...(messageID ? { messageID } : {}),
 })
 
-async function setup(page: Page, design: boolean, initial = snapshot(), message = userMessage()) {
+async function setup(
+  page: Page,
+  design: boolean,
+  initial = snapshot(),
+  message = userMessage(),
+  assistant = assistantMessage(),
+  converted?: ReturnType<typeof userMessage>,
+) {
   // Exercise both composers even after the product's legacy-interface sunset.
   await page.clock.setFixedTime(new Date("2026-09-01T12:00:00Z"))
   const state = {
     snapshot: initial,
+    messages: [
+      message,
+      assistant,
+      ...(converted && initial.items.some((i) => i.messageID === converted.info.id) ? [converted] : []),
+    ],
+    status: assistant.info.time.completed ? "idle" : "busy",
     fail: false,
     gate: undefined as Promise<void> | undefined,
     patchGate: undefined as Promise<void> | undefined,
@@ -59,15 +73,26 @@ async function setup(page: Page, design: boolean, initial = snapshot(), message 
         {
           id: model.providerID,
           name: "OpenCode",
-          models: { [model.modelID]: { id: model.modelID, name: "Claude Opus 4.6", limit: { context: 200000 } } },
+          models: Object.fromEntries(
+            [
+              [model.modelID, "Claude Opus 4.6"],
+              ["running", "Running Model"],
+              ["chosen", "Chosen Model"],
+            ].map(([id, name]) => [id, { id, name, variants: { low: {}, max: {} }, limit: { context: 200000 } }]),
+          ),
         },
       ],
       connected: [model.providerID],
       default: model,
     },
-    pageMessages: () => ({ items: [message, assistantMessage()] }),
-    sessionStatus: { [sessionID]: { type: "idle" } },
+    pageMessages: () => ({ items: state.messages }),
+    message: (_, id) => state.messages.find((item) => item.info.id === id),
+    sessionStatus: () => ({ [sessionID]: { type: state.status } }),
   })
+  // The queue fixture serves the legacy API, not the current protocol's discovery endpoints.
+  await page.route(/\/api\/(health|location|model\/default)(?:\?|$)/, (route) =>
+    route.fulfill({ status: 404, headers: { "access-control-allow-origin": "*" } }),
+  )
   await page.route(/\/session\/[^/]+\/queue(?:\/flush)?(?:\?|$)/, async (route) => {
     const request = route.request()
     if (request.method() === "OPTIONS")
@@ -107,6 +132,11 @@ async function setup(page: Page, design: boolean, initial = snapshot(), message 
         })
       expect(update.revision).toBe(state.snapshot.revision)
       const mutation = update.mutation
+      if (mutation.action === "convert") {
+        const previous = state.snapshot.items.find((item) => item.id === mutation.id)
+        if (previous?.messageID) state.messages = state.messages.filter((item) => item.info.id !== previous.messageID)
+        if (mutation.delivery === "steer" && converted) state.messages.push(converted)
+      }
       state.snapshot = Schema.decodeUnknownSync(SessionQueueV1.Snapshot)({
         ...state.snapshot,
         revision: state.snapshot.revision + 1,
@@ -118,9 +148,14 @@ async function setup(page: Page, design: boolean, initial = snapshot(), message 
             : mutation.action === "delete"
               ? state.snapshot.items.filter((item) => item.id !== mutation.id)
               : mutation.action === "convert"
-                ? state.snapshot.items.map((item) =>
-                    item.id === mutation.id ? { ...item, delivery: mutation.delivery } : item,
-                  )
+                ? state.snapshot.items.map(({ messageID, ...item }) => {
+                    if (item.id !== mutation.id) return { ...item, ...(messageID && { messageID }) }
+                    return {
+                      ...item,
+                      delivery: mutation.delivery,
+                      ...(mutation.delivery === "steer" && converted && { messageID: converted.info.id }),
+                    }
+                  })
                 : mutation.action === "reorder"
                   ? [
                       ...mutation.ids.map((id) => state.snapshot.items.find((item) => item.id === id)!),
@@ -155,6 +190,7 @@ async function setup(page: Page, design: boolean, initial = snapshot(), message 
     })
   }
   const busy = async (type: "idle" | "busy") => {
+    state.status = type
     await transport.send({
       directory,
       payload: { id: `evt_status_${type}`, type: "session.status", properties: { sessionID, status: { type } } },
@@ -164,6 +200,127 @@ async function setup(page: Page, design: boolean, initial = snapshot(), message 
 }
 
 for (const design of [false, true]) {
+  for (const choice of ["unchanged", "model", "variant"] as const) {
+    test(`busy selector ${choice}: queue snapshot and steer (${design ? "v2" : "legacy"})`, async ({ page }) => {
+      const assistant = assistantMessage([], { completed: false })
+      assistant.info.modelID = "running"
+      const fixture = await setup(page, design, snapshot(), userMessage(), assistant)
+      const saved = page.locator('[data-action="prompt-model"]')
+      const effective = page.getByText(/^This message:/)
+      const steer = page.locator('[data-action="prompt-submit"]')
+      const queued = "Snapshot the saved selection"
+      await fixture.input.fill(queued)
+      await expect(steer).toHaveAccessibleName("Steer")
+      await expect(saved).toContainText("Claude Opus 4.6")
+      await expect(effective).toHaveText(`This message: Running Model${design ? "" : " (opencode)"} / max`)
+
+      if (choice === "model") {
+        await saved.click()
+        await page.getByRole("dialog").getByText("Chosen Model", { exact: true }).click()
+        await expect(saved).toContainText("Chosen Model")
+      }
+      if (choice === "variant") {
+        const variant = design
+          ? page.getByRole("button", { name: "Choose model variant" })
+          : page.locator('[data-action="prompt-model-variant"]')
+        if (design) {
+          await variant.click()
+          await page.getByRole("menuitemradio", { name: "low", exact: true }).click()
+          await expect(variant).toContainText(/low/i)
+        } else {
+          await expect(variant).toHaveText("Saved: Default")
+          await expect(fixture.input).toHaveText(queued)
+          await expect(fixture.input).toBeFocused()
+          await fixture.input.press("ControlOrMeta+Shift+d")
+          await expect(variant).toHaveText("Saved: low")
+        }
+      }
+
+      // The old provider step is still streaming, even after the local choice.
+      const part = textPart("prt_old_reply", "Still running on the original model")
+      await fixture.transport.burst([
+        { directory, payload: { id: "evt_old_step", type: "message.updated", properties: { info: assistant.info } } },
+        {
+          directory,
+          payload: {
+            id: "evt_old_text",
+            type: "message.part.updated",
+            properties: { part: { ...part, sessionID, messageID: assistant.info.id } },
+          },
+        },
+      ])
+      await expect(page.getByText(part.text, { exact: true })).toBeVisible()
+      if (choice !== "unchanged") await expect.soft(effective).toHaveCount(0)
+
+      await expect(fixture.input).toHaveText(queued)
+      await page.getByRole("button", { name: "Queue", exact: true }).click()
+      const notice = page.getByText("Queued", { exact: true })
+      await expect(notice).toBeVisible()
+      await page
+        .getByRole("region", { name: /^Notifications/ })
+        .filter({ has: notice })
+        .getByRole("button", { name: "Dismiss", exact: true })
+        .click()
+      await expect(notice).toHaveCount(0)
+      await expect(fixture.input).toHaveText("")
+      expect(fixture.state.submits).toHaveLength(1)
+      const payload = fixture.state.submits[0].payload
+      expect(payload).toMatchObject({
+        kind: "prompt",
+        model: { providerID: "opencode", modelID: choice === "model" ? "chosen" : model.modelID },
+        parts: [{ type: "text", text: queued }],
+      })
+      expect(payload.variant).toBe(choice === "variant" ? "low" : "default")
+      expect(payload.selection?.inheritActive).not.toBe(true)
+      await expect(page.locator('[data-component="user-message"]').filter({ hasText: queued })).toHaveCount(0)
+
+      let admission = Promise.withResolvers<void>()
+      const endpoint = `/session/${sessionID}/prompt_async`
+      await page.route(`**${endpoint}*`, async (route) => {
+        if (route.request().method() === "POST") await admission.promise
+        return route.fulfill({
+          status: 204,
+          headers: {
+            "access-control-allow-origin": "*",
+            "access-control-allow-headers": "*",
+            "access-control-allow-methods": "POST, OPTIONS",
+          },
+        })
+      })
+      for (const [index, text] of ["Steer this provider step", "Ordinary steer after HTTP acknowledgement"].entries()) {
+        // No SSE is delivered between steers. The first HTTP acknowledgement is the only new evidence.
+        admission = Promise.withResolvers<void>()
+        await fixture.input.fill(text)
+        await expect(steer).toHaveAccessibleName("Steer")
+        const request = page.waitForRequest(
+          (req) => req.method() === "POST" && new URL(req.url()).pathname === endpoint,
+        )
+        await steer.click()
+        try {
+          const body = (await request).postDataJSON()
+          expect(body.parts).toMatchObject([{ type: "text", text }])
+          expect(body.selection).toEqual(
+            choice === "unchanged" || index === 1
+              ? { inheritActive: true }
+              : {
+                  inheritActive: false,
+                  model: { providerID: "opencode", modelID: choice === "model" ? "chosen" : model.modelID },
+                  variant: choice === "variant" ? "low" : "default",
+                },
+          )
+          const row = page.locator(`[data-message-id="${body.messageID}"][data-timeline-row="UserMessage"]`)
+          await expect(row.locator('[data-slot="user-message-text"]')).toHaveText(text)
+          await expect(row.locator('[data-slot="user-message-meta"]')).toContainText(
+            choice === "unchanged" ? "Running Model" : choice === "model" ? "Chosen Model" : "Claude Opus 4.6",
+          )
+        } finally {
+          admission.resolve()
+        }
+        await expect(fixture.input).toHaveText("")
+      }
+    })
+  }
+
   test(`native queue contextual composer and acknowledgement safety (${design ? "v2" : "legacy"})`, async ({
     page,
   }) => {
@@ -227,10 +384,6 @@ for (const design of [false, true]) {
     await fixture.input.press("Enter")
     await expect(fixture.input).toHaveText("")
     await expect(page.getByText(/2 queued items\. Open Queued from the session menu to manage them\./)).toBeVisible()
-    await fixture.input.fill("/queues")
-    await fixture.input.press("Enter")
-    await expect(page.getByRole("dialog")).toBeVisible()
-    await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click()
     const steerAdmission = Promise.withResolvers<void>()
     await page.route(/\/session\/[^/]+\/prompt_async(?:\?|$)/, async (route) => {
       if (route.request().method() === "POST") await steerAdmission.promise
@@ -253,6 +406,10 @@ for (const design of [false, true]) {
     steerAdmission.resolve()
     await expect(fixture.input).toHaveText("")
     expect(fixture.state.submits).toHaveLength(3)
+    await fixture.input.fill("/queues")
+    await fixture.input.press("Enter")
+    await expect(page.getByRole("dialog")).toBeVisible()
+    await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click()
   })
 
   test(`queue list renders bounded numbered previews (${design ? "v2" : "legacy"})`, async ({ page }) => {
@@ -453,26 +610,66 @@ for (const design of [false, true]) {
     await expect(bubble).toHaveCount(1)
   })
 
-  test(`steer conversion leaves bubble removal to native events (${design ? "v2" : "legacy"})`, async ({ page }) => {
-    const fixture = await setup(page, design, snapshot([entry("steering", "steer", "pending", userID)]))
-    const message = page.locator(`[data-message-id="${userID}"][data-timeline-row="UserMessage"]`)
-    await expect(message.locator("[data-pending-steer]")).toHaveCount(1)
-    await page.getByRole("button", { name: "More options", exact: true }).click()
-    await page.getByRole("menuitem", { name: "Queued...", exact: true }).click()
-    const dialog = page.getByRole("dialog")
-    await dialog
-      .locator('[data-queue-id="steering"]')
-      .getByRole("button", { name: "Convert to queued", exact: true })
-      .click()
-    await expect(dialog.getByRole("region", { name: "Steering", exact: true }).getByRole("listitem")).toHaveCount(0)
-    await expect(dialog.getByRole("region", { name: "Queued", exact: true }).getByRole("listitem")).toHaveCount(1)
-    await dialog.getByRole("button", { name: "Close", exact: true }).click()
-    await expect(message).toHaveCount(1)
-    await expect(message.locator("[data-pending-steer]")).toHaveCount(0)
-    await fixture.transport.send({
-      directory,
-      payload: { id: "evt_native_removed", type: "message.removed", properties: { sessionID, messageID: userID } },
+  for (const toSteer of [true, false]) {
+    test(`plain steer after conversion to ${toSteer ? "steer" : "queue"} before SSE (${design ? "v2" : "legacy"})`, async ({
+      page,
+    }) => {
+      const assistant = assistantMessage([], { completed: false })
+      assistant.info.modelID = "running"
+      const converted = userMessage([textPart("prt_materialized", "Materialized steer")], {
+        id: "msg_queue_followup",
+        created: assistant.info.time.created + 1,
+      })
+      // The materialized model/variant can differ from the enqueue-time payload.
+      converted.info.model = { ...model, modelID: "chosen", variant: "low" }
+      delete converted.info.summary
+      const initial = entry("followup", toSteer ? "queue" : "steer", "pending", toSteer ? undefined : converted.info.id)
+      const fixture = await setup(page, design, snapshot([initial]), userMessage(), assistant, converted)
+      const preview = page.getByText(/^This message:/)
+      const expected = toSteer ? "Chosen Model" : "Running Model"
+      await fixture.input.fill("Plain steer")
+      await expect(preview).toContainText(toSteer ? "Running Model" : "Chosen Model")
+      await page.getByRole("button", { name: "More options", exact: true }).click()
+      await page.getByRole("menuitem", { name: toSteer ? "Queued (1)..." : "Queued...", exact: true }).click()
+      const dialog = page.getByRole("dialog")
+      const item = dialog.locator('[data-queue-id="followup"]')
+      const button = item.getByRole("button", { name: toSteer ? "Convert to steering" : "Convert to queued" })
+      const gate = Promise.withResolvers<void>()
+      fixture.state.patchGate = gate.promise
+      await button.click()
+      try {
+        await expect(button).toBeDisabled()
+        await expect(preview).toContainText(toSteer ? "Running Model" : "Chosen Model")
+      } finally {
+        gate.resolve()
+      }
+      await expect(
+        item.getByRole("button", { name: toSteer ? "Convert to queued" : "Convert to steering" }),
+      ).toBeEnabled()
+      await dialog.getByRole("button", { name: "Close", exact: true }).click()
+      await expect(preview).toHaveText(
+        `This message: ${expected}${design ? "" : " (opencode)"} / ${toSteer ? "low" : "max"}`,
+      )
+      await expect(page.locator('[data-action="prompt-model"]')).toContainText("Claude Opus 4.6")
+      await fixture.input.fill("Immediate plain steer")
+      const endpoint = `/session/${sessionID}/prompt_async`
+      await page.route(`**${endpoint}*`, (route) =>
+        route.fulfill({
+          status: 204,
+          headers: {
+            "access-control-allow-origin": "*",
+            "access-control-allow-methods": "POST, OPTIONS",
+            "access-control-allow-headers": "*",
+          },
+        }),
+      )
+      const request = page.waitForRequest((req) => req.method() === "POST" && new URL(req.url()).pathname === endpoint)
+      await page.getByRole("button", { name: "Steer", exact: true }).click()
+      const body = (await request).postDataJSON()
+      expect(body.parts).toMatchObject([{ type: "text", text: "Immediate plain steer" }])
+      expect(body.selection).toEqual({ inheritActive: true })
+      const row = page.locator(`[data-message-id="${body.messageID}"][data-timeline-row="UserMessage"]`)
+      await expect(row.locator('[data-slot="user-message-meta"]')).toContainText(expected)
     })
-    await expect(message).toHaveCount(0)
-  })
+  }
 }

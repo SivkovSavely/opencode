@@ -1,4 +1,4 @@
-import type { Message, Session, SessionQueueV1Payload } from "@opencode-ai/sdk/v2/client"
+import type { Message, Part, Session, SessionQueueV1Payload } from "@opencode-ai/sdk/v2/client"
 import { showToast } from "@/utils/toast"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { Binary } from "@opencode-ai/core/util/binary"
@@ -10,6 +10,7 @@ import { useServerSync, type ServerSync } from "@/context/server-sync"
 import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
 import { useLocal, type ModelSelection } from "@/context/local"
+import { pendingModelSelectionEdit } from "@/context/model-selection-edit"
 import { usePermission } from "@/context/permission"
 import { type ContextItem, type ImageAttachmentPart, type Prompt, type usePrompt } from "@/context/prompt"
 import { useSDK, type DirectorySDK } from "@/context/sdk"
@@ -34,6 +35,7 @@ import {
   activePromptSelection,
   parseQueueCommand,
   contemplatedPromptSelection,
+  trackPromptAdmission,
   type PromptSelection,
 } from "./controls"
 
@@ -73,12 +75,15 @@ type FollowupSendInput = {
   serverSync: ServerSync
   sync: DirectorySync
   draft: FollowupDraft
+  execution: { providerID: string; modelID: string; variant?: string }
   forceDefaultVariant?: boolean
   messageID?: string
   optimisticBusy?: boolean
   optimisticAfterSend?: boolean
   signal?: AbortSignal
   before?: () => Promise<boolean> | boolean
+  edit?: ReturnType<typeof pendingModelSelectionEdit>
+  readAdmitted?: (messageID: string) => Promise<{ info: Message; parts: Part[] } | undefined>
 }
 
 const draftText = (prompt: Prompt) => prompt.map((part) => ("content" in part ? part.content : "")).join("")
@@ -108,22 +113,8 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
     input.sync.data.command.filter((item) => item.source === "skill").map((item) => item.name),
   )
   const selection = { inheritActive: true, ...clean.selection, ...input.draft.selection }
-  const activeSelection = activePromptSelection(
-    input.sync.data.message?.[input.draft.sessionID] ?? [],
-    input.sync.data.session_working(input.draft.sessionID),
-    input.draft.sessionID,
-    input.sync.data.session_message?.[input.draft.sessionID] ?? [],
-    input.sync.data.part,
-  )
   const variant = input.forceDefaultVariant ? "default" : input.draft.variant
-  const execution = contemplatedPromptSelection({
-    text: clean.text,
-    selection,
-    base: { ...input.draft.model, variant },
-    active: activeSelection,
-    commands: input.sync.data.command,
-    agents: input.sync.data.agent,
-  })
+  const execution = input.execution
   const text = clean.text
   if (!text.trim() && !clean.prompt.some((part) => part.type !== "text") && !input.draft.context.length) return false
   const images = draftImages(input.draft.prompt)
@@ -160,7 +151,8 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
         return false
       }
 
-      const messageID = Identifier.ascending("message")
+      const messageID = input.messageID ?? Identifier.ascending("message")
+      input.edit?.submitted(messageID)
       await input.api.command({
         sessionID: input.draft.sessionID,
         id: messageID,
@@ -212,6 +204,8 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
       variant: execution.variant === "default" ? undefined : execution.variant,
     },
   }
+  const explicit = !!selection.model && selection.variant !== undefined
+  const acknowledge = explicit ? trackPromptAdmission(message) : undefined
 
   const add = () =>
     input.sync.session.optimistic.add({
@@ -242,6 +236,7 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
       return false
     }
 
+    input.edit?.submitted(messageID)
     await input.api.prompt({
       sessionID: input.draft.sessionID,
       id: messageID,
@@ -276,8 +271,8 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
       ),
     })
     // A resolved request was admitted even if Stop raced its response.
+    acknowledge?.()
     if (input.optimisticAfterSend) add()
-    return true
   } catch (err) {
     batch(() => {
       setIdle()
@@ -285,6 +280,17 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
     })
     throw err
   }
+  if (
+    !explicit &&
+    (selection.model || selection.variant !== undefined) &&
+    !input.sync.data.session_message?.[input.draft.sessionID]?.some((item) => item.id === messageID)
+  ) {
+    const admitted = await input.readAdmitted?.(messageID).catch(() => undefined)
+    if (admitted?.info.id === messageID && admitted.info.sessionID === input.draft.sessionID) {
+      input.sync.session.confirmLegacyUser(admitted)
+    }
+  }
+  return true
 }
 
 type PromptSubmitInput = {
@@ -586,7 +592,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const modelSelection = input.model ?? local.model
     const currentModel = modelSelection.current()
     const currentAgent = local.agent.current()
-    const variant = modelSelection.variant.current()
+    const savedDefault = modelSelection.variant.selected() === null
+    const variant = savedDefault ? "default" : modelSelection.variant.current()
     if (!currentModel || !currentAgent) {
       showToast({
         title: language.t("prompt.toast.modelAgentRequired.title"),
@@ -596,7 +603,16 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     }
     const model = { modelID: currentModel.id, providerID: currentModel.provider.id }
     const agent = currentAgent.name
-    const selection = mode === "normal" ? clean.selection : {}
+    const enqueue = delivery === "queue" || queueCommand?.type === "enqueue"
+    const pendingEdit = mode === "normal" ? pendingModelSelectionEdit(sourceSDK, params.id) : undefined
+    const reconciling = !enqueue && pendingEdit && local.session.reconcilingEdit()
+    if (reconciling) {
+      await reconciling
+      if (destinationKey() !== initialKey || sdk() !== sourceSDK || active.abort?.signal.aborted) return
+    }
+    const edit = pendingEdit?.acknowledged() ? undefined : pendingEdit
+    const queueDefault = enqueue && (!!edit || savedDefault)
+    const selection = mode === "normal" ? { ...clean.selection, ...(edit && !enqueue && { inheritActive: false }) } : {}
     const available = local.model.list()
     const activeSelection = params.id
       ? activePromptSelection(
@@ -607,7 +623,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           sync().data.part,
         )
       : undefined
-    const enqueue = delivery === "queue" || queueCommand?.type === "enqueue"
     const queueSignature = JSON.stringify([
       currentPrompt,
       context,
@@ -832,7 +847,10 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       agent,
       model,
       variant: forceDefaultVariant ? "default" : variant,
-      selection,
+      selection:
+        edit && !enqueue
+          ? { inheritActive: false, model: resolved.model, variant: resolved.variant ?? "default" }
+          : selection,
     }
 
     const clearInput = (preserveChanges = false) => {
@@ -911,7 +929,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
                   {
                     ...draft,
                     model: resolved.model!,
-                    variant: resolved.variant ?? (forceDefaultVariant ? "default" : undefined),
+                    variant: resolved.variant ?? (queueDefault || forceDefaultVariant ? "default" : undefined),
                   },
                   {
                     mode,
@@ -984,12 +1002,14 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         try {
           const files = await commandFiles(draft)
           if (active.abort?.signal.aborted) return
+          edit?.submitted(messageID)
           await sessionApi.command({
             sessionID: session.id,
             id: messageID,
             command: customCommand.name,
             arguments: command!.arguments,
-            selection: { inheritActive: true, ...selection },
+            // Only a structured @model overrides the command's own (possibly child) model.
+            selection: { inheritActive: true, ...selection, ...(edit && { variant: resolved.variant ?? "default" }) },
             agent,
             model: {
               id: model.modelID,
@@ -998,6 +1018,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
             },
             files,
           })
+          edit?.()
           await interruptStoppedSubmission()
           if (isNewSession) await promoteSession()
           if (!isNewSession) clearInput(true)
@@ -1086,14 +1107,25 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         sync: sync(),
         serverSync: serverSync(),
         draft,
+        execution: { ...resolved.model!, variant: resolved.variant },
         forceDefaultVariant,
         messageID,
         optimisticBusy: !steering && (sessionDirectory === projectDirectory || isNewSession),
         optimisticAfterSend: isNewSession,
         signal: active.abort?.signal,
         before: isNewSession ? undefined : waitForWorktree,
+        edit,
+        readAdmitted: async (id) => {
+          if ((await sourceSDK.protocol) !== "v1") return
+          const client =
+            sessionDirectory === sourceSDK.directory
+              ? sourceSDK.client
+              : sourceSDK.createClient({ directory: sessionDirectory, throwOnError: true })
+          return (await client.session.message({ sessionID: session.id, messageID: id })).data
+        },
       })
       if (!sent) return
+      edit?.()
       await interruptStoppedSubmission()
       if (isNewSession) await promoteSession()
       if (!isNewSession && clearInput(true)) {

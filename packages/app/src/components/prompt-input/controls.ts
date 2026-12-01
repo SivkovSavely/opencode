@@ -1,6 +1,8 @@
 import type { Prompt } from "@/context/prompt"
 import type { Message, Part } from "@opencode-ai/sdk/v2/client"
 import { QueueCommand } from "@opencode-ai/schema/queue-command"
+import { createSignal, type Accessor } from "solid-js"
+import { unwrap } from "solid-js/store"
 
 export type PromptSelection = {
   inheritActive?: boolean
@@ -79,7 +81,15 @@ export function materializePrompt(input: Prompt, skills: string[] = []) {
   return { prompt, selection, text: prompt.map((part) => ("content" in part ? part.content : "")).join("") }
 }
 
-// A running gate alone is insufficient: only a real parent turn, including tool continuations, supplies selection.
+// prompt_async can acknowledge an explicit switch before the matching timeline event arrives.
+const receipts = new WeakMap<Message, Accessor<boolean>>()
+export function trackPromptAdmission(message: Message) {
+  const [admitted, setAdmitted] = createSignal(false)
+  receipts.set(message, admitted)
+  return () => setAdmitted(true)
+}
+
+// Only an admitted user or a live assistant turn supplies a running selection.
 export function activePromptSelection(
   messages: Message[],
   running = false,
@@ -91,7 +101,23 @@ export function activePromptSelection(
   const assistant = messages.findLast(
     (message) => message.role === "assistant" && !message.summary && (!sessionID || message.sessionID === sessionID),
   )
-  if (!assistant || assistant.role !== "assistant") return
+  const isAdmitted = (message: Message) =>
+    message.role === "user" &&
+    !message.summary &&
+    (!sessionID || message.sessionID === sessionID) &&
+    (receipts.get(unwrap(message))?.() || admitted.some((item) => item.id === message.id && item.type === "user"))
+  if (!assistant || assistant.role !== "assistant") {
+    // The first user can be durable before its assistant exists. Do not use an
+    // older user whose assistant is indexed but not loaded in this view.
+    const after = admitted.findLastIndex((message) => message.type === "assistant")
+    const first = messages.findLast(
+      (message) =>
+        isAdmitted(message) &&
+        (receipts.get(unwrap(message))?.() || admitted.findIndex((item) => item.id === message.id) > after),
+    )
+    if (first?.role === "user") return { ...first.model }
+    return
+  }
   const continuation =
     assistant.finish === "tool-calls" ||
     assistant.finish === "unknown" ||
@@ -113,12 +139,7 @@ export function activePromptSelection(
   if (!parent || parent.role !== "user") return
   const parentIndex = messages.indexOf(parent)
   const steer = messages.findLast(
-    (message, index) =>
-      index > parentIndex &&
-      message.role === "user" &&
-      !message.summary &&
-      message.sessionID === assistant.sessionID &&
-      admitted.some((item) => item.id === message.id && item.type === "user"),
+    (message, index) => index > parentIndex && message.sessionID === assistant.sessionID && isAdmitted(message),
   )
   if (steer?.role === "user") return { ...steer.model }
   if (assistant.error || ((assistant.finish || assistant.time.completed) && !continuation)) return
@@ -156,7 +177,8 @@ export function contemplatedPromptSelection(input: {
     : configured?.model
       ? { providerID: configured.model.providerID, modelID: configured.model.id }
       : agent?.model
-  const fallback = !input.queue && queue?.type !== "enqueue" && input.active ? input.active : input.base
+  const inherit = input.selection.inheritActive !== false && !input.queue && queue?.type !== "enqueue"
+  const fallback = (inherit && input.active) || input.base
   return {
     ...(input.selection.model ?? defaults ?? fallback),
     variant: input.selection.variant ?? (!subtask ? configured?.model?.variant : undefined) ?? fallback.variant,

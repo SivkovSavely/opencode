@@ -55,7 +55,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
-import { eq, sql } from "drizzle-orm"
+import { and, eq, sql } from "drizzle-orm"
 import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
@@ -2641,7 +2641,25 @@ const layer = Layer.effect(
         yield* state
           .admit(sessionID, () => mutation.pipe(Effect.as(parent)))
           .pipe(Effect.ensuring(prepared?.release ?? Effect.void))
-      else yield* mutation.pipe(Effect.ensuring(prepared?.release ?? Effect.void))
+      else if (
+        input.mutation.action === "delete" ||
+        (input.mutation.action === "convert" && input.mutation.delivery === "queue")
+      ) {
+        const row = yield* db
+          .select({ messageID: SessionQueueTable.message_id })
+          .from(SessionQueueTable)
+          .where(
+            and(
+              eq(SessionQueueTable.session_id, sessionID),
+              eq(SessionQueueTable.id, input.mutation.id),
+              eq(SessionQueueTable.delivery, "steer"),
+            ),
+          )
+          .get()
+          .pipe(Effect.orDie)
+        if (row?.messageID) yield* state.withdraw(sessionID, row.messageID, mutation)
+        else yield* mutation
+      } else yield* mutation.pipe(Effect.ensuring(prepared?.release ?? Effect.void))
       yield* notifyQueue(sessionID)
       if (
         (input.mutation.action === "convert" && input.mutation.delivery === "steer") ||
