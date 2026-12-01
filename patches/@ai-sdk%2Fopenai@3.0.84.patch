@@ -1,0 +1,65 @@
+diff --git a/dist/index.js b/dist/index.js
+index d3ff1b846ec75b49094de64396e1d947ca280150..1963cff9fdec261a08d037471d34ec1cbd82253a 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -55,7 +55,7 @@ var openaiFailedResponseHandler = (0, import_provider_utils.createJsonErrorRespo
+ // src/openai-language-model-capabilities.ts
+ function getOpenAILanguageModelCapabilities(modelId) {
+   const supportsFlexProcessing = modelId.startsWith("o3") || modelId.startsWith("o4-mini") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-chat");
+-  const supportsPriorityProcessing = modelId.startsWith("gpt-4") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-nano") && !modelId.startsWith("gpt-5-chat") && !modelId.startsWith("gpt-5.4-nano") || modelId.startsWith("o3") || modelId.startsWith("o4-mini");
++  const supportsPriorityProcessing = modelId.startsWith("gpt-4") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-nano") && !modelId.startsWith("gpt-5-chat") && !modelId.startsWith("gpt-5.4-nano") || modelId.startsWith("o3") || modelId.startsWith("o4-mini") || /^gpt-6(?:\.\d+)?(?:-|$)/.test(modelId);
+   const isReasoningModel = modelId.startsWith("o1") || modelId.startsWith("o3") || modelId.startsWith("o4-mini") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-chat");
+   const supportsNonReasoningParameters = modelId.startsWith("gpt-5.1") || modelId.startsWith("gpt-5.2") || modelId.startsWith("gpt-5.3") || modelId.startsWith("gpt-5.4") || modelId.startsWith("gpt-5.5") || modelId.startsWith("gpt-5.6");
+   const systemMessageMode = isReasoningModel ? "developer" : "system";
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 26440439553af2fd793f78cee475e81e6cb84a0e..18e0544a9cb8c7dfd62428e2143e18168a7f2ee0 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -41,7 +41,7 @@ var openaiFailedResponseHandler = createJsonErrorResponseHandler({
+ // src/openai-language-model-capabilities.ts
+ function getOpenAILanguageModelCapabilities(modelId) {
+   const supportsFlexProcessing = modelId.startsWith("o3") || modelId.startsWith("o4-mini") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-chat");
+-  const supportsPriorityProcessing = modelId.startsWith("gpt-4") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-nano") && !modelId.startsWith("gpt-5-chat") && !modelId.startsWith("gpt-5.4-nano") || modelId.startsWith("o3") || modelId.startsWith("o4-mini");
++  const supportsPriorityProcessing = modelId.startsWith("gpt-4") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-nano") && !modelId.startsWith("gpt-5-chat") && !modelId.startsWith("gpt-5.4-nano") || modelId.startsWith("o3") || modelId.startsWith("o4-mini") || /^gpt-6(?:\.\d+)?(?:-|$)/.test(modelId);
+   const isReasoningModel = modelId.startsWith("o1") || modelId.startsWith("o3") || modelId.startsWith("o4-mini") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-chat");
+   const supportsNonReasoningParameters = modelId.startsWith("gpt-5.1") || modelId.startsWith("gpt-5.2") || modelId.startsWith("gpt-5.3") || modelId.startsWith("gpt-5.4") || modelId.startsWith("gpt-5.5") || modelId.startsWith("gpt-5.6");
+   const systemMessageMode = isReasoningModel ? "developer" : "system";
+diff --git a/dist/internal/index.js b/dist/internal/index.js
+index aedcfc72b8940ac92af5feff79a653e618518024..79a953387b82f0d55842fffcb1f43dd0e137e8e9 100644
+--- a/dist/internal/index.js
++++ b/dist/internal/index.js
+@@ -89,7 +89,7 @@ var openaiFailedResponseHandler = (0, import_provider_utils.createJsonErrorRespo
+ // src/openai-language-model-capabilities.ts
+ function getOpenAILanguageModelCapabilities(modelId) {
+   const supportsFlexProcessing = modelId.startsWith("o3") || modelId.startsWith("o4-mini") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-chat");
+-  const supportsPriorityProcessing = modelId.startsWith("gpt-4") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-nano") && !modelId.startsWith("gpt-5-chat") && !modelId.startsWith("gpt-5.4-nano") || modelId.startsWith("o3") || modelId.startsWith("o4-mini");
++  const supportsPriorityProcessing = modelId.startsWith("gpt-4") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-nano") && !modelId.startsWith("gpt-5-chat") && !modelId.startsWith("gpt-5.4-nano") || modelId.startsWith("o3") || modelId.startsWith("o4-mini") || /^gpt-6(?:\.\d+)?(?:-|$)/.test(modelId);
+   const isReasoningModel = modelId.startsWith("o1") || modelId.startsWith("o3") || modelId.startsWith("o4-mini") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-chat");
+   const supportsNonReasoningParameters = modelId.startsWith("gpt-5.1") || modelId.startsWith("gpt-5.2") || modelId.startsWith("gpt-5.3") || modelId.startsWith("gpt-5.4") || modelId.startsWith("gpt-5.5") || modelId.startsWith("gpt-5.6");
+   const systemMessageMode = isReasoningModel ? "developer" : "system";
+diff --git a/dist/internal/index.mjs b/dist/internal/index.mjs
+index 40d83eb3937b98c01476685ee43fa0ac38cd7434..2026534d2b6348bcd4bad70e8e384dfcf63fb2dd 100644
+--- a/dist/internal/index.mjs
++++ b/dist/internal/index.mjs
+@@ -33,7 +33,7 @@ var openaiFailedResponseHandler = createJsonErrorResponseHandler({
+ // src/openai-language-model-capabilities.ts
+ function getOpenAILanguageModelCapabilities(modelId) {
+   const supportsFlexProcessing = modelId.startsWith("o3") || modelId.startsWith("o4-mini") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-chat");
+-  const supportsPriorityProcessing = modelId.startsWith("gpt-4") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-nano") && !modelId.startsWith("gpt-5-chat") && !modelId.startsWith("gpt-5.4-nano") || modelId.startsWith("o3") || modelId.startsWith("o4-mini");
++  const supportsPriorityProcessing = modelId.startsWith("gpt-4") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-nano") && !modelId.startsWith("gpt-5-chat") && !modelId.startsWith("gpt-5.4-nano") || modelId.startsWith("o3") || modelId.startsWith("o4-mini") || /^gpt-6(?:\.\d+)?(?:-|$)/.test(modelId);
+   const isReasoningModel = modelId.startsWith("o1") || modelId.startsWith("o3") || modelId.startsWith("o4-mini") || modelId.startsWith("gpt-5") && !modelId.startsWith("gpt-5-chat");
+   const supportsNonReasoningParameters = modelId.startsWith("gpt-5.1") || modelId.startsWith("gpt-5.2") || modelId.startsWith("gpt-5.3") || modelId.startsWith("gpt-5.4") || modelId.startsWith("gpt-5.5") || modelId.startsWith("gpt-5.6");
+   const systemMessageMode = isReasoningModel ? "developer" : "system";
+diff --git a/src/openai-language-model-capabilities.ts b/src/openai-language-model-capabilities.ts
+index cf0eed11ea38d58d478bd52dd52ee55e00ac3b5a..452ac7999ed6f7779b581a60e52d3769d9d3a966 100644
+--- a/src/openai-language-model-capabilities.ts
++++ b/src/openai-language-model-capabilities.ts
+@@ -25,7 +25,8 @@ export function getOpenAILanguageModelCapabilities(
+       !modelId.startsWith('gpt-5-chat') &&
+       !modelId.startsWith('gpt-5.4-nano')) ||
+     modelId.startsWith('o3') ||
+-    modelId.startsWith('o4-mini');
++    modelId.startsWith('o4-mini') ||
++    /^gpt-6(?:\.\d+)?(?:-|$)/.test(modelId);
+   // Use allowlist approach: only known reasoning models should use 'developer' role
+   // This prevents issues with fine-tuned models, third-party models, and custom models

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { createOpenAI } from "@ai-sdk/openai"
+import { streamText } from "ai"
 import { createServer, type IncomingMessage } from "node:http"
 import { type AddressInfo } from "node:net"
 import { WebSocketServer } from "ws"
@@ -20,6 +22,42 @@ function createTestJwt(payload: object): string {
   const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url")
   return `${header}.${body}.sig`
+}
+
+async function serializeCodexRequest(serviceTier?: "priority") {
+  let body: string | undefined
+  const openai = createOpenAI({
+    apiKey: "synthetic-sdk-key",
+    fetch: (async (_input, init) => {
+      body = String(init?.body)
+      return new Response(
+        [
+          { type: "response.output_text.delta", delta: "ok" },
+          { type: "response.completed", response: { id: "resp_test", model: "gpt-6.2-astra", status: "completed" } },
+        ]
+          .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+          .join("") + "data: [DONE]\n\n",
+        {
+          headers: { "content-type": "text/event-stream" },
+        },
+      )
+    }) as typeof fetch,
+  })
+  const result = streamText({
+    model: openai.responses("gpt-6.2-astra"),
+    prompt: "hello",
+    providerOptions: {
+      openai: {
+        forceReasoning: true,
+        reasoningEffort: "xhigh",
+        ...(serviceTier ? { serviceTier } : {}),
+      },
+    },
+    maxRetries: 0,
+  })
+  await result.text
+  if (!body) throw new Error("OpenAI Responses request was not serialized")
+  return JSON.parse(body) as Record<string, unknown>
 }
 
 describe("plugin.codex", () => {
@@ -99,6 +137,109 @@ describe("plugin.codex", () => {
       expect(server.headers()?.["x-plugin-proof"]).toBe("retained")
     } finally {
       await hooks.dispose?.()
+    }
+  })
+
+  test("Codex HTTP and WebSocket preserve SDK-serialized Fast tiers without leaking them to regular requests", async () => {
+    const sdkBodies = await Promise.all([
+      serializeCodexRequest("priority"),
+      serializeCodexRequest(),
+      serializeCodexRequest("priority"),
+    ])
+    using http = Bun.serve({
+      port: 0,
+      fetch: async (request) => {
+        httpBodies.push((await request.json()) as Record<string, unknown>)
+        return Response.json({})
+      },
+    })
+    const httpBodies: Record<string, unknown>[] = []
+    const httpHooks = await CodexAuthPlugin({} as never, {
+      codexApiEndpoint: new URL("/backend-api/codex/responses", http.url).toString(),
+    })
+    try {
+      const loaded = await httpHooks.auth!.loader!(
+        async () => ({
+          type: "oauth",
+          access: "synthetic-http-access",
+          refresh: "synthetic-http-refresh",
+          expires: Date.now() + 60_000,
+        }),
+        {} as never,
+      )
+      const transport = controlledTransport(loaded.fetch)
+      if (!transport) throw new Error("Built-in transport was not recognized")
+      const bun = await import("bun")
+      const send = transport.bind(
+        {
+          validateHttp() {},
+          validateFrame() {},
+          async prepared() {},
+        },
+        bun.fetch,
+      )
+      for (const body of sdkBodies) {
+        const response = await send(new URL("/v1/responses", http.url), {
+          method: "POST",
+          body: JSON.stringify(body),
+        })
+        expect(response.status).toBe(200)
+      }
+    } finally {
+      await httpHooks.dispose?.()
+    }
+    expect(httpBodies).toEqual(sdkBodies)
+    expect(httpBodies.map((body) => body.service_tier)).toEqual(["priority", undefined, "priority"])
+
+    await using websocket = await createCodexWebSocketServer()
+    const websocketHooks = await CodexAuthPlugin({} as never, {
+      codexApiEndpoint: websocket.url,
+      experimentalWebSockets: true,
+    })
+    try {
+      const loaded = await websocketHooks.auth!.loader!(
+        async () => ({
+          type: "oauth",
+          access: "synthetic-ws-access",
+          refresh: "synthetic-ws-refresh",
+          expires: Date.now() + 60_000,
+        }),
+        {} as never,
+      )
+      const transport = controlledTransport(loaded.fetch)
+      if (!transport) throw new Error("Built-in transport was not recognized")
+      const bun = await import("bun")
+      for (const body of sdkBodies) {
+        const validate = (value: unknown) => {
+          if (typeof value !== "string") throw new DispatchTransport.UnsupportedDispatch()
+          const parsed: unknown = JSON.parse(value)
+          if (
+            !isRecord(parsed) ||
+            parsed.model !== "gpt-6.2-astra" ||
+            !isRecord(parsed.reasoning) ||
+            parsed.reasoning.effort !== "xhigh"
+          )
+            throw new DispatchTransport.UnsupportedDispatch()
+        }
+        const response = await transport.bind(
+          { validateHttp: validate, validateFrame: validate, async prepared() {} },
+          bun.fetch,
+        )(new URL("/v1/responses", websocket.url), {
+          method: "POST",
+          headers: { "session-id": "same-session" },
+          body: JSON.stringify(body),
+        })
+        expect(await response.text()).toContain("data: [DONE]")
+      }
+      expect(websocket.frames.map((frame) => frame.service_tier)).toEqual(["priority", undefined, "priority"])
+      expect(websocket.frames.map((frame) => frame.model)).toEqual(["gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-astra"])
+      expect(websocket.frames.map((frame) => frame.reasoning)).toEqual([
+        { effort: "xhigh" },
+        { effort: "xhigh" },
+        { effort: "xhigh" },
+      ])
+    } finally {
+      await websocketHooks.dispose?.()
     }
   })
 
