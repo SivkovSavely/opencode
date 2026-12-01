@@ -15,6 +15,8 @@ export interface FilteredListProps<T> {
   skipFilter?: (item: T) => boolean
   onSelect?: (value: T | undefined, index: number) => void
   noInitialSelection?: boolean
+  preserveActive?: boolean
+  limit?: number
 }
 
 export function useFilteredList<T>(props: FilteredListProps<T>) {
@@ -56,10 +58,11 @@ export function useFilteredList<T>(props: FilteredListProps<T>) {
   )
 
   const flat = createMemo(() => {
-    return pipe(
+    const items = pipe(
       grouped.latest || [],
       flatMap((x) => x.items),
     )
+    return props.limit === undefined ? items : items.slice(0, props.limit)
   })
 
   function initialActive() {
@@ -111,6 +114,7 @@ export function useFilteredList<T>(props: FilteredListProps<T>) {
 
   createEffect(
     on(grouped, () => {
+      if (props.preserveActive && flat().some((item) => props.key(item) === list.active())) return
       reset()
     }),
   )

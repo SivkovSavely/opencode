@@ -4,7 +4,14 @@ import { useFilteredList } from "@opencode-ai/ui/hooks"
 import { promptInputV2Suggestions } from "./suggestions"
 import { createPromptInputV2Attachments, type PromptInputV2AttachmentConfig } from "./attachments"
 import { createPromptInputV2Store, type PromptInputV2StoreInput } from "./store"
-import { isPromptInputV2Control } from "./logical"
+import { isPromptInputV2Control, promptInputV2Trigger } from "./logical"
+import {
+  editorCursor,
+  insertEditorText,
+  parsePromptInputV2Editor,
+  revealEditorCaret,
+  setEditorCursor,
+} from "./editor-dom"
 import type {
   PromptInputV2Attachment,
   PromptInputV2Comment,
@@ -143,7 +150,24 @@ export function createPromptInputV2Controller(input: {
     filterKeys: ["trigger", "title"],
   })
   const list = () => (state.popover.type === "context" ? contextList : commandList)
-  const suggestions = () => list().flat()
+  // The generic list keeps its previous rows during a refresh. They do not belong to this completion.
+  const suggestions = () => (list().grouped.loading ? [] : list().flat())
+  // Undo can restore the draft without an input event; caret moves can precede keyup.
+  const canComplete = () => {
+    const popover = state.popover
+    if (popover.type === "closed" || !suggestions().length) return false
+    if (popover.type === "command-menu") return true
+    const trigger = promptInputV2Trigger(draft.state.prompt, draft.state.cursor)
+    if (!trigger || (trigger.trigger === "/") !== (popover.type === "command-inline")) return false
+    if (popover.query !== (trigger.trigger === "$" ? `$${trigger.query}` : trigger.query)) return false
+    if (!editor) return true
+    const selection = window.getSelection()
+    if (!selection?.isCollapsed || !editor.contains(selection.anchorNode)) return false
+    const { parts, cursor } = parsePromptInputV2Editor(editor)
+    if (cursor !== draft.state.cursor) return false
+    const live = promptInputV2Trigger(parts, cursor)
+    return live?.trigger === trigger.trigger && live.query === trigger.query && live.start === trigger.start
+  }
 
   const execute = (command: PromptInputV2InteractionCommand) => {
     if (command.type === "draft.replace") {
@@ -171,6 +195,8 @@ export function createPromptInputV2Controller(input: {
   }
 
   function dispatch(event: PromptInputV2InteractionEvent) {
+    if (event.type === "popover.select" && (!canComplete() || !suggestions().some((item) => item.id === event.item.id)))
+      return false
     const mode = state.mode
     const result = transitionPromptInputV2(state, event, draft.state)
     const action = event.type === "popover.select" ? input.onSuggestionSelect?.(event.item) : undefined
@@ -200,6 +226,7 @@ export function createPromptInputV2Controller(input: {
     if (event.isComposing) return false
     input.view.onKeyDown?.(event)
     if (event.defaultPrevented) return true
+    if (event.key === "Enter" && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return false
     if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "z") {
       event.preventDefault()
       if (draft.undo(event.shiftKey)) restoreFocus()
@@ -295,7 +322,7 @@ export function createPromptInputV2Controller(input: {
   }
 
   createEffect(() => {
-    if (state.popover.type === "closed") return
+    if (state.popover.type === "closed" || list().grouped.loading) return
     const ids = suggestions().map((item) => item.id)
     if (state.popover.activeID ? ids.includes(state.popover.activeID) : ids.length === 0) return
     dispatch({ type: "popover.results", ids })
@@ -304,8 +331,10 @@ export function createPromptInputV2Controller(input: {
   const restoreFocus = (cursor = draft.state.cursor ?? promptLength(draft.state.prompt)) => {
     // Flush the reactive DOM update first, but never replay an old caret after the next keystroke.
     queueMicrotask(() => {
-      editor?.focus()
+      if (!editor) return
+      editor.focus({ preventScroll: true })
       setEditorCursor(editor, cursor)
+      revealEditorCaret(editor)
     })
   }
 
@@ -352,6 +381,7 @@ export function createPromptInputV2Controller(input: {
     state,
     view: input.view,
     suggestions,
+    canComplete,
     dispatch,
     onKeyDown,
     value() {
@@ -359,6 +389,9 @@ export function createPromptInputV2Controller(input: {
     },
     parts() {
       return draft.state.prompt
+    },
+    cursor() {
+      return draft.state.cursor
     },
     addPart,
     contextItem(id: string) {
@@ -452,18 +485,8 @@ export function createPromptInputV2Controller(input: {
       const text = clipboard?.getData("text/plain")
       if (!text) return
       event.preventDefault()
-      if (typeof document.execCommand === "function" && document.execCommand("insertText", false, text)) return
       const target = event.currentTarget
-      const selection = window.getSelection()
-      if (!(target instanceof HTMLElement) || !selection?.rangeCount || !target.contains(selection.anchorNode)) return
-      const range = selection.getRangeAt(0)
-      range.deleteContents()
-      const node = document.createTextNode(text)
-      range.insertNode(node)
-      range.setStartAfter(node)
-      range.collapse(true)
-      selection.removeAllRanges()
-      selection.addRange(range)
+      if (!(target instanceof HTMLElement) || !insertEditorText(target, text)) return
       target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: text }))
     },
     onDragEnter(event: DragEvent) {
@@ -516,50 +539,4 @@ function clonePrompt(prompt: PromptInputV2PersistedState["prompt"]): PromptInput
 
 function promptLength(prompt: PromptInputV2PersistedState["prompt"]) {
   return prompt.reduce((length, part) => length + ("content" in part ? part.content.length : 0), 0)
-}
-
-function editorCursor(editor: HTMLElement) {
-  const selection = window.getSelection()
-  if (!selection?.rangeCount || !editor.contains(selection.anchorNode)) return editor.textContent?.length ?? 0
-  const range = selection.getRangeAt(0).cloneRange()
-  range.selectNodeContents(editor)
-  range.setEnd(selection.anchorNode!, selection.anchorOffset)
-  return range.toString().length
-}
-
-function setEditorCursor(editor: HTMLElement | undefined, cursor: number) {
-  if (!editor) return
-  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
-    acceptNode(node) {
-      if (node.parentElement?.closest('[contenteditable="false"]')) return NodeFilter.FILTER_REJECT
-      return node.nodeType === Node.TEXT_NODE || (node instanceof HTMLElement && node.contentEditable === "false")
-        ? NodeFilter.FILTER_ACCEPT
-        : NodeFilter.FILTER_SKIP
-    },
-  })
-  let remaining = cursor
-  let node = walker.nextNode()
-  while (node) {
-    const length = node.textContent?.length ?? 0
-    if (remaining <= length) {
-      const range = document.createRange()
-      if (node instanceof HTMLElement) {
-        if (remaining === 0) range.setStartBefore(node)
-        else range.setStartAfter(node)
-      } else range.setStart(node, remaining)
-      range.collapse(true)
-      const selection = window.getSelection()
-      selection?.removeAllRanges()
-      selection?.addRange(range)
-      return
-    }
-    remaining -= length
-    node = walker.nextNode()
-  }
-  const range = document.createRange()
-  range.selectNodeContents(editor)
-  range.collapse(false)
-  const selection = window.getSelection()
-  selection?.removeAllRanges()
-  selection?.addRange(range)
 }

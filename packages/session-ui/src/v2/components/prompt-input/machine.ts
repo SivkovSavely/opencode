@@ -146,8 +146,11 @@ function openContext(
   state: PromptInputV2InteractionState,
   persisted: PromptInputV2PersistedState,
 ): PromptInputV2Transition {
+  const cursor = persisted.cursor ?? 0
+  const logical = promptInputV2Logical(persisted.prompt, cursor)
+  const value = /\S/.test(logical.value.charAt(logical.caret - 1)) ? " @" : "@"
   return changed({ ...state, popover: { type: "context", query: "" }, focus: "editor" }, [
-    { type: "draft.replace", start: persisted.cursor ?? 0, end: persisted.cursor ?? 0, value: "@" },
+    { type: "draft.replace", start: cursor, end: cursor, value },
     { type: "popover.filter", popover: "context", query: "" },
     { type: "focus.editor" },
   ])
@@ -239,7 +242,8 @@ function keyDown(
       : event.key === "ArrowUp" || (event.ctrl && event.key === "p")
         ? -1
         : 0
-  if (!direction || event.ids.length === 0) return unchanged(state)
+  if (!direction) return unchanged(state)
+  if (event.ids.length === 0) return unchanged(state, true)
   const current = state.popover.activeID ? event.ids.indexOf(state.popover.activeID) : -1
   const index =
     current < 0

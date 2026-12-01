@@ -1,4 +1,4 @@
-import { createEffect, createMemo, For, Show, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, For, Show, untrack, type Accessor, type JSX } from "solid-js"
 import { FileIcon } from "@opencode-ai/ui/file-icon"
 import { Icon } from "@opencode-ai/ui/icon"
 import { ProviderIcon } from "@opencode-ai/ui/provider-icon"
@@ -17,10 +17,16 @@ import type {
   PromptInputV2Comment,
   PromptInputV2Option,
   PromptInputV2PersistedState,
-  PromptInputV2Prompt,
   PromptInputV2Suggestion,
 } from "./types"
 import type { PromptInputV2Interaction, PromptInputV2SelectControl } from "./interaction"
+import {
+  editorCursor,
+  insertEditorText,
+  parsePromptInputV2Editor,
+  renderPromptInputV2Editor,
+  syncEditorTail,
+} from "./editor-dom"
 import "./attachments.css"
 
 export type {
@@ -55,15 +61,15 @@ export function PromptInputV2(props: PromptInputV2Props) {
   let composing = false
   const updateCursor = () => {
     if (composing || !editor || !window.getSelection()?.isCollapsed) return
-    props.controller.onCursor(promptInputV2Cursor(editor))
+    props.controller.onCursor(editorCursor(editor))
   }
   const updateInput = (target: HTMLDivElement) => {
-    const cursor = promptInputV2Cursor(target)
-    const prompt = parsePromptInputV2Editor(target)
+    if (composing || props.disabled || props.readOnly) return
+    syncEditorTail(target)
+    const { parts, cursor } = parsePromptInputV2Editor(target, true)
     const images = props.controller.parts().filter((part) => part.type === "image")
     localInput = true
-    if (!composing)
-      props.controller.onInput(prompt.map((part) => part.content).join(""), [...prompt, ...images], cursor)
+    props.controller.onInput(parts.map((part) => part.content).join(""), [...parts, ...images], cursor)
   }
   const mode = createMemo(() => state.mode)
   const buttons = createMemo(() => ({
@@ -79,7 +85,7 @@ export function PromptInputV2(props: PromptInputV2Props) {
       localInput = false
       return
     }
-    renderPromptInputV2Editor(editor, parts)
+    renderPromptInputV2Editor(editor, parts, untrack(props.controller.cursor))
   })
 
   return (
@@ -172,7 +178,13 @@ export function PromptInputV2(props: PromptInputV2Props) {
             class="relative z-10 block min-h-[60px] max-h-[180px] w-full overflow-y-auto whitespace-pre-wrap bg-transparent px-4 pt-4 pb-2 text-[13px] font-[440] leading-5 text-v2-text-text-base focus:outline-none empty:before:content-['\200B'] [&_[data-mention=file]]:text-syntax-property [&_[data-mention=agent]]:text-syntax-type [&_[data-mention=reference]]:text-syntax-keyword"
             classList={{ "font-mono!": state.mode === "shell", "opacity-50": props.disabled }}
             onBeforeInput={(event) => {
-              if (composing || !["historyUndo", "historyRedo"].includes(event.inputType)) return
+              if (props.disabled || props.readOnly || composing || event.isComposing || event.defaultPrevented) return
+              if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
+                event.preventDefault()
+                if (insertEditorText(event.currentTarget, "\n")) updateInput(event.currentTarget)
+                return
+              }
+              if (!["historyUndo", "historyRedo"].includes(event.inputType)) return
               event.preventDefault()
               props.controller.undo(event.inputType === "historyRedo")
             }}
@@ -182,35 +194,17 @@ export function PromptInputV2(props: PromptInputV2Props) {
             }}
             onCompositionEnd={(event) => {
               composing = false
-              const prompt = parsePromptInputV2Editor(event.currentTarget)
-              localInput = true
-              props.controller.onInput(
-                prompt.map((part) => part.content).join(""),
-                [...prompt, ...props.controller.attachments()],
-                promptInputV2Cursor(event.currentTarget),
-              )
+              updateInput(event.currentTarget)
             }}
             onKeyDown={(event) => {
               if (props.disabled || props.readOnly || composing || event.isComposing || event.keyCode === 229) return
               if (event.defaultPrevented) return
-              const enter = event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey
-              const action = props.keyAction
-                ? props.keyAction(event)
-                : enter && !event.shiftKey
-                  ? "prompt.send"
-                  : undefined
-              if (action === "prompt.newline") {
+              const enter =
+                event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+              const action = props.keyAction ? props.keyAction(event) : enter ? "prompt.send" : undefined
+              if (action === "prompt.newline" && !(enter && props.controller.canComplete())) {
                 event.preventDefault()
-                const target = event.currentTarget
-                const selection = window.getSelection()
-                if (!selection?.rangeCount) return
-                const range = selection.getRangeAt(0)
-                if (!target.contains(range.commonAncestorContainer)) return
-                range.deleteContents()
-                const newline = document.createTextNode("\n")
-                range.insertNode(newline)
-                selection.collapse(newline, 1)
-                updateInput(target)
+                if (insertEditorText(event.currentTarget, "\n")) updateInput(event.currentTarget)
                 return
               }
               if ((action !== "prompt.send" || enter) && props.controller.onKeyDown(event)) return
@@ -223,7 +217,9 @@ export function PromptInputV2(props: PromptInputV2Props) {
             }}
             onKeyUp={updateCursor}
             onPointerUp={updateCursor}
-            onPaste={props.controller.onPaste}
+            onPaste={(event) => {
+              if (!props.disabled && !props.readOnly && !composing) props.controller.onPaste(event)
+            }}
             onFocus={() => props.controller.dispatch({ type: "focus.editor" })}
           />
           <Show when={!props.controller.value()}>
@@ -315,120 +311,6 @@ export function PromptInputV2(props: PromptInputV2Props) {
       </form>
     </div>
   )
-}
-
-function renderPromptInputV2Editor(editor: HTMLDivElement, prompt: PromptInputV2Prompt) {
-  const active = document.activeElement === editor
-  editor.replaceChildren(
-    ...prompt.flatMap<Node>((part) => {
-      if (part.type === "image") return []
-      if (part.type === "text") return [document.createTextNode(part.content)]
-      const mention = document.createElement("span")
-      mention.textContent = part.content
-      mention.contentEditable = "false"
-      mention.dataset.part = JSON.stringify(part)
-      mention.dataset.mention =
-        part.type === "file" && part.mime === "application/x-directory" ? "reference" : part.type
-      if (part.type === "agent") mention.dataset.name = part.name
-      if (part.type === "file") {
-        mention.dataset.path = part.path
-        if (part.mime) mention.dataset.mime = part.mime
-        if (part.filename) mention.dataset.filename = part.filename
-      }
-      return [mention]
-    }),
-  )
-  if (!active) return
-  const selection = window.getSelection()
-  const range = document.createRange()
-  range.selectNodeContents(editor)
-  range.collapse(false)
-  selection?.removeAllRanges()
-  selection?.addRange(range)
-}
-
-function parsePromptInputV2Editor(editor: HTMLDivElement) {
-  const parts: Exclude<PromptInputV2Prompt[number], PromptInputV2Attachment>[] = []
-  let buffer = ""
-  let position = 0
-
-  const flush = () => {
-    if (!buffer) return
-    parts.push({ type: "text", content: buffer, start: position, end: position + buffer.length })
-    position += buffer.length
-    buffer = ""
-  }
-  const mention = (element: HTMLElement) => {
-    flush()
-    const content = element.textContent ?? ""
-    // Metadata lives on our own DOM nodes, not in display strings or clipboard HTML.
-    if (element.dataset.part) {
-      const part = JSON.parse(element.dataset.part) as Exclude<PromptInputV2Prompt[number], PromptInputV2Attachment>
-      parts.push({ ...part, content, start: position, end: position + content.length })
-      position += content.length
-      return
-    }
-    if (element.dataset.mention === "agent") {
-      parts.push({
-        type: "agent",
-        name: element.dataset.name ?? content.slice(1),
-        content,
-        start: position,
-        end: position + content.length,
-      })
-      position += content.length
-      return
-    }
-    parts.push({
-      type: "file",
-      path: element.dataset.path ?? content.slice(1),
-      content,
-      start: position,
-      end: position + content.length,
-      ...(element.dataset.mime ? { mime: element.dataset.mime } : {}),
-      ...(element.dataset.filename ? { filename: element.dataset.filename } : {}),
-    })
-    position += content.length
-  }
-  const visit = (node: Node) => {
-    if (node.nodeType === Node.TEXT_NODE) {
-      buffer += node.textContent ?? ""
-      return
-    }
-    if (!(node instanceof HTMLElement)) return
-    if (node.dataset.mention) {
-      mention(node)
-      return
-    }
-    if (node.tagName === "BR") {
-      buffer += "\n"
-      return
-    }
-    Array.from(node.childNodes).forEach(visit)
-  }
-
-  Array.from(editor.childNodes).forEach((node, index, nodes) => {
-    visit(node)
-    if (node instanceof HTMLElement && ["DIV", "P"].includes(node.tagName) && index < nodes.length - 1) buffer += "\n"
-  })
-  flush()
-  if (
-    parts.every((part) => part.type === "text") &&
-    parts.every((part) => part.content.replace(/[\n\u200B]/g, "") === "")
-  ) {
-    return [{ type: "text" as const, content: "", start: 0, end: 0 }]
-  }
-  if (parts.length > 0) return parts
-  return [{ type: "text" as const, content: "", start: 0, end: 0 }]
-}
-
-function promptInputV2Cursor(editor: HTMLDivElement) {
-  const selection = window.getSelection()
-  if (!selection?.rangeCount || !editor.contains(selection.anchorNode)) return editor.textContent?.length ?? 0
-  const range = selection.getRangeAt(0).cloneRange()
-  range.selectNodeContents(editor)
-  range.setEnd(selection.anchorNode!, selection.anchorOffset)
-  return range.toString().length
 }
 
 export function PromptInputV2Attachments(props: {

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
+  breakSupport,
   copyEditorSelection,
   createTextFragment,
   editorPlainText,
@@ -12,7 +13,7 @@ import {
 describe("prompt-input editor dom", () => {
   test.each([false, true])("copy/cut preserves consecutive and terminal newlines (cut=%s)", (cut) => {
     const editor = document.createElement("div")
-    editor.append(createTextFragment("one\n\ntwo\n"), document.createTextNode("\u200B"))
+    editor.append(createTextFragment("one\n\ntwo\n"), breakSupport(null)!)
     document.body.append(editor)
     const range = document.createRange()
     range.selectNodeContents(editor)
@@ -34,7 +35,7 @@ describe("prompt-input editor dom", () => {
     ).toBe(true)
     expect(prevented).toBe(true)
     expect(clipboardData.getData("text/plain")).toBe("one\n\ntwo\n")
-    expect(clipboardData.getData("application/x-opencode-prompt")).toContain("one<br><br>two<br>")
+    expect(clipboardData.getData("application/x-opencode-prompt")).toBe("one<br><br>two<br>")
     expect(editorPlainText(editor)).toBe(cut ? "" : "one\n\ntwo\n")
     editor.remove()
   })
@@ -122,15 +123,16 @@ describe("prompt-input editor dom", () => {
     expect((container.childNodes[1] as HTMLElement).tagName).toBe("BR")
   })
 
-  test("length helpers treat breaks as one char and ignore zero-width chars", () => {
+  test("length helpers count literal zero-width spaces but not the final caret filler", () => {
     const container = document.createElement("div")
     container.appendChild(document.createTextNode("ab\u200B"))
     container.appendChild(document.createElement("br"))
     container.appendChild(document.createTextNode("cd"))
+    container.append(createTextFragment("\n"), breakSupport(null)!)
 
-    expect(getNodeLength(container.childNodes[0]!)).toBe(2)
+    expect(getNodeLength(container.childNodes[0]!)).toBe(3)
     expect(getNodeLength(container.childNodes[1]!)).toBe(1)
-    expect(getTextLength(container)).toBe(5)
+    expect(getTextLength(container)).toBe(7)
   })
 
   test("setCursorPosition and getCursorPosition round-trip with pills and breaks", () => {
@@ -171,5 +173,17 @@ describe("prompt-input editor dom", () => {
     expect(getCursorPosition(container)).toBe(3)
 
     container.remove()
+  })
+
+  test("cursor offsets include native paragraph boundaries but not the BR in an empty paragraph", () => {
+    const editor = document.createElement("div")
+    editor.innerHTML = "ab<div><br></div><div>cd</div>"
+    document.body.append(editor)
+    expect(editorPlainText(editor)).toBe("ab\n\ncd")
+    for (let offset = 0; offset <= 6; offset++) {
+      setCursorPosition(editor, offset)
+      expect(getCursorPosition(editor)).toBe(offset)
+    }
+    editor.remove()
   })
 })

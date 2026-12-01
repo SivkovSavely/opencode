@@ -87,7 +87,7 @@ export const PromptPopover: Component<PromptPopoverProps> = (props) => {
                 </div>
               }
             >
-              <For each={props.atFlat.slice(0, 10)}>
+              <For each={props.atFlat}>
                 {(item) => {
                   const key = props.atKey(item)
 

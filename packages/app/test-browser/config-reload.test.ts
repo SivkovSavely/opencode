@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { plugin } from "bun"
 import { createRequire } from "node:module"
-import { Suspense, type JSX } from "solid-js"
+import { createRoot, Suspense, type JSX } from "solid-js"
 import { createComponent, render } from "solid-js/web"
 import { createStore } from "solid-js/store"
 import { createGlobalEmitter } from "@solid-primitives/event-bus"
@@ -74,8 +74,9 @@ export const useSync = () => () => ({
 export const useFile = () => ({
   pathFromTab: () => undefined,
   tab: (path: string) => path,
-  searchFilesAndDirectories: async () => [],
+  searchFilesAndDirectories: (query: string) => searchFiles(query),
 })
+let searchFiles: (query: string) => Promise<string[]> = async () => []
 export const selectionFromLines = (selection: unknown) => selection
 export const useLayout = () => ({})
 export const useComments = () => ({ all: () => [] })
@@ -713,6 +714,272 @@ test.each(["v1", "v2"] as const)(
     }
   },
 )
+
+async function completion(layout: "v1" | "v2", server = skillServer("completion")) {
+  const mounted = composer(layout, server, layout === "v2")
+  await waitFor(() => !!mounted.result.editor?.isConnected)
+  const editor = mounted.result.editor!
+  editor.focus()
+  const type = (value: string, cursor = value.length) => {
+    editor.textContent = value
+    window.getSelection()!.collapse(editor.firstChild!, cursor)
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true }))
+  }
+  const press = (key: string, options: KeyboardEventInit = {}) =>
+    editor.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }))
+  return { ...mounted, type, press, editor }
+}
+
+test.each([
+  { text: "notes", cursor: 5, input: "Tab", expected: "notes @agent:" },
+  { text: "notes", cursor: 2, input: "click", expected: "no @agent:tes" },
+  { text: "one two", cursor: 4, input: "click", expected: "one @agent:two" },
+])("v2 Add > Context at $cursor in '$text' accepts a row by $input", async ({ text, cursor, input, expected }) => {
+  const mounted = await completion("v2")
+  mounted.type(text, cursor)
+  const add = mounted.host.querySelector<HTMLButtonElement>('[data-action="prompt-attach"]')!
+  add.focus()
+  add.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }))
+  const context = () =>
+    Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((item) =>
+      item.textContent?.includes("Context"),
+    )
+  await waitFor(() => document.activeElement?.getAttribute("role") === "menuitem" && !!context())
+  context()!.focus()
+  context()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+  const row = () => mounted.host.querySelector<HTMLButtonElement>('[data-suggestion-id="namespace:agent"]')
+  await waitFor(() => !!row() && document.activeElement === mounted.editor)
+  if (input === "Tab") {
+    mounted.press("ArrowDown")
+    mounted.press("Tab")
+  } else row()!.click()
+  expect(mounted.draft()).toBe(expected)
+  expect(mounted.submissions).toEqual([])
+})
+
+test.each(["v1", "v2"] as const)(
+  "%s stale slash rows cannot execute against a moved caret or restored draft",
+  async (layout) => {
+    const mounted = await completion(layout)
+    const selected: string[] = []
+    const dispose = createRoot((dispose) => {
+      mounted.result.command!.register(() => [
+        { id: "model.choose", title: "Model", slash: "model", onSelect: () => selected.push("model.choose") },
+      ])
+      return dispose
+    })
+    const selection = window.getSelection()!
+    const editor = mounted.editor
+    mounted.result.settings!.general.setEnterNewline(true)
+    try {
+      const text = layout === "v1" ? "/mod keep this" : "keep this"
+      if (layout === "v1") {
+        mounted.type(" keep this", 0)
+        mounted.type(text, 4)
+      } else {
+        mounted.type(text)
+        selection.selectAllChildren(editor)
+        const data = new DataTransfer()
+        data.setData("text/plain", "/mod")
+        editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+        expect(mounted.draft()).toBe("/mod")
+      }
+      await waitFor(() => mounted.host.textContent!.includes("/model"))
+      if (layout === "v1") selection.collapse(editor.firstChild!, text.length)
+      else {
+        mounted.press("z", { ctrlKey: true })
+        await waitFor(() => editor.textContent === text && getCursorPosition(editor) === text.length)
+      }
+      mounted.press("Enter")
+      expect(selected).toEqual([])
+      expect(mounted.draft()).toBe(`${text}\n`)
+      expect(mounted.submissions).toEqual([])
+    } finally {
+      dispose()
+      mounted.result.settings!.general.setEnterNewline(false)
+    }
+  },
+)
+
+test.each(["v1", "v2"] as const)(
+  "%s a selection cannot accept an inline row by Enter, Tab or click",
+  async (layout) => {
+    const mounted = await completion(layout)
+    const find = () =>
+      Array.from(mounted.host.querySelectorAll("button")).find((button) => button.textContent?.trim() === "@agent:")
+    for (const key of ["Enter", "Tab", "click"]) {
+      mounted.type("@ keep", 1)
+      await waitFor(() => !!find())
+      const range = document.createRange()
+      range.setStart(mounted.editor.firstChild!, 1)
+      range.setEnd(mounted.editor.firstChild!, 6)
+      window.getSelection()!.removeAllRanges()
+      window.getSelection()!.addRange(range)
+      if (key === "click") find()!.click()
+      else mounted.press(key)
+      expect(mounted.draft()).toBe("@ keep")
+      expect(mounted.submissions).toEqual([])
+    }
+    mounted.type("@ keep", 1)
+    await waitFor(() => !!find())
+    find()!.click()
+    expect(mounted.draft()).toBe("@agent: keep")
+  },
+)
+
+test.each(["v1", "v2"] as const)("%s unbound modified Enter does not complete or submit", async (layout) => {
+  const mounted = await completion(layout)
+  const settings = mounted.result.settings!
+  settings.keybinds.set("prompt.newline", "alt+;")
+  settings.keybinds.set("prompt.send", "ctrl+shift+enter")
+  try {
+    mounted.type("@")
+    await waitFor(() => mounted.host.textContent!.includes("@file:"))
+    for (const modifier of ["ctrlKey", "shiftKey", "metaKey", "altKey"]) {
+      mounted.press("Enter", { [modifier]: true })
+      expect(mounted.draft()).toBe("@")
+      expect(mounted.submissions).toEqual([])
+    }
+    mounted.press("Enter", { ctrlKey: true, shiftKey: true })
+    expect(mounted.submissions).toEqual(["@"])
+  } finally {
+    settings.keybinds.resetAll()
+  }
+})
+
+test.each(["v1", "v2"] as const)(
+  "%s Enter completes the highlighted row before the newline binding",
+  async (layout) => {
+    const mounted = await completion(layout)
+    const { type, press, editor } = mounted
+    mounted.result.settings!.general.setEnterNewline(true)
+    try {
+      type("@")
+      await waitFor(() => mounted.host.textContent!.includes("@agent:"))
+      press("ArrowDown")
+      press("Enter", { isComposing: true })
+      expect(mounted.draft()).toBe("@")
+      press("Enter")
+      expect(mounted.draft()).toBe("@agent:")
+      await waitFor(() => getCursorPosition(editor) === "@agent:".length)
+      type("@no-such-namespace")
+      await waitFor(() => !mounted.host.textContent!.includes("@file:"))
+      expect(press("ArrowDown")).toBe(false)
+      press("Enter")
+      expect(mounted.draft()).toBe("@no-such-namespace\n")
+      expect(mounted.submissions).toEqual([])
+    } finally {
+      mounted.result.settings!.general.setEnterNewline(false)
+    }
+  },
+)
+
+test.each(["v1", "v2"] as const)("%s Tab accepts the same highlighted skill after a refresh", async (layout) => {
+  const server = skillServer("completion-reload")
+  const skill = (name: string) => ({ name, description: name, content: name, location: `/${name}` })
+  server.skills.current = [skill("alpha"), skill("beta")]
+  const mounted = await completion(layout, server)
+  const { type, press } = mounted
+  type("@")
+  await waitFor(() => mounted.host.textContent!.includes("@file:"))
+  type("$")
+  await waitFor(() => mounted.host.textContent!.includes("alpha"))
+  press("ArrowDown")
+  server.skills.current = [skill("gamma"), skill("beta"), skill("alpha")]
+  server.emit()
+  await waitFor(() => mounted.host.textContent!.includes("gamma"))
+  press("Tab")
+  expect(mounted.state.current()).toContainEqual({ type: "skill", name: "beta", content: "$beta", start: 0, end: 5 })
+  expect(mounted.submissions).toEqual([])
+})
+
+test.each(["v1", "v2"] as const)("%s only accepts files from the current search", async (layout) => {
+  const mounted = await completion(layout)
+  const second = Promise.withResolvers<string[]>()
+  const third = Promise.withResolvers<string[]>()
+  searchFiles = (query) => {
+    if (query === "first") return Promise.resolve(["first.ts", "first-third.ts"])
+    return query === "second" ? second.promise : third.promise
+  }
+  try {
+    mounted.type("@file:first")
+    await waitFor(() => mounted.host.textContent!.includes("first.ts"))
+    mounted.type("@file:second")
+    mounted.press("ArrowDown")
+    mounted.press("Tab")
+    expect(mounted.draft()).toBe("@file:second")
+    mounted.type("@file:third")
+    third.resolve(["third.ts", "first-third.ts"])
+    await waitFor(() => mounted.host.textContent!.includes("third.ts"))
+    second.resolve(["second.ts"])
+    await Bun.sleep(0)
+    mounted.press("Enter")
+    expect(mounted.state.current()[0]).toMatchObject({ type: "file", path: "third.ts" })
+    expect(mounted.submissions).toEqual([])
+  } finally {
+    searchFiles = async () => []
+  }
+})
+
+test.each(["v1", "v2"] as const)(
+  "%s slash completion and reserved queue input use distinct Enter paths",
+  async (layout) => {
+    const mounted = await completion(layout)
+    const command = mounted.result.command!
+    const selected: string[] = []
+    const unregister = createRoot((dispose) => {
+      command.register("test-completion", () =>
+        ["quiet", "queue"].map((slash) => ({
+          id: `test.${slash}`,
+          title: slash,
+          slash,
+          onSelect: () => selected.push(slash),
+        })),
+      )
+      return dispose
+    })
+    try {
+      mounted.type("/qu")
+      await waitFor(() => mounted.host.textContent!.includes("/queue"))
+      mounted.press("ArrowDown")
+      mounted.press("Enter")
+      expect(selected).toEqual(["quiet"])
+      expect(mounted.submissions).toEqual([])
+      mounted.type("/queue")
+      await waitFor(() =>
+        Array.from(mounted.host.querySelectorAll("button")).some((button) => button.textContent?.includes("/queue")),
+      )
+      mounted.press("Enter")
+      expect(selected).toEqual(["quiet"])
+      expect(mounted.submissions).toEqual(["/queue"])
+    } finally {
+      unregister()
+    }
+  },
+)
+
+test("v1 navigation wraps among the ten displayed context rows", async () => {
+  const server = skillServer("wrap")
+  server.skills.current = Array.from({ length: 11 }, (_, i) => ({
+    name: `skill-${i}`,
+    description: "",
+    content: "",
+    location: "/skill",
+  }))
+  const mounted = await completion("v1", server)
+  mounted.type("$")
+  await waitFor(() => mounted.host.textContent!.includes("skill-9"))
+  expect(mounted.host.textContent).not.toContain("skill-10")
+  mounted.press("ArrowUp")
+  mounted.press("Tab")
+  expect(mounted.state.current()).toContainEqual({
+    type: "skill",
+    name: "skill-9",
+    content: "$skill-9",
+    start: 0,
+    end: 8,
+  })
+})
 
 test("the shortcut catalog shows composer defaults and the current overrides", () => {
   const mounted = composer("v2", skillServer("keybind-catalog"))

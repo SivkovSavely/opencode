@@ -55,10 +55,16 @@ import { useLanguage } from "@/context/language"
 import { usePlatform } from "@/context/platform"
 import { createSessionTabs } from "@/pages/session/helpers"
 import {
+  breakSupport,
   copyEditorSelection,
   createTextFragment,
+  editorPlainText,
+  emptyParagraph,
   getCursorPosition,
+  insertEditorBreak,
+  nextEditorNode,
   setCursorPosition,
+  startsEditorLine,
 } from "./prompt-input/editor-dom"
 import { createPromptAttachments } from "./prompt-input/attachments"
 import { ACCEPTED_FILE_TYPES, pickAttachmentFiles } from "./prompt-input/files"
@@ -463,7 +469,8 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     setStore("applyingHistory", true)
     applyHistoryComments(entry.comments)
     prompt.set(p, length)
-    requestAnimationFrame(() => {
+    // Let the recalled prompt render, but don't move the caret after the next key.
+    queueMicrotask(() => {
       editorRef.focus()
       setCursorPosition(editorRef, length)
       setStore("applyingHistory", false)
@@ -559,7 +566,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const focusEditorEnd = () => {
-    requestAnimationFrame(() => {
+    queueMicrotask(() => {
       editorRef.focus()
       const range = document.createRange()
       const selection = window.getSelection()
@@ -578,6 +585,8 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
   const restoreFocus = () => {
     requestAnimationFrame(() => {
+      // A closing control must not overwrite edits or a selection already in progress.
+      if (document.activeElement === editorRef) return
       const cursor = savedCursor ?? prompt.cursor() ?? promptLength(prompt.current())
       editorRef.focus()
       setCursorPosition(editorRef, cursor)
@@ -588,11 +597,9 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   const handleFocus = () => {
     if (!restoreEndOnFocus) return
     restoreEndOnFocus = false
-    requestAnimationFrame(() => {
-      if (document.activeElement !== editorRef) return
-      setCursorPosition(editorRef, prompt.cursor() ?? promptLength(prompt.current()))
-      queueScroll()
-    })
+    // A later frame can overwrite a selection already extended by the user's next key.
+    setCursorPosition(editorRef, prompt.cursor() ?? promptLength(prompt.current()))
+    queueScroll()
   }
 
   const renderEditorWithCursor = (parts: Prompt) => {
@@ -772,15 +779,17 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const {
-    flat: atFlat,
+    flat: atRows,
+    filter: atFilter,
+    grouped: atGroups,
     active: atActive,
     setActive: setAtActive,
     onInput: atOnInput,
     onKeyDown: atOnKeyDown,
   } = useFilteredList<AtOption>({
-    items: async (query) => {
-      const trigger = editorRef && promptTrigger(parseFromDOM(), getCursorPosition(editorRef))
-      if (trigger?.type === "skill") {
+    items: async (token) => {
+      const query = token.slice(1)
+      if (token.startsWith("$")) {
         const available = skills.latest ?? []
         return (query ? fuzzysort.go(query, available, { key: "name" }).map((item) => item.obj) : available).map(
           (item): AtOption => ({ type: "skill", name: item.name, display: item.name }),
@@ -835,6 +844,8 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       return [...filter(pinned), ...fileOptions]
     },
     key: atKey,
+    preserveActive: true,
+    limit: 10,
     filterKeys: ["display"],
     skipFilter: () => true,
     groupBy: (item) => {
@@ -854,8 +865,8 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       }
       return rank(a.category) - rank(b.category)
     },
-    onSelect: handleAtSelect,
   })
+  const atFlat = () => (atGroups.loading ? [] : atRows())
 
   const slashCommands = createMemo<SlashCommand[]>(() => {
     const builtin = command.options
@@ -913,7 +924,9 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const {
-    flat: slashFlat,
+    flat: slashRows,
+    filter: slashFilter,
+    grouped: slashGroups,
     active: slashActive,
     setActive: setSlashActive,
     onInput: slashOnInput,
@@ -921,9 +934,10 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   } = useFilteredList<SlashCommand>({
     items: slashCommands,
     key: (x) => x?.id,
+    preserveActive: true,
     filterKeys: ["trigger", "title"],
-    onSelect: handleSlashSelect,
   })
+  const slashFlat = () => (slashGroups.loading ? [] : slashRows())
 
   const createPill = (part: Exclude<ContentPart, ImageAttachmentPart | { type: "text" }>) => {
     const pill = document.createElement("span")
@@ -953,24 +967,14 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     return pill
   }
 
-  const isNormalizedEditor = () =>
-    Array.from(editorRef.childNodes).every((node) => {
-      if (node.nodeType === Node.TEXT_NODE) {
-        const text = node.textContent ?? ""
-        if (!text.includes("\u200B")) return true
-        if (text !== "\u200B") return false
-
-        const prev = node.previousSibling
-        const next = node.nextSibling
-        const prevIsBr = prev?.nodeType === Node.ELEMENT_NODE && (prev as HTMLElement).tagName === "BR"
-        return !!prevIsBr && !next
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE) return false
-      const el = node as HTMLElement
-      if (el.dataset.type === "file") return true
-      if (el.dataset.type === "agent") return true
-      if (["model", "variant", "skill"].includes(el.dataset.type ?? "")) return true
-      return el.tagName === "BR"
+  const isNormalizedEditor = (parent: Node = editorRef): boolean =>
+    Array.from(parent.childNodes).every((node) => {
+      if (node instanceof Text || node instanceof HTMLBRElement) return true
+      if (!(node instanceof HTMLElement)) return false
+      // Replacing native paragraph nodes would invalidate the browser's undo entry.
+      if (node.tagName === "DIV" || node.tagName === "P" || node.hasAttribute("data-prompt-anchor"))
+        return isNormalizedEditor(node)
+      return ["file", "agent", "model", "variant", "skill"].includes(node.dataset.type ?? "")
     })
 
   const renderEditor = (parts: Prompt) => {
@@ -981,13 +985,15 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         continue
       }
       if (part.type !== "image") {
-        editorRef.appendChild(createPill(part))
+        const pill = createPill(part)
+        if (editorRef.lastChild instanceof HTMLBRElement) editorRef.append(breakSupport(pill)!)
+        editorRef.appendChild(pill)
       }
     }
 
     const last = editorRef.lastChild
     if (last?.nodeType === Node.ELEMENT_NODE && (last as HTMLElement).tagName === "BR") {
-      editorRef.appendChild(document.createTextNode("\u200B"))
+      editorRef.appendChild(breakSupport(null)!)
     }
   }
 
@@ -1000,23 +1006,35 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       element?.scrollIntoView({ block: "nearest", behavior: "smooth" })
     })
   }
-  const selectPopoverActive = () => {
+  const selectPopoverRow = (id?: string) => {
+    if (!store.popover) return false
+    if (!store.slashMenu) {
+      const { collapsed, cursorPosition } = getCaretState()
+      if (!collapsed || cursorPosition !== prompt.cursor()) return false
+      const trigger = promptTrigger(parseFromDOM(), cursorPosition)
+      if (!trigger) return false
+      const prefix = trigger.type === "slash" ? "/" : trigger.type === "skill" ? "$" : "@"
+      const filter = store.popover === "slash" ? `/${slashFilter()}` : atFilter()
+      if (prefix + trigger.query !== filter) return false
+    }
     if (store.popover === "at") {
       const items = atFlat()
-      if (items.length === 0) return
-      const active = atActive()
-      const item = items.find((entry) => atKey(entry) === active) ?? items[0]
+      const active = id ?? atActive()
+      const item = items.find((entry) => atKey(entry) === active) ?? (id === undefined ? items[0] : undefined)
+      if (!item) return false
       handleAtSelect(item)
-      return
+      return true
     }
 
     if (store.popover === "slash") {
       const items = slashFlat()
-      if (items.length === 0) return
-      const active = slashActive()
-      const item = items.find((entry) => entry.id === active) ?? items[0]
+      const active = id ?? slashActive()
+      const item = items.find((entry) => entry.id === active) ?? (id === undefined ? items[0] : undefined)
+      if (!item) return false
       handleSlashSelect(item)
+      return true
     }
+    return false
   }
 
   const reconcile = (input: Prompt) => {
@@ -1052,7 +1070,6 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     const flushText = () => {
       let content = buffer
       if (content.includes("\r")) content = content.replace(/\r\n?/g, "\n")
-      if (content.includes("\u200B")) content = content.replace(/\u200B/g, "")
       buffer = ""
       if (!content) return
       parts.push({ type: "text", content, start: position, end: position + content.length })
@@ -1101,6 +1118,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     }
 
     const visit = (node: Node) => {
+      if (startsEditorLine(node)) buffer += "\n"
       if (node.nodeType === Node.TEXT_NODE) {
         buffer += node.textContent ?? ""
         return
@@ -1130,23 +1148,16 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         return
       }
       if (el.tagName === "BR") {
-        buffer += "\n"
+        buffer += editorPlainText(el)
         return
       }
-
+      if (emptyParagraph(el)) return
       for (const child of Array.from(el.childNodes)) {
         visit(child)
       }
     }
 
-    const children = Array.from(root.childNodes)
-    children.forEach((child, index) => {
-      const isBlock = child.nodeType === Node.ELEMENT_NODE && ["DIV", "P"].includes((child as HTMLElement).tagName)
-      visit(child)
-      if (isBlock && index < children.length - 1) {
-        buffer += "\n"
-      }
-    })
+    root.childNodes.forEach(visit)
 
     flushText()
 
@@ -1154,7 +1165,16 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     return parts
   }
 
-  const handleInput = () => {
+  const handleInput = (event?: InputEvent) => {
+    // Deleting the last character on a line makes Chromium insert a new BR at
+    // the caret. Mark that landing point in place so native undo keeps its node.
+    if (event?.inputType.startsWith("delete") || event?.inputType.startsWith("history")) {
+      const sel = window.getSelection()
+      const next = sel?.focusNode?.childNodes[sel.focusOffset]
+      if (next instanceof HTMLBRElement && !next.nextSibling && sel?.isCollapsed && editorRef.contains(next)) {
+        next.dataset.promptFiller = ""
+      }
+    }
     const rawParts = parseFromDOM()
     const images = imageAttachments()
     const cursorPosition = getCursorPosition(editorRef)
@@ -1163,9 +1183,10 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         ? rawParts[0].content
         : rawParts.map((p) => ("content" in p ? p.content : "")).join("")
     const hasNonText = rawParts.some((part) => part.type !== "text")
-    const textContent = (editorRef.textContent ?? "").replace(/\u200B/g, "")
-    const shouldReset =
-      textContent.length === 0 && rawText.replace(/\n/g, "").length === 0 && !hasNonText && images.length === 0
+    // Chromium leaves a lone BR after the last character is deleted. An inserted
+    // blank line also has an editable placeholder and must retain its logical cursor.
+    const emptyBreak = editorRef.childNodes.length === 1 && editorRef.firstChild instanceof HTMLBRElement
+    const shouldReset = (!rawText.length || emptyBreak) && !hasNonText && images.length === 0
 
     if (shouldReset) {
       closePopover()
@@ -1184,8 +1205,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       const trigger = promptTrigger(rawParts, cursorPosition)
 
       if (trigger?.type === "at" || trigger?.type === "skill") {
-        const query = trigger.query
-        atOnInput(query)
+        atOnInput(`${trigger.type === "skill" ? "$" : "@"}${trigger.query}`)
         setStore({ popover: "at", slashMenu: false, slashMenuQuery: "" })
       } else if (trigger?.type === "slash") {
         slashOnInput(trigger.query)
@@ -1217,8 +1237,8 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     }
 
     if (selection.rangeCount === 0) return false
-    const range = selection.getRangeAt(0)
-    if (!editorRef.contains(range.startContainer)) return false
+    let range = selection.getRangeAt(0)
+    if (!editorRef.contains(range.commonAncestorContainer)) return false
 
     if (!literal && (part.type !== "text" || replaceTrigger)) {
       const next = replacePromptTrigger(
@@ -1236,6 +1256,16 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       }
     }
 
+    // Range.deleteContents cannot remove an implicit paragraph separator. Native
+    // text replacement records one undo entry; for a pill, join the lines first.
+    if (!range.collapsed && range.cloneContents().querySelector("div, p")) {
+      if (part.type === "text" && document.execCommand?.("insertText", false, part.content)) {
+        closePopover()
+        return true
+      }
+      if (document.execCommand?.("delete")) range = selection.getRangeAt(0)
+    }
+
     if (part.type !== "text") {
       const pill = createPill(part)
       const gap = document.createTextNode(!literal && (part.type === "file" || part.type === "agent") ? " " : "")
@@ -1243,6 +1273,11 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       range.deleteContents()
       range.insertNode(gap)
       range.insertNode(pill)
+      if (pill.previousSibling instanceof HTMLBRElement) {
+        pill.before(breakSupport(pill)!)
+        const tail = gap.nextSibling
+        if (tail instanceof HTMLBRElement && tail.hasAttribute("data-prompt-filler")) tail.remove()
+      }
       range.setStartAfter(gap)
       range.collapse(true)
       selection.removeAllRanges()
@@ -1261,26 +1296,14 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       range.insertNode(fragment)
       if (last) {
         if (last.nodeType === Node.TEXT_NODE) {
-          const text = last.textContent ?? ""
-          if (text === "\u200B") {
-            range.setStart(last, 0)
-          }
-          if (text !== "\u200B") {
-            range.setStart(last, text.length)
-          }
+          range.setStart(last, last.textContent?.length ?? 0)
         }
         if (last.nodeType !== Node.TEXT_NODE) {
-          const isBreak = last.nodeType === Node.ELEMENT_NODE && (last as HTMLElement).tagName === "BR"
-          const next = last.nextSibling
-          const emptyText = next?.nodeType === Node.TEXT_NODE && (next.textContent ?? "") === ""
-          if (isBreak && (!next || emptyText)) {
-            const placeholder = next && emptyText ? next : document.createTextNode("\u200B")
-            if (!next) last.parentNode?.insertBefore(placeholder, null)
-            placeholder.textContent = "\u200B"
-            range.setStart(placeholder, 0)
-          } else {
-            range.setStartAfter(last)
-          }
+          range.setStartAfter(last)
+          range.collapse(true)
+          const next = nextEditorNode(editorRef, range)
+          const support = breakSupport(next)
+          if (support && !(next instanceof HTMLBRElement)) last.after(support)
         }
       }
       range.collapse(true)
@@ -1340,7 +1363,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         setStore("historyIndex", -1)
         setStore("savedPrompt", null)
         prompt.set(edit.prompt, promptLength(edit.prompt))
-        requestAnimationFrame(() => {
+        queueMicrotask(() => {
           editorRef.focus()
           setCursorPosition(editorRef, promptLength(edit.prompt))
           queueScroll()
@@ -1444,19 +1467,25 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     if (event.defaultPrevented || isImeComposing(event)) return
 
     const action = command.promptKeybind(event)
+    const enter = event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+    const queue =
+      enter &&
+      action === "prompt.send" &&
+      store.popover &&
+      store.mode === "normal" &&
+      parseQueueCommand(materializePrompt(prompt.current()).text)
+    if (enter && !queue && selectPopoverRow()) {
+      event.preventDefault()
+      return
+    }
     if (action === "prompt.newline") {
       event.preventDefault()
+      if (insertEditorBreak(editorRef)) return
       addPart({ type: "text", content: "\n", start: 0, end: 0 })
       return
     }
 
-    const enter = event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey
-    if (
-      action === "prompt.send" &&
-      (!enter ||
-        !store.popover ||
-        (store.mode === "normal" && parseQueueCommand(materializePrompt(prompt.current()).text)))
-    ) {
+    if (action === "prompt.send" && (!enter || !store.popover || queue)) {
       event.preventDefault()
       if (!event.repeat && !(working() && blank())) void handleSubmit(event)
       return
@@ -1467,24 +1496,6 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       if (store.mode !== "normal") return
       pick()
       return
-    }
-
-    if (event.key === "Backspace") {
-      const selection = window.getSelection()
-      if (selection && selection.isCollapsed) {
-        const node = selection.anchorNode
-        const offset = selection.anchorOffset
-        if (node && node.nodeType === Node.TEXT_NODE) {
-          const text = node.textContent ?? ""
-          if (/^\u200B+$/.test(text) && offset > 0) {
-            const range = document.createRange()
-            range.setStart(node, 0)
-            range.collapse(true)
-            selection.removeAllRanges()
-            selection.addRange(range)
-          }
-        }
-      }
     }
 
     if (event.key === "!" && store.mode === "normal") {
@@ -1540,23 +1551,19 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
     if (store.popover) {
       if (event.key === "Tab") {
-        selectPopoverActive()
+        selectPopoverRow()
         event.preventDefault()
         return
       }
-      const nav = event.key === "ArrowUp" || event.key === "ArrowDown" || enter
+      const nav = event.key === "ArrowUp" || event.key === "ArrowDown"
       const ctrlNav = ctrl && (event.key === "n" || event.key === "p")
       if (nav || ctrlNav) {
         if (store.popover === "at") {
-          atOnKeyDown(event)
-          event.preventDefault()
-          return
+          if (!atGroups.loading) atOnKeyDown(event)
         }
-        if (store.popover === "slash") {
+        if (store.popover === "slash" && !slashGroups.loading) {
           slashOnKeyDown(event)
-          if (event.key === "ArrowUp" || event.key === "ArrowDown" || ctrlNav) {
-            scrollSlashActiveIntoView()
-          }
+          scrollSlashActiveIntoView()
         }
         event.preventDefault()
         return
@@ -1598,6 +1605,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const handleSlashMenuKeyDown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || isImeComposing(event)) return
     if (event.key === "Escape") {
       closePopover()
       requestAnimationFrame(() => editorRef.focus())
@@ -1605,18 +1613,21 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       return
     }
 
-    if (event.key === "Tab") {
-      selectPopoverActive()
+    if (event.key === "Tab" || event.key === "Enter") {
+      if (event.key === "Enter" && (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return
+      selectPopoverRow()
       event.preventDefault()
       return
     }
 
     const ctrl = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
-    const nav = event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "Enter"
+    const nav = event.key === "ArrowUp" || event.key === "ArrowDown"
     const ctrlNav = ctrl && (event.key === "n" || event.key === "p")
     if (!nav && !ctrlNav) return
-    slashOnKeyDown(event)
-    if (event.key === "ArrowUp" || event.key === "ArrowDown" || ctrlNav) scrollSlashActiveIntoView()
+    if (!slashGroups.loading) {
+      slashOnKeyDown(event)
+      scrollSlashActiveIntoView()
+    }
     event.preventDefault()
   }
 
@@ -1645,11 +1656,11 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         atActive={atActive() ?? undefined}
         atKey={atKey}
         setAtActive={setAtActive}
-        onAtSelect={handleAtSelect}
+        onAtSelect={(item) => selectPopoverRow(atKey(item))}
         slashFlat={slashFlat()}
         slashActive={slashActive() ?? undefined}
         setSlashActive={setSlashActive}
-        onSlashSelect={handleSlashSelect}
+        onSlashSelect={(item) => selectPopoverRow(item.id)}
         slashMenu={store.slashMenu}
         slashMenuQuery={store.slashMenuQuery}
         onSlashMenuInput={(value) => {
