@@ -1,5 +1,5 @@
 import { createSimpleContext } from "@opencode-ai/ui/context"
-import { createEffect, createMemo, createRoot } from "solid-js"
+import { createEffect, createMemo, createRoot, onCleanup, useContext } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createServerProjects, RECENTLY_CLOSED_DISPLAY_LIMIT, ServerConnection, useServer } from "./server"
 import { pathKey } from "@/utils/path-key"
@@ -8,14 +8,16 @@ import { createServerSdkContext } from "./server-sdk"
 import { createServerSyncContext } from "./server-sync"
 import { createServerProjectSync } from "./project-list-sync"
 import { getOwner } from "solid-js/web"
-import { QueryClient } from "@tanstack/solid-query"
+import { QueryClient, QueryClientContext } from "@tanstack/solid-query"
 import type { ServerScope } from "@/utils/server-scope"
 import { applyProjectAppearance, createServerProjectAppearance } from "./project-appearance"
 import { usePlatform } from "./platform"
+import { metrics } from "@/diagnostics/metrics"
 
 export const { use: useGlobal, provider: GlobalProvider } = createSimpleContext({
   name: "Global",
   init: () => {
+    onCleanup(metrics.observeQueries(useContext(QueryClientContext)?.()))
     const server = useServer()
     const serverHealth = useServerHealth(
       () => server.list,
@@ -110,6 +112,7 @@ function createServerCtx(
       },
     },
   })
+  onCleanup(metrics.observeQueries(queryClient))
   const sdk = createServerSdkContext(conn, scope)
   const sync = createServerSyncContext(sdk)
   const projectSync = createServerProjectSync({ sdk, projects })

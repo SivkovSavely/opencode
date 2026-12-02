@@ -13,6 +13,7 @@ import { createTabMemory } from "./tab-memory"
 import { pushClosedTab, removeClosedTabs, takeClosedTab, type ClosedTab } from "./closed-tabs"
 import { createDraftPromptSession, type PromptModel } from "./prompt-state"
 import { migrateTabEntries } from "./tab-migration"
+import { metrics } from "@/diagnostics/metrics"
 import {
   addTabsToGroup,
   createGroup,
@@ -79,6 +80,19 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       createStore<TabEntry[]>([]),
     )
     const openTabs = createMemo(() => flattenTabs(entries))
+    onCleanup(
+      metrics.source(() => {
+        const tabs = openTabs()
+        const count = Math.min(tabs.length, 256)
+        let drafts = 0
+        for (let i = 0; i < count; i++) if (tabs[i].type === "draft") drafts++
+        return {
+          "tabs.open": tabs.length,
+          "tabs.draftsSampled": drafts,
+          "tabs.sampleCapped": Number(tabs.length > count),
+        }
+      }),
+    )
     const [recent, setRecent, , recentReady] = persisted(Persist.window("tabs.recent"), createStore<RecentTab>({}))
     const [info, setInfo] = persisted(Persist.window("tabs.info"), createStore<Record<string, TabInfo>>({}))
     const [closed, setClosed, , closedReady] = persisted(Persist.window("tabs.closed"), createStore<ClosedTab[]>([]))

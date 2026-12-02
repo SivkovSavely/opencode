@@ -1,7 +1,70 @@
 import { describe, expect, test } from "bun:test"
-import { adaptServerEvent, coalesceServerEvents, enqueueServerEvent, resumeStreamAfterPageShow } from "./server-sdk"
+import {
+  adaptServerEvent,
+  coalesceServerEvents,
+  createServerSdkContext,
+  enqueueServerEvent,
+  resumeStreamAfterPageShow,
+  type ServerEvent,
+} from "./server-sdk"
 import type { OpenCodeEvent } from "@opencode-ai/client/promise"
 import type { Event } from "@opencode-ai/sdk/v2/client"
+import { createRoot } from "solid-js"
+import { metrics } from "@/diagnostics/metrics"
+import { ServerScope } from "@/utils/server-scope"
+
+test.each(["v1", "v2"] as const)("delivers %s events but records stream metrics only for V1", async (protocol) => {
+  const fetch = Object.assign(
+    async (input: string | URL | Request) => {
+      const path = new URL(input instanceof Request ? input.url : input).pathname
+      if (path === "/global/health") return Response.json({ healthy: true })
+      if (path === "/project") return Response.json([])
+      if (protocol === "v2") {
+        if (path === "/api/location")
+          return Response.json({ directory: "/repo", project: { id: "p", directory: "/repo" } })
+        if (path === "/api/project") return Response.json([])
+        if (path === "/api/model/default") return Response.json({ data: null })
+      }
+      if (path === (protocol === "v1" ? "/global/event" : "/api/event")) {
+        const event =
+          protocol === "v1"
+            ? { payload: { id: "connected", type: "server.connected", properties: {} } }
+            : { id: "connected", type: "server.connected", data: {} }
+        return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } })
+      }
+      return new Response(null, { status: 404 })
+    },
+    { preconnect() {} },
+  )
+  const delivered = Promise.withResolvers<ServerEvent>()
+  const stream = createRoot((dispose) => {
+    const sdk = createServerSdkContext({ type: "http", http: { url: "http://events.test" } }, ServerScope.local, fetch)
+    sdk.event.on("global", delivered.resolve)
+    return { sdk, dispose }
+  })
+  metrics.setEnabled(true)
+  const run = stream.sdk.event.start()
+  try {
+    const event = await delivered.promise
+    expect(event).toMatchObject({ id: "connected", type: "server.connected" })
+    expect(event.current?.id).toBe(protocol === "v2" ? "connected" : undefined)
+    const sample = metrics.take()
+    if (protocol === "v1") {
+      expect(sample).toMatchObject({
+        "events.received": 1,
+        "events.processed": 1,
+        "events.batches": 1,
+        "events.queueDepth": 0,
+      })
+      return
+    }
+    expect(Object.keys(sample).filter((name) => name.startsWith("events."))).toEqual([])
+  } finally {
+    stream.dispose()
+    metrics.setEnabled(false)
+    await run
+  }
+})
 
 describe("resumeStreamAfterPageShow", () => {
   test("restarts a stream only after a back-forward cache restore", () => {

@@ -1,10 +1,16 @@
 import type { FileContent } from "@opencode-ai/sdk/v2"
+import { metrics } from "@/diagnostics/metrics"
 
 const MAX_FILE_CONTENT_ENTRIES = 40
 const MAX_FILE_CONTENT_BYTES = 20 * 1024 * 1024
 
 const lru = new Map<string, number>()
 let total = 0
+
+function reportSize() {
+  metrics.gauge("file.contentEntries", lru.size)
+  metrics.gauge("file.contentBytes", total)
+}
 
 export function approxBytes(content: FileContent) {
   const patchBytes =
@@ -21,6 +27,7 @@ function setBytes(path: string, nextBytes: number) {
   lru.delete(path)
   lru.set(path, nextBytes)
   total += nextBytes
+  reportSize()
 }
 
 function touch(path: string, bytes?: number) {
@@ -34,11 +41,13 @@ function remove(path: string) {
   if (prev === undefined) return
   lru.delete(path)
   total -= prev
+  reportSize()
 }
 
 function reset() {
   lru.clear()
   total = 0
+  reportSize()
 }
 
 export function evictContentLru(keep: Set<string> | undefined, evict: (path: string) => void) {
@@ -55,6 +64,7 @@ export function evictContentLru(keep: Set<string> | undefined, evict: (path: str
     }
 
     remove(path)
+    metrics.add("file.contentEvictions")
     evict(path)
   }
 }

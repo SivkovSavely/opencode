@@ -1,4 +1,5 @@
 import { createRoot, type Owner } from "solid-js"
+import { metrics } from "@/diagnostics/metrics"
 
 type Entry = {
   value: unknown
@@ -7,12 +8,15 @@ type Entry = {
 
 export function createTabMemory(owner: Owner | null) {
   const entries = new Map<string, Map<string, Entry>>()
+  let retained = 0
+  const stopMetrics = metrics.source(() => ({ "tabs.memoryTabs": entries.size, "tabs.memoryEntries": retained }))
 
   const remove = (key: string) => {
     const state = entries.get(key)
     if (!state) return
     for (const entry of state.values()) entry.dispose()
     entries.delete(key)
+    retained -= state.size
   }
 
   return {
@@ -26,10 +30,12 @@ export function createTabMemory(owner: Owner | null) {
       if (existing) return existing.value as T
       const entry = createRoot((dispose) => ({ value: init(), dispose }), owner)
       state.set(name, entry)
+      retained++
       return entry.value
     },
     remove,
     dispose() {
+      stopMetrics()
       for (const key of entries.keys()) remove(key)
     },
   }

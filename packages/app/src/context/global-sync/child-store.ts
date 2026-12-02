@@ -1,6 +1,7 @@
 import { createRoot, createSignal, getOwner, onCleanup, runWithOwner, type Owner } from "solid-js"
 import { createStore, type SetStoreFunction, type Store } from "solid-js/store"
 import { Persist, persisted } from "@/utils/persist"
+import { metrics } from "@/diagnostics/metrics"
 import type { VcsInfo } from "@opencode-ai/sdk/v2/client"
 import {
   DIR_IDLE_TTL_MS,
@@ -47,6 +48,17 @@ export function createChildStoreManager(input: {
   const mcpToggles = new Map<string, (enabled: boolean) => void>()
   const activeDirectories = new Set<string>()
   const activationToggles = new Map<string, (enabled: boolean) => void>()
+  let pinRefs = 0
+  runWithOwner(input.owner, () =>
+    onCleanup(
+      metrics.source(() => ({
+        "directory.stores": disposers.size,
+        "directory.active": activeDirectories.size,
+        "directory.pinned": pins.size,
+        "directory.pinRefs": pinRefs,
+      })),
+    ),
+  )
 
   const markKey = (key: DirectoryKey) => {
     if (!key) return
@@ -63,6 +75,7 @@ export function createChildStoreManager(input: {
     const key = directoryKey(directory)
     if (!key) return
     pins.set(key, (pins.get(key) ?? 0) + 1)
+    pinRefs++
     markKey(key)
   }
 
@@ -70,6 +83,7 @@ export function createChildStoreManager(input: {
     const key = directoryKey(directory)
     if (!key) return
     const next = (pins.get(key) ?? 0) - 1
+    if (next >= 0) pinRefs--
     if (next > 0) {
       pins.set(key, next)
       return
@@ -146,6 +160,7 @@ export function createChildStoreManager(input: {
     if (list.length === 0) return
     for (const directory of list) {
       if (!disposeDirectory(directoryKey(directory))) continue
+      metrics.add("directory.evictions")
     }
   }
 

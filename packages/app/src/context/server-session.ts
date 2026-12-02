@@ -12,8 +12,8 @@ import type {
   Todo,
 } from "@opencode-ai/sdk/v2/client"
 import type { FileDiffInfo } from "@opencode-ai/client/promise"
-import { batch } from "solid-js"
-import { createStore, produce, reconcile } from "solid-js/store"
+import { batch, getOwner, onCleanup } from "solid-js"
+import { createStore, produce, reconcile, unwrap } from "solid-js/store"
 import { message as cleanMessage } from "@/utils/diffs"
 import { sessionNotFoundError } from "@/utils/server-errors"
 import { rootSession } from "@/utils/session-route"
@@ -23,6 +23,7 @@ import { dropSessionCaches, pickSessionCacheEvictions, SESSION_CACHE_LIMIT } fro
 import { createV2SessionReducer, type V2SessionReduction } from "./server-session-v2-reducer"
 import type { ServerApi } from "@/utils/server"
 import { resolveServerProtocol, type ServerProtocolSource } from "@/utils/server-protocol"
+import { metrics } from "@/diagnostics/metrics"
 
 type MessageApi = ServerApi["message"]
 
@@ -186,6 +187,79 @@ function reconcileFetched<T extends { id: string }>(
 
 type ServerSessionOptions = { retry?: typeof retry; protocol?: ServerProtocolSource }
 
+function sampleSessionContent(
+  data: {
+    message: Record<string, Message[]>
+    session_message: Record<string, SessionMessageInfo[]>
+    part: Record<string, Part[]>
+    part_text_accum_delta: Record<string, string>
+  },
+  seen: ReadonlySet<string>,
+) {
+  const limit = 256
+  let capped = seen.size > limit
+  let remainingSessions = Math.min(seen.size, limit)
+  let remainingMessages = limit
+  let remainingParts = limit
+  let messages = 0
+  let sourceMessages = 0
+  let parts = 0
+  let text = 0
+  let toolOutput = 0
+  let largestMessages = 0
+  let largestPayload = 0
+  let largestToolOutput = 0
+  // Share the lookup budget across sessions so one long history cannot consume it all.
+  for (const sessionID of seen) {
+    if (remainingSessions === 0) break
+    const list = data.message[sessionID] ?? []
+    const messageCount = Math.min(list.length, Math.floor(remainingMessages / remainingSessions))
+    let partBudget = Math.floor(remainingParts / remainingSessions)
+    remainingSessions--
+    remainingMessages -= messageCount
+    if (messageCount < list.length) capped = true
+    messages += list.length
+    sourceMessages += data.session_message[sessionID]?.length ?? 0
+    largestMessages = Math.max(largestMessages, list.length)
+    let payload = 0
+    for (let i = list.length - 1; i >= list.length - messageCount; i--) {
+      const partList = data.part[list[i].id]
+      if (!partList) continue
+      parts += partList.length
+      const count = Math.min(partList.length, partBudget)
+      if (count < partList.length) capped = true
+      partBudget -= count
+      remainingParts -= count
+      for (let j = 0; j < count; j++) {
+        const part = partList[j]
+        if (part.type === "text" || part.type === "reasoning") {
+          const length = part.text.length + (data.part_text_accum_delta[part.id]?.length ?? 0)
+          text += length
+          payload += length
+        }
+        if (part.type === "tool" && part.state.status === "completed" && typeof part.state.output === "string") {
+          const length = part.state.output.length
+          toolOutput += length
+          payload += length
+          largestToolOutput = Math.max(largestToolOutput, length)
+        }
+      }
+    }
+    largestPayload = Math.max(largestPayload, payload)
+  }
+  return {
+    "session.messagesSampled": messages,
+    "session.sourceMessagesSampled": sourceMessages,
+    "session.partsSampled": parts,
+    "session.textBytesSampled": text * 2,
+    "session.toolOutputBytesSampled": toolOutput * 2,
+    "session.largestMessagesSampled": largestMessages,
+    "session.largestPayloadBytesSampled": largestPayload * 2,
+    "session.largestToolOutputBytesSampled": largestToolOutput * 2,
+    "session.sampleCapped": Number(capped),
+  }
+}
+
 export function createServerSession(
   client: OpencodeClient,
   sessionApiOrOptions?: SessionApi | ServerSessionOptions,
@@ -233,6 +307,28 @@ export function createServerSession(
   const infoSeen = new Set<string>()
   const pinned = new Map<string, number>()
   const generations = new Map<string, object>()
+  let lastProtected = 0
+  let lastActive = 0
+  if (getOwner()) {
+    onCleanup(
+      metrics.source(() => ({
+        ...sampleSessionContent(unwrap(data), seen),
+        "session.infoEntries": infoSeen.size,
+        "session.contentTracked": seen.size,
+        "session.pinned": pinned.size,
+        "session.protected": lastProtected,
+        "session.active": lastActive,
+        "session.infoPending": requests.size,
+        "session.messagesPending": inflight.size,
+        "session.todosPending": inflightTodo.size,
+        "session.optimisticSessions": optimistic.size,
+        "session.pendingPartSessions": pendingParts.size,
+        "session.orphanPartSessions": orphanParts.size,
+        "session.removedMessageSessions": removedMessages.size,
+        "session.deltaBases": deltaBases.size,
+      })),
+    )
+  }
   const generation = (sessionID: string) => {
     const current = generations.get(sessionID)
     if (current) return current
@@ -292,6 +388,7 @@ export function createServerSession(
         if (infoSeen.size - stale.length <= sessionInfoLimit) break
         if (!preserve.has(sessionID)) stale.push(sessionID)
       }
+      if (stale.length) metrics.add("session.infoEvictions", stale.length)
       stale.forEach((sessionID) => infoSeen.delete(sessionID))
       stale.forEach((sessionID) => generations.delete(sessionID))
       setData(
@@ -479,6 +576,8 @@ export function createServerSession(
 
   const evict = (sessionIDs: string[]) => {
     if (sessionIDs.length === 0) return
+    const startedAt = metrics.enabled ? performance.now() : undefined
+    metrics.add("session.contentEvictions", sessionIDs.length)
     const evicted = new Set(sessionIDs)
     for (const [partID, item] of deltaBases) {
       if (evicted.has(item.sessionID)) deltaBases.delete(partID)
@@ -511,10 +610,14 @@ export function createServerSession(
         }
       }),
     )
+    if (startedAt !== undefined) {
+      metrics.add("session.contentEvictionCalls")
+      metrics.add("session.contentEvictionMs", performance.now() - startedAt)
+    }
   }
 
-  const protectedSessions = () =>
-    new Set([
+  const protectedSessions = () => {
+    const preserve = new Set([
       ...pinned.keys(),
       ...requests.keys(),
       ...inflight.keys(),
@@ -527,10 +630,13 @@ export function createServerSession(
       ...Object.entries(data.question)
         .filter(([, items]) => items.length > 0)
         .map(([sessionID]) => sessionID),
-      ...Object.entries(data.session_status)
-        .filter(([, status]) => status.type !== "idle")
-        .map(([sessionID]) => sessionID),
     ])
+    const active = Object.entries(data.session_status).filter(([, status]) => status.type !== "idle")
+    for (const [sessionID] of active) preserve.add(sessionID)
+    lastActive = active.length
+    lastProtected = preserve.size
+    return preserve
+  }
 
   const touch = (sessionID: string) =>
     evict(

@@ -13,6 +13,7 @@ import { useGlobal } from "./global"
 import { ServerScope } from "@/utils/server-scope"
 import { createServerProtocol, type ServerProtocol } from "@/utils/server-protocol"
 import { createCompatibleApi, type CompatibleApi } from "@/utils/server-compat"
+import { metrics } from "@/diagnostics/metrics"
 
 const isAbortError = (error: unknown) =>
   error !== null && typeof error === "object" && "name" in error && error.name === "AbortError"
@@ -159,6 +160,16 @@ function currentDeltaFragment(event: CurrentDelta) {
   return event.type === "session.compaction.delta" ? event.data.text : event.data.delta
 }
 
+function countReceivedEvent(type: string) {
+  metrics.add("events.received")
+  if (type === "sync") return metrics.add("events.ignoredSync")
+  if (type === "message.part.delta") return metrics.add("events.delta")
+  if (type.startsWith("message.")) return metrics.add("events.message")
+  if (type === "session.status" || type === "session.idle" || type === "session.error")
+    return metrics.add("events.status")
+  metrics.add("events.other")
+}
+
 export function resumeStreamAfterPageShow(event: PageTransitionEvent, start: () => unknown) {
   if (!event.persisted) return
   start()
@@ -186,16 +197,19 @@ type ServerSDKBase = {
   ) => ReturnType<typeof createSdkForServer>
 }
 
-function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerScope): ServerSDKBase {
-  const platform = usePlatform()
+function createServerSdkContextBase(
+  server: ServerConnection.Any,
+  scope: ServerScope,
+  platformFetch: typeof globalThis.fetch | undefined,
+): ServerSDKBase {
   const abort = new AbortController()
 
   const eventFetch = (() => {
-    if (!platform.fetch || !server) return
+    if (!platformFetch || !server) return
     try {
       const url = new URL(server.http.url)
       const loopback = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1"
-      if (url.protocol === "http:" && !loopback) return platform.fetch
+      if (url.protocol === "http:" && !loopback) return platformFetch
     } catch {
       return
     }
@@ -211,17 +225,6 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
     [key: string]: ServerEvent
   }>()
   const [protocolKind, setProtocolKind] = createSignal<ServerProtocol>()
-  const protocolState = createServerProtocol(server.http, platform.fetch ?? globalThis.fetch, {
-    onChange(protocol, previous) {
-      setProtocolKind(protocol)
-      if (previous && previous !== protocol)
-        emitter.emit("global", {
-          id: "server-protocol-changed",
-          type: "server.connected",
-          properties: {},
-        } as ServerEvent)
-    },
-  })
 
   type Queued = QueuedServerEvent
   const FLUSH_FRAME_MS = 16
@@ -232,6 +235,32 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
   let buffer: Queued[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
   let last = 0
+  // Use the queued events' protocol for batch metrics, even if detection has since changed.
+  let queueHasV2 = false
+  let queuedAt: number | undefined
+  let stopMetrics: VoidFunction | undefined
+  const protocolState = createServerProtocol(server.http, platformFetch ?? globalThis.fetch, {
+    onChange(protocol, previous) {
+      stopMetrics?.()
+      stopMetrics =
+        protocol === "v1"
+          ? metrics.source(() => {
+              if (queueHasV2) return {}
+              return {
+                "events.queueDepth": queue.length,
+                "events.queueOldestMs": queuedAt === undefined ? 0 : performance.now() - queuedAt,
+              }
+            })
+          : undefined
+      setProtocolKind(protocol)
+      if (previous && previous !== protocol)
+        emitter.emit("global", {
+          id: "server-protocol-changed",
+          type: "server.connected",
+          properties: {},
+        } as ServerEvent)
+    },
+  })
 
   const flush = () => {
     if (timer) clearTimeout(timer)
@@ -239,6 +268,10 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
 
     if (queue.length === 0) return
 
+    const startedAt = !queueHasV2 && metrics.enabled ? performance.now() : undefined
+    if (startedAt !== undefined && queuedAt !== undefined) metrics.max("events.queueWaitMaxMs", startedAt - queuedAt)
+    queuedAt = undefined
+    queueHasV2 = false
     const events = queue
     queue = buffer
     buffer = events
@@ -250,6 +283,15 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
       output.forEach((event) => emitter.emit(event.directory, event.payload))
     })
 
+    if (startedAt !== undefined) {
+      const duration = performance.now() - startedAt
+      metrics.add("events.processed", output.length)
+      metrics.add("events.coalesced", events.length - output.length)
+      metrics.add("events.batches")
+      metrics.add("events.batchDurationMs", duration)
+      metrics.max("events.batchMaxMs", duration)
+      metrics.max("events.batchMaxSize", output.length)
+    }
     buffer.length = 0
   }
 
@@ -280,27 +322,45 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
           attempt?.abort()
         }
         abort.signal.addEventListener("abort", onAbort)
+        let kind: ServerProtocol | undefined
         try {
-          const kind = await protocolState.get()
+          kind = await protocolState.get()
           const events =
             kind === "v1"
-              ? (await eventSdk.global.event({ signal: attempt.signal })).stream
+              ? (
+                  await eventSdk.global.event({
+                    signal: attempt.signal,
+                    onSseError: (error) => {
+                      if (metrics.enabled && !isStreamClosed(error, attempt?.signal)) metrics.add("events.failures")
+                    },
+                  })
+                ).stream
               : eventApi.event.subscribe({ signal: attempt.signal })
           let yielded = Date.now()
           for await (const event of events) {
             streamErrorLogged = false
             const legacy = "payload" in event
+            if (kind === "v1" && legacy && metrics.enabled) countReceivedEvent(event.payload.type)
             if (legacy && event.payload.type === "sync") continue
             const directory = legacy ? (event.directory ?? "global") : (event.location?.directory ?? "global")
             const payload = legacy ? (event.payload as Event) : adaptServerEvent(event)
-            if (enqueueServerEvent(queue, { directory, payload })) schedule()
+            const appended = enqueueServerEvent(queue, { directory, payload })
+            if (kind === "v2") queueHasV2 = true
+            if (!queueHasV2 && metrics.enabled) {
+              queuedAt ??= performance.now()
+              if (appended) metrics.max("events.queueHighWater", queue.length)
+              if (!appended) metrics.add("events.coalesced")
+            }
+            if (appended) schedule()
 
             if (Date.now() - yielded < STREAM_YIELD_MS) continue
             yielded = Date.now()
             await wait(0)
           }
         } catch (error) {
-          if (!isStreamClosed(error, attempt?.signal) && !streamErrorLogged) {
+          const closed = isStreamClosed(error, attempt?.signal)
+          if (kind === "v1" && !closed) metrics.add("events.failures")
+          if (!closed && !streamErrorLogged) {
             streamErrorLogged = true
             console.error("[global-sdk] event stream failed", {
               url: server.http.url,
@@ -316,6 +376,7 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
         if (abort.signal.aborted || !started || generation !== active) return
         await wait(RECONNECT_DELAY_MS)
         if (abort.signal.aborted || !started || generation !== active) return
+        if (kind === "v1") metrics.add("events.reconnects")
         await protocolState.refresh().catch((error) => {
           if (!abort.signal.aborted) throw error
         })
@@ -345,18 +406,19 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
     abort.abort()
     protocolState.dispose()
     flush()
+    stopMetrics?.()
   })
 
   const sdk = createSdkForServer({
     server: server.http,
-    fetch: platform.fetch,
+    fetch: platformFetch,
     throwOnError: true,
   })
-  const currentApi: ServerApi = createApiForServer({ server: server.http, fetch: platform.fetch })
+  const currentApi: ServerApi = createApiForServer({ server: server.http, fetch: platformFetch })
   const legacy = (directory?: string) =>
     createSdkForServer({
       server: server.http,
-      fetch: platform.fetch,
+      fetch: platformFetch,
       throwOnError: true,
       directory,
     })
@@ -385,7 +447,7 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
     createClient(opts: Omit<Parameters<typeof createSdkForServer>[0], "server" | "fetch">) {
       return createSdkForServer({
         server: server.http,
-        fetch: platform.fetch,
+        fetch: platformFetch,
         ...opts,
       })
     },
@@ -396,8 +458,12 @@ export type ServerSDK = ServerSDKBase & {
   ensureDirSdkContext: (directory: string) => ReturnType<typeof createDirSdkContext>
 }
 
-export function createServerSdkContext(server: ServerConnection.Any, scope: ServerScope): ServerSDK {
-  const sdk = createServerSdkContextBase(server, scope)
+export function createServerSdkContext(
+  server: ServerConnection.Any,
+  scope: ServerScope,
+  platformFetch = usePlatform().fetch,
+): ServerSDK {
+  const sdk = createServerSdkContextBase(server, scope, platformFetch)
   return Object.assign(sdk, {
     ensureDirSdkContext: createRefCountMap((dir) => createDirSdkContext(dir, sdk)),
   })

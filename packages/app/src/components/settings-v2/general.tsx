@@ -10,6 +10,7 @@ import { usePlatform } from "@/context/platform"
 import { useUpdaterAction } from "../updater-action"
 import { useSettings, type TabContent, type TabPosition } from "@/context/settings"
 import { ExternalLink } from "../external-link"
+import { SettingsDiagnostics } from "../settings-diagnostics"
 import { SettingsListV2 } from "./parts/list"
 import { SettingsRowV2 } from "./parts/row"
 import { LayoutRetirementNotice, LayoutTransitionToggle } from "./interface-transition"
@@ -620,6 +621,15 @@ export const SettingsGeneralV2: Component<{
         <DisplaySection />
 
         <AdvancedSection />
+
+        <Show when={platform.platform === "web"}>
+          <div class="settings-v2-section">
+            <h3 class="settings-v2-section-title">{language.t("settings.diagnostics.title")}</h3>
+            <SettingsListV2>
+              <SettingsDiagnostics v2 row={SettingsRowV2} toggle={Switch} />
+            </SettingsListV2>
+          </div>
+        </Show>
       </div>
     </>
   )

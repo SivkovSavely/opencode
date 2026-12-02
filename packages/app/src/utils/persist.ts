@@ -5,6 +5,7 @@ import { createResource, onCleanup, type Accessor } from "solid-js"
 import { reconcile, type SetStoreFunction, type Store } from "solid-js/store"
 import { pathKey } from "@/utils/path-key"
 import { ScopedKey, ServerScope, type ServerScope as ServerScopeValue } from "@/utils/server-scope"
+import { metrics } from "@/diagnostics/metrics"
 
 type InitType = Promise<string> | string | null
 type PersistedWithReady<T> = [
@@ -39,11 +40,17 @@ type CacheEntry = { value: string; bytes: number }
 const cache = new Map<string, CacheEntry>()
 const cacheTotal = { bytes: 0 }
 
+function reportCacheSize() {
+  metrics.gauge("persist.cacheEntries", cache.size)
+  metrics.gauge("persist.cacheBytes", cacheTotal.bytes)
+}
+
 function cacheDelete(key: string) {
   const entry = cache.get(key)
   if (!entry) return
   cacheTotal.bytes -= entry.bytes
   cache.delete(key)
+  reportCacheSize()
 }
 
 function cachePrune() {
@@ -52,6 +59,7 @@ function cachePrune() {
     const oldest = cache.keys().next().value as string | undefined
     if (!oldest) return
     cacheDelete(oldest)
+    metrics.add("persist.cacheEvictions")
   }
 }
 
@@ -68,6 +76,7 @@ function cacheSet(key: string, value: string) {
   cache.set(key, { value, bytes })
   cacheTotal.bytes += bytes
   cachePrune()
+  reportCacheSize()
 }
 
 function cacheGet(key: string) {
@@ -84,6 +93,7 @@ function fallbackDisabled(scope: string) {
 
 function fallbackSet(scope: string) {
   fallback.set(scope, true)
+  metrics.gauge("persist.fallbackScopes", fallback.size)
 }
 
 function quota(error: unknown) {
@@ -129,6 +139,7 @@ function evict(storage: Storage, keep: string, value: string) {
 
   for (const item of items) {
     storage.removeItem(item.key)
+    metrics.add("persist.storageEvictions")
     cacheDelete(item.key)
 
     try {
@@ -137,19 +148,21 @@ function evict(storage: Storage, keep: string, value: string) {
       return true
     } catch (error) {
       if (!quota(error)) throw error
+      metrics.add("persist.quotaFailures")
     }
   }
 
   return false
 }
 
-function write(storage: Storage, key: string, value: string) {
+function writeWithQuotaRecovery(storage: Storage, key: string, value: string) {
   try {
     storage.setItem(key, value)
     cacheSet(key, value)
     return true
   } catch (error) {
     if (!quota(error)) throw error
+    metrics.add("persist.quotaFailures")
   }
 
   try {
@@ -160,10 +173,24 @@ function write(storage: Storage, key: string, value: string) {
     return true
   } catch (error) {
     if (!quota(error)) throw error
+    metrics.add("persist.quotaFailures")
   }
 
   const ok = evict(storage, key, value)
   return ok
+}
+
+function write(storage: Storage, key: string, value: string) {
+  if (!metrics.enabled) return writeWithQuotaRecovery(storage, key, value)
+  const started = performance.now()
+  metrics.add("persist.writes")
+  try {
+    const written = writeWithQuotaRecovery(storage, key, value)
+    if (written) metrics.add("persist.writtenBytes", value.length * 2)
+    return written
+  } finally {
+    metrics.add("persist.writeMs", performance.now() - started)
+  }
 }
 
 function snapshot(value: unknown) {
@@ -393,6 +420,7 @@ function localStorageWithPrefix(prefix: string): SyncStorage {
   const item = (key: string) => base + key
   return {
     getItem: (key) => {
+      metrics.add("persist.reads")
       const name = item(key)
       const cached = cacheGet(name)
       if (fallbackDisabled(scope)) return cached ?? null
@@ -437,6 +465,7 @@ function localStorageDirect(): SyncStorage {
   const scope = "direct"
   return {
     getItem: (key) => {
+      metrics.add("persist.reads")
       const cached = cacheGet(key)
       if (fallbackDisabled(scope)) return cached ?? null
 

@@ -33,6 +33,7 @@ import {
   type JSX,
   lazy,
   onCleanup,
+  onMount,
   type ParentProps,
   Show,
 } from "solid-js"
@@ -56,6 +57,7 @@ import { ServerConnection, ServerProvider, serverName, useServer } from "@/conte
 import { SettingsProvider, useSettings } from "@/context/settings"
 import { TabsProvider, useTabs, type DraftTab } from "@/context/tabs"
 import { SDKProvider, useSDK } from "@/context/sdk"
+import { diagnostics } from "@/diagnostics/collector"
 import { WslServersProvider } from "@/wsl/context"
 import DirectoryLayout, { DirectoryDataProvider } from "@/pages/directory-layout"
 import LegacyLayout from "@/pages/layout"
@@ -399,6 +401,12 @@ export function AppBaseProviders(
     onNativeTranslations?: Parameters<typeof LanguageProvider>[0]["onNativeTranslations"]
   }>,
 ) {
+  const platform = usePlatform()
+  onMount(() => {
+    if (platform.platform !== "web") return
+    onCleanup(diagnostics.acquire())
+  })
+
   return (
     <MetaProvider>
       <Font />

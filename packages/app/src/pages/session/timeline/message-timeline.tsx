@@ -80,6 +80,7 @@ import { observeElementOffsetReconnectAware } from "./observe-element-offset"
 import { createTimelineProjection } from "./projection"
 import { MessageComment, SummaryDiff, TimelineRow, TimelineRowMap } from "./rows"
 import { filterVirtualIndexes } from "./virtual-items"
+import { metrics } from "@/diagnostics/metrics"
 import { DialogJumpToMessage } from "./dialog-jump-to-message"
 import type { useSessionQueue } from "@/context/session-queue"
 import { DialogSessionQueue } from "@/components/dialog-session-queue"
@@ -97,6 +98,7 @@ type TimelineRowByTag<T extends TimelineRow.TimelineRow["_tag"]> = Extract<Timel
 
 const timelineFallbackItemSize = 60
 const timelineCache = new Map<string, { measurements: VirtualItem[]; toolOpen: Record<string, boolean | undefined> }>()
+let cachedMeasurements = 0
 
 const taskDescription = (part: PartType, sessionID: string) => {
   if (part.type !== "tool" || part.tool !== "task") return
@@ -581,6 +583,14 @@ export function MessageTimeline(props: {
     () => new Map(virtualizer.getVirtualItems().map((item) => [item.key, item] as const)),
   )
   const virtualRowKeys = createMemo(() => virtualizer.getVirtualItems().map((item) => item.key as string))
+  onCleanup(
+    metrics.source(() => ({
+      "timeline.active": 1,
+      "timeline.rows": timelineRows().length,
+      "timeline.renderedRows": virtualRowKeys().length,
+      "timeline.measurements": virtualizer.itemSizeCache.size,
+    })),
+  )
   createEffect(() => {
     props.setRevealMessage?.((id) => {
       const index = messageRowIndex().get(id)
@@ -620,6 +630,7 @@ export function MessageTimeline(props: {
 
   let overscanFrame: number | undefined
   onMount(() => {
+    metrics.add("timeline.mounts")
     overscanFrame = requestAnimationFrame(() => {
       if (props.shouldAnchorBottom()) virtualizer.scrollToEnd()
       overscanFrame = requestAnimationFrame(() => {
@@ -651,10 +662,21 @@ export function MessageTimeline(props: {
   })
 
   onCleanup(() => {
+    metrics.add("timeline.disposals")
     clearPrependAnchor()
+    cachedMeasurements -= timelineCache.get(ownerSessionKey)?.measurements.length ?? 0
     timelineCache.delete(ownerSessionKey)
-    timelineCache.set(ownerSessionKey, { measurements: virtualizer.takeSnapshot(), toolOpen: { ...toolOpen } })
-    while (timelineCache.size > 16) timelineCache.delete(timelineCache.keys().next().value!)
+    const measurements = virtualizer.takeSnapshot()
+    timelineCache.set(ownerSessionKey, { measurements, toolOpen: { ...toolOpen } })
+    cachedMeasurements += measurements.length
+    while (timelineCache.size > 16) {
+      const key = timelineCache.keys().next().value!
+      cachedMeasurements -= timelineCache.get(key)!.measurements.length
+      timelineCache.delete(key)
+      metrics.add("timeline.cacheEvictions")
+    }
+    metrics.gauge("timeline.cachedSessions", timelineCache.size)
+    metrics.gauge("timeline.cachedMeasurements", cachedMeasurements)
     if (resizePinFrame !== undefined) cancelAnimationFrame(resizePinFrame)
     if (overscanFrame !== undefined) cancelAnimationFrame(overscanFrame)
     props.setRevealMessage?.(() => {})
@@ -1407,7 +1429,10 @@ export function MessageTimeline(props: {
     const [ready, setReady] = createSignal(initialItem.size <= timelineFallbackItemSize || !asyncFile())
     let contentMeasureFrame: number | undefined
 
-    onMount(() => virtualizer.measureElement(element))
+    onMount(() => {
+      metrics.add("timeline.rowMounts")
+      virtualizer.measureElement(element)
+    })
 
     createEffect(
       on(
@@ -1420,6 +1445,7 @@ export function MessageTimeline(props: {
     )
 
     onCleanup(() => {
+      metrics.add("timeline.rowDisposals")
       if (contentMeasureFrame !== undefined) cancelAnimationFrame(contentMeasureFrame)
     })
 

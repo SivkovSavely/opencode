@@ -26,6 +26,7 @@ import { useServerSDK } from "./server-sdk"
 import { SessionRouteKey, SessionStateKey } from "@/utils/server-scope"
 import { createFileTreeStore } from "./file/tree-store"
 import { invalidateFromWatcher } from "./file/watcher"
+import { metrics } from "@/diagnostics/metrics"
 import {
   selectionFromLines,
   type FileState,
@@ -70,6 +71,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
     )
 
     const inflight = new Map<string, Promise<void>>()
+    onCleanup(metrics.source(() => ({ "file.loadsPending": inflight.size })))
     const [store, setStore] = createStore<{
       file: Record<string, FileState>
     }>({

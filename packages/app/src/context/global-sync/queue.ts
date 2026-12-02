@@ -1,3 +1,5 @@
+import { metrics } from "@/diagnostics/metrics"
+
 type QueueInput = {
   paused: () => boolean
   bootstrap: () => Promise<void>
@@ -13,6 +15,7 @@ export function createRefreshQueue(input: QueueInput) {
   let running = false
   let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
+  const stopMetrics = metrics.source(() => ({ "refresh.queued": queued.size + Number(root) }))
 
   const key = input.key ?? ((directory: string) => directory)
 
@@ -40,6 +43,7 @@ export function createRefreshQueue(input: QueueInput) {
     const id = key(directory)
     const existing = queued.get(id)
     if (existing) {
+      metrics.add("refresh.coalesced")
       if (options?.priority && !existing.priority) queued.set(id, { ...existing, priority: true })
       return
     }
@@ -50,6 +54,7 @@ export function createRefreshQueue(input: QueueInput) {
 
   const refresh = () => {
     if (disposed) return
+    if (root) metrics.add("refresh.coalesced")
     root = true
     if (input.paused()) return
     schedule()
@@ -68,12 +73,14 @@ export function createRefreshQueue(input: QueueInput) {
         if (disposed || input.paused()) return
         if (root) {
           root = false
+          metrics.add("refresh.rootStarted")
           await input.bootstrap()
           await tick()
           continue
         }
         const dirs = take(2)
         if (dirs.length === 0) return
+        metrics.add("refresh.directoriesStarted", dirs.length)
         await Promise.all(dirs.map((dir) => Promise.resolve(input.bootstrapInstance(dir))))
         await tick()
       }
@@ -93,6 +100,7 @@ export function createRefreshQueue(input: QueueInput) {
       queued.delete(key(directory))
     },
     dispose() {
+      stopMetrics()
       disposed = true
       root = false
       queued.clear()

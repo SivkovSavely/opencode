@@ -60,6 +60,7 @@ import type {
 import { toggleMcp } from "./global-sync/mcp"
 import { createServerSession, type ServerSession } from "./server-session"
 import { resolveServerProtocol, type ServerProtocolSource } from "@/utils/server-protocol"
+import { metrics } from "@/diagnostics/metrics"
 
 type GlobalStore = {
   ready: boolean
@@ -228,6 +229,13 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
   const booting = new Map<string, Promise<void>>()
   const sessionLoads = new Map<string, Promise<void>>()
   const sessionMeta = new Map<string, { limit: number }>()
+  onCleanup(
+    metrics.source(() => ({
+      "directory.bootPending": booting.size,
+      "directory.sessionListsPending": sessionLoads.size,
+      "directory.sdkEntries": sdkCache.size,
+    })),
+  )
 
   const sdkFor = (directory: string) => {
     const key = directoryKey(directory)
@@ -596,6 +604,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       queryClient.fetchQuery(queryOptionsApi.globalConfig()),
       queryClient.fetchQuery(queryOptionsApi.providers(null)),
       ...Object.entries(children.children).flatMap(([directory, child]) => {
+        metrics.add("refresh.configDirectories")
         const key = directoryKey(directory)
         return [
           retry(async () => {
@@ -627,6 +636,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
 
     if (directory === "global" && eventType === "config.reloaded") {
       const generation = ++configGeneration
+      metrics.add("refresh.configStarted")
       void refreshConfig(generation).catch(() => {
         if (generation !== configGeneration || disposed) return
         showToast({
@@ -638,8 +648,11 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       return
     }
 
+    const trackReducer = !event.current && serverSDK.protocolKind() === "v1"
     if (event.current) session.applyV2(event.current)
+    const sessionStartedAt = trackReducer ? metrics.reducerStart("session") : undefined
     session.apply(event)
+    metrics.reducerEnd("session", sessionStartedAt)
     if (event.type === "session.created" || event.type === "session.updated" || event.type === "session.deleted") {
       homeSessions.apply(event)
     }
@@ -649,6 +662,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
     if (directory === "global") {
       if (eventType === "server.connected" && activeSessionsQuery.data === undefined && !activeSessionsQuery.isFetching)
         void activeSessionsQuery.refetch()
+      const startedAt = trackReducer ? metrics.reducerStart("global") : undefined
       applyGlobalEvent({
         event,
         project: globalStore.project,
@@ -658,6 +672,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
         },
         setGlobalProject: setProjects,
       })
+      metrics.reducerEnd("global", startedAt)
       if (
         eventType === "config.updated" ||
         eventType === "catalog.updated" ||
@@ -700,6 +715,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
     if (eventType === "mcp.status.changed") void queryClient.invalidateQueries(queryOptionsApi.mcp(key))
     if (eventType === "mcp.resources.changed") void queryClient.invalidateQueries(queryOptionsApi.mcpResources(key))
     const [store, setStore] = existing
+    const startedAt = trackReducer ? metrics.reducerStart("directory") : undefined
     applyDirectoryEvent({
       event,
       directory,
@@ -721,6 +737,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
         void queryClient.fetchQuery(queryOptionsApi.references(key))
       },
     })
+    metrics.reducerEnd("directory", startedAt)
   })
 
   onCleanup(unsub)

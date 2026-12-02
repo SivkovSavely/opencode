@@ -339,7 +339,10 @@ describe("i18n parity", () => {
         const missing = Object.keys(source).filter(
           (key) =>
             !Object.hasOwn(target, key) &&
-            !(domain.name === "app" && (appFallbackKeys.has(key) || key.startsWith("tabs.group."))),
+            !(
+              domain.name === "app" &&
+              (appFallbackKeys.has(key) || key.startsWith("tabs.group.") || key.startsWith("settings.diagnostics."))
+            ),
         )
         const extra = Object.keys(target)
           .filter((key) => !Object.hasOwn(source, key))
