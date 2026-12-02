@@ -54,12 +54,10 @@ diff --git a/src/openai-language-model-capabilities.ts b/src/openai-language-mod
 index cf0eed11ea38d58d478bd52dd52ee55e00ac3b5a..452ac7999ed6f7779b581a60e52d3769d9d3a966 100644
 --- a/src/openai-language-model-capabilities.ts
 +++ b/src/openai-language-model-capabilities.ts
-@@ -25,7 +25,8 @@ export function getOpenAILanguageModelCapabilities(
+@@ -25,4 +25,5 @@ export function getOpenAILanguageModelCapabilities(
        !modelId.startsWith('gpt-5-chat') &&
        !modelId.startsWith('gpt-5.4-nano')) ||
      modelId.startsWith('o3') ||
 -    modelId.startsWith('o4-mini');
 +    modelId.startsWith('o4-mini') ||
 +    /^gpt-6(?:\.\d+)?(?:-|$)/.test(modelId);
-   // Use allowlist approach: only known reasoning models should use 'developer' role
-   // This prevents issues with fine-tuned models, third-party models, and custom models
