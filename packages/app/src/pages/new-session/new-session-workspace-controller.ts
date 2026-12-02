@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal } from "solid-js"
+import { createQuery, skipToken } from "@tanstack/solid-query"
 import { useSDK } from "@/context/sdk"
-import { useServerSync } from "@/context/server-sync"
 import { useSync } from "@/context/sync"
 
 // const workspaceBarEnabled = import.meta.env.VITE_OPENCODE_CHANNEL !== "prod"
@@ -29,13 +29,9 @@ export function normalizeNewSessionWorktree(value: string, directory: string, pr
   return value
 }
 
-export function resolveNewSessionBranch(input: {
-  worktree: string
-  local?: string
-  worktreeBranch: (worktree: string) => string | undefined
-}) {
-  if (input.worktree === "main" || input.worktree === "create") return input.local
-  return input.worktreeBranch(input.worktree) ?? input.local
+export function resolveNewSessionGitDirectory(worktree: string, projectWorktree: string | undefined) {
+  if (worktree === "main" || worktree === "create") return projectWorktree
+  return worktree
 }
 
 export function createNewSessionWorkspaceListController<Client extends object>(input: {
@@ -118,7 +114,6 @@ export function createNewSessionWorkspaceController(input: {
 }) {
   const sdk = useSDK()
   const sync = useSync()
-  const serverSync = useServerSync()
   const workspaceList = createNewSessionWorkspaceListController({
     current: () => {
       const client = sdk()
@@ -156,6 +151,8 @@ export function createNewSessionWorkspaceController(input: {
   const resolveSubmission = () => {
     const client = sdk()
     const selected = input.selectedWorktree()
+    // Let submission report the creation error if the canonical source is unknown.
+    if (selected === "create") return selected
     const destination = () =>
       visible() ? normalizeNewSessionWorktree(value(), client.directory, sync().project?.worktree) : "main"
     if (selected && !sync().project) return Promise.resolve(undefined)
@@ -173,14 +170,25 @@ export function createNewSessionWorkspaceController(input: {
     })
   }
   const projectRoot = createMemo(() => sync().project?.worktree ?? sdk().directory)
-  const localBranch = createMemo(() => serverSync().child(projectRoot())[0].vcs?.branch)
-  const branch = createMemo(() =>
-    resolveNewSessionBranch({
-      worktree: value(),
-      local: localBranch(),
-      worktreeBranch: (worktree) => serverSync().child(worktree)[0].vcs?.branch,
-    }),
-  )
+  const gitQuery = createQuery(() => {
+    const client = sdk()
+    const selection = value()
+    const project = sync().project
+    const directory = visible() ? resolveNewSessionGitDirectory(selection, project?.worktree) : undefined
+    return {
+      queryKey: [client.scope, client.url, project?.id, directory, "draft-git-head", selection],
+      queryFn: directory
+        ? async ({ signal }: { signal: AbortSignal }) =>
+            (await client.client.vcs.get({ directory, checkoutRoot: "true" }, { signal })).data ?? null
+        : skipToken,
+      // Same-branch commits can change only a shared Git ref and never reach the HEAD watcher.
+      refetchInterval: directory ? 5_000 : false,
+      refetchOnMount: "always" as const,
+      refetchOnWindowFocus: true,
+      refetchOnReconnect: true,
+      retry: false,
+    }
+  })
 
   return {
     selection: {
@@ -196,7 +204,8 @@ export function createNewSessionWorkspaceController(input: {
     },
     bar: {
       visible,
-      branch,
+      // Git status is optional and must not suspend the composer while it loads.
+      git: () => (gitQuery.isSuccess ? gitQuery.data : undefined),
     },
   }
 }

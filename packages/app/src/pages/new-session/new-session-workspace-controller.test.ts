@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   createNewSessionWorkspaceListController,
   normalizeNewSessionWorktree,
-  resolveNewSessionBranch,
+  resolveNewSessionGitDirectory,
   resolveNewSessionWorktree,
 } from "./new-session-workspace-controller"
 
@@ -192,13 +192,10 @@ describe("new session workspace selection", () => {
     expect(normalizeNewSessionWorktree("main", "/project", "/project")).toBe("main")
   })
 
-  test("falls back to the local branch for main, create, and unknown worktrees", () => {
-    const branch = (worktree: string) => (worktree === "/project/feature" ? "feature" : undefined)
-    expect(resolveNewSessionBranch({ worktree: "main", local: "dev", worktreeBranch: branch })).toBe("dev")
-    expect(resolveNewSessionBranch({ worktree: "create", local: "dev", worktreeBranch: branch })).toBe("dev")
-    expect(resolveNewSessionBranch({ worktree: "/project/feature", local: "dev", worktreeBranch: branch })).toBe(
-      "feature",
-    )
-    expect(resolveNewSessionBranch({ worktree: "/missing", local: "dev", worktreeBranch: branch })).toBe("dev")
+  test("uses the canonical checkout only for Local and New workspace", () => {
+    expect(resolveNewSessionGitDirectory("main", "/project")).toBe("/project")
+    expect(resolveNewSessionGitDirectory("create", "/project")).toBe("/project")
+    expect(resolveNewSessionGitDirectory("/linked", "/project")).toBe("/linked")
+    expect(resolveNewSessionGitDirectory("create", undefined)).toBeUndefined()
   })
 })

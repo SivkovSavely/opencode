@@ -59,15 +59,14 @@ export function NewSessionView(props: {
                     <PromptProjectSelector controller={props.project} placement="bottom" />
                     <Show
                       when={props.workspace.bar.visible()}
-                      fallback={
-                        <PromptGitStatus branch={props.workspace.bar.branch()} noGit={!props.workspace.project.git()} />
-                      }
+                      fallback={<PromptGitStatus noGit={!props.workspace.project.git()} />}
                     >
                       <PromptWorkspaceSelector
                         value={props.workspace.selection.value()}
                         projectRoot={props.workspace.project.root()}
                         workspaces={props.workspace.project.workspaces()}
-                        branch={props.workspace.bar.branch()}
+                        branch={props.workspace.bar.git()?.branch ?? undefined}
+                        commit={props.workspace.bar.git()?.commit}
                         onChange={props.workspace.selection.set}
                         onOpen={() => void props.workspace.project.refreshWorkspaces()}
                         onDone={props.input.restoreFocus}

@@ -35,6 +35,12 @@ export type Base = {
   readonly ref: string
 }
 
+export type Head = {
+  readonly branch?: string
+  readonly commit?: string
+  readonly error?: string
+}
+
 export type Item = {
   readonly file: string
   readonly code: string
@@ -75,6 +81,7 @@ export interface Options {
 export interface Interface {
   readonly run: (args: string[], opts: Options) => Effect.Effect<Result>
   readonly branch: (cwd: string) => Effect.Effect<string | undefined>
+  readonly head: (cwd: string, checkoutRoot?: boolean) => Effect.Effect<Head>
   readonly prefix: (cwd: string) => Effect.Effect<string>
   readonly defaultBranch: (cwd: string) => Effect.Effect<Base | undefined>
   readonly hasHead: (cwd: string) => Effect.Effect<boolean>
@@ -166,6 +173,34 @@ const layer = Layer.effect(
       if (result.exitCode !== 0) return
       const text = out(result)
       return text || undefined
+    })
+
+    const head = Effect.fn("Git.head")(function* (cwd: string, checkoutRoot?: boolean): Effect.fn.Return<Head> {
+      // An explicit Git directory prevents discovery from walking up into an enclosing checkout.
+      const args = checkoutRoot ? ["--git-dir=.git", "--work-tree=."] : []
+      const symbolicHead = () => run([...args, "symbolic-ref", "--quiet", "HEAD"], { cwd })
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const symbolic = yield* symbolicHead()
+        if (symbolic.exitCode !== 0 && symbolic.exitCode !== 1) {
+          return { error: symbolic.stderr.toString("utf8").trim() }
+        }
+
+        // Resolve the captured ref and remove only the output terminator: Git allows Unicode whitespace in refs.
+        const ref = symbolic.exitCode === 0 ? symbolic.text().replace(/\r?\n$/, "") : undefined
+        const branch = ref?.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : undefined
+        // rev-parse can fall back to tags even with a fully qualified unborn branch ref.
+        const exact = ref ? yield* run([...args, "show-ref", "--verify", "--hash", "--", ref], { cwd }) : undefined
+        if (exact && exact.exitCode !== 0) return { branch, error: exact.stderr.toString("utf8").trim() }
+        const result = yield* run([...args, "rev-parse", "--verify", `${exact ? out(exact) : "HEAD"}^{commit}`], {
+          cwd,
+        })
+        // A checkout could attach HEAD between the two commands. Discard that mixed snapshot.
+        if (symbolic.exitCode === 1 && (yield* symbolicHead()).exitCode !== 1) continue
+        return result.exitCode === 0
+          ? { branch, commit: out(result) }
+          : { branch, error: result.stderr.toString("utf8").trim() }
+      }
+      return { error: "HEAD changed while resolving its commit" }
     })
 
     const prefix = Effect.fn("Git.prefix")(function* (cwd: string) {
@@ -326,6 +361,7 @@ const layer = Layer.effect(
     return Service.of({
       run,
       branch,
+      head,
       prefix,
       defaultBranch,
       hasHead,

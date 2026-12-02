@@ -65,6 +65,8 @@ let availableModels: { id: string; provider: { id: string }; variants: Record<st
 let params: { id?: string } = {}
 let search: { draftId?: string } = {}
 let selected = "/repo/worktree-a"
+let draftDirectory = "/repo/main"
+let project: { id: string; worktree: string; vcs: string } | undefined
 let variant: string | undefined
 let selectedVariant: string | null | undefined
 let admittedModel: Extract<Message, { role: "user" }>["model"] | undefined
@@ -72,6 +74,7 @@ let parentID: string | undefined
 let permissionServer = "server-a"
 let createSessionGate: Promise<void> | undefined
 let createWorktreeGate: Promise<void> | undefined
+let onWorktreeCreate = () => {}
 let promptGate: Promise<void> | undefined
 let promptError: Error | undefined
 let promptErrorDirectory: string | undefined
@@ -79,6 +82,7 @@ let sessionCreateError: Error | undefined
 let sessionIDOverride: string | undefined
 let worktreeCreateError: Error | undefined
 let worktreeCreateReady: boolean | undefined
+let strictCheckoutSupported = true
 let onPromptStarted: () => void = () => undefined
 let onImageEncodingStarted: () => void = () => undefined
 let imageGate: Promise<void> | undefined
@@ -231,9 +235,11 @@ const clientFor = (directory: string) => {
       command: async () => ({ data: undefined }),
       abort: async () => ({ data: undefined }),
     },
+    vcs: { get: async () => ({ data: { branch: "main", checkoutRoot: strictCheckoutSupported || undefined } }) },
     worktree: {
       create: async (input: unknown) => {
         createdWorktrees.push(input)
+        onWorktreeCreate()
         await createWorktreeGate
         if (worktreeCreateError) throw worktreeCreateError
         return {
@@ -366,7 +372,7 @@ beforeAll(async () => {
       const sdk = {
         scope: "local",
         protocol: Promise.resolve("v1"),
-        directory: "/repo/main",
+        directory: draftDirectory,
         client: rootClient,
         api: rootClient.api,
         apiForDirectory: (directory: string) => clientFor(directory).api,
@@ -381,6 +387,9 @@ beforeAll(async () => {
 
   mock.module("@/context/sync", () => ({
     useSync: () => () => ({
+      get project() {
+        return project
+      },
       data: {
         command: commands,
         agent: availableAgents,
@@ -503,6 +512,8 @@ beforeEach(() => {
   sentShell.length = 0
   syncedDirectories.length = 0
   selected = "/repo/worktree-a"
+  draftDirectory = "/repo/main"
+  project = { id: "project", worktree: "/repo/main", vcs: "git" }
   variant = undefined
   selectedVariant = undefined
   parentID = undefined
@@ -514,6 +525,8 @@ beforeEach(() => {
   promptErrorDirectory = undefined
   sessionCreateError = undefined
   worktreeCreateError = undefined
+  strictCheckoutSupported = true
+  onWorktreeCreate = () => {}
   worktreeCreateReady = true
   onPromptStarted = () => undefined
   onImageEncodingStarted = () => undefined
@@ -1152,6 +1165,27 @@ describe("native queue submission", () => {
     expect(promptResets).toBe(0)
     expect(promptValue[0]).toMatchObject({ content: "next draft" })
   })
+  test("uses the current model after changing workspaces following a queue failure", async () => {
+    selected = "main"
+    sessionIDOverride = "ses_local_queue"
+    const current = { id: "old-model", provider: { id: "provider" } }
+    availableModels.push(...["old-model", "new-model"].map((id) => ({ id, provider: current.provider, variants: {} })))
+    const submit = createSubmit({
+      model: { current: () => current, variant: { current: () => variant, selected: () => variant } } as ModelSelection,
+    })
+    queueError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"), "queue")
+    selected = "create"
+    sessionIDOverride = "ses_workspace_queue"
+    current.id = "new-model"
+    queueError = undefined
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs[0]).toMatchObject({ payload: { model: { modelID: "old-model" } } })
+    expect(queuedInputs[1]).toMatchObject({
+      sessionID: "ses_workspace_queue",
+      payload: { model: { modelID: "new-model" } },
+    })
+  })
   test("preserves edits during a new-session queue handoff", async () => {
     selected = "main"
     sessionIDOverride = "ses_new_queue"
@@ -1499,6 +1533,38 @@ describe("native queue submission", () => {
 })
 
 describe("prompt submit worktree selection", () => {
+  test("does not create on a server that ignores strict checkout selection", async () => {
+    selected = "create"
+    strictCheckoutSupported = false
+    await createSubmit().handleSubmit(new Event("submit"))
+
+    expect(createdWorktrees).toEqual([])
+    expect(createdSessions).toEqual([])
+    expect(toasts).toContainEqual(expect.objectContaining({ title: "prompt.toast.worktreeCreateFailed.title" }))
+  })
+
+  test("creates from the canonical checkout when the draft inherits a linked workspace", async () => {
+    draftDirectory = "/repo/worktree-a"
+    selected = "create"
+    await createSubmit().handleSubmit(new Event("submit"))
+
+    expect(createdWorktrees).toEqual([
+      { directory: "/repo/main", worktreeCreateInput: { waitUntilReady: true, checkoutRoot: true } },
+    ])
+    expect(sentPrompts).toEqual([newWorktreeDirectory])
+  })
+
+  test("does not fall back to the draft directory when the canonical source is unknown", async () => {
+    draftDirectory = "/repo/worktree-a"
+    selected = "create"
+    project = undefined
+    await createSubmit().handleSubmit(new Event("submit"))
+
+    expect(createdWorktrees).toEqual([])
+    expect(createdSessions).toEqual([])
+    expect(toasts).toContainEqual(expect.objectContaining({ title: "prompt.toast.worktreeCreateFailed.title" }))
+  })
+
   test("waits for initial main-session admission and reuses the session after failure", async () => {
     selected = "main"
     const release = Promise.withResolvers<void>()
@@ -1545,7 +1611,9 @@ describe("prompt submit worktree selection", () => {
     releaseWorktree()
     await promptStarted
 
-    expect(createdWorktrees).toEqual([{ directory: "/repo/main", worktreeCreateInput: { waitUntilReady: true } }])
+    expect(createdWorktrees).toEqual([
+      { directory: "/repo/main", worktreeCreateInput: { waitUntilReady: true, checkoutRoot: true } },
+    ])
     expect(sessionCreateInputs[0]?.location).toEqual({ directory: newWorktreeDirectory })
     expect(sessionCreateCallers).toEqual([newWorktreeDirectory])
     expect(sentPrompts).toEqual([newWorktreeDirectory])
@@ -1682,6 +1750,8 @@ describe("prompt submit worktree selection", () => {
 
   test("removes a worktree returned after cancellation", async () => {
     selected = "create"
+    const started = Promise.withResolvers<void>()
+    onWorktreeCreate = started.resolve
     let releaseWorktree = () => {}
     createWorktreeGate = new Promise<void>((resolve) => {
       releaseWorktree = resolve
@@ -1689,6 +1759,7 @@ describe("prompt submit worktree selection", () => {
     const submit = createSubmit()
     const request = submit.handleSubmit({ preventDefault: () => undefined } as unknown as Event)
 
+    await started.promise
     await submit.abort()
     releaseWorktree()
     await request

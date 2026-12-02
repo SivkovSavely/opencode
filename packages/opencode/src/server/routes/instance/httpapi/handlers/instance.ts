@@ -37,13 +37,6 @@ export const instanceHandlers = HttpApiBuilder.group(InstanceHttpApi, "instance"
       }
     })
 
-    const getVcs = Effect.fn("InstanceHttpApi.vcs")(function* () {
-      const [branch, default_branch] = yield* Effect.all([vcs.branch(), vcs.defaultBranch()], {
-        concurrency: "unbounded",
-      })
-      return { branch, default_branch }
-    })
-
     const getVcsStatus = Effect.fn("InstanceHttpApi.vcsStatus")(function* () {
       return yield* vcs.status()
     })
@@ -96,7 +89,7 @@ export const instanceHandlers = HttpApiBuilder.group(InstanceHttpApi, "instance"
     return handlers
       .handle("dispose", dispose)
       .handle("path", getPath)
-      .handle("vcs", getVcs)
+      .handle("vcs", ({ query }) => vcs.info(query.checkoutRoot === "true"))
       .handle("vcsStatus", getVcsStatus)
       .handle("vcsDiff", getVcsDiff)
       .handle("vcsDiffRaw", getVcsDiffRaw)

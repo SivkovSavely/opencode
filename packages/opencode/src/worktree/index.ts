@@ -32,6 +32,9 @@ export type Info = Schema.Schema.Type<typeof Info>
 
 export const CreateInput = Schema.Struct({
   name: Schema.optional(Schema.String),
+  checkoutRoot: Schema.optional(
+    Schema.Boolean.annotate({ description: "Require the requested directory itself to be the source checkout" }),
+  ),
   waitUntilReady: Schema.optional(
     Schema.Boolean.annotate({ description: "Wait for worktree checkout and instance bootstrap before returning" }),
   ),
@@ -127,7 +130,7 @@ export interface Interface {
   readonly createFromInfo: (
     info: Info,
     startCommand?: string,
-    options?: { waitUntilReady?: boolean },
+    options?: { waitUntilReady?: boolean; checkoutRoot?: boolean },
   ) => Effect.Effect<void, Error>
   readonly create: (input?: CreateInput) => Effect.Effect<Info, Error>
   readonly canonical: (directory: string) => Effect.Effect<string>
@@ -222,21 +225,47 @@ const layer: Layer.Layer<
       return yield* candidate({ root, name: input?.name ? slugify(input.name) : "", detached: input?.detached })
     })
 
-    const setup = Effect.fnUntraced(function* (info: Info, onCreated: () => void) {
+    const setup = Effect.fnUntraced(function* (info: Info, onCreated: () => void, checkoutRoot?: boolean) {
       const ctx = yield* InstanceState.context
+      const sourceDirectory = checkoutRoot ? ctx.directory : ctx.worktree
+      const head = yield* gitSvc.head(sourceDirectory, checkoutRoot)
+      const source = `${sourceDirectory}${head.branch ? ` (branch ${head.branch})` : ""}`
+      const details = {
+        project: ctx.project.id,
+        sourceDirectory,
+        sourceBranch: head.branch ?? null,
+        sourceCommit: head.commit ?? null,
+        directory: info.directory,
+        branch: info.branch ?? null,
+      }
+      if (!head.commit) {
+        const message = `Cannot create a worktree from ${source}: no commit at HEAD or the source checkout is unavailable.`
+        yield* Effect.logWarning("worktree source resolution failed", { ...details, error: head.error })
+        return yield* new CreateFailedError({ message: head.error ? `${message}\n${head.error}` : message })
+      }
+
       const created = yield* git(
-        info.branch
-          ? ["worktree", "add", "--no-checkout", "-b", info.branch, info.directory]
-          : ["worktree", "add", "--no-checkout", "--detach", info.directory, "HEAD"],
-        { cwd: ctx.worktree },
+        [
+          ...(checkoutRoot ? ["--git-dir=.git", "--work-tree=."] : []),
+          "worktree",
+          "add",
+          "--no-checkout",
+          ...(info.branch ? ["-b", info.branch] : ["--detach"]),
+          info.directory,
+          head.commit,
+        ],
+        { cwd: sourceDirectory },
       )
       if (created.code !== 0) {
+        const error = created.stderr.trim() || created.text.trim() || `Git exited with code ${created.code}`
+        yield* Effect.logWarning("git worktree add failed", { ...details, error })
         return yield* new CreateFailedError({
-          message: created.stderr || created.text || "Failed to create git worktree",
+          message: `Failed to create worktree at ${info.directory} from ${source} at ${head.commit}: ${error}`,
         })
       }
 
       onCreated()
+      yield* Effect.logInfo("created git worktree", details)
       yield* project.addSandbox(ctx.project.id, info.directory).pipe(Effect.catch(() => Effect.void))
     })
 
@@ -299,14 +328,14 @@ const layer: Layer.Layer<
     const createFromInfo = Effect.fn("Worktree.createFromInfo")(function* (
       info: Info,
       startCommand?: string,
-      options?: { waitUntilReady?: boolean },
+      options?: { waitUntilReady?: boolean; checkoutRoot?: boolean },
     ) {
       let setupComplete = false
       yield* Effect.acquireUseRelease(
         Effect.succeed(info),
         () =>
           Effect.gen(function* () {
-            yield* setup(info, () => (setupComplete = true))
+            yield* setup(info, () => (setupComplete = true), options?.checkoutRoot)
             if (options?.waitUntilReady) {
               const failure = yield* initialize(info)
               if (failure) return yield* new CreateFailedError({ message: failure })
@@ -340,7 +369,10 @@ const layer: Layer.Layer<
 
     const create = Effect.fn("Worktree.create")(function* (input?: CreateInput) {
       const info = yield* makeWorktreeInfo({ name: input?.name })
-      yield* createFromInfo(info, input?.startCommand, { waitUntilReady: input?.waitUntilReady })
+      yield* createFromInfo(info, input?.startCommand, {
+        waitUntilReady: input?.waitUntilReady,
+        checkoutRoot: input?.checkoutRoot,
+      })
       return input?.waitUntilReady ? { ...info, ready: true } : info
     })
 

@@ -50,8 +50,7 @@ type ActiveSubmission = {
 }
 
 type PendingNewSession = {
-  projectDirectory: string
-  selection: string
+  workspaceKey: string
   directory: string
   ready?: boolean
   session?: Session
@@ -67,7 +66,7 @@ function createSubmissionRuntime() {
     submitting: new Set<string>(),
     activeSubmissions: new Map<string, ActiveSubmission>(),
     pendingNewSessions: new Map<string, PendingNewSession>(),
-    queueRetries: new Map<string, { id: string; source: string; signature: string; payload: SessionQueueV1Payload }>(),
+    queueRetries: new Map<string, { id: string; signature: string; payload: SessionQueueV1Payload }>(),
   }
 }
 
@@ -495,6 +494,13 @@ export function createPromptSubmit(input: PromptSubmitInput) {
   ) => {
     const sourceSDK = sdk()
     const sourceSync = serverSync()
+    const sourceDirectorySync = sync()
+    const draftDirectory = sourceSDK.directory
+    const isNewSession = !params.id
+    const project = isNewSession ? sourceDirectorySync.project : undefined
+    const projectID = project?.id
+    const canonicalDirectory = project?.worktree
+    const creationSource = project?.vcs === "git" ? canonicalDirectory : undefined
     const initialDraft = initialDraftID ? tabs.draft(initialDraftID) : undefined
     const initialDraftServer = initialDraft?.server
     const initialDraftDirectory = initialDraft?.directory
@@ -644,6 +650,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const model = { modelID: currentModel.id, providerID: currentModel.provider.id }
     const agent = currentAgent.name
     const enqueue = delivery === "queue" || queueCommand?.type === "enqueue"
+    const requestedWorktree = isNewSession ? input.newSessionWorktree?.() || "main" : "main"
     const pendingEdit = mode === "normal" ? pendingModelSelectionEdit(sourceSDK, params.id) : undefined
     const reconciling = !enqueue && pendingEdit && local.session.reconcilingEdit()
     if (reconciling) {
@@ -670,11 +677,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       mode,
       queueCommand?.type === "enqueue" ? queueCommand.front : undefined,
     ])
-    const retry = enqueue
-      ? Array.from(queueRetries.values()).find(
-          (item) => item.source === initialKey && item.signature === queueSignature,
-        )
-      : undefined
     const queuedCommand = commandBody(queueCommand?.type === "enqueue" ? queueCommand.body : text)
     const commands = sync().data.command.slice()
     const executionBase = contemplatedPromptSelection({
@@ -686,30 +688,12 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       commands: mode === "normal" ? commands : [],
       agents: sync().data.agent,
     })
-    const resolved = retry
-      ? { model: retry.payload.model ?? model, variant: retry.payload.variant }
-      : resolvePromptSelection(
-          executionBase,
-          selection,
-          available.map((item) => ({
-            providerID: item.provider.id,
-            modelID: item.id,
-            variants: Object.keys(item.variants ?? {}),
-          })),
-        )
-    if ("error" in resolved) {
-      showToast({ title: language.t("common.requestFailed"), description: language.t(resolved.error!) })
-      return
-    }
-
     const steering = !enqueue && input.working()
     const sessionInfo = input.info()
-    const isNewSession = !params.id
     const shouldAutoAccept = isNewSession && input.autoAccept()
     const permissionState = permission.currentServerState()
     if (!enqueue) setPreparing(true)
 
-    const requestedWorktree = isNewSession ? input.newSessionWorktree?.() || "main" : "main"
     let worktreeSelection: string
     if (typeof requestedWorktree !== "string") {
       const controller = new AbortController()
@@ -721,7 +705,14 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         controller.signal.removeEventListener("abort", onAbort)
         if (validatingWorktree === controller) validatingWorktree = undefined
       })
-      if (controller.signal.aborted || destinationKey() !== initialKey || sdk() !== sourceSDK || !draftUnchanged())
+      if (
+        controller.signal.aborted ||
+        destinationKey() !== initialKey ||
+        sdk() !== sourceSDK ||
+        !draftUnchanged() ||
+        projectID !== sourceDirectorySync.project?.id ||
+        canonicalDirectory !== sourceDirectorySync.project?.worktree
+      )
         return
       if (!resolved) {
         showToast({ title: language.t("common.requestFailed") })
@@ -731,14 +722,54 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       worktreeSelection = resolved
     } else worktreeSelection = requestedWorktree
 
+    if (isNewSession && worktreeSelection === "create" && !creationSource) {
+      showToast({
+        title: language.t("prompt.toast.worktreeCreateFailed.title"),
+        description: language.t("common.requestFailed"),
+      })
+      return
+    }
+
+    const workspaceKey = ScopedKey.from(
+      sourceSDK.scope,
+      sourceSDK.url,
+      projectID ?? "",
+      draftDirectory,
+      canonicalDirectory ?? "",
+      worktreeSelection,
+    )
+    const prepared = pendingNewSessions.get(initialKey)
+    const reuse = isNewSession && prepared?.workspaceKey === workspaceKey ? prepared : undefined
+    const queueKey = (directory: string, sessionID: string) =>
+      JSON.stringify([workspaceKey, directory, sessionID, initialKey])
+    const retryID = isNewSession ? reuse?.session?.id : params.id
+    const retry =
+      enqueue && retryID ? queueRetries.get(queueKey(reuse?.directory ?? draftDirectory, retryID)) : undefined
+    const resolved =
+      retry?.signature === queueSignature
+        ? { model: retry.payload.model ?? model, variant: retry.payload.variant }
+        : resolvePromptSelection(
+            executionBase,
+            selection,
+            available.map((item) => ({
+              providerID: item.provider.id,
+              modelID: item.id,
+              variants: Object.keys(item.variants ?? {}),
+            })),
+          )
+    if ("error" in resolved) {
+      showToast({ title: language.t("common.requestFailed"), description: language.t(resolved.error!) })
+      return
+    }
+
     input.addToHistory(currentPrompt, mode)
     input.resetHistoryNavigation()
 
-    const projectDirectory = sourceSDK.directory
     const removeCreatedWorktree = async (directory: string) => {
+      if (!creationSource) return
       await sourceSDK.client.worktree
         .remove({
-          directory: projectDirectory,
+          directory: creationSource,
           worktreeRemoveInput: { directory },
         })
         .catch((err) =>
@@ -760,24 +791,25 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       }
       await removeCreatedWorktree(directory)
     }
-    const prepared = pendingNewSessions.get(initialKey)
-    const reuse =
-      isNewSession && prepared?.projectDirectory === projectDirectory && prepared.selection === worktreeSelection
-        ? prepared
-        : undefined
     if (!reuse) pendingNewSessions.delete(initialKey)
 
-    let sessionDirectory = reuse?.directory ?? projectDirectory
+    let sessionDirectory = reuse?.directory ?? (isNewSession ? (canonicalDirectory ?? draftDirectory) : draftDirectory)
     let worktreeReady = reuse?.ready === true
 
     if (isNewSession) {
-      if (worktreeSelection === "create" && !reuse) {
-        const createdWorktree = await sourceSDK.client.worktree
-          .create(
-            { directory: projectDirectory, worktreeCreateInput: { waitUntilReady: true } },
-            { signal: controller?.signal },
-          )
-          .then((x) => x.data)
+      if (worktreeSelection === "create" && creationSource && !reuse) {
+        const signal = controller?.signal
+        const createdWorktree = await sourceSDK.client.vcs
+          .get({ directory: creationSource, checkoutRoot: "true" }, { signal })
+          .then(async ({ data }) => {
+            // Older servers ignore the strict option. Do not send a create request to them.
+            if (signal?.aborted || data?.checkoutRoot !== true) return undefined
+            const result = await sourceSDK.client.worktree.create(
+              { directory: creationSource, worktreeCreateInput: { waitUntilReady: true, checkoutRoot: true } },
+              { signal },
+            )
+            return result.data
+          })
           .catch((err) => {
             if (controller?.signal.aborted) return undefined
             showToast({
@@ -804,8 +836,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         createdDirectory = sessionDirectory
         worktreeReady = createdWorktree.ready === true
         pendingNewSessions.set(initialKey, {
-          projectDirectory,
-          selection: worktreeSelection,
+          workspaceKey,
           directory: sessionDirectory,
           ready: worktreeReady,
         })
@@ -819,8 +850,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           }
           worktreeReady = true
           pendingNewSessions.set(initialKey, {
-            projectDirectory,
-            selection: worktreeSelection,
+            workspaceKey,
             directory: sessionDirectory,
             ready: true,
             session: reuse?.session,
@@ -841,7 +871,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         sessionDirectory = worktreeSelection
       }
 
-      if (sessionDirectory !== projectDirectory) {
+      if (sessionDirectory !== draftDirectory) {
         sourceSync.child(sessionDirectory)
       }
     }
@@ -870,8 +900,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         session = created
         createdNewSession = true
         pendingNewSessions.set(initialKey, {
-          projectDirectory,
-          selection: worktreeSelection,
+          workspaceKey,
           directory: sessionDirectory,
           ready: worktreeReady,
           session: created,
@@ -883,8 +912,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         await sessionApi.remove({ sessionID: session.id, directory: sessionDirectory }).catch(() => {})
         if (worktreeSelection === "create") {
           pendingNewSessions.set(initialKey, {
-            projectDirectory,
-            selection: worktreeSelection,
+            workspaceKey,
             directory: sessionDirectory,
             ready: worktreeReady,
           })
@@ -900,7 +928,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       return
     }
 
-    const forceDefaultVariant = !!sync().session.get(session.id)?.parentID && variant === undefined
+    const forceDefaultVariant = !!sourceDirectorySync.session.get(session.id)?.parentID && variant === undefined
     const commentItems = context.filter((item) => item.type === "file" && !!item.comment?.trim())
     const interruptStoppedSubmission = async () => {
       if (!active.abort?.signal.aborted) return
@@ -982,7 +1010,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
 
     if (enqueue) {
       try {
-        const key = ScopedKey.from(sourceSDK.scope, sessionDirectory, session.id, initialKey)
+        const key = queueKey(sessionDirectory, session.id)
         const front = queueCommand?.type === "enqueue" ? queueCommand.front : undefined
         const signature = queueSignature
         const previous = queueRetries.get(key)
@@ -991,7 +1019,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
             ? previous
             : {
                 id: Identifier.ascending("message"),
-                source: initialKey,
                 signature,
                 payload: await queuePayload(
                   {
@@ -1066,7 +1093,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       const customCommand = commands.find((c) => c.name === commandName && c.source !== "skill")
       if (customCommand) {
         const messageID = Identifier.ascending("message")
-        if (!steering) serverSync().session.set("session_status", session.id, { type: "busy" })
+        if (!steering) sourceSync.session.set("session_status", session.id, { type: "busy" })
         if (isNewSession) active.session = { sessionID: session.id, api: sessionApi }
         try {
           const files = await commandFiles(draft)
@@ -1092,7 +1119,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           if (isNewSession) await promoteSession()
           if (!isNewSession) clearInput(true)
         } catch (err) {
-          if (!steering) serverSync().session.set("session_status", session.id, { type: "idle" })
+          if (!steering) sourceSync.session.set("session_status", session.id, { type: "idle" })
           showToast({
             title: language.t("prompt.toast.commandSendFailed.title"),
             description: formatServerError(err, language.t, language.t("common.requestFailed")),
@@ -1105,7 +1132,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const messageID = Identifier.ascending("message")
 
     const removeOptimisticMessage = () => {
-      sync().session.optimistic.remove({
+      sourceDirectorySync.session.optimistic.remove({
         directory: sessionDirectory,
         sessionID: session.id,
         messageID,
@@ -1116,14 +1143,14 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       const worktree = WorktreeState.get(sourceSDK.scope, sessionDirectory)
       if (!worktree || worktree.status !== "pending") return true
 
-      if (!steering && sessionDirectory === projectDirectory) {
-        sync().set("session_status", session.id, { type: "busy" })
+      if (!steering && sessionDirectory === draftDirectory) {
+        sourceDirectorySync.set("session_status", session.id, { type: "busy" })
       }
 
       const controller = new AbortController()
       const cleanup = () => {
-        if (!steering && sessionDirectory === projectDirectory) {
-          sync().set("session_status", session.id, { type: "idle" })
+        if (!steering && sessionDirectory === draftDirectory) {
+          sourceDirectorySync.set("session_status", session.id, { type: "idle" })
         }
         removeOptimisticMessage()
       }
@@ -1173,13 +1200,13 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     try {
       const sent = await sendFollowupDraft({
         api: sessionApi,
-        sync: sync(),
-        serverSync: serverSync(),
+        sync: sourceDirectorySync,
+        serverSync: sourceSync,
         draft,
         execution: { ...resolved.model!, variant: resolved.variant },
         forceDefaultVariant,
         messageID,
-        optimisticBusy: !steering && (sessionDirectory === projectDirectory || isNewSession),
+        optimisticBusy: !steering && (sessionDirectory === draftDirectory || isNewSession),
         optimisticAfterSend: isNewSession,
         signal: active.abort?.signal,
         before: isNewSession ? undefined : waitForWorktree,
@@ -1202,8 +1229,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       }
     } catch (err) {
       pending.delete(pendingKey(sourceSDK.scope, session.id))
-      if (!steering && sessionDirectory === projectDirectory) {
-        sync().set("session_status", session.id, { type: "idle" })
+      if (!steering && sessionDirectory === draftDirectory) {
+        sourceDirectorySync.set("session_status", session.id, { type: "idle" })
       }
       showToast({
         title: language.t("prompt.toast.promptSendFailed.title"),

@@ -2440,6 +2440,7 @@ export class Vcs extends HeyApiClient {
     parameters?: {
       directory?: string
       workspace?: string
+      checkoutRoot?: "true"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -2450,6 +2451,7 @@ export class Vcs extends HeyApiClient {
           args: [
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "checkoutRoot" },
           ],
         },
       ],

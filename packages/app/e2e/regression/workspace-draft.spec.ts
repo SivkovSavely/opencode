@@ -45,6 +45,7 @@ async function open(
     refreshFails?: boolean
     menuFails?: boolean
     drafts?: number
+    vcs?: (directory: string | null) => Promise<{ branch: string; commit?: string }>
     discoveryGate?: { attempt?: number; started: (attempt: number) => void; release: Promise<void> }
   } = {},
 ) {
@@ -65,6 +66,12 @@ async function open(
       default: { providerID: "opencode", modelID: "claude-opus-4-6" },
     },
     pageMessages: () => ({ items: [] }),
+  })
+  await page.route(/\/vcs(?:\?.*)?$/, async (route) => {
+    const query = new URL(route.request().url()).searchParams
+    if (query.get("checkoutRoot") !== "true") return route.fallback()
+    const json = options.vcs ? await options.vcs(query.get("directory")) : { branch: "main", checkoutRoot: true }
+    await route.fulfill({ json, headers: { "access-control-allow-origin": "*" } })
   })
   if (options.projects) {
     await page.route(/\/(api\/)?project(?:\?.*)?$/, (route) =>
@@ -307,6 +314,50 @@ test("persists an existing worktree selection and submits the draft to that dire
   await expect(page.getByRole("button", { name: "workspace-draft-project-existing" })).toBeVisible()
   await input.fill("send to existing workspace")
   expect(await submittedDirectory(page, "send to existing workspace")).toBe(sandbox)
+})
+
+test("ignores a stale workspace Git response and renders branch-only V1 responses", async ({ page }) => {
+  let started!: () => void
+  let release!: () => void
+  const entered = new Promise<void>((resolve) => (started = resolve))
+  const held = new Promise<void>((resolve) => (release = resolve))
+  const settled = page.waitForEvent("requestfailed", {
+    predicate: (request) => {
+      const url = new URL(request.url())
+      return (
+        url.pathname === "/vcs" &&
+        url.searchParams.get("checkoutRoot") === "true" &&
+        url.searchParams.get("directory") === sandbox
+      )
+    },
+  })
+  // The pending request may reject if test setup fails before the selection is changed.
+  void settled.catch(() => {})
+  await open(page, {
+    vcs: async (directory) => {
+      if (directory !== sandbox) return { branch: "legacy-main" }
+      started()
+      await held
+      return { branch: "linked", commit: "1234567890abcdef1234567890abcdef12345678" }
+    },
+  })
+  try {
+    await page.getByRole("button", { name: "Local", exact: true }).click()
+    await page.getByRole("menuitem", { name: "Workspace…" }).click()
+    await page.getByRole("menuitem", { name: "workspace-draft-project-existing" }).click()
+    await entered
+    const status = page.locator('[data-component="prompt-git-status"]')
+    await expect(status).toHaveCount(0)
+    await page.getByRole("button", { name: "workspace-draft-project-existing", exact: true }).click()
+    await page.getByRole("menuitem", { name: "Local repository" }).click()
+    await expect(status).toHaveText("legacy-main")
+    release()
+    await settled
+    await status.hover()
+    await expect(page.getByRole("tooltip")).toHaveText("legacy-main")
+  } finally {
+    release()
+  }
 })
 
 test("keeps local and create workspace choices available when discovery fails", async ({ page }) => {

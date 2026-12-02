@@ -35,7 +35,11 @@ type APIMessage = {
 }
 
 async function waitForFile(file: string) {
-  const exists = () => access(file).then(() => true, () => false)
+  const exists = () =>
+    access(file).then(
+      () => true,
+      () => false,
+    )
   if (await exists()) return
   let resolve!: VoidFunction
   let reject!: (error: Error) => void
@@ -83,7 +87,11 @@ async function createProject(name: string) {
   execFileSync(gitBinary, ["init", "-b", "main"], { cwd: directory, env: process.env, stdio: "pipe" })
   execFileSync(gitBinary, ["config", "core.fsmonitor", "false"], { cwd: directory, env: process.env, stdio: "pipe" })
   execFileSync(gitBinary, ["config", "commit.gpgsign", "false"], { cwd: directory, env: process.env, stdio: "pipe" })
-  execFileSync(gitBinary, ["config", "user.email", "e2e@opencode.test"], { cwd: directory, env: process.env, stdio: "pipe" })
+  execFileSync(gitBinary, ["config", "user.email", "e2e@opencode.test"], {
+    cwd: directory,
+    env: process.env,
+    stdio: "pipe",
+  })
   execFileSync(gitBinary, ["config", "user.name", "OpenCode E2E"], { cwd: directory, env: process.env, stdio: "pipe" })
   await writeFile(path.join(directory, "baseline.txt"), "main-checkout-baseline\n")
   await writeFile(
@@ -120,7 +128,11 @@ async function createProject(name: string) {
     }),
   )
   execFileSync(gitBinary, ["add", "baseline.txt", "opencode.json"], { cwd: directory, env: process.env, stdio: "pipe" })
-  execFileSync(gitBinary, ["commit", "-m", "isolated E2E baseline"], { cwd: directory, env: process.env, stdio: "pipe" })
+  execFileSync(gitBinary, ["commit", "-m", "isolated E2E baseline"], {
+    cwd: directory,
+    env: process.env,
+    stdio: "pipe",
+  })
 
   const current = new URL("/project/current", serverURL)
   current.searchParams.set("directory", directory)
@@ -134,6 +146,18 @@ async function createProject(name: string) {
     throw new Error(`Temporary project did not expose the scripted provider: ${JSON.stringify(providerData)}`)
   }
   return directory
+}
+
+async function createLinkedWorktree(directory: string, branch: string) {
+  const linked = path.join(root, "home", `${path.basename(directory)}-${branch}`)
+  await writeFile(path.join(directory, "canonical.txt"), "canonical commit A\n")
+  await git(directory, "add", "canonical.txt")
+  await git(directory, "commit", "-m", "canonical commit A")
+  await git(directory, "worktree", "add", "-b", branch, linked)
+  await writeFile(path.join(linked, "linked.txt"), "linked worktree commit B\n")
+  await git(linked, "add", "linked.txt")
+  await git(linked, "commit", "-m", "linked worktree commit B")
+  return linked
 }
 
 function observeRealServer(page: Page) {
@@ -217,9 +241,7 @@ async function sessionMessages(id: string, directory: string) {
     const value = (await response.json()) as { data?: APIMessage[] }
     if (value.data?.length) return { data: value.data }
   }
-  const legacy = await fetch(
-    new URL(`/session/${id}/message?directory=${encodeURIComponent(directory)}`, serverURL),
-  )
+  const legacy = await fetch(new URL(`/session/${id}/message?directory=${encodeURIComponent(directory)}`, serverURL))
   if (!legacy.ok) throw new Error(`Session ${id} messages returned ${legacy.status}`)
   const value = (await legacy.json()) as APIMessage[] | { data?: APIMessage[] }
   return { data: Array.isArray(value) ? value : (value.data ?? []) }
@@ -272,7 +294,11 @@ async function assertCompletedSession(input: {
     .poll(async () => {
       const info = await sessionInfo(input.id, input.main).catch(() => undefined)
       const messages = await sessionMessages(input.id, input.main).catch(() => undefined)
-      return !!info && info.data.location.directory === input.worktree && JSON.stringify(messages).includes("WORKTREE_" + input.label.toUpperCase() + "_COMPLETE")
+      return (
+        !!info &&
+        info.data.location.directory === input.worktree &&
+        JSON.stringify(messages).includes("WORKTREE_" + input.label.toUpperCase() + "_COMPLETE")
+      )
     })
     .toBe(true)
 
@@ -297,6 +323,7 @@ async function assertCompletedSession(input: {
 }
 
 async function git(cwd: string, ...args: string[]) {
+  if (!withinTestRoot(cwd)) throw new Error(`Not an isolated Git checkout: ${cwd}`)
   return execFileSync(gitPath(), args, { cwd, env: process.env, encoding: "utf8" }).trim()
 }
 
@@ -308,8 +335,16 @@ async function assertWorktreeFiles(input: { main: string; worktree: string; labe
   const shell = await readFile(path.join(input.worktree, `${input.label}-shell.txt`), "utf8")
   expect(shell.trim().split("\n")).toEqual([input.worktree, input.worktree, `shell-${input.label}`])
   const edit = path.join(input.worktree, `${input.label}-edit.txt`)
-  if (!(await access(edit).then(() => true, () => false))) {
-    const mainEdit = await access(path.join(input.main, `${input.label}-edit.txt`)).then(() => true, () => false)
+  if (
+    !(await access(edit).then(
+      () => true,
+      () => false,
+    ))
+  ) {
+    const mainEdit = await access(path.join(input.main, `${input.label}-edit.txt`)).then(
+      () => true,
+      () => false,
+    )
     const provider = await control("state")
     throw new Error(
       `Relative edit missing; main checkout has edit=${mainEdit}, worktree status=${await git(input.worktree, "status", "--porcelain=v1", "--untracked-files=all")}; provider=${JSON.stringify(provider.calls)}`,
@@ -319,8 +354,18 @@ async function assertWorktreeFiles(input: { main: string; worktree: string; labe
   expect(await git(input.worktree, "status", "--porcelain=v1", "--untracked-files=all")).toBe(
     `?? ${input.label}-edit.txt\n?? ${input.label}-shell.txt`,
   )
-  expect(await access(path.join(input.main, `${input.label}-shell.txt`)).then(() => true, () => false)).toBe(false)
-  expect(await access(path.join(input.main, `${input.label}-edit.txt`)).then(() => true, () => false)).toBe(false)
+  expect(
+    await access(path.join(input.main, `${input.label}-shell.txt`)).then(
+      () => true,
+      () => false,
+    ),
+  ).toBe(false)
+  expect(
+    await access(path.join(input.main, `${input.label}-edit.txt`)).then(
+      () => true,
+      () => false,
+    ),
+  ).toBe(false)
 }
 
 test.beforeEach(async ({ context }) => {
@@ -328,6 +373,68 @@ test.beforeEach(async ({ context }) => {
   await context.addInitScript(() => {
     localStorage.setItem("settings.v3", JSON.stringify({ general: { newLayoutDesigns: true } }))
   })
+})
+
+test("creates a New workspace from the canonical HEAD when its draft starts in a linked worktree", async ({ page }) => {
+  const main = await createProject("canonical-head-project")
+  const linked = await createLinkedWorktree(main, "linked-session")
+  const canonicalHead = await git(main, "rev-parse", "HEAD")
+  const linkedHead = await git(linked, "rev-parse", "HEAD")
+  expect(canonicalHead).not.toBe(linkedHead)
+  const projectURL = new URL("/project/current", serverURL)
+  projectURL.searchParams.set("directory", linked)
+  const project = await fetch(projectURL)
+  expect(project.status).toBe(200)
+  expect(await project.json()).toMatchObject({ worktree: main, sandboxes: [linked] })
+
+  const check = observeRealServer(page)
+  const draftID = "draft_linked_checkout"
+  // Seed the draft context that the titlebar inherits from a linked session.
+  await page.addInitScript(
+    ({ draft, main }) => {
+      localStorage.setItem("opencode.settings.dat:defaultServerUrl", JSON.stringify(draft.server))
+      localStorage.setItem(
+        "opencode.global.dat:server",
+        JSON.stringify({
+          list: [draft.server],
+          projects: { local: [{ worktree: main, expanded: true }] },
+          lastProject: { local: main },
+        }),
+      )
+      localStorage.setItem("opencode.window.browser.dat:tabs", JSON.stringify([draft]))
+    },
+    { draft: { type: "draft", draftID, server: backendOrigin, directory: linked }, main },
+  )
+  await page.goto(`${baseURL}/new-session?draftId=${draftID}`)
+
+  const gitStatus = page.locator('[data-component="prompt-git-status"]')
+  await expect(gitStatus).toHaveText(`linked-session (${linkedHead.slice(0, 10)})`)
+  await page.getByRole("button", { name: path.basename(linked), exact: true }).click()
+  await page.getByRole("menuitem", { name: "New workspace", exact: true }).click()
+  await expect(gitStatus).toHaveText(`main (${canonicalHead.slice(0, 10)})`)
+  await git(main, "commit", "--allow-empty", "-m", "same-branch advance after draft open")
+  const next = await git(main, "rev-parse", "HEAD")
+  const label = `main (${next.slice(0, 10)})`
+  await expect(gitStatus).toHaveText(label)
+  await gitStatus.hover()
+  await expect(page.getByRole("tooltip")).toHaveText(label)
+  const fits = () => gitStatus.locator("bdi").evaluate((element) => element.scrollWidth <= element.clientWidth)
+  await expect.poll(fits).toBe(true)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect.poll(fits).toBe(true)
+  await page.setViewportSize({ width: 1280, height: 720 })
+
+  await expect(page.locator('[data-action="prompt-model"]')).toContainText("Isolated E2E Model")
+  await git(main, "commit", "--allow-empty", "-m", "latest at submission")
+  const latest = await git(main, "rev-parse", "HEAD")
+  const editor = await submit(page, "E2E_CANONICAL_HEAD")
+  await expect(page).toHaveURL(/\/session\/ses_[^/]+$/)
+  const id = sessionID(page)
+  const info = await sessionInfo(id, main)
+
+  expect(await git(info.data.location.directory, "rev-parse", "HEAD")).toBe(latest)
+  await expect(editor).toHaveText("")
+  check()
 })
 
 test("creates concurrent New Workspace sessions and runs relative tools only in their real worktrees", async ({
@@ -453,8 +560,7 @@ test("retries the first prompt through the real backend after its first request 
   await page.route(
     (url) =>
       url.origin === backendOrigin &&
-      (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname) ||
-        /^\/session\/[^/]+\/prompt_async$/.test(url.pathname)),
+      (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname) || /^\/session\/[^/]+\/prompt_async$/.test(url.pathname)),
     async (route) => {
       failures++
       if (failures === 1) {

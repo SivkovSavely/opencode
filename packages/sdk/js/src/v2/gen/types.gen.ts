@@ -2260,6 +2260,10 @@ export type WorktreeError = {
 export type WorktreeCreateInput = {
   name?: string
   /**
+   * Require the requested directory itself to be the source checkout
+   */
+  checkoutRoot?: boolean
+  /**
    * Wait for worktree checkout and instance bootstrap before returning
    */
   waitUntilReady?: boolean
@@ -2413,6 +2417,14 @@ export type Path = {
 export type VcsInfo = {
   branch?: string
   default_branch?: string
+  /**
+   * Full commit ID of the current checkout
+   */
+  commit?: string
+  /**
+   * Exact checkout mode was honored
+   */
+  checkoutRoot?: true
 }
 
 export type VcsFileStatus = {
@@ -9583,6 +9595,7 @@ export type VcsGetData = {
   query?: {
     directory?: string
     workspace?: string
+    checkoutRoot?: "true"
   }
   url: "/vcs"
 }

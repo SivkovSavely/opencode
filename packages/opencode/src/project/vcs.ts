@@ -240,6 +240,8 @@ export const Event = VcsEvent
 export const Info = Schema.Struct({
   branch: Schema.optional(Schema.String),
   default_branch: Schema.optional(Schema.String),
+  commit: Schema.optionalKey(Schema.String.annotate({ description: "Full commit ID of the current checkout" })),
+  checkoutRoot: Schema.optionalKey(Schema.Literal(true).annotate({ description: "Exact checkout mode was honored" })),
 }).annotate({ identifier: "VcsInfo" })
 export type Info = Schema.Schema.Type<typeof Info>
 
@@ -280,6 +282,7 @@ export class PatchApplyError extends Schema.TaggedErrorClass<PatchApplyError>()(
 
 export interface Interface {
   readonly init: () => Effect.Effect<void>
+  readonly info: (checkoutRoot?: boolean) => Effect.Effect<Info>
   readonly branch: () => Effect.Effect<string | undefined>
   readonly defaultBranch: () => Effect.Effect<string | undefined>
   readonly status: () => Effect.Effect<FileStatus[]>
@@ -338,6 +341,20 @@ const layer: Layer.Layer<Service, never, Git.Service | EventV2Bridge.Service> = 
     return Service.of({
       init: Effect.fn("Vcs.init")(function* () {
         yield* InstanceState.get(state).pipe(Effect.forkIn(scope))
+      }),
+      info: Effect.fn("Vcs.info")(function* (checkoutRoot?: boolean) {
+        const ctx = yield* InstanceState.context
+        if (ctx.project.vcs !== "git") return { branch: undefined, default_branch: undefined }
+        const [head, default_branch] = yield* Effect.all(
+          [git.head(ctx.directory, checkoutRoot), InstanceState.use(state, (x) => x.root?.name)],
+          { concurrency: 2 },
+        )
+        return {
+          branch: head.branch,
+          default_branch,
+          ...(head.commit ? { commit: head.commit } : {}),
+          ...(checkoutRoot ? { checkoutRoot: true as const } : {}),
+        }
       }),
       branch: Effect.fn("Vcs.branch")(function* () {
         return yield* InstanceState.use(state, (x) => x.current)

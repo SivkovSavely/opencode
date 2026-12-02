@@ -1,4 +1,6 @@
 import { describe, expect } from "bun:test"
+import { $ } from "bun"
+import path from "node:path"
 import { Effect, Layer, Queue } from "effect"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { GlobalBus, type GlobalEvent } from "@/bus/global"
@@ -7,7 +9,7 @@ import { Server } from "../../src/server/server"
 import { ExperimentalPaths } from "../../src/server/routes/instance/httpapi/groups/experimental"
 import { WorkspacePaths } from "../../src/server/routes/instance/httpapi/groups/workspace"
 import { resetDatabase } from "../fixture/db"
-import { disposeAllInstances, TestInstance } from "../fixture/fixture"
+import { disposeAllInstances, TestInstance, tmpdir } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
 const stateLayer = Layer.effectDiscard(
@@ -52,6 +54,18 @@ function withRequestTimeout(effect: Effect.Effect<Response>, label: string, ms =
 
 function json<T>(response: Response) {
   return Effect.promise(() => response.json() as Promise<T>)
+}
+
+function fixtureGit(directory: string, ...args: string[]) {
+  return Effect.promise(() => {
+    if (!directory || !path.isAbsolute(directory) || !path.basename(directory).startsWith("opencode-test-")) {
+      throw new Error(`expected a disposable Git fixture, got ${directory}`)
+    }
+    return $`git -C ${directory} ${args}`
+      .quiet()
+      .text()
+      .then((text) => text.trim())
+  })
 }
 
 function readyWatcher() {
@@ -159,7 +173,145 @@ function setProjectStartCommand(input: { server: TestServer; directory: string; 
   })
 }
 
+describe("GET /vcs", () => {
+  it.instance(
+    "reads the current branch and full commit after HEAD changes",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const server = yield* serverScoped()
+        const url = `/vcs?directory=${encodeURIComponent(directory)}`
+        const originalBranch = yield* fixtureGit(directory, "symbolic-ref", "--short", "HEAD")
+        const initial = yield* fixtureGit(directory, "rev-parse", "HEAD")
+        const before = yield* request(server, url)
+        expect(before.status).toBe(200)
+        expect(yield* json(before)).toMatchObject({ branch: originalBranch, commit: initial })
+
+        // Git permits whitespace such as a trailing non-breaking space in a ref name.
+        const branch = "vcs-live\u00a0"
+        yield* fixtureGit(directory, "checkout", "-b", branch)
+        yield* fixtureGit(directory, "commit", "--allow-empty", "-m", "next")
+        const next = yield* fixtureGit(directory, "rev-parse", "HEAD")
+        const attached = yield* request(server, url)
+        expect(attached.status).toBe(200)
+        expect(yield* json(attached)).toMatchObject({ branch, commit: next })
+
+        yield* fixtureGit(directory, "checkout", "--detach", initial)
+        const detached = yield* request(server, url)
+        expect(detached.status).toBe(200)
+        expect(yield* json(detached)).toMatchObject({ branch: null, commit: initial })
+      }),
+    { git: true },
+  )
+
+  it.instance("keeps VCS fields optional outside Git", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const server = yield* serverScoped()
+      const response = yield* request(server, `/vcs?directory=${encodeURIComponent(directory)}`)
+      expect(response.status).toBe(200)
+      expect(yield* json(response)).toEqual({ branch: null, default_branch: null })
+    }),
+  )
+})
+
 describe("worktree endpoint reproduction", () => {
+  worktreeTest(
+    "worktree creation uses the requested linked checkout, not the primary checkout",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const linked = yield* Effect.acquireRelease(
+          Effect.promise(() => tmpdir()),
+          (fixture) => Effect.promise(() => fixture[Symbol.asyncDispose]()),
+        )
+        const server = yield* serverScoped()
+        yield* fixtureGit(directory, "worktree", "add", "-b", "linked-source", linked.path)
+        yield* fixtureGit(linked.path, "commit", "--allow-empty", "-m", "linked-only")
+        const head = yield* fixtureGit(linked.path, "rev-parse", "HEAD")
+        const selected = encodeURIComponent(linked.path)
+        const vcs = yield* request(server, `/vcs?directory=${selected}`)
+        expect(vcs.status).toBe(200)
+        expect(yield* json(vcs)).toMatchObject({ branch: "linked-source", commit: head })
+
+        const created = yield* createWorktreeScoped({
+          server,
+          directory,
+          path: `${ExperimentalPaths.worktree}?directory=${selected}`,
+          init: {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ waitUntilReady: true }),
+          },
+          timeoutLabel: "create from linked source",
+        })
+        const actual = yield* Effect.promise(() => $`git -C ${created.directory} rev-parse HEAD`.quiet().text())
+        expect(actual.trim()).toBe(head)
+      }),
+    { git: true },
+  )
+
+  worktreeTest("describes an unborn source without treating it as detached", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      yield* fixtureGit(directory, "init", "--initial-branch", "initial")
+      yield* fixtureGit(
+        directory,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+      )
+      yield* fixtureGit(directory, "tag", "refs/heads/unborn-source")
+      yield* fixtureGit(directory, "symbolic-ref", "HEAD", "refs/heads/unborn-source")
+      const server = yield* serverScoped()
+      const selected = encodeURIComponent(directory)
+      const vcs = yield* request(server, `/vcs?directory=${selected}`)
+      expect(vcs.status).toBe(200)
+      const info = yield* json(vcs)
+      expect(info).toMatchObject({ branch: "unborn-source" })
+      expect(info).not.toHaveProperty("commit")
+
+      const created = yield* request(server, `${ExperimentalPaths.worktree}?directory=${selected}`, { method: "POST" })
+      expect(created.status).toBe(400)
+      expect(yield* json(created)).toMatchObject({
+        name: "WorktreeCreateFailedError",
+        data: { message: expect.stringContaining("unborn-source") },
+      })
+    }),
+  )
+
+  worktreeTest(
+    "does not discover an enclosing repository when an exact source checkout is requested",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const missing = path.join(directory, "missing-checkout")
+        yield* Effect.promise(() => Bun.write(path.join(missing, "file"), "not a Git checkout"))
+        const server = yield* serverScoped()
+        const selected = encodeURIComponent(missing)
+        const vcs = yield* request(server, `/vcs?directory=${selected}&checkoutRoot=true`)
+        expect(vcs.status).toBe(200)
+        expect(yield* json(vcs)).not.toHaveProperty("commit")
+
+        const created = yield* request(server, `${ExperimentalPaths.worktree}?directory=${selected}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ checkoutRoot: true, waitUntilReady: true }),
+        })
+        expect(created.status).toBe(400)
+        expect(yield* json(created)).toMatchObject({
+          name: "WorktreeCreateFailedError",
+          data: { message: expect.stringContaining(missing) },
+        })
+      }),
+    { git: true },
+  )
+
   worktreeTest(
     "direct HttpApi worktree create returns without waiting for boot",
     () =>
