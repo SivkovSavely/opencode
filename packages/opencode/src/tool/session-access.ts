@@ -24,19 +24,20 @@ export const authorize = Effect.fn("SessionAccess.authorize")(function* (
   permission: string,
   action: string,
   ids: readonly string[],
+  backend: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> = (effect) => effect,
 ) {
   if (ManagedSkill.enabled || process.env.OPENCODE_MANAGED_PROFILE === "1")
     return yield* Effect.die(new Error("Independent session orchestration is unavailable in the managed profile"))
   const instance = yield* InstanceState.context
   const workspaceID = yield* WorkspaceRef
-  const caller = yield* sessions.get(ctx.sessionID)
+  const caller = yield* backend(sessions.get(ctx.sessionID))
   if (
     caller.directory !== instance.directory ||
     caller.projectID !== instance.project.id ||
     caller.workspaceID !== workspaceID
   )
     return yield* Effect.die(new Error("Caller is outside the active project/directory/workspace"))
-  const targets = yield* Effect.forEach([...new Set(ids)], (id) => sessions.get(SessionID.make(id)))
+  const targets = yield* backend(Effect.forEach([...new Set(ids)], (id) => sessions.get(SessionID.make(id))))
   for (const target of targets) {
     if (target.time.archived) return yield* Effect.die(new Error("Archived sessions cannot be controlled or monitored"))
     if (target.directory !== caller.directory || target.projectID !== caller.projectID) {
@@ -62,12 +63,14 @@ export const authorize = Effect.fn("SessionAccess.authorize")(function* (
       },
     })
     if (
-      !(yield* local(database, {
-        sessionID: target.id,
-        projectID: target.projectID,
-        directory: target.directory,
-        workspaceID: target.workspaceID,
-      }))
+      !(yield* backend(
+        local(database, {
+          sessionID: target.id,
+          projectID: target.projectID,
+          directory: target.directory,
+          workspaceID: target.workspaceID,
+        }),
+      ))
     )
       return yield* Effect.die(
         new Error(
@@ -90,6 +93,7 @@ export const durable = Effect.fn("SessionAccess.durable")(function* (input: {
   scopes: readonly SessionWatchV1.Scope[]
   permission: string
   actions: readonly { sessionID: string; action: string }[]
+  interruptibleWait?: boolean
 }) {
   if (ManagedSkill.enabled || process.env.OPENCODE_MANAGED_PROFILE === "1") return false
   const owner = input.scopes.find((scope) => scope.sessionID === input.owner)
@@ -115,7 +119,7 @@ export const durable = Effect.fn("SessionAccess.durable")(function* (input: {
     return false
   if (!(yield* Effect.forEach(input.scopes, (scope) => local(input.database, scope))).every(Boolean)) return false
   return yield* input.store.provide(
-    { directory: owner.directory },
+    { directory: owner.directory, interruptibleWait: input.interruptibleWait },
     Effect.gen(function* () {
       const current = yield* InstanceState.context
       if (current.project.id !== owner.projectID || current.directory !== owner.directory) return false

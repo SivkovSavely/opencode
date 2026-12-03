@@ -207,6 +207,33 @@ describe("Runner", () => {
   )
 
   it.live(
+    "an advisory wake cannot replace an explicit flush registered during a shell",
+    Effect.gen(function* () {
+      const runner = Runner.make<string>(yield* Scope.Scope)
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const flushed = yield* Deferred.make<void>()
+      const shell = yield* runner
+        .startShell(
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as("shell")),
+        )
+        .pipe(Effect.forkScoped)
+      yield* Deferred.await(entered)
+      expect(
+        yield* runner.startIfIdle(
+          Deferred.succeed(flushed, undefined).pipe(Effect.as("flush")),
+          Effect.succeed(true),
+          true,
+        ),
+      ).toBe(false)
+      expect(yield* runner.startIfIdle(Effect.die("ineligible advisory work"), Effect.succeed(false))).toBe(false)
+      yield* Deferred.succeed(release, undefined)
+      expect(yield* Fiber.join(shell)).toBe("shell")
+      yield* Deferred.await(flushed).pipe(Effect.timeout("1 second"))
+    }),
+  )
+
+  it.live(
     "startIfIdle discards advisory work after a failed execution",
     Effect.gen(function* () {
       const scope = yield* Scope.Scope

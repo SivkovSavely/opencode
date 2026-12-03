@@ -12,6 +12,7 @@ export interface Runner<A, E = never> {
   readonly startIfIdle: (
     work: Effect.Effect<A, E, Scope.Scope>,
     prepare: Effect.Effect<boolean, never, Scope.Scope>,
+    explicit?: boolean,
   ) => Effect.Effect<boolean>
   readonly startShell: (work: Effect.Effect<A, E>, ready?: Latch.Latch) => Effect.Effect<A, E | Busy>
   readonly cancel: Effect.Effect<void>
@@ -73,7 +74,7 @@ export const make = <A, E = never>(
   const cancelling = new Set<Deferred.Deferred<void>>()
   let ids = 0
   let advisory:
-    | { work: Effect.Effect<A, E, Scope.Scope>; prepare: Effect.Effect<boolean, never, Scope.Scope> }
+    | { work: Effect.Effect<A, E, Scope.Scope>; prepare: Effect.Effect<boolean, never, Scope.Scope>; explicit: boolean }
     | undefined
 
   const state = () => SynchronizedRef.getUnsafe(ref)
@@ -283,14 +284,18 @@ export const make = <A, E = never>(
       prepare(st._tag === "Running" || st._tag === "RunningQueued").pipe(Effect.map((value) => [value, st] as const)),
     )
 
-  const startIfIdle = (work: Effect.Effect<A, E, Scope.Scope>, prepare: Effect.Effect<boolean, never, Scope.Scope>) =>
+  const startIfIdle = (
+    work: Effect.Effect<A, E, Scope.Scope>,
+    prepare: Effect.Effect<boolean, never, Scope.Scope>,
+    explicit = false,
+  ) =>
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
         if (st._tag !== "Idle") {
           // Recheck inside the final successful completion transition. Otherwise
           // an enqueue between a drain's last check and Idle could be stranded.
-          advisory = { work, prepare }
+          if (explicit || !advisory?.explicit) advisory = { work, prepare, explicit }
           return [Effect.succeed(false), st] as const
         }
         const ready = yield* Deferred.make<boolean>()

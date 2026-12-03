@@ -15,6 +15,7 @@ export interface LoadInput {
   directory: string
   worktree?: string
   project?: Project.Info
+  interruptibleWait?: boolean
 }
 
 export interface Interface {
@@ -115,10 +116,23 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
 
           const entry: Entry = { deferred: Deferred.makeUnsafe<InstanceContext>() }
           cache.set(directory, entry)
-          const fiber = yield* Effect.gen(function* () {
-            yield* Effect.logInfo("creating instance", { directory: directory })
+          const bootEntry = Effect.gen(function* () {
+            yield* Effect.logInfo("creating instance", { directory })
             yield* completeLoad(directory, input, entry)
-          }).pipe(Effect.forkIn(scope, { startImmediately: true }))
+          })
+          if (input.interruptibleWait) {
+            // The store owns bootstrap (and its activity lease), not the routing caller.
+            yield* bootEntry.pipe(
+              withInstanceActivity,
+              Effect.onInterrupt(() =>
+                removeEntry(directory, entry).pipe(Effect.andThen(Deferred.interrupt(entry.deferred))),
+              ),
+              Effect.interruptible,
+              Effect.forkIn(scope, { startImmediately: true }),
+            )
+            return yield* restore(Deferred.await(entry.deferred))
+          }
+          const fiber = yield* bootEntry.pipe(Effect.forkIn(scope, { startImmediately: true }))
           // Keep the activity lease until detached boot exits, even if this caller is cancelled.
           return yield* restore(Deferred.await(entry.deferred)).pipe(Effect.ensuring(Fiber.await(fiber)))
         }),

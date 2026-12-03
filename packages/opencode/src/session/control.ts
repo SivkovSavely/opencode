@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, sql } from "drizzle-orm"
+import { and, asc, eq, gt, or, sql } from "drizzle-orm"
 import { Cause, Effect } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionControlRequestTable } from "@opencode-ai/core/session/control.sql"
@@ -16,6 +16,25 @@ import { SessionAccess } from "@/tool/session-access"
 import { SessionPrompt } from "./prompt"
 import { SessionQueue } from "./queue"
 import { SessionID } from "./schema"
+
+// Old steering committed the queue and user message before changing the request state.
+// An ordinary queue submission can supply the same ID, but cannot stamp the
+// immutable steering registration. Conversion/deletion may remove the original part.
+export const legacySteer = sql`${SessionControlRequestTable.action} = 'steer' AND EXISTS (
+  SELECT 1 FROM session_queue q WHERE q.id = ${SessionControlRequestTable.queue_id}
+    AND q.id = 'msg_control_' || ${SessionControlRequestTable.id}
+    AND q.session_id = ${SessionControlRequestTable.session_id}
+    AND q.origin IS NULL AND q.time_created >= ${SessionControlRequestTable.time_created}
+    AND json_extract(q.submission, '$.delivery') = 'steer'
+    AND json_extract(q.submission, '$.messageID') = q.id
+    AND json_extract(q.submission, '$.payload.kind') = 'prompt'
+    AND (q.state = 'deleted' OR q.delivery = 'queue' OR q.message_id = 'msg_queue_' || q.id OR EXISTS (
+      SELECT 1 FROM part p, json_each(q.submission, '$.payload.parts') submitted
+      WHERE p.id = 'prt_' || q.id || '_0' AND p.session_id = q.session_id AND p.message_id = q.id
+        AND json_extract(p.data, '$.type') = json_extract(submitted.value, '$.type')
+        AND json_extract(p.data, '$.text') = json_extract(submitted.value, '$.text')
+    ))
+)`
 
 // Queue acceptance is authoritative. This worker only replays advisory wakes,
 // never creates input or retries provider work from an ambiguous prior claim.
@@ -39,7 +58,16 @@ export function engine(input: {
     const rows = yield* db
       .select()
       .from(SessionControlRequestTable)
-      .where(and(eq(SessionControlRequestTable.state, "admitted"), gt(SessionControlRequestTable.id, cursor.id)))
+      .where(
+        and(
+          gt(SessionControlRequestTable.id, cursor.id),
+          or(
+            eq(SessionControlRequestTable.state, "admitted"),
+            // Older runtimes could commit the steer and hang before acknowledging it.
+            and(eq(SessionControlRequestTable.state, "created"), legacySteer),
+          ),
+        ),
+      )
       .orderBy(asc(SessionControlRequestTable.id))
       .limit(32)
       .all()
@@ -66,6 +94,7 @@ export function engine(input: {
           agent: row.agent,
           scopes: row.scopes,
           permission: "session_control",
+          interruptibleWait: true,
           actions: [{ sessionID: row.session_id, action: row.action }],
         })
         if (!authorization) {
@@ -80,7 +109,7 @@ export function engine(input: {
         const target = row.scopes.find((scope) => scope.sessionID === row.session_id)
         if (!target) return
         yield* input.store.provide(
-          { directory: target.directory },
+          { directory: target.directory, interruptibleWait: true },
           Effect.gen(function* () {
             yield* input.queue.list(row.session_id)
             const pending = yield* input.runtime.withDurableAdmission(
@@ -110,12 +139,23 @@ export function engine(input: {
                       .from(SessionControlRequestTable)
                       .where(eq(SessionControlRequestTable.id, row.id))
                       .get()
-                    if (request?.state !== "admitted") return false
+                    if (request?.state !== "admitted" && request?.state !== "created") return false
+                    if (request.action === "cancel" && request.cancellation) return true
                     const queued = yield* db
                       .select()
                       .from(SessionQueueTable)
                       .where(eq(SessionQueueTable.id, row.queue_id))
                       .get()
+                    if (queued && queued.session_id !== row.session_id)
+                      return yield* Effect.die(new Error("Session control queue identity collision"))
+                    if (request.state === "created") {
+                      const verified = yield* db
+                        .select({ id: SessionControlRequestTable.id })
+                        .from(SessionControlRequestTable)
+                        .where(and(eq(SessionControlRequestTable.id, row.id), legacySteer))
+                        .get()
+                      if (!verified) return false
+                    }
                     if (!queued || ["delivered", "deleted", "uncertain"].includes(queued.state)) {
                       yield* db
                         .update(SessionControlRequestTable)
@@ -123,8 +163,11 @@ export function engine(input: {
                         .where(eq(SessionControlRequestTable.id, row.id))
                       return false
                     }
-                    if (queued.session_id !== row.session_id)
-                      return yield* Effect.die(new Error("Session control queue identity collision"))
+                    if (request.state === "created")
+                      yield* db
+                        .update(SessionControlRequestTable)
+                        .set({ state: "admitted" })
+                        .where(eq(SessionControlRequestTable.id, row.id))
                     if (yield* db.get(sql`SELECT 1 FROM runtime_retirement WHERE session_id = ${row.session_id}`))
                       return false
                     return queued.state === "pending"
@@ -132,7 +175,9 @@ export function engine(input: {
                 { behavior: "immediate" },
               ),
             )
-            if (pending) yield* input.prompt.queueWake(row.session_id)
+            if (pending && row.action === "cancel" && row.cancellation)
+              yield* input.prompt.controlCancel(row.session_id, row.cancellation, row.id)
+            else if (pending) yield* input.prompt.controlWake(row.session_id)
           }).pipe(
             Effect.provideService(
               WorkspaceRef,
@@ -142,6 +187,7 @@ export function engine(input: {
         )
       }).pipe(
         Effect.scoped,
+        Effect.timeout("20 seconds"),
         Effect.catchCause((cause) =>
           Cause.hasInterrupts(cause)
             ? Effect.failCause(cause)

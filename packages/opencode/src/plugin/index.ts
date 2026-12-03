@@ -58,6 +58,7 @@ export interface Interface {
     name: Name,
     input: Input,
     output: Output,
+    options?: { abortable: boolean },
   ) => Effect.Effect<Output>
   readonly list: () => Effect.Effect<Hooks[]>
   readonly init: () => Effect.Effect<void>
@@ -306,13 +307,14 @@ const layer = Layer.effect(
       Name extends TriggerName,
       Input = Parameters<Required<Hooks>[Name]>[0],
       Output = Parameters<Required<Hooks>[Name]>[1],
-    >(name: Name, input: Input, output: Output) {
+    >(name: Name, input: Input, output: Output, options?: { abortable: boolean }) {
       if (!name) return output
       const s = yield* InstanceState.get(state)
       for (const hook of s.hooks) {
         const fn = hook[name] as any
         if (!fn) continue
-        yield* Effect.promise(async () => fn(input, output))
+        if (options?.abortable) yield* Effect.promise(async (signal) => fn({ ...input, signal }, output))
+        else yield* Effect.promise(async () => fn(input, output))
       }
       return output
     })

@@ -122,7 +122,12 @@ export type Interface = {
   readonly finishStartupRecovery: () => Effect.Effect<void>
   readonly recoveryPrepared: (sessionID: string) => Effect.Effect<void>
   /** Each successful admission requires exactly one owner release, even after cancellation. */
-  readonly admit: (input: AdmissionInput) => Effect.Effect<AdmissionResult, RuntimeDrainingError>
+  readonly admit: (
+    input: AdmissionInput,
+    options?: { noWait?: boolean },
+  ) => Effect.Effect<AdmissionResult, RuntimeDrainingError>
+  /** Inside the steering write transaction. Does not claim an execution or join a transition. */
+  readonly checkSteeringAdmission: (input: AdmissionInput) => Effect.Effect<void, RuntimeDrainingError>
   readonly authorizeChild: (
     sessionID: string,
     parentSessionID: string,
@@ -147,7 +152,12 @@ export type Interface = {
   ) => Effect.Effect<T, ManagedCommand.AdmissionError>
   readonly commandStatus: (rootSessionID: string) => Effect.Effect<ManagedCommand.Status>
   /** Acquire in a caller-side mask/acquireUseRelease so success installs finishCancel before interruption. */
-  readonly cancel: (sessionID: string, expected?: CancellationTarget) => Effect.Effect<boolean>
+  readonly cancel: (
+    sessionID: string,
+    expected?: CancellationTarget,
+    beforeRevoke?: Effect.Effect<void>,
+    afterRevoke?: Effect.Effect<void>,
+  ) => Effect.Effect<boolean>
   readonly waitCancel: (sessionID: string) => Effect.Effect<void>
   /** Wait for local execution slots and every admitted owner to release; does not interrupt work. */
   readonly waitForIdle: (sessionID: string) => Effect.Effect<void>
@@ -1289,7 +1299,38 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     return { prompt, runner }
   })
 
-  const admit = Effect.fn("RuntimeLifecycle.admit")(function* (input: AdmissionInput) {
+  const checkSteeringAdmission = Effect.fn("RuntimeLifecycle.checkSteeringAdmission")(function* (
+    input: AdmissionInput,
+  ) {
+    yield* rejectRetired(input)
+    const row = yield* read(input.sessionID)
+    const state = SynchronizedRef.getUnsafe(ref)
+    if (state.phase !== "running") return yield* rejectAdmission(input, "Runtime is draining", row)
+    if ((startupReady && !Deferred.isDoneUnsafe(startupReady)) || state.startupPending.has(input.sessionID))
+      return yield* rejectAdmission(input, "Target recovery is still preparing; retry steering later", row)
+    if (state.cancelling.has(input.sessionID))
+      return yield* rejectAdmission(input, "Target cancellation is in progress; retry after explicit continuation", row)
+    const database = databaseRef.current ?? (yield* Database.Service)
+    if (yield* SessionCooperativePause.active(database, input.sessionID).pipe(Effect.orDie))
+      return yield* rejectAdmission(input, "Session has an explicit cooperative pause barrier", row)
+    if (yield* SessionHandoffRecovery.held(database, input.sessionID).pipe(Effect.orDie))
+      return yield* rejectAdmission(input, "Enrolled execution is held for guarded same-input recovery", row)
+
+    const local = state.active.get(input.sessionID)
+    if ((!row || row.state === "completed") && !local && !state.leases.has(input.sessionID)) return
+    if (
+      row?.desired_active === 1 &&
+      (row.state === "active" || row.state === "retry_wait") &&
+      row.owner_lineage === identity.lineage &&
+      row.owner_instance === identity.instance &&
+      row.fence === local?.fence &&
+      row.state === local.mode
+    )
+      return
+    return yield* rejectAdmission(input, "Target is cancelled, held, finalizing, or owned by another runtime", row)
+  })
+
+  const admit = Effect.fn("RuntimeLifecycle.admit")(function* (input: AdmissionInput, options?: { noWait?: boolean }) {
     yield* rejectRetired(input)
     if (process.env.OPENCODE_MANAGED_PROFILE === "1" && input.parentMode === "background")
       return yield* new RuntimeDrainingError({ message: "Managed child execution must remain foreground" })
@@ -1299,8 +1340,10 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       process.env.OPENCODE_MANAGED_PLUGIN_ALLOWLIST.trim() !== "[]"
     )
       return yield* new RuntimeDrainingError({ message: "Managed model execution requires an empty plugin allowlist" })
-    if (startupReady && input.recoveryFence === undefined)
+    if (startupReady && input.recoveryFence === undefined && !Deferred.isDoneUnsafe(startupReady)) {
+      if (options?.noWait) return yield* rejectAdmission(input, "Runtime startup recovery is in progress")
       yield* Deferred.await(startupReady).pipe(Effect.interruptible)
+    }
     while (true) {
       const wait = yield* SynchronizedRef.modifyEffect(
         ref,
@@ -1328,9 +1371,13 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           )
             return yield* rejectAdmission(input, "Recovery admission is no longer owned by this runtime", row)
           const cancelling = state.cancelling.get(input.sessionID)
+          if (options?.noWait && cancelling)
+            return yield* rejectAdmission(input, "Target cancellation is in progress", row)
           if (cancelling)
             return [{ _tag: "wait" as const, deferred: cancelling.deferred } as AdmissionDecision, state] as const
           const recovering = state.startupPending.get(input.sessionID)
+          if (options?.noWait && recovering && input.recoveryFence === undefined)
+            return yield* rejectAdmission(input, "Target recovery is still preparing", row)
           if (recovering && input.recoveryFence === undefined)
             return [{ _tag: "wait" as const, deferred: recovering } as AdmissionDecision, state] as const
           if (state.phase !== "running") {
@@ -1378,9 +1425,12 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           if (input.rejectCancelled && row?.state === "cancelled")
             return yield* rejectAdmission(input, "Session was cancelled", row)
           const lease = state.leases.get(input.sessionID)
-          if (lease && (!local || row?.desired_active !== 1 || row.state !== "active" || row.fence !== lease.fence))
+          if (lease && (!local || row?.desired_active !== 1 || row.state !== "active" || row.fence !== lease.fence)) {
+            if (options?.noWait) return yield* rejectAdmission(input, "Target execution is transitioning", row)
             return [{ _tag: "wait" as const, deferred: lease.released } as AdmissionDecision, state] as const
+          }
           if (local && (row?.desired_active !== 1 || row.state !== "active" || row.fence !== local.fence)) {
+            if (options?.noWait) return yield* rejectAdmission(input, "Target execution is transitioning", row)
             const deferred = idleWaiters.get(input.sessionID) ?? Deferred.makeUnsafe<boolean>()
             idleWaiters.set(input.sessionID, deferred)
             return [{ _tag: "wait" as const, deferred } as AdmissionDecision, state] as const
@@ -1491,13 +1541,19 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     return { ...state, leases }
   })
 
-  const acquireCancellation = Effect.fnUntraced(function* (sessionID: string, expected?: CancellationTarget) {
+  const acquireCancellation = Effect.fnUntraced(function* (
+    sessionID: string,
+    expected?: CancellationTarget,
+    beforeRevoke?: Effect.Effect<void>,
+  ) {
     const database = databaseRef.current ?? (yield* Database.Service)
     const decision = yield* SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(
         function* (state) {
           if (expected) {
+            if (expected.ownerLineage !== identity.lineage || expected.ownerInstance !== identity.instance)
+              return [{ owner: false as boolean, cancelled: [] as string[], skipped: true }, state] as const
             const row = yield* read(sessionID)
             if (
               !row ||
@@ -1508,9 +1564,9 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             )
               return [{ owner: false as boolean, cancelled: [] as string[], skipped: true }, state] as const
           }
-          retryWakes.delete(sessionID)
           if (state.cancelling.has(sessionID))
             return [{ owner: false as boolean, cancelled: [] as string[] }, state] as const
+          if (beforeRevoke) yield* beforeRevoke
           const cancelling = new Map(state.cancelling)
           cancelling.set(sessionID, { deferred: Deferred.makeUnsafe<boolean>(), rootSessionID: sessionID })
           // Independent commands use their durable permit as the generation, even without an execution row.
@@ -1622,16 +1678,23 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     return decision
   })
 
-  const cancel = Effect.fn("RuntimeLifecycle.cancel")((sessionID: string, expected?: CancellationTarget) =>
-    Effect.acquireUseRelease(
-      acquireCancellation(sessionID, expected),
-      (decision) =>
-        Effect.gen(function* () {
-          if ("skipped" in decision) return false
-          for (const id of [sessionID, ...decision.cancelled]) retryWakes.delete(id)
-          if (managed.size > 0) {
-            const database = databaseRef.current ?? (yield* Database.Service)
-            const commands = yield* database.db.all<{ session_id: string }>(sql`
+  const cancel = Effect.fn("RuntimeLifecycle.cancel")(
+    (
+      sessionID: string,
+      expected?: CancellationTarget,
+      beforeRevoke?: Effect.Effect<void>,
+      afterRevoke?: Effect.Effect<void>,
+    ) =>
+      Effect.acquireUseRelease(
+        acquireCancellation(sessionID, expected, beforeRevoke),
+        (decision) =>
+          Effect.gen(function* () {
+            if ("skipped" in decision) return false
+            for (const id of [sessionID, ...decision.cancelled]) retryWakes.delete(id)
+            if (decision.owner && afterRevoke) yield* afterRevoke
+            if (managed.size > 0) {
+              const database = databaseRef.current ?? (yield* Database.Service)
+              const commands = yield* database.db.all<{ session_id: string }>(sql`
               WITH RECURSIVE descendants(id) AS (
                 SELECT ${sessionID}
                 UNION SELECT session_id FROM managed_command WHERE root_session_id = ${sessionID}
@@ -1639,24 +1702,24 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
                 UNION SELECT e.session_id FROM runtime_execution e JOIN descendants d ON e.parent_session_id = d.id
               ) SELECT id AS session_id FROM descendants
             `)
-            for (const entry of managed.values())
-              if (commands.some((command) => command.session_id === entry.sessionID)) entry.cancel()
-          }
-          if (!decision.owner) return false
-          yield* Effect.logInfo("runtime cancellation acquired", {
-            sessionID,
-            cancelledExecutions: decision.cancelled.length,
-          })
-          yield* Effect.forEach([sessionID, ...decision.cancelled], notifyParentIdle, {
-            concurrency: "unbounded",
-            discard: true,
-          })
-          if (decision.cancelled.length > 0) yield* checkQuiescent()
-          return true
-        }),
-      // Failure before ownership reaches the caller must not strand cancellation joiners.
-      (decision, exit) => (decision.owner && Exit.isFailure(exit) ? finishCancel(sessionID) : Effect.void),
-    ),
+              for (const entry of managed.values())
+                if (commands.some((command) => command.session_id === entry.sessionID)) entry.cancel()
+            }
+            if (!decision.owner) return false
+            yield* Effect.logInfo("runtime cancellation acquired", {
+              sessionID,
+              cancelledExecutions: decision.cancelled.length,
+            })
+            yield* Effect.forEach([sessionID, ...decision.cancelled], notifyParentIdle, {
+              concurrency: "unbounded",
+              discard: true,
+            })
+            if (decision.cancelled.length > 0) yield* checkQuiescent()
+            return true
+          }),
+        // Failure before ownership reaches the caller must not strand cancellation joiners.
+        (decision, exit) => (decision.owner && Exit.isFailure(exit) ? finishCancel(sessionID) : Effect.void),
+      ),
   )
 
   const waitCancel = Effect.fn("RuntimeLifecycle.waitCancel")(function* (sessionID: string) {
@@ -3414,6 +3477,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     finishStartupRecovery,
     recoveryPrepared,
     admit,
+    checkSteeringAdmission,
     authorizeChild,
     retireRoot,
     runManagedCommand,
@@ -3466,6 +3530,7 @@ export function unavailable(): Interface {
     cooperativeResume: () =>
       Effect.fail(new RuntimeDrainingError({ message: "Cooperative resume requires a tracked runtime" })),
     withDurableAdmission: (effect) => effect,
+    checkSteeringAdmission: () => Effect.fail(new RuntimeDrainingError({ message: "Tracked runtime is unavailable" })),
     // Embedded runtimes have no lifecycle-owned work to exclude.
     withConfigReload: (effect) => effect,
     bindDatabase() {},

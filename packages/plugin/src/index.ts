@@ -238,6 +238,8 @@ export interface Hooks {
       model?: { providerID: string; modelID: string }
       messageID?: string
       variant?: string
+      /** Present for bounded orchestration; stop hook work when aborted. */
+      signal?: AbortSignal
     },
     output: { message: UserMessage; parts: Part[] },
   ) => Promise<void>
@@ -264,7 +266,7 @@ export interface Hooks {
     output: { parts: Part[] },
   ) => Promise<void>
   "tool.execute.before"?: (
-    input: { tool: string; sessionID: string; callID: string },
+    input: { tool: string; sessionID: string; callID: string; signal?: AbortSignal },
     output: { args: any },
   ) => Promise<void>
   "shell.env"?: (
@@ -272,7 +274,7 @@ export interface Hooks {
     output: { env: Record<string, string> },
   ) => Promise<void>
   "tool.execute.after"?: (
-    input: { tool: string; sessionID: string; callID: string; args: any },
+    input: { tool: string; sessionID: string; callID: string; args: any; signal?: AbortSignal },
     output: {
       title: string
       output: string

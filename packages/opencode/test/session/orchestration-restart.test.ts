@@ -106,6 +106,6 @@ const child = (directory: string, home: string, phase: string, networkURL?: stri
       new Response(child.stderr).text(),
       child.exited,
     ])
-    expect(stdout).toContain(`orchestration-fixture-closed ${phase}`)
+    expect(stdout, stderr).toContain(`orchestration-fixture-closed ${phase}`)
     return { code, stdout, stderr }
   })

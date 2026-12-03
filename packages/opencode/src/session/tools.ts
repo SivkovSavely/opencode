@@ -15,9 +15,9 @@ import { Truncate } from "@/tool/truncate"
 
 import { Plugin } from "@/plugin"
 import type { TaskPromptOps } from "@/tool/task"
-import type { SessionControlOps } from "@/tool/session-control"
+import { sessionControlDeadline, type SessionControlOps } from "@/tool/session-control"
 import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
-import { Effect } from "effect"
+import { Cause, Effect } from "effect"
 import { MessageV2 } from "./message-v2"
 import { Session } from "./session"
 import { SessionProcessor } from "./processor"
@@ -160,14 +160,17 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       inputSchema: jsonSchema(schema),
       execute(args, options) {
         const call = input.processor.toolCall(options.toolCallId)
+        const orchestration = item.id === "session_control"
         return run.promise(
           Effect.gen(function* () {
             const ctx = context(args, options, call)
-            yield* plugin.trigger(
+            const before = plugin.trigger(
               "tool.execute.before",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
               { args },
+              { abortable: orchestration },
             )
+            yield* orchestration ? before.pipe(Effect.timeout(sessionControlDeadline)) : before
             const result = yield* item.execute(args, ctx)
             const output = {
               ...result,
@@ -178,16 +181,39 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 messageID: input.processor.message.id,
               })),
             }
-            yield* plugin.trigger(
+            const after = plugin.trigger(
               "tool.execute.after",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
               output,
+              { abortable: orchestration },
             )
+            if (orchestration) {
+              // A notification hook cannot turn accepted control input into a failed tool result.
+              yield* after.pipe(
+                Effect.timeoutOrElse({
+                  duration: sessionControlDeadline,
+                  orElse: () =>
+                    Effect.logWarning("Session control after-hook timed out", {
+                      controllerSessionID: ctx.sessionID,
+                      callID: ctx.callID,
+                    }),
+                }),
+                Effect.catchCause((cause) =>
+                  Cause.hasInterrupts(cause)
+                    ? Effect.failCause(cause)
+                    : Effect.logWarning("Session control after-hook failed", {
+                        controllerSessionID: ctx.sessionID,
+                        callID: ctx.callID,
+                      }),
+                ),
+              )
+            } else yield* after
             if (options.abortSignal?.aborted) {
               yield* call.complete(output)
             }
             return output
           }),
+          orchestration ? options.abortSignal : undefined,
         )
       },
     })

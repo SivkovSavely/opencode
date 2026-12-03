@@ -1,19 +1,27 @@
 import { expect } from "bun:test"
 import { randomUUID } from "node:crypto"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { sql } from "drizzle-orm"
-import { Context, Effect, Fiber, Layer } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Logger } from "effect"
+import { TestClock } from "effect/testing"
 import { Database } from "@opencode-ai/core/database/database"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { AppNodeBuilderV1 } from "@/effect/app-node-builder-v1"
 import { InstanceStore } from "@/project/instance-store"
+import { InstanceBootstrap } from "@/project/bootstrap-service"
+import { InstanceState } from "@/effect/instance-state"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import { Session } from "@/session/session"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionQueue } from "@/session/queue"
+import { SessionRunState } from "@/session/run-state"
 import { SessionControl } from "@/session/control"
 import { Agent } from "@/agent/agent"
+import { BackgroundJob } from "@/background/job"
 import { Permission } from "@/permission"
 import { WorkspaceTable } from "@opencode-ai/core/control-plane/workspace.sql"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
@@ -29,40 +37,61 @@ import { TestLLMServer } from "../lib/llm-server"
 import { testProviderConfig } from "../lib/test-provider"
 
 const it = testEffect(Layer.mergeAll(TestLLMServer.layer, LayerNode.compile(CrossSpawnSpawner.node)))
-const fixture = Effect.gen(function* () {
-  const llm = yield* TestLLMServer
-  const directory = yield* tmpdirScoped({
-    git: true,
-    config: { ...testProviderConfig(llm.url), model: "test/test-model" },
+const makeFixture = (options?: {
+  plugin?: string
+  bootstrap?: Layer.Layer<InstanceBootstrap.Service>
+  startupRecovery?: boolean
+  background?: Layer.Layer<BackgroundJob.Service>
+}) =>
+  Effect.gen(function* () {
+    const llm = yield* TestLLMServer
+    const directory = yield* tmpdirScoped({
+      git: true,
+      config: {
+        ...testProviderConfig(llm.url),
+        model: "test/test-model",
+        ...(options?.plugin ? { plugin: [options.plugin] } : {}),
+      },
+    })
+    const runtime = RuntimeLifecycle.make(
+      { lineage: randomUUID(), startupRecovery: options?.startupRecovery },
+      yield* Effect.scope,
+    )
+    const context = yield* Layer.build(
+      (options?.bootstrap ? AppNodeBuilder : AppNodeBuilderV1)
+        .build(
+          LayerNode.group([
+            Session.node,
+            SessionPrompt.node,
+            SessionQueue.node,
+            SessionRunState.node,
+            ToolRegistry.node,
+            Agent.node,
+            Permission.node,
+            InstanceStore.node,
+            Database.node,
+            SessionProjector.node,
+          ]),
+          [
+            ...(options?.bootstrap ? [[InstanceStore.bootstrapNode, options.bootstrap] as const] : []),
+            ...(options?.background ? [[BackgroundJob.node, options.background] as const] : []),
+          ],
+        )
+        .pipe(Layer.provide(Layer.succeed(RuntimeLifecycle.Service)(runtime))),
+    )
+    const database = Context.get(context, Database.Service)
+    runtime.bindDatabase(database)
+    return {
+      llm,
+      directory,
+      runtime,
+      context,
+      database,
+      store: Context.get(context, InstanceStore.Service),
+      agents: Context.get(context, Agent.Service),
+    }
   })
-  const runtime = RuntimeLifecycle.make({ lineage: randomUUID() }, yield* Effect.scope)
-  const context = yield* Layer.build(
-    AppNodeBuilderV1.build(
-      LayerNode.group([
-        Session.node,
-        SessionPrompt.node,
-        SessionQueue.node,
-        ToolRegistry.node,
-        Agent.node,
-        Permission.node,
-        InstanceStore.node,
-        Database.node,
-        SessionProjector.node,
-      ]),
-    ).pipe(Layer.provide(Layer.succeed(RuntimeLifecycle.Service)(runtime))),
-  )
-  const database = Context.get(context, Database.Service)
-  runtime.bindDatabase(database)
-  return {
-    llm,
-    directory,
-    runtime,
-    context,
-    database,
-    store: Context.get(context, InstanceStore.Service),
-    agents: Context.get(context, Agent.Service),
-  }
-})
+const fixture = makeFixture()
 
 const control = Effect.gen(function* () {
   const sessions = yield* Session.Service
@@ -89,6 +118,56 @@ const control = Effect.gen(function* () {
   }
   return { sessions, prompt, queue, caller, tool, ctx, permissions }
 })
+
+it.live("a cold linked-worktree load times out without joining bootstrap or creating input", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>()
+    const ready = yield* Deferred.make<void>()
+    const linked = yield* tmpdirScoped()
+    const f = yield* makeFixture({
+      bootstrap: Layer.succeed(InstanceBootstrap.Service, {
+        run: Effect.gen(function* () {
+          const instance = yield* InstanceState.context
+          if (instance.directory !== linked) return
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(ready)
+        }),
+      }),
+    })
+    const added = yield* Effect.promise(
+      () =>
+        Bun.spawn(["git", "worktree", "add", "--detach", linked, "HEAD"], { cwd: f.directory, stderr: "inherit" })
+          .exited,
+    )
+    expect(added).toBe(0)
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const params = { action: "create", directory: linked, title: "linked creation", requestID: "cold-boot" }
+        const exit = yield* awaitWithTimeout(
+          Effect.gen(function* () {
+            const fiber = yield* c.tool.execute(params, c.ctx).pipe(Effect.forkScoped)
+            yield* Deferred.await(entered)
+            yield* TestClock.adjust("20 seconds")
+            return yield* Fiber.await(fiber)
+          }).pipe(Effect.provide(TestClock.layer())),
+          "timeout joined the cold bootstrap",
+        )
+        expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("timed out during routing")
+        expect(yield* f.database.db.all(sql`SELECT id FROM session WHERE title = 'linked creation'`)).toHaveLength(0)
+        yield* Deferred.succeed(ready, undefined)
+        const result = JSON.parse((yield* c.tool.execute(params, c.ctx)).output)
+        expect(result.directory).toBe(linked)
+        expect(result.projectID).toBe(c.caller.projectID)
+      }).pipe(
+        Effect.provide(f.context),
+        Effect.provideService(RuntimeLifecycle.Service, f.runtime),
+        Effect.ensuring(Deferred.succeed(ready, undefined)),
+      ),
+    )
+  }),
+)
 
 const modelFixture = Effect.gen(function* () {
   const f = yield* fixture
@@ -790,6 +869,7 @@ it.live("cross-directory creation and prompts use the target configuration with 
           ))._tag,
         ).toBe("Failure")
         yield* c.tool.execute({ action: "prompt", sessionID: id, prompt: "check", requestID: "external-prompt" }, c.ctx)
+        yield* awaitWithTimeout(f.llm.wait(1), "external prompt did not start")
         yield* awaitWithTimeout(f.runtime.waitForIdle(id), "external prompt did not finish")
         const message = (yield* c.sessions.messages({ sessionID: id })).find((item) => item.info.role === "user")
         expect(message?.info).toMatchObject({
@@ -929,10 +1009,14 @@ it.live("native cancel retains pending work and an exact retry cannot cancel a r
           c.ctx,
         )
         const cancel = { action: "cancel", sessionID: target.id, requestID: "cancel-first" }
-        yield* awaitWithTimeout(c.tool.execute(cancel, c.ctx), "cancellation did not join")
+        yield* awaitWithTimeout(c.tool.execute(cancel, c.ctx), "cancellation was not acknowledged")
         expect((yield* c.queue.list(target.id)).items).toHaveLength(1)
-        expect((yield* c.queue.list(target.id)).blocked).toBe(true)
+        yield* pollWithTimeout(
+          c.queue.list(target.id).pipe(Effect.map((queue) => queue.blocked || undefined)),
+          "target cancellation was not applied",
+        )
         // The normal explicit user resume controls the barrier, not session_control.
+        yield* awaitWithTimeout(f.runtime.waitCancel(target.id), "target cancellation did not finish")
         yield* c.prompt.queueResume(target.id)
         yield* awaitWithTimeout(f.llm.wait(2), "replacement execution did not start")
         yield* c.tool.execute(cancel, c.ctx)
@@ -941,6 +1025,426 @@ it.live("native cancel retains pending work and an exact retry cannot cancel a r
         second.resolve()
         yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "replacement did not finish")
         expect((yield* c.sessions.get(target.id)).id).toBe(target.id)
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+it.live("steer rejects an owned cancellation and a cancelled execution with a retained lease", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const target = yield* c.sessions.create({ title: "cancelling target" })
+        const { fence } = yield* f.runtime.admit({ sessionID: target.id, directory: f.directory })
+        yield* Effect.addFinalizer(() => f.runtime.release(target.id, fence))
+        const steer = c.tool.execute(
+          { action: "steer", sessionID: target.id, prompt: "not admitted", requestID: "cancelled-steer" },
+          c.ctx,
+        )
+        expect(yield* f.runtime.cancel(target.id)).toBe(true)
+        const rejecting = yield* awaitWithTimeout(Effect.exit(steer), "steering waited on cancellation")
+        expect(Exit.isFailure(rejecting) && String(Cause.squash(rejecting.cause))).toContain(
+          "cancellation is in progress",
+        )
+        yield* f.runtime.finishCancel(target.id)
+        const cancelled = yield* awaitWithTimeout(Effect.exit(steer), "steering waited on lease finalization")
+        expect(Exit.isFailure(cancelled) && String(Cause.squash(cancelled.cause))).toContain("cancelled")
+        expect((yield* c.queue.list(target.id)).items).toHaveLength(0)
+        expect(yield* c.sessions.messages({ sessionID: target.id })).toHaveLength(0)
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+it.live("steer rejects a target between startup recovery claim and preparation", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture({ startupRecovery: true })
+    yield* f.runtime.finishStartupRecovery()
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const target = yield* c.sessions.create({ title: "startup recovery target" })
+        const run = yield* f.runtime.admit({ sessionID: target.id, directory: f.directory })
+        yield* f.runtime.park(target.id)
+        yield* f.runtime.release(target.id, run.fence)
+        yield* f.database.db.run(sql`UPDATE runtime_execution SET owner_instance = ${randomUUID()}
+          WHERE session_id = ${target.id}`)
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* f.runtime.recover(() =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+        yield* awaitWithTimeout(Deferred.await(entered), "startup recovery did not claim the target")
+        yield* Effect.gen(function* () {
+          const result = yield* awaitWithTimeout(
+            Effect.exit(
+              c.tool.execute(
+                { action: "steer", sessionID: target.id, prompt: "not admitted", requestID: "startup-pending" },
+                c.ctx,
+              ),
+            ),
+            "controller joined target startup recovery",
+          )
+          expect(Exit.isFailure(result) && String(Cause.squash(result.cause))).toContain("recovery")
+          expect((yield* c.queue.list(target.id)).items).toHaveLength(0)
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "recovery did not finish")
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+it.live("a failed queue block leaves the captured cancellation generation retryable", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    const provider = Promise.withResolvers<void>()
+    yield* Effect.addFinalizer(() => Effect.sync(() => provider.resolve()))
+    yield* f.llm.hold("provider must be interrupted", provider.promise)
+    const failed = yield* Deferred.make<void>()
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const target = yield* c.sessions.create({ title: "cancellation retry" })
+        yield* c.tool.execute({ action: "prompt", sessionID: target.id, prompt: "start provider" }, c.ctx)
+        yield* awaitWithTimeout(f.llm.wait(1), "provider did not start")
+        const { db } = f.database
+        const execution = db.get<{ fence: number; state: string }>(sql`
+          SELECT fence, state FROM runtime_execution WHERE session_id = ${target.id}`)
+        const initial = yield* execution
+        yield* db.run(
+          sql.raw(`CREATE TEMP TRIGGER fail_queue_block BEFORE UPDATE OF blocked ON session_queue_state
+          WHEN NEW.blocked = 1 BEGIN SELECT RAISE(FAIL, 'test queue write failure'); END`),
+        )
+        yield* c.tool.execute({ action: "cancel", sessionID: target.id, requestID: "cancel-retry" }, c.ctx)
+        yield* awaitWithTimeout(Deferred.await(failed), "failed queue write was not observed")
+        expect(yield* execution).toEqual(initial)
+        expect((yield* c.queue.list(target.id)).blocked).toBe(false)
+        yield* db.run(sql`DROP TRIGGER fail_queue_block`)
+        yield* SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue }).tick
+        yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "captured execution was not interrupted")
+        expect((yield* execution)?.state).toBe("cancelled")
+        expect((yield* c.queue.list(target.id)).blocked).toBe(true)
+      }).pipe(
+        Effect.provide(f.context),
+        Effect.provideService(RuntimeLifecycle.Service, f.runtime),
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => {
+              if (Array.isArray(message) && message[0] === "Session control cancellation retained for retry")
+                Effect.runSync(Deferred.succeed(failed, undefined))
+            }),
+          ]),
+        ),
+      ),
+    )
+  }),
+)
+
+it.live("a different runtime instance cannot apply a recorded cancellation", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    const other = RuntimeLifecycle.make({ lineage: f.runtime.identity.lineage }, yield* Effect.scope, f.database)
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const target = yield* c.sessions.create({ title: "cancellation owner" })
+        const { fence } = yield* f.runtime.admit({ sessionID: target.id, directory: f.directory })
+        yield* Effect.addFinalizer(() => f.runtime.release(target.id, fence))
+        const expected = { ownerLineage: f.runtime.identity.lineage, ownerInstance: f.runtime.identity.instance, fence }
+        const owner = yield* other.cancel(target.id, expected, c.queue.block(target.id).pipe(Effect.orDie))
+        expect(owner).toBe(false)
+        expect((yield* c.queue.list(target.id)).blocked).toBe(false)
+        expect(yield* f.runtime.ownershipFence(target.id)).toBe(fence)
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+it.live("post-revocation cancellation retries interrupting the runner before releasing the marker", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>()
+    const next = yield* Deferred.make<void>()
+    let attempts = 0
+    const background = Layer.succeed(BackgroundJob.Service)({
+      list: () =>
+        Effect.suspend(() => {
+          attempts++
+          return attempts === 1
+            ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.die("background job lookup failure")))
+            : Deferred.await(next).pipe(Effect.as([]))
+        }),
+      get: () => Effect.die("unexpected job lookup"),
+      start: () => Effect.die("unexpected job start"),
+      extend: () => Effect.die("unexpected job extension"),
+      wait: () => Effect.die("unexpected job wait"),
+      waitForPromotion: () => Effect.die("unexpected job promotion wait"),
+      promote: () => Effect.die("unexpected job promotion"),
+      cancel: () => Effect.die("unexpected job cancellation"),
+    })
+    const f = yield* makeFixture({ background })
+    const provider = Promise.withResolvers<void>()
+    yield* Effect.addFinalizer(() => Effect.sync(() => provider.resolve()))
+    yield* f.llm.hold("provider must be interrupted", provider.promise)
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const target = yield* c.sessions.create({ title: "post-revocation retry" })
+        yield* c.tool.execute({ action: "prompt", sessionID: target.id, prompt: "start provider" }, c.ctx)
+        yield* awaitWithTimeout(f.llm.wait(1), "provider did not start")
+        const cancel = { action: "cancel", sessionID: target.id, requestID: "cleanup-retry" }
+        yield* c.tool.execute(cancel, c.ctx)
+        yield* awaitWithTimeout(Deferred.await(entered), "post-revocation work did not run")
+        const pending = yield* f.database.db.get<{ state: string }>(sql`
+          SELECT state FROM session_control_request WHERE session_id = ${target.id} AND action = 'cancel'`)
+        expect(pending?.state).toBe("admitted")
+        const steer = yield* Effect.exit(
+          f.runtime.checkSteeringAdmission({ sessionID: target.id, directory: f.directory }),
+        )
+        expect(Exit.isFailure(steer) && String(Cause.squash(steer.cause))).toContain("cancellation is in progress")
+        yield* Deferred.succeed(next, undefined)
+        yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "captured provider was not interrupted", "4 seconds")
+        expect(attempts).toBe(2)
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+it.live("a pending steer times out without joining an unrelated SQLite writer", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const runner = yield* SessionRunState.Service
+        const target = yield* c.sessions.create({ title: "admission lock target" })
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* runner
+          .admit(target.id, () =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as(undefined)),
+          )
+          .pipe(Effect.forkScoped)
+        yield* awaitWithTimeout(Deferred.await(entered), "runner lock was not held")
+        const { db } = f.database
+        yield* db.run(sql`INSERT INTO session_handoff_root (session_id, reservation, state)
+          VALUES (${target.id}, 'prior-handoff', 'active')`)
+        yield* Effect.gen(function* () {
+          const steer = yield* c.tool
+            .execute(
+              { action: "steer", sessionID: target.id, prompt: "not committed", requestID: "admission-lock" },
+              c.ctx,
+            )
+            .pipe(Effect.forkScoped)
+          yield* pollWithTimeout(
+            db.get(sql`SELECT 1 FROM session_handoff_root WHERE session_id = ${target.id}
+                AND reservation = 'prior-handoff' AND state = 'competing'`),
+            "steer did not enter preparation",
+          ).pipe(TestClock.withLive)
+          const writing = yield* Deferred.make<void>()
+          const writer = yield* Deferred.make<void>()
+          yield* db
+            .transaction(() => Deferred.succeed(writing, undefined).pipe(Effect.andThen(Deferred.await(writer))))
+            .pipe(Effect.forkScoped)
+          yield* Effect.gen(function* () {
+            yield* Deferred.await(writing)
+            yield* TestClock.adjust("20 seconds")
+            yield* TestClock.adjust("1 second")
+            const result = yield* awaitWithTimeout(Fiber.await(steer), "admission joined the unrelated writer").pipe(
+              TestClock.withLive,
+            )
+            expect(Exit.isFailure(result) && String(Cause.squash(result.cause))).toContain(
+              "Acceptance may already be durable",
+            )
+          }).pipe(Effect.ensuring(Deferred.succeed(writer, undefined)))
+        }).pipe(Effect.provide(TestClock.layer()), Effect.scoped)
+        expect(
+          yield* db.get(sql`SELECT 1 FROM session_handoff_root WHERE session_id = ${target.id}
+          AND state = 'reserved'`),
+        ).toBeUndefined()
+        expect((yield* c.queue.list(target.id)).items).toHaveLength(0)
+        yield* Deferred.succeed(release, undefined)
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+for (const legacy of [false, true, "transformed", "converted", "round-trip"] as const) {
+  it.live(
+    legacy
+      ? `reconciles materialized legacy steering (${legacy}) without submitting it again`
+      : "does not adopt an unrelated queue entry with the same control ID",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture
+        yield* f.llm.text("legacy response")
+        yield* f.store.provide(
+          { directory: f.directory },
+          Effect.gen(function* () {
+            const c = yield* control
+            const target = yield* c.sessions.create({ title: "legacy steer target" })
+            const params = { action: "steer", sessionID: target.id, prompt: "exact input", requestID: "legacy-steer" }
+            const stopped = {
+              ...c.ctx,
+              extra: { sessionControlOps: { ...c.prompt, controlSteer: () => Effect.interrupt } },
+            }
+            expect((yield* Effect.exit(c.tool.execute(params, stopped)))._tag).toBe("Failure")
+            const record = f.database.db.get<{ queue_id: string; state: string }>(sql`
+            SELECT queue_id, state FROM session_control_request WHERE session_id = ${target.id}`)
+            const created = yield* record
+            if (!created) throw new Error("Missing request record")
+            if (legacy) {
+              yield* c.prompt.prompt({
+                sessionID: target.id,
+                messageID: MessageID.make(created.queue_id),
+                noReply: true,
+                idempotent: true,
+                parts: [
+                  {
+                    type: "text",
+                    id: PartID.make(`prt_${created.queue_id}_0`),
+                    text: legacy === "transformed" ? "plugin transformed input" : params.prompt,
+                  },
+                ],
+              })
+              if (legacy === "converted" || legacy === "round-trip") {
+                yield* c.prompt.queueUpdate(target.id, {
+                  revision: (yield* c.queue.list(target.id)).revision,
+                  mutation: { action: "convert", id: created.queue_id, delivery: "queue" },
+                })
+                if (legacy === "round-trip") {
+                  yield* c.prompt.queueUpdate(target.id, {
+                    revision: (yield* c.queue.list(target.id)).revision,
+                    mutation: { action: "convert", id: created.queue_id, delivery: "steer" },
+                  })
+                }
+                yield* c.prompt.queueFlush(target.id)
+                yield* awaitWithTimeout(f.llm.wait(1), "converted input did not start")
+                yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "converted input did not finish")
+              }
+            } else {
+              const payload = yield* c.prompt.textPayload(target.id, "unrelated input")
+              yield* c.queue.enqueue(target.id, { id: created.queue_id, payload })
+            }
+            yield* SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue }).tick
+            const retry = yield* Effect.exit(c.tool.execute(params, c.ctx))
+            if (legacy) {
+              expect(retry._tag).toBe("Success")
+              expect((yield* record)?.state).not.toBe("created")
+              yield* awaitWithTimeout(f.llm.wait(1), "legacy steer did not start")
+              yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "legacy steer did not finish")
+              expect(
+                (yield* c.sessions.messages({ sessionID: target.id })).filter((item) => item.info.role === "user"),
+              ).toHaveLength(1)
+            } else {
+              expect(Exit.isFailure(retry) && String(Cause.squash(retry.cause))).toContain("queue identity collision")
+              expect((yield* record)?.state).toBe("created")
+              expect((yield* c.queue.list(target.id)).items).toHaveLength(1)
+              expect(yield* c.sessions.messages({ sessionID: target.id })).toHaveLength(0)
+              expect(yield* f.llm.calls).toBe(0)
+            }
+          }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+        )
+      }),
+  )
+}
+
+for (const requestID of ["wake-timeout", undefined])
+  it.live(
+    requestID
+      ? "a timed-out steer acknowledgment leaves one durable input and reconciles on exact retry"
+      : "a timed-out steer acknowledgment without a requestID warns against submitting a fresh call",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture
+        yield* f.llm.text("recovered")
+        const entered = yield* Deferred.make<void>()
+        const cleaned = yield* Deferred.make<void>()
+        yield* f.store.provide(
+          { directory: f.directory },
+          Effect.gen(function* () {
+            const c = yield* control
+            const target = yield* c.sessions.create({ title: "timed-out wake" })
+            const params = { action: "steer", sessionID: target.id, prompt: "one input", requestID }
+            const stalled = {
+              ...c.ctx,
+              extra: {
+                sessionControlOps: {
+                  ...c.prompt,
+                  controlWake: () =>
+                    Deferred.succeed(entered, undefined).pipe(
+                      Effect.andThen(Effect.never),
+                      Effect.onInterrupt(() => Deferred.succeed(cleaned, undefined)),
+                    ),
+                },
+              },
+            }
+            const receipt = yield* Effect.gen(function* () {
+              const fiber = yield* c.tool.execute(params, stalled).pipe(Effect.forkScoped)
+              yield* Deferred.await(entered)
+              yield* TestClock.adjust("20 seconds")
+              return yield* Fiber.await(fiber)
+            }).pipe(Effect.provide(TestClock.layer()))
+            const error = Exit.isFailure(receipt) && String(Cause.squash(receipt.cause))
+            expect(error).toContain("durably accepted")
+            expect(error).toContain(
+              requestID ? "Retry with the same requestID" : "A new call can duplicate the mutation",
+            )
+            expect(Deferred.isDoneUnsafe(cleaned)).toBe(true)
+            expect((yield* c.queue.list(target.id)).items).toHaveLength(1)
+            yield* SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue }).tick
+            if (requestID) yield* c.tool.execute(params, c.ctx)
+            yield* awaitWithTimeout(f.llm.wait(1), "durable steer was not started")
+            yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "target did not settle")
+            expect(yield* f.llm.calls).toBe(1)
+            expect(
+              (yield* c.sessions.messages({ sessionID: target.id })).filter((message) => message.info.role === "user"),
+            ).toHaveLength(1)
+          }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+        )
+      }),
+    15_000,
+  )
+
+it.live("steering persists at the safe boundary during retry wait without changing the execution fence", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    const gate = Promise.withResolvers<void>()
+    yield* Effect.addFinalizer(() => Effect.sync(() => gate.resolve()))
+    yield* f.llm.hold("first response", gate.promise)
+    yield* f.llm.text("steered response")
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const target = yield* c.sessions.create({ title: "retrying target" })
+        yield* c.tool.execute({ action: "prompt", sessionID: target.id, prompt: "initial" }, c.ctx)
+        yield* awaitWithTimeout(f.llm.wait(1), "target did not reach provider")
+        const fence = yield* f.runtime.ownershipFence(target.id)
+        yield* f.runtime.retry(target.id, Date.now() + 60_000)
+        const steer = { action: "steer", sessionID: target.id, prompt: "new direction", requestID: "retry-steer" }
+        yield* awaitWithTimeout(
+          Effect.all([c.tool.execute(steer, c.ctx), c.tool.execute(steer, c.ctx)], { concurrency: "unbounded" }),
+          "steering waited on the retrying execution's lease",
+        )
+        expect((yield* c.queue.list(target.id)).items).toMatchObject([{ delivery: "steer", state: "pending" }])
+        expect(yield* f.llm.calls).toBe(1)
+        expect(yield* f.runtime.resumeRetry(target.id)).toBe(true)
+        expect(yield* f.runtime.ownershipFence(target.id)).toBe(fence)
+        yield* c.tool.execute(steer, c.ctx)
+        gate.resolve()
+        yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "steered execution did not finish")
+        expect(yield* f.llm.calls).toBe(2)
+        expect(
+          (yield* c.sessions.messages({ sessionID: target.id })).filter((m) => m.info.role === "user"),
+        ).toHaveLength(2)
       }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
     )
   }),
@@ -1032,6 +1536,7 @@ it.live("reconstructed control replay wakes committed input once without bypassi
         })
         const replay = SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue })
         yield* replay.tick
+        yield* awaitWithTimeout(f.llm.wait(1), "committed input was not started")
         yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "committed input did not replay")
         yield* replay.tick
         yield* SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue }).tick
@@ -1179,6 +1684,84 @@ it.live("a model-issued session_control call creates an independent root through
     )
   }),
 )
+
+for (const phase of ["chat.message", "tool.execute.after"] as const) {
+  it.live(`stopping the controller interrupts native steering at ${phase} without losing accepted input`, () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const source = path.join(directory, "control-hook.mjs")
+      const entered = path.join(directory, "entered")
+      const interrupted = path.join(directory, "interrupted")
+      yield* Effect.promise(() =>
+        Bun.write(
+          source,
+          `
+        export default async () => ({
+          ${JSON.stringify(phase)}: async (input, output) => {
+            if (${phase === "chat.message" ? `!input.messageID?.startsWith("msg_control_")` : `input.tool !== "session_control"`}) return
+            if (await Bun.file(${JSON.stringify(entered)}).exists()) return
+            const abort = Promise.withResolvers()
+            if (input.signal?.aborted) abort.resolve()
+            else input.signal?.addEventListener("abort", abort.resolve, { once: true })
+            await Bun.write(${JSON.stringify(entered)}, "1")
+            await abort.promise
+            await Bun.write(${JSON.stringify(interrupted)}, "1")
+          }
+        })
+      `,
+        ),
+      )
+      const f = yield* makeFixture({ plugin: pathToFileURL(source).href })
+      const finish = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(finish, undefined))
+      yield* f.store.provide(
+        { directory: f.directory },
+        Effect.gen(function* () {
+          const c = yield* control
+          const session = yield* c.sessions.create({ title: "native abort target" })
+          yield* c.sessions.setPermission({
+            sessionID: c.caller.id,
+            permission: [{ permission: "session_control", pattern: "*", action: "allow" }],
+          })
+          const steer = { action: "steer", sessionID: session.id, requestID: "native-abort", prompt: "steering input" }
+          yield* f.llm.tool("session_control", steer)
+          yield* f.llm.hold("target completion", Effect.runPromise(Deferred.await(finish)))
+          const controller = yield* c.prompt
+            .prompt({
+              sessionID: c.caller.id,
+              parts: [{ type: "text", text: "Control the target" }],
+            })
+            .pipe(Effect.forkScoped)
+          yield* pollWithTimeout(
+            Effect.promise(() => Bun.file(entered).exists()).pipe(Effect.map((exists) => exists || undefined)),
+            "native orchestration did not reach the barrier",
+            "5 seconds",
+          )
+          const committed = phase === "tool.execute.after"
+          const users = c.sessions
+            .messages({ sessionID: session.id })
+            .pipe(Effect.map((messages) => messages.filter((item) => item.info.role === "user")))
+          expect(yield* users).toHaveLength(committed ? 1 : 0)
+          yield* awaitWithTimeout(c.prompt.cancel(c.caller.id), "controller cancellation did not finish")
+          yield* pollWithTimeout(
+            Effect.promise(() => Bun.file(interrupted).exists()).pipe(Effect.map((exists) => exists || undefined)),
+            "native plugin did not receive the runner abort",
+          )
+          yield* Fiber.await(controller)
+          expect(yield* users).toHaveLength(committed ? 1 : 0)
+          const retry = JSON.parse((yield* c.tool.execute(steer, c.ctx)).output)
+          expect(retry.state).toBe("admitted")
+          yield* awaitWithTimeout(f.llm.wait(2), "target was not scheduled")
+          expect(yield* f.runtime.beforeTurn(session.id)).toBe(true)
+          yield* Deferred.succeed(finish, undefined)
+          yield* awaitWithTimeout(f.runtime.waitForIdle(session.id), "target did not finish")
+          expect(yield* users).toHaveLength(1)
+          expect(yield* f.llm.calls).toBe(2)
+        }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+      )
+    }).pipe(Effect.scoped),
+  )
+}
 
 it.live("native prompts retain recovery-held input while steering cannot override the recovery barrier", () =>
   Effect.gen(function* () {

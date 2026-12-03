@@ -36,6 +36,13 @@ sessions.active()
 
 `admittedSeq` is the durable Session event sequence of `PromptAdmitted`. Clients may use the admission event to represent queued input before `Prompted` makes it part of visible conversation history.
 
+### Native session orchestration migration
+
+- A controller acknowledges durable `SessionInbox` admission, not target execution, retry, recovery, or wake completion. An idle target gets a coordinator-owned wake; an active target promotes `steer` at its next safe turn boundary. Do not convert a busy steer to a regular queue entry or implicitly resume paused, cancelled, or recovery-held work.
+- Propagate the native tool's abort signal to unfinished admission. A bounded backend timeout must interrupt that work, not leave a promise mutating the target. Exclude user permission approval from the backend deadline. After commit, preserve the inbox row and reconcile an ambiguous response by exact ID, input, delivery, and placement instead of submitting it again.
+- Recheck original location and authorization for cross-directory or cross-worktree controls. Scope cancellation to the recorded execution generation, and distinguish accepting that request from completing execution cleanup. Cancelling the controller must not cancel the target.
+- Keep reconciliation and advisory wakes lifecycle-owned. Replaying a committed inbox entry can restore scheduling, but does not authorize replaying an uncertain provider dispatch or work from a former execution owner.
+
 Execution routing starts from only the Session ID:
 
 ```text

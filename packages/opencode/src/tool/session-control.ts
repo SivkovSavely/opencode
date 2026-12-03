@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import path from "node:path"
-import { eq, sql } from "drizzle-orm"
-import { Effect, Option } from "effect"
+import { and, eq, sql } from "drizzle-orm"
+import { Cause, Clock, Effect, Exit, Option } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionControlRequestTable } from "@opencode-ai/core/session/control.sql"
@@ -15,6 +15,7 @@ import { Provider } from "@/provider/provider"
 import { ModelReference } from "@/provider/model-reference"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
+import { SessionControl } from "@/session/control"
 import { Session } from "@/session/session"
 import { SessionQueue } from "@/session/queue"
 import type { SessionPrompt } from "@/session/prompt"
@@ -25,8 +26,10 @@ import { SessionAccess } from "./session-access"
 
 export type SessionControlOps = Pick<
   SessionPrompt.Interface,
-  "textPayload" | "queueWake" | "controlSteer" | "controlCancel"
+  "textPayload" | "controlWake" | "controlSteer" | "controlCancel"
 >
+
+export const sessionControlDeadline = "20 seconds"
 
 export const SessionControlTool = Tool.define(
   "session_control",
@@ -62,19 +65,94 @@ export const SessionControlTool = Tool.define(
             throw new Error("prompt is required")
           if (params.action === "cancel" && params.sessionID === ctx.sessionID)
             throw new Error("A controller cannot cancel itself")
-          const targets = yield* SessionAccess.authorize(sessions, database, ctx, "session_control", params.action, [
-            params.action === "create" ? ctx.sessionID : (params.sessionID ?? ctx.sessionID),
-          ])
-          const caller = yield* sessions.get(ctx.sessionID)
+          const id = createHash("sha256")
+            .update(JSON.stringify([ctx.sessionID, params.requestID ?? [ctx.messageID, ctx.callID ?? "control"]]))
+            .digest("hex")
+          const started = yield* Clock.currentTimeMillis
+          const progress = { phase: "authorization", targetID: params.sessionID, admission: "not-committed" }
+          const fields = () => ({
+            controllerSessionID: ctx.sessionID,
+            targetSessionID: progress.targetID,
+            action: params.action,
+            requestID: id,
+            phase: progress.phase,
+            admission: progress.admission,
+          })
+          const bounded = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            effect.pipe(
+              Effect.timeoutOrElse({
+                duration: sessionControlDeadline,
+                orElse: () =>
+                  Effect.gen(function* () {
+                    if (progress.admission === "unknown" && params.action !== "create") {
+                      const evidence = yield* db
+                        .get<{ committed: number }>(
+                          sql`
+                  SELECT EXISTS (SELECT 1 FROM session_control_request
+                    WHERE id = ${id} AND (state != 'created' OR (${SessionControl.legacySteer}))) AS committed
+                `,
+                        )
+                        .pipe(Effect.option, Effect.timeoutOption("1 second"))
+                      const result = Option.flatten(evidence)
+                      if (Option.isSome(result) && result.value)
+                        progress.admission = result.value.committed ? "committed" : "not-committed"
+                    }
+                    const status =
+                      progress.admission === "committed"
+                        ? "The request is durably accepted."
+                        : progress.admission === "not-committed"
+                          ? "Input was not admitted."
+                          : "Acceptance may already be durable."
+                    const retry =
+                      params.action === "read" || params.action === "status"
+                        ? "Try again."
+                        : params.requestID !== undefined
+                          ? "Retry with the same requestID to reconcile."
+                          : progress.admission === "not-committed"
+                            ? "Retry with a stable requestID."
+                            : "No requestID was supplied. A new call can duplicate the mutation; check the target before resubmitting."
+                    return yield* Effect.die(
+                      new Error(`Session control timed out during ${progress.phase}. ${status} ${retry}`),
+                    )
+                  }),
+              }),
+            )
+          yield* Effect.addFinalizer((exit) =>
+            Effect.gen(function* () {
+              const ended = yield* Clock.currentTimeMillis
+              const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined
+              yield* Effect.logInfo("Session control outcome", {
+                ...fields(),
+                elapsedMs: ended - started,
+                outcome: Exit.isSuccess(exit)
+                  ? "returned"
+                  : Cause.hasInterrupts(exit.cause)
+                    ? "interrupted"
+                    : error instanceof Error && error.message.startsWith("Session control timed out")
+                      ? "timeout"
+                      : "failed",
+              })
+            }),
+          )
+          const targets = yield* SessionAccess.authorize(
+            sessions,
+            database,
+            ctx,
+            "session_control",
+            params.action,
+            [params.action === "create" ? ctx.sessionID : (params.sessionID ?? ctx.sessionID)],
+            bounded,
+          )
+          const caller = yield* bounded(sessions.get(ctx.sessionID))
           const selected = targets[0]
           if (!selected) throw new Error("Session target is unavailable")
           const stores = yield* Effect.serviceOption(InstanceStore.Service)
           if (Option.isNone(stores)) throw new Error("Session routing service is unavailable")
           const directory =
             params.action === "create"
-              ? yield* fs.realPath(path.resolve(caller.directory, params.directory ?? caller.directory))
+              ? yield* bounded(fs.realPath(path.resolve(caller.directory, params.directory ?? caller.directory)))
               : selected.directory
-          if (!(yield* fs.isDir(directory))) throw new Error("Target directory is unavailable")
+          if (!(yield* bounded(fs.isDir(directory)))) throw new Error("Target directory is unavailable")
           if (params.action === "create" && Flag.OPENCODE_WORKSPACE_ID && directory !== caller.directory)
             throw new Error("A workspace-hosted runtime cannot create independent sessions outside its placement")
           if (params.action === "create" && directory !== caller.directory) {
@@ -92,7 +170,8 @@ export const SessionControlTool = Tool.define(
               metadata: { directory, action: "create" },
             })
           }
-          const instance = yield* stores.value.load({ directory })
+          progress.phase = "routing"
+          const instance = yield* bounded(stores.value.load({ directory, interruptibleWait: true }))
           if (
             params.action !== "create" &&
             (instance.directory !== selected.directory || instance.project.id !== selected.projectID)
@@ -105,6 +184,7 @@ export const SessionControlTool = Tool.define(
                 ? undefined
                 : selected.workspaceID
           if (params.action === "create") {
+            progress.phase = "authorization"
             const pattern = `create:${instance.project.id}:${instance.directory}:${workspaceID ?? "local"}`
             yield* ctx.ask({
               permission: "session_control",
@@ -118,8 +198,9 @@ export const SessionControlTool = Tool.define(
               },
             })
           }
-          return yield* stores.value.provide(
-            { directory },
+          progress.phase = "preparation"
+          const operation = stores.value.provide(
+            { directory, interruptibleWait: true },
             Effect.gen(function* () {
               const current = yield* InstanceState.context
               if (current.project.id !== instance.project.id || current.directory !== instance.directory)
@@ -169,9 +250,6 @@ export const SessionControlTool = Tool.define(
                 throw new Error("Independent session mutation requires a tracked runtime")
               const ops = ctx.extra?.sessionControlOps
               if (!isControlOps(ops)) throw new Error("Session admission service is unavailable")
-              const id = createHash("sha256")
-                .update(JSON.stringify([ctx.sessionID, params.requestID ?? [ctx.messageID, ctx.callID ?? "control"]]))
-                .digest("hex")
               const submission = JSON.stringify([
                 params.action,
                 params.sessionID,
@@ -190,6 +268,10 @@ export const SessionControlTool = Tool.define(
                 .from(SessionControlRequestTable)
                 .where(eq(SessionControlRequestTable.id, id))
                 .get()
+              if (prior) {
+                progress.targetID = prior.session_id
+                if (prior.state !== "created") progress.admission = "committed"
+              }
               const agent = params.agent && !prior ? yield* agents.get(params.agent) : undefined
               if (params.agent && !prior && !agent) throw new Error("Agent is unavailable in the target directory")
               const reference =
@@ -222,6 +304,8 @@ export const SessionControlTool = Tool.define(
                 !prior && (params.action === "prompt" || params.action === "steer")
                   ? yield* ops.textPayload(selected.id, params.prompt ?? "", selection)
                   : undefined
+              progress.phase = "request-record"
+              if ((params.action === "create" || params.action === "cancel") && !prior) progress.admission = "unknown"
               const request = yield* runtime.withDurableAdmission(
                 db.transaction(
                   () =>
@@ -291,7 +375,14 @@ export const SessionControlTool = Tool.define(
                             })),
                           agent: ctx.agent,
                           auto: params.action !== "create" || params.start !== false,
-                          state: params.action === "create" && !params.prompt ? "done" : "created",
+                          state:
+                            params.action === "cancel"
+                              ? active
+                                ? "admitted"
+                                : "done"
+                              : params.action === "create" && !params.prompt
+                                ? "done"
+                                : "created",
                           queue_id: `msg_control_${id}`,
                           cancellation: active
                             ? {
@@ -308,6 +399,8 @@ export const SessionControlTool = Tool.define(
                   { behavior: "immediate" },
                 ),
               )
+              progress.targetID = request.session_id
+              if (request.state !== "created") progress.admission = "committed"
               const session = yield* sessions.get(request.session_id)
               if (
                 session.directory !== directory ||
@@ -317,13 +410,14 @@ export const SessionControlTool = Tool.define(
               )
                 throw new Error("Target session scope changed")
               if (request.state !== "done" && params.action === "cancel") {
-                if (request.cancellation) yield* ops.controlCancel(session.id, request.cancellation)
-                yield* runtime.withDurableAdmission(
-                  db
+                progress.admission = "committed"
+                progress.phase = "cancellation-handoff"
+                if (request.cancellation) yield* ops.controlCancel(session.id, request.cancellation, id)
+                else
+                  yield* db
                     .update(SessionControlRequestTable)
                     .set({ state: "done" })
-                    .where(eq(SessionControlRequestTable.id, id)),
-                )
+                    .where(eq(SessionControlRequestTable.id, id))
               }
               if (request.state !== "done" && params.action !== "cancel") {
                 // Prepare outside the writer and lifecycle gate: config/provider initialization may acquire their own locks.
@@ -337,41 +431,69 @@ export const SessionControlTool = Tool.define(
                   !queued && request.state === "created"
                     ? (prepared ?? (yield* ops.textPayload(session.id, params.prompt ?? "", selection)))
                     : undefined
-                if (params.action === "steer" && payload) yield* ops.controlSteer(session.id, payload, request.queue_id)
-                yield* runtime.withDurableAdmission(
-                  db.transaction(
-                    () =>
-                      Effect.gen(function* () {
-                        const target = yield* sessions.get(session.id)
-                        if (
-                          target.directory !== directory ||
-                          target.projectID !== current.project.id ||
-                          target.workspaceID !== workspaceID ||
-                          target.time.archived
-                        )
-                          throw new Error("Target session scope changed")
-                        const saved = yield* db
-                          .select({ id: SessionQueueTable.id })
-                          .from(SessionQueueTable)
-                          .where(eq(SessionQueueTable.id, request.queue_id))
-                          .get()
-                        if (!saved && payload && params.action !== "steer") {
-                          const pending = yield* db.get<{
-                            count: number
-                          }>(sql`SELECT count(*) AS count FROM session_queue
+                progress.phase = "input-admission"
+                if (progress.admission !== "committed") progress.admission = "unknown"
+                if (params.action === "steer" && payload)
+                  yield* ops.controlSteer(session.id, payload, id, request.queue_id)
+                else if (request.state === "created")
+                  yield* runtime.withDurableAdmission(
+                    db.transaction(
+                      () =>
+                        Effect.gen(function* () {
+                          const target = yield* sessions.get(session.id)
+                          if (
+                            target.directory !== directory ||
+                            target.projectID !== current.project.id ||
+                            target.workspaceID !== workspaceID ||
+                            target.time.archived
+                          )
+                            throw new Error("Target session scope changed")
+                          const latest = yield* db
+                            .select({ state: SessionControlRequestTable.state })
+                            .from(SessionControlRequestTable)
+                            .where(eq(SessionControlRequestTable.id, id))
+                            .get()
+                          if (latest?.state !== "created") return
+                          const saved = yield* db
+                            .select({ sessionID: SessionQueueTable.session_id })
+                            .from(SessionQueueTable)
+                            .where(eq(SessionQueueTable.id, request.queue_id))
+                            .get()
+                          if (saved) {
+                            const verified = yield* db
+                              .select({ id: SessionControlRequestTable.id })
+                              .from(SessionControlRequestTable)
+                              .where(and(eq(SessionControlRequestTable.id, id), SessionControl.legacySteer))
+                              .get()
+                            if (!verified)
+                              throw new Error("Session control queue identity collision or unverified legacy input")
+                          }
+                          if (!saved && params.action === "steer")
+                            throw new Error("Steering input was not admitted; retry with the same requestID")
+                          if (!saved && payload && params.action !== "steer") {
+                            const pending = yield* db.get<{
+                              count: number
+                            }>(sql`SELECT count(*) AS count FROM session_queue
                 WHERE session_id = ${session.id} AND state IN ('pending', 'claimed', 'uncertain')`)
-                          if ((pending?.count ?? 0) >= 64) throw new Error("Target input queue limit reached")
-                          yield* queue.enqueue(session.id, { id: request.queue_id, payload })
-                        }
-                        yield* db
-                          .update(SessionControlRequestTable)
-                          .set({ state: "admitted" })
-                          .where(eq(SessionControlRequestTable.id, id))
-                      }),
-                    { behavior: "immediate" },
-                  ),
-                )
-                if (params.action !== "create" || params.start !== false) yield* ops.queueWake(session.id)
+                            if ((pending?.count ?? 0) >= 64) throw new Error("Target input queue limit reached")
+                            yield* queue.enqueue(session.id, { id: request.queue_id, payload })
+                          }
+                          yield* db
+                            .update(SessionControlRequestTable)
+                            .set({ state: "admitted" })
+                            .where(
+                              and(
+                                eq(SessionControlRequestTable.id, id),
+                                eq(SessionControlRequestTable.state, "created"),
+                              ),
+                            )
+                        }),
+                      { behavior: "immediate" },
+                    ),
+                  )
+                progress.admission = "committed"
+                progress.phase = "wake-handoff"
+                if (params.action !== "create" || params.start !== false) yield* ops.controlWake(session.id)
               }
               return {
                 title: "Session control accepted",
@@ -382,13 +504,22 @@ export const SessionControlTool = Tool.define(
                   directory,
                   projectID: session.projectID,
                   workspaceID,
-                  state: params.action === "cancel" || request.state === "done" ? "done" : "admitted",
+                  state:
+                    request.state === "done" || (params.action === "cancel" && !request.cancellation)
+                      ? "done"
+                      : "admitted",
+                  ...(params.action === "cancel" && {
+                    cancellation: request.cancellation
+                      ? "Only the recorded execution can be cancelled; check status for its outcome"
+                      : "No active execution matched",
+                  }),
                   queueID: request.state === "done" || params.action === "cancel" ? undefined : request.queue_id,
                 }),
               }
             }).pipe(Effect.provideService(WorkspaceRef, workspaceID)),
           )
-        }).pipe(Effect.orDie),
+          return yield* bounded(operation)
+        }).pipe(Effect.scoped, Effect.orDie),
     }
   }),
 )
@@ -397,7 +528,7 @@ function isControlOps(value: unknown): value is SessionControlOps {
   return (
     isRecord(value) &&
     typeof value.textPayload === "function" &&
-    typeof value.queueWake === "function" &&
+    typeof value.controlWake === "function" &&
     typeof value.controlSteer === "function" &&
     typeof value.controlCancel === "function"
   )

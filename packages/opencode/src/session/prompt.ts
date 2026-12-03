@@ -47,6 +47,7 @@ import { decodeDataUrl } from "@/util/data-url"
 import { Cause, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { withInstanceActivity } from "@/effect/instance-registry"
+import { WorkspaceRef } from "@/effect/instance-ref"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
 import { Runner } from "@/effect/runner"
@@ -64,6 +65,7 @@ import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import { SessionQueue } from "./queue"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
 import { SessionQueueTable } from "@opencode-ai/core/session/queue.sql"
+import { SessionControlRequestTable } from "@opencode-ai/core/session/control.sql"
 import { requireUnmanagedShell } from "@/util/managed-shell"
 import { ManagedCommand } from "@opencode-ai/core/managed-command"
 import { SessionHandoffEnrollment } from "@opencode-ai/core/session/handoff-enrollment"
@@ -178,11 +180,18 @@ export interface Interface {
     },
   ) => Effect.Effect<SessionQueueV1.Payload>
   readonly queueWake: (sessionID: SessionID) => Effect.Effect<void>
-  readonly controlSteer: (sessionID: SessionID, payload: SessionQueueV1.Payload, id: string) => Effect.Effect<void>
+  readonly controlWake: (sessionID: SessionID) => Effect.Effect<void>
+  readonly controlSteer: (
+    sessionID: SessionID,
+    payload: SessionQueueV1.Payload,
+    requestID: string,
+    queueID: string,
+  ) => Effect.Effect<void>
   readonly controlCancel: (
     sessionID: SessionID,
     expected: RuntimeLifecycle.CancellationTarget,
-  ) => Effect.Effect<boolean>
+    requestID: string,
+  ) => Effect.Effect<void>
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
   readonly prompt: (
     input: PromptInput,
@@ -219,7 +228,6 @@ export interface Interface {
 }
 
 type TaskAdmission = {
-  guarded?: boolean
   managedChildAuthorization?: { prompt: object; runner: object }
   parentMessageID?: MessageID
   parentCallID?: string
@@ -340,40 +348,97 @@ const layer = Layer.effect(
       )
     })
 
+    const controlCancels = new Set<string>()
     const controlCancel = Effect.fn("SessionPrompt.controlCancel")(function* (
       sessionID: SessionID,
       expected: RuntimeLifecycle.CancellationTarget,
+      requestID: string,
     ) {
-      return yield* Effect.acquireUseRelease(
-        runtime.cancel(sessionID, expected),
-        (owner) =>
-          Effect.gen(function* () {
-            if (!owner) return false
-            yield* queue.block(sessionID).pipe(Effect.orDie)
-            const flush = yield* InstanceState.get(queueState)
-            flush.delete(sessionID)
-            yield* state.cancel(sessionID)
-            return true
-          }),
-        (owner) => (owner ? runtime.finishCancel(sessionID) : Effect.void),
+      if (controlCancels.has(requestID)) return
+      controlCancels.add(requestID)
+      const interruptRunner = Effect.suspend(
+        (): Effect.Effect<void> =>
+          state.cancel(sessionID).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterrupts(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("Retrying control runner interruption under the revoked fence", {
+                    sessionID,
+                    requestID,
+                    fence: expected.fence,
+                  }).pipe(Effect.andThen(Effect.sleep("1 second")), Effect.andThen(interruptRunner)),
+            ),
+          ),
       )
-    })
+      yield* Effect.gen(function* () {
+        if (
+          expected.ownerLineage !== runtime.identity.lineage ||
+          expected.ownerInstance !== runtime.identity.instance
+        ) {
+          // A different runtime may reconcile a settled generation, but may not consume
+          // a live cancellation owned by another instance.
+          if (
+            yield* db
+              .get(
+                sql`SELECT 1 FROM runtime_execution WHERE session_id = ${sessionID}
+            AND owner_lineage = ${expected.ownerLineage} AND owner_instance = ${expected.ownerInstance}
+            AND fence = ${expected.fence} AND desired_active = 1`,
+              )
+              .pipe(Effect.orDie)
+          )
+            return
+        }
+        const flush = yield* InstanceState.get(queueState)
+        yield* Effect.acquireUseRelease(
+          // A failed queue block rolls back revocation. After revocation, retries stay
+          // under the cancellation marker so they cannot interrupt a replacement runner.
+          runtime.cancel(
+            sessionID,
+            expected,
+            queue.block(sessionID).pipe(Effect.orDie),
+            Effect.sync(() => flush.delete(sessionID)).pipe(Effect.andThen(interruptRunner), Effect.interruptible),
+          ),
+          () =>
+            db
+              .update(SessionControlRequestTable)
+              .set({ state: "done" })
+              .where(eq(SessionControlRequestTable.id, requestID)),
+          (owner) => (owner ? runtime.finishCancel(sessionID) : Effect.void),
+        )
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.failCause(cause)
+            : Effect.logWarning("Session control cancellation retained for retry", {
+                sessionID,
+                requestID,
+                fence: expected.fence,
+              }),
+        ),
+        Effect.ensuring(Effect.sync(() => controlCancels.delete(requestID))),
+        withInstanceActivity,
+        Effect.interruptible,
+        Effect.forkIn(scope),
+      )
+    }, Effect.uninterruptible)
 
     const controlSteer = Effect.fn("SessionPrompt.controlSteer")(function* (
       sessionID: SessionID,
       payload: SessionQueueV1.Payload,
-      id: string,
+      requestID: string,
+      queueID: string,
     ) {
       if (payload.kind !== "prompt") return yield* Effect.die(new Error("Steering requires a text prompt"))
       const snapshot = yield* queue.list(sessionID).pipe(Effect.orDie)
       if (snapshot.paused || snapshot.blocked)
         return yield* Effect.die(new Error("Steering is held while the target queue is paused or blocked"))
-      yield* prompt(
+      const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const admission = { sessionID, directory: session.directory, parentSessionID: session.parentID }
+      yield* runtime.checkSteeringAdmission(admission).pipe(Effect.orDie)
+      const prepared = yield* prepareUserMessage(
         {
           sessionID,
-          messageID: MessageID.make(id),
-          noReply: true,
-          idempotent: true,
+          messageID: MessageID.make(queueID),
           agent: payload.agent,
           model: {
             providerID: ProviderV2.ID.make(payload.model.providerID),
@@ -381,11 +446,18 @@ const layer = Layer.effect(
           },
           variant: payload.variant,
           selection: payload.selection,
-          parts: payload.parts.map((part, index) => ({ ...part, id: PartID.make(`prt_${id}_${index}`) })),
+          parts: payload.parts.map((part, index) => ({ ...part, id: PartID.make(`prt_${queueID}_${index}`) })),
         },
-        { guarded: true },
+        undefined,
+        false,
+        undefined,
+        Effect.void,
+        undefined,
+        { controlSteer: true },
       ).pipe(Effect.orDie)
-      yield* wakeQueue(sessionID, false, true)
+      yield* state
+        .admit(sessionID, (active) => prepared.persistMessage(active, undefined, { admission, requestID, queueID }))
+        .pipe(Effect.orDie)
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -1223,16 +1295,18 @@ const layer = Layer.effect(
       suppliedReservation?: string,
       beforeEffects: Effect.Effect<void> = Effect.void,
       notificationLink?: SessionHandoffNotification.Link,
+      options?: { controlSteer: boolean },
     ) {
       rejectManagedInputParts(input.parts)
       if (notificationLink && (yield* SessionHandoffRecovery.held(database, input.sessionID).pipe(Effect.orDie)))
         return yield* new InputError({ message: "Background Task notification is held for guarded recovery" })
       const reservation = suppliedReservation ?? ulid()
-      if (suppliedReservation === undefined && !notificationLink)
+      if (suppliedReservation === undefined && !notificationLink && !options?.controlSteer)
         yield* SessionHandoffEnrollment.reserve(database, input.sessionID, reservation).pipe(Effect.orDie)
-      const release = notificationLink
-        ? Effect.void
-        : SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie)
+      const release =
+        notificationLink || options?.controlSteer
+          ? Effect.void
+          : SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie)
       yield* Effect.addFinalizer((exit) => (Exit.isFailure(exit) ? release : Effect.void))
       const agentName = input.agent
       const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
@@ -1252,7 +1326,13 @@ const layer = Layer.effect(
         (!resolved && same ? ag.variant : undefined)
 
       if (!notificationLink) {
-        yield* SessionHandoffEnrollment.preparing(database, input.sessionID, reservation).pipe(Effect.orDie)
+        if (options?.controlSteer) {
+          // Invalidate prior handoff evidence before plugin code, but don't leave a durable
+          // reservation across an interruptible hook or a wait for the runner/admission lock.
+          yield* SessionHandoffEnrollment.close(database, input.sessionID, "competing").pipe(Effect.orDie)
+        } else {
+          yield* SessionHandoffEnrollment.preparing(database, input.sessionID, reservation).pipe(Effect.orDie)
+        }
         yield* beforeEffects
       }
 
@@ -1647,6 +1727,7 @@ const layer = Layer.effect(
             variant: input.variant,
           },
           { message: info, parts: resolvedParts },
+          { abortable: options?.controlSteer ?? false },
         )
 
       rejectManagedInputParts(resolvedParts)
@@ -1692,7 +1773,15 @@ const layer = Layer.effect(
         })
       }
 
-      const save = (active?: SessionV1.User["model"], cancelledFence?: number) =>
+      const persistMessage = (
+        active?: SessionV1.User["model"],
+        cancelledFence?: number,
+        control?: {
+          admission: Parameters<RuntimeLifecycle.Interface["checkSteeringAdmission"]>[0]
+          requestID: string
+          queueID: string
+        },
+      ) =>
         Effect.gen(function* () {
           if ((input.selection || input.variant || same) && !resolved) {
             const inherited = input.selection?.inheritActive ? active : undefined
@@ -1726,10 +1815,45 @@ const layer = Layer.effect(
               }
             }
           }
-          yield* db
+          const persist = db
             .transaction(
               () =>
                 Effect.gen(function* () {
+                  if (control) {
+                    const request = yield* db.get<{ id: string; state: string }>(sql`
+                       SELECT id, state FROM session_control_request
+                        WHERE id = ${control.requestID}
+                         AND session_id = ${input.sessionID} AND queue_id = ${control.queueID} AND action = 'steer'`)
+                    if (!request) throw new Error("Steering request is no longer available")
+                    if (request.state !== "created") return
+                    const existing = yield* db.get<{ session_id: string }>(sql`
+                       SELECT session_id FROM session_queue WHERE id = ${control.queueID}`)
+                    if (existing)
+                      throw new Error("Session control queue identity collision; retry to verify legacy input")
+                    yield* runtime.checkSteeringAdmission(control.admission)
+                    const current = yield* sessions.get(input.sessionID)
+                    const instance = yield* InstanceState.context
+                    const workspace = yield* WorkspaceRef
+                    if (
+                      current.time.archived ||
+                      current.directory !== instance.directory ||
+                      current.projectID !== instance.project.id ||
+                      current.workspaceID !== workspace
+                    )
+                      throw new Error("Target session scope changed")
+                    const queueState = yield* db.get<{ paused: number; blocked: number }>(sql`
+                        SELECT paused, blocked FROM session_queue_state WHERE session_id = ${input.sessionID}`)
+                    if (queueState?.paused || queueState?.blocked)
+                      throw new Error("Steering is held while the target queue is paused or blocked")
+                    yield* requireUnusedMessageID(info.id)
+                    yield* SessionHandoffEnrollment.reserve(database, input.sessionID, reservation).pipe(Effect.orDie)
+                    yield* revert.cleanup(current)
+                    yield* sessions.touch(input.sessionID)
+                    yield* db
+                      .update(SessionControlRequestTable)
+                      .set({ state: "admitted" })
+                      .where(eq(SessionControlRequestTable.id, request.id))
+                  }
                   if (cancelledFence !== undefined) {
                     const cancelled =
                       yield* db.get(sql`SELECT 1 FROM runtime_execution WHERE session_id = ${input.sessionID}
@@ -1864,13 +1988,17 @@ const layer = Layer.effect(
                     info.id,
                   )
                   if (!notification) yield* SessionHandoffEnrollment.committed(database, input.sessionID, reservation)
+                  return control ? info : undefined
                 }),
               { behavior: "immediate" },
             )
             .pipe(Effect.orDie)
-        }).pipe(Effect.asVoid, Effect.ensuring(release))
+          return yield* (control ? runtime.withDurableAdmission(persist) : persist).pipe(Effect.orDie)
+        }).pipe(Effect.ensuring(release))
 
-      return { message: { info, parts }, save, release }
+      const save = (active?: SessionV1.User["model"], cancelledFence?: number) =>
+        persistMessage(active, cancelledFence).pipe(Effect.asVoid)
+      return { message: { info, parts }, save, persistMessage, release }
     }, Effect.scoped)
 
     const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
@@ -2098,10 +2226,10 @@ const layer = Layer.effect(
               parentMessageID: task?.parentMessageID,
               parentCallID: task?.parentCallID,
               parentMode: task?.parentMode,
-              rejectCancelled: task?.notification || task?.guarded || input.noReply,
-              rejectRecoveryNeeded: task?.notification || task?.guarded,
+              rejectCancelled: task?.notification || input.noReply,
+              rejectRecoveryNeeded: task?.notification,
               recoveryFence: task?.recoveryFence,
-              manualRecovery: !task?.guarded && (task === undefined || task.admission !== undefined),
+              manualRecovery: task === undefined || task.admission !== undefined,
             })
             .pipe(Effect.tapError((error) => (task?.admission ? Deferred.fail(task.admission, error) : Effect.void))),
           (admission) =>
@@ -2369,6 +2497,7 @@ const layer = Layer.effect(
       sessionID: SessionID,
       explicit = false,
       scheduled = false,
+      orchestration = false,
     ) {
       const flush = yield* InstanceState.get(queueState)
       let interrupted = false
@@ -2378,6 +2507,7 @@ const layer = Layer.effect(
           const steer = snapshot.items.some(
             (item) => item.delivery === "steer" && item.state === "pending" && item.messageID,
           )
+          if (orchestration && (snapshot.paused || snapshot.blocked)) return
           if (
             !steer &&
             (!snapshot.items.some((item) => item.delivery === "queue" && item.state === "pending") ||
@@ -2389,14 +2519,17 @@ const layer = Layer.effect(
           }
           const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
           const admission = yield* runtime
-            .admit({
-              sessionID,
-              directory: session.directory,
-              parentSessionID: session.parentID,
-              manualRecovery: false,
-              rejectCancelled: !explicit,
-              rejectRecoveryNeeded: true,
-            })
+            .admit(
+              {
+                sessionID,
+                directory: session.directory,
+                parentSessionID: session.parentID,
+                manualRecovery: false,
+                rejectCancelled: !explicit,
+                rejectRecoveryNeeded: true,
+              },
+              { noWait: orchestration },
+            )
             .pipe(
               Effect.catchCause((cause) => {
                 const error = Cause.squash(cause)
@@ -2473,8 +2606,27 @@ const layer = Layer.effect(
           ),
         ),
         prepare.pipe(Effect.map(Boolean)),
+        explicit,
       )
     })
+
+    const controlWakes = new Set<SessionID>()
+    const controlWake = Effect.fn("SessionPrompt.controlWake")(function* (sessionID: SessionID) {
+      if (controlWakes.has(sessionID)) return
+      controlWakes.add(sessionID)
+      yield* wakeQueue(sessionID, false, true, true).pipe(
+        Effect.timeoutOption("20 seconds"),
+        Effect.catchCause((cause) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.failCause(cause)
+            : Effect.logWarning("Session control wake failed", { sessionID }),
+        ),
+        Effect.ensuring(Effect.sync(() => controlWakes.delete(sessionID))),
+        withInstanceActivity,
+        Effect.interruptible,
+        Effect.forkIn(scope),
+      )
+    }, Effect.uninterruptible)
 
     const requireManagedRootQueue = Effect.fnUntraced(function* (sessionID: SessionID) {
       if (process.env.OPENCODE_MANAGED_PROFILE !== "1") return
@@ -3269,7 +3421,7 @@ const layer = Layer.effect(
               promptOps,
               sessionControlOps: {
                 textPayload,
-                queueWake: (id) => wakeQueue(id, false, true),
+                controlWake,
                 controlSteer,
                 controlCancel,
               },
@@ -3908,6 +4060,7 @@ const layer = Layer.effect(
     return Service.of({
       textPayload,
       queueWake: (sessionID) => wakeQueue(sessionID, false, true),
+      controlWake,
       controlSteer,
       controlCancel,
       cancel,

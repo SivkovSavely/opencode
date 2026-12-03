@@ -12,7 +12,7 @@ import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 export interface Interface {
   readonly admit: <E>(
     sessionID: SessionID,
-    prepare: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User, E>,
+    prepare: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User | undefined, E>,
   ) => Effect.Effect<void, E>
   readonly withdraw: <E>(
     sessionID: SessionID,
@@ -38,6 +38,7 @@ export interface Interface {
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
     work: Effect.Effect<SessionV1.WithParts, never, Scope.Scope>,
     prepare: Effect.Effect<boolean, never, Scope.Scope>,
+    explicit?: boolean,
   ) => Effect.Effect<boolean>
   readonly startShell: (
     sessionID: SessionID,
@@ -204,14 +205,14 @@ const layer = Layer.effect(
 
     const admit = Effect.fn("SessionRunState.admit")(function* <E>(
       sessionID: SessionID,
-      prepare: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User, E>,
+      prepare: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User | undefined, E>,
     ) {
       const data = yield* InstanceState.get(state)
       const current = yield* runner(sessionID)
       yield* current.admit((active) =>
         activeModel(sessionID, active).pipe(
           Effect.flatMap(prepare),
-          Effect.tap((parent) => Effect.sync(() => data.select(parent))),
+          Effect.tap((parent) => (parent ? Effect.sync(() => data.select(parent)) : Effect.void)),
         ),
       )
     })
@@ -270,8 +271,9 @@ const layer = Layer.effect(
       _onInterrupt: Effect.Effect<SessionV1.WithParts>,
       work: Effect.Effect<SessionV1.WithParts, never, Scope.Scope>,
       prepare: Effect.Effect<boolean, never, Scope.Scope>,
+      explicit?: boolean,
     ) {
-      return yield* (yield* runner(sessionID)).startIfIdle(work, prepare)
+      return yield* (yield* runner(sessionID)).startIfIdle(work, prepare, explicit)
     })
 
     return Service.of({

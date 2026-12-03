@@ -799,9 +799,11 @@ it.live("successful admission-only input and cancellation never become failed ex
         const held = yield* f.runtime.admit({ sessionID: source.id, directory: f.directory })
         yield* f.runtime.park(source.id)
         const payload = yield* prompt.textPayload(source.id, "cannot bypass recovery")
-        expect((yield* prompt.controlSteer(source.id, payload, "guarded-recovery").pipe(Effect.exit))._tag).toBe(
-          "Failure",
-        )
+        expect(
+          (yield* prompt
+            .controlSteer(source.id, payload, "guarded-recovery", "msg_control_guarded-recovery")
+            .pipe(Effect.exit))._tag,
+        ).toBe("Failure")
         yield* f.runtime.release(source.id, held.fence)
         expect(
           yield* f.database.db.get(sql`SELECT result FROM session_watch_execution WHERE session_id = ${source.id}

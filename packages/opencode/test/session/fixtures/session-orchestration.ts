@@ -25,6 +25,7 @@ import { SessionWatchTool, SessionWatchManageTool } from "@/tool/session-watch"
 import { Tool } from "@/tool/tool"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
+import { pollWithTimeout } from "../../lib/effect"
 
 initProjectors()
 
@@ -126,7 +127,11 @@ await Effect.runPromise(
             assert.ok(tool)
             yield* tool.execute(
               { action: "prompt", sessionID: target.id, prompt: "durable control input", requestID: "restart-control" },
-              { ...ctx, sessionID: controller.id },
+              {
+                ...ctx,
+                sessionID: controller.id,
+                extra: { sessionControlOps: { ...prompt, controlWake: () => Effect.void } },
+              },
             )
             yield* queue.update(target.id, {
               revision: (yield* queue.list(target.id)).revision,
@@ -145,7 +150,20 @@ await Effect.runPromise(
             sql`SELECT id FROM session WHERE title IN ('restart-watch', 'restart-control')`,
           )
           assert.equal(targets.length, 2)
-          for (const target of targets) yield* runtime.waitForIdle(target.id)
+          for (const target of targets) {
+            yield* pollWithTimeout(
+              sessions
+                .messages({ sessionID: SessionID.make(target.id) })
+                .pipe(
+                  Effect.map((messages) =>
+                    messages.find((message) => message.info.role === "assistant" && message.info.time.completed),
+                  ),
+                ),
+              "replayed session did not finish",
+              "10 seconds",
+            )
+            yield* runtime.waitForIdle(target.id)
+          }
           for (const tick of [controls.tick, watches.tick, controls.tick, watches.tick]) yield* tick
           for (const target of targets) {
             const messages = yield* sessions.messages({ sessionID: SessionID.make(target.id) })

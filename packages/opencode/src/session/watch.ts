@@ -206,7 +206,7 @@ export function engine(input: {
                 { behavior: "immediate" },
               ),
             )
-            if (accepted) yield* input.prompt.queueWake(sessionID)
+            if (accepted) yield* input.prompt.controlWake(sessionID)
           }).pipe(
             Effect.provideService(
               WorkspaceRef,
