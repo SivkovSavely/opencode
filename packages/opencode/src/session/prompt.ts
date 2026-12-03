@@ -78,6 +78,7 @@ import { ManagedWorkspace } from "@/server/managed-workspace"
 import { SkillTool } from "@/tool/skill"
 import { Skill } from "@/skill"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
+import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
@@ -3008,12 +3009,23 @@ const layer = Layer.effect(
       sessionID: SessionID,
       manualRecovery = false,
     ) {
-      const messages = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
+      const messages = yield* sessions
+        .messages({ sessionID })
+        .pipe(Effect.orDie, RecoveryTrace.phase("load-session-history"))
+      yield* RecoveryTrace.event("recovery.history.loaded", { messages: messages.length })
       const users = new Map<string, SessionV1.WithParts>(
         messages.flatMap((message) => (message.info.role === "user" ? [[message.info.id, message] as const] : [])),
       )
       const interrupted: Array<{ callID: string; tool: string; outputLength: number }> = []
+      let scanned = 0
       for (const message of messages) {
+        scanned++
+        if (scanned % Math.max(100, Math.ceil(messages.length / 20)) === 0)
+          yield* RecoveryTrace.event("recovery.tools.progress", {
+            scanned,
+            total: messages.length,
+            interrupted: interrupted.length,
+          })
         for (const part of message.parts) {
           if (part.type !== "tool" || (part.state.status !== "pending" && part.state.status !== "running")) continue
           const stored = yield* sessions
@@ -3086,6 +3098,10 @@ const layer = Layer.effect(
           omitted: Math.max(0, interrupted.length - 20),
           partialOutputCount: interrupted.filter((item) => item.outputLength > 0).length,
         })
+      yield* RecoveryTrace.event("recovery.tools.reconciled", {
+        messages: messages.length,
+        interrupted: interrupted.length,
+      })
     })
 
     const runLoop: (
@@ -3759,21 +3775,33 @@ const layer = Layer.effect(
         .ensureRunning(
           sessionID,
           Effect.die(new Runner.Cancelled()),
-          Effect.gen(function* () {
-            yield* queue
-              .blockForRecovery(sessionID)
-              .pipe(Effect.orDie, RuntimeLifecycle.withRecoveryPhase("queue-block"))
-            if (input)
-              yield* prompt({ ...input, sessionID, noReply: true }, { recoveryFence: executionFence }).pipe(
-                Effect.orDie,
-                RuntimeLifecycle.withRecoveryPhase("child-prompt"),
+          yield* RecoveryTrace.bind(
+            Effect.gen(function* () {
+              yield* RecoveryTrace.event("recovery.runner.started")
+              yield* queue
+                .blockForRecovery(sessionID)
+                .pipe(
+                  Effect.orDie,
+                  RuntimeLifecycle.withRecoveryPhase("queue-block"),
+                  RecoveryTrace.phase("recovery.queue-block", { kind: "preparation" }),
+                )
+              if (input)
+                yield* prompt({ ...input, sessionID, noReply: true }, { recoveryFence: executionFence }).pipe(
+                  Effect.orDie,
+                  RuntimeLifecycle.withRecoveryPhase("child-prompt"),
+                  RecoveryTrace.phase("recovery.child-input", { kind: "preparation" }),
+                )
+              yield* reconcileCrashTools(sessionID).pipe(
+                RuntimeLifecycle.withRecoveryPhase("tool-reconciliation"),
+                RecoveryTrace.phase("recovery.tool-reconciliation", { kind: "preparation" }),
               )
-            yield* reconcileCrashTools(sessionID).pipe(RuntimeLifecycle.withRecoveryPhase("tool-reconciliation"))
-            yield* runtime.recoveryPrepared(sessionID).pipe(RuntimeLifecycle.withRecoveryPhase("recovery-prepared"))
-            return yield* runLoop(sessionID, true, false, false, true, executionFence).pipe(
-              RuntimeLifecycle.withRecoveryPhase("continuation"),
-            )
-          }),
+              yield* RecoveryTrace.event("recovery.execution.resume")
+              yield* runtime.recoveryPrepared(sessionID).pipe(RuntimeLifecycle.withRecoveryPhase("recovery-prepared"))
+              return yield* runLoop(sessionID, true, false, false, true, executionFence).pipe(
+                RuntimeLifecycle.withRecoveryPhase("continuation"),
+              )
+            }),
+          ),
         )
         .pipe(
           Effect.onExit((exit) => recordWatchFailure(sessionID, executionFence, exit)),

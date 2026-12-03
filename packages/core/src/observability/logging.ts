@@ -1,4 +1,5 @@
-import { Formatter, Logger, type LogLevel } from "effect"
+import { Context, Effect, Formatter, Logger, type LogLevel } from "effect"
+import { appendFileSync } from "node:fs"
 import path from "path"
 import { Global } from "../global"
 import { runID } from "./shared"
@@ -46,9 +47,26 @@ function format(input: unknown) {
   return /^[^\s="\\]+$/.test(value) ? value : JSON.stringify(value)
 }
 
+const WriteThrough = Context.Reference("@opencode/Logging/WriteThrough", { defaultValue: () => false })
+
+export const writeThrough = Effect.provideService(WriteThrough, true)
+
 export function fileLogger(file = path.join(Global.Path.log, "opencode.log"), id: string = runID) {
   // Do not set batchWindow to 0; it causes high idle CPU usage.
-  return Logger.toFile(formatter(id), file, { flag: "a" })
+  const format = formatter(id)
+  return Logger.toFile(format, file, { flag: "a" }).pipe(
+    Effect.map((batched) =>
+      Logger.make((options) => {
+        if (!options.fiber.getRef(WriteThrough)) return batched.log(options)
+        // A batched write cannot record a breadcrumb before work that blocks the event loop.
+        try {
+          appendFileSync(file, format.log(options) + "\n")
+        } catch {
+          // A log write failure must not change the result of the operation being diagnosed.
+        }
+      }),
+    ),
+  )
 }
 
 const stderrLogger = Logger.make((options) => process.stderr.write(formatter().log(options) + "\n"))

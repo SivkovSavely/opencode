@@ -1,4 +1,5 @@
 import { expect } from "bun:test"
+import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 import { randomUUID } from "node:crypto"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -6,6 +7,7 @@ import { sql } from "drizzle-orm"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Logger } from "effect"
 import { TestClock } from "effect/testing"
 import { Database } from "@opencode-ai/core/database/database"
+import { FSUtil } from "@opencode-ai/core/fs-util"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -31,6 +33,9 @@ import { registerAdapter } from "@/control-plane/adapters"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { Tool } from "@/tool/tool"
 import { ToolRegistry } from "@/tool/registry"
+import { SessionControlTool } from "@/tool/session-control"
+import { Truncate } from "@/tool/truncate"
+import { Provider } from "@/provider/provider"
 import { tmpdirScoped } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { TestLLMServer } from "../lib/llm-server"
@@ -67,6 +72,9 @@ const makeFixture = (options?: {
             SessionRunState.node,
             ToolRegistry.node,
             Agent.node,
+            Provider.node,
+            Truncate.node,
+            FSUtil.node,
             Permission.node,
             InstanceStore.node,
             Database.node,
@@ -1076,7 +1084,10 @@ it.live("steer rejects a target between startup recovery claim and preparation",
         const entered = yield* Deferred.make<void>()
         const release = yield* Deferred.make<void>()
         yield* f.runtime.recover(() =>
-          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            RecoveryTrace.phase("test-tool-reconciliation"),
+          ),
         )
         yield* awaitWithTimeout(Deferred.await(entered), "startup recovery did not claim the target")
         yield* Effect.gen(function* () {
@@ -1089,7 +1100,11 @@ it.live("steer rejects a target between startup recovery claim and preparation",
             ),
             "controller joined target startup recovery",
           )
-          expect(Exit.isFailure(result) && String(Cause.squash(result.cause))).toContain("recovery")
+          const error = Exit.isFailure(result) && String(Cause.squash(result.cause))
+          expect(error).toContain("Target recovery is still preparing")
+          expect(error).toContain("test-tool-reconciliation")
+          expect(error).toMatch(/elapsedMs=\d+/)
+          expect(error).toContain("This attempt did not admit steering")
           expect((yield* c.queue.list(target.id)).items).toHaveLength(0)
         }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
         yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "recovery did not finish")
@@ -1356,6 +1371,492 @@ for (const legacy of [false, true, "transformed", "converted", "round-trip"] as 
   )
 }
 
+for (const stage of ["authorization", "evidence", "conflict", "conflict-released", "read", "status"] as const) {
+  it.live(`a ${stage} backend timeout does not invent an unverified admission receipt`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture
+      yield* f.store.provide(
+        { directory: f.directory },
+        Effect.gen(function* () {
+          const c = yield* control
+          const evidenceStage = stage !== "authorization" && stage !== "read" && stage !== "status"
+          const target = yield* c.sessions.create({ title: "locked receipt" })
+          const params = {
+            action: "prompt" as const,
+            sessionID: target.id,
+            prompt: "saved input",
+            requestID: "locked-retry",
+          }
+          const ctx = { ...c.ctx, extra: { sessionControlOps: { ...c.prompt, controlWake: () => Effect.void } } }
+          yield* c.tool.execute(params, ctx)
+          const entered = yield* Deferred.make<void>()
+          const ready = yield* Deferred.make<void>()
+          const writer = f.database.db.transaction(() =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(ready))),
+          )
+          const fs = yield* FSUtil.Service
+          const scope = yield* Effect.scope
+          const tool = yield* Effect.gen(function* () {
+            const info = yield* SessionControlTool
+            return yield* Tool.init(info)
+          }).pipe(
+            Effect.provideService(FSUtil.Service, {
+              ...fs,
+              isDir: (directory) =>
+                Effect.gen(function* () {
+                  const exists = yield* fs.isDir(directory)
+                  if (evidenceStage) {
+                    yield* writer.pipe(Effect.forkIn(scope))
+                    yield* Deferred.await(entered)
+                  }
+                  return exists
+                }),
+            }),
+          )
+          yield* Effect.gen(function* () {
+            const settled = yield* Deferred.make<void>()
+            if (!evidenceStage) {
+              yield* writer.pipe(Effect.forkScoped)
+              yield* Deferred.await(entered)
+            }
+            const retry = yield* tool
+              .execute(
+                {
+                  ...params,
+                  ...(stage.startsWith("conflict") ? { prompt: "conflicting input" } : {}),
+                  ...(stage === "read" || stage === "status" ? { action: stage } : {}),
+                },
+                ctx,
+              )
+              .pipe(
+                Effect.onExit(() => Deferred.succeed(settled, undefined)),
+                Effect.forkScoped,
+              )
+            if (evidenceStage) yield* Deferred.await(entered)
+            yield* TestClock.adjust("20 seconds")
+            if (evidenceStage) expect(Deferred.isDoneUnsafe(settled)).toBe(false)
+            if (stage.endsWith("released")) yield* Deferred.succeed(ready, undefined)
+            if (!stage.endsWith("released")) yield* TestClock.adjust("1 second")
+            const result = yield* awaitWithTimeout(Fiber.await(retry), "receipt joined the SQLite writer").pipe(
+              TestClock.withLive,
+            )
+            const error = Exit.isFailure(result) && String(Cause.squash(result.cause))
+            if (stage === "conflict-released") {
+              expect(error).toContain("Conflicting session control request identity")
+              expect(error).not.toContain("durably accepted")
+              return
+            }
+            expect(error).toContain("timed out")
+            expect(error).not.toContain("Input was not admitted")
+            expect(error).not.toContain("durably accepted")
+            if (stage === "read" || stage === "status") {
+              expect(error).not.toContain("Acceptance")
+              expect(error).toContain("Try again")
+            } else expect(error).toContain("Acceptance may already be durable")
+          }).pipe(Effect.provide(TestClock.layer()), Effect.ensuring(Deferred.succeed(ready, undefined)), Effect.scoped)
+          expect((yield* c.queue.list(target.id)).items).toHaveLength(1)
+          expect(yield* f.llm.calls).toBe(0)
+        }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+      )
+    }),
+  )
+}
+
+it.live("a known created root survives an unreadable initial-input receipt without suggesting another root", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const params = { action: "create", prompt: "initial input", start: false }
+        const first = JSON.parse((yield* c.tool.execute(params, c.ctx)).output)
+        yield* f.database.db.run(sql`DELETE FROM session_queue WHERE id = ${first.queueID}`)
+        yield* f.database.db.run(
+          sql`UPDATE session_control_request SET state = 'created' WHERE id = ${first.requestID}`,
+        )
+        const entered = yield* Deferred.make<void>()
+        const ready = yield* Deferred.make<void>()
+        const scope = yield* Effect.scope
+        yield* Effect.gen(function* () {
+          const retry = yield* c.tool
+            .execute(params, {
+              ...c.ctx,
+              ask: (request) =>
+                Effect.gen(function* () {
+                  if (
+                    !request.patterns.some((pattern) => pattern === `create:${c.caller.projectID}:${f.directory}:local`)
+                  )
+                    return
+                  yield* f.database.db
+                    .transaction(() => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(ready))))
+                    .pipe(Effect.forkIn(scope))
+                  yield* Deferred.await(entered)
+                }),
+            })
+            .pipe(Effect.forkScoped)
+          yield* Deferred.await(entered)
+          yield* TestClock.adjust("20 seconds")
+          yield* TestClock.adjust("1 second")
+          const receipt = yield* awaitWithTimeout(Fiber.await(retry), "creation receipt joined the writer").pipe(
+            TestClock.withLive,
+          )
+          const error = Exit.isFailure(receipt) && String(Cause.squash(receipt.cause))
+          expect(error).toContain("Session creation is durable")
+          expect(error).toContain("Acceptance may already be durable")
+          expect(error).toContain("A new call can duplicate the mutation")
+          expect(error).not.toContain("Retry with a stable requestID")
+          expect(error).not.toContain("Input was not admitted")
+        }).pipe(Effect.provide(TestClock.layer()), Effect.ensuring(Deferred.succeed(ready, undefined)))
+        expect(yield* f.database.db.all(sql`SELECT id FROM session`)).toHaveLength(2)
+        expect(yield* f.database.db.all(sql`SELECT id FROM session_queue`)).toHaveLength(0)
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+for (const scenario of [
+  "prompt",
+  "prompt-done",
+  "steer",
+  "legacy-steer",
+  "steer-done-unproven",
+  "cancel",
+  "cancel-intent",
+  "create",
+  "create-admitted",
+  "create-done",
+  "create-pending",
+] as const) {
+  it.live(`a cold exact ${scenario} retry reports its durable acceptance without admitting more work`, () =>
+    Effect.gen(function* () {
+      const other = yield* tmpdirScoped({ git: true })
+      const entered = yield* Deferred.make<void>()
+      const ready = yield* Deferred.make<void>()
+      const gate = { blocked: false }
+      const f = yield* makeFixture({
+        bootstrap: Layer.succeed(InstanceBootstrap.Service, {
+          run: Effect.gen(function* () {
+            const instance = yield* InstanceState.context
+            if (instance.directory !== other || !gate.blocked) return
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(ready)
+          }),
+        }),
+      })
+      const settled = scenario === "prompt-done" || scenario === "create-done"
+      if (settled) {
+        yield* Effect.promise(() =>
+          Bun.write(path.join(other, "opencode.json"), JSON.stringify(testProviderConfig(f.llm.url))),
+        )
+        yield* f.llm.text("settled response")
+      }
+      yield* f.store.provide(
+        { directory: f.directory },
+        Effect.gen(function* () {
+          const c = yield* control
+          const target = yield* f.store.provide({ directory: other }, c.sessions.create({ title: "cold target" }))
+          const action =
+            scenario === "create" ||
+            scenario === "create-admitted" ||
+            scenario === "create-pending" ||
+            scenario === "create-done"
+              ? "create"
+              : scenario === "prompt-done"
+                ? "prompt"
+                : scenario === "legacy-steer"
+                  ? "steer"
+                  : scenario === "steer-done-unproven"
+                    ? "steer"
+                    : scenario === "cancel-intent"
+                      ? "cancel"
+                      : scenario
+          const params = {
+            action,
+            ...(action === "create" ? { directory: other, start: settled } : { sessionID: target.id }),
+            ...(action === "cancel" || scenario === "create" ? {} : { prompt: "one durable input" }),
+            requestID: "cold-exact-retry",
+          }
+          const ctx = {
+            ...c.ctx,
+            extra: {
+              sessionControlOps: {
+                ...c.prompt,
+                controlWake: settled ? c.prompt.controlWake : () => Effect.void,
+                controlCancel: () => Effect.void,
+              },
+            },
+          }
+          const lease =
+            scenario === "cancel-intent"
+              ? yield* f.runtime.admit({ sessionID: target.id, directory: other })
+              : undefined
+          const first = JSON.parse((yield* c.tool.execute(params, ctx)).output)
+          if (settled) {
+            yield* awaitWithTimeout(f.llm.wait(1), "admitted input did not start")
+            yield* awaitWithTimeout(
+              f.runtime.waitForIdle(SessionID.make(first.sessionID)),
+              "admitted input did not finish",
+            )
+            yield* SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue }).tick
+            expect(yield* f.database.db.get(sql`SELECT state FROM session_queue WHERE id = ${first.queueID}`)).toEqual({
+              state: "delivered",
+            })
+            expect(
+              yield* f.database.db.get(sql`SELECT state FROM session_control_request WHERE id = ${first.requestID}`),
+            ).toEqual({ state: "done" })
+          }
+          if (lease) yield* f.runtime.release(target.id, lease.fence)
+          if (scenario === "legacy-steer")
+            yield* f.database.db.run(
+              sql`UPDATE session_control_request SET state = 'created' WHERE id = ${first.requestID}`,
+            )
+          if (scenario === "legacy-steer")
+            yield* f.database.db.run(sql`UPDATE session_queue SET delivery = 'queue' WHERE id = ${first.queueID}`)
+          if (scenario === "create-pending") {
+            yield* f.database.db.run(sql`DELETE FROM session_queue WHERE id = ${first.queueID}`)
+            yield* f.database.db.run(
+              sql`UPDATE session_control_request SET state = 'created' WHERE id = ${first.requestID}`,
+            )
+          }
+          if (scenario === "steer-done-unproven") {
+            yield* f.database.db.run(sql`DELETE FROM session_queue WHERE id = ${first.queueID}`)
+            yield* f.database.db.run(
+              sql`UPDATE session_control_request SET state = 'done' WHERE id = ${first.requestID}`,
+            )
+          }
+          const requests = yield* f.database.db.all(sql`SELECT * FROM session_control_request`)
+          const inputs = yield* f.database.db.all(sql`SELECT * FROM session_queue`)
+          const roots = yield* f.database.db.all(sql`SELECT id FROM session`)
+          const denied = yield* Effect.exit(
+            c.tool.execute(params, { ...ctx, ask: () => Effect.die(new Error("denied")) }),
+          )
+          expect(Exit.isFailure(denied) && String(Cause.squash(denied.cause))).toContain("denied")
+          gate.blocked = true
+          yield* f.store.disposeDirectory(other)
+          if (action === "create") {
+            const denied = yield* awaitWithTimeout(
+              Effect.exit(
+                c.tool.execute(params, {
+                  ...ctx,
+                  ask: (request) =>
+                    request.patterns.some((pattern) => pattern === `create:${target.projectID}:${other}:local`)
+                      ? Effect.die(new Error("creation scope denied"))
+                      : Effect.void,
+                }),
+              ),
+              "creation retry routed before final approval",
+            )
+            expect(Exit.isFailure(denied) && String(Cause.squash(denied.cause))).toContain("creation scope denied")
+          }
+          const receipt = yield* Effect.gen(function* () {
+            const retry = yield* c.tool.execute(params, { ...ctx, callID: randomUUID() }).pipe(Effect.forkScoped)
+            yield* Deferred.await(entered)
+            yield* TestClock.adjust("20 seconds")
+            return yield* Fiber.await(retry)
+          }).pipe(Effect.provide(TestClock.layer()))
+          const error = Exit.isFailure(receipt) && String(Cause.squash(receipt.cause))
+          expect(error).toContain("timed out during routing")
+          expect(error).toContain(
+            scenario === "create-pending"
+              ? "Input was not admitted"
+              : scenario === "steer-done-unproven"
+                ? "Acceptance may already be durable"
+                : "durably accepted",
+          )
+          if (scenario === "create-pending") expect(error).toContain("Session creation is durable")
+          if (scenario === "cancel") expect(error).toContain("no active execution matched when recorded")
+          if (scenario === "cancel-intent") expect(error).toContain("completion is not confirmed")
+          expect(error).toContain("Retry with the same requestID")
+          expect(yield* f.database.db.all(sql`SELECT * FROM session_control_request`)).toEqual(requests)
+          expect(yield* f.database.db.all(sql`SELECT * FROM session_queue`)).toEqual(inputs)
+          expect(yield* f.database.db.all(sql`SELECT id FROM session`)).toEqual(roots)
+          if (action === "create") yield* Deferred.succeed(ready, undefined)
+          const conflict = yield* awaitWithTimeout(
+            Effect.exit(c.tool.execute({ ...params, prompt: "conflicting input" }, ctx)),
+            "conflicting retry entered cold routing",
+          )
+          expect(Exit.isFailure(conflict) && String(Cause.squash(conflict.cause))).toContain(
+            "Conflicting session control request identity",
+          )
+          if (scenario === "prompt") {
+            const saved = yield* f.database.db.get<{ scopes: string }>(
+              sql`SELECT scopes FROM session_control_request WHERE id = ${first.requestID}`,
+            )
+            for (const change of [
+              sql`owner_id = ${target.id}`,
+              sql`action = 'cancel'`,
+              sql`session_id = ${c.caller.id}`,
+              sql`scopes = '[]'`,
+            ]) {
+              yield* f.database.db.run(sql`UPDATE session_control_request SET ${change} WHERE id = ${first.requestID}`)
+              const invalid = yield* awaitWithTimeout(
+                Effect.exit(c.tool.execute(params, ctx)),
+                "unverified retry entered cold routing",
+              )
+              expect(invalid._tag).toBe("Failure")
+              expect(Exit.isFailure(invalid) && String(Cause.squash(invalid.cause))).not.toContain("durably accepted")
+              yield* f.database.db.run(sql`UPDATE session_control_request SET owner_id = ${c.caller.id},
+                action = 'prompt', session_id = ${target.id}, scopes = ${saved?.scopes}
+                WHERE id = ${first.requestID}`)
+            }
+          }
+          yield* Deferred.succeed(ready, undefined)
+          if (settled) {
+            expect(
+              (yield* c.sessions.messages({ sessionID: SessionID.make(first.sessionID) })).filter(
+                ({ info }) => info.role === "user",
+              ),
+            ).toHaveLength(1)
+          } else expect(yield* f.llm.calls).toBe(0)
+        }).pipe(
+          Effect.provide(f.context),
+          Effect.provideService(RuntimeLifecycle.Service, f.runtime),
+          Effect.ensuring(Deferred.succeed(ready, undefined)),
+        ),
+      )
+    }),
+  )
+}
+
+for (const state of ["conflicting", "rerouted", "deleted"] as const) {
+  it.live(`create retry fails closed when the destination is ${state}`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture
+      const directory = yield* tmpdirScoped({ git: true })
+      const redirected = yield* tmpdirScoped({ git: true })
+      const project = (yield* f.store.load({ directory: redirected })).project.id
+      yield* f.store.provide(
+        { directory: f.directory },
+        Effect.gen(function* () {
+          const c = yield* control
+          const params = { action: "create", directory, title: "original root", requestID: "create-race" }
+          const first = JSON.parse((yield* c.tool.execute(params, c.ctx)).output)
+          const root = SessionID.make(first.sessionID)
+          const result = yield* Effect.exit(
+            c.tool
+              .execute(state === "conflicting" ? { ...params, title: "conflicting root" } : params, {
+                ...c.ctx,
+                ask: (request) =>
+                  request.patterns.includes(
+                    `create:${state === "rerouted" ? project : first.projectID}:${directory}:local`,
+                  ) && state !== "deleted"
+                    ? Effect.die(new Error("destination approval denied"))
+                    : Effect.void,
+              })
+              .pipe(
+                Effect.provideService(InstanceStore.Service, {
+                  ...f.store,
+                  load: (input) =>
+                    Effect.gen(function* () {
+                      const instance = yield* f.store.load(input)
+                      if (input.directory !== directory) return instance
+                      if (state === "deleted")
+                        yield* f.database.db.run(sql`DELETE FROM session WHERE id = ${root}`).pipe(Effect.orDie)
+                      if (state === "rerouted") return { ...instance, project: { ...instance.project, id: project } }
+                      return instance
+                    }),
+                }),
+              ),
+          )
+          const error = Exit.isFailure(result) && String(Cause.squash(result.cause))
+          expect(error).toContain(
+            state === "deleted" ? "Session control request is no longer available" : "destination approval denied",
+          )
+          expect(yield* f.database.db.all(sql`SELECT id FROM session WHERE directory = ${directory}`)).toEqual(
+            state === "deleted" ? [] : [{ id: root }],
+          )
+          expect(yield* f.database.db.all(sql`SELECT id FROM session_control_request`)).toEqual(
+            state === "deleted" ? [] : [{ id: first.requestID }],
+          )
+        }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+      )
+    }),
+  )
+}
+
+it.live("create does not replace a root deleted immediately after reading its exact receipt", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const params = { action: "create", title: "original root", requestID: "delete-after-read" } as const
+        const first = JSON.parse((yield* c.tool.execute(params, c.ctx)).output)
+        const db = f.database.db
+        const select = new Proxy(db.select, {
+          apply(select, receiver, args) {
+            const query = Reflect.apply(select, receiver, args)
+            if (args.length) return query
+            const from = query.from.bind(query)
+            query.from = (table: unknown) => {
+              const statement = from(table)
+              const where = statement.where.bind(statement)
+              statement.where = (condition: unknown) => {
+                const filtered = where(condition)
+                const get = filtered.get.bind(filtered)
+                filtered.get = () =>
+                  get().pipe(Effect.tap(() => db.run(sql`DELETE FROM session WHERE id = ${first.sessionID}`)))
+                return filtered
+              }
+              return statement
+            }
+            return query
+          },
+        })
+        const tool = yield* Effect.gen(function* () {
+          const info = yield* SessionControlTool
+          return yield* Tool.init(info)
+        }).pipe(Effect.provideService(Database.Service, { db: Object.assign(Object.create(db), { select }) }))
+        const result = yield* Effect.exit(tool.execute(params, c.ctx))
+        expect(result._tag).toBe("Failure")
+        expect(Exit.isFailure(result) && String(Cause.squash(result.cause))).toContain(
+          "Session control request is no longer available",
+        )
+        expect(yield* db.all(sql`SELECT id FROM session WHERE title = 'original root'`)).toHaveLength(0)
+        expect(yield* db.all(sql`SELECT id FROM session_control_request`)).toHaveLength(0)
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+it.live("a routing timeout does not negate an exact receipt deleted after verification", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const target = yield* c.sessions.create({ title: "original target" })
+        yield* c.queue.update(target.id, { revision: 0, mutation: { action: "pause", paused: true } })
+        const params = { action: "prompt", sessionID: target.id, prompt: "accepted once", requestID: "deleted" }
+        yield* c.tool.execute(params, c.ctx)
+        const entered = yield* Deferred.make<void>()
+        const result = yield* Effect.gen(function* () {
+          const retry = yield* c.tool.execute(params, c.ctx).pipe(
+            Effect.provideService(InstanceStore.Service, {
+              ...f.store,
+              load: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+            }),
+            Effect.forkScoped,
+          )
+          yield* Deferred.await(entered)
+          yield* f.database.db.run(sql`DELETE FROM session WHERE id = ${target.id}`)
+          yield* TestClock.adjust("20 seconds")
+          return yield* Fiber.await(retry)
+        }).pipe(Effect.provide(TestClock.layer()))
+        const error = Exit.isFailure(result) && String(Cause.squash(result.cause))
+        expect(error).toContain("The request is durably accepted")
+        expect(error).toContain("receipt is no longer available")
+        expect(error).not.toContain("Input was not admitted")
+        expect(yield* f.database.db.all(sql`SELECT id FROM session_control_request`)).toHaveLength(0)
+        expect(yield* f.llm.calls).toBe(0)
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
 for (const requestID of ["wake-timeout", undefined])
   it.live(
     requestID
@@ -1412,6 +1913,53 @@ for (const requestID of ["wake-timeout", undefined])
       }),
     15_000,
   )
+
+it.live("a steer timeout reconciles input committed during interruption before advising a retry", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const c = yield* control
+        const target = yield* c.sessions.create({ title: "steer commitment at deadline" })
+        const entered = yield* Deferred.make<void>()
+        const receipt = yield* awaitWithTimeout(
+          Effect.gen(function* () {
+            const fiber = yield* c.tool
+              .execute(
+                { action: "steer", sessionID: target.id, prompt: "one durable input" },
+                {
+                  ...c.ctx,
+                  extra: {
+                    sessionControlOps: {
+                      ...c.prompt,
+                      controlSteer: (...args: Parameters<typeof c.prompt.controlSteer>) =>
+                        Deferred.succeed(entered, undefined).pipe(
+                          Effect.andThen(Effect.never),
+                          // Finish the real admission in the uninterruptible cleanup phase.
+                          Effect.onInterrupt(() => c.prompt.controlSteer(...args)),
+                        ),
+                    },
+                  },
+                },
+              )
+              .pipe(Effect.forkScoped)
+            yield* Deferred.await(entered)
+            yield* TestClock.adjust("20 seconds")
+            return yield* Fiber.await(fiber)
+          }).pipe(Effect.provide(TestClock.layer())),
+          "steering timeout did not settle",
+        )
+        expect((yield* c.queue.list(target.id)).items).toHaveLength(1)
+        const error = Exit.isFailure(receipt) && String(Cause.squash(receipt.cause))
+        expect(error).toContain("timed out during input-admission")
+        expect(error).toContain("durably accepted")
+        expect(error).toContain("A new call can duplicate the mutation")
+        expect(error).not.toContain("Retry with a stable requestID")
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
 
 it.live("steering persists at the safe boundary during retry wait without changing the execution fence", () =>
   Effect.gen(function* () {

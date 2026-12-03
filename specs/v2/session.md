@@ -171,6 +171,24 @@ Execution has two entry points:
 
 Post-crash continuation recovery is intentionally deferred. A wake does not infer that ambiguous provider work is safe to retry after an input has already been promoted. Explicit `run` may deliberately continue from durable projected history. A future recovery slice should model provider-dispatch ambiguity, required continuation, queued-input promotion, retry policy, and visible recovery status together. It must not assume an enclosing durable execution identity that the Session model does not otherwise need.
 
+### Retry and Recovery Requirements
+
+Retries and crash recovery are separate decisions. A retry of a known transient failure may be scheduled by the current execution owner; it must retain the failure classification, attempt number, and next eligible time, and must be cancelled or fenced when ownership, user intent, or Session placement changes. A process restart must not turn a locally scheduled retry into permission to repeat an ambiguous provider dispatch.
+
+Durable prompt admission is not evidence that execution started, reached the provider, completed, or is safe to repeat. Recovery must distinguish at least preparation failure before provider dispatch from uncertain dispatch and from durable output or side effects already produced. Where dispatch cannot be proven absent, automatic recovery must not claim exactly-once behavior or blindly replay the turn. Any explicit continuation that can repeat external effects must expose that uncertainty and require a deliberate policy or operator decision.
+
+Recovery status is an operational contract, not just a log message. It should report durable lifecycle state, whether execution is desired, owner liveness when it can be established, the relevant retry/recovery counters and deadlines, and a stable reason or warning. Unknown owner liveness must remain unknown rather than being treated as death. Recovery decisions must be authorized against current Session placement and fenced against the state inspected by the caller; a stale decision must fail and require a fresh status read. Logs may aid diagnosis but are not the source of truth for admission, retry eligibility, recovery decisions, or execution ownership.
+
+Observability must let operators correlate a Session, execution/ownership generation, provider attempt, and retry or recovery decision without exposing prompt contents or credentials. Record transitions and their reasons, including admission, dispatch boundary when known, retry scheduling/cancellation, recovery deferral/continuation, and terminal settlement. Clearly label ephemeral process-local activity separately from durable state, and document which status survives restart. Do not promise that logs are bounded or rotated unless the specific logger implementation guarantees it.
+
+For the current CLI runtime, the core logger appends to `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/log/opencode.log`; it does not rotate this file. To follow the current default Linux log:
+
+```sh
+tail -F "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/log/opencode.log"
+```
+
+This path is environment-dependent, and desktop/Electron logs use a separate transport and retention policy. The command is a diagnostic convenience only; durable Session/execution state remains authoritative.
+
 A process-global `SessionRunCoordinator` serializes execution for each local Session while allowing different Sessions to run concurrently. Resumes join active execution, overlapping wakes coalesce into one follow-up, and interruption stops current process-local execution without deleting durable inbox work. The runner enters the Session's current Location when execution starts and fences each new provider turn against that Location.
 
 The coordinator's active registry is also the source for `sessions.active()`. It represents only foreground Session drains owned by the current process; background subagents and tasks do not add parent Sessions to this registry. The snapshot is runtime state and is empty after a process restart.

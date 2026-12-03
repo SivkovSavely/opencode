@@ -10,6 +10,7 @@ import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Scope } from "
 import { type InstanceContext } from "./instance-context"
 import { InstanceBootstrap } from "./bootstrap-service"
 import * as Project from "./project"
+import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 
 export interface LoadInput {
   directory: string
@@ -34,6 +35,7 @@ export const use = serviceUse(Service)
 
 interface Entry {
   readonly deferred: Deferred.Deferred<InstanceContext>
+  readonly shared: ReturnType<typeof RecoveryTrace.shared>
 }
 
 const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Service> = Layer.effect(
@@ -54,6 +56,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
                 project: input.project,
               }
             : yield* project.fromDirectory(input.directory).pipe(
+                RecoveryTrace.phase("instance.project.resolve"),
                 Effect.map((result) => ({
                   directory: input.directory,
                   worktree: result.sandbox,
@@ -73,7 +76,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
 
     const completeLoad = (directory: string, input: LoadInput, entry: Entry) =>
       Effect.gen(function* () {
-        const exit = yield* Effect.exit(boot({ ...input, directory }))
+        const exit = yield* Effect.exit(entry.shared.run(boot({ ...input, directory })))
         if (Exit.isFailure(exit)) yield* removeEntry(directory, entry)
         yield* Deferred.done(entry.deferred, exit).pipe(Effect.asVoid)
       })
@@ -112,9 +115,12 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       return Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const existing = cache.get(directory)
-          if (existing) return yield* restore(Deferred.await(existing.deferred))
+          if (existing)
+            return yield* restore(Deferred.await(existing.deferred)).pipe(
+              existing.shared.wait(Deferred.isDoneUnsafe(existing.deferred) ? "cached" : "initializing"),
+            )
 
-          const entry: Entry = { deferred: Deferred.makeUnsafe<InstanceContext>() }
+          const entry: Entry = { deferred: Deferred.makeUnsafe<InstanceContext>(), shared: RecoveryTrace.shared() }
           cache.set(directory, entry)
           const bootEntry = Effect.gen(function* () {
             yield* Effect.logInfo("creating instance", { directory })
@@ -130,11 +136,14 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
               Effect.interruptible,
               Effect.forkIn(scope, { startImmediately: true }),
             )
-            return yield* restore(Deferred.await(entry.deferred))
+            return yield* restore(Deferred.await(entry.deferred)).pipe(entry.shared.wait("cold"))
           }
           const fiber = yield* bootEntry.pipe(Effect.forkIn(scope, { startImmediately: true }))
           // Keep the activity lease until detached boot exits, even if this caller is cancelled.
-          return yield* restore(Deferred.await(entry.deferred)).pipe(Effect.ensuring(Fiber.await(fiber)))
+          return yield* restore(Deferred.await(entry.deferred)).pipe(
+            entry.shared.wait("cold"),
+            Effect.ensuring(Fiber.await(fiber)),
+          )
         }),
       ).pipe(Effect.withSpan("InstanceStore.load"), withInstanceActivity)
     }
@@ -144,7 +153,7 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       return Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const previous = cache.get(directory)
-          const entry: Entry = { deferred: Deferred.makeUnsafe<InstanceContext>() }
+          const entry: Entry = { deferred: Deferred.makeUnsafe<InstanceContext>(), shared: RecoveryTrace.shared() }
           cache.set(directory, entry)
           const fiber = yield* Effect.gen(function* () {
             yield* Effect.logInfo("reloading instance", { directory: directory })
@@ -155,7 +164,10 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
             }
             yield* completeLoad(directory, input, entry)
           }).pipe(Effect.forkIn(scope, { startImmediately: true }))
-          return yield* restore(Deferred.await(entry.deferred)).pipe(Effect.ensuring(Fiber.await(fiber)))
+          return yield* restore(Deferred.await(entry.deferred)).pipe(
+            entry.shared.wait("cold"),
+            Effect.ensuring(Fiber.await(fiber)),
+          )
         }),
       ).pipe(Effect.withSpan("InstanceStore.reload"), withInstanceActivity)
     }

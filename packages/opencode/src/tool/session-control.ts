@@ -6,6 +6,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionControlRequestTable } from "@opencode-ai/core/session/control.sql"
 import { SessionQueueTable } from "@opencode-ai/core/session/queue.sql"
+import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionControlV1 } from "@opencode-ai/schema/v1/session-control"
 import { Agent } from "@/agent/agent"
 import { InstanceState } from "@/effect/instance-state"
@@ -30,6 +31,8 @@ export type SessionControlOps = Pick<
 >
 
 export const sessionControlDeadline = "20 seconds"
+
+type ControlScope = { id?: SessionID; projectID: string; directory: string; workspaceID?: string }
 
 export const SessionControlTool = Tool.define(
   "session_control",
@@ -69,7 +72,16 @@ export const SessionControlTool = Tool.define(
             .update(JSON.stringify([ctx.sessionID, params.requestID ?? [ctx.messageID, ctx.callID ?? "control"]]))
             .digest("hex")
           const started = yield* Clock.currentTimeMillis
-          const progress = { phase: "authorization", targetID: params.sessionID, admission: "not-committed" }
+          const progress = {
+            phase: "authorization",
+            targetID: params.sessionID,
+            admission: "unknown",
+            creation: "unknown",
+            cancellation: "unknown",
+            receiptID: undefined as SessionID | undefined,
+            receiptMissing: false,
+            evidence: undefined as Effect.Effect<void, unknown> | undefined,
+          }
           const fields = () => ({
             controllerSessionID: ctx.sessionID,
             targetSessionID: progress.targetID,
@@ -80,42 +92,57 @@ export const SessionControlTool = Tool.define(
           })
           const bounded = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
             effect.pipe(
-              Effect.timeoutOrElse({
-                duration: sessionControlDeadline,
-                orElse: () =>
-                  Effect.gen(function* () {
-                    if (progress.admission === "unknown" && params.action !== "create") {
-                      const evidence = yield* db
-                        .get<{ committed: number }>(
-                          sql`
-                  SELECT EXISTS (SELECT 1 FROM session_control_request
-                    WHERE id = ${id} AND (state != 'created' OR (${SessionControl.legacySteer}))) AS committed
-                `,
+              Effect.timeoutOption(sessionControlDeadline),
+              // Reconcile only after the deadline has interrupted and joined the operation.
+              Effect.flatMap((result) =>
+                Option.isSome(result)
+                  ? Effect.succeed(result.value)
+                  : Effect.gen(function* () {
+                      if (progress.admission !== "committed") progress.admission = "unknown"
+                      if (progress.creation !== "committed") progress.creation = "unknown"
+                      // Evidence is installed only after approval of the exact destination scope.
+                      if (progress.evidence)
+                        yield* progress.evidence.pipe(
+                          Effect.option,
+                          Effect.catchCause((cause) =>
+                            progress.receiptMissing && !Cause.hasInterrupts(cause)
+                              ? Effect.void
+                              : Effect.failCause(cause),
+                          ),
+                          Effect.timeoutOption("1 second"),
                         )
-                        .pipe(Effect.option, Effect.timeoutOption("1 second"))
-                      const result = Option.flatten(evidence)
-                      if (Option.isSome(result) && result.value)
-                        progress.admission = result.value.committed ? "committed" : "not-committed"
-                    }
-                    const status =
-                      progress.admission === "committed"
-                        ? "The request is durably accepted."
-                        : progress.admission === "not-committed"
-                          ? "Input was not admitted."
-                          : "Acceptance may already be durable."
-                    const retry =
-                      params.action === "read" || params.action === "status"
-                        ? "Try again."
-                        : params.requestID !== undefined
-                          ? "Retry with the same requestID to reconcile."
-                          : progress.admission === "not-committed"
-                            ? "Retry with a stable requestID."
-                            : "No requestID was supplied. A new call can duplicate the mutation; check the target before resubmitting."
-                    return yield* Effect.die(
-                      new Error(`Session control timed out during ${progress.phase}. ${status} ${retry}`),
-                    )
-                  }),
-              }),
+                      const status =
+                        params.action === "read" || params.action === "status"
+                          ? "The operation did not return."
+                          : params.action === "cancel" && progress.admission === "committed"
+                            ? progress.cancellation === "intent"
+                              ? "The cancellation request is durably accepted for the recorded execution; completion is not confirmed."
+                              : "The cancellation request is durably accepted; no active execution matched when recorded."
+                            : `${params.action === "create" && progress.creation === "committed" ? "Session creation is durable. " : ""}${
+                                progress.admission === "committed"
+                                  ? "The request is durably accepted."
+                                  : progress.admission === "not-committed"
+                                    ? params.action === "cancel"
+                                      ? "Cancellation was not admitted."
+                                      : "Input was not admitted."
+                                    : "Acceptance may already be durable."
+                              }`
+                      const retry =
+                        params.action === "read" || params.action === "status"
+                          ? "Try again."
+                          : progress.receiptMissing
+                            ? "The prior receipt is no longer available. Check the target before resubmitting."
+                            : params.requestID !== undefined
+                              ? "Retry with the same requestID to reconcile."
+                              : progress.admission === "not-committed" &&
+                                  (params.action !== "create" || progress.creation === "absent")
+                                ? "Retry with a stable requestID."
+                                : "No requestID was supplied. A new call can duplicate the mutation; check the target before resubmitting."
+                      return yield* Effect.die(
+                        new Error(`Session control timed out during ${progress.phase}. ${status} ${retry}`),
+                      )
+                    }),
+              ),
             )
           yield* Effect.addFinalizer((exit) =>
             Effect.gen(function* () {
@@ -170,6 +197,114 @@ export const SessionControlTool = Tool.define(
               metadata: { directory, action: "create" },
             })
           }
+          const submission = JSON.stringify([
+            params.action,
+            params.sessionID,
+            params.action === "create" ? directory : undefined,
+            params.title,
+            params.agent,
+            params.model,
+            params.variant,
+            params.prompt,
+            params.start,
+            params.before,
+            params.limit,
+          ])
+          const lookup = (scopes: readonly ControlScope[]) =>
+            requestEvidence(database, {
+              id,
+              owner: ctx.sessionID,
+              action: params.action,
+              submission,
+              scopes,
+              prompt: Boolean(params.prompt),
+            })
+          const evidence = (scopes: readonly ControlScope[], observedID?: SessionID) =>
+            lookup(scopes).pipe(
+              Effect.tap((result) =>
+                Effect.sync(() => {
+                  const pinned = progress.receiptID ?? observedID
+                  if (pinned && !result.request) {
+                    progress.receiptMissing = true
+                    throw new Error("Session control request is no longer available")
+                  }
+                  if (pinned && result.request?.session_id !== pinned)
+                    throw new Error("Conflicting session control request identity")
+                  progress.receiptID = result.request?.session_id
+                  progress.admission = result.admission
+                  if (params.action === "create") {
+                    progress.creation = result.request ? "committed" : "absent"
+                    if (result.request) progress.targetID = result.request.session_id
+                  }
+                  if (params.action === "cancel" && result.request)
+                    progress.cancellation = result.request.cancellation ? "intent" : "no-active"
+                }),
+              ),
+            )
+          const workspaceID =
+            params.action === "create" && directory === caller.directory
+              ? caller.workspaceID
+              : params.action === "create"
+                ? undefined
+                : selected.workspaceID
+          const approveCreate = (target: ControlScope) => {
+            const pattern = `create:${target.projectID}:${target.directory}:${target.workspaceID ?? "local"}`
+            return ctx.ask({
+              permission: "session_control",
+              patterns: [pattern],
+              always: [pattern],
+              metadata: {
+                action: "create",
+                directory: target.directory,
+                projectID: target.projectID,
+                workspaceID: target.workspaceID,
+              },
+            })
+          }
+          // A matching saved placement can be approved before cold routing, but a
+          // conflict (or stale placement) must wait for the routed scope's approval.
+          const saved =
+            params.action === "create"
+              ? yield* bounded(
+                  db
+                    .select()
+                    .from(SessionControlRequestTable)
+                    .where(
+                      and(
+                        eq(SessionControlRequestTable.id, id),
+                        eq(SessionControlRequestTable.owner_id, ctx.sessionID),
+                        eq(SessionControlRequestTable.action, "create"),
+                        eq(SessionControlRequestTable.submission, submission),
+                      ),
+                    )
+                    .get(),
+                )
+              : undefined
+          const savedScope = saved?.scopes.find(
+            (scope) =>
+              scope.sessionID === saved.session_id &&
+              scope.directory === directory &&
+              scope.workspaceID === workspaceID,
+          )
+          const candidate =
+            saved && savedScope
+              ? { id: saved.session_id, directory, projectID: savedScope.projectID, workspaceID }
+              : undefined
+          const checked = candidate ? yield* bounded(lookup([caller, candidate]).pipe(Effect.exit)) : undefined
+          const savedTarget = checked && Exit.isSuccess(checked) && checked.value.request ? candidate : undefined
+          if (savedTarget) {
+            yield* approveCreate(savedTarget)
+            progress.creation = "committed"
+            progress.targetID = savedTarget.id
+            progress.evidence = evidence([caller, savedTarget], savedTarget.id).pipe(Effect.asVoid)
+            yield* bounded(progress.evidence)
+          }
+          const targetEvidence =
+            params.action === "create" || params.action === "read" || params.action === "status"
+              ? undefined
+              : evidence([caller, selected])
+          if (targetEvidence) progress.evidence = targetEvidence.pipe(Effect.asVoid)
+          const targetPrior = targetEvidence ? (yield* bounded(targetEvidence)).request : undefined
           progress.phase = "routing"
           const instance = yield* bounded(stores.value.load({ directory, interruptibleWait: true }))
           if (
@@ -177,27 +312,26 @@ export const SessionControlTool = Tool.define(
             (instance.directory !== selected.directory || instance.project.id !== selected.projectID)
           )
             throw new Error("Target project or directory changed; automatic migration is forbidden")
-          const workspaceID =
-            params.action === "create" && directory === caller.directory
-              ? caller.workspaceID
-              : params.action === "create"
-                ? undefined
-                : selected.workspaceID
-          if (params.action === "create") {
+          const routed = { directory: instance.directory, projectID: instance.project.id, workspaceID }
+          if (
+            params.action === "create" &&
+            (!savedTarget || routed.projectID !== savedTarget.projectID || routed.directory !== savedTarget.directory)
+          ) {
             progress.phase = "authorization"
-            const pattern = `create:${instance.project.id}:${instance.directory}:${workspaceID ?? "local"}`
-            yield* ctx.ask({
-              permission: "session_control",
-              patterns: [pattern],
-              always: [pattern],
-              metadata: {
-                action: "create",
-                directory: instance.directory,
-                projectID: instance.project.id,
-                workspaceID,
-              },
-            })
+            progress.evidence = undefined
+            progress.admission = "unknown"
+            progress.creation = "unknown"
+            progress.targetID = undefined
+            progress.receiptID = undefined
+            yield* approveCreate(routed)
+            if (savedTarget) throw new Error("Target project or directory changed; automatic migration is forbidden")
           }
+          const createEvidence =
+            params.action === "create"
+              ? evidence([caller, { ...routed, id: saved?.session_id }], saved?.session_id)
+              : undefined
+          if (createEvidence) progress.evidence = createEvidence.pipe(Effect.asVoid)
+          const prior = createEvidence ? (yield* bounded(createEvidence)).request : targetPrior
           progress.phase = "preparation"
           const operation = stores.value.provide(
             { directory, interruptibleWait: true },
@@ -250,28 +384,6 @@ export const SessionControlTool = Tool.define(
                 throw new Error("Independent session mutation requires a tracked runtime")
               const ops = ctx.extra?.sessionControlOps
               if (!isControlOps(ops)) throw new Error("Session admission service is unavailable")
-              const submission = JSON.stringify([
-                params.action,
-                params.sessionID,
-                params.action === "create" ? directory : undefined,
-                params.title,
-                params.agent,
-                params.model,
-                params.variant,
-                params.prompt,
-                params.start,
-                params.before,
-                params.limit,
-              ])
-              const prior = yield* db
-                .select()
-                .from(SessionControlRequestTable)
-                .where(eq(SessionControlRequestTable.id, id))
-                .get()
-              if (prior) {
-                progress.targetID = prior.session_id
-                if (prior.state !== "created") progress.admission = "committed"
-              }
               const agent = params.agent && !prior ? yield* agents.get(params.agent) : undefined
               if (params.agent && !prior && !agent) throw new Error("Agent is unavailable in the target directory")
               const reference =
@@ -306,20 +418,39 @@ export const SessionControlTool = Tool.define(
                   : undefined
               progress.phase = "request-record"
               if ((params.action === "create" || params.action === "cancel") && !prior) progress.admission = "unknown"
+              if (params.action === "create" && !prior) progress.creation = "unknown"
               const request = yield* runtime.withDurableAdmission(
                 db.transaction(
                   () =>
                     Effect.gen(function* () {
+                      const owner = yield* sessions.get(caller.id)
+                      if (
+                        owner.directory !== caller.directory ||
+                        owner.projectID !== caller.projectID ||
+                        owner.workspaceID !== caller.workspaceID ||
+                        owner.time.archived
+                      )
+                        throw new Error("Caller session scope changed")
                       const existing = yield* db
                         .select()
                         .from(SessionControlRequestTable)
                         .where(eq(SessionControlRequestTable.id, id))
                         .get()
                       if (existing) {
-                        if (existing.owner_id !== ctx.sessionID || existing.submission !== submission)
+                        if (prior && existing.session_id !== prior.session_id)
                           throw new Error("Conflicting session control request identity")
-                        return existing
+                        const target = yield* sessions.get(existing.session_id)
+                        if (
+                          target.directory !== directory ||
+                          target.projectID !== current.project.id ||
+                          target.workspaceID !== workspaceID ||
+                          target.time.archived ||
+                          (params.action !== "create" && target.id !== selected.id)
+                        )
+                          throw new Error("Target session scope changed")
+                        return (yield* evidence([caller, target])).request ?? existing
                       }
+                      if (prior) throw new Error("Session control request is no longer available")
                       const bound = yield* db.get<{ total: number; owned: number }>(sql`SELECT count(*) AS total,
             coalesce(sum(owner_id = ${ctx.sessionID}), 0) AS owned FROM session_control_request`)
                       if ((bound?.total ?? 0) >= 4096 || (bound?.owned ?? 0) >= 64)
@@ -338,7 +469,14 @@ export const SessionControlTool = Tool.define(
                                 : undefined,
                               metadata: { orchestration: { creatorSessionID: ctx.sessionID, requestID: id } },
                             })
-                          : selected
+                          : yield* sessions.get(selected.id)
+                      if (
+                        session.directory !== directory ||
+                        session.projectID !== current.project.id ||
+                        session.workspaceID !== workspaceID ||
+                        session.time.archived
+                      )
+                        throw new Error("Target session scope changed")
                       const active =
                         params.action === "cancel"
                           ? yield* db.get<{
@@ -400,7 +538,8 @@ export const SessionControlTool = Tool.define(
                 ),
               )
               progress.targetID = request.session_id
-              if (request.state !== "created") progress.admission = "committed"
+              progress.receiptID = request.session_id
+              if (params.action === "create") progress.creation = "committed"
               const session = yield* sessions.get(request.session_id)
               if (
                 session.directory !== directory ||
@@ -409,6 +548,8 @@ export const SessionControlTool = Tool.define(
                 session.time.archived
               )
                 throw new Error("Target session scope changed")
+              progress.evidence = evidence([caller, session]).pipe(Effect.asVoid)
+              yield* progress.evidence
               if (request.state !== "done" && params.action === "cancel") {
                 progress.admission = "committed"
                 progress.phase = "cancellation-handoff"
@@ -448,11 +589,7 @@ export const SessionControlTool = Tool.define(
                             target.time.archived
                           )
                             throw new Error("Target session scope changed")
-                          const latest = yield* db
-                            .select({ state: SessionControlRequestTable.state })
-                            .from(SessionControlRequestTable)
-                            .where(eq(SessionControlRequestTable.id, id))
-                            .get()
+                          const latest = (yield* evidence([caller, session])).request
                           if (latest?.state !== "created") return
                           const saved = yield* db
                             .select({ sessionID: SessionQueueTable.session_id })
@@ -523,6 +660,72 @@ export const SessionControlTool = Tool.define(
     }
   }),
 )
+
+function requestEvidence(
+  database: Database.Interface,
+  input: {
+    id: string
+    owner: string
+    action: string
+    submission: string
+    prompt: boolean
+    scopes: readonly ControlScope[]
+  },
+) {
+  return Effect.gen(function* () {
+    const result = yield* database.db
+      .select({
+        request: SessionControlRequestTable,
+        live: sql<number>`${SessionTable.id} IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM json_each(${SessionControlRequestTable.scopes}) scope
+        LEFT JOIN session s ON s.id = json_extract(scope.value, '$.sessionID')
+        WHERE s.id IS NULL OR s.time_archived IS NOT NULL
+          OR s.project_id != json_extract(scope.value, '$.projectID')
+          OR s.directory != json_extract(scope.value, '$.directory')
+          OR s.workspace_id IS NOT json_extract(scope.value, '$.workspaceID')
+      )`,
+        legacy: sql<number>`(${SessionControl.legacySteer})`,
+      })
+      .from(SessionControlRequestTable)
+      .leftJoin(SessionTable, eq(SessionTable.id, SessionControlRequestTable.session_id))
+      .where(eq(SessionControlRequestTable.id, input.id))
+      .get()
+    if (!result) return { request: undefined, admission: "not-committed" }
+    const request = result.request
+    if (
+      request.owner_id !== input.owner ||
+      request.action !== input.action ||
+      request.submission !== input.submission ||
+      request.queue_id !== `msg_control_${input.id}` ||
+      (input.scopes.at(-1)?.id !== undefined && request.session_id !== input.scopes.at(-1)?.id)
+    )
+      throw new Error("Conflicting session control request identity")
+    if (
+      !result.live ||
+      request.scopes.length !== new Set(input.scopes.map((scope) => scope.id ?? request.session_id)).size ||
+      !input.scopes.every((session) =>
+        request.scopes.some(
+          (scope) =>
+            scope.sessionID === (session.id ?? request.session_id) &&
+            scope.projectID === session.projectID &&
+            scope.directory === session.directory &&
+            scope.workspaceID === session.workspaceID,
+        ),
+      )
+    )
+      throw new Error("Target session scope changed")
+    // Prompt/create can only reach done from admitted (or create without input).
+    // Only legacy steering can go directly from created to done in the worker.
+    // A caller-chosen queue ID alone proves neither transition.
+    const committed =
+      input.action === "cancel" ||
+      (input.action === "create" && !input.prompt) ||
+      request.state === "admitted" ||
+      (request.state === "done" && (input.action === "prompt" || input.action === "create")) ||
+      Boolean(result.legacy)
+    return { request, admission: committed ? "committed" : request.state === "created" ? "not-committed" : "unknown" }
+  })
+}
 
 function isControlOps(value: unknown): value is SessionControlOps {
   return (

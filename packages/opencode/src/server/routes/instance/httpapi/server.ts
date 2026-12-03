@@ -146,7 +146,7 @@ const startupLayer = Layer.effect(
     const context = yield* Effect.context<never>()
     const initialize = yield* Effect.cached(
       recovery.initialize.pipe(
-        Effect.andThen(lifecycle.finishStartupRecovery()),
+        Effect.andThen(lifecycle.finishStartupRecovery({ traceReady: true })),
         Effect.andThen(scheduler.start),
         Effect.andThen(watches.start),
         // Startup is invoked outside layer construction; retain server logging for the TUI.

@@ -9,6 +9,7 @@ import { Project } from "../project/project"
 import { Session } from "../session/session"
 import { SessionPrompt } from "../session/prompt"
 import { RuntimeLifecycle } from "./runtime-lifecycle"
+import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 
 type ForegroundTaskRecord = {
   sessionID: string
@@ -351,12 +352,15 @@ export const layer = Layer.effect(
       initialize: Effect.gen(function* () {
         const diagnostics = process.env.OPENCODE_STARTUP_RECOVERY_DIAGNOSTICS === "1"
         const phase = (name: string, start: number, counts?: Record<string, number>) =>
-          diagnostics
-            ? Effect.logInfo("startup recovery phase", {
+          Effect.gen(function* () {
+            if (!counts) yield* RecoveryTrace.stage(name)
+            if (counts) yield* RecoveryTrace.event("startup-phase-complete", { phase: name, ...counts })
+            if (diagnostics)
+              yield* Effect.logInfo("startup recovery phase", {
                 phase: name,
                 ...(counts ? { elapsedMs: performance.now() - start, ...counts } : { started: true }),
               })
-            : Effect.void
+          })
         let started = diagnostics ? performance.now() : 0
         yield* phase("startup holds", started)
         const protectedIDs = new Set(
@@ -398,9 +402,13 @@ export const layer = Layer.effect(
           yield* yieldToHost
           if (protectedIDs.has(parent.session_id) || (yield* SessionHandoffRecovery.held(database, parent.session_id)))
             continue
-          if ((yield* runtime.verifyOwner(parent.session_id)) !== "dead") continue
+          if (
+            (yield* runtime.verifyOwner(parent.session_id).pipe(RecoveryTrace.phase("verify-parent-owner"))) !== "dead"
+          )
+            continue
           // Startup must not await project plugins: their SDK may call this same HTTP handler.
           reconstructed += yield* reconstructChildren(parent.session_id).pipe(
+            RecoveryTrace.phase("reconstruct-child-history"),
             Effect.catchCause((cause) => {
               const error = Cause.squash(cause)
               return Effect.logWarning("Task child reconstruction failed; parent history will remain recoverable", {
@@ -469,6 +477,7 @@ export const layer = Layer.effect(
           }
           // This predicate only reads. Revalidate holds before any repair work.
           const settled = yield* foregroundSettlementComplete({ database, record }).pipe(
+            RecoveryTrace.phase("check-foreground-settlement"),
             Effect.catchCause(() => Effect.succeed(false)),
           )
           if (settled) {
@@ -477,6 +486,7 @@ export const layer = Layer.effect(
           }
           if (yield* SessionHandoffRecovery.held(database, child.session_id)) continue
           const result = yield* childResult(record).pipe(
+            RecoveryTrace.phase("load-foreground-result"),
             Effect.catchCause((cause) => {
               const error = Cause.squash(cause)
               return Effect.logWarning("completed foreground Task result could not be loaded", {
@@ -489,6 +499,7 @@ export const layer = Layer.effect(
           if (result) resultsLoaded++
           if (!result || !record.parentSessionID) continue
           yield* settleForeground({ database, sessions, projects, record, result }).pipe(
+            RecoveryTrace.phase("persist-foreground-settlement"),
             Effect.catchCause((cause) => {
               const error = Cause.squash(cause)
               return Effect.logWarning("completed foreground Task result could not be persisted", {
@@ -506,24 +517,31 @@ export const layer = Layer.effect(
         })
 
         started = diagnostics ? performance.now() : 0
-        yield* phase("runtime recover", started)
+        yield* phase("runtime scheduling", started)
         yield* runtime.recover((record) =>
-          store.provide(
-            { directory: record.directory },
-            Effect.gen(function* () {
-              if (record.state === "completed") {
-                const result = yield* childResult(record)
-                if (result && record.parentMode === "background") yield* notifyBackground(record, result)
-                return
-              }
-              const prepare = childPrompts.get(record.sessionID)
-              const input = prepare ? yield* prepare : undefined
-              const result = yield* prompt.recover(SessionID.make(record.sessionID), record.fence, input)
-              if (record.parentMode === "foreground") yield* settleForeground({ database, sessions, record, result })
-            }),
-          ),
+          store
+            .provide(
+              { directory: record.directory },
+              Effect.gen(function* () {
+                if (record.state === "completed") {
+                  const result = yield* childResult(record)
+                  if (result && record.parentMode === "background") yield* notifyBackground(record, result)
+                  return
+                }
+                const prepare = childPrompts.get(record.sessionID)
+                const input = prepare
+                  ? yield* prepare.pipe(RecoveryTrace.phase("reconstructed-child-input", { kind: "preparation" }))
+                  : undefined
+                const result = yield* prompt.recover(SessionID.make(record.sessionID), record.fence, input)
+                if (record.parentMode === "foreground")
+                  yield* settleForeground({ database, sessions, record, result }).pipe(
+                    RecoveryTrace.phase("foreground-settlement"),
+                  )
+              }),
+            )
+            .pipe(RecoveryTrace.phase("project-routing", { kind: "preparation" })),
         )
-        yield* phase("runtime recover", started, {})
+        yield* phase("runtime scheduling", started, {})
 
         function childResult(record: { sessionID: string }) {
           return Effect.gen(function* () {
@@ -628,6 +646,11 @@ export const layer = Layer.effect(
                       parentMode: metadata.background === true ? "background" : "foreground",
                     })
                 if (recovered) {
+                  yield* RecoveryTrace.event("child-input-reconstructed", {
+                    sessionID: childSessionID,
+                    parentSessionID,
+                    executionReconstructed: !existing,
+                  })
                   const template = taskInput.prompt
                   const variant =
                     metadata.inheritVariant === true
@@ -762,7 +785,8 @@ export const layer = Layer.effect(
           instance: runtime.identity.instance,
           note: "Eligible executions are claimed atomically and recovered asynchronously.",
         })
-      }),
+        yield* RecoveryTrace.event("startup-scheduling-complete")
+      }).pipe(runtime.traceStartup),
     })
   }),
 )

@@ -29,6 +29,7 @@ import { randomUUID } from "node:crypto"
 import { readFileSync, readlinkSync } from "node:fs"
 import { hostname } from "node:os"
 import { diagnosticErrorField, diagnosticText } from "@/util/diagnostic"
+import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 
 export type Action = "restart" | "shutdown"
 export type Phase = "running" | "draining" | "quiescent" | "stopping"
@@ -119,7 +120,8 @@ export type Interface = {
   ) => Effect.Effect<A, E | RuntimeDrainingError, R>
   /** Cache invalidation only, while idle; the effect must not invoke runtime methods or durable mutations. */
   readonly withConfigReload: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E | ConfigReloadBusyError, R>
-  readonly finishStartupRecovery: () => Effect.Effect<void>
+  readonly finishStartupRecovery: (options?: { traceReady: true }) => Effect.Effect<void>
+  readonly traceStartup: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   readonly recoveryPrepared: (sessionID: string) => Effect.Effect<void>
   /** Each successful admission requires exactly one owner release, even after cancellation. */
   readonly admit: (
@@ -455,6 +457,8 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     restartSupported: input.restartSupported ?? false,
     ...(input.agentReconciliation ? { agentReconciliation: true as const } : {}),
   }
+  const trace = RecoveryTrace.make(identity, scope)
+  const traceStartup: Interface["traceStartup"] = (effect) => trace.track({}, effect)
   const startupReady = input.startupRecovery ? Deferred.makeUnsafe<void>() : undefined
   const ref = SynchronizedRef.makeUnsafe<LocalState>({
     phase: "running",
@@ -498,6 +502,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
   const releaseRecoverySetup = Effect.fnUntraced(function* (sessionID: string) {
     if (!recoverySetupPermits.delete(sessionID)) return
     yield* recoveryPermits.release(1)
+    yield* RecoveryTrace.event("preparation-permit-released", { sessionID })
   })
   const databaseRef: { current?: Database.Interface } = { current: database }
   const managed = new Map<string, { sessionID: string; cancel: () => void }>()
@@ -742,7 +747,10 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       startupPending.delete(sessionID)
       return [deferred, { ...state, startupPending }] as const
     })
-    if (pending) yield* Deferred.succeed(pending, prepared).pipe(Effect.ignore)
+    if (pending) {
+      yield* Deferred.succeed(pending, prepared).pipe(Effect.ignore)
+      yield* RecoveryTrace.event("startup-pending-settled", { sessionID, prepared })
+    }
   })
 
   const transition = Effect.fnUntraced(function* (
@@ -862,6 +870,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     `),
     )
     if (!claimed) {
+      yield* RecoveryTrace.event("execution-claim-conflict")
       const latest = decodeRow(
         yield* database.db.get(sql`SELECT * FROM runtime_execution WHERE session_id = ${record.session_id}`),
       )
@@ -874,6 +883,12 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       return undefined
     }
     const result = toExecutionRecord(claimed)
+    yield* RecoveryTrace.update({
+      claimedFence: result.fence,
+      recoveryAttempt: result.recoveryAttempts,
+      preparationAttempt: result.recoveryPreparationAttempts,
+    })
+    yield* RecoveryTrace.event("execution-claimed")
     yield* Effect.logInfo("restart diagnostic recovery claim succeeded", {
       ...recordFields(result),
       newOwnerInstance: identity.instance,
@@ -1232,13 +1247,26 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       }),
   )
 
-  const finishStartupRecovery = Effect.fn("RuntimeLifecycle.finishStartupRecovery")(function* () {
-    if (startupReady) yield* Deferred.succeed(startupReady, undefined).pipe(Effect.ignore)
+  const finishStartupRecovery = Effect.fn("RuntimeLifecycle.finishStartupRecovery")(function* (options?: {
+    traceReady: true
+  }) {
+    if (!startupReady || Deferred.isDoneUnsafe(startupReady)) return
+    const release = Deferred.succeed(startupReady, undefined)
+    if (!options?.traceReady) {
+      yield* release
+      return
+    }
+    yield* traceStartup(
+      release.pipe(
+        Effect.tap((released) => (released ? RecoveryTrace.event("startup-ready") : Effect.void)),
+        RecoveryTrace.phase("startup-ready"),
+      ),
+    )
   })
 
   const recoveryPrepared = Effect.fn("RuntimeLifecycle.recoveryPrepared")(function* (sessionID: string) {
     const current = SynchronizedRef.getUnsafe(ref).active.get(sessionID)
-    const row = yield* read(sessionID)
+    const row = yield* read(sessionID).pipe(RecoveryTrace.phase("validate-preparation-owner-fence"))
     const owned =
       !!current &&
       row?.state === "active" &&
@@ -1248,7 +1276,9 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     const database = databaseRef.current ?? (yield* Database.Service)
     const prepared =
       !!owned &&
-      !!(yield* database.db.get(sql`
+      !!(yield* database.db
+        .get(
+          sql`
         UPDATE runtime_execution SET recovery_preparation_attempts = 0, time_updated = ${Date.now()}
         WHERE session_id = ${sessionID}
           AND owner_lineage = ${identity.lineage}
@@ -1257,10 +1287,14 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           AND state = ${"active"}
           AND desired_active = 1
         RETURNING session_id
-      `))
+       `,
+        )
+        .pipe(RecoveryTrace.phase("persist-recovery-prepared")))
+    yield* RecoveryTrace.event("preparation-ownership-checked", { owned, prepared })
     if (prepared) recoveryPreparedSessions.add(sessionID)
     if (prepared) yield* releaseRecoverySetup(sessionID)
-    yield* settleStartupPending(sessionID, prepared)
+    yield* settleStartupPending(sessionID, prepared).pipe(RecoveryTrace.phase("settle-startup-pending"))
+    if (prepared) yield* RecoveryTrace.settled("prepared")
   })
 
   const authorizeChild = Effect.fn("RuntimeLifecycle.authorizeChild")(function* (
@@ -1306,8 +1340,15 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     const row = yield* read(input.sessionID)
     const state = SynchronizedRef.getUnsafe(ref)
     if (state.phase !== "running") return yield* rejectAdmission(input, "Runtime is draining", row)
-    if ((startupReady && !Deferred.isDoneUnsafe(startupReady)) || state.startupPending.has(input.sessionID))
-      return yield* rejectAdmission(input, "Target recovery is still preparing; retry steering later", row)
+    const globalRecovery = startupReady && !Deferred.isDoneUnsafe(startupReady)
+    if (globalRecovery || state.startupPending.has(input.sessionID)) {
+      const snapshot = trace.snapshot(globalRecovery ? undefined : input.sessionID)
+      return yield* rejectAdmission(
+        input,
+        `${globalRecovery ? "Runtime startup recovery" : "Target recovery"} is still preparing; phase=${snapshot?.phase ?? "unknown"}; elapsedMs=${snapshot?.elapsedMs ?? "unknown"}. This attempt did not admit steering; retry later with the same requestID.`,
+        row,
+      )
+    }
     if (state.cancelling.has(input.sessionID))
       return yield* rejectAdmission(input, "Target cancellation is in progress; retry after explicit continuation", row)
     const database = databaseRef.current ?? (yield* Database.Service)
@@ -1547,13 +1588,17 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     beforeRevoke?: Effect.Effect<void>,
   ) {
     const database = databaseRef.current ?? (yield* Database.Service)
+    const none: { session_id: string; fence: number }[] = []
     const decision = yield* SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(
         function* (state) {
           if (expected) {
             if (expected.ownerLineage !== identity.lineage || expected.ownerInstance !== identity.instance)
-              return [{ owner: false as boolean, cancelled: [] as string[], skipped: true }, state] as const
+              return [
+                { owner: false as boolean, cancelled: [] as string[], recoveryRevocations: none, skipped: true },
+                state,
+              ] as const
             const row = yield* read(sessionID)
             if (
               !row ||
@@ -1562,10 +1607,13 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
               row.fence !== expected.fence ||
               row.desired_active !== 1
             )
-              return [{ owner: false as boolean, cancelled: [] as string[], skipped: true }, state] as const
+              return [
+                { owner: false as boolean, cancelled: [] as string[], recoveryRevocations: none, skipped: true },
+                state,
+              ] as const
           }
           if (state.cancelling.has(sessionID))
-            return [{ owner: false as boolean, cancelled: [] as string[] }, state] as const
+            return [{ owner: false as boolean, cancelled: [] as string[], recoveryRevocations: none }, state] as const
           if (beforeRevoke) yield* beforeRevoke
           const cancelling = new Map(state.cancelling)
           cancelling.set(sessionID, { deferred: Deferred.makeUnsafe<boolean>(), rootSessionID: sessionID })
@@ -1591,14 +1639,18 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             }
             // Fence revocation is not evidence that the caller has interrupted and joined the work.
             return [
-              { owner: true as boolean, cancelled: members.map((member) => member.session_id) },
+              {
+                owner: true as boolean,
+                cancelled: members.map((member) => member.session_id),
+                recoveryRevocations: none,
+              },
               { ...state, cancelling },
             ] as const
           }
           const row = yield* read(sessionID)
           if (!row || row.owner_lineage !== identity.lineage)
             return [
-              { owner: true as boolean, cancelled: [] as string[] },
+              { owner: true as boolean, cancelled: [] as string[], recoveryRevocations: none },
               { ...state, cancelling },
             ] as const
           if (
@@ -1614,11 +1666,11 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             ].includes(row.state)
           )
             return [
-              { owner: true as boolean, cancelled: [] as string[] },
+              { owner: true as boolean, cancelled: [] as string[], recoveryRevocations: none },
               { ...state, cancelling },
             ] as const
 
-          const updated = yield* database.db.all<{ session_id: string }>(sql`
+          const updated = yield* database.db.all<{ session_id: string; fence: number }>(sql`
           WITH RECURSIVE descendants(session_id) AS (
             SELECT ${sessionID}
             UNION
@@ -1642,7 +1694,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
               OR (owner_instance = ${row.owner_instance} AND fence = ${row.fence}
                   AND state = ${row.state} AND desired_active = ${row.desired_active})
             )
-          RETURNING session_id
+          RETURNING session_id, fence
         `)
           const startupPending = new Map(state.startupPending)
           const parentModeOverrides = new Map(state.parentModeOverrides)
@@ -1656,7 +1708,9 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             if (!cancelling.has(item.session_id))
               cancelling.set(item.session_id, { deferred: Deferred.makeUnsafe<boolean>(), rootSessionID: sessionID })
             const recovering = startupPending.get(item.session_id)
-            if (recovering) yield* Deferred.succeed(recovering, false).pipe(Effect.ignore)
+            if (recovering) {
+              yield* Deferred.succeed(recovering, false).pipe(Effect.ignore)
+            }
             startupPending.delete(item.session_id)
           }
           if (updated.length > 0)
@@ -1668,7 +1722,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
               instance: identity.instance,
             })
           return [
-            { owner: true as boolean, cancelled: updated.map((item) => item.session_id) },
+            { owner: true as boolean, cancelled: updated.map((item) => item.session_id), recoveryRevocations: updated },
             { ...state, cancelling, startupPending, parentModeOverrides },
           ] as const
         },
@@ -1690,6 +1744,8 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         (decision) =>
           Effect.gen(function* () {
             if ("skipped" in decision) return false
+            for (const revoked of decision.recoveryRevocations)
+              yield* trace.cancelled(revoked.session_id, revoked.fence - 1)
             for (const id of [sessionID, ...decision.cancelled]) retryWakes.delete(id)
             if (decision.owner && afterRevoke) yield* afterRevoke
             if (managed.size > 0) {
@@ -1724,7 +1780,11 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
 
   const waitCancel = Effect.fn("RuntimeLifecycle.waitCancel")(function* (sessionID: string) {
     const marker = SynchronizedRef.getUnsafe(ref).cancelling.get(sessionID)
-    if (marker) yield* Deferred.await(marker.deferred)
+    if (marker) {
+      yield* trace.eventFor(sessionID, "cancellation-deferred-wait")
+      yield* Deferred.await(marker.deferred)
+      yield* trace.eventFor(sessionID, "cancellation-deferred-resolved")
+    }
   })
 
   const finishCancel = Effect.fn("RuntimeLifecycle.finishCancel")(function* (sessionID: string) {
@@ -2827,6 +2887,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
   const recover = Effect.fn("RuntimeLifecycle.recover")(function* (
     run: (record: ExecutionRecord) => Effect.Effect<unknown, unknown>,
   ) {
+    yield* RecoveryTrace.stage("runtime-startup-holds")
     const database = databaseRef.current ?? (yield* Database.Service)
     const protectedIDs = yield* SessionHandoffRecovery.installStartupHolds(database, identity.instance, (sessionID) =>
       verifyOwner(sessionID).pipe(Effect.provideService(Database.Service, database), Effect.orDie),
@@ -2838,6 +2899,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       yield* SessionCooperativePause.ownerLost(database, intent.session_id, (connection, sessionID) =>
         verifyOwner(sessionID, connection).pipe(Effect.provideService(Database.Service, database), Effect.orDie),
       )
+    yield* RecoveryTrace.stage("candidate-scan")
     const candidates = yield* database.db.all<Row>(sql`
       WITH RECURSIVE cancelled(session_id) AS (
         SELECT session_id FROM runtime_execution WHERE state = ${"cancelled"}
@@ -2860,9 +2922,16 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         row.owner_lineage === identity.lineage &&
         row.owner_instance !== identity.instance,
     )
+    yield* RecoveryTrace.stage("candidate-ownership-verification")
     const ownership = activeOwnedElsewhere.map((row) => ({ row, liveness: ownerLiveness(row, owner) }))
     const deadOwners = ownership.filter((item) => item.liveness === "dead").map((item) => item.row)
     const unknownOwners = ownership.filter((item) => item.liveness === "unknown")
+    yield* RecoveryTrace.event("ownership-scan", {
+      candidates: candidates.length,
+      checked: ownership.length,
+      dead: deadOwners.length,
+      unknown: unknownOwners.length,
+    })
     const exhausted = deadOwners.filter((row) => row.recovery_attempts >= 3)
     const quarantines = yield* Effect.forEach(exhausted, quarantineExhaustedRecovery, {
       concurrency: 2,
@@ -2939,6 +3008,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       currentLineage: identity.lineage,
       currentInstance: identity.instance,
     })
+    yield* RecoveryTrace.stage("foreground-dependency-scan")
     const relatedChildren = yield* database.db.all<Row>(sql`
       SELECT * FROM runtime_execution
       WHERE parent_session_id IS NOT NULL AND parent_mode = ${"foreground"}
@@ -2956,6 +3026,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     }
     const cycleIDs = recoveryDependencyCycles(dependencies)
     const results = new Map(rows.map((row) => [row.session_id, Deferred.makeUnsafe<boolean>()]))
+    yield* RecoveryTrace.stage("install-startup-pending")
     const startupClaims = startupReady
       ? yield* SynchronizedRef.modify(ref, (state) => {
           const pending = new Map(state.startupPending)
@@ -2968,6 +3039,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           return [claims, { ...state, startupPending: pending }] as const
         })
       : new Map<string, Deferred.Deferred<boolean>>()
+    yield* RecoveryTrace.event("startup-pending-installed", { count: startupClaims.size })
 
     const settleStartupClaim = Effect.fnUntraced(function* (sessionID: string, prepared: boolean) {
       const deferred = startupClaims.get(sessionID)
@@ -3015,6 +3087,12 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           const wake = yield* Effect.raceFirst(
             Effect.sleep(Duration.millis(remainingMs)).pipe(Effect.as("retry_deadline" as const)),
             awaitDraining.pipe(Effect.as("runtime_drain" as const)),
+          ).pipe(
+            RecoveryTrace.phase("retry-deadline", {
+              kind: "scheduled",
+              retryAt: record.retryAt,
+              waiter: "retry-deadline-or-draining",
+            }),
           )
           yield* Effect.logInfo("restart diagnostic recovery retry wait ended", {
             sessionID: record.sessionID,
@@ -3025,7 +3103,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           })
         }
         if (record.state === "retry_wait") {
-          const resumed = yield* resumeRetry(record.sessionID)
+          const resumed = yield* resumeRetry(record.sessionID).pipe(RecoveryTrace.phase("resume-retry"))
           if (!resumed) {
             yield* Effect.logWarning("restart diagnostic recovery exited without running", {
               ...recordFields(record),
@@ -3043,18 +3121,24 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           recoveryRecord,
         })
         while (true) {
-          if (!(yield* beforeTurn(record.sessionID))) return false
+          if (!(yield* beforeTurn(record.sessionID).pipe(RecoveryTrace.phase("validate-recovery-turn")))) return false
           recoveryPreparedSessions.delete(record.sessionID)
           // Recheck after acquiring the permit, not just before waiting for it.
           const work = Effect.gen(function* () {
-            if (!(yield* beforeTurn(record.sessionID))) return
-            yield* run(recoveryRecord)
+            if (!permitHeld) yield* RecoveryTrace.event("preparation-permit-acquired")
+            if (!(yield* beforeTurn(record.sessionID).pipe(RecoveryTrace.phase("validate-claimed-turn")))) return
+            yield* RecoveryTrace.update({ preparationAttempt: preparationAttempts + 1 })
+            yield* run(recoveryRecord).pipe(RecoveryTrace.phase("durable-preparation", { kind: "preparation" }))
             yield* Effect.logInfo("runtime recovery continuation returned successfully", {
               ...recordFields(recoveryRecord),
             })
             yield* complete(record.sessionID).pipe(withRecoveryPhase("execution-completion"))
           })
-          const exit = yield* permitHeld ? Effect.exit(work) : recoveryPermits.withPermit(Effect.exit(work))
+          const exit = yield* permitHeld
+            ? Effect.exit(work)
+            : recoveryPermits
+                .withPermit(Effect.exit(work))
+                .pipe(RecoveryTrace.phase("preparation-permit", { kind: "permit", waiter: "recovery-permits" }))
           if (Exit.isSuccess(exit)) break
           if (recoveryPreparedSessions.has(record.sessionID) || Cause.hasInterrupts(exit.cause))
             return yield* Effect.failCause(exit.cause)
@@ -3065,17 +3149,27 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             preparationAttempt: preparationAttempts + 1,
             rowTransitioned: false,
           })
-          const retry = yield* retryRecoveryPreparation({ ...record, recoveryPreparationAttempts: preparationAttempts })
+          const retry = yield* retryRecoveryPreparation({
+            ...record,
+            recoveryPreparationAttempts: preparationAttempts,
+          }).pipe(RecoveryTrace.phase("record-preparation-failure"))
+          yield* RecoveryTrace.event("preparation-retry-decision", { status: retry.status })
           if (retry.status === "quarantined") return false
           if (retry.status === "conflict") return yield* Effect.failCause(exit.cause)
           if (retry.status === "parked") return false
           preparationAttempts = retry.attempts
-
+          yield* RecoveryTrace.update({ preparationAttempt: preparationAttempts })
           const wake = yield* Effect.raceFirst(
             Effect.sleep(Duration.millis(Math.max(0, retry.retryAt - (yield* Clock.currentTimeMillis)))).pipe(
               Effect.as("retry_deadline" as const),
             ),
             awaitDraining.pipe(Effect.as("runtime_drain" as const)),
+          ).pipe(
+            RecoveryTrace.phase("preparation-retry", {
+              kind: "scheduled",
+              retryAt: retry.retryAt,
+              waiter: "retry-deadline-or-draining",
+            }),
           )
           yield* Effect.logInfo("runtime recovery preparation retry wait ended", {
             sessionID: record.sessionID,
@@ -3084,7 +3178,8 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             lineage: identity.lineage,
             instance: identity.instance,
           })
-          if (!(yield* resumeRetry(record.sessionID))) return false
+          if (!(yield* resumeRetry(record.sessionID).pipe(RecoveryTrace.phase("resume-preparation-retry"))))
+            return false
         }
         if (record.parentMode === "background" && record.parentSessionID)
           yield* scheduleNotification(
@@ -3166,12 +3261,14 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       )
     })
 
+    yield* RecoveryTrace.stage("schedule-recovery-candidates")
     yield* Effect.forEach(
       rows,
       (row) =>
         Effect.gen(function* () {
           const completion = results.get(row.session_id)!
           const process = Effect.gen(function* () {
+            yield* RecoveryTrace.event("candidate-startup-pending", { pending: startupClaims.has(row.session_id) })
             if (cycleIDs.has(row.session_id)) {
               yield* quarantineDependency(row, "foreground Task dependency cycle")
               return false
@@ -3194,6 +3291,14 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             }
             const childResults = yield* Effect.forEach(linked, (child) =>
               Deferred.await(results.get(child.session_id)!),
+            ).pipe(
+              RecoveryTrace.phase("foreground-dependencies", {
+                kind: "dependency",
+                waiter: "foreground-child-completion",
+                reason: "foreground child must complete before parent recovery",
+                childIDs: linked.slice(0, 8).map((child) => child.session_id),
+                childCount: linked.length,
+              }),
             )
             if (childResults.some((success) => !success)) {
               const failedChildren = linked.filter((_, index) => childResults[index] === false)
@@ -3211,23 +3316,36 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             if (row.state === "active" || row.state === "waiting_child") {
               return yield* Effect.uninterruptibleMask((restore) =>
                 Effect.gen(function* () {
-                  yield* recoveryPermits.take(1)
+                  yield* recoveryPermits
+                    .take(1)
+                    .pipe(RecoveryTrace.phase("preparation-permit", { kind: "permit", waiter: "recovery-permits" }))
                   recoverySetupPermits.add(row.session_id)
+                  yield* RecoveryTrace.event("preparation-permit-acquired")
                   return yield* restore(
                     Effect.gen(function* () {
-                      const claim = () => claimForRecovery(row)
+                      const claim = () => claimForRecovery(row).pipe(RecoveryTrace.phase("ownership-claim"))
                       const record = startupReady
-                        ? yield* recoveryStartPacing.withPermit(
-                            Effect.gen(function* () {
-                              const now = yield* Clock.currentTimeMillis
-                              const wait =
-                                lastRecoveryStart === undefined ? 0 : Math.max(0, lastRecoveryStart + 2_000 - now)
-                              if (wait > 0) yield* Effect.sleep(Duration.millis(wait))
-                              const record = yield* claim()
-                              if (record) lastRecoveryStart = yield* Clock.currentTimeMillis
-                              return record
-                            }),
-                          )
+                        ? yield* recoveryStartPacing
+                            .withPermit(
+                              Effect.gen(function* () {
+                                const now = yield* Clock.currentTimeMillis
+                                const wait =
+                                  lastRecoveryStart === undefined ? 0 : Math.max(0, lastRecoveryStart + 2_000 - now)
+                                if (wait > 0)
+                                  yield* Effect.sleep(Duration.millis(wait)).pipe(
+                                    RecoveryTrace.phase("startup-pacing", { kind: "scheduled", retryAt: now + wait }),
+                                  )
+                                const record = yield* claim()
+                                if (record) lastRecoveryStart = yield* Clock.currentTimeMillis
+                                return record
+                              }),
+                            )
+                            .pipe(
+                              RecoveryTrace.phase("startup-pacing-permit", {
+                                kind: "permit",
+                                waiter: "recovery-start-pacing",
+                              }),
+                            )
                         : yield* claim()
                       if (!record) return false
                       return yield* runClaimed(record, true)
@@ -3236,7 +3354,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
                 }).pipe(Effect.ensuring(releaseRecoverySetup(row.session_id))),
               )
             }
-            const record = yield* claimForRecovery(row)
+            const record = yield* claimForRecovery(row).pipe(RecoveryTrace.phase("ownership-claim"))
             if (!record) return false
             return yield* runClaimed(record, false)
           })
@@ -3257,6 +3375,17 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
                 yield* settleStartupClaim(row.session_id, false)
               }),
             ),
+            (effect) =>
+              trace.track(
+                {
+                  sessionID: row.session_id,
+                  parentSessionID: row.parent_session_id ?? undefined,
+                  previousFence: row.fence,
+                  recoveryAttempt: row.recovery_attempts,
+                  preparationAttempt: row.recovery_preparation_attempts,
+                },
+                effect,
+              ),
             Effect.forkIn(scope, { startImmediately: true }),
           )
         }),
@@ -3469,6 +3598,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
 
   return {
     identity,
+    traceStartup,
     withDurableAdmission,
     withConfigReload,
     bindDatabase(database: Database.Interface) {
@@ -3524,6 +3654,7 @@ export function unavailable(): Interface {
   const status = { state: "running" as const, active: 0, parked: 0, ...identity }
   return {
     identity,
+    traceStartup: (effect) => effect,
     cooperativePause: () =>
       Effect.fail(new RuntimeDrainingError({ message: "Cooperative pause requires a tracked runtime" })),
     cooperativeBoundary: () => Effect.succeed("none"),

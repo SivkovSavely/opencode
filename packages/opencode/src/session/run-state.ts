@@ -8,6 +8,7 @@ import { Session } from "./session"
 import { SessionID } from "./schema"
 import { SessionStatus } from "./status"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
+import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 
 export interface Interface {
   readonly admit: <E>(
@@ -144,6 +145,7 @@ const layer = Layer.effect(
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
       work: Effect.Effect<SessionV1.WithParts>,
     ) {
+      yield* RecoveryTrace.event("runner.entry")
       return yield* onCancellation((yield* runner(sessionID)).ensureRunning(work), onInterrupt)
     })
 

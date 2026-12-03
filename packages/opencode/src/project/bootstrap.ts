@@ -10,6 +10,7 @@ import { ShareNext } from "@/share/share-next"
 import { Effect, Layer } from "effect"
 import { Config } from "@/config/config"
 import { Service } from "./bootstrap-service"
+import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -33,14 +34,25 @@ const layer = Layer.effect(
       const ctx = yield* InstanceState.context
       yield* Effect.logInfo("bootstrapping", { directory: ctx.directory })
       // everything depends on config so eager load it for nice traces
-      yield* config.get()
+      yield* config.get().pipe(RecoveryTrace.phase("instance.bootstrap.config"))
       // Plugin can mutate config so it has to be initialized before anything else.
-      yield* plugin.init()
+      yield* plugin.init().pipe(RecoveryTrace.phase("instance.bootstrap.plugin"))
       // Each service self-manages its own slow work via Effect.forkScoped against
       // its per-instance state scope. We just await materialization here.
       yield* Effect.forEach(
-        [lsp, shareNext, format, vcs, snapshot, project],
-        (s) => s.init().pipe(Effect.catchCause((cause) => Effect.logWarning("init failed", { cause }))),
+        [
+          { name: "lsp", service: lsp },
+          { name: "share", service: shareNext },
+          { name: "format", service: format },
+          { name: "vcs", service: vcs },
+          { name: "snapshot", service: snapshot },
+          { name: "project", service: project },
+        ],
+        (item) =>
+          item.service.init().pipe(
+            RecoveryTrace.phase(`instance.bootstrap.${item.name}`),
+            Effect.catchCause((cause) => Effect.logWarning("init failed", { cause })),
+          ),
         { concurrency: "unbounded", discard: true },
       ).pipe(Effect.withSpan("InstanceBootstrap.init"))
     }).pipe(Effect.withSpan("InstanceBootstrap"))

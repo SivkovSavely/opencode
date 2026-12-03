@@ -1,4 +1,5 @@
 import { Cause, Deferred, Effect, Exit, Fiber, Latch, Schema, Scope, SynchronizedRef } from "effect"
+import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 
 export interface Runner<A, E = never> {
   readonly state: State<A, E>
@@ -233,18 +234,31 @@ export const make = <A, E = never>(
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
+        yield* RecoveryTrace.event("runner.admission", { state: st._tag })
         switch (st._tag) {
           case "Running":
           case "RunningQueued":
+            return [
+              awaitDone(st.run.done).pipe(
+                RecoveryTrace.phase("runner.existing", { kind: "dependency", waiter: "runner" }),
+              ),
+              st,
+            ] as const
           case "ShellThenRun":
-            return [awaitDone(st.run.done), st] as const
+            return [
+              awaitDone(st.run.done).pipe(RecoveryTrace.phase("runner.shell", { kind: "dependency", waiter: "shell" })),
+              st,
+            ] as const
           case "Shell": {
             const run = {
               id: next(),
               done: yield* Deferred.make<A, E | Cancelled | Interrupted>(),
               work,
             } satisfies PendingHandle<A, E>
-            return [awaitDone(run.done), { _tag: "ShellThenRun", shell: st.shell, run, queue: [] }] as const
+            return [
+              awaitDone(run.done).pipe(RecoveryTrace.phase("runner.shell", { kind: "dependency", waiter: "shell" })),
+              { _tag: "ShellThenRun", shell: st.shell, run, queue: [] },
+            ] as const
           }
           case "Idle": {
             const done = yield* Deferred.make<A, E | Cancelled | Interrupted>()
@@ -253,7 +267,7 @@ export const make = <A, E = never>(
           }
         }
       }),
-    ).pipe(Effect.flatten)
+    ).pipe(RecoveryTrace.phase("runner.admission", { kind: "permit", waiter: "runner" }), Effect.flatten)
 
   const enqueue = <E2 = never>(work: Effect.Effect<A, E>, prepare?: (active: boolean) => Effect.Effect<void, E2>) =>
     SynchronizedRef.modifyEffect(
