@@ -2418,6 +2418,13 @@ export type Path = {
   config: string
   worktree: string
   directory: string
+  /**
+   * Primary Git checkout and linked worktrees in the current checkout's repository
+   */
+  gitCheckouts?: {
+    primary: string
+    linked: Array<string>
+  }
 }
 
 export type VcsInfo = {

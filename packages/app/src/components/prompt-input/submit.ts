@@ -50,7 +50,7 @@ type ActiveSubmission = {
 }
 
 type PendingNewSession = {
-  workspaceKey: string
+  workspaceKey: ScopedKey
   directory: string
   ready?: boolean
   session?: Session
@@ -320,6 +320,7 @@ type PromptSubmitInput = {
   setMode: (mode: "normal" | "shell") => void
   setPopover: (popover: "at" | "slash" | null) => void
   newSessionWorktree?: Accessor<string | undefined | Promise<string | undefined>>
+  newSessionWorkspace?: Accessor<{ name: string; revision?: string } | undefined>
   onNewSessionWorktreeReset?: () => void
   onManageQueue?: () => void
   onAbort?: () => void
@@ -651,6 +652,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const agent = currentAgent.name
     const enqueue = delivery === "queue" || queueCommand?.type === "enqueue"
     const requestedWorktree = isNewSession ? input.newSessionWorktree?.() || "main" : "main"
+    const requestedWorkspace = isNewSession ? input.newSessionWorkspace?.() : undefined
     const pendingEdit = mode === "normal" ? pendingModelSelectionEdit(sourceSDK, params.id) : undefined
     const reconciling = !enqueue && pendingEdit && local.session.reconcilingEdit()
     if (reconciling) {
@@ -730,6 +732,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       return
     }
 
+    const workspace = worktreeSelection === "create" ? requestedWorkspace : undefined
+    const worktreeName = workspace?.name
     const workspaceKey = ScopedKey.from(
       sourceSDK.scope,
       sourceSDK.url,
@@ -737,11 +741,13 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       draftDirectory,
       canonicalDirectory ?? "",
       worktreeSelection,
+      worktreeName ?? "",
+      workspace?.revision ?? "",
     )
     const prepared = pendingNewSessions.get(initialKey)
     const reuse = isNewSession && prepared?.workspaceKey === workspaceKey ? prepared : undefined
-    const queueKey = (directory: string, sessionID: string) =>
-      JSON.stringify([workspaceKey, directory, sessionID, initialKey])
+    const queueKey = (directory: string, sessionID: string, workspace = workspaceKey) =>
+      JSON.stringify([workspace, directory, sessionID, initialKey])
     const retryID = isNewSession ? reuse?.session?.id : params.id
     const retry =
       enqueue && retryID ? queueRetries.get(queueKey(reuse?.directory ?? draftDirectory, retryID)) : undefined
@@ -791,7 +797,12 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       }
       await removeCreatedWorktree(directory)
     }
-    if (!reuse) pendingNewSessions.delete(initialKey)
+    if (prepared && !reuse) {
+      // Discard the retry, not its worktree: a failed admission response does not prove nothing was sent.
+      pendingNewSessions.delete(initialKey)
+      if (prepared.session)
+        queueRetries.delete(queueKey(prepared.directory, prepared.session.id, prepared.workspaceKey))
+    }
 
     let sessionDirectory = reuse?.directory ?? (isNewSession ? (canonicalDirectory ?? draftDirectory) : draftDirectory)
     let worktreeReady = reuse?.ready === true
@@ -805,7 +816,14 @@ export function createPromptSubmit(input: PromptSubmitInput) {
             // Older servers ignore the strict option. Do not send a create request to them.
             if (signal?.aborted || data?.checkoutRoot !== true) return undefined
             const result = await sourceSDK.client.worktree.create(
-              { directory: creationSource, worktreeCreateInput: { waitUntilReady: true, checkoutRoot: true } },
+              {
+                directory: creationSource,
+                worktreeCreateInput: {
+                  waitUntilReady: true,
+                  checkoutRoot: true,
+                  ...(worktreeName && { name: worktreeName }),
+                },
+              },
               { signal },
             )
             return result.data

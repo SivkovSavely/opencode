@@ -97,15 +97,6 @@ export type Error =
   | ResetFailedError
   | ListFailedError
 
-function slugify(input: string) {
-  return input
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+/, "")
-    .replace(/-+$/, "")
-}
-
 function failedRemoves(...chunks: string[]) {
   return chunks.filter(Boolean).flatMap((chunk) =>
     chunk
@@ -134,6 +125,7 @@ export interface Interface {
   ) => Effect.Effect<void, Error>
   readonly create: (input?: CreateInput) => Effect.Effect<Info, Error>
   readonly canonical: (directory: string) => Effect.Effect<string>
+  readonly gitCheckouts: () => Effect.Effect<{ primary: string; linked: string[] } | undefined>
   readonly list: () => Effect.Effect<(Omit<Info, "branch"> & { branch?: string })[], Error>
   readonly remove: (input: RemoveInput) => Effect.Effect<boolean, Error>
   readonly reset: (input: ResetInput) => Effect.Effect<boolean, Error>
@@ -222,7 +214,7 @@ const layer: Layer.Layer<
       const root = pathSvc.join(Global.Path.data, "worktree", ctx.project.id)
       yield* fs.makeDirectory(root, { recursive: true }).pipe(Effect.orDie)
 
-      return yield* candidate({ root, name: input?.name ? slugify(input.name) : "", detached: input?.detached })
+      return yield* candidate({ root, name: Slug.normalize(input?.name ?? ""), detached: input?.detached })
     })
 
     const setup = Effect.fnUntraced(function* (info: Info, onCreated: () => void, checkoutRoot?: boolean) {
@@ -413,6 +405,22 @@ const layer: Layer.Layer<
         if (key === directory) return item
       }
       return undefined
+    })
+
+    const gitCheckouts = Effect.fn("Worktree.gitCheckouts")(function* () {
+      const ctx = yield* InstanceState.context
+      if (ctx.project.vcs !== "git") return
+      const result = yield* git(["worktree", "list", "--porcelain", "-z"], { cwd: ctx.worktree })
+      if (result.code !== 0) return
+
+      // Git lists the primary first, even when V1 first registered a linked checkout.
+      const [primary, ...linked] = result.text.split("\0\0").map((record) => {
+        const [directory, ...attributes] = record.split("\0")
+        if (!directory?.startsWith("worktree ")) return
+        if (attributes.some((attribute) => attribute === "prunable" || attribute.startsWith("prunable "))) return
+        return directory.slice("worktree ".length)
+      })
+      if (primary) return { primary, linked: linked.filter((directory): directory is string => !!directory) }
     })
 
     const list = Effect.fn("Worktree.list")(function* () {
@@ -704,7 +712,7 @@ const layer: Layer.Layer<
       return true
     })
 
-    return Service.of({ makeWorktreeInfo, createFromInfo, create, canonical, list, remove, reset })
+    return Service.of({ makeWorktreeInfo, createFromInfo, create, canonical, gitCheckouts, list, remove, reset })
   }),
 )
 

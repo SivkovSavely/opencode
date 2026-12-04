@@ -128,6 +128,27 @@ function tab(page: Page, id: string) {
     .filter({ has: page.locator(`a[data-titlebar-tab-link][href$="/session/${id}"]`) })
 }
 
+function mockGitCheckouts(
+  page: Page,
+  resolve: (origin: string, dir: string) => { primary: string; linked: string[] } | undefined,
+) {
+  return page.route(/\/path(?:\?.*)?$/, (route) => {
+    const url = new URL(route.request().url())
+    const dir = url.searchParams.get("directory") ?? directory
+    return route.fulfill({
+      json: {
+        home: "C:/",
+        state: "",
+        config: "",
+        directory: dir,
+        worktree: dir,
+        gitCheckouts: resolve(url.origin, dir),
+      },
+      headers: { "access-control-allow-origin": "*" },
+    })
+  })
+}
+
 async function width(locator: Locator) {
   return locator.evaluate((element) => element.getBoundingClientRect().width)
 }
@@ -368,8 +389,9 @@ test("updates delayed project names while distinguishing worktrees, other reposi
   page,
 }) => {
   const sandbox = "C:/worktrees/feature-branch"
+  const secondSandbox = "C:/worktrees/another-workspace"
   const other = { ...project, id: "project-independent", worktree: "C:/independent", name: "Independent Repository" }
-  const main = { ...project, sandboxes: [sandbox] }
+  const main = { ...project, sandboxes: [sandbox, secondSandbox] }
   const projects = [main, other]
   const release = Promise.withResolvers<void>()
   const stream = Promise.withResolvers<void>()
@@ -377,12 +399,20 @@ test("updates delayed project names while distinguishing worktrees, other reposi
   await open(
     page,
     { tabPosition: "top", tabContent: "two-line" },
-    ["Root", "Worktree", "Other", "Saved offline"],
-    1600,
+    ["Root", "Worktree", "Other", "Saved offline", "Nested Local", "Nested Worktree", "Second Worktree"],
+    3300,
     async (sessions) => {
       sessions[1].directory = sandbox
       sessions[2].directory = other.worktree
       sessions[2].projectID = other.id
+      sessions[4].directory = `${directory}/packages/app`
+      sessions[5].directory = `${sandbox}/packages/app`
+      sessions[6].directory = secondSandbox
+      await mockGitCheckouts(page, (_, dir) =>
+        dir === other.worktree
+          ? { primary: dir, linked: [] }
+          : { primary: directory, linked: [sandbox, secondSandbox] },
+      )
       await page.route(/\/(?:api\/)?project(?:\/current)?(?:\?.*)?$/, (route) => {
         const url = new URL(route.request().url())
         const current = url.searchParams.get("directory") === other.worktree ? other : projects[0]
@@ -392,7 +422,10 @@ test("updates delayed project names while distinguishing worktrees, other reposi
         })
       })
       await page.route(/\/session(?:\?.*)?$/, (route) =>
-        route.fulfill({ json: sessions.slice(0, 3), headers: { "access-control-allow-origin": "*" } }),
+        route.fulfill({
+          json: sessions.filter((session) => session.id !== "ses_layout_3"),
+          headers: { "access-control-allow-origin": "*" },
+        }),
       )
       await page.route(/\/(?:api\/)?session\/ses_layout_3(?:\?.*)?$/, (route) =>
         route.fulfill({
@@ -431,7 +464,7 @@ test("updates delayed project names while distinguishing worktrees, other reposi
     "a-long-repository-name-for-tab-layout",
   )
   await expect(tab(page, "ses_layout_1").locator('[data-slot="tab-project"]')).toHaveText(
-    "a-long-repository-name-for-tab-layout",
+    "a-long-repository-name-for-tab-layout \u00b7 feature-branch",
   )
   await expect(tab(page, "ses_layout_3").locator('[data-slot="tab-project"]')).toHaveText("offline-repository")
   const before = await width(tab(page, "ses_layout_1"))
@@ -439,10 +472,20 @@ test("updates delayed project names while distinguishing worktrees, other reposi
   const updated = { ...main, name: "A Configured Repository Name That Arrives After The Tabs" }
   projects[0] = updated
   release.resolve()
-  for (const id of ["ses_layout_0", "ses_layout_1"]) {
-    await expect(tab(page, id).locator('[data-slot="tab-project"]')).toHaveText(updated.name)
+  for (const [id, suffix] of [
+    ["ses_layout_0", ""],
+    ["ses_layout_1", " \u00b7 feature-branch"],
+  ]) {
+    await expect(tab(page, id).locator('[data-slot="tab-project"]')).toHaveText(`${updated.name}${suffix}`)
     await expect.poll(() => naturalWidthError(tab(page, id))).toBeLessThan(2)
   }
+  await expect(tab(page, "ses_layout_4").locator('[data-slot="tab-project"]')).toHaveText(updated.name)
+  await expect(tab(page, "ses_layout_5").locator('[data-slot="tab-project"]')).toHaveText(
+    `${updated.name} \u00b7 feature-branch`,
+  )
+  await expect(tab(page, "ses_layout_6").locator('[data-slot="tab-project"]')).toHaveText(
+    `${updated.name} \u00b7 another-workspace`,
+  )
   await expect.poll(() => width(tab(page, "ses_layout_1"))).toBeGreaterThan(before + 30)
   await expect(tab(page, "ses_layout_2").locator('[data-slot="tab-project"]')).toHaveText("Independent Repository")
   await expect(tab(page, "ses_layout_3").locator('[data-slot="tab-project"]')).toHaveText("offline-repository")
@@ -458,9 +501,15 @@ test("keeps repository metadata with its owning server and preserves resized wid
     ["Local", "Remote"],
     1600,
     async () => {
+      await mockGitCheckouts(page, (origin) =>
+        origin === server ? { primary: directory, linked: [] } : { primary: "C:/remote-repo", linked: [directory] },
+      )
       await page.route(/\/(?:api\/)?project(?:\/current)?(?:\?.*)?$/, (route) => {
         const url = new URL(route.request().url())
-        const current = { ...project, name: url.origin === server ? "Local Repository" : "Remote Repository" }
+        const current =
+          url.origin === server
+            ? { ...project, name: "Local Repository" }
+            : { ...project, worktree: "C:/remote-repo", name: "Remote Repository", sandboxes: [directory] }
         return route.fulfill({
           json: url.pathname.endsWith("/current") ? current : [current],
           headers: { "access-control-allow-origin": "*" },
@@ -482,7 +531,8 @@ test("keeps repository metadata with its owning server and preserves resized wid
   await page.reload()
   const sidebar = page.locator('[data-slot="titlebar-tabs-sidebar"]')
   await expect(tab(page, "ses_layout_0").locator('[data-slot="tab-project"]')).toHaveText("Local Repository")
-  await expect(tab(page, "ses_layout_1").locator('[data-slot="tab-project"]')).toHaveText("Remote Repository")
+  const remoteSubtitle = "Remote Repository \u00b7 a-long-repository-name-for-tab-layout"
+  await expect(tab(page, "ses_layout_1").locator('[data-slot="tab-project"]')).toHaveText(remoteSubtitle)
   await expect.poll(() => width(sidebar)).toBeCloseTo(276, 0)
   await page.getByRole("separator", { name: "Resize tab sidebar", exact: true }).press("Shift+ArrowRight")
   await expect.poll(() => width(sidebar)).toBeGreaterThan(276)
@@ -496,11 +546,182 @@ test("keeps repository metadata with its owning server and preserves resized wid
     await expect(page.locator('[data-slot="titlebar-tabs"]')).toHaveCount(1)
     await expect.poll(() => width(sidebar)).toBeCloseTo(preferred, 0)
     await expect(tab(page, "ses_layout_0").locator('[data-slot="tab-project"]')).toHaveText("Local Repository")
-    await expect(tab(page, "ses_layout_1").locator('[data-slot="tab-project"]')).toHaveText("Remote Repository")
+    await expect(tab(page, "ses_layout_1").locator('[data-slot="tab-project"]')).toHaveText(remoteSubtitle)
   }
   await expect
     .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("settings.v3")!).appearance.tabSidebarWidth))
     .toBeCloseTo(preferred, 0)
+})
+
+test("uses owning-server Git metadata instead of selector results for draft and session subtitles", async ({
+  page,
+}) => {
+  const external = "C:/worktrees/external"
+  const clone = "C:/independent-clone"
+  const secondary = "http://localhost:4096"
+  const repository = { ...project, name: "Custom Project", sandboxes: [clone] }
+  const requests: string[] = []
+  const headers = { "access-control-allow-origin": "*" }
+  await open(
+    page,
+    { tabContent: "two-line" },
+    ["Root", "External session", "Remote session", "Independent clone"],
+    1600,
+    async (sessions) => {
+      sessions[1].directory = external
+      sessions[2].directory = external
+      sessions[3].directory = clone
+      await mockGitCheckouts(page, (origin, dir) => {
+        if (origin !== server) return // Older V1, with the same project ID and directory string.
+        if (dir === clone) return { primary: clone, linked: [] }
+        return { primary: directory, linked: [external] }
+      })
+      await page.route(/\/(?:api\/)?project(?:\/current)?(?:\?.*)?$/, (route) => {
+        const url = new URL(route.request().url())
+        const current = url.origin === server ? repository : { ...repository, name: "Remote Project" }
+        return route.fulfill({ json: url.pathname.endsWith("/current") ? current : [current], headers })
+      })
+      await page.route(/\/experimental\/worktree(?:\?.*)?$/, (route) => {
+        if (route.request().method() !== "GET") return route.fallback()
+        const url = new URL(route.request().url())
+        requests.push(url.origin)
+        return route.fulfill({ json: url.origin === server ? [external, clone] : [], headers })
+      })
+      await page.route(/\/provider(?:\?.*)?$/, (route) =>
+        route.fulfill({
+          json: {
+            all: [{ id: "mock", name: "Mock", models: { model: { id: "model", name: "Mock Model" } } }],
+            connected: ["mock"],
+            default: { mock: "model" },
+          },
+          headers,
+        }),
+      )
+      await page.route(/\/session(?:\/ses_layout_admitted\/prompt_async)?(?:\?.*)?$/, (route) => {
+        if (route.request().method() !== "POST") return route.fallback()
+        const url = new URL(route.request().url())
+        if (url.pathname.endsWith("/prompt_async")) return route.fulfill({ status: 204, headers })
+        const admitted = {
+          ...sessions[0],
+          id: "ses_layout_admitted",
+          title: "Admitted session",
+          directory: url.searchParams.get("directory") ?? directory,
+        }
+        sessions.push(admitted)
+        return route.fulfill({ json: admitted, headers })
+      })
+    },
+  )
+  await page.evaluate(
+    ({ secondary }) => {
+      const servers = JSON.parse(localStorage.getItem("opencode.global.dat:server")!)
+      servers.list.push(secondary)
+      localStorage.setItem("opencode.global.dat:server", JSON.stringify(servers))
+      const tabs = JSON.parse(localStorage.getItem("opencode.window.browser.dat:tabs")!)
+      tabs[2].server = secondary
+      localStorage.setItem("opencode.window.browser.dat:tabs", JSON.stringify(tabs))
+    },
+    { secondary },
+  )
+  await page.reload()
+
+  const subtitle = '[data-slot="tab-project"]'
+  const session = tab(page, "ses_layout_1")
+  const remote = tab(page, "ses_layout_2")
+  await expect(session.locator(subtitle)).toHaveText("Custom Project \u00b7 external")
+  await expect(remote.locator(subtitle)).toHaveText("Remote Project")
+  expect(requests).toEqual([])
+
+  const strip = page.locator('[data-slot="titlebar-tabs"]')
+  await page.getByRole("banner").getByRole("button", { name: "New session", exact: true }).click()
+  const draft = strip.locator('[data-titlebar-tab-slot][data-tab-key^="draft:"]')
+  await page.getByRole("button", { name: "Local", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Workspace…", exact: true }).press("ArrowRight")
+  await page.getByRole("menuitem", { name: "external", exact: true }).click()
+  await expect(page.getByRole("button", { name: "external", exact: true })).toBeVisible()
+  await expect(draft.locator(subtitle)).toHaveText("Custom Project \u00b7 external")
+  await expect(session.locator(subtitle)).toHaveText("Custom Project \u00b7 external")
+  await expect(tab(page, "ses_layout_3").locator(subtitle)).toHaveText("Custom Project")
+  await expect(remote.locator(subtitle)).toHaveText("Remote Project")
+
+  const prompt = page.getByRole("textbox", { name: "Prompt", exact: true })
+  await prompt.fill("Use the external workspace")
+  await prompt.press("Enter")
+  await expect(page).toHaveURL(/\/session\/ses_layout_admitted$/)
+  await expect(draft).toHaveCount(0)
+  await expect(tab(page, "ses_layout_admitted").locator(subtitle)).toHaveText("Custom Project \u00b7 external")
+
+  await page.keyboard.press("Control+,")
+  await choose(page, "Tab content", "One line")
+  await expect(strip.locator(subtitle)).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await expect(page.locator(".settings-v2-dialog")).toBeHidden()
+  await session.locator("[data-titlebar-tab-link]").hover()
+  const preview = page.locator('[data-component="session-tab-popover"]')
+  await expect(preview.locator('[data-slot="title"]')).toHaveText("External session")
+  await expect(preview.locator('[data-slot="project"]')).toHaveText("Custom Project")
+  expect(requests).toEqual([server])
+})
+
+test("restores independent draft subtitles and uses the complete label when switching to top tabs", async ({
+  page,
+}) => {
+  const workspace = "C:/worktrees/existing-workspace"
+  const repository = { ...project, name: "Custom Project", sandboxes: [workspace] }
+  await open(page, { tabPosition: "left", tabContent: "two-line" }, ["Session"], 1600, async () => {
+    await mockGitCheckouts(page, () => ({ primary: directory, linked: [workspace] }))
+    await page.route(/\/(?:api\/)?project(?:\/current)?(?:\?.*)?$/, (route) =>
+      route.fulfill({
+        json: new URL(route.request().url()).pathname.endsWith("/current") ? repository : [repository],
+        headers: { "access-control-allow-origin": "*" },
+      }),
+    )
+  })
+  await page.evaluate(
+    ({ server, directory, workspace }) => {
+      const key = "opencode.window.browser.dat:tabs"
+      const tabs = JSON.parse(localStorage.getItem(key)!)
+      tabs.push(
+        { type: "draft", draftID: "subtitle-local", server, directory: workspace, worktree: "main" },
+        { type: "draft", draftID: "subtitle-existing", server, directory, worktree: workspace },
+        {
+          type: "draft",
+          draftID: "subtitle-named",
+          server,
+          directory,
+          worktree: "create",
+          workspaceName: { name: "long-custom-workspace-name-for-width", generated: "soft-fox" },
+        },
+      )
+      localStorage.setItem(key, JSON.stringify(tabs))
+    },
+    { server, directory, workspace },
+  )
+  await page.reload()
+  const strip = page.locator('[data-slot="titlebar-tabs"]')
+  const draft = (kind: string) => strip.locator(`[data-tab-key="draft:subtitle-${kind}"]`)
+  const expected = {
+    local: "Custom Project",
+    existing: "Custom Project \u00b7 existing-workspace",
+    named: "Custom Project \u00b7 long-custom-workspace-name-for-width",
+  }
+  await expect(strip).toHaveAttribute("data-orientation", "vertical")
+  for (const [kind, subtitle] of Object.entries(expected)) {
+    await expect(draft(kind).locator('[data-slot="tab-project"]')).toHaveText(subtitle)
+  }
+  await page.keyboard.press("Control+,")
+  await choose(page, "Tab position", "Top")
+  await expect(strip).toHaveAttribute("data-orientation", "horizontal")
+  for (const [kind, subtitle] of Object.entries(expected)) {
+    await expect(draft(kind).locator('[data-slot="tab-project"]')).toHaveText(subtitle)
+    await expect.poll(() => naturalWidthError(draft(kind))).toBeLessThan(2)
+  }
+  await choose(page, "Tab content", "One line")
+  await expect(strip).toHaveAttribute("data-content", "one-line")
+  for (const kind of Object.keys(expected)) {
+    await expect(draft(kind).locator('[data-slot="tab-project"]')).toHaveCount(0)
+    await expect(draft(kind).locator('[data-slot="tab-project-measure"]')).toHaveCount(0)
+  }
 })
 
 for (const direction of ["ltr", "rtl"]) {

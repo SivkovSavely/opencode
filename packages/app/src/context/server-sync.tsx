@@ -314,6 +314,20 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
   })
 
   const queryClient = useQueryClient()
+  const [checkouts, setCheckouts] = createStore<Record<string, NonNullable<Path["gitCheckouts"]>>>({})
+  // Keep the latest /path snapshot per Git repository, even after its directory store is evicted.
+  const rememberCheckouts = (key: readonly unknown[]) => {
+    if (key[0] !== serverSDK.scope || key[2] !== "path") return
+    const data = queryClient.getQueryData<Path>(key)?.gitCheckouts
+    if (data) setCheckouts(directoryKey(data.primary), data)
+  }
+  const queryCache = queryClient.getQueryCache()
+  for (const query of queryCache.getAll()) rememberCheckouts(query.queryKey)
+  onCleanup(
+    queryCache.subscribe((event) => {
+      if (event.type === "updated" && event.action.type === "success") rememberCheckouts(event.query.queryKey)
+    }),
+  )
   const homeSessions = createHomeSessionIndexCache(queryClient, ServerConnection.key(serverSDK.server))
   const protocolDependentQuery = (query: { queryKey: readonly unknown[] }) =>
     isProtocolDependentQuery(serverSDK.scope, query.queryKey)
@@ -801,6 +815,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       return globalStore.error
     },
     child: children.child,
+    gitCheckouts: createMemo(() => Object.values(checkouts)),
     peek: children.peek,
     disableMcp: children.disableMcp,
     queryOptions: queryOptionsApi,

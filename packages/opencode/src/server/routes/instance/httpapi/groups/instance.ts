@@ -21,6 +21,11 @@ const PathInfo = Schema.Struct({
   config: Schema.String,
   worktree: Schema.String,
   directory: Schema.String,
+  gitCheckouts: Schema.optional(
+    Schema.Struct({ primary: Schema.String, linked: Schema.Array(Schema.String) }).annotate({
+      description: "Primary Git checkout and linked worktrees in the current checkout's repository",
+    }),
+  ),
 }).annotate({ identifier: "Path" })
 
 export const VcsDiffQuery = Schema.Struct({

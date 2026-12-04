@@ -8,16 +8,19 @@ import { useLanguage } from "@/context/language"
 
 export function PromptWorkspaceSelector(props: {
   value: string
+  name?: string
   projectRoot: string
   workspaces: string[]
   branch?: string
   commit?: string
   onChange: (value: string) => void
+  onCreate: () => void
   onOpen: () => void
   onDone: () => void
 }) {
   const language = useLanguage()
   let pending: string | undefined
+  let naming = false
   const selected = () => (props.value === props.projectRoot ? "main" : props.value)
   const icon = () => {
     if (selected() === "main") return "monitor"
@@ -29,17 +32,22 @@ export function PromptWorkspaceSelector(props: {
   }
   const onOpenChange = (open: boolean) => {
     if (open) {
+      naming = false
       props.onOpen()
       return
     }
     const value = pending
     pending = undefined
+    if (value === "create") {
+      naming = true
+      return
+    }
     if (value) props.onChange(value)
     props.onDone()
   }
   const label = () => {
     if (selected() === "main") return language.t("session.new.workspace.triggerLocal")
-    if (props.value === "create") return language.t("workspace.new")
+    if (props.value === "create") return props.name ?? language.t("workspace.new")
     return getFilename(props.value)
   }
 
@@ -49,11 +57,19 @@ export function PromptWorkspaceSelector(props: {
       <MenuV2 placement="bottom" gutter={4} onOpenChange={onOpenChange}>
         <MenuV2.Trigger class="flex h-7 min-w-0 max-w-[203px] items-center gap-1.5 rounded-sm px-1.5 hover:bg-v2-overlay-simple-overlay-hover focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:outline-none data-[expanded]:bg-v2-overlay-simple-overlay-pressed data-[expanded]:text-v2-text-text-muted">
           <IconV2 name={icon()} class="shrink-0 text-v2-icon-icon-muted" />
-          <span class="min-w-0 truncate">{label()}</span>
+          <bdi class="min-w-0 truncate">{label()}</bdi>
           <Icon name="chevron-down" size="small" class="shrink-0 text-v2-icon-icon-muted" />
         </MenuV2.Trigger>
         <MenuV2.Portal>
-          <MenuV2.Content class="w-[180px]">
+          <MenuV2.Content
+            class="w-[180px]"
+            onCloseAutoFocus={() => {
+              if (!naming) return
+              naming = false
+              // Let the menu restore trigger focus before opening the dialog.
+              queueMicrotask(props.onCreate)
+            }}
+          >
             <MenuV2.Group>
               <MenuV2.GroupLabel>{language.t("session.new.workspace.runIn")}</MenuV2.GroupLabel>
               <MenuV2.Item onSelect={() => select("main")}>

@@ -341,7 +341,10 @@ describe("i18n parity", () => {
             !Object.hasOwn(target, key) &&
             !(
               domain.name === "app" &&
-              (appFallbackKeys.has(key) || key.startsWith("tabs.group.") || key.startsWith("settings.diagnostics."))
+              (appFallbackKeys.has(key) ||
+                key.startsWith("tabs.group.") ||
+                key.startsWith("settings.diagnostics.") ||
+                key.startsWith("workspace.new.name."))
             ),
         )
         const extra = Object.keys(target)

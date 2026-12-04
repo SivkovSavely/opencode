@@ -23,6 +23,19 @@ describe("tab migration", () => {
     expect(migrateTabs([{ type: "session", sessionId: "a", dirBase64: "legacy" }], server)).toEqual([sessionTab("a")])
   })
 
+  test("restores valid pending workspace names without treating them as destinations", () => {
+    const draft = { type: "draft" as const, draftID: "a", directory: "/project", worktree: "create", server }
+    const workspaceName = { name: "api-debugging", generated: "sunny-orchid" }
+    expect(migrateTabs([{ ...draft, workspaceName }], server)).toEqual([{ ...draft, workspaceName }])
+    expect(migrateTabs([draft, { ...draft, workspaceName: { ...workspaceName, name: "../escape" } }], server)).toEqual([
+      draft,
+      draft,
+    ])
+    expect(migrateTabs([{ ...draft, worktree: "main", workspaceName }], server)).toEqual([
+      { ...draft, worktree: "main" },
+    ])
+  })
+
   test("replaces invalid top-level persisted data", () => {
     expect(migrateTabs(null, server)).toEqual([])
     expect(migrateTabs({}, server)).toEqual([])

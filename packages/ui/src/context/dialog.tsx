@@ -42,6 +42,13 @@ function init() {
     timer.current = undefined
   })
 
+  const remove = (id: string) => {
+    const current = stack().find((item) => item.id === id)
+    if (!current) return
+    current.dispose()
+    setStack((items) => items.filter((item) => item.id !== id))
+  }
+
   const close = (id?: string) => {
     const items = stack()
     const current = id ? items.find((item) => item.id === id) : items.at(-1)
@@ -50,7 +57,6 @@ function init() {
     current.onClose?.()
     current.setClosing(true)
 
-    const closed = current.id
     if (timer.current !== undefined) {
       clearTimeout(timer.current)
       timer.current = undefined
@@ -58,8 +64,7 @@ function init() {
 
     timer.current = setTimeout(() => {
       timer.current = undefined
-      current.dispose()
-      setStack((items) => items.filter((item) => item.id !== closed))
+      remove(current.id)
       lock.value = false
     }, 100)
   }
@@ -79,7 +84,13 @@ function init() {
     makeEventListener(window, "keydown", onKeyDown, { capture: true })
   })
 
-  const mount = (element: DialogElement, owner: Owner, onClose: (() => void) | undefined, layer: number) => {
+  const mount = (
+    element: DialogElement,
+    owner: Owner,
+    onClose: (() => void) | undefined,
+    layer: number,
+    signal?: AbortSignal,
+  ) => {
     const id = Math.random().toString(36).slice(2)
     const zIndex = 50 + layer * 10
     let dispose: (() => void) | undefined
@@ -90,6 +101,7 @@ function init() {
         dispose = d
         const [closing, setClosingSignal] = createSignal(false)
         setClosing = setClosingSignal
+        if (signal) makeEventListener(signal, "abort", () => remove(id))
         return (
           <Kobalte
             modal={stack().at(-1)?.id === id}
@@ -140,7 +152,8 @@ function init() {
     mount(element, owner, onClose, stack().length)
   }
 
-  const show = (element: DialogElement, owner: Owner, onClose?: () => void) => {
+  const show = (element: DialogElement, owner: Owner, onClose?: () => void, signal?: AbortSignal) => {
+    if (signal?.aborted) return
     for (const item of stack()) item.dispose()
     setStack([])
     if (timer.current !== undefined) {
@@ -148,7 +161,7 @@ function init() {
       timer.current = undefined
     }
     lock.value = false
-    mount(element, owner, onClose, 0)
+    mount(element, owner, onClose, 0, signal)
   }
 
   const onEscapeKeyDown = (handler: EscapeHandler) => {
@@ -196,9 +209,9 @@ export function useDialog() {
     get active() {
       return ctx.stack().at(-1)
     },
-    show(element: DialogElement, onClose?: () => void) {
+    show(element: DialogElement, onClose?: () => void, signal?: AbortSignal) {
       const base = ctx.stack().at(-1)?.owner ?? owner
-      return startTransition(() => ctx.show(element, base, onClose))
+      return startTransition(() => ctx.show(element, base, onClose, signal))
     },
     push(element: DialogElement, onClose?: () => void) {
       const base = ctx.stack().at(-1)?.owner ?? owner

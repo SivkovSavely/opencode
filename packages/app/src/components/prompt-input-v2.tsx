@@ -267,6 +267,7 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
       if (!popover) controller.dispatch({ type: "popover.close" })
     },
     newSessionWorktree: props.resolveNewSessionWorktree ?? (() => props.newSessionWorktree),
+    newSessionWorkspace: () => props.newSessionWorkspace,
     onNewSessionWorktreeReset: props.onNewSessionWorktreeReset,
     onManageQueue: props.onManageQueue,
     onAbort: props.onAbort,

@@ -49,6 +49,8 @@ export interface PromptInputProps {
   controls: PromptInputControls
   ref?: (el: HTMLDivElement) => void
   newSessionWorktree?: string
+  /** Confirmed, validated name for a new worktree; omit for automatic naming. */
+  newSessionWorkspace?: { name: string; revision?: string }
   onNewSessionWorktreeReset?: () => void
   edit?: { id: string; prompt: Prompt; context: FollowupDraft["context"] }
   onEditLoaded?: () => void

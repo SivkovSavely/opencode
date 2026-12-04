@@ -14,6 +14,7 @@ import type { Session } from "@opencode-ai/sdk/v2"
 import type { TabContent } from "@/context/settings"
 import { canOpenTabRename, forwardTabRef } from "./titlebar-tab-gesture"
 import { TabPreviewPopover } from "./titlebar-tab-popover"
+import { tabSubtitle } from "./titlebar-tab-subtitle"
 import "./titlebar-tab-nav.css"
 
 // MouseEvent.button uses 1 for the middle/wheel button.
@@ -84,6 +85,19 @@ export function TabNavItem(props: {
     const directory = props.session()?.directory ?? props.fallbackDirectory
     if (!directory) return
     return displayName(project() ?? { worktree: directory })
+  })
+  const subtitle = createMemo(() => {
+    if (props.content !== "two-line") return
+    const session = props.session()
+    const directory = session?.directory ?? props.fallbackDirectory
+    if (!directory) return
+    const ctx = serverCtx()
+    return tabSubtitle(
+      { directory, projectID: session?.projectID },
+      ctx?.projects.list() ?? [],
+      ctx?.sync.data.project ?? [],
+      ctx?.sync.gitCheckouts(),
+    )
   })
   const previewPath = createMemo(() => {
     const session = props.session()
@@ -283,12 +297,12 @@ export function TabNavItem(props: {
           />
           <Show when={props.content === "two-line"}>
             <span data-slot="tab-project" dir="auto">
-              {projectName()}
+              {subtitle()}
             </span>
           </Show>
         </span>
         <Show when={props.orientation === "horizontal"}>
-          <TabTitleMeasure title={title()} projectName={projectName()} content={props.content} editing={editing()} />
+          <TabTitleMeasure title={title()} subtitle={subtitle()} content={props.content} editing={editing()} />
         </Show>
       </MenuV2.Context.Trigger>
 
@@ -357,7 +371,7 @@ export function DraftTabItem(props: {
   ref?: Ref<HTMLDivElement>
   href: string
   title: string
-  projectName?: string
+  subtitle?: string
   orientation: "horizontal" | "vertical"
   content: TabContent
   active?: boolean
@@ -451,12 +465,12 @@ export function DraftTabItem(props: {
             </span>
             <Show when={props.content === "two-line"}>
               <span data-slot="tab-project" dir="auto">
-                {props.projectName}
+                {props.subtitle}
               </span>
             </Show>
           </span>
           <Show when={props.orientation === "horizontal"}>
-            <TabTitleMeasure title={props.title} projectName={props.projectName} content={props.content} />
+            <TabTitleMeasure title={props.title} subtitle={props.subtitle} content={props.content} />
           </Show>
         </MenuV2.Context.Trigger>
         <div data-slot="tab-close">
@@ -489,7 +503,7 @@ export function DraftTabItem(props: {
   )
 }
 
-function TabTitleMeasure(props: { title?: string; projectName?: string; content: TabContent; editing?: boolean }) {
+function TabTitleMeasure(props: { title?: string; subtitle?: string; content: TabContent; editing?: boolean }) {
   let ref!: HTMLSpanElement
   onMount(() => {
     const root = ref.closest<HTMLElement>("[data-titlebar-tab]")!
@@ -520,7 +534,9 @@ function TabTitleMeasure(props: { title?: string; projectName?: string; content:
     <span data-titlebar-tab-size aria-hidden="true" ref={ref}>
       <span>{props.title}</span>
       <Show when={props.content === "two-line"}>
-        <span data-slot="tab-project-measure">{props.projectName}</span>
+        <span data-slot="tab-project-measure" dir="auto">
+          {props.subtitle}
+        </span>
       </Show>
     </span>
   )

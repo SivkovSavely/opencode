@@ -6,6 +6,7 @@ import { Global } from "@opencode-ai/core/global"
 import { LSP } from "@/lsp/lsp"
 import { Vcs } from "@/project/vcs"
 import { Skill } from "@/skill"
+import { Worktree } from "@/worktree"
 import { Effect } from "effect"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
@@ -20,6 +21,7 @@ export const instanceHandlers = HttpApiBuilder.group(InstanceHttpApi, "instance"
     const lsp = yield* LSP.Service
     const skill = yield* Skill.Service
     const vcs = yield* Vcs.Service
+    const worktree = yield* Worktree.Service
 
     const dispose = Effect.fn("InstanceHttpApi.dispose")(function* () {
       yield* markInstanceForDisposal(yield* InstanceState.context)
@@ -34,6 +36,7 @@ export const instanceHandlers = HttpApiBuilder.group(InstanceHttpApi, "instance"
         config: Global.Path.config,
         worktree: ctx.worktree,
         directory: ctx.directory,
+        gitCheckouts: yield* worktree.gitCheckouts(),
       }
     })
 

@@ -1,6 +1,7 @@
 import { useSearchParams } from "@solidjs/router"
 import { createEffect, untrack } from "solid-js"
 import { usePromptInputV2Controller } from "@/components/prompt-input-v2"
+import type { PromptInputProps } from "@/components/prompt-input/contracts"
 import { useComments } from "@/context/comments"
 import { useLocal } from "@/context/local"
 import { usePrompt } from "@/context/prompt"
@@ -10,7 +11,10 @@ import { createPromptModelSelection } from "@/pages/session/composer/prompt-mode
 import { useSessionKey } from "@/pages/session/session-layout"
 import { useComposerCommands } from "@/pages/session/use-composer-commands"
 
-export function createNewSessionDraftController(workspace: { worktree: () => string | Promise<string | undefined> }) {
+export function createNewSessionDraftController(workspace: {
+  worktree: () => string | Promise<string | undefined>
+  worktreeName: () => PromptInputProps["newSessionWorkspace"]
+}) {
   const prompt = usePrompt()
   const serverSync = useServerSync()
   const comments = useComments()
@@ -33,6 +37,9 @@ export function createNewSessionDraftController(workspace: { worktree: () => str
       return controls()
     },
     resolveNewSessionWorktree: workspace.worktree,
+    get newSessionWorkspace() {
+      return workspace.worktreeName()
+    },
     onSubmit: comments.clear,
   })
 

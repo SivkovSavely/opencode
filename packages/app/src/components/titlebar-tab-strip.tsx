@@ -22,13 +22,14 @@ import { adjacentTabKey, mergeVisibleTabOrder } from "./titlebar-tab-order"
 import { distributeTabWidths } from "./titlebar-tab-width"
 import type { Session } from "@opencode-ai/sdk/v2"
 import type { TabContent } from "@/context/settings"
-import { displayName, draftProjectName, projectForSessionPresentation } from "@/pages/layout/helpers"
+import { displayName, projectForSessionPresentation } from "@/pages/layout/helpers"
 import { getProjectAvatarVariant } from "@/context/layout"
 import { pathKey } from "@/utils/path-key"
 import { entryKey, groupColor, groupForTab, type TabEntry, type TabGroup } from "@/context/tab-groups"
 import { TabGroupMenu, TitlebarTabGroup } from "./titlebar-tab-group"
 import { startGroupDrag } from "./titlebar-tab-group-drag"
 import { draftTitle } from "./draft-title"
+import { tabSubtitle } from "./titlebar-tab-subtitle"
 
 type RowProps = {
   grouped: boolean
@@ -222,7 +223,7 @@ function DraftTabSlot(
     index: () => number
     active: () => boolean
     title: string
-    projectName?: string
+    subtitle?: string
     orientation: "horizontal" | "vertical"
     content: TabContent
     onNavigate: (element: HTMLDivElement) => void
@@ -265,7 +266,7 @@ function DraftTabSlot(
         }}
         href={tabHref(props.tab)}
         title={props.title}
-        projectName={props.projectName}
+        subtitle={props.subtitle}
         orientation={props.orientation}
         content={props.content}
         onNavigate={() => props.onNavigate(ref)}
@@ -783,9 +784,15 @@ export function TitlebarTabStrip(props: {
 
                       const prompt = tabs.state(tab, "prompt", () => createDraftPromptSession(tab.draftID))
                       const title = createMemo(() => (prompt.ready() ? draftTitle(prompt.current()) : undefined))
-                      const projectName = createMemo(() => {
+                      const subtitle = createMemo(() => {
+                        if (props.content !== "two-line") return
                         const ctx = serverCtx()
-                        return draftProjectName(tab, ctx?.projects.list() ?? [], ctx?.sync.data.project ?? [])
+                        return tabSubtitle(
+                          tab,
+                          ctx?.projects.list() ?? [],
+                          ctx?.sync.data.project ?? [],
+                          ctx?.sync.gitCheckouts(),
+                        )
                       })
 
                       return (
@@ -800,7 +807,7 @@ export function TitlebarTabStrip(props: {
                           title={title() ?? language.t("command.session.new")}
                           orientation={props.orientation}
                           content={props.content}
-                          projectName={projectName()}
+                          subtitle={subtitle()}
                           onNavigate={(element) => props.onNavigate(tab, element)}
                           onClose={() => props.onClose(tab)}
                         />

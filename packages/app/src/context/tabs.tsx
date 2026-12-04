@@ -14,6 +14,7 @@ import { pushClosedTab, removeClosedTabs, takeClosedTab, type ClosedTab } from "
 import { createDraftPromptSession, type PromptModel } from "./prompt-state"
 import { migrateTabEntries } from "./tab-migration"
 import { metrics } from "@/diagnostics/metrics"
+import type { WorkspaceName } from "@/utils/workspace-name"
 import {
   addTabsToGroup,
   createGroup,
@@ -43,6 +44,7 @@ export type DraftTab = {
   server: ServerConnection.Key
   directory: string
   worktree?: string
+  workspaceName?: WorkspaceName
 }
 
 export type Tab = SessionTab | DraftTab
@@ -307,12 +309,21 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
         })
         return tab
       },
-      updateDraft(draftID: string, draft: Partial<Omit<DraftTab, "type" | "draftID">>) {
+      updateDraft(
+        draftID: string,
+        draft: Partial<Omit<DraftTab, "type" | "draftID">>,
+        scope?: Pick<DraftTab, "server" | "directory">,
+      ) {
         void startTransition(() => {
           setEntries(
             produce((current) => {
               const tab = flattenTabs(current).find((tab) => tab.type === "draft" && tab.draftID === draftID)
-              if (tab) Object.assign(tab, draft)
+              if (
+                tab?.type !== "draft" ||
+                (scope && (tab.server !== scope.server || tab.directory !== scope.directory))
+              )
+                return
+              Object.assign(tab, draft)
             }),
           )
         })

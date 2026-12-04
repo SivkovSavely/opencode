@@ -35,6 +35,7 @@ const promoted: Array<{ directory: string; sessionID: string }> = []
 const sentShell: Array<{ sessionID: string; id?: string; command: string }> = []
 const syncedDirectories: string[] = []
 const promotedDrafts: Array<{ draftID: string; server: string; sessionId: string }> = []
+const draftState = new Map<string, unknown>()
 const sentPrompts: string[] = []
 const promptInputs: unknown[] = []
 const sentCommands: unknown[] = []
@@ -347,8 +348,12 @@ beforeAll(async () => {
 
   mock.module("@/context/tabs", () => ({
     useTabs: () => ({
-      draft: () => ({ server: "project-server", directory: "/repo" }),
-      state: (_tab: unknown, _name: string, init: () => unknown) => init(),
+      draft: (draftID: string) => ({ draftID, server: "project-server", directory: "/repo" }),
+      state: (tab: { draftID: string }, name: string, init: () => unknown) => {
+        const key = JSON.stringify([tab.draftID, name])
+        if (!draftState.has(key)) draftState.set(key, init())
+        return draftState.get(key)
+      },
       promoteDraft: (draftID: string, session: { server: string; sessionId: string }) => {
         promotedDrafts.push({ draftID, ...session })
       },
@@ -502,6 +507,7 @@ beforeEach(() => {
   optimisticSeeded.length = 0
   promoted.length = 0
   promotedDrafts.length = 0
+  draftState.clear()
   sentPrompts.length = 0
   promptInputs.length = 0
   sentCommands.length = 0
@@ -1533,6 +1539,106 @@ describe("native queue submission", () => {
 })
 
 describe("prompt submit worktree selection", () => {
+  test("captures the confirmed name before asynchronous selection and uses the returned collision directory", async () => {
+    const selection = Promise.withResolvers<string>()
+    let name = "review-fixes"
+    newWorktreeDirectory = "/repo/worktrees/review-fixes-collision-suffix"
+    const submit = createSubmit({
+      newSessionWorktree: () => selection.promise,
+      newSessionWorkspace: () => ({ name }),
+    })
+    const request = submit.handleSubmit(new Event("submit"))
+    name = "later-edit"
+    selection.resolve("create")
+    await request
+
+    expect(createdWorktrees).toEqual([
+      {
+        directory: "/repo/main",
+        worktreeCreateInput: { name: "review-fixes", waitUntilReady: true, checkoutRoot: true },
+      },
+    ])
+    expect(createdSessions).toEqual([newWorktreeDirectory])
+    expect(sentPrompts).toEqual([newWorktreeDirectory])
+    expect(navigated).toEqual([`/${newWorktreeDirectory}/session/session-1`])
+  })
+
+  test("recovers an unchanged named draft's worktree and session after a composer remount", async () => {
+    selected = "create"
+    currentPathname = "/new-session"
+    search.draftId = "draft-a"
+    promptError = new Error("offline")
+    const options = { newSessionWorkspace: () => ({ name: "review-fixes" }) }
+    await createSubmit(options).handleSubmit(new Event("submit"))
+
+    expect(promptValue).toEqual([text("ls")])
+    expect(promotedDrafts).toEqual([])
+
+    promptError = undefined
+    await createSubmit(options).handleSubmit(new Event("submit"))
+
+    expect(createdWorktrees).toEqual([
+      {
+        directory: "/repo/main",
+        worktreeCreateInput: { name: "review-fixes", waitUntilReady: true, checkoutRoot: true },
+      },
+    ])
+    expect(createdSessions).toEqual([newWorktreeDirectory])
+    expect(sentPrompts).toEqual([newWorktreeDirectory, newWorktreeDirectory])
+    expect(promotedDrafts).toEqual([{ draftID: "draft-a", server: "project-server", sessionId: "session-1" }])
+  })
+
+  test.each(["next-name", undefined])(
+    "does not reuse a named worktree or queue admission after changing its name to %s",
+    async (nextName) => {
+      selected = "create"
+      currentPathname = "/new-session"
+      search.draftId = "draft-a"
+      let name: string | undefined = "first-name"
+      const submit = createSubmit({ newSessionWorkspace: () => (name ? { name } : undefined) })
+      const originalDirectory = newWorktreeDirectory
+      queueError = new Error("offline")
+      await submit.handleSubmit(new Event("submit"), "queue")
+
+      name = nextName
+      newWorktreeDirectory = `${originalDirectory}-new`
+      queueError = undefined
+      await submit.handleSubmit(new Event("submit"), "queue")
+
+      expect(createdSessions).toEqual([originalDirectory, newWorktreeDirectory])
+      expect(createdWorktrees).toHaveLength(2)
+      expect(createdWorktrees[1]).toEqual({
+        directory: "/repo/main",
+        worktreeCreateInput: { waitUntilReady: true, checkoutRoot: true, ...(nextName && { name: nextName }) },
+      })
+      expect(queuedInputs[0]).toMatchObject({ directory: originalDirectory, sessionID: "session-1" })
+      expect(queuedInputs[1]).toMatchObject({ directory: newWorktreeDirectory, sessionID: "session-2" })
+      expect(removedWorktrees).toEqual([])
+    },
+  )
+
+  test("isolates drafts requesting the same worktree name", async () => {
+    selected = "create"
+    currentPathname = "/new-session"
+    search.draftId = "draft-a"
+    promptError = new Error("offline")
+    const options = { newSessionWorkspace: () => ({ name: "shared-name" }) }
+    const firstDirectory = newWorktreeDirectory
+    await createSubmit(options).handleSubmit(new Event("submit"))
+
+    search.draftId = "draft-b"
+    newWorktreeDirectory = `${firstDirectory}-collision`
+    promptError = undefined
+    await createSubmit(options).handleSubmit(new Event("submit"))
+
+    expect(createdWorktrees).toHaveLength(2)
+    expect(createdWorktrees[0]).toMatchObject({ worktreeCreateInput: { name: "shared-name" } })
+    expect(createdWorktrees[1]).toEqual(createdWorktrees[0])
+    expect(createdSessions).toEqual([firstDirectory, newWorktreeDirectory])
+    expect(sentPrompts).toEqual([firstDirectory, newWorktreeDirectory])
+    expect(removedWorktrees).toEqual([])
+  })
+
   test("does not create on a server that ignores strict checkout selection", async () => {
     selected = "create"
     strictCheckoutSupported = false
@@ -1756,7 +1862,7 @@ describe("prompt submit worktree selection", () => {
     createWorktreeGate = new Promise<void>((resolve) => {
       releaseWorktree = resolve
     })
-    const submit = createSubmit()
+    const submit = createSubmit({ newSessionWorkspace: () => ({ name: "cancelled-name" }) })
     const request = submit.handleSubmit({ preventDefault: () => undefined } as unknown as Event)
 
     await started.promise
@@ -1965,7 +2071,7 @@ describe("prompt submit worktree selection", () => {
     const promptStarted = new Promise<void>((resolve) => {
       onPromptStarted = resolve
     })
-    const submit = createSubmit()
+    const submit = createSubmit({ newSessionWorkspace: () => ({ name: "admitted-name" }) })
     const request = submit.handleSubmit({ preventDefault: () => undefined } as unknown as Event)
     await promptStarted
 
@@ -1975,6 +2081,7 @@ describe("prompt submit worktree selection", () => {
 
     expect(interrupted).toEqual(["session-1", "session-1"])
     expect(sentPrompts).toEqual([newWorktreeDirectory])
+    expect(removedWorktrees).toEqual([])
     expect(promptValue).toEqual([{ type: "text", content: "", start: 0, end: 0 }])
     expect(navigated).toEqual([`/${newWorktreeDirectory}/session/session-1`])
   })

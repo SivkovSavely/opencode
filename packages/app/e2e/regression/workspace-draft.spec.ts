@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page, type Request } from "@playwright/test"
 import { mockOpenCodeServer } from "../utils/mock-server"
 
 const server = `http://${process.env.PLAYWRIGHT_SERVER_HOST ?? "127.0.0.1"}:${process.env.PLAYWRIGHT_SERVER_PORT ?? "4096"}`
@@ -32,6 +32,8 @@ const session = {
   time: { created: 1, updated: 1 },
 }
 const pathname = (url: string) => new URL(url).pathname
+const createsWorktree = (request: Request) =>
+  request.method() === "POST" && pathname(request.url()) === "/experimental/worktree"
 
 async function open(
   page: Page,
@@ -66,6 +68,20 @@ async function open(
       default: { providerID: "opencode", modelID: "claude-opus-4-6" },
     },
     pageMessages: () => ({ items: [] }),
+  })
+  await page.route(/\/path(?:\?.*)?$/, (route) => {
+    const directory = new URL(route.request().url()).searchParams.get("directory") ?? root
+    return route.fulfill({
+      json: {
+        home: "C:/",
+        state: "",
+        config: "",
+        directory,
+        worktree: root,
+        gitCheckouts: { primary: root, linked: [sandbox] },
+      },
+      headers: { "access-control-allow-origin": "*" },
+    })
   })
   await page.route(/\/vcs(?:\?.*)?$/, async (route) => {
     const query = new URL(route.request().url()).searchParams
@@ -156,7 +172,7 @@ async function open(
         "opencode.global.dat:server",
         JSON.stringify({
           list: [server],
-          projects: { local: projects.map((item) => ({ worktree: item.worktree, expanded: true })) },
+          projects: { local: projects.map((item) => ({ worktree: item.worktree, name: item.name, expanded: true })) },
           lastProject: { local: root },
         }),
       )
@@ -225,7 +241,7 @@ async function submittedDirectory(page: Page, text: string) {
   const prompt = page.waitForRequest(
     (item) => item.method() === "POST" && pathname(item.url()).endsWith("/prompt_async"),
   )
-  await page.locator('[data-component="prompt-input"][contenteditable]').press("Enter")
+  await page.getByRole("button", { name: "Send", exact: true }).click()
   const created = await request
   expect(new URL(created.url()).searchParams.get("directory")).toBeTruthy()
 
@@ -234,6 +250,106 @@ async function submittedDirectory(page: Page, text: string) {
   return new URL(created.url()).searchParams.get("directory")
 }
 
+const namingDialog = (page: Page) => page.getByRole("dialog", { name: "New workspace" })
+const workspaceNameField = (page: Page) => namingDialog(page).getByRole("textbox", { name: "Workspace name" })
+const workspaceButton = (page: Page, name: string) => page.getByRole("button", { name, exact: true })
+
+async function openWorkspaceName(page: Page, selection: string) {
+  await workspaceButton(page, selection).click()
+  await page.getByRole("menuitem", { name: "New workspace", exact: true }).click()
+  const field = workspaceNameField(page)
+  await expect(field).toBeFocused()
+  return field
+}
+
+async function nameWorkspace(page: Page, selection: string, value: string) {
+  const field = await openWorkspaceName(page, selection)
+  await field.fill(value)
+  await namingDialog(page).getByRole("button", { name: "Create", exact: true }).click()
+  await expect(page.locator('[data-component="dialog"]')).toHaveCount(0)
+}
+
+test("names a new workspace without creating it until submission", async ({ page }) => {
+  const input = await open(page)
+  const writes: string[] = []
+  page.on("request", (request) => {
+    if (createsWorktree(request) || (request.method() === "POST" && pathname(request.url()) === "/session"))
+      writes.push(pathname(request.url()))
+  })
+  const name = await openWorkspaceName(page, "Local")
+  const dialog = namingDialog(page)
+  await expect(name).toHaveValue("")
+  const generated = (await name.getAttribute("placeholder"))!
+  expect(generated).toMatch(/^[a-z]+-[a-z]+$/)
+  await name.fill("!!!")
+  await name.press("Enter")
+  await expect(dialog.getByRole("button", { name: "Create", exact: true })).toBeDisabled()
+  await name.fill("a".repeat(101))
+  await expect(dialog.getByRole("button", { name: "Create", exact: true })).toBeDisabled()
+  await name.fill("Feature/API")
+  await expect(dialog.getByText("Workspace will be named feature-api.")).toBeVisible()
+  await name.clear()
+  await expect(name).toHaveAttribute("placeholder", generated)
+  await name.press("Enter")
+  await expect(page.locator('[data-component="dialog"]')).toHaveCount(0)
+  await expect(page.getByRole("button", { name: generated, exact: true })).toBeVisible()
+  await expect(draftTab(page).locator('[data-slot="tab-project"]')).toHaveText(`workspace-draft-project · ${generated}`)
+  expect(writes).toEqual([])
+  const creation = page.waitForRequest(createsWorktree)
+  await input.fill("use the displayed fallback")
+  expect(await submittedDirectory(page, "use the displayed fallback")).toBe(`${root}-created`)
+  expect((await creation).postDataJSON()).toMatchObject({ name: generated, waitUntilReady: true })
+})
+
+test("edits a confirmed name and preserves the generated fallback on cancel and Escape", async ({ page }) => {
+  await open(page)
+  let field = await openWorkspaceName(page, "Local")
+  await field.fill("not selected")
+  await namingDialog(page).getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(workspaceButton(page, "Local")).toBeVisible()
+  field = await openWorkspaceName(page, "Local")
+  const initial = await field.getAttribute("placeholder")
+  await field.fill("BRQ-6282 AML")
+  await field.press("Enter")
+  await expect(workspaceButton(page, "brq-6282-aml")).toBeVisible()
+  field = await openWorkspaceName(page, "brq-6282-aml")
+  await expect(field).toHaveValue("brq-6282-aml")
+  await expect(field).toHaveAttribute("placeholder", initial!)
+  await field.fill("discard this")
+  await field.press("Escape")
+  await expect(workspaceButton(page, "brq-6282-aml")).toBeVisible()
+  await nameWorkspace(page, "brq-6282-aml", "Fix Authentication")
+  await expect(workspaceButton(page, "fix-authentication")).toBeVisible()
+  await workspaceButton(page, "fix-authentication").click()
+  await page.getByRole("menuitem", { name: "Local repository" }).click()
+  field = await openWorkspaceName(page, "Local")
+  await expect(field).toHaveValue("")
+})
+
+test("dismisses workspace naming when the submitting draft is promoted", async ({ page }) => {
+  const input = await open(page)
+  const admitted = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+    admitted.resolve()
+    await release.promise
+    await route.fallback()
+  })
+
+  try {
+    await input.fill("promote this draft")
+    await page.getByRole("button", { name: "Send", exact: true }).click()
+    await admitted.promise
+    const field = await openWorkspaceName(page, "Local")
+    await field.fill("not for the promoted session")
+    release.resolve()
+    await expect(page).toHaveURL(/\/session\/ses_created_local$/)
+    await expect(namingDialog(page)).toHaveCount(0)
+  } finally {
+    release.resolve()
+  }
+})
+
 test("keeps three independent workspace drafts through Home, session navigation, and persisted reload", async ({
   page,
 }) => {
@@ -241,7 +357,7 @@ test("keeps three independent workspace drafts through Home, session navigation,
   const writes: string[] = []
   page.on("request", (request) => {
     const path = pathname(request.url())
-    if (request.method() === "POST" && (path === "/session" || path === "/worktree")) writes.push(path)
+    if (createsWorktree(request) || (request.method() === "POST" && path === "/session")) writes.push(path)
   })
   await page.getByRole("button", { name: "workspace-draft-project-existing", exact: true }).click()
   await page.getByRole("menuitem", { name: "Local repository" }).click()
@@ -261,13 +377,16 @@ test("keeps three independent workspace drafts through Home, session navigation,
   await expect(draftTab(page, draftIDs[1]).locator("[data-titlebar-tab-title]")).toHaveText("existing workspace draft")
   await expectDraftPersisted(page, "existing workspace draft")
   await switchDraft(page, draftIDs[2]!)
-  await page.getByRole("button", { name: "workspace-draft-project-existing", exact: true }).click()
-  await page.getByRole("menuitem", { name: "New workspace" }).click()
+  await nameWorkspace(page, "workspace-draft-project-existing", "API Debugging")
   await page.locator('[data-component="prompt-input"][contenteditable]').fill("created workspace draft")
   await expect(draftTab(page, draftIDs[2]).locator("[data-titlebar-tab-title]")).toHaveText("created workspace draft")
   await expectDraftPersisted(page, "created workspace draft")
-  for (const draftID of draftIDs) {
-    await expect(draftTab(page, draftID).locator('[data-slot="tab-project"]')).toHaveText("workspace-draft-project")
+  for (const [index, title] of [
+    "workspace-draft-project",
+    "workspace-draft-project · workspace-draft-project-existing",
+    "workspace-draft-project · api-debugging",
+  ].entries()) {
+    await expect(draftTab(page, draftIDs[index]).locator('[data-slot="tab-project"]')).toHaveText(title)
   }
   await page.getByRole("button", { name: "Home" }).click()
   await expect(page).toHaveURL(/\/$/)
@@ -277,7 +396,7 @@ test("keeps three independent workspace drafts through Home, session navigation,
   await expect(sessionHeading).toBeVisible()
   await page.reload()
   await expect(sessionHeading).toBeVisible()
-  const choices = ["Local", "workspace-draft-project-existing", "New workspace"]
+  const choices = ["Local", "workspace-draft-project-existing", "api-debugging"]
   for (const [index, text] of [
     "local workspace draft",
     "existing workspace draft",
@@ -293,18 +412,20 @@ test("keeps three independent workspace drafts through Home, session navigation,
 
 test("three drafts retain and submit independent New workspace selections", async ({ page }) => {
   const input = await open(page, { drafts: 3 })
-  for (const id of draftIDs) {
-    await switchDraft(page, id)
-    await page.getByRole("button", { name: "Local", exact: true }).click()
-    await page.getByRole("menuitem", { name: "New workspace", exact: true }).click()
-    await expect(page.getByRole("button", { name: "New workspace", exact: true })).toBeVisible()
-  }
   for (const [index, id] of draftIDs.entries()) {
     await switchDraft(page, id)
-    await expect(page.getByRole("button", { name: "New workspace", exact: true })).toBeVisible()
+    await nameWorkspace(page, "Local", `Draft Name ${index + 1}`)
+  }
+  await page.reload()
+  for (const [index, id] of draftIDs.entries()) {
+    await switchDraft(page, id)
+    const name = `draft-name-${index + 1}`
+    await expect(workspaceButton(page, name)).toBeVisible()
     const text = `send draft ${index + 1} to its own workspace`
+    const creation = page.waitForRequest(createsWorktree)
     await input.fill(text)
     expect(await submittedDirectory(page, text)).toBe(index === 0 ? `${root}-created` : `${root}-created-${index + 1}`)
+    expect((await creation).postDataJSON()).toMatchObject({ name })
     await expect(draftTab(page, id)).toHaveCount(0)
   }
 })
@@ -498,6 +619,7 @@ test("reselecting the same project does not clear the workspace selection", asyn
 
 test("switches projects without carrying the prior project's workspace selection", async ({ page }) => {
   const input = await open(page, { worktree: sandbox, worktrees: [sandbox], projects: [project, otherProject] })
+  await expect(workspaceButton(page, "workspace-draft-project-existing")).toBeVisible()
   await input.fill("keep this draft when changing projects")
   await page.locator('[data-action="prompt-project"]').click()
   await page.getByRole("menuitemradio", { name: "workspace-draft-other-project" }).click()
@@ -507,19 +629,29 @@ test("switches projects without carrying the prior project's workspace selection
   await expect(draftTab(page).locator("[data-titlebar-tab-title]")).toHaveText("keep this draft when changing projects")
 })
 
-test("submits to a newly created workspace when create is selected", async ({ page }) => {
-  const input = await open(page)
-  await page.getByRole("button", { name: "Local" }).click()
-  await page.getByRole("menuitem", { name: "New workspace" }).click()
-  await expect(page.getByRole("button", { name: "New workspace" })).toBeVisible()
+test("switching projects clears a confirmed workspace name without clearing draft text", async ({ page }) => {
+  const input = await open(page, { projects: [project, otherProject] })
+  await nameWorkspace(page, "Local", "Project Only")
+  await input.fill("keep this named draft when changing projects")
+  await page.locator('[data-action="prompt-project"]').click()
+  await page.getByRole("menuitemradio", { name: otherProject.name, exact: true }).click()
+  await expect(draftTab(page).locator('[data-slot="tab-project"]')).toHaveText(otherProject.name)
+  await expect(workspaceButton(page, "Local")).toBeVisible()
+  await expect(input).toHaveText("keep this named draft when changing projects")
+  await expect(await openWorkspaceName(page, "Local")).toHaveValue("")
+})
+
+test("submits an older draft with an unnamed create selection", async ({ page }) => {
+  const input = await open(page, { worktree: "create" })
+  const creation = page.waitForRequest(createsWorktree)
   await input.fill("send to new workspace")
   expect(await submittedDirectory(page, "send to new workspace")).toBe(`${root}-created`)
+  expect((await creation).postDataJSON()).not.toHaveProperty("name")
 })
 
 test("reuses a created workspace when a switched draft's session creation fails", async ({ page }) => {
   const input = await open(page, { drafts: 2 })
-  await page.getByRole("button", { name: "Local" }).click()
-  await page.getByRole("menuitem", { name: "New workspace" }).click()
+  await nameWorkspace(page, "Local", "Original workspace")
   await input.fill("retain the original workspace draft")
 
   const release = Promise.withResolvers<void>()
@@ -569,7 +701,7 @@ test("reuses a created workspace when a switched draft's session creation fails"
   await expect(input).toHaveText("retain the original workspace draft")
   await switchDraft(page, draftIDs[1]!)
   await switchDraft(page, draftIDs[0]!)
-  await expect(page.getByRole("button", { name: "New workspace", exact: true })).toBeVisible()
+  await expect(workspaceButton(page, "original-workspace")).toBeVisible()
   await expect(input).toHaveText("retain the original workspace draft")
 
   const retry = page.waitForRequest((request) => request.method() === "POST" && pathname(request.url()) === "/session")
@@ -585,6 +717,30 @@ test("reuses a created workspace when a switched draft's session creation fails"
   await expect.poll(() => worktreeCreates).toBe(1)
   await expect.poll(() => sessionCreates).toBe(2)
   await expect(page).toHaveURL(/\/session\/ses_created_workspace_retry$/)
+})
+
+test("prepares a fresh worktree when a name is confirmed again after choosing Local", async ({ page }) => {
+  const input = await open(page)
+  await nameWorkspace(page, "Local", "Fresh attempt")
+  await page.route(
+    /\/prompt_async(?:\?.*)?$/,
+    (route) =>
+      route.fulfill({
+        status: 500,
+        json: { message: "admission failed" },
+        headers: { "access-control-allow-origin": "*" },
+      }),
+    { times: 1 },
+  )
+  await input.fill("submit with a fresh workspace")
+  await page.getByRole("button", { name: "Send", exact: true }).click()
+  await expect(page.getByText("admission failed", { exact: true })).toBeVisible()
+  await workspaceButton(page, "fresh-attempt").click()
+  await page.getByRole("menuitem", { name: "Local repository" }).click()
+  await nameWorkspace(page, "Local", "Fresh attempt")
+
+  await page.getByRole("button", { name: "Send", exact: true }).click()
+  await expect(page).toHaveURL(/\/session\/ses_created_2$/)
 })
 
 test("revalidates an external workspace after its sending-time refresh fails", async ({ page }) => {
@@ -788,9 +944,11 @@ test("a failed menu refresh after worktree removal still submits to the displaye
   expect(await submittedDirectory(page, "submit with intentional Local after menu failure")).toBe(root)
 })
 
-test("shows the draft project as its two-line subtitle", async ({ page }) => {
-  await open(page, { worktree: sandbox })
+test("shows the existing draft workspace in its two-line subtitle", async ({ page }) => {
+  await open(page, { worktree: sandbox, projects: [{ ...project, sandboxes: [sandbox] }] })
   const slot = draftTab(page)
   await expect(slot.locator("[data-titlebar-tab-title]")).toHaveText("New session")
-  await expect(slot.locator('[data-slot="tab-project"]')).toHaveText("workspace-draft-project")
+  await expect(slot.locator('[data-slot="tab-project"]')).toHaveText(
+    "workspace-draft-project · workspace-draft-project-existing",
+  )
 })

@@ -173,6 +173,45 @@ function setProjectStartCommand(input: { server: TestServer; directory: string; 
   })
 }
 
+describe("GET /path Git checkouts", () => {
+  worktreeTest(
+    "uses Git's primary even when V1 first registers a linked checkout and later opens an independent clone",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const repo = path.join(directory, "main")
+        const linked = path.join(directory, "linked")
+        const clone = path.join(directory, "independent-clone")
+        yield* fixtureGit(directory, "init", repo)
+        yield* Effect.promise(() =>
+          $`git -C ${repo} -c user.name=Test -c user.email=test@example.com commit --allow-empty -m initial`.quiet(),
+        )
+        yield* fixtureGit(directory, "-C", repo, "worktree", "add", "--detach", linked)
+        yield* fixtureGit(directory, "clone", repo, clone)
+
+        const server = yield* serverScoped()
+        const url = (endpoint: string, dir: string) => `${endpoint}?directory=${encodeURIComponent(dir)}`
+        const linkedProject = yield* request(server, url("/project/current", linked))
+        expect(linkedProject.status).toBe(200)
+        const project = yield* json<{ id: string; worktree: string }>(linkedProject)
+        expect(project.worktree).toBe(linked)
+        const cloneProject = yield* request(server, url("/project/current", clone))
+        expect(cloneProject.status).toBe(200)
+        expect(yield* json(cloneProject)).toMatchObject({ id: project.id, worktree: linked })
+
+        for (const [dir, primary, worktrees] of [
+          [linked, repo, [linked]],
+          [repo, repo, [linked]],
+          [clone, clone, []],
+        ] as const) {
+          const response = yield* request(server, url("/path", dir))
+          expect(response.status).toBe(200)
+          expect(yield* json(response)).toMatchObject({ directory: dir, gitCheckouts: { primary, linked: worktrees } })
+        }
+      }),
+  )
+})
+
 describe("GET /vcs", () => {
   it.instance(
     "reads the current branch and full commit after HEAD changes",

@@ -1,6 +1,7 @@
 import type { ServerConnection } from "./server"
 import type { Tab } from "./tabs"
 import { TAB_GROUP_COLORS, tabKey, type TabEntry } from "./tab-groups"
+import { isWorkspaceName } from "@/utils/workspace-name"
 
 export function migrateTabs(value: unknown, fallback: ServerConnection.Key): Tab[] {
   if (!Array.isArray(value)) return []
@@ -17,7 +18,25 @@ export function migrateTabs(value: unknown, fallback: ServerConnection.Key): Tab
       typeof tab.directory === "string" &&
       (tab.worktree === undefined || typeof tab.worktree === "string")
     ) {
-      return [{ type: tab.type, server, draftID: tab.draftID, directory: tab.directory, worktree: tab.worktree }]
+      const workspace = tab.workspaceName
+      const workspaceName =
+        tab.worktree === "create" && isWorkspaceName(workspace?.name) && isWorkspaceName(workspace?.generated)
+          ? {
+              name: workspace.name,
+              generated: workspace.generated,
+              ...(typeof workspace.revision === "string" && { revision: workspace.revision }),
+            }
+          : undefined
+      return [
+        {
+          type: tab.type,
+          server,
+          draftID: tab.draftID,
+          directory: tab.directory,
+          worktree: tab.worktree,
+          ...(workspaceName && { workspaceName }),
+        },
+      ]
     }
     return []
   })

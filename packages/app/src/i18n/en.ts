@@ -1503,6 +1503,12 @@ export const dict = {
   "session.delete.button": "Delete session",
 
   "workspace.new": "New workspace",
+  "workspace.new.name.label": "Workspace name",
+  "workspace.new.name.hint": "Leave the field empty to use the generated name.",
+  "workspace.new.name.preview": "Workspace will be named {{name}}.",
+  "workspace.new.name.invalid": "Enter a name that contains at least one letter (A–Z) or digit.",
+  "workspace.new.name.tooLong": "Use at most {{max}} characters in the workspace name.",
+  "workspace.new.name.confirm": "Create",
   "workspace.type.local": "local",
   "workspace.type.sandbox": "sandbox",
   "workspace.create.failed.title": "Failed to create workspace",

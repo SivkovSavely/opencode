@@ -31,6 +31,8 @@ export function NewSessionView(props: {
   input: NewSessionDraftController["input"]
   project: PromptProjectController
   workspace: NewSessionWorkspaceController
+  workspaceName?: string
+  onNameWorkspace: () => void
 }) {
   let panel!: HTMLDivElement
   let content!: HTMLDivElement
@@ -63,11 +65,13 @@ export function NewSessionView(props: {
                     >
                       <PromptWorkspaceSelector
                         value={props.workspace.selection.value()}
+                        name={props.workspaceName}
                         projectRoot={props.workspace.project.root()}
                         workspaces={props.workspace.project.workspaces()}
                         branch={props.workspace.bar.git()?.branch ?? undefined}
                         commit={props.workspace.bar.git()?.commit}
                         onChange={props.workspace.selection.set}
+                        onCreate={props.onNameWorkspace}
                         onOpen={() => void props.workspace.project.refreshWorkspaces()}
                         onDone={props.input.restoreFocus}
                       />

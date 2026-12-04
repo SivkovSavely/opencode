@@ -94,7 +94,12 @@ export function createPromptProjectControls() {
       target.projects.touch(worktree)
       const key = ServerConnection.key(conn)
       if (draft.server === key && pathKey(draft.directory) === pathKey(worktree)) return
-      tabs.updateDraft(draft.draftID, { server: key, directory: worktree, worktree: undefined })
+      tabs.updateDraft(draft.draftID, {
+        server: key,
+        directory: worktree,
+        worktree: undefined,
+        workspaceName: undefined,
+      })
       return
     }
 
