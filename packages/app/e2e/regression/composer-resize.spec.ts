@@ -105,15 +105,31 @@ test("grows and shrinks the new-session editor without clipping its controls", a
     })
   await expect(card.getByRole("button", { name: "Add images and files", exact: true })).toBeInViewport({ ratio: 1 })
 
+  const resized = await bounds(card)
   await editor.click({ position: { x: 30, y: 120 } })
   await expect(editor).toBeFocused()
   await editor.fill(Array.from({ length: 60 }, (_, i) => `Line ${i}`).join("\n"))
   await expect.poll(() => editor.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0)
+  expect.soft(await editorHeight(editor)).toBe(height + 100)
+  expect.soft((await bounds(card)).y).toBeCloseTo(resized.y, 0)
   await editor.clear()
+  await expect(editor).toHaveText("")
   await expect.poll(() => editorHeight(editor)).toBe(height + 100)
+  expect((await bounds(card)).y).toBeCloseTo(resized.y, 0)
 
   await drag(grip, 50)
   await expect.poll(() => editorHeight(editor)).toBe(height)
+
+  await drag(grip, -50)
+  await expect.poll(() => savedHeight(page, "draftComposerHeight")).toBe(height + 100)
+  await editor.fill("One\nTwo\nThree\nFour")
+  await grip.press("Enter")
+  await expect.poll(() => editorHeight(editor)).toBeGreaterThan(height)
+  const automaticHeight = await editorHeight(editor)
+  const automatic = await bounds(card)
+  await drag(grip, -30)
+  await expect.poll(() => editorHeight(editor)).toBe(automaticHeight + 60)
+  expect((await bounds(card)).y).toBeCloseTo(automatic.y - 30, 0)
 })
 
 test("stops draft growth before it can move only the bottom edge", async ({ page }) => {
@@ -177,23 +193,56 @@ test("a multiline draft gets the same viewport clamp before and after reload", a
   await expect.poll(() => editorHeight(editor)).toBe(clamped)
   await expect.poll(() => bounds(card)).toMatchObject({ y: expect.closeTo(before.y, 0) })
   expect(await savedHeight(page, "draftComposerHeight")).toBe(260)
+
+  await editor.clear()
+  await expect(editor).toHaveText("")
+  expect.soft(await editorHeight(editor)).toBe(clamped)
+  expect.soft((await bounds(card)).y).toBeCloseTo(before.y, 0)
+  await editor.fill(prompt)
+  await expect(editor).toHaveText(prompt)
+  expect(await editorHeight(editor)).toBe(clamped)
+  expect((await bounds(card)).y).toBeCloseTo(before.y, 0)
 })
 
-test("clearing a multiline draft at its height limit does not shrink the editor", async ({ page }) => {
+test("reanchors a manually resized draft when the viewport width changes its line wrapping", async ({ page }) => {
+  await setup(page)
+  await page.goto(draftRoute)
+  const { card, editor, grip } = await composer(page)
+  const prompt = "A sentence that wraps in a narrow composer. ".repeat(7).trim()
+  await editor.fill(prompt)
+  const height = await editorHeight(editor)
+  await drag(grip, -50)
+  await expect.poll(() => editorHeight(editor)).toBe(height + 100)
+  const wide = await bounds(card)
+
+  await page.setViewportSize({ width: 600, height: 1000 })
+
+  await expect.poll(async () => (await bounds(card)).width).toBeLessThan(wide.width)
+  expect(await editorHeight(editor)).toBe(height + 100)
+  const narrow = await bounds(card)
+  await page.reload()
+  await expect(editor).toHaveText(prompt)
+  await expect.poll(() => editorHeight(editor)).toBe(height + 100)
+  expect((await bounds(card)).y).toBeCloseTo(narrow.y, 0)
+})
+
+test("clearing a multiline draft at its height limit does not shrink or move the editor", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1400 })
   await setup(page)
   await page.goto(draftRoute)
-  const { editor, grip } = await composer(page)
+  const { card, editor, grip } = await composer(page)
   await editor.fill(Array.from({ length: 20 }, (_, i) => `Line ${i}`).join("\n"))
   await expect.poll(() => editorHeight(editor)).toBe(180)
   await drag(grip, -700)
   const height = await editorHeight(editor)
   expect(height).toBeGreaterThan(600)
+  const before = await bounds(card)
 
   await editor.clear()
 
   await expect(editor).toHaveText("")
   await expect.poll(() => editorHeight(editor)).toBe(height)
+  expect((await bounds(card)).y).toBeCloseTo(before.y, 0)
 })
 
 test("shrinking the editor keeps a visible caret in the internal scrollport", async ({ page }) => {

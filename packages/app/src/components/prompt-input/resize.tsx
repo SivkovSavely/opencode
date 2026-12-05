@@ -47,14 +47,16 @@ export function createComposerResize(options: {
     const content = options.draft?.content() ?? dock!
 
     let editorWidth = 0
+    let scrollportWidth = 0
     const measureDraft = () => {
       if (!options.draft || !editor.clientWidth) return
-      editorWidth = editor.clientWidth
       // The editor box may already have the manual height (e.g. on reload).
       // Measure the laid-out lines, not that box, for the automatic anchor.
       const style = getComputedStyle(editor)
       const line = parseFloat(style.lineHeight)
       if (!line) return
+      editorWidth = editor.offsetWidth
+      scrollportWidth = editor.clientWidth
       const text = document.createRange()
       text.selectNodeContents(editor)
       const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
@@ -64,7 +66,11 @@ export function createComposerResize(options: {
     const measure = () => {
       // Inactive panels can be mounted but hidden. Never use a zero-size layout as a drag baseline.
       if (!panel.clientHeight || !editor.offsetHeight) return
-      if (options.draft ? editorWidth !== editor.clientWidth : preferred() === undefined) {
+      // Only automatic mode follows wrapping changes caused by scrollbars.
+      const auto = preferred() === undefined
+      if (
+        options.draft ? editorWidth !== editor.offsetWidth || (auto && scrollportWidth !== editor.clientWidth) : auto
+      ) {
         if (options.draft) measureDraft()
         else setAutoHeight(editor.offsetHeight)
       }
@@ -100,7 +106,12 @@ export function createComposerResize(options: {
     untrack(measure)
     onCleanup(() => observer.disconnect())
     if (!options.draft) return
-    const mutations = new MutationObserver(measureDraft)
+    createEffect(() => {
+      if (preferred() === undefined) measureDraft()
+    })
+    const mutations = new MutationObserver(() => {
+      if (preferred() === undefined) measureDraft()
+    })
     mutations.observe(editor, { childList: true, characterData: true, subtree: true })
     const onScroll = () => setScroll(panel.scrollTop)
     onScroll()
