@@ -487,11 +487,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         reset() {
           setStore({ draft: undefined, promoting: undefined })
         },
-        promote(dir: string, session: string, state?: State) {
+        promote(dir: string, session: string, state?: State, background = false) {
           const next = clone(state ?? snapshot())
           if (!next) return
-          const key = handoffKey(serverSDK().scope, dir, session)
+          const key = handoffKey(workspace.scope, dir, session)
           handoff.set(key, next)
+          if (background) return
 
           if (dir === sdk().directory) {
             setSaved("session", session, next)

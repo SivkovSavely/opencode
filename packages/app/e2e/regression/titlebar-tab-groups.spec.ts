@@ -265,6 +265,70 @@ test("groups tabs by project and lets the user add a draft from the group menu",
   await expect(draft.locator("[data-titlebar-tab-title]")).toHaveText("New session")
 })
 
+test("groups drafts by their directory instead of worktree selections", async ({ page }) => {
+  const otherDirectory = "C:/tab-groups-other-project"
+  const workspace = "C:/tab-groups-project/workspaces/external"
+  const secondary = new URL(server)
+  secondary.hostname = "localhost"
+  const otherProject = {
+    ...project,
+    id: "project-tab-groups-other",
+    name: "Other Project",
+    worktree: otherDirectory,
+  }
+  const groupedProject = { ...project, sandboxes: [workspace] }
+  await open(page)
+  await page.route(/\/(?:api\/)?project(?:\/current)?(?:\?.*)?$/, (route) =>
+    route.fulfill({
+      json: new URL(route.request().url()).pathname.endsWith("/current")
+        ? groupedProject
+        : [groupedProject, otherProject],
+      headers: { "access-control-allow-origin": "*" },
+    }),
+  )
+  await page.evaluate(
+    ({ server, directory, workspace, otherDirectory, secondary }) => {
+      const key = "opencode.window.browser.dat:tabs"
+      const stored = JSON.parse(localStorage.getItem(key)!)
+      stored.push(
+        { type: "draft", draftID: "group-local", server, directory, worktree: "main" },
+        { type: "draft", draftID: "group-new", server, directory },
+        { type: "draft", draftID: "group-default", server, directory, worktree: "create" },
+        { type: "draft", draftID: "group-existing", server, directory, worktree: workspace },
+        { type: "draft", draftID: "group-external", server, directory: workspace, worktree: workspace },
+        { type: "draft", draftID: "group-other-project", server, directory: otherDirectory },
+        { type: "draft", draftID: "group-other-server", server: secondary, directory },
+      )
+      localStorage.setItem(key, JSON.stringify(stored))
+      const stateKey = "opencode.global.dat:server"
+      const state = JSON.parse(localStorage.getItem(stateKey)!)
+      state.list.push(secondary)
+      localStorage.setItem(stateKey, JSON.stringify(state))
+    },
+    { server, directory, workspace, otherDirectory, secondary: secondary.toString() },
+  )
+  await page.reload()
+  const draft = (id: string) => page.locator(`[data-tab-key="draft:group-${id}"]`)
+
+  await expect(draft("local")).toBeVisible()
+  await draft("existing").locator("[data-titlebar-tab-link]").click({ button: "right" })
+  await page.getByRole("menuitem", { name: "Group by project", exact: true }).click()
+  const created = page.locator("[data-titlebar-tab-group]").filter({ hasText: project.name })
+  await expect(created).toHaveCount(1)
+  const id = await created.getAttribute("data-group-id")
+  for (const draftID of ["local", "new", "default", "existing", "external"]) {
+    await expect(draft(draftID)).toHaveAttribute("data-group-id", id!)
+  }
+  await expect(draft("other-server")).not.toHaveAttribute("data-group-id", id!)
+
+  await draft("other-project").locator("[data-titlebar-tab-link]").click({ button: "right" })
+  await page.getByRole("menuitem", { name: "Group by project", exact: true }).click()
+  const otherGroup = page.locator("[data-titlebar-tab-group]").filter({ hasText: otherProject.name })
+  await expect(otherGroup).toHaveCount(1)
+  await expect(draft("other-project")).toHaveAttribute("data-group-id", await otherGroup.getAttribute("data-group-id"))
+  await expect(draft("local")).not.toHaveAttribute("data-group-id", await otherGroup.getAttribute("data-group-id"))
+})
+
 for (const modifier of ["Control", "Meta", "Shift"] as const) {
   test(`${modifier} selects tabs on mouse down without navigating`, async ({ page }) => {
     await open(page)

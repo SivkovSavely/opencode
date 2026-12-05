@@ -419,7 +419,7 @@ export function TitlebarTabStrip(props: {
     const id = tabKey(tab)
     const session =
       tab.type === "draft"
-        ? { projectID: "", directory: tab.worktree ?? tab.directory }
+        ? { projectID: "", directory: tab.directory }
         : (sessions[id] ??
           ctx.sync.session.peek(tab.sessionId) ?? { projectID: "", directory: tabs.info[id]?.directory })
     if (!session.directory) return

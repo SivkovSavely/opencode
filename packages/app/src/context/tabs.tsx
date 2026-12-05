@@ -328,18 +328,36 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
           )
         })
       },
-      promoteDraft(draftID: string, session: Omit<SessionTab, "type">) {
+      async promoteDraft(
+        draft: Pick<DraftTab, "draftID" | "server" | "directory">,
+        sessionId: string,
+        handoff: (active: boolean) => void,
+      ) {
+        const key = `draft:${draft.draftID}`
+        const next = { type: "session" as const, server: draft.server, sessionId }
         // Keep the replacement and navigation atomic so /new-session never renders
         // after its backing draft tab has been removed from the store.
-        const active = location.pathname === "/new-session" && location.query.draftId === draftID
-        const next = { type: "session" as const, ...session }
-        void startTransition(() => {
-          setEntries((current) => replaceTab(current, `draft:${draftID}`, next))
-          if (recentKey() === `draft:${draftID}`) setRecentKey(tabKey(next))
+        let replaced = false
+        await startTransition(() => {
+          const current = actions.draft(draft.draftID)
+          if (
+            !current ||
+            current.server !== draft.server ||
+            current.directory !== draft.directory ||
+            closing.has(key) ||
+            !server.list.some((conn) => ServerConnection.key(conn) === draft.server)
+          )
+            return
+          const active = location.pathname === "/new-session" && location.query.draftId === draft.draftID
+          handoff(active)
+          setEntries((current) => replaceTab(current, key, next))
+          replaced = true
+          if (recentKey() === key) setRecentKey(tabKey(next))
           if (active) navigateTab(next)
         })
-        memory.remove(`draft:${draftID}`)
-        removeDraftPersisted(draftID)
+        if (!replaced) return
+        memory.remove(key)
+        removeDraftPersisted(draft.draftID)
       },
       removeTab,
       // User-initiated close: records the tab so it can be reopened.
@@ -456,6 +474,12 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       },
       stateValue<T>(tab: Tab, name: string) {
         return memory.get<T>(tabKey(tab), name)
+      },
+      holdState(tab: SessionTab, name: string) {
+        const key = tabKey(tab)
+        const release = memory.hold(key, name)
+        return (discard = false) =>
+          release(discard || closing.has(key) || !openTabs().some((tab) => tabKey(tab) === key))
       },
     }
 

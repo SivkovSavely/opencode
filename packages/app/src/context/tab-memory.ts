@@ -4,6 +4,7 @@ import { metrics } from "@/diagnostics/metrics"
 type Entry = {
   value: unknown
   dispose: VoidFunction
+  holds: number
 }
 
 export function createTabMemory(owner: Owner | null) {
@@ -11,12 +12,16 @@ export function createTabMemory(owner: Owner | null) {
   let retained = 0
   const stopMetrics = metrics.source(() => ({ "tabs.memoryTabs": entries.size, "tabs.memoryEntries": retained }))
 
-  const remove = (key: string) => {
+  const remove = (key: string, force = false) => {
     const state = entries.get(key)
     if (!state) return
-    for (const entry of state.values()) entry.dispose()
-    entries.delete(key)
-    retained -= state.size
+    for (const [name, entry] of state) {
+      if (entry.holds && !force) continue
+      entry.dispose()
+      state.delete(name)
+      retained--
+    }
+    if (!state.size) entries.delete(key)
   }
 
   return {
@@ -28,15 +33,28 @@ export function createTabMemory(owner: Owner | null) {
       if (!entries.has(key)) entries.set(key, state)
       const existing = state.get(name)
       if (existing) return existing.value as T
-      const entry = createRoot((dispose) => ({ value: init(), dispose }), owner)
+      const entry = createRoot((dispose) => ({ value: init(), dispose, holds: 0 }), owner)
       state.set(name, entry)
       retained++
       return entry.value
     },
+    hold(key: string, name: string) {
+      const state = entries.get(key)
+      const entry = state?.get(name)
+      if (!state || !entry) throw new Error("Cannot retain missing tab state")
+      entry.holds++
+      return (discard: boolean) => {
+        if (--entry.holds || !discard || entries.get(key)?.get(name) !== entry) return
+        entry.dispose()
+        state.delete(name)
+        retained--
+        if (!state.size) entries.delete(key)
+      }
+    },
     remove,
     dispose() {
       stopMetrics()
-      for (const key of entries.keys()) remove(key)
+      for (const key of entries.keys()) remove(key, true)
     },
   }
 }

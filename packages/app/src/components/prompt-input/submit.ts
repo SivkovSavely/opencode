@@ -12,7 +12,13 @@ import { useLayout } from "@/context/layout"
 import { useLocal, type ModelSelection } from "@/context/local"
 import { pendingModelSelectionEdit } from "@/context/model-selection-edit"
 import { usePermission } from "@/context/permission"
-import { type ContextItem, type ImageAttachmentPart, type Prompt, type usePrompt } from "@/context/prompt"
+import {
+  createTabPromptState,
+  type ContextItem,
+  type ImageAttachmentPart,
+  type Prompt,
+  type usePrompt,
+} from "@/context/prompt"
 import { useSDK, type DirectorySDK } from "@/context/sdk"
 import { useSync, type DirectorySync } from "@/context/sync"
 import { Identifier } from "@/utils/id"
@@ -47,6 +53,7 @@ type PendingPrompt = {
 type ActiveSubmission = {
   abort?: AbortController
   session?: { sessionID: string; api: DirectorySDK["api"]["session"] }
+  releasePrompt?: (discard?: boolean) => void
 }
 
 type PendingNewSession = {
@@ -306,7 +313,7 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
 
 type PromptSubmitInput = {
   prompt: ReturnType<typeof usePrompt>
-  info: Accessor<{ id: string } | undefined>
+  info: Accessor<{ id: string; directory?: string } | undefined>
   imageAttachments: Accessor<ImageAttachmentPart[]>
   commentCount: Accessor<number>
   autoAccept: Accessor<boolean>
@@ -477,6 +484,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const active: ActiveSubmission = {}
     activeSubmissions.set(sourceKey, active)
     return handleSubmitBody(draftID, sourceKey, active, delivery).finally(() => {
+      active.releasePrompt?.()
       submitting.delete(sourceKey)
       if (activeSubmissions.get(sourceKey) === active) activeSubmissions.delete(sourceKey)
       if (destinationKey() === sourceKey || !activeSubmissions.has(destinationKey())) setPreparing(false)
@@ -502,13 +510,12 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const projectID = project?.id
     const canonicalDirectory = project?.worktree
     const creationSource = project?.vcs === "git" ? canonicalDirectory : undefined
-    const initialDraft = initialDraftID ? tabs.draft(initialDraftID) : undefined
-    const initialDraftServer = initialDraft?.server
-    const initialDraftDirectory = initialDraft?.directory
+    const origin = initialDraftID ? tabs.draft(initialDraftID) : undefined
+    const initialDraft = origin && { draftID: origin.draftID, server: origin.server, directory: origin.directory }
     const draftUnchanged = () => {
       if (!initialDraftID) return true
       const draft = tabs.draft(initialDraftID)
-      return !!draft && draft.server === initialDraftServer && draft.directory === initialDraftDirectory
+      return !!initialDraft && draft?.server === initialDraft.server && draft.directory === initialDraft.directory
     }
     const target = prompt.capture()
     const submission = createPromptSubmissionState({
@@ -925,6 +932,40 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         })
       }
     }
+    const directory = session?.directory || sessionDirectory
+    const destinationTab =
+      session && initialDraft && controller && !controller.signal.aborted
+        ? { type: "session" as const, server: initialDraft.server, sessionId: session.id }
+        : undefined
+    const nextPrompt = destinationTab
+      ? createTabPromptState(tabs, destinationTab, sourceSDK.scope, {
+          dir: base64Encode(directory),
+          id: destinationTab.sessionId,
+        })
+      : undefined
+    if (destinationTab && nextPrompt && controller) {
+      // Keep using the canonical composer if the destination tab is closed and reopened during admission.
+      const release = tabs.holdState(destinationTab, "prompt")
+      active.releasePrompt = release
+      const signal = controller.signal
+      const { promise: aborted, resolve: cancel } = Promise.withResolvers<void>()
+      const onAbort = () => cancel()
+      signal.addEventListener("abort", onAbort, { once: true })
+      // Hydrate before admission: a storage error must not turn a successfully sent
+      // message into a retryable draft or overwrite an unread destination composer.
+      try {
+        if (!nextPrompt.ready()) await Promise.race([nextPrompt.ready.promise, aborted])
+      } catch (error) {
+        release(true)
+        active.releasePrompt = undefined
+        if (!signal.aborted) {
+          showToast({ title: language.t("common.requestFailed"), description: errorMessage(error) })
+          return
+        }
+      } finally {
+        signal.removeEventListener("abort", onAbort)
+      }
+    }
     if (controller?.signal.aborted) {
       if (createdNewSession && session) {
         await sessionApi.remove({ sessionID: session.id, directory: sessionDirectory }).catch(() => {})
@@ -975,55 +1016,60 @@ export function createPromptSubmit(input: PromptSubmitInput) {
 
     const promoteSession = async () => {
       if (!isNewSession) return
-      if (destinationKey() !== initialKey) {
-        local.session.promote(sessionDirectory, session.id, {
-          agent,
-          model,
-          variant: variant ?? null,
-        })
-        if (draftUnchanged() && clearInput(true) && enqueue) clearContext(submission.target())
+      const finish = () => {
         if (pendingNewSessions.get(initialKey)?.session?.id === session.id) {
           pendingNewSessions.delete(initialKey)
         }
-        return
       }
-      if (!draftUnchanged()) return
-      const unchanged = submission.unchanged()
-      submission.retarget(prompt.capture({ dir: base64Encode(sessionDirectory), id: session.id }))
-      if (!enqueue || unchanged) {
-        for (const item of commentItems) {
-          const current = submission
-            .target()
-            .context.items()
-            .find((candidate) => candidate.key === item.key)
-          if (current && JSON.stringify(current) === JSON.stringify(item)) {
-            submission.target().context.remove(item.key)
+      const selection = { agent, model, variant: variant ?? null }
+      const handoffPrompt = (next: typeof target, active: boolean, keepDestination = false) => {
+        const unchanged = submission.unchanged()
+        submission.retarget(next, keepDestination)
+        if (!keepDestination && (!enqueue || unchanged)) {
+          for (const item of commentItems) {
+            const current = next.context.items().find((candidate) => candidate.key === item.key)
+            if (current && JSON.stringify(current) === JSON.stringify(item)) next.context.remove(item.key)
           }
         }
-      }
-      clearInput(true)
-      if (enqueue && unchanged) {
-        clearContext(submission.target())
-        clearContext(target)
+        if (active) clearInput(true)
+        else submission.clear(true)
+        if (enqueue && unchanged) {
+          if (!keepDestination) clearContext(next)
+          clearContext(target)
+        }
       }
 
+      if (initialDraftID) {
+        finish()
+        // Settings belong to the admitted session even if no draft remains to replace.
+        if (shouldAutoAccept) permissionState.enableAutoAccept(session.id, directory)
+        local.session.promote(directory, session.id, selection, true)
+        if (initialDraft && nextPrompt && draftUnchanged()) {
+          await tabs.promoteDraft(initialDraft, session.id, (active) => {
+            const next = nextPrompt.capture()
+            handoffPrompt(next, active, next.dirty() || next.context.items().length > 0)
+            if (active) layout.handoff.setTabs(base64Encode(directory), session.id)
+          })
+        }
+        return
+      }
+
+      if (destinationKey() !== initialKey) {
+        local.session.promote(sessionDirectory, session.id, selection)
+        if (clearInput(true) && enqueue) clearContext(submission.target())
+        return finish()
+      }
+
+      handoffPrompt(prompt.capture({ dir: base64Encode(sessionDirectory), id: session.id }), true)
       await startTransition(() => {
         if (shouldAutoAccept) permissionState.enableAutoAccept(session.id, sessionDirectory)
-        local.session.promote(sessionDirectory, session.id, {
-          agent,
-          model,
-          variant: variant ?? null,
-        })
-        if (destinationKey() !== initialKey || !draftUnchanged()) return
+        local.session.promote(sessionDirectory, session.id, selection)
+        if (destinationKey() !== initialKey) return
         layout.handoff.setTabs(base64Encode(sessionDirectory), session.id)
-        if (initialDraftID && initialDraftServer)
-          tabs.promoteDraft(initialDraftID, { server: initialDraftServer, sessionId: session.id })
-        else navigate(`/${base64Encode(sessionDirectory)}/session/${session.id}`)
+        navigate(`/${base64Encode(sessionDirectory)}/session/${session.id}`)
       })
-      if (!initialDraftID) input.onNewSessionWorktreeReset?.()
-      if (pendingNewSessions.get(initialKey)?.session?.id === session.id) {
-        pendingNewSessions.delete(initialKey)
-      }
+      input.onNewSessionWorktreeReset?.()
+      finish()
     }
 
     if (enqueue) {

@@ -14,6 +14,33 @@ const project = {
   time: { created: 1, updated: 1 },
   sandboxes: [],
 }
+
+test("moves edits made during admission into the promoted background session", async ({ page }) => {
+  const input = await open(page, { drafts: 2 })
+  const admission = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+    admission.resolve()
+    await release.promise
+    await route.fallback()
+  })
+  try {
+    await input.fill("submitted prompt")
+    await page.getByRole("button", { name: "Send", exact: true }).click()
+    await admission.promise
+    await input.fill("later unsent edit")
+    await switchDraft(page, draftIDs[1]!)
+    await input.fill("other draft")
+    release.resolve()
+    const accepted = page.locator('[data-titlebar-tab-link][href$="/session/ses_created_local"]')
+    await expect(accepted).toHaveCount(1)
+    await expect(input).toHaveText("other draft")
+    await accepted.click()
+    await expect(input).toHaveText("later unsent edit")
+  } finally {
+    release.resolve()
+  }
+})
 const otherProject = {
   id: "proj_workspace_regression_other",
   worktree: `${root}-other-project`,
@@ -839,6 +866,8 @@ test("a delayed session creation failure leaves both drafts' selections and prom
 test("restores the in-flight lock when a draft returns to its original project", async ({ page }) => {
   const input = await open(page, { projects: [project, otherProject], worktree: sandbox })
   const release = Promise.withResolvers<void>()
+  const admission = Promise.withResolvers<void>()
+  const admit = Promise.withResolvers<void>()
   let sessionCreates = 0
   const prompts: string[] = []
   await page.route(/\/session(?:\?.*)?$/, async (route) => {
@@ -853,6 +882,11 @@ test("restores the in-flight lock when a draft returns to its original project",
   })
   page.on("request", (request) => {
     if (request.method() === "POST" && pathname(request.url()).endsWith("/prompt_async")) prompts.push(request.url())
+  })
+  await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+    admission.resolve()
+    await admit.promise
+    await route.fallback()
   })
 
   await input.fill("one send while switching projects and back")
@@ -876,14 +910,17 @@ test("restores the in-flight lock when a draft returns to its original project",
         }, draftIDs[0]),
       )
       .toBe(directory)
-    if (directory === otherProject.worktree) await expect(page.getByRole("button", { name: "Send" })).toBeVisible()
+    if (directory === otherProject.worktree) {
+      await expect(page.getByRole("button", { name: "Send" })).toBeVisible()
+      release.resolve()
+      await admission.promise
+    }
   }
   await expect(page.getByRole("button", { name: "Stop" })).toBeVisible()
   await input.press("Enter")
   expect(sessionCreates).toBe(1)
-  expect(prompts).toEqual([])
-
-  release.resolve()
+  expect(prompts).toHaveLength(1)
+  admit.resolve()
   await expect(page).toHaveURL(/\/session\/ses_created_existing$/)
   await expect.poll(() => prompts).toHaveLength(1)
   expect(sessionCreates).toBe(1)
@@ -969,4 +1006,304 @@ test("shows the existing draft workspace in its two-line subtitle", async ({ pag
   await expect(slot.locator('[data-slot="tab-project"]')).toHaveText(
     "workspace-draft-project · workspace-draft-project-existing",
   )
+})
+
+for (const selection of ["New", "Local", "existing"] as const) {
+  test(`keeps the active draft stable while ${selection} workspace admission is held`, async ({ page }) => {
+    const input = await open(page, { drafts: 2, worktrees: [sandbox] })
+    if (selection === "New") await nameWorkspace(page, "Local", "Admission Workspace")
+    if (selection === "existing") {
+      await workspaceButton(page, "Local").click()
+      await page.getByRole("menuitem", { name: "Workspace…", exact: true }).click()
+      await page.getByRole("menuitem", { name: "workspace-draft-project-existing", exact: true }).click()
+    }
+
+    const admission = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+      admission.resolve()
+      await release.promise
+      await route.fallback()
+    })
+
+    const submitted = "submit draft A once"
+    const edits = "unsent edits for draft B"
+    const acceptedID =
+      selection === "New" ? "ses_created_1" : selection === "existing" ? "ses_created_existing" : "ses_created_local"
+    const acceptedTab = page.locator("[data-titlebar-tab-slot]").filter({
+      has: page.locator(`[data-titlebar-tab-link][href$="/session/${acceptedID}"]`),
+    })
+    const creates: string[] = []
+    const prompts: string[] = []
+    page.on("request", (request) => {
+      if (request.method() !== "POST") return
+      const path = pathname(request.url())
+      if (path === "/session") creates.push(request.url())
+      if (path.endsWith("/prompt_async")) prompts.push(request.url())
+    })
+
+    try {
+      await input.fill(submitted)
+      await page.getByRole("button", { name: "Send", exact: true }).click()
+      await admission.promise
+      await expect(page.getByRole("button", { name: "Stop" })).toBeVisible()
+      await expect(page).toHaveURL(new RegExp(`/new-session\\?draftId=${draftIDs[0]}$`))
+      await expect(draftTab(page, draftIDs[0]!)).toHaveCount(1)
+      expect(creates).toHaveLength(1)
+      expect(prompts).toHaveLength(1)
+
+      await switchDraft(page, draftIDs[1]!)
+      await input.fill("draft B stays independent")
+      await expect(input).toBeFocused()
+      await expect(workspaceButton(page, "Local")).toBeVisible()
+      await switchDraft(page, draftIDs[0]!)
+      await expect(input).toHaveText(submitted)
+      await switchDraft(page, draftIDs[1]!)
+      await input.fill(edits)
+      await expect(page).toHaveURL(new RegExp(`/new-session\\?draftId=${draftIDs[1]}$`))
+      await expect(input).toHaveText(edits)
+      await expect(input).toBeFocused()
+      await expect(workspaceButton(page, "Local")).toBeVisible()
+
+      release.resolve()
+      await expect(page).toHaveURL(new RegExp(`/new-session\\?draftId=${draftIDs[1]}$`))
+      await expect(draftTab(page, draftIDs[0]!)).toHaveCount(0)
+      await expect(acceptedTab).toHaveCount(1)
+      await expect(acceptedTab.locator("[data-titlebar-tab-title]")).toHaveText(session.title)
+      await expect.poll(() => prompts).toHaveLength(1)
+      expect(
+        JSON.parse(await page.evaluate(() => localStorage.getItem("opencode.window.browser.dat:tabs")!)),
+      ).toContainEqual(expect.objectContaining({ type: "session", sessionId: acceptedID }))
+
+      await expect(input).toHaveText(edits)
+      await expect(input).toBeFocused()
+      await expect(workspaceButton(page, "Local")).toBeVisible()
+      await expect(acceptedTab).toHaveCount(1)
+      expect(creates).toHaveLength(1)
+      expect(prompts).toHaveLength(1)
+      expect(new URL(creates[0]!).searchParams.get("directory")).toBe(
+        selection === "existing" ? sandbox : selection === "New" ? `${root}-created` : root,
+      )
+    } finally {
+      release.resolve()
+    }
+  })
+}
+
+test("does not restore a submitted draft closed before admission completes", async ({ page }) => {
+  const input = await open(page, { drafts: 2 })
+  const admission = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+    admission.resolve()
+    await release.promise
+    await route.fallback()
+  })
+  const creates: string[] = []
+  const prompts: Request[] = []
+  page.on("request", (request) => {
+    if (request.method() !== "POST") return
+    const path = pathname(request.url())
+    if (path === "/session") creates.push(request.url())
+    if (path.endsWith("/prompt_async")) prompts.push(request)
+  })
+
+  try {
+    await input.fill("submit before closing draft")
+    await page.getByRole("button", { name: "Send", exact: true }).click()
+    await admission.promise
+    await draftTab(page).locator("[data-titlebar-tab-link]").click({ button: "right" })
+    await page.getByRole("menuitem", { name: "Close tab", exact: true }).click()
+    await expect(draftTab(page)).toHaveCount(0)
+    await expect(page).toHaveURL(new RegExp(`/new-session\\?draftId=${draftIDs[1]}$`))
+
+    const accepted = page.waitForResponse(
+      (response) => pathname(response.url()).endsWith("/prompt_async") && response.status() === 200,
+    )
+    release.resolve()
+    await accepted
+    await expect(page).toHaveURL(new RegExp(`/new-session\\?draftId=${draftIDs[1]}$`))
+    await expect(draftTab(page, draftIDs[1]!)).toHaveCount(1)
+    await expect(draftTab(page)).toHaveCount(0)
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          JSON.parse(localStorage.getItem("opencode.window.browser.dat:tabs")!).map(
+            (tab: { type: string; draftID?: string; sessionId?: string }) =>
+              tab.type === "draft" ? `draft:${tab.draftID}` : `session:${tab.sessionId}`,
+          ),
+        ),
+      )
+      .toEqual([`draft:${draftIDs[1]}`, `session:${sessionID}`])
+    await expect(input).toHaveText("")
+    expect(creates).toHaveLength(1)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]!.postDataJSON()).toMatchObject({ parts: [{ type: "text", text: "submit before closing draft" }] })
+  } finally {
+    release.resolve()
+  }
+})
+
+test("promotes a submitted draft after returning to its project during held admission", async ({ page }) => {
+  const input = await open(page, { drafts: 2, projects: [project, otherProject] })
+  const admission = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+    admission.resolve()
+    await release.promise
+    await route.fallback()
+  })
+
+  try {
+    await input.fill("keep draft A after changing projects")
+    await page.getByRole("button", { name: "Send", exact: true }).click()
+    await admission.promise
+    for (const directory of [otherProject.worktree, root]) {
+      await page.locator('[data-action="prompt-project"]').click()
+      const option = page.locator(`[data-option-key="project::${encodeURIComponent(directory)}"]`)
+      await option.click()
+      await expect(option).toBeHidden()
+    }
+    await expect(draftTab(page).locator('[data-slot="tab-project"]')).toHaveText(project.name)
+
+    const accepted = page.waitForResponse(
+      (response) => pathname(response.url()).endsWith("/prompt_async") && response.status() === 200,
+    )
+    release.resolve()
+    await accepted
+    await expect(page).toHaveURL(/\/session\/ses_created_local$/)
+    await expect(draftTab(page, draftIDs[0]!)).toHaveCount(0)
+    await expect(input).toHaveText("")
+  } finally {
+    release.resolve()
+  }
+})
+
+test("merges held-admission edits into an already-open destination session", async ({ page }) => {
+  const input = await open(page, { drafts: 2 })
+  await page.route(/\/session(?:\?.*)?$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback()
+    return route.fulfill({ json: session, headers: { "access-control-allow-origin": "*" } })
+  })
+  const admission = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+    admission.resolve()
+    await release.promise
+    await route.fallback()
+  })
+
+  try {
+    await input.fill("submitted prompt")
+    await page.getByRole("button", { name: "Send", exact: true }).click()
+    await admission.promise
+    await input.fill("later source edit")
+    await page.locator(`[data-titlebar-tab-link][href$="/session/${sessionID}"]`).click()
+    const destination = page.locator('[data-component="prompt-input"][contenteditable]')
+    await expect(destination).toBeEditable()
+    await destination.fill("later destination edit")
+    await page.locator(`[data-titlebar-tab-link][href$="/session/${sessionID}"]`).click({ button: "right" })
+    await page.getByRole("menuitem", { name: "Close tab", exact: true }).click()
+    await expect(page.locator(`[data-titlebar-tab-link][href$="/session/${sessionID}"]`)).toHaveCount(0)
+    await page.getByRole("button", { name: "Home", exact: true }).click()
+    const sessionRow = page.locator('[data-component="home-session-row"]').filter({ hasText: session.title })
+    await expect(sessionRow).toBeVisible()
+    await sessionRow.click()
+    const reopened = page.locator('[data-component="prompt-input"][contenteditable]')
+    await expect(reopened).toBeEditable()
+    await expect(reopened).toHaveText("later destination edit")
+
+    release.resolve()
+    await expect(page).toHaveURL(new RegExp(`/session/${sessionID}$`))
+    await expect(reopened).toHaveText("later destination edit\n\nlater source edit")
+  } finally {
+    release.resolve()
+  }
+})
+
+test("replaces an inactive draft in its collapsed group after background admission", async ({ page }) => {
+  const input = await open(page, { drafts: 2 })
+  await page.evaluate((ids) => {
+    const key = "opencode.window.browser.dat:tabs"
+    const tabs = JSON.parse(localStorage.getItem(key)!)
+    localStorage.setItem(
+      key,
+      JSON.stringify([
+        {
+          type: "group",
+          id: "group:workspace-drafts",
+          name: "Workspace drafts",
+          color: "blue",
+          collapsed: true,
+          tabs: tabs.slice(0, 2),
+        },
+        tabs[2],
+      ]),
+    )
+    history.replaceState(null, "", `/new-session?draftId=${ids[0]}`)
+  }, draftIDs)
+  await page.reload()
+  await expect(page).toHaveURL(new RegExp(`/new-session\\?draftId=${draftIDs[0]}$`))
+  const group = page.locator('[data-titlebar-tab-group][data-group-id="group:workspace-drafts"]')
+  await expect(group).toBeVisible()
+  await expect(group.locator("[data-titlebar-tab-group-toggle]")).toHaveAttribute("aria-expanded", "false")
+
+  const admission = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+    admission.resolve()
+    await release.promise
+    await route.fallback()
+  })
+  const creates: string[] = []
+  const prompts: Request[] = []
+  page.on("request", (request) => {
+    if (request.method() !== "POST") return
+    const path = pathname(request.url())
+    if (path === "/session") creates.push(request.url())
+    if (path.endsWith("/prompt_async")) prompts.push(request)
+  })
+
+  try {
+    await input.fill("accepted from collapsed group")
+    await page.getByRole("button", { name: "Send", exact: true }).click()
+    await admission.promise
+    await page.locator(`[data-titlebar-tab-link][href$="/session/${sessionID}"]`).click()
+    await expect(page).toHaveURL(new RegExp(`/session/${sessionID}$`))
+    const admitted = page.waitForResponse(
+      (response) => pathname(response.url()).endsWith("/prompt_async") && response.status() === 200,
+    )
+    release.resolve()
+    await admitted
+
+    const accepted = page.locator('[data-titlebar-tab-slot][data-group-id="group:workspace-drafts"]').filter({
+      has: page.locator('[data-titlebar-tab-link][href$="/session/ses_created_local"]'),
+    })
+    await expect(accepted).toHaveCount(1)
+    await expect(draftTab(page, draftIDs[0]!)).toHaveCount(0)
+    await expect(draftTab(page, draftIDs[1]!)).toHaveAttribute("data-group-id", "group:workspace-drafts")
+    await expect(page).toHaveURL(new RegExp(`/session/${sessionID}$`))
+    await expect(group.locator("[data-titlebar-tab-group-toggle]")).toHaveAttribute("aria-expanded", "false")
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("opencode.window.browser.dat:tabs")!)))
+      .toEqual([
+        expect.objectContaining({
+          type: "group",
+          id: "group:workspace-drafts",
+          collapsed: true,
+          tabs: [
+            expect.objectContaining({ type: "session", sessionId: "ses_created_local" }),
+            expect.objectContaining({ type: "draft", draftID: draftIDs[1] }),
+          ],
+        }),
+        expect.objectContaining({ type: "session", sessionId: sessionID }),
+      ])
+    expect(creates).toHaveLength(1)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]!.postDataJSON()).toMatchObject({
+      parts: [{ type: "text", text: "accepted from collapsed group" }],
+    })
+  } finally {
+    release.resolve()
+  }
 })

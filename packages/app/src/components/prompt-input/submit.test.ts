@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "
 import { createStore } from "solid-js/store"
 import type { ContextItem, ImageAttachmentPart, Prompt, PromptScope, PromptStore } from "@/context/prompt"
 import type { ModelSelection } from "@/context/local"
+import { createTabMemory } from "@/context/tab-memory"
 import { markModelSelectionEdit, pendingModelSelectionEdit } from "@/context/model-selection-edit"
 import { ServerScope } from "@/utils/server-scope"
 import { Worktree as WorktreeState } from "@/utils/worktree"
@@ -36,6 +37,7 @@ const sentShell: Array<{ sessionID: string; id?: string; command: string }> = []
 const syncedDirectories: string[] = []
 const promotedDrafts: Array<{ draftID: string; server: string; sessionId: string }> = []
 const draftState = new Map<string, unknown>()
+let destinationState: ReturnType<typeof createTabMemory>
 const sentPrompts: string[] = []
 const promptInputs: unknown[] = []
 const sentCommands: unknown[] = []
@@ -67,6 +69,7 @@ let params: { id?: string } = {}
 let search: { draftId?: string } = {}
 let selected = "/repo/worktree-a"
 let draftDirectory = "/repo/main"
+let draftProject = "/repo"
 let project: { id: string; worktree: string; vcs: string } | undefined
 let variant: string | undefined
 let selectedVariant: string | null | undefined
@@ -130,7 +133,7 @@ const prompt = {
   ready: Object.assign(() => true, { promise: Promise.resolve(true) }),
   current: () => promptValue,
   cursor: () => 0,
-  dirty: () => true,
+  dirty: () => promptValue.some((part) => part.type !== "text" || part.content.length > 0),
   model: {
     current: () => undefined,
     set: () => undefined,
@@ -147,10 +150,12 @@ const prompt = {
 }
 
 let sessionPrompt: typeof prompt | undefined
+let sessionPromptReady: () => (() => boolean) & { promise: Promise<boolean> } = () => prompt.ready
 sessionPrompt = {
   ...prompt,
   context: contextFor(sessionContextItems),
   current: () => sessionPromptValue,
+  dirty: () => sessionPromptValue.some((part) => part.type !== "text" || part.content.length > 0),
   cursor: () => sessionPromptValue.reduce((sum, part) => sum + ("content" in part ? part.content.length : 0), 0),
   reset: () => {
     sessionPromptValue = [{ type: "text", content: "", start: 0, end: 0 }]
@@ -204,6 +209,7 @@ const clientFor = (directory: string) => {
         interrupt: async (input: { sessionID: string }) => {
           interrupted.push(input.sessionID)
         },
+        remove: async () => ({ data: true }),
       },
     },
     session: {
@@ -348,20 +354,32 @@ beforeAll(async () => {
 
   mock.module("@/context/tabs", () => ({
     useTabs: () => ({
-      draft: (draftID: string) => ({ draftID, server: "project-server", directory: "/repo" }),
+      draft: (draftID: string) => ({ draftID, server: "project-server", directory: draftProject }),
       state: (tab: { draftID: string }, name: string, init: () => unknown) => {
         const key = JSON.stringify([tab.draftID, name])
         if (!draftState.has(key)) draftState.set(key, init())
         return draftState.get(key)
       },
-      promoteDraft: (draftID: string, session: { server: string; sessionId: string }) => {
-        promotedDrafts.push({ draftID, ...session })
+      holdState: (tab: { sessionId: string }, name: string) => {
+        const release = destinationState.hold(tab.sessionId, name)
+        return (discard = false) =>
+          release(discard || !promotedDrafts.some((draft) => draft.sessionId === tab.sessionId))
+      },
+      promoteDraft: (
+        draft: { draftID: string; server: string },
+        sessionId: string,
+        handoff: (active: boolean) => void,
+      ) => {
+        handoff(search.draftId === draft.draftID)
+        promotedDrafts.push({ draftID: draft.draftID, server: draft.server, sessionId })
       },
     }),
   }))
 
   mock.module("@/context/prompt", () => ({
     usePrompt: () => prompt,
+    createTabPromptState: (_: unknown, tab: { sessionId: string }) =>
+      destinationState.ensure(tab.sessionId, "prompt", () => ({ ...sessionPrompt!, ready: sessionPromptReady() })),
   }))
 
   mock.module("@/context/layout", () => ({
@@ -508,6 +526,8 @@ beforeEach(() => {
   promoted.length = 0
   promotedDrafts.length = 0
   draftState.clear()
+  destinationState?.dispose()
+  destinationState = createTabMemory(null)
   sentPrompts.length = 0
   promptInputs.length = 0
   sentCommands.length = 0
@@ -519,6 +539,7 @@ beforeEach(() => {
   syncedDirectories.length = 0
   selected = "/repo/worktree-a"
   draftDirectory = "/repo/main"
+  draftProject = "/repo"
   project = { id: "project", worktree: "/repo/main", vcs: "git" }
   variant = undefined
   selectedVariant = undefined
@@ -544,6 +565,7 @@ beforeEach(() => {
   currentPathname = "/repo/main/session"
   promptResets = 0
   sessionPromptValue = [{ type: "text", content: "", start: 0, end: 0 }]
+  sessionPromptReady = () => prompt.ready
   serverSessionSyncs = 0
   removedWorktrees.length = 0
   interrupted.length = 0
@@ -1210,7 +1232,57 @@ describe("native queue submission", () => {
     expect(optimistic).toHaveLength(0)
     expect(toasts).toEqual([{ title: "queue.queued", variant: "success", duration: 3000 }])
   })
-  test("does not promote another draft sharing the new-session pathname during queue admission", async () => {
+  test("promotes the originating draft without handing off the active composer after queue admission", async () => {
+    selected = "main"
+    currentPathname = "/new-session"
+    search.draftId = "draft-a"
+    sessionIDOverride = "session-a"
+    const release = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    queueGate = release.promise
+    queueStarted = () => started.resolve()
+    const setMode = mock(() => undefined)
+    const request = createSubmit({ setMode, autoAccept: () => true }).handleSubmit(new Event("submit"), "queue")
+    await started.promise
+    search.draftId = "draft-b"
+    permissionServer = "server-b"
+    promptValue = [text("unsent edit to draft a")]
+    release.resolve()
+    await request
+    expect(promotedDrafts).toEqual([{ draftID: "draft-a", server: "project-server", sessionId: "session-a" }])
+    expect(navigated).toEqual([])
+    expect(setMode).not.toHaveBeenCalled()
+    expect(sessionPromptValue).toEqual([text("unsent edit to draft a")])
+    expect(enabledAutoAccept).toEqual([{ server: "server-a", sessionID: "session-a", directory: "/repo/main" }])
+  })
+  test("keeps independent edits in both composers when the destination opens before admission", async () => {
+    selected = "main"
+    currentPathname = "/new-session"
+    search.draftId = "draft-a"
+    sessionIDOverride = "session-a"
+    promptContextItems.push({ key: "a.ts:sent", type: "file", path: "a.ts", commentID: "sent", comment: "sent" })
+    const release = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    queueGate = release.promise
+    queueStarted = () => started.resolve()
+    const request = createSubmit().handleSubmit(new Event("submit"), "queue")
+    await started.promise
+    currentPathname = "/repo/session/session-a"
+    search.draftId = undefined
+    promptValue = [text("unsent source edit")]
+    sessionPromptValue = [text("unsent session edit")]
+    promptContextItems.push({ key: "b.ts:later", type: "file", path: "b.ts", commentID: "later", comment: "later" })
+    sessionContextItems.push({ key: "c.ts:other", type: "file", path: "c.ts", commentID: "other", comment: "other" })
+    release.resolve()
+    await request
+    expect(promotedDrafts).toEqual([{ draftID: "draft-a", server: "project-server", sessionId: "session-a" }])
+    expect(sessionPromptValue.map((part) => ("content" in part ? part.content : "")).join("")).toBe(
+      "unsent session edit\n\nunsent source edit",
+    )
+    expect(queuedInputs).toHaveLength(1)
+    expect(sessionContextItems.map((item) => item.key)).toEqual(["c.ts:other", "b.ts:later"])
+  })
+  test("does not replace a draft repurposed during queue admission", async () => {
     selected = "main"
     currentPathname = "/new-session"
     search.draftId = "draft-a"
@@ -1220,14 +1292,56 @@ describe("native queue submission", () => {
     queueStarted = () => started.resolve()
     const request = createSubmit().handleSubmit(new Event("submit"), "queue")
     await started.promise
-    search.draftId = "draft-b"
-    promptValue = [{ type: "text", content: "draft b remains here", start: 0, end: 20 }]
+    draftProject = "/other"
+    promptValue = [text("unsent edit in the other project")]
     release.resolve()
     await request
+    expect(queuedInputs).toHaveLength(1)
     expect(promotedDrafts).toEqual([])
     expect(navigated).toEqual([])
-    expect(promptValue[0]).toMatchObject({ content: "draft b remains here" })
-    expect(sessionPromptValue[0]).toMatchObject({ content: "" })
+    expect(promptValue).toEqual([text("unsent edit in the other project")])
+  })
+  test("does not admit an initial prompt until the destination composer is readable", async () => {
+    selected = "main"
+    currentPathname = "/new-session"
+    search.draftId = "draft-a"
+    sessionIDOverride = "session-a"
+    sessionPromptReady = () => Object.assign(() => false, { promise: Promise.reject(new Error("read failed")) })
+    const submit = createSubmit()
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs).toHaveLength(0)
+    expect(promotedDrafts).toHaveLength(0)
+    expect(promptValue).toEqual([text("ls")])
+    sessionPromptReady = () => prompt.ready
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(createdSessions).toHaveLength(1)
+    expect(queuedInputs).toHaveLength(1)
+    expect(promotedDrafts).toHaveLength(1)
+  })
+  test("Stop releases a draft whose destination composer is still loading", async () => {
+    selected = "main"
+    currentPathname = "/new-session"
+    search.draftId = "draft-a"
+    sessionIDOverride = "session-a"
+    const loading = Promise.withResolvers<boolean>()
+    const started = Promise.withResolvers<void>()
+    sessionPromptReady = () => {
+      started.resolve()
+      return Object.assign(() => false, { promise: loading.promise })
+    }
+    const submit = createSubmit()
+    const pending = submit.handleSubmit(new Event("submit"), "queue")!
+    await started.promise
+    await submit.abort()
+    await pending
+    expect(queuedInputs).toHaveLength(0)
+    expect(promotedDrafts).toHaveLength(0)
+    expect(promptValue).toEqual([text("ls")])
+    sessionPromptReady = () => prompt.ready
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs).toHaveLength(1)
+    expect(promotedDrafts).toHaveLength(1)
+    loading.resolve(true)
   })
   test("does not reuse another draft's prepared session after failed admission", async () => {
     selected = "main"
