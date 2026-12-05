@@ -1343,12 +1343,12 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
       resultAssistantMessageID: result?.row.id ?? null,
       resultState: !result
         ? "none"
-        : interruptedResources.some(
-              (resource) => resource.liveness !== "dead" && resource.liveness !== "not_applicable",
-            )
-          ? "uncertain"
-          : resultInfo.error
-            ? "error"
+        : resultInfo.error
+          ? "error"
+          : interruptedResources.some(
+                (resource) => resource.liveness !== "dead" && resource.liveness !== "not_applicable",
+              )
+            ? "uncertain"
             : typeof resultInfo.finish === "string" &&
                 (!["tool-calls", "unknown"].includes(resultInfo.finish) || resultInfo.structured !== undefined)
               ? "completed"
@@ -1386,6 +1386,42 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
   }
 })
 
+export const hasCompletedChildResult = Effect.fn("SessionHandoffRecovery.hasCompletedChildResult")(function* (
+  database: Connection,
+  child: TaskDescendant,
+) {
+  if (!child.resultAssistantMessageID) return false
+  const row = yield* database.db.get<{ data: string }>(sql`SELECT data FROM message
+    WHERE id=${child.resultAssistantMessageID} AND session_id=${child.childSessionID}`)
+  if (!row) return false
+  const message = object(json(row.data))
+  if (
+    message.role !== "assistant" ||
+    !!message.error ||
+    typeof object(message.time).completed !== "number" ||
+    !(message.finish === "stop" || (message.finish === "tool-calls" && message.structured !== undefined))
+  )
+    return false
+  const parts = yield* database.db.all<{ id: string; data: string }>(sql`SELECT id,data FROM part
+    WHERE message_id=${child.resultAssistantMessageID} AND session_id=${child.childSessionID}
+      AND json_extract(data,'$.type')='tool'`)
+  for (const part of parts) {
+    const tool = object(json(part.data))
+    const state = object(tool.state)
+    if (
+      state.status === "pending" ||
+      state.status === "running" ||
+      (state.status === "error" &&
+        !(
+          object(state.metadata).interrupted === true &&
+          child.interruptedResources.some((resource) => resource.partID === part.id)
+        ))
+    )
+      return false
+  }
+  return true
+})
+
 export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
   database: Connection,
   input: {
@@ -1397,6 +1433,7 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
     recoveryRevision?: number
     legacyResourceReconciliations?: readonly SessionHandoffV1.LegacyResourceReconciliation[]
     agentReconciliation?: boolean
+    interruptedToolRecovery?: boolean
   },
   liveness: (sessionID: string) => Effect.Effect<Liveness>,
   rootTransition: (database: Connection) => Effect.Effect<A, E>,
@@ -1480,6 +1517,35 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
             ["bash", "shell"].includes(resource.tool),
         )
         const reconciliations = input.legacyResourceReconciliations ?? []
+        if (
+          input.interruptedToolRecovery &&
+          (input.agentReconciliation ||
+            terminalRoot ||
+            !input.requestID ||
+            input.recoveryRevision === undefined ||
+            reconciliations.length ||
+            children.length ||
+            resources.length === 0 ||
+            snapshot.descendants.some(
+              (child) =>
+                child.proof !== "verified" ||
+                child.state !== "terminal" ||
+                child.ownerLiveness !== "dead" ||
+                (child.resultState !== "completed" &&
+                  !(child.resultState === "uncertain" && child.interruptedResources.length > 0)),
+            ))
+        )
+          return yield* new RecoveryError({ code: "unresolved_resource" })
+        if (input.interruptedToolRecovery)
+          for (const child of snapshot.descendants)
+            if ((yield* liveness(child.childSessionID)) !== "dead")
+              return yield* new RecoveryError({
+                code: child.ownerLiveness === "live" ? "owner_live" : "owner_unknown",
+              })
+        if (input.interruptedToolRecovery)
+          for (const child of snapshot.descendants)
+            if (!(yield* hasCompletedChildResult(connection, child)))
+              return yield* new RecoveryError({ code: "unresolved_resource" })
         if (input.agentReconciliation) {
           const history = yield* SessionHandoffStore.lookup(connection, {
             sessionID: input.sessionID,
@@ -1502,9 +1568,15 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
           )
             return yield* new RecoveryError({ code: "unresolved_resource" })
         }
-        if (!input.agentReconciliation && unknownShells.length !== reconciliations.length)
+        if (
+          !input.agentReconciliation &&
+          !input.interruptedToolRecovery &&
+          unknownShells.length !== reconciliations.length
+        )
           return yield* new RecoveryError({ code: "unresolved_resource" })
-        for (const { sessionID, resource } of input.agentReconciliation ? [] : unknownShells) {
+        for (const { sessionID, resource } of input.agentReconciliation || input.interruptedToolRecovery
+          ? []
+          : unknownShells) {
           const matches = reconciliations.filter(
             (item) =>
               item.sessionID === sessionID &&
@@ -1533,6 +1605,7 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
           if (
             resource.resourceKind !== "task" &&
             resource.liveness !== "dead" &&
+            !(input.interruptedToolRecovery && resource.liveness === "unknown") &&
             !unknownShells.some((item) => item.resource.partID === resource.partID)
           )
             return yield* new RecoveryError({ code: "unresolved_resource" })
@@ -1569,14 +1642,64 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
           }
         }
         // Reconcile locally interrupted Task calls once. Never replace this evidence with a later child success.
-        for (const resource of [
-          ...snapshot.interruptedResources,
-          ...children.flatMap((child) => child.interruptedResources),
-        ]) {
+        const partsToReconcile = input.interruptedToolRecovery
+          ? resources
+          : [
+              ...snapshot.interruptedResources.map((resource) => ({ sessionID: input.sessionID, resource })),
+              ...children.flatMap((child) =>
+                child.interruptedResources.map((resource) => ({ sessionID: child.childSessionID, resource })),
+              ),
+            ]
+        for (const { resource } of partsToReconcile) {
           const part = yield* tx.get<Part>(sql`SELECT * FROM part WHERE id = ${resource.partID}`)
           if (!part) continue
           const value = object(json(part.data))
           const state = object(value.state)
+          if (input.interruptedToolRecovery) {
+            const metadata = object(state.metadata)
+            if (state.status === "error") {
+              if (metadata.interruptionNoticeRequestID === input.requestID) continue
+              yield* tx.run(
+                sql`UPDATE part SET data=${JSON.stringify({
+                  ...value,
+                  state: {
+                    ...state,
+                    metadata: { ...metadata, interruptionNoticeRequestID: input.requestID },
+                  },
+                })}, time_updated=${Date.now()} WHERE id=${part.id}`,
+              )
+              continue
+            }
+            if (state.status !== "running" && state.status !== "pending") continue
+            const time = object(state.time)
+            yield* tx.run(
+              sql`UPDATE part SET data=${JSON.stringify({
+                ...value,
+                state: {
+                  status: "error",
+                  input: state.input ?? {},
+                  error:
+                    "Interrupted tool call; it may not have executed, may have partially executed, or may have executed. Do not replay.",
+                  metadata: {
+                    ...metadata,
+                    interrupted: true,
+                    handoffRecovery: true,
+                    crashInterrupted: true,
+                    interruptionNoticeRequestID: input.requestID,
+                    ...(state.status === "pending" && typeof state.raw === "string"
+                      ? { crashRawInput: state.raw }
+                      : {}),
+                  },
+                  time: {
+                    ...time,
+                    start: typeof time.start === "number" ? time.start : part.time_created,
+                    end: Date.now(),
+                  },
+                },
+              })}, time_updated=${Date.now()} WHERE id=${part.id}`,
+            )
+            continue
+          }
           if (input.agentReconciliation && unknownShells.some((item) => item.resource.partID === resource.partID)) {
             const metadata = object(state.metadata)
             const error = [

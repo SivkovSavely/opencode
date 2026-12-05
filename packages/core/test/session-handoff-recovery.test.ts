@@ -10,6 +10,7 @@ import { DatabaseMigration } from "../src/database/migration"
 import { layer } from "../src/database/sqlite.bun"
 import { SessionHandoffRecovery } from "../src/session/handoff-recovery"
 import { SessionHandoffStore } from "../src/session/handoff-store"
+import { SessionV1 } from "../src/v1/session"
 import { tmpdir } from "./fixture/tmpdir"
 
 function run<A, E>(
@@ -950,6 +951,327 @@ for (const guard of [
         })
         expect(yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)).toEqual(before)
         expect(yield* db.all(sql`SELECT * FROM part ORDER BY id`)).toEqual(parts)
+      }),
+    )
+  })
+
+test("interruption notice recovery claims unknown generic tools and terminal children without rewriting their evidence", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/interruption-notice.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedLinked(db, tmp.path)
+      yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0 WHERE session_id='child'`)
+      yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+        ('child-result','child',3,3,'{"role":"assistant","parentID":"child-user","finish":"stop","time":{"completed":3}}')`)
+      yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+        ('root-bash','assistant','root',4,4,'{"type":"tool","tool":"bash","callID":"bash-call","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true},"time":{"start":4,"end":4}}}'),
+        ('root-read','assistant','root',5,5,'{"type":"tool","tool":"read","callID":"read-call","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true,"output":"partial output"},"time":{"start":5,"end":5}}}'),
+        ('child-read','child-result','child',3,3,'{"type":"tool","tool":"batch_read","callID":"child-read-call","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true},"time":{"start":3,"end":3}}}')`)
+      yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+        ('root-pending','assistant','root',6,6,'{"type":"tool","tool":"batch_read","callID":"pending-call","state":{"status":"pending","input":{},"raw":"{\\"files\\":[","metadata":{"interrupted":true,"output":"partial output"}}}')`)
+      const dead = () => Effect.succeed("dead" as const)
+      const snapshot = yield* SessionHandoffRecovery.inspect({ db }, "root", dead)
+      expect(snapshot.descendants).toMatchObject([
+        { childSessionID: "child", proof: "verified", state: "terminal", resultState: "uncertain" },
+      ])
+      const before = yield* db.all<{ id: string; data: string }>(sql`SELECT id,data FROM part
+        WHERE id IN ('root-bash','root-read','child-read') ORDER BY id`)
+      const claimed = yield* SessionHandoffRecovery.claim(
+        { db },
+        {
+          sessionID: "root",
+          expectedDescendantDigest: snapshot.descendantDigest,
+          children: [],
+          owner: { lineage: "lineage", instance: "current" },
+          requestID: "notice",
+          recoveryRevision: 0,
+          interruptedToolRecovery: true,
+        },
+        dead,
+        () => Effect.void,
+      )
+      expect(claimed.records.map((record) => record.sessionID)).toEqual(["root"])
+      const after = yield* db.all<{ id: string; data: string }>(
+        sql`SELECT id,data FROM part WHERE id IN ('root-bash','root-read','child-read') ORDER BY id`,
+      )
+      expect(
+        after.map((row) => {
+          const previous = JSON.parse(before.find((item) => item.id === row.id)!.data).state
+          const current = JSON.parse(row.data).state
+          return {
+            id: row.id,
+            status: current.status,
+            input: current.input,
+            error: current.error,
+            time: current.time,
+            output: current.metadata.output,
+            previous: {
+              status: previous.status,
+              input: previous.input,
+              error: previous.error,
+              time: previous.time,
+              output: previous.metadata.output,
+            },
+            notice: current.metadata.interruptionNoticeRequestID,
+          }
+        }),
+      ).toEqual([
+        {
+          id: "child-read",
+          status: "error",
+          input: {},
+          error: "Tool execution aborted",
+          time: { start: 3, end: 3 },
+          output: undefined,
+          previous: {
+            status: "error",
+            input: {},
+            error: "Tool execution aborted",
+            time: { start: 3, end: 3 },
+            output: undefined,
+          },
+          notice: "notice",
+        },
+        {
+          id: "root-bash",
+          status: "error",
+          input: {},
+          error: "Tool execution aborted",
+          time: { start: 4, end: 4 },
+          output: undefined,
+          previous: {
+            status: "error",
+            input: {},
+            error: "Tool execution aborted",
+            time: { start: 4, end: 4 },
+            output: undefined,
+          },
+          notice: "notice",
+        },
+        {
+          id: "root-read",
+          status: "error",
+          input: {},
+          error: "Tool execution aborted",
+          time: { start: 5, end: 5 },
+          output: "partial output",
+          previous: {
+            status: "error",
+            input: {},
+            error: "Tool execution aborted",
+            time: { start: 5, end: 5 },
+            output: "partial output",
+          },
+          notice: "notice",
+        },
+      ])
+      const pending = yield* db.get<{ data: string }>(sql`SELECT data FROM part WHERE id='root-pending'`)
+      const pendingState = Schema.decodeUnknownSync(SessionV1.ToolStateError)(JSON.parse(pending!.data).state)
+      expect(pendingState).toMatchObject({
+        status: "error",
+        error:
+          "Interrupted tool call; it may not have executed, may have partially executed, or may have executed. Do not replay.",
+        metadata: {
+          interrupted: true,
+          handoffRecovery: true,
+          crashInterrupted: true,
+          interruptionNoticeRequestID: "notice",
+          crashRawInput: '{"files":[',
+          output: "partial output",
+        },
+        time: { start: 6, end: expect.any(Number) },
+      })
+      expect(yield* db.get(sql`SELECT state,fence FROM runtime_execution WHERE session_id='child'`)).toEqual({
+        state: "completed",
+        fence: 3,
+      })
+    }),
+  )
+})
+
+test("an interrupted tool does not mask a terminal child assistant failure", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/interruption-notice-error-child.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedLinked(db, tmp.path)
+      yield* db.run(
+        sql`UPDATE part SET data=json_set(data,'$.state.status','completed','$.state.output','child returned') WHERE id='task'`,
+      )
+      yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0 WHERE session_id='child'`)
+      yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+        ('child-result','child',3,3,'{"role":"assistant","parentID":"child-user","finish":"stop","error":{"name":"UnknownError","data":{"message":"failed"}},"time":{"completed":3}}')`)
+      yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+        ('child-read','child-result','child',3,3,'{"type":"tool","tool":"batch_read","callID":"child-read-call","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true},"time":{"start":3,"end":3}}}'),
+        ('root-read','assistant','root',4,4,'{"type":"tool","tool":"read","callID":"root-read-call","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true},"time":{"start":4,"end":4}}}')`)
+      const dead = () => Effect.succeed("dead" as const)
+      const snapshot = yield* SessionHandoffRecovery.inspect({ db }, "root", dead)
+      expect(snapshot.descendants[0]).toMatchObject({
+        proof: "verified",
+        state: "terminal",
+        resultState: "error",
+        interruptedResources: [{ partID: "child-read", liveness: "unknown" }],
+      })
+      const result = yield* SessionHandoffRecovery.claim(
+        { db },
+        {
+          sessionID: "root",
+          expectedDescendantDigest: snapshot.descendantDigest,
+          children: [],
+          owner: { lineage: "lineage", instance: "current" },
+          requestID: "notice",
+          recoveryRevision: 0,
+          interruptedToolRecovery: true,
+        },
+        dead,
+        () => Effect.die("a failed child cannot be treated as an interrupted-only dependency"),
+      ).pipe(Effect.flip)
+      expect(result).toMatchObject({ code: "unresolved_resource" })
+    }),
+  )
+})
+
+test("interruption notice recovery refuses an unfinished terminal child result", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/interruption-notice-incomplete-child.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedLinked(db, tmp.path)
+      yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0 WHERE session_id='child'`)
+      yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+        ('child-result','child',3,3,'{"role":"assistant","parentID":"child-user","finish":"tool-calls","time":{"completed":3}}')`)
+      yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+        ('child-read','child-result','child',3,3,'{"type":"tool","tool":"batch_read","callID":"child-read-call","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true},"time":{"start":3,"end":3}}}'),
+        ('root-read','assistant','root',4,4,'{"type":"tool","tool":"read","callID":"root-read-call","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true},"time":{"start":4,"end":4}}}')`)
+      const dead = () => Effect.succeed("dead" as const)
+      const snapshot = yield* SessionHandoffRecovery.inspect({ db }, "root", dead)
+      expect(snapshot.descendants[0]).toMatchObject({
+        proof: "verified",
+        state: "terminal",
+        resultState: "uncertain",
+        interruptedResources: [{ partID: "child-read", liveness: "unknown" }],
+      })
+      const before = yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)
+      const result = yield* SessionHandoffRecovery.claim(
+        { db },
+        {
+          sessionID: "root",
+          expectedDescendantDigest: snapshot.descendantDigest,
+          children: [],
+          owner: { lineage: "lineage", instance: "current" },
+          requestID: "notice",
+          recoveryRevision: 0,
+          interruptedToolRecovery: true,
+        },
+        dead,
+        () => Effect.die("an unfinished child cannot be claimed"),
+      ).pipe(Effect.flip)
+      expect(result).toMatchObject({ code: "unresolved_resource" })
+      expect(yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)).toEqual(before)
+    }),
+  )
+})
+
+test("interruption notice recovery refuses a terminal child result with a non-interrupted tool error", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/interruption-notice-error-tool.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedLinked(db, tmp.path)
+      yield* db.run(
+        sql`UPDATE part SET data=json_set(data,'$.state.status','completed','$.state.output','child returned') WHERE id='task'`,
+      )
+      yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0 WHERE session_id='child'`)
+      yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+        ('child-result','child',3,3,'{"role":"assistant","parentID":"child-user","finish":"stop","time":{"completed":3}}')`)
+      yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+        ('child-failed-read','child-result','child',3,3,'{"type":"tool","tool":"read","callID":"failed-read-call","state":{"status":"error","input":{"filePath":"missing"},"error":"File not found","metadata":{},"time":{"start":3,"end":3}}}'),
+        ('root-read','assistant','root',4,4,'{"type":"tool","tool":"read","callID":"root-read-call","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true},"time":{"start":4,"end":4}}}')`)
+      const dead = () => Effect.succeed("dead" as const)
+      const snapshot = yield* SessionHandoffRecovery.inspect({ db }, "root", dead)
+      expect(snapshot.descendants[0]).toMatchObject({
+        proof: "verified",
+        state: "terminal",
+        resultState: "completed",
+      })
+      const before = yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)
+      const result = yield* SessionHandoffRecovery.claim(
+        { db },
+        {
+          sessionID: "root",
+          expectedDescendantDigest: snapshot.descendantDigest,
+          children: [],
+          owner: { lineage: "lineage", instance: "current" },
+          requestID: "notice",
+          recoveryRevision: 0,
+          interruptedToolRecovery: true,
+        },
+        dead,
+        () => Effect.die("a tool-failed child result cannot be claimed as clean"),
+      ).pipe(Effect.flip)
+      expect(result).toMatchObject({ code: "unresolved_resource" })
+      expect(yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)).toEqual(before)
+    }),
+  )
+})
+
+for (const guard of ["active_child", "live_resource"] as const)
+  test(`interruption notice recovery still refuses ${guard}`, async () => {
+    await using tmp = await tmpdir()
+    await run(`${tmp.path}/interruption-notice-${guard}.db`, (db) =>
+      Effect.gen(function* () {
+        yield* seedLinked(db, tmp.path)
+        if (guard === "live_resource") {
+          yield* db.run(
+            sql`UPDATE part SET data=json_set(data,'$.state.status','completed','$.state.output','child returned') WHERE id='task'`,
+          )
+          yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0 WHERE session_id='child'`)
+          yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+            ('child-result','child',3,3,'{"role":"assistant","parentID":"child-user","finish":"stop","time":{"completed":3}}')`)
+        }
+        const identity = {
+          host: "host",
+          machineID: "machine",
+          bootID: "boot",
+          pidNamespace: "ns",
+          pid: 1,
+          startTime: "1",
+        }
+        yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+          ('interrupted','assistant','root',4,4,${JSON.stringify({
+            type: "tool",
+            tool: "bash",
+            callID: "interrupted-call",
+            state: {
+              status: "error",
+              input: { command: "uncertain" },
+              error: "Tool execution aborted",
+              metadata: { interrupted: true, ...(guard === "live_resource" ? { processIdentity: identity } : {}) },
+              time: { start: 4, end: 4 },
+            },
+          })})`)
+        const dead = () => Effect.succeed("dead" as const)
+        const snapshot = yield* SessionHandoffRecovery.inspect(
+          { db },
+          "root",
+          dead,
+          guard === "live_resource" ? () => "live" : undefined,
+        )
+        const before = yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)
+        const result = yield* SessionHandoffRecovery.claim(
+          { db },
+          {
+            sessionID: "root",
+            expectedDescendantDigest: snapshot.descendantDigest,
+            children: snapshot.descendants.filter((child) => child.state !== "terminal").map(expectation),
+            owner: { lineage: "lineage", instance: "current" },
+            requestID: "notice",
+            recoveryRevision: 0,
+            interruptedToolRecovery: true,
+          },
+          dead,
+          () => Effect.die("a rejected notice cannot claim the root"),
+          guard === "live_resource" ? () => "live" : undefined,
+        ).pipe(Effect.flip)
+        expect(result).toMatchObject({ code: "unresolved_resource" })
+        expect(yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)).toEqual(before)
       }),
     )
   })

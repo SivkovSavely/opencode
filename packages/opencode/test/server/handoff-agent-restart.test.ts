@@ -1,6 +1,7 @@
 import { expect } from "bun:test"
 import { Database } from "bun:sqlite"
 import { SessionHandoffV1 } from "@opencode-ai/schema/v1/session-handoff"
+import { SessionHandoffRecovery } from "@opencode-ai/core/session/handoff-recovery"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { createOpencodeClient } from "@opencode-ai/sdk/v2"
@@ -318,16 +319,172 @@ for (const syntax of ["while", "until", "single"] as const)
             watches: db.query("SELECT * FROM session_watch_delivery ORDER BY id").all(),
           }
         })
+        const injected = yield* Effect.sync(() => {
+          if (syntax !== "single") return undefined
+          using db = new Database(database)
+          const action = db
+            .query<
+              { queue_id: string; user_message_id: string },
+              [string]
+            >("SELECT queue_id,user_message_id FROM session_handoff_root WHERE session_id=? ORDER BY rowid DESC LIMIT 1")
+            .get(session.id)
+          const rootBash = db
+            .query<{ message_id: string }, [string]>(
+              `SELECT message_id FROM part WHERE session_id=? AND json_extract(data,'$.tool')='bash'
+                ORDER BY time_created DESC,id DESC LIMIT 1`,
+            )
+            .get(session.id)
+          if (!action || !rootBash) throw new Error("Missing disposable action evidence")
+          const now = Date.now()
+          db.run(
+            `INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+              VALUES ('interrupted-root-read',?,?,?, ?,?)`,
+            [
+              rootBash.message_id,
+              session.id,
+              now,
+              now,
+              JSON.stringify({
+                type: "tool",
+                tool: "read",
+                callID: "interrupted-root-read-call",
+                state: {
+                  status: "error",
+                  input: {},
+                  error: "Tool execution aborted",
+                  metadata: { interrupted: true, output: "partial output is diagnostic, not a result" },
+                  time: { start: now, end: now },
+                },
+              }),
+            ],
+          )
+          db.run("UPDATE message SET data=json_set(data,'$.error',json(?)) WHERE id=?", [
+            JSON.stringify({ name: "UnknownError", data: { message: "provider interrupted assistant" } }),
+            rootBash.message_id,
+          ])
+          const siblingCallIDs = Array.from(
+            { length: 21 },
+            (_, index) => `completed-sibling-call-${index.toString().padStart(2, "0")}`,
+          )
+          for (const [index, callID] of siblingCallIDs.entries())
+            db.run(
+              `INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+                VALUES (?,?,?,?,?,?)`,
+              [
+                `completed-sibling-${index.toString().padStart(2, "0")}`,
+                rootBash.message_id,
+                session.id,
+                now,
+                now,
+                JSON.stringify({
+                  type: "tool",
+                  tool: "read",
+                  callID,
+                  state: {
+                    status: "completed",
+                    input: { filePath: `completed-evidence-${index}.txt` },
+                    output: `completed sibling result retained ${index}`,
+                    title: "completed evidence",
+                    metadata: {},
+                    time: { start: now, end: now },
+                  },
+                }),
+              ],
+            )
+          return {
+            rootPartID: "interrupted-root-read",
+            rootAssistantMessageID: rootBash.message_id,
+            queueID: action.queue_id,
+            userMessageID: action.user_message_id,
+            siblingCallIDs,
+            rootData: db
+              .query<{ data: string }, [string]>("SELECT data FROM part WHERE id=?")
+              .get("interrupted-root-read")?.data,
+          }
+        })
         const disabled = yield* launch(false)
         const disabledView = yield* Effect.promise(() => view(disabled.url, session.id))
-        const makeRequest = (state: SessionHandoffV1.ExecutionView) => ({
+        let noticeFixture:
+          | {
+              rootPartID: string
+              rootAssistantMessageID: string
+              queueID: string
+              userMessageID: string
+              rootData: string | undefined
+              childPartID: string
+              childSessionID: string
+              childData: string | undefined
+              siblingCallIDs: string[]
+            }
+          | undefined
+        if (injected && syntax === "single")
+          noticeFixture = yield* Effect.gen(function* () {
+            const child = disabledView.descendants[0]
+            if (!child?.resultAssistantMessageID) throw new Error("Missing disposable terminal child result")
+            const rootResource = disabledView.interruptedResources.find((resource) => resource.tool === "bash")
+            if (!rootResource) throw new Error("Missing disposable interrupted Bash evidence")
+            const childPartID = "interrupted-child-batch-read"
+            const childData = yield* Effect.sync(() => {
+              using db = new Database(database)
+              db.run("UPDATE part SET message_id=? WHERE id=?", [rootResource.assistantMessageID, injected.rootPartID])
+              const now = Date.now()
+              db.run(
+                `INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+                      VALUES (?,?,?,?,?,?)`,
+                [
+                  childPartID,
+                  child.resultAssistantMessageID,
+                  child.childSessionID,
+                  now,
+                  now,
+                  JSON.stringify({
+                    type: "tool",
+                    tool: "batch_read",
+                    callID: "interrupted-child-batch-read-call",
+                    state: {
+                      status: "error",
+                      input: {},
+                      error: "Tool execution aborted",
+                      metadata: { interrupted: true },
+                      time: { start: now, end: now },
+                    },
+                  }),
+                ],
+              )
+              return db.query<{ data: string }, [string]>("SELECT data FROM part WHERE id=?").get(childPartID)?.data
+            })
+            const databaseModule = yield* Effect.promise(() => import("@opencode-ai/core/database/database"))
+            return yield* Effect.gen(function* () {
+              const db = yield* databaseModule.Database.Service
+              const key = {
+                sessionID: session.id,
+                queueID: injected.queueID,
+                userMessageID: injected.userMessageID,
+              }
+              const snapshot = yield* SessionHandoffRecovery.inspect(
+                db,
+                session.id,
+                () => Effect.succeed("dead" as const),
+                undefined,
+                key,
+              )
+              expect(
+                snapshot.descendants.find((item) => item.childSessionID === child.childSessionID)?.interruptedResources,
+              ).toMatchObject([{ partID: childPartID, tool: "batch_read", liveness: "unknown" }])
+              yield* SessionHandoffRecovery.retain(db, key, snapshot)
+              return { ...injected, childPartID, childSessionID: child.childSessionID, childData }
+            }).pipe(Effect.provide(databaseModule.Database.layerFromPath(database)), Effect.scoped)
+          })
+        const makeRequest = (state: SessionHandoffV1.ExecutionView, notice = false) => ({
           requestID: randomUUID(),
           expected: state.identity,
           expectedRecoveryRevision: state.recoveryRevision,
           expectedDescendantDigest: state.descendantDigest,
           target: state.effectiveSelection,
           children: [],
-          agentReconciliation: "same-action/1",
+          ...(notice
+            ? { interruptedToolRecovery: "notice-and-continue/1" as const }
+            : { agentReconciliation: "same-action/1" as const }),
         })
         yield* Effect.promise(async () => {
           const denied = await request(disabled.url, `/session/${session.id}/recovery`, makeRequest(disabledView))
@@ -340,10 +497,31 @@ for (const syntax of ["while", "until", "single"] as const)
         let recovered = yield* launch(true, syntax === "while")
         const state = yield* Effect.promise(() => view(recovered.url, session.id))
         expect(state.state).not.toBe("terminal")
-        expect(
-          state.descendants.map((child) => ({ proof: child.proof, state: child.state, result: child.resultState })),
-        ).toEqual(Array.from({ length: 9 }, () => ({ proof: "verified", state: "terminal", result: "completed" })))
-        let recovery = makeRequest(state)
+        expect(state.descendants).toHaveLength(9)
+        expect(state.descendants.every((child) => child.proof === "verified" && child.state === "terminal")).toBe(true)
+        if (syntax === "single") {
+          if (!noticeFixture) throw new Error("Missing disposable interrupted-call fixture")
+          expect(state.descendants.map((child) => child.childSessionID)).toContain(noticeFixture.childSessionID)
+          expect(
+            state.descendants.find((child) => child.childSessionID === noticeFixture.childSessionID)
+              ?.interruptedResources,
+          ).toMatchObject([{ partID: noticeFixture.childPartID, tool: "batch_read", liveness: "unknown" }])
+        }
+        expect(state.descendants.filter((child) => child.resultState === "uncertain")).toHaveLength(
+          syntax === "single" ? 1 : 0,
+        )
+        if (syntax === "single") {
+          if (!noticeFixture) throw new Error("Missing disposable interrupted-call fixture")
+          expect(
+            state.descendants.flatMap((child) => child.interruptedResources).map((resource) => resource.partID),
+          ).toEqual([noticeFixture.childPartID])
+          yield* Effect.promise(async () => {
+            const legacy = await request(recovered.url, `/session/${session.id}/recovery`, makeRequest(state))
+            expect(legacy.status).toBe(409)
+            expect(await legacy.json()).toMatchObject({ code: "unresolved_resource" })
+          })
+        }
+        let recovery = makeRequest(state, syntax === "single")
         const resource = state.interruptedResources.find((resource) => resource.tool === "bash")
         expect(resource).toMatchObject({ liveness: "unknown", effect: "uncertain" })
         if (!resource) throw new Error("missing historical wait")
@@ -357,12 +535,24 @@ for (const syntax of ["while", "until", "single"] as const)
           expect(capabilities).toMatchObject({
             legacyQueuePromptHandoffRecovery: { version: "legacy-queue-prompt-handoff-recovery/4" },
             agentReconciliationRecovery: { version: "same-action/1" },
+            interruptedToolRecovery: { version: "notice-and-continue/1" },
           })
           const response = await request(recovered.url, `/session/${session.id}/recovery`, recovery)
-          expect({ status: response.status, body: await response.json() }).toMatchObject({
-            status: 200,
-            body: { state: "applied", agentReconciliation: { profile: "same-action/1" } },
-          })
+          expect(response.status).toBe(200)
+          const receipt = Schema.decodeUnknownSync(SessionHandoffV1.ControlReceipt)(await response.json())
+          expect(receipt.state).toBe("applied")
+          if (syntax === "single") {
+            if (!noticeFixture) throw new Error("Missing disposable interrupted-call fixture")
+            expect(receipt.interruptedToolNotice?.version).toBe("notice-and-continue/1")
+            expect(
+              receipt.interruptedToolNotice?.resources.map((item) => [item.sessionID, item.resource.partID]),
+            ).toContainEqual([session.id, noticeFixture.rootPartID])
+            expect(
+              receipt.interruptedToolNotice?.resources.map((item) => [item.sessionID, item.resource.partID]),
+            ).toContainEqual([noticeFixture.childSessionID, noticeFixture.childPartID])
+          } else {
+            expect(receipt.agentReconciliation).toMatchObject({ profile: "same-action/1" })
+          }
         })
         if (syntax === "while") {
           yield* Effect.promise(() =>
@@ -425,49 +615,76 @@ for (const syntax of ["while", "until", "single"] as const)
         const inputs = yield* llm.inputs
         yield* Effect.promise(async () => {
           const history = JSON.stringify(inputs.at(-1))
-          expect(history).toContain("No result is known")
-          expect(history).toContain("Do not replay")
+          if (syntax === "single") {
+            if (!noticeFixture) throw new Error("Missing disposable interrupted-call fixture")
+            expect(history).toContain("Recovery notice: the following tool calls were interrupted")
+            expect(history).toContain(noticeFixture.rootPartID)
+            expect(history).toContain(noticeFixture.childPartID)
+            expect(history).toContain("Do not replay these interrupted calls")
+            expect(history).toContain("partialOutputDiagnostic")
+            expect(history.split("partial output is diagnostic, not a result")).toHaveLength(2)
+            if (!noticeFixture.siblingCallIDs.length) throw new Error("Missing disposable completed sibling evidence")
+            expect(history).toContain(noticeFixture.siblingCallIDs[0])
+            expect(history).toContain(noticeFixture.siblingCallIDs[19])
+            expect(history).toContain("Completed sibling calls omitted from this bounded history projection: 1.")
+            expect(history).toContain(`/session/${session.id}/message/${noticeFixture.rootAssistantMessageID}`)
+            expect(history).toContain("Prepare the original action; preserve benchmark evidence")
+          } else {
+            expect(history).toContain("No result is known")
+            expect(history).toContain("Do not replay")
+          }
           expect(history).toContain("Completed benchmark evidence 8")
           expect(inputs.at(-1)?.model).toBe("test-model")
           const replay = await request(recovered.url, `/session/${session.id}/recovery`, recovery)
           expect(replay.status).toBe(200)
           const conflict = await request(recovered.url, `/session/${session.id}/recovery`, {
             ...recovery,
-            agentReconciliation: undefined,
+            ...(syntax === "single" ? { interruptedToolRecovery: undefined } : { agentReconciliation: undefined }),
           })
           expect(conflict.status).toBe(409)
         })
-        yield* llm.push(
-          reply().tool("recovery_disposition", {
-            recoveryRequestID: recovery.requestID,
-            requestID: "settle-wait",
-            partID: resource.partID,
-            disposition: "no_remaining_effect",
-            evidenceCallIDs: ["call_1"],
-            reason:
-              "Fixture-owned wait is benign; one launch observed; original operation evidence retained. This is not process-death or benchmark success proof.",
-          }),
-        )
-        yield* llm.push(
-          reply()
-            .text(
-              "Same operation inspected. Benchmark evidence retained. Required validation has not been adopted; pending watches remain pending.",
-            )
-            .stop(),
-        )
-        inspectGate.resolve()
-        yield* Effect.promise(() =>
-          poll("typed disposition durable", async () => {
-            const response = await request(recovered.url, `/session/${session.id}/handoff/${recovery.requestID}`)
-            const receipt = Schema.decodeUnknownSync(SessionHandoffV1.ControlReceipt)(await response.json())
-            if (!receipt.agentReconciliation?.dispositions.length) return
-            expect(receipt.agentReconciliation.dispositions.at(-1)).toMatchObject({
-              disposition: "no_remaining_effect",
+        if (syntax === "single") {
+          yield* llm.push(
+            reply()
+              .text(
+                "Interrupted calls remain uncertain. Continue the original action without replaying them; required validation is not adopted.",
+              )
+              .stop(),
+          )
+          inspectGate.resolve()
+        } else {
+          yield* llm.push(
+            reply().tool("recovery_disposition", {
+              recoveryRequestID: recovery.requestID,
+              requestID: "settle-wait",
               partID: resource.partID,
-            })
-            return true
-          }),
-        )
+              disposition: "no_remaining_effect",
+              evidenceCallIDs: ["call_1"],
+              reason:
+                "Fixture-owned wait is benign; one launch observed; original operation evidence retained. This is not process-death or benchmark success proof.",
+            }),
+          )
+          yield* llm.push(
+            reply()
+              .text(
+                "Same operation inspected. Benchmark evidence retained. Required validation has not been adopted; pending watches remain pending.",
+              )
+              .stop(),
+          )
+          inspectGate.resolve()
+          yield* Effect.promise(() =>
+            poll("typed disposition durable", async () => {
+              const response = await request(recovered.url, `/session/${session.id}/handoff/${recovery.requestID}`)
+              const receipt = Schema.decodeUnknownSync(SessionHandoffV1.ControlReceipt)(await response.json())
+              if (!receipt.agentReconciliation?.dispositions.length) return
+              expect(receipt.agentReconciliation.dispositions.at(-1)).toMatchObject({
+                disposition: "no_remaining_effect",
+                partID: resource.partID,
+              })
+              return true
+            }),
+          )
+        }
         yield* Effect.promise(() =>
           poll("quiet settlement remains held by pending watches", async () => {
             using db = new Database(database, { readonly: true })
@@ -493,7 +710,10 @@ for (const syntax of ["while", "until", "single"] as const)
                 >("SELECT json_extract(data,'$.text') AS text FROM part WHERE message_id=? AND json_extract(data,'$.type')='text'")
                 .all(result.id),
             ).toContainEqual({
-              text: "Same operation inspected. Benchmark evidence retained. Required validation has not been adopted; pending watches remain pending.",
+              text:
+                syntax === "single"
+                  ? "Interrupted calls remain uncertain. Continue the original action without replaying them; required validation is not adopted."
+                  : "Same operation inspected. Benchmark evidence retained. Required validation has not been adopted; pending watches remain pending.",
             })
             if (syntax === "single") {
               const block = db
@@ -502,8 +722,9 @@ for (const syntax of ["while", "until", "single"] as const)
                   [string]
                 >("SELECT state,reason FROM session_handoff_recovery_queue_block WHERE recovery_request_id=?")
                 .get(recovery.requestID)
-              if (block?.reason !== "queue_not_empty_or_paused") return
+              if (!block) return
               expect(block.state).toBe("owned")
+              expect(["queue_not_empty_or_paused", "unresolved_descendant"]).toContain(block.reason)
             }
             expect(
               db
@@ -531,6 +752,33 @@ for (const syntax of ["while", "until", "single"] as const)
                 >("SELECT json_extract(data,'$.state.status') AS status FROM part WHERE id=?")
                 .get(resource.partID),
             ).toEqual({ status: "error" })
+            if (syntax === "single") {
+              if (!noticeFixture) throw new Error("Missing disposable interrupted-call fixture")
+              const priorRoot = JSON.parse(noticeFixture.rootData!).state
+              const priorChild = JSON.parse(noticeFixture.childData!).state
+              const currentRoot = JSON.parse(
+                db.query<{ data: string }, [string]>("SELECT data FROM part WHERE id=?").get(noticeFixture.rootPartID)!
+                  .data,
+              ).state
+              const currentChild = JSON.parse(
+                db.query<{ data: string }, [string]>("SELECT data FROM part WHERE id=?").get(noticeFixture.childPartID)!
+                  .data,
+              ).state
+              expect(currentRoot).toMatchObject({
+                status: priorRoot.status,
+                input: priorRoot.input,
+                error: priorRoot.error,
+                time: priorRoot.time,
+                metadata: { ...priorRoot.metadata, interruptionNoticeRequestID: recovery.requestID },
+              })
+              expect(currentChild).toMatchObject({
+                status: priorChild.status,
+                input: priorChild.input,
+                error: priorChild.error,
+                time: priorChild.time,
+                metadata: { ...priorChild.metadata, interruptionNoticeRequestID: recovery.requestID },
+              })
+            }
             return true
           }),
         )
@@ -551,9 +799,14 @@ for (const syntax of ["while", "until", "single"] as const)
           expect(await retry.json()).toMatchObject({
             state: "applied",
             recoveryFence: expect.any(Number),
-            agentReconciliation: { dispositions: [expect.objectContaining({ disposition: "no_remaining_effect" })] },
+            ...(syntax === "single"
+              ? { interruptedToolNotice: { version: "notice-and-continue/1" } }
+              : {
+                  agentReconciliation: {
+                    dispositions: [expect.objectContaining({ disposition: "no_remaining_effect" })],
+                  },
+                }),
           })
-          if (syntax === "single") expect((await view(recovered.url, session.id)).state).toBe("terminal")
           // Observe the completed owner across two watch-worker ticks, including any forked retry work.
           for (let index = 0; index < 80; index++) {
             await setTimeout(25)

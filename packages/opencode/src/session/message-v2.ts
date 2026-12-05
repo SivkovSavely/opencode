@@ -294,9 +294,25 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     if (msg.info.role === "assistant") {
       const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
       const media: Array<{ mime: string; url: string; filename?: string }> = []
+      const nonAbortError = !!msg.info.error && !AbortedError.isInstance(msg.info.error)
+      const noticeTools = msg.parts.filter(
+        (part) =>
+          part.type === "tool" &&
+          part.state.status === "error" &&
+          typeof part.state.metadata?.interruptionNoticeRequestID === "string",
+      )
+      const noticeProjection = noticeTools.length > 0
+      const completedSiblings = noticeProjection
+        ? msg.parts.filter((part) => part.type === "tool" && part.state.status === "completed").slice(0, 20)
+        : []
+      const completedSiblingIDs = new Set(completedSiblings.map((part) => part.id))
+      const omittedCompletedSiblings = noticeProjection
+        ? msg.parts.filter((part) => part.type === "tool" && part.state.status === "completed").slice(20)
+        : []
 
       if (
         msg.info.error &&
+        !noticeProjection &&
         !(
           AbortedError.isInstance(msg.info.error) &&
           msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
@@ -325,6 +341,23 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         return part.metadata?.anthropic?.signature != null
       })
       for (const part of msg.parts) {
+        if (
+          noticeProjection &&
+          part.type === "tool" &&
+          part.state.status === "completed" &&
+          !completedSiblingIDs.has(part.id)
+        )
+          continue
+        if (
+          nonAbortError &&
+          noticeProjection &&
+          !(
+            part.type === "tool" &&
+            ((part.state.status === "completed" && completedSiblingIDs.has(part.id)) ||
+              (part.state.status === "error" && typeof part.state.metadata?.interruptionNoticeRequestID === "string"))
+          )
+        )
+          continue
         if (part.type === "text") {
           const text = part.text === "" && hasSignedReasoning ? " " : part.text
           assistantMessage.parts.push({
@@ -342,7 +375,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           if (part.state.status === "completed") {
             const outputText = part.state.time.compacted
               ? "[Old tool result content cleared]"
-              : truncateToolOutput(part.state.output, options?.toolOutputMaxChars)
+              : truncateToolOutput(part.state.output, noticeProjection ? 2_000 : options?.toolOutputMaxChars)
             const attachments = part.state.time.compacted || options?.stripMedia ? [] : (part.state.attachments ?? [])
 
             // For providers that don't support media in tool results, extract media files
@@ -373,9 +406,11 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             })
           }
           if (part.state.status === "error") {
-            const crashed = part.state.metadata?.crashInterrupted === true
+            const noResult =
+              part.state.metadata?.crashInterrupted === true ||
+              typeof part.state.metadata?.interruptionNoticeRequestID === "string"
             const output =
-              !crashed && part.state.metadata?.interrupted === true ? part.state.metadata.output : undefined
+              !noResult && part.state.metadata?.interrupted === true ? part.state.metadata.output : undefined
             // Raw crash fragments are diagnostic metadata, not structured model arguments.
             if (typeof output === "string") {
               assistantMessage.parts.push({
@@ -393,7 +428,9 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 state: "output-error",
                 toolCallId: part.callID,
                 input: part.state.input,
-                errorText: part.state.error,
+                errorText: noResult
+                  ? `${part.state.error}\nInterrupted call outcome is unknown. Do not replay this call.`
+                  : part.state.error,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })
@@ -428,6 +465,11 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           })
         }
       }
+      if (noticeProjection && omittedCompletedSiblings.length > 0)
+        assistantMessage.parts.push({
+          type: "text",
+          text: `Completed sibling calls omitted from this bounded history projection: ${omittedCompletedSiblings.length}. Do not repeat them. Retrieve the full assistant message through GET /session/${msg.info.sessionID}/message/${msg.info.id}.`,
+        })
       if (assistantMessage.parts.length > 0) {
         result.push(assistantMessage)
         // Inject pending media as a user message for providers that don't support

@@ -151,10 +151,18 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
   }
   const retry = yield* SessionHandoffStore.retryRequest(database, identity)
   if (retry) return yield* Schema.decodeUnknownEffect(SessionHandoffV1.ControlReceipt)(retry)
-  if (request.agentReconciliation && (!runtime.identity.agentReconciliation || request.legacyResourceApproval))
+  if (
+    (request.agentReconciliation || request.interruptedToolRecovery) &&
+    (!runtime.identity.agentReconciliation || request.legacyResourceApproval)
+  )
     return yield* new HandoffError({
       code: "unresolved_resource",
-      message: "Same-action investigation requires an explicitly enabled runtime and cannot combine legacy approvals",
+      message: "Agent recovery requires an explicitly enabled runtime and cannot combine legacy approvals",
+    })
+  if (request.agentReconciliation && request.interruptedToolRecovery)
+    return yield* new HandoffError({
+      code: "invalid_request",
+      message: "Choose one recovery profile",
     })
   if (yield* SessionCooperativePause.active(database, sessionID))
     return yield* new HandoffError({
@@ -188,7 +196,7 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
           )
             return yield* new HandoffError({ code: "stale_context", message: "Recovery identity or revision changed" })
           if (
-            request.agentReconciliation &&
+            (request.agentReconciliation || request.interruptedToolRecovery) &&
             (current.pendingRequestID ||
               (yield* SessionCooperativePause.active(connection, sessionID)) ||
               (yield* connection.db.get(
@@ -207,18 +215,23 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
             identity,
           )
           if (
-            request.agentReconciliation &&
+            (request.agentReconciliation || request.interruptedToolRecovery) &&
             (current.state === "terminal" ||
               canonical(current.effectiveSelection) !== canonical(request.target) ||
               snapshot.descendants.some(
                 (child) =>
-                  child.proof !== "verified" || child.state !== "terminal" || child.resultState !== "completed",
+                  child.proof !== "verified" ||
+                  child.state !== "terminal" ||
+                  (request.interruptedToolRecovery
+                    ? child.ownerLiveness !== "dead" ||
+                      (child.resultState !== "completed" &&
+                        !(child.resultState === "uncertain" && child.interruptedResources.length > 0))
+                    : child.resultState !== "completed"),
               ))
           )
             return yield* new HandoffError({
               code: "unresolved_resource",
-              message:
-                "Same-action investigation requires the original selection, active root, and verified completed children",
+              message: "Recovery requires the original selection, active root, and verified terminal child evidence",
             })
           // V1 has no qualified held-notification delivery operation. Do not claim a recovery that cannot restore.
           if (current.state !== "terminal")
@@ -226,7 +239,14 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
               if (
                 child.proof !== "verified" ||
                 child.state !== "terminal" ||
-                (child.resultState !== "completed" && child.resultState !== "error") ||
+                (child.resultState !== "completed" &&
+                  child.resultState !== "error" &&
+                  !(
+                    request.interruptedToolRecovery &&
+                    child.resultState === "uncertain" &&
+                    child.interruptedResources.length > 0 &&
+                    (yield* SessionHandoffRecovery.hasCompletedChildResult(connection, child))
+                  )) ||
                 child.link?.mode !== "background"
               )
                 continue
@@ -333,6 +353,19 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
             dispatch: "none",
             recoveryFence: null,
             interruptedResources: snapshot.interruptedResources,
+            ...(request.interruptedToolRecovery
+              ? {
+                  interruptedToolNotice: {
+                    version: request.interruptedToolRecovery,
+                    resources: [
+                      ...snapshot.interruptedResources.map((resource) => ({ sessionID, resource })),
+                      ...snapshot.descendants.flatMap((child) =>
+                        child.interruptedResources.map((resource) => ({ sessionID: child.childSessionID, resource })),
+                      ),
+                    ],
+                  },
+                }
+              : {}),
             ...(legacyResourceReconciliations ? { legacyResourceReconciliations } : {}),
             ...(request.agentReconciliation
               ? {
@@ -411,6 +444,7 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
               recoveryRevision: request.expectedRecoveryRevision,
               legacyResourceReconciliations,
               agentReconciliation: Boolean(request.agentReconciliation),
+              interruptedToolRecovery: Boolean(request.interruptedToolRecovery),
             },
             runtime.verifyOwner,
             (db) =>

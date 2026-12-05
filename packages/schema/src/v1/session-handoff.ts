@@ -158,6 +158,7 @@ export const RecoveryRequest = Schema.Struct({
   children: Schema.Array(ChildExpectation),
   legacyResourceApproval: optional(LegacyResourceApprovalReference),
   agentReconciliation: optional(Schema.Literal("same-action/1")),
+  interruptedToolRecovery: optional(Schema.Literal("notice-and-continue/1")),
 }).annotate({ identifier: "SessionHandoffV1.RecoveryRequest", parseOptions: { onExcessProperty: "error" } })
 export interface RecoveryRequest extends Schema.Schema.Type<typeof RecoveryRequest> {}
 
@@ -241,6 +242,16 @@ export const InterruptedResource = Schema.Struct({
   commandSHA256: optional(SHA256),
 }).annotate({ identifier: "SessionHandoffV1.InterruptedResource" })
 export interface InterruptedResource extends Schema.Schema.Type<typeof InterruptedResource> {}
+export const InterruptedToolNotice = Schema.Struct({
+  sessionID: ID,
+  resource: InterruptedResource,
+}).annotate({ identifier: "SessionHandoffV1.InterruptedToolNotice" })
+export interface InterruptedToolNotice extends Schema.Schema.Type<typeof InterruptedToolNotice> {}
+export const InterruptedToolNoticeSet = Schema.Struct({
+  version: Schema.Literal("notice-and-continue/1"),
+  resources: Schema.Array(InterruptedToolNotice),
+}).annotate({ identifier: "SessionHandoffV1.InterruptedToolNoticeSet" })
+export interface InterruptedToolNoticeSet extends Schema.Schema.Type<typeof InterruptedToolNoticeSet> {}
 export const AgentDispositionRequest = Schema.Struct({
   recoveryRequestID: ID,
   requestID: ID,
@@ -337,6 +348,7 @@ export const ControlReceipt = Schema.Struct({
   dispatch: Dispatch,
   recoveryFence: nullableInt,
   interruptedResources: Schema.Array(InterruptedResource),
+  interruptedToolNotice: optional(InterruptedToolNoticeSet),
   legacyResourceReconciliations: optional(Schema.Array(LegacyResourceReconciliation)),
   agentReconciliation: optional(AgentReconciliation),
   createdAt: NonNegativeInt,

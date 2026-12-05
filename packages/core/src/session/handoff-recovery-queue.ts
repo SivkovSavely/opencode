@@ -21,6 +21,7 @@ export type Frame = {
   fence: number
   inputProof: string
   agentReconciliation?: true
+  interruptedToolRecovery?: true
 }
 export const CurrentFrame = Context.Reference<Frame | undefined>("SessionHandoffRecoveryQueue/Frame", {
   defaultValue: () => undefined,
@@ -140,6 +141,7 @@ export const frame = Effect.fn("SessionHandoffRecoveryQueue.frame")(function* (
     fence: claim.fence,
     inputProof: yield* inputProof(database, sessionID),
     ...(receipt.agentReconciliation ? { agentReconciliation: true as const } : {}),
+    ...(receipt.interruptedToolNotice ? { interruptedToolRecovery: true as const } : {}),
   }
 })
 
@@ -184,10 +186,12 @@ const finishCore = Effect.fn("SessionHandoffRecoveryQueue.finishCore")(function*
 ): Effect.fn.Return<Decision, SessionHandoffRecovery.RecoveryError | QueryError> {
   const root = frames[0]
   if (!root) return { state: "held", reason: "no_authority" }
-  const claims = claimed(
-    yield* SessionHandoffStore.receipt(database, root.root.sessionID, root.recoveryRequestID),
-    root.root.sessionID,
-  )
+  const receipt = yield* SessionHandoffStore.receipt(database, root.root.sessionID, root.recoveryRequestID)
+  const claims = claimed(receipt, root.root.sessionID)
+  const noticedResources = Option.getOrElse(
+    Schema.decodeUnknownOption(SessionHandoffV1.InterruptedToolNoticeSet)(receipt?.interruptedToolNotice),
+    () => ({ version: "notice-and-continue/1" as const, resources: [] }),
+  ).resources
   if (
     !claims ||
     claims.length !== frames.length ||
@@ -222,17 +226,42 @@ const finishCore = Effect.fn("SessionHandoffRecoveryQueue.finishCore")(function*
     return yield* finalize({ state: "held", reason: "unsupported_managed" })
   }
   const snapshot = yield* SessionHandoffRecovery.inspect(database, root.root.sessionID, liveness, probe, root.root)
-  if (
-    snapshot.descendants.some(
-      (child) => child.proof !== "verified" || child.state !== "terminal" || child.resultState !== "completed",
-    )
-  )
-    return yield* finalize({ state: "held", reason: "unresolved_descendant" })
+  for (const child of snapshot.descendants) {
+    if (child.proof !== "verified" || child.state !== "terminal")
+      return yield* finalize({ state: "held", reason: "unresolved_descendant" })
+    if (root.interruptedToolRecovery) {
+      if (
+        (child.resultState !== "completed" &&
+          !(child.resultState === "uncertain" && child.interruptedResources.length > 0)) ||
+        !(yield* SessionHandoffRecovery.hasCompletedChildResult(database, child))
+      )
+        return yield* finalize({ state: "held", reason: "unresolved_descendant" })
+      continue
+    }
+    if (child.resultState !== "completed") return yield* finalize({ state: "held", reason: "unresolved_descendant" })
+  }
   const resources = [
-    ...snapshot.interruptedResources,
-    ...snapshot.descendants.flatMap((child) => child.interruptedResources),
+    ...snapshot.interruptedResources.map((resource) => ({ sessionID: root.root.sessionID, resource })),
+    ...snapshot.descendants.flatMap((child) =>
+      child.interruptedResources.map((resource) => ({ sessionID: child.childSessionID, resource })),
+    ),
   ]
-  for (const resource of resources) {
+  for (const item of resources) {
+    const resource = item.resource
+    const noticed =
+      root.interruptedToolRecovery &&
+      resource.liveness === "unknown" &&
+      noticedResources.some(
+        (notice) =>
+          notice.sessionID === item.sessionID &&
+          notice.resource.assistantMessageID === resource.assistantMessageID &&
+          notice.resource.partID === resource.partID &&
+          notice.resource.callID === resource.callID &&
+          notice.resource.tool === resource.tool &&
+          notice.resource.resourceKind === resource.resourceKind &&
+          notice.resource.resourceRef === resource.resourceRef &&
+          notice.resource.commandSHA256 === resource.commandSHA256,
+      )
     if (
       resource.resourceKind === "task"
         ? !snapshot.descendants.some(
@@ -243,6 +272,7 @@ const finishCore = Effect.fn("SessionHandoffRecoveryQueue.finishCore")(function*
           )
         : resource.liveness !== "dead" &&
           resource.liveness !== "not_applicable" &&
+          !noticed &&
           !(yield* effectResolved(database, root, resource))
     )
       return yield* finalize({ state: "held", reason: "unresolved_resource" })
@@ -377,10 +407,14 @@ export const settle = Effect.fn("SessionHandoffRecoveryQueue.settle")(function* 
         const recovery = yield* SessionHandoffStore.receipt(connection, request.sessionID, request.recoveryRequestID)
         if (!recovery || recovery.state !== "applied")
           return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
-        const reconciliation = Option.getOrUndefined(
+        const agentReconciliation = Option.isSome(
           Schema.decodeUnknownOption(SessionHandoffV1.AgentReconciliation)(recovery.agentReconciliation),
         )
-        if (!reconciliation) return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
+        const interruptedToolNotice = Option.isSome(
+          Schema.decodeUnknownOption(SessionHandoffV1.InterruptedToolNoticeSet)(recovery.interruptedToolNotice),
+        )
+        if (agentReconciliation === interruptedToolNotice)
+          return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
         const recoveryDigest = hash(recovery)
         const action = yield* tx.get<{ data: string }>(sql`SELECT data FROM session_handoff_action
           WHERE session_id=${request.sessionID} AND queue_id=${request.expected.queueID} AND user_message_id=${request.expected.userMessageID}`)
@@ -527,6 +561,7 @@ export const settle = Effect.fn("SessionHandoffRecoveryQueue.settle")(function* 
             ownerInstance: owner.owner_instance,
             fence: owner.recovery_fence,
             inputProof: owner.input_proof,
+            ...(interruptedToolNotice ? { interruptedToolRecovery: true as const } : {}),
           })
         }
         const retained = yield* SessionHandoffRecovery.retained(connection, {
@@ -677,7 +712,8 @@ export const settle = Effect.fn("SessionHandoffRecoveryQueue.settle")(function* 
           admitted.userMessageID !== request.expected.userMessageID ||
           admitted.requestID !== request.recoveryRequestID ||
           admitted.directory !== runtime.directory ||
-          admitted.payload.agentReconciliation !== "same-action/1"
+          agentReconciliation !== (admitted.payload.agentReconciliation === "same-action/1") ||
+          interruptedToolNotice !== (admitted.payload.interruptedToolRecovery === "notice-and-continue/1")
         )
           return yield* new SessionHandoffRecovery.RecoveryError({ code: "stale_context" })
         const oldAuthority = yield* tx.all<{ session_id: string }>(
@@ -760,6 +796,7 @@ export const unresolved = Effect.fn("SessionHandoffRecoveryQueue.unresolved")(fu
   frame: Frame | undefined,
 ) {
   if (!frame) return false
+  if (frame.interruptedToolRecovery) return false
   const receipt = yield* SessionHandoffStore.receipt(database, frame.root.sessionID, frame.recoveryRequestID)
   if (!receipt?.agentReconciliation) return false
   const parsed = yield* Schema.decodeUnknownEffect(SessionHandoffV1.AgentReconciliation)(receipt.agentReconciliation)

@@ -965,6 +965,99 @@ describe("session.message-v2.toModelMessage", () => {
     ])
   })
 
+  test("preserves noticed calls and completed siblings in a failed assistant turn", async () => {
+    const userID = "m-user"
+    const assistantID = "m-assistant"
+    const input: SessionV1.WithParts[] = [
+      {
+        info: userInfo(userID),
+        parts: [{ ...basePart(userID, "u1"), type: "text", text: "continue action" }] as SessionV1.Part[],
+      },
+      {
+        info: assistantInfo(
+          assistantID,
+          userID,
+          new SessionV1.APIError({
+            message: "provider failed after tool dispatch",
+            isRetryable: true,
+          }).toObject() as SessionV1.APIError,
+        ),
+        parts: [
+          {
+            ...basePart(assistantID, "done"),
+            type: "tool",
+            callID: "completed-call",
+            tool: "read",
+            state: {
+              status: "completed",
+              input: { filePath: "completed.txt" },
+              output: "completed evidence",
+              title: "completed evidence",
+              metadata: {},
+              time: { start: 1, end: 2 },
+            },
+          },
+          {
+            ...basePart(assistantID, "interrupted"),
+            type: "tool",
+            callID: "interrupted-call",
+            tool: "batch_read",
+            state: {
+              status: "error",
+              input: { files: [{ filePath: "interrupted.txt" }] },
+              error: "Tool execution aborted",
+              metadata: { interrupted: true, interruptionNoticeRequestID: "recover", output: "partial output" },
+              time: { start: 3, end: 4 },
+            },
+          },
+        ] as SessionV1.Part[],
+      },
+    ]
+
+    expect(await MessageV2.toModelMessages(input, model)).toStrictEqual([
+      { role: "user", content: [{ type: "text", text: "continue action" }] },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "completed-call",
+            toolName: "read",
+            input: { filePath: "completed.txt" },
+            providerExecuted: undefined,
+          },
+          {
+            type: "tool-call",
+            toolCallId: "interrupted-call",
+            toolName: "batch_read",
+            input: { files: [{ filePath: "interrupted.txt" }] },
+            providerExecuted: undefined,
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "completed-call",
+            toolName: "read",
+            output: { type: "text", value: "completed evidence" },
+          },
+          {
+            type: "tool-result",
+            toolCallId: "interrupted-call",
+            toolName: "batch_read",
+            output: {
+              type: "error-text",
+              value: "Tool execution aborted\nInterrupted call outcome is unknown. Do not replay this call.",
+            },
+          },
+        ],
+      },
+    ])
+  })
+
   test("filters assistant messages with non-abort errors", async () => {
     const assistantID = "m-assistant"
 
@@ -1265,6 +1358,7 @@ describe("session.message-v2.toModelMessage", () => {
       const userID = "m-user"
       const assistantID = "m-assistant"
       const warning = "The tool was interrupted by an unexpected OpenCode shutdown. Its final outcome is unknown."
+      const errorText = `${warning}\nInterrupted call outcome is unknown. Do not replay this call.`
       const input: SessionV1.WithParts[] = [
         {
           info: userInfo(userID),
@@ -1316,7 +1410,7 @@ describe("session.message-v2.toModelMessage", () => {
               type: "tool-result",
               toolCallId: "call-crashed",
               toolName: "bash",
-              output: { type: "error-text", value: warning },
+              output: { type: "error-text", value: errorText },
             },
           ],
         },

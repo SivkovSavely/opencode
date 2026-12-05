@@ -2222,6 +2222,12 @@ export type ExperimentalCapabilities = {
   agentReconciliationRecovery?: {
     version: "same-action/1"
   }
+  interruptedToolRecovery?: {
+    version: "notice-and-continue/1"
+  }
+  terminalRecoverySettlement?: {
+    version: "exact-inputs/1"
+  }
   cooperativeExecutionPause?: {
     version: "cooperative-execution-pause/1"
   }
@@ -4308,6 +4314,16 @@ export type SessionHandoffV1ControlRequest = {
   target: SessionHandoffV1Selection
 }
 
+export type SessionHandoffV1InterruptedToolNotice = {
+  sessionID: string
+  resource: SessionHandoffV1InterruptedResource
+}
+
+export type SessionHandoffV1InterruptedToolNoticeSet = {
+  version: "notice-and-continue/1"
+  resources: Array<SessionHandoffV1InterruptedToolNotice>
+}
+
 export type SessionHandoffV1LegacyResourceReconciliation =
   | {
       requestID: string
@@ -4395,6 +4411,7 @@ export type SessionHandoffV1ControlReceipt = {
   dispatch: "none" | "prepared" | "started_or_unknown" | "completed" | "unknown"
   recoveryFence: number | null
   interruptedResources: Array<SessionHandoffV1InterruptedResource>
+  interruptedToolNotice?: SessionHandoffV1InterruptedToolNoticeSet
   legacyResourceReconciliations?: Array<SessionHandoffV1LegacyResourceReconciliation>
   agentReconciliation?: SessionHandoffV1AgentReconciliation
   createdAt: number
@@ -4483,6 +4500,39 @@ export type SessionHandoffV1RecoveryRequest = {
   children: Array<SessionHandoffV1ChildExpectation>
   legacyResourceApproval?: SessionHandoffV1LegacyResourceApprovalReference
   agentReconciliation?: "same-action/1"
+  interruptedToolRecovery?: "notice-and-continue/1"
+}
+
+export type SessionHandoffV1RecoverySettlementRequest = {
+  requestID: string
+  expected: SessionHandoffV1Identity
+  expectedRecoveryRevision: number
+  expectedDescendantDigest: string
+  resultAssistantMessageID: string
+  queues: Array<{
+    sessionID: string
+    revision: number
+    items: Array<{
+      id: string
+      payloadSHA256: string
+    }>
+  }>
+  authorizeCancellation: true
+  reason: string
+}
+
+export type SessionHandoffV1RecoverySettlementReceipt = {
+  requestID: string
+  recoveryRequestID: string
+  sessionID: string
+  directory: string
+  state: "settled"
+  queues: Array<{
+    sessionID: string
+    priorRevision: number
+    revision: number
+    cancelled: Array<string>
+  }>
 }
 
 export type SessionHandoffV1CooperativePauseReceipt = {
@@ -11099,6 +11149,49 @@ export type SessionRecoverQueueActionResponses = {
 
 export type SessionRecoverQueueActionResponse =
   SessionRecoverQueueActionResponses[keyof SessionRecoverQueueActionResponses]
+
+export type SessionSettleRecoveryData = {
+  body?: SessionHandoffV1RecoverySettlementRequest
+  path: {
+    sessionID: string
+    recoveryRequestID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/recovery/{recoveryRequestID}/settlement"
+}
+
+export type SessionSettleRecoveryErrors = {
+  /**
+   * HandoffBadRequest | InvalidRequestError
+   */
+  400: HandoffBadRequest | InvalidRequestError
+  /**
+   * HandoffNotFound
+   */
+  404: HandoffNotFound
+  /**
+   * HandoffConflict
+   */
+  409: HandoffConflict
+  /**
+   * HandoffUnsupported
+   */
+  422: HandoffUnsupported
+}
+
+export type SessionSettleRecoveryError = SessionSettleRecoveryErrors[keyof SessionSettleRecoveryErrors]
+
+export type SessionSettleRecoveryResponses = {
+  /**
+   * SessionHandoffV1.RecoverySettlementReceipt
+   */
+  200: SessionHandoffV1RecoverySettlementReceipt
+}
+
+export type SessionSettleRecoveryResponse = SessionSettleRecoveryResponses[keyof SessionSettleRecoveryResponses]
 
 export type SessionHandoffReceiptData = {
   body?: never

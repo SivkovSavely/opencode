@@ -229,6 +229,7 @@ import type {
   SessionHandoffV1EnrollRequest,
   SessionHandoffV1PauseRequest,
   SessionHandoffV1RecoveryRequest,
+  SessionHandoffV1RecoverySettlementRequest,
   SessionHandoffV1ResumeRequest,
   SessionInitErrors,
   SessionInitResponses,
@@ -280,6 +281,8 @@ import type {
   SessionScheduleUpdateResponses,
   SessionScheduleV1Input,
   SessionScheduleV1Spec,
+  SessionSettleRecoveryErrors,
+  SessionSettleRecoveryResponses,
   SessionShareErrors,
   SessionShareResponses,
   SessionShellErrors,
@@ -3951,6 +3954,49 @@ export class Session2 extends HeyApiClient {
       ThrowOnError
     >({
       url: "/session/{sessionID}/recovery",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Settle an exact completed recovery queue
+   */
+  public settleRecovery<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      recoveryRequestID: string
+      directory?: string
+      workspace?: string
+      sessionHandoffV1RecoverySettlementRequest?: SessionHandoffV1RecoverySettlementRequest
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "recoveryRequestID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "sessionHandoffV1RecoverySettlementRequest", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionSettleRecoveryResponses,
+      SessionSettleRecoveryErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/recovery/{recoveryRequestID}/settlement",
       ...options,
       ...params,
       headers: {
