@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { $ } from "bun"
+import { rename, rm, symlink } from "node:fs/promises"
 import path from "node:path"
 import { Effect, Layer, Queue } from "effect"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -174,6 +175,65 @@ function setProjectStartCommand(input: { server: TestServer; directory: string; 
 }
 
 describe("GET /path Git checkouts", () => {
+  worktreeTest(
+    "drops a locked stale registration that points to a different linked checkout",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const windows = process.platform === "win32"
+        const gitPath = (value: string) => (windows ? value.replaceAll("\\", "/") : value)
+        const stale = path.join(directory, "stale")
+        const sibling = path.join(directory, windows ? "sibling-checkout" : "sibling\\checkout")
+        yield* fixtureGit(directory, "worktree", "add", "--detach", stale)
+        yield* fixtureGit(directory, "worktree", "add", "--detach", sibling)
+        yield* fixtureGit(directory, "worktree", "lock", stale)
+        yield* Effect.promise(() => rename(stale, path.join(directory, "moved")))
+        yield* Effect.promise(() => symlink(sibling, stale, windows ? "junction" : "dir"))
+
+        const listed = yield* fixtureGit(directory, "worktree", "list", "--porcelain", "-z")
+        expect(listed).toContain(`worktree ${gitPath(stale)}\0`)
+
+        const server = yield* serverScoped()
+        const response = yield* request(server, `/path?directory=${encodeURIComponent(directory)}`)
+        expect(response.status).toBe(200)
+        expect(yield* json(response)).toMatchObject({
+          gitCheckouts: { primary: gitPath(directory), linked: [gitPath(sibling)] },
+        })
+      }),
+    { git: true },
+  )
+
+  worktreeTest(
+    "drops stale linked checkouts when their Git pointer or directory is removed",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const linked = path.join(directory, "linked")
+        yield* fixtureGit(directory, "-c", "worktree.useRelativePaths=true", "worktree", "add", "--detach", linked)
+
+        const server = yield* serverScoped()
+        const read = (dir: string) =>
+          Effect.gen(function* () {
+            const response = yield* request(server, `/path?directory=${encodeURIComponent(dir)}`)
+            expect(response.status).toBe(200)
+            return yield* json<{ gitCheckouts?: { primary: string; linked: string[] } }>(response)
+          })
+        expect((yield* read(linked)).gitCheckouts).toEqual({ primary: directory, linked: [linked] })
+
+        yield* Effect.promise(() => rm(path.join(linked, ".git")))
+        expect((yield* read(directory)).gitCheckouts).toEqual({ primary: directory, linked: [] })
+
+        // A stale locked entry can survive disappearance and replacement by a clone of the same Git history.
+        yield* fixtureGit(directory, "worktree", "lock", linked)
+        yield* Effect.promise(() => rm(linked, { recursive: true }))
+        expect((yield* read(directory)).gitCheckouts).toEqual({ primary: directory, linked: [] })
+        yield* fixtureGit(directory, "clone", directory, linked)
+        expect((yield* read(directory)).gitCheckouts).toEqual({ primary: directory, linked: [] })
+        expect((yield* read(linked)).gitCheckouts).toEqual({ primary: linked, linked: [] })
+      }),
+    { git: true },
+  )
+
   worktreeTest(
     "uses Git's primary even when V1 first registers a linked checkout and later opens an independent clone",
     () =>

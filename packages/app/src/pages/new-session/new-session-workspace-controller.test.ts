@@ -22,6 +22,7 @@ describe("new session workspace selection", () => {
         requests++
         return new Promise<string[]>((resolve) => responses.push(resolve))
       },
+      refreshCheckouts: async () => {},
     })
 
     expect(workspaces.workspaces()).toEqual(["/project/registered"])
@@ -58,6 +59,7 @@ describe("new session workspace selection", () => {
         requests++
         return new Promise<string[]>((resolve) => responses.push(resolve))
       },
+      refreshCheckouts: async () => {},
     })
 
     const cached = workspaces.refresh()
@@ -118,6 +120,7 @@ describe("new session workspace selection", () => {
         if (requests === 1) return ["/project/registered", "/external/feature"]
         throw new Error("request failed")
       },
+      refreshCheckouts: async () => {},
     })
 
     await workspaces.refresh()
@@ -127,6 +130,53 @@ describe("new session workspace selection", () => {
     await workspaces.refresh()
     expect(workspaces.workspaces()).toEqual(["/project/registered", "/project/new-registered"])
     expect(workspaces.discovered()).toBeUndefined()
+  })
+
+  test("refreshes checkout metadata once per workspace request without waiting for either result", async () => {
+    const first = { scope: "first", directory: "/project" }
+    const second = { scope: "second", directory: "/project" }
+    let client = first
+    const lists = new Map([
+      [first, Promise.withResolvers<string[]>()],
+      [second, Promise.withResolvers<string[]>()],
+    ])
+    const paths = new Map([
+      [first, Promise.withResolvers<void>()],
+      [second, Promise.withResolvers<void>()],
+    ])
+    const checkouts: (typeof first)[] = []
+    const workspaces = createNewSessionWorkspaceListController({
+      current: () => ({
+        client,
+        scope: client.scope,
+        directory: client.directory,
+        project: { id: "project", worktree: client.directory, vcs: "git", sandboxes: [] },
+      }),
+      list: (source) => lists.get(source)!.promise,
+      refreshCheckouts: (source: typeof first) => {
+        checkouts.push(source)
+        return paths.get(source)!.promise
+      },
+    })
+
+    const failed = workspaces.refresh()
+    expect(workspaces.refresh()).toBe(failed)
+    expect(checkouts).toEqual([first])
+
+    client = second
+    const loaded = workspaces.refresh()
+    expect(checkouts).toEqual([first, second])
+    lists.get(second)!.resolve(["/external/feature"])
+    expect(await loaded).toBe(true)
+    expect(workspaces.discovered()).toEqual(["/external/feature"])
+
+    lists.get(first)!.reject(new Error("list failed"))
+    expect(await failed).toBe(false)
+    paths.get(first)!.reject(new Error("path failed"))
+    paths.get(second)!.resolve()
+    await Promise.resolve()
+    expect(checkouts).toEqual([first, second])
+    expect(workspaces.discovered()).toEqual(["/external/feature"])
   })
 
   test("uses main when the workspace bar is unavailable", () => {

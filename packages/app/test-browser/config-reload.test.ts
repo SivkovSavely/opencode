@@ -8,6 +8,7 @@ import { createGlobalEmitter } from "@solid-primitives/event-bus"
 import { isCancelledError, QueryClient, QueryClientProvider } from "@tanstack/solid-query"
 import type { ServerEvent, ServerSDK } from "../src/context/server-sdk"
 import type { ToastOptions } from "@opencode-ai/ui/toast"
+import type { Path } from "@opencode-ai/sdk/v2/client"
 
 const require = createRequire(import.meta.resolve("vite-plugin-solid"))
 const babel = require("@babel/core")
@@ -274,6 +275,7 @@ describe("reload configuration command", () => {
 function sync(name: string, emitter = createGlobalEmitter<{ [key: string]: ServerEvent }>()) {
   const requests: Request[] = []
   const pending = new Map<string, Promise<Response>>()
+  const paths = new Map<string, () => Path | Promise<Path>>()
   const revision = { current: "old" }
   const connection: ServerConnection.Http = { type: "http", http: { url: `https://${name}.example` } }
   const scope = ServerScope.fromServerKey(ServerConnection.Key.make(name))
@@ -281,9 +283,11 @@ function sync(name: string, emitter = createGlobalEmitter<{ [key: string]: Serve
     async (input: string | URL | Request) => {
       const request = new Request(input)
       requests.push(request)
-      const pathname = new URL(request.url).pathname
+      const { pathname, searchParams } = new URL(request.url)
       const response = pending.get(pathname)
       if (response) return response
+      const path = pathname === "/path" && paths.get(searchParams.get("directory") ?? "")
+      if (path) return Response.json(await path())
       const body = (() => {
         if (pathname === "/global/config" || pathname === "/config")
           return revision.current === "old"
@@ -359,10 +363,107 @@ function sync(name: string, emitter = createGlobalEmitter<{ [key: string]: Serve
     requests,
     emitter,
     pending,
+    paths,
     emit: (directory = "global") =>
       emitter.emit(directory, { type: "config.reloaded", properties: {} } as unknown as ServerEvent),
   }
 }
+
+describe("Git checkout discovery", () => {
+  const projectA = { primary: "/repo-a", linked: ["/other/feature", "/other/feature-sibling"] }
+  const projectB = { primary: "/other", linked: [] }
+  const draft = "/other/feature/pkg"
+  const path = (directory: string, gitCheckouts?: Path["gitCheckouts"]): Path => ({
+    home: "/home",
+    config: "",
+    state: "",
+    directory,
+    // The instance can still report the original worktree after .git is removed.
+    worktree: "/other/feature",
+    gitCheckouts,
+  })
+
+  test.each([
+    ["Git resolves to the parent repository", projectB],
+    ["Git no longer resolves a repository", undefined],
+  ] as const)("clears a stale enclosing checkout when %s", async (_scenario, fresh) => {
+    const state = sync("checkout")
+    state.paths.set(projectA.primary, () => path(projectA.primary, projectA))
+    await state.queryClient.fetchQuery(state.sync.queryOptions.path(pathKey(projectA.primary)))
+    expect(state.sync.gitCheckouts()).toEqual([projectA])
+
+    state.paths.set(draft, () => path(draft, fresh))
+    await state.sync.refreshGitCheckouts(draft)
+    expect(state.sync.gitCheckouts()).toEqual([
+      { primary: "/repo-a", linked: ["/other/feature-sibling"] },
+      ...(fresh ? [fresh] : []),
+    ])
+  })
+
+  test.each(["never cached", "still cached", "already cleared"])(
+    "keeps a removed checkout out after a held path read (%s)",
+    async (status) => {
+      const state = sync("checkout")
+      const ownerPath = state.sync.queryOptions.path(pathKey(projectA.primary))
+      if (status !== "never cached") {
+        state.paths.set(projectA.primary, () => path(projectA.primary, projectA))
+        await state.queryClient.fetchQuery(ownerPath)
+      }
+      expect(state.sync.gitCheckouts()).toEqual(status === "never cached" ? [] : [projectA])
+
+      if (status === "already cleared") {
+        state.paths.set(draft, () => path(draft))
+        await state.sync.refreshGitCheckouts(draft)
+      }
+      const started = Promise.withResolvers<void>()
+      const held = Promise.withResolvers<Path>()
+      state.paths.set(projectA.primary, () => {
+        started.resolve()
+        return held.promise
+      })
+      const older = state.queryClient.fetchQuery({ ...ownerPath, staleTime: 0 })
+      await started.promise
+      state.paths.set(draft, () => path(draft, projectB))
+      await state.sync.refreshGitCheckouts(draft)
+      held.resolve(path(projectA.primary, projectA))
+      await older
+      const trimmed = { primary: "/repo-a", linked: ["/other/feature-sibling"] }
+      expect(state.sync.gitCheckouts()).toEqual(status === "never cached" ? [projectB, trimmed] : [trimmed, projectB])
+    },
+  )
+
+  test("keeps an enclosing checkout when Git resolves to a nested repository", async () => {
+    const state = sync("checkout")
+    state.paths.set(projectA.primary, () => path(projectA.primary, projectA))
+    await state.queryClient.fetchQuery(state.sync.queryOptions.path(pathKey(projectA.primary)))
+
+    const nested = { primary: "/other/feature/pkg", linked: [] }
+    const subdir = "/other/feature/pkg/src"
+    state.paths.set(subdir, () => path(subdir, nested))
+    await state.sync.refreshGitCheckouts(subdir)
+    expect(state.sync.gitCheckouts()).toEqual([projectA, nested])
+  })
+
+  test("keeps newer ownership and valid enclosing roots when older snapshots arrive", async () => {
+    const state = sync("checkout")
+    const read = state.sync.queryOptions.path(pathKey(projectA.primary))
+    const started = Promise.withResolvers<void>()
+    const held = Promise.withResolvers<Path>()
+    state.paths.set(projectA.primary, () => {
+      started.resolve()
+      return held.promise
+    })
+    const older = state.queryClient.fetchQuery(read)
+    await started.promise
+
+    const newer = { primary: "/other/project", linked: ["/other/feature"] }
+    state.paths.set(draft, () => path(draft, newer))
+    await state.sync.refreshGitCheckouts(draft)
+    held.resolve(path(projectA.primary, { primary: "/repo-a", linked: ["/other/feature", "/other"] }))
+    await older
+    expect(state.sync.gitCheckouts()).toEqual([newer, { primary: "/repo-a", linked: ["/other"] }])
+  })
+})
 
 async function waitFor(check: () => boolean) {
   for (let attempt = 0; attempt < 100; attempt++) {

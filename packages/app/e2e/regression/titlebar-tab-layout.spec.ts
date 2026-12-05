@@ -2,6 +2,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import type { Session } from "@opencode-ai/sdk/v2"
 import { mockOpenCodeServer } from "../utils/mock-server"
+import { installSseTransport } from "../utils/sse-transport"
 
 const server = "http://127.0.0.1:4096"
 const directory = "C:/a-long-repository-name-for-tab-layout"
@@ -552,6 +553,49 @@ test("keeps repository metadata with its owning server and preserves resized wid
     .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("settings.v3")!).appearance.tabSidebarWidth))
     .toBeCloseTo(preferred, 0)
 })
+
+for (const status of [200, 500]) {
+  test(`refreshes tab checkout labels when the removal workspace list responds with ${status}`, async ({ page }) => {
+    const external = "C:/worktrees/external"
+    let linked: string[] = []
+    let listStatus = 200
+    const isList = (url: URL) => url.pathname === "/experimental/worktree"
+    // Keep the stream open so reconnect bootstrap cannot accidentally refresh /path.
+    await installSseTransport(page, { server })
+    await open(page, { tabContent: "two-line" }, ["Root", "External session"], 1600, async (sessions) => {
+      sessions[1].directory = external
+      await mockGitCheckouts(page, (_origin, dir) => (dir === directory ? { primary: directory, linked } : undefined))
+      await page.route(isList, (route) =>
+        route.fulfill({ status: listStatus, json: linked, headers: { "access-control-allow-origin": "*" } }),
+      )
+    })
+
+    const subtitle = '[data-slot="tab-project"]'
+    const session = tab(page, "ses_layout_1").locator(subtitle)
+    const projectName = "a-long-repository-name-for-tab-layout"
+    await expect(session).toHaveText(projectName)
+
+    await page.getByRole("banner").getByRole("button", { name: "New session", exact: true }).click()
+    const draft = page.locator('[data-titlebar-tab-slot][data-tab-key^="draft:"]').locator(subtitle)
+    const local = page.getByRole("button", { name: "Local", exact: true })
+    await expect(local).toBeVisible()
+    await expect(draft).toHaveText(projectName)
+    linked = [external]
+    await local.click()
+    await page.getByRole("menuitem", { name: "Workspace…", exact: true }).press("ArrowRight")
+    await expect(session).toHaveText(`${projectName} \u00b7 external`)
+    await page.getByRole("menuitem", { name: "external", exact: true }).click()
+    await expect(draft).toHaveText(`${projectName} \u00b7 external`)
+
+    await expect(page.getByRole("button", { name: "external", exact: true })).toBeVisible()
+    linked = []
+    listStatus = status
+    const removed = page.waitForResponse((response) => isList(new URL(response.url())))
+    await page.getByRole("button", { name: "external", exact: true }).click()
+    expect((await removed).status()).toBe(status)
+    await expect(session).toHaveText(projectName)
+  })
+}
 
 test("uses owning-server Git metadata instead of selector results for draft and session subtitles", async ({
   page,

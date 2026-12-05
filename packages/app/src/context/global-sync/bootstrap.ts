@@ -36,6 +36,7 @@ import {
   normalizePermissionRequest,
   normalizeProjectInfo,
   normalizeProviderList,
+  projectForDirectory,
 } from "./utils"
 import { formatServerError } from "@/utils/server-errors"
 import { QueryClient, queryOptions } from "@tanstack/solid-query"
@@ -180,10 +181,6 @@ function groupBySession<T extends { id: string; sessionID: string }>(input: T[])
     if (!list) acc[item.sessionID] = [item]
     return acc
   }, {})
-}
-
-function projectID(directory: string, projects: Project[]) {
-  return projects.find((project) => project.worktree === directory || project.sandboxes?.includes(directory))?.id
 }
 
 function mergeSession(setStore: SetStoreFunction<State>, session: Session) {
@@ -362,7 +359,7 @@ export async function bootstrapDirectory(input: {
   protocol?: ServerProtocolSource
 }) {
   const loading = input.store.status !== "complete"
-  const seededProject = projectID(input.directory, input.global.project)
+  const seededProject = projectForDirectory(input.directory, input.global.project)?.id
   const seededPath = input.global.path.directory === input.directory ? input.global.path : undefined
   if (seededProject) input.setStore("project", seededProject)
   if (seededPath) input.setStore("path", seededPath)
@@ -423,7 +420,7 @@ export async function bootstrapDirectory(input: {
           input.queryClient
             .fetchQuery(loadPathQuery(input.scope, input.directory, input.sdk, input.protocol))
             .then((data) => {
-              const next = projectID(data.directory ?? input.directory, input.global.project)
+              const next = projectForDirectory(data.directory ?? input.directory, input.global.project)?.id
               if (next) input.setStore("project", next)
             })),
       () =>

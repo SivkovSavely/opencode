@@ -45,6 +45,44 @@ test("keeps literal POSIX backslashes in linked workspace names", () => {
   )
 })
 
+test("keeps a POSIX root with a leading backslash in a directory name", () => {
+  const primary = "/repo"
+  const directory = "/\\Host/Fea\\Ture"
+  const repository = { ...project, worktree: primary, sandboxes: [] }
+  expect(
+    tabSubtitle({ directory, projectID: project.id }, [], [repository], [{ primary, linked: [directory] }], "posix"),
+  ).toBe("My Project \u00b7 Fea\\Ture")
+})
+
+test("matches Windows checkout paths case-insensitively without changing the displayed name", () => {
+  expect(
+    tabSubtitle(
+      { type: "draft", directory: "c:/repo", worktree: "c:\\worktrees\\mixed-case\\pkg" },
+      [],
+      [project],
+      [{ primary: "C:/Repo", linked: ["C:/Worktrees/Mixed-Case"] }],
+    ),
+  ).toBe("My Project \u00b7 Mixed-Case")
+})
+
+test.each(["\\\\HOST\\Share\\dev\\feature", "//HOST/Share\\Dev\\Feature"])("normalizes UNC path %s", (directory) => {
+  expect(
+    tabSubtitle(
+      { directory },
+      [],
+      [],
+      [{ primary: "//host/share/repo", linked: ["//host/share/Dev/Feature"] }],
+      "windows",
+    ),
+  ).toBe(`${directory.endsWith("feature") ? "feature" : "Feature"} \u00b7 Feature`)
+})
+
+test("does not fold POSIX checkout path case", () => {
+  expect(
+    tabSubtitle({ directory: "/worktrees/feature" }, [], [], [{ primary: "/repo", linked: ["/worktrees/Feature"] }]),
+  ).toBe("feature")
+})
+
 test("uses the Git primary when V1 first registered a linked checkout", () => {
   const repository = { ...project, worktree: project.sandboxes[0]!, sandboxes: [project.worktree, "C:/clone"] }
   const opened = [{ ...project, name: "Root override" }]
@@ -52,6 +90,48 @@ test("uses the Git primary when V1 first registered a linked checkout", () => {
   expect(from(repository.worktree)).toBe("Root override \u00b7 sunny-orchid")
   expect(from(project.worktree)).toBe("Root override")
   expect(from("C:/clone")).toBe("My Project")
+})
+
+test("Local describes the V1 project's actual destination, even when it is a linked checkout", () => {
+  const directory = project.sandboxes[0]!
+  const repository = { ...project, worktree: directory, sandboxes: [project.worktree] }
+  const opened = [{ worktree: project.worktree, name: "Project Override" }]
+  for (const [draftDirectory, label] of [
+    [project.worktree, "Project Override"],
+    [directory, "My Project"],
+    ["c:/WORKTREES/SUNNY-ORCHID/pkg", "pkg"],
+  ]) {
+    expect(
+      tabSubtitle({ type: "draft", directory: draftDirectory, worktree: "main" }, opened, [repository], checkouts),
+    ).toBe(`${label} \u00b7 sunny-orchid`)
+  }
+})
+
+test("passive Local drafts use the stored destination, not their linked subdirectory", () => {
+  const draft = { type: "draft" as const, directory: "c:/WORKTREES/SUNNY-ORCHID/pkg", worktree: "main" }
+  expect(tabSubtitle(draft, [], [project], checkouts)).toBe("pkg")
+  expect(tabSubtitle(draft, [], [], checkouts)).toBe("pkg")
+})
+
+test("passive Local does not infer a destination across a more-specific stored project", () => {
+  const outer = { id: "outer", worktree: "/linked/feature", name: "Outer" }
+  const nested = { id: "nested", worktree: "/linked/feature/nested", name: "Nested" }
+  const snapshots = [{ primary: "/primary", linked: [outer.worktree] }]
+  const draft = { type: "draft", worktree: "main", directory: `${nested.worktree}/src` } as const
+  expect(tabSubtitle(draft, [], [outer, nested], snapshots)).toBe("src")
+  expect(tabSubtitle({ ...draft, projectID: nested.id }, [], [outer, nested], snapshots)).toBe("src")
+})
+
+test("Local follows the V1 bootstrap project binding instead of preferring an exact checkout root", () => {
+  const a = { id: "a", worktree: "/linked-a", name: "Project A", sandboxes: ["/repo"] }
+  const b = { id: "b", worktree: "/repo", name: "Project B" }
+  const snapshots = [
+    { primary: "/primary-a", linked: [a.worktree] },
+    { primary: b.worktree, linked: [] },
+  ]
+  const draft = { type: "draft", worktree: "main", directory: "/repo" } as const
+  expect(tabSubtitle(draft, [], [a, b], snapshots)).toBe("Project A \u00b7 linked-a")
+  expect(tabSubtitle({ ...draft, projectID: b.id }, [], [a, b], snapshots)).toBe("Project A")
 })
 
 test.each([

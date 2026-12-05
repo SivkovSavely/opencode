@@ -8,7 +8,17 @@ import type {
 } from "@opencode-ai/sdk/v2/client"
 import { showToast } from "@/utils/toast"
 import { getFilename } from "@opencode-ai/core/util/path"
-import { type Accessor, batch, createEffect, createMemo, getOwner, onCleanup, onMount, untrack } from "solid-js"
+import {
+  type Accessor,
+  batch,
+  createEffect,
+  createMemo,
+  createSignal,
+  getOwner,
+  onCleanup,
+  onMount,
+  untrack,
+} from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { useLanguage } from "@/context/language"
 import type { InitError } from "../pages/error"
@@ -36,7 +46,7 @@ import { queryOptions, useMutation, useQueries, useQuery, useQueryClient } from 
 import type { SolidQueryOptions } from "@tanstack/solid-query"
 import { createRefreshQueue } from "./global-sync/queue"
 import { directoryKey } from "./global-sync/utils"
-import { PathKey } from "@/utils/path-key"
+import { checkoutKey, checkoutPathStyle, type CheckoutPathStyle, type PathKey } from "@/utils/path-key"
 import { createDirSyncContext } from "./directory-sync"
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { NormalizedProviderListResponse } from "@opencode-ai/session-ui/context"
@@ -260,6 +270,89 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
     serverSDK.getProtocol,
   )
 
+  const queryClient = useQueryClient()
+  const [gitCheckoutPathStyle, setGitCheckoutPathStyle] = createSignal<CheckoutPathStyle>()
+  type CheckoutSnapshot = NonNullable<Path["gitCheckouts"]>
+  const [checkouts, setCheckouts] = createStore({
+    repositories: {} as Record<string, { revision: number; snapshot: CheckoutSnapshot }>,
+    owners: {} as Record<string, { revision: number; primary?: string }>,
+  })
+  let checkoutRevision = 0
+  const pathReads = new WeakMap<object, number>()
+  const encloses = (root: string, directory: string) =>
+    directory === root || directory.startsWith(root.endsWith("/") ? root : `${root}/`)
+
+  // Keep snapshots after directory eviction. Order them by request start, not response arrival.
+  const rememberCheckouts = (path: Path | undefined, revision: number, requested?: string) => {
+    if (!path?.directory || !path.worktree) return // V2 has no /path metadata.
+    const style = checkoutPathStyle(path.home || "") ?? gitCheckoutPathStyle()
+    const key = (path: string) => checkoutKey(path, style)
+    const directories = new Set([key(requested ?? path.directory), key(path.directory)])
+    const snapshot = path.gitCheckouts
+    const primary = snapshot && key(snapshot.primary)
+    const roots = new Set(snapshot ? [key(snapshot.primary), ...snapshot.linked.map(key)] : [])
+    const setOwner = (root: string, primary?: string) => {
+      if ((checkouts.owners[root]?.revision ?? 0) <= revision) setCheckouts("owners", root, { revision, primary })
+    }
+
+    batch(() => {
+      setGitCheckoutPathStyle(style)
+      for (const directory of directories) {
+        if (roots.has(directory)) continue
+        setOwner(directory)
+        let checkout: string | undefined
+        for (const root of roots) {
+          if (encloses(root, directory) && (!checkout || root.length > checkout.length)) checkout = root
+        }
+        if (snapshot && !checkout) continue
+        // Tombstone even unseen roots between the directory and Git's checkout:
+        // an older response may still try to claim one of them.
+        for (let end = directory.length; end > 0; ) {
+          const slash = directory.lastIndexOf("/", end - 1)
+          if (slash < 0) break
+          const root = key(directory.slice(0, slash + 1))
+          end = slash
+          if (root === directory || roots.has(root)) continue
+          if (checkout && !encloses(checkout, root)) break
+          setOwner(root)
+        }
+      }
+      if (!snapshot || !primary) return
+      const previous = checkouts.repositories[primary]
+      if (previous && previous.revision > revision) return
+      for (const path of previous?.snapshot.linked ?? []) {
+        const root = key(path)
+        if (!roots.has(root) && checkouts.owners[root]?.primary === primary) setOwner(root)
+      }
+      for (const root of roots) setOwner(root, primary)
+      setCheckouts("repositories", primary, { revision, snapshot })
+    })
+  }
+  const queryCache = queryClient.getQueryCache()
+  onCleanup(
+    queryCache.subscribe((event) => {
+      if (event.type !== "updated") return
+      const key = event.query.queryKey
+      if (key[0] !== serverSDK.scope || key[2] !== "path") return
+      if (event.action.type === "fetch") pathReads.set(event.query, ++checkoutRevision)
+      if (event.action.type === "success" && !event.action.manual) {
+        const revision = pathReads.get(event.query)
+        if (revision === undefined) return
+        rememberCheckouts(
+          queryClient.getQueryData<Path>(key),
+          revision,
+          typeof key[1] === "string" ? key[1] : undefined,
+        )
+      }
+    }),
+  )
+  const refreshGitCheckouts = async (directory: string) => {
+    if ((await serverSDK.getProtocol()) !== "v1") return
+    const revision = ++checkoutRevision
+    const { data } = await sdkFor(directory).path.get({ directory })
+    rememberCheckouts(data, revision, directory)
+  }
+
   const [configQuery, providerQuery, pathQuery] = useQueries(() => ({
     queries: [queryOptionsApi.globalConfig(), queryOptionsApi.providers(null), queryOptionsApi.path(null)],
   }))
@@ -313,21 +406,6 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
     },
   })
 
-  const queryClient = useQueryClient()
-  const [checkouts, setCheckouts] = createStore<Record<string, NonNullable<Path["gitCheckouts"]>>>({})
-  // Keep the latest /path snapshot per Git repository, even after its directory store is evicted.
-  const rememberCheckouts = (key: readonly unknown[]) => {
-    if (key[0] !== serverSDK.scope || key[2] !== "path") return
-    const data = queryClient.getQueryData<Path>(key)?.gitCheckouts
-    if (data) setCheckouts(directoryKey(data.primary), data)
-  }
-  const queryCache = queryClient.getQueryCache()
-  for (const query of queryCache.getAll()) rememberCheckouts(query.queryKey)
-  onCleanup(
-    queryCache.subscribe((event) => {
-      if (event.type === "updated" && event.action.type === "success") rememberCheckouts(event.query.queryKey)
-    }),
-  )
   const homeSessions = createHomeSessionIndexCache(queryClient, ServerConnection.key(serverSDK.server))
   const protocolDependentQuery = (query: { queryKey: readonly unknown[] }) =>
     isProtocolDependentQuery(serverSDK.scope, query.queryKey)
@@ -398,6 +476,8 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
     if (globalStore.reload === undefined) queue.resume()
   })
 
+  // Passive draft tabs need the last normal bootstrap's project binding after eviction.
+  const [projectBindings, setProjectBinding] = createStore<Record<string, string>>({})
   const children = createChildStoreManager({
     owner,
     scope: serverSDK.scope,
@@ -570,6 +650,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
         store: child[0],
         setStore: ((...input: unknown[]) => {
           if (["config", "command", "agent"].includes(String(input[0])) && generation !== configGeneration) return
+          if (input[0] === "project" && typeof input[1] === "string") setProjectBinding(key, input[1])
           return (child[1] as (...args: unknown[]) => unknown)(...input)
         }) as (typeof child)[1],
         vcsCache: cache,
@@ -784,6 +865,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
 
   const projectApi = {
     loadSessions,
+    idForDirectory: (directory: string) => projectBindings[directoryKey(directory)],
     meta(directory: string, patch: ProjectMeta) {
       children.projectMeta(directory, patch)
     },
@@ -815,7 +897,21 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       return globalStore.error
     },
     child: children.child,
-    gitCheckouts: createMemo(() => Object.values(checkouts)),
+    gitCheckoutPathStyle,
+    gitCheckouts: createMemo(() =>
+      Object.entries(checkouts.repositories).flatMap(([primary, { snapshot }]) => {
+        if (checkouts.owners[primary]?.primary !== primary) return []
+        return [
+          {
+            ...snapshot,
+            linked: snapshot.linked.filter(
+              (path) => checkouts.owners[checkoutKey(path, gitCheckoutPathStyle())]?.primary === primary,
+            ),
+          },
+        ]
+      }),
+    ),
+    refreshGitCheckouts,
     peek: children.peek,
     disableMcp: children.disableMcp,
     queryOptions: queryOptionsApi,

@@ -170,3 +170,9 @@ export function normalizeProjectInfo(project: Project | CurrentProject): Project
     vcs: project.vcs === "git" ? "git" : undefined,
   }
 }
+export function projectForDirectory<T extends { worktree: string; sandboxes?: string[] }>(
+  directory: string,
+  projects: T[],
+) {
+  return projects.find((project) => project.worktree === directory || project.sandboxes?.includes(directory))
+}

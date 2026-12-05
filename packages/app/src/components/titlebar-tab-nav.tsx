@@ -97,6 +97,7 @@ export function TabNavItem(props: {
       ctx?.projects.list() ?? [],
       ctx?.sync.data.project ?? [],
       ctx?.sync.gitCheckouts(),
+      ctx?.sync.gitCheckoutPathStyle(),
     )
   })
   const previewPath = createMemo(() => {

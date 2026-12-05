@@ -410,7 +410,8 @@ const layer: Layer.Layer<
     const gitCheckouts = Effect.fn("Worktree.gitCheckouts")(function* () {
       const ctx = yield* InstanceState.context
       if (ctx.project.vcs !== "git") return
-      const result = yield* git(["worktree", "list", "--porcelain", "-z"], { cwd: ctx.worktree })
+      // The instance's cached worktree may no longer be the checkout at this directory.
+      const result = yield* git(["worktree", "list", "--porcelain", "-z"], { cwd: ctx.directory })
       if (result.code !== 0) return
 
       // Git lists the primary first, even when V1 first registered a linked checkout.
@@ -420,7 +421,36 @@ const layer: Layer.Layer<
         if (attributes.some((attribute) => attribute === "prunable" || attribute.startsWith("prunable "))) return
         return directory.slice("worktree ".length)
       })
-      if (primary) return { primary, linked: linked.filter((directory): directory is string => !!directory) }
+      if (!primary) return
+      const directories = linked.filter((directory): directory is string => !!directory)
+      if (directories.length === 0) return { primary, linked: [] }
+
+      const commonArgs = ["--path-format=absolute", "--git-common-dir"]
+      const common = yield* git(["rev-parse", ...commonArgs], { cwd: ctx.directory })
+      if (common.code !== 0) return
+      const commonDir = yield* canonical(common.text.replace(/\r?\n$/, ""))
+      const valid = yield* Effect.forEach(
+        directories,
+        Effect.fnUntraced(function* (directory) {
+          const checkout = yield* git(["rev-parse", "--show-prefix", ...commonArgs], { cwd: directory })
+          // An empty prefix means Git found the checkout at this path, not in an ancestor.
+          const root = checkout.text.match(/^\r?\n/)
+          if (checkout.code !== 0 || !root) return
+          if ((yield* canonical(checkout.text.slice(root[0].length).replace(/\r?\n$/, ""))) !== commonDir) return
+
+          const admin = yield* git(["rev-parse", "--absolute-git-dir"], { cwd: directory })
+          if (admin.code !== 0) return
+          const gitDir = admin.text.replace(/\r?\n$/, "")
+          const backlink = yield* fs.readFileString(pathSvc.join(gitDir, "gitdir")).pipe(Effect.orElseSucceed(() => ""))
+          if (!backlink) return
+
+          // Don't follow symlinks here: a stale registration can resolve to a different linked checkout.
+          const registered = pathSvc.resolve(gitDir, backlink.replace(/\r?\n$/, ""))
+          if (pathSvc.relative(registered, pathSvc.join(directory, ".git")) === "") return directory
+        }),
+        { concurrency: 4 },
+      )
+      return { primary, linked: valid.filter((directory): directory is string => !!directory) }
     })
 
     const list = Effect.fn("Worktree.list")(function* () {

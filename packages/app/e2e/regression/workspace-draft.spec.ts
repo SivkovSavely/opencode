@@ -40,6 +40,7 @@ async function open(
   options: {
     worktree?: string
     directory?: string
+    registeredRoot?: string
     projects?: (typeof project)[]
     worktrees?: string[]
     refreshedWorktrees?: string[]
@@ -51,10 +52,13 @@ async function open(
     discoveryGate?: { attempt?: number; started: (attempt: number) => void; release: Promise<void> }
   } = {},
 ) {
+  const registered = options.registeredRoot
+    ? { ...project, worktree: options.registeredRoot, sandboxes: [root] }
+    : undefined
   await mockOpenCodeServer(page, {
     protocol: "v1",
     directory: options.directory ?? root,
-    project: options.directory === sandbox ? { ...project, sandboxes: [sandbox] } : project,
+    project: registered ?? (options.directory === sandbox ? { ...project, sandboxes: [sandbox] } : project),
     sessions: [session],
     provider: {
       all: [
@@ -77,7 +81,7 @@ async function open(
         state: "",
         config: "",
         directory,
-        worktree: root,
+        worktree: registered?.worktree ?? root,
         gitCheckouts: { primary: root, linked: [sandbox] },
       },
       headers: { "access-control-allow-origin": "*" },
@@ -417,6 +421,7 @@ test("three drafts retain and submit independent New workspace selections", asyn
     await nameWorkspace(page, "Local", `Draft Name ${index + 1}`)
   }
   await page.reload()
+  await expect(workspaceButton(page, `draft-name-${draftIDs.length}`)).toBeVisible()
   for (const [index, id] of draftIDs.entries()) {
     await switchDraft(page, id)
     const name = `draft-name-${index + 1}`
@@ -427,6 +432,8 @@ test("three drafts retain and submit independent New workspace selections", asyn
     expect(await submittedDirectory(page, text)).toBe(index === 0 ? `${root}-created` : `${root}-created-${index + 1}`)
     expect((await creation).postDataJSON()).toMatchObject({ name })
     await expect(draftTab(page, id)).toHaveCount(0)
+    await expect(page).toHaveURL(new RegExp(`/session/ses_created_${index + 1}$`))
+    await expect(page.getByRole("heading", { name: session.title })).toBeVisible()
   }
 })
 
@@ -607,6 +614,17 @@ test("submits to the local project when local is selected", async ({ page }) => 
   await expect(page.getByRole("button", { name: "Local" })).toBeVisible()
   await input.fill("send to local workspace")
   expect(await submittedDirectory(page, "send to local workspace")).toBe(root)
+})
+
+test("shows and submits to a linked checkout when V1 registered it as Local", async ({ page }) => {
+  const input = await open(page, { worktree: "main", registeredRoot: sandbox })
+  await expect(workspaceButton(page, "Local")).toBeVisible()
+  await expect(draftTab(page).locator('[data-slot="tab-project"]')).toHaveText(
+    `${project.name} \u00b7 workspace-draft-project-existing`,
+  )
+  const text = "send to the registered Local checkout"
+  await input.fill(text)
+  expect(await submittedDirectory(page, text)).toBe(sandbox)
 })
 
 test("reselecting the same project does not clear the workspace selection", async ({ page }) => {

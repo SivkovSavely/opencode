@@ -788,10 +788,13 @@ export function TitlebarTabStrip(props: {
                         if (props.content !== "two-line") return
                         const ctx = serverCtx()
                         return tabSubtitle(
-                          tab,
+                          tab.worktree === "main"
+                            ? { ...tab, projectID: ctx?.sync.project.idForDirectory(tab.directory) }
+                            : tab,
                           ctx?.projects.list() ?? [],
                           ctx?.sync.data.project ?? [],
                           ctx?.sync.gitCheckouts(),
+                          ctx?.sync.gitCheckoutPathStyle(),
                         )
                       })
 

@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal } from "solid-js"
 import { createQuery, skipToken } from "@tanstack/solid-query"
 import { useSDK } from "@/context/sdk"
+import { useServerSync } from "@/context/server-sync"
 import { useSync } from "@/context/sync"
 
 // const workspaceBarEnabled = import.meta.env.VITE_OPENCODE_CHANNEL !== "prod"
@@ -42,6 +43,7 @@ export function createNewSessionWorkspaceListController<Client extends object>(i
     project?: { id: string; worktree: string; vcs?: string; sandboxes: string[] }
   }
   list: (client: Client) => Promise<string[]>
+  refreshCheckouts: (client: Client) => Promise<void>
 }) {
   const [discovered, setDiscovered] = createSignal<{
     client: Client
@@ -80,6 +82,8 @@ export function createNewSessionWorkspaceListController<Client extends object>(i
     const pending = requests.get(contextKey)
     if (pending) return pending
 
+    // Checkout identity is independent of the destination list and must not delay it.
+    void input.refreshCheckouts(context.client).catch(() => undefined)
     const request = input
       .list(context.client)
       .then((directories) => {
@@ -114,6 +118,7 @@ export function createNewSessionWorkspaceController(input: {
 }) {
   const sdk = useSDK()
   const sync = useSync()
+  const serverSync = useServerSync()
   const workspaceList = createNewSessionWorkspaceListController({
     current: () => {
       const client = sdk()
@@ -124,6 +129,7 @@ export function createNewSessionWorkspaceController(input: {
       if (result.data === undefined) throw new Error("Failed to list worktrees")
       return result.data
     },
+    refreshCheckouts: (client) => serverSync().refreshGitCheckouts(client.directory),
   })
   const visible = createMemo(() => workspaceBarEnabled && sync().project?.vcs === "git")
   const value = createMemo(() =>
