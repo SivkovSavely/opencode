@@ -317,10 +317,12 @@ Limits deliberately **fail verification**, never silently skip data:
   values by eight bytes, NULL by zero. The ceiling does not override SQLite's
   whole-row limit. Several bounded buffers can coexist; use the verified 8 GiB,
   zero-swap scope below.
-- Primary keys must have ascending BINARY ordering and no observed NULL values.
-  Small keyless tables use exact duplicate-preserving multisets, bounded to
-  1024 rows and 16 MiB of type/length-prefixed data per input. Larger keyless
-  tables are unsupported; no unbounded SQL sorting or row arrays are used.
+- Indexed comparisons require ascending BINARY primary keys with no NULL values.
+  Small keyless tables and the legacy `__drizzle_migrations` journal with a
+  `SERIAL` primary key use exact duplicate-preserving multisets, bounded to
+  1024 rows and 16 MiB of type/length-prefixed data per input. This preserves
+  legacy journal rows whose `id` is NULL without relying on implicit rowids.
+  No unbounded SQL sorting or row arrays are used.
 - Schema is bounded to 1024 objects, 4 MiB of definitions/names, and 256 columns
   per table, with a 1 MiB repeated query-expression budget. **Unknown virtual
   modules/tables, unrecognized FTS5 layouts/shadows and ordinary generated

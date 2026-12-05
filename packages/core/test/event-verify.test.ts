@@ -211,7 +211,30 @@ describe("offline event database verification", () => {
     expect((await verifyDatabases({ source, destination: compact })).verified).toBe(true)
   })
 
-  test("bounds keyless tables and rejects generated columns and nullable primary-key layouts", async () => {
+  test("compares the legacy Drizzle journal with NULL IDs as a bounded multiset", async () => {
+    const { tmp, source, destination } = await pair()
+    await using _tmp = tmp
+    const create = `CREATE TABLE __drizzle_migrations (
+      id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT
+    );`
+    change(source, create + `INSERT INTO __drizzle_migrations VALUES
+      (NULL,'',1,'a',NULL),(NULL,'',1,'a',NULL),(NULL,'',2,'b','done');`)
+    change(destination, create + `INSERT INTO __drizzle_migrations VALUES
+      (NULL,'',2,'b','done'),(NULL,'',1,'a',NULL),(NULL,'',1,'a',NULL);`)
+    expect((await verifyDatabases({ source, destination })).verified).toBe(true)
+    change(destination, "UPDATE __drizzle_migrations SET name='b' WHERE rowid=3")
+    await expect(verifyDatabases({ source, destination })).rejects.toThrow(/multiset\/row mismatch/i)
+  })
+
+  test("still rejects NULL primary keys on unrelated tables", async () => {
+    const { tmp, source, destination } = await pair()
+    await using _tmp = tmp
+    for (const filename of [source, destination])
+      change(filename, "CREATE TABLE nullable(id SERIAL PRIMARY KEY); INSERT INTO nullable VALUES(NULL)")
+    await expect(verifyDatabases({ source, destination })).rejects.toThrow(/NULL primary key/i)
+  })
+
+  test("bounds keyless tables and rejects generated columns", async () => {
     const { tmp, source, destination } = await pair()
     await using _tmp = tmp
     for (const filename of [source, destination])

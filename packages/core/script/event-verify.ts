@@ -190,7 +190,16 @@ export async function verifyDatabases(input: Options, onProgress?: (stats: Stats
       }
       if (keys.length && !pk.length && (keys.length !== 1 || keys[0].type.toUpperCase() !== "INTEGER"))
         throw new VerificationError(`Unsupported unindexed primary key at ${stage}`)
-      const budget = keys.length ? maximum : Math.min(maximum, keylessBytes)
+      // Older Drizzle inserts left SERIAL IDs NULL. Compare every journal cell, including IDs and duplicates.
+      const multiset =
+        !keys.length ||
+        (table.name === "__drizzle_migrations" &&
+          table.kind === "table" &&
+          table.wr === 0 &&
+          keys.length === 1 &&
+          keys[0].name === "id" &&
+          keys[0].type.toUpperCase() === "SERIAL")
+      const budget = multiset ? Math.min(maximum, keylessBytes) : maximum
       const bytes = columns
         .map(
           (column) =>
@@ -204,7 +213,7 @@ export async function verifyDatabases(input: Options, onProgress?: (stats: Stats
         `typeof(${quote(column.name)}) AS t${i}`,
         `CASE WHEN (${bytes}) <= ${budget} THEN CASE WHEN typeof(${quote(column.name)}) IN ('text','blob') THEN CAST(${quote(column.name)} AS BLOB) ELSE ${quote(column.name)} END END AS v${i}`,
       ])
-      const sql = `SELECT (${bytes}) AS bytes, ${fields.join(", ")}${rowids.has(table.name) ? ", rowid AS fts_rowid" : ""} FROM ${quote(table.name)}${pk.length ? ` INDEXED BY ${quote(pk[0].name)}` : ""}${keys.length ? ` ORDER BY ${keys.map((key) => `${quote(key.name)} COLLATE BINARY ASC`).join(", ")}` : ` LIMIT ${keylessRows + 1}`}`
+      const sql = `SELECT (${bytes}) AS bytes, ${fields.join(", ")}${rowids.has(table.name) ? ", rowid AS fts_rowid" : ""} FROM ${quote(table.name)}${!multiset && pk.length ? ` INDEXED BY ${quote(pk[0].name)}` : ""}${multiset ? ` LIMIT ${keylessRows + 1}` : ` ORDER BY ${keys.map((key) => `${quote(key.name)} COLLATE BINARY ASC`).join(", ")}`}`
       for (const db of [left, right]) {
         const plan = db.query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`).all()
         if (plan.some((step) => /TEMP B-TREE|AUTOMATIC INDEX/i.test(step.detail)))
@@ -225,7 +234,7 @@ export async function verifyDatabases(input: Options, onProgress?: (stats: Stats
       const ai = first.iterate()
       const bi = second.iterate()
       try {
-        if (!keys.length) {
+        if (multiset) {
           const multisets: Buffer[][] = []
           for (const iterator of [ai, bi]) {
             const rows: Buffer[] = []
@@ -233,10 +242,10 @@ export async function verifyDatabases(input: Options, onProgress?: (stats: Stats
             for (const row of iterator) {
               abort()
               if (rows.length === keylessRows)
-                throw new VerificationError(`Keyless table row limit exceeded at ${stage}`)
+                throw new VerificationError(`Multiset table row limit exceeded at ${stage}`)
               const encoded = encodeRow(readRow(row, columns.length, budget))
               total += encoded.byteLength
-              if (total > keylessBytes) throw new VerificationError(`Keyless table byte limit exceeded at ${stage}`)
+              if (total > keylessBytes) throw new VerificationError(`Multiset table byte limit exceeded at ${stage}`)
               rows.push(encoded)
               await new Promise<void>((resolve) => setImmediate(resolve))
             }
@@ -246,7 +255,7 @@ export async function verifyDatabases(input: Options, onProgress?: (stats: Stats
             multisets[0].length !== multisets[1].length ||
             multisets[0].some((row, i) => !row.equals(multisets[1][i]))
           )
-            throw new VerificationError(`Keyless table multiset/row mismatch at ${stage}`)
+            throw new VerificationError(`Table multiset/row mismatch at ${stage}`)
           stats.rowsCompared += multisets[0].length
           await progress()
         } else {
@@ -557,7 +566,8 @@ Immutable read-only: no migrations, writes, checkpoints, VACUUM or file creation
 All columns/types and schema are compared; only event.data TEXT/OCEZ may differ.
 Stable indexed primary keys; FTS-referenced content rowid mappings must also match.
 Known TranscriptSearch FTS5 schemas and ALL shadow data are compared, not hidden columns.
-Other virtual/generated layouts are unsupported. Keyless tables: max 1024 rows/16 MiB.
+Other virtual/generated layouts are unsupported.
+Keyless tables and legacy SERIAL migration journals: max 1024 rows/16 MiB.
 Limits or corruption FAIL verification, never skip. Use verified MemoryMax=8G,
 MemorySwapMax=0 for final comparison. Requires SQLite >=3.43 and bounded Zstd.
 Exit: 0 complete (preflight is metadata only), 1 mismatch/safety/unsupported, 2 usage, 130 INT, 143 TERM.
