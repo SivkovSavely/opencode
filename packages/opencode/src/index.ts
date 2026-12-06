@@ -32,6 +32,13 @@ import { Heap } from "./cli/heap"
 import { ApiCommand } from "./cli/cmd/api"
 import { apiCompletion, waitForApiCompletion } from "./cli/cmd/api/completion"
 import { normalizeApiArgs } from "./cli/cmd/api/args"
+import { childArgument } from "@opencode-ai/core/session/transcript-search-executor"
+
+if (process.argv.length === 3 && process.argv[2] === childArgument) {
+  const { transcriptSearchChild } = await import("@opencode-ai/core/session/transcript-search-child")
+  await transcriptSearchChild()
+  process.exit(0)
+}
 
 const normalizedArgs = normalizeApiArgs(hideBin(process.argv))
 const args = normalizedArgs.args

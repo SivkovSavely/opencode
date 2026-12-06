@@ -40,6 +40,353 @@ const run = <A, E>(effect: Effect.Effect<A, E, Database.Service>, filename = ":m
   Effect.runPromise(effect.pipe(Effect.provide(Database.layerFromPath(filename)), Effect.scoped))
 
 describe("persisted transcript search", () => {
+  test("clipped input leaves preserve the original ordered SQL rendering, NULs and numeric coercion", () =>
+    run(
+      Effect.gen(function* () {
+        const db = yield* seed
+        const inputs = [
+          ["scalar-prefix " + "x".repeat(200_000), "outside budget"],
+          ["before\u0000" + "x".repeat(200_000), true, false, 1.25, -12, 1e100, null, { nested: "\u{1f600}tail" }],
+          ["\u{1f600}".repeat(65535) + "\u0000tail", "outside budget"],
+          [true, false, 1.25, 1e-10, null, { nested: "before\u0000after", next: "tail" }],
+        ]
+        for (const [index, input] of inputs.entries()) {
+          yield* part(`clipped-${index}`, { type: "tool", tool: "read", state: { status: "completed", input } })
+        }
+        yield* TranscriptSearch.initialize(db)
+        while (!(yield* TranscriptSearch.backfill(db)).ready) {}
+        for (const [index] of inputs.entries()) {
+          const expected = yield* db.get<{ body: string }>(sql`
+          SELECT coalesce(group_concat(substr(value,1,max(0,65536-start)),char(10)),'') AS body FROM (
+            SELECT fullkey || ': ' || value AS value,
+              sum(length(fullkey || ': ' || value)) OVER (ORDER BY id) - length(fullkey || ': ' || value) AS start
+            FROM json_tree((SELECT data FROM part WHERE id = ${`clipped-${index}`}), '$.state.input')
+            WHERE type NOT IN ('object','array','null')
+          ) WHERE start < 65536`)
+          expect(yield* db.get(sql`SELECT body FROM transcript_search WHERE part_id = ${`clipped-${index}`}`)).toEqual({
+            body: `\n${expected!.body}\n\n\n\n\n`,
+          })
+        }
+      }),
+    ))
+
+  for (const timing of ["historical", "fresh"] as const) {
+    test(`bounds ${timing} durable search data and reads persisted unprojected tool rows identically`, () =>
+      run(
+        Effect.gen(function* () {
+          const db = yield* seed
+          if (timing === "fresh") yield* TranscriptSearch.initialize(db)
+          const input = { payload: `projection-input-marker ${"x".repeat(800_000)}`, other: "outside input budget" }
+          yield* durable("projected", "assistant", {
+            agent: "projection-agent",
+            model: { id: "projection-model", providerID: "projection-provider" },
+            content: [
+              {
+                type: "tool",
+                id: "projection-call",
+                name: "read",
+                time: { completed: 50 },
+                state: {
+                  status: "error",
+                  input,
+                  content: [{ type: "text", text: "projection-output-marker" }],
+                  error: { message: "projection-error-marker" },
+                  attachments: [{ name: "projection-file.pdf", data: "excluded-file-payload" }],
+                },
+              },
+            ],
+          })
+          yield* durable("projected-user", "user", { text: `projection-text-marker ${"x".repeat(800_000)}` })
+          if (timing === "historical") yield* TranscriptSearch.initialize(db)
+          while (!(yield* TranscriptSearch.backfill(db)).ready) {}
+          const stored = yield* db.get<{ data: string }>(
+            sql`SELECT data FROM transcript_search_v2 WHERE part_id = 'projection-call'`,
+          )
+          expect(stored!.data.length).toBeLessThan(100_000)
+          expect(JSON.parse(stored!.data).state.input).toBeUndefined()
+          expect(stored!.data).not.toContain("excluded-file-payload")
+          expect(
+            yield* db.get(
+              sql`SELECT length(data) < 400000 AS bounded FROM transcript_search_v2 WHERE message_id = 'projected-user'`,
+            ),
+          ).toEqual({ bounded: 1 })
+          const search = TranscriptSearch.read(db)
+          const before = yield* search.search({ query: "projection-" })
+          expect(before.hits).toHaveLength(5)
+          expect(before.hits.find((hit) => hit.category === "tool-input")).toMatchObject({
+            toolName: "read",
+            toolStatus: "error",
+            agent: "projection-agent",
+            modelID: "projection-model",
+            providerID: "projection-provider",
+            offset: "$.state.input.payload: ".length,
+            truncated: true,
+          })
+          expect(
+            before.hits
+              .filter((hit) => hit.category === "tool-output" || hit.category === "tool-error")
+              .every((hit) => hit.timeCreated === 50),
+          ).toBe(true)
+          // Rows written by the previous projection still carry structured input.
+          yield* db.run(
+            sql`UPDATE transcript_search_v2 SET data = ${JSON.stringify({
+              type: "tool",
+              tool: "read",
+              searchFilenames: "projection-file.pdf",
+              state: {
+                status: "error",
+                input,
+                output: "projection-output-marker",
+                error: "projection-error-marker",
+                time: { end: 50 },
+              },
+            })} WHERE part_id = 'projection-call'`,
+          )
+          expect((yield* search.search({ query: "projection-" })).hits).toEqual(before.hits)
+          yield* db.run(
+            sql`UPDATE session_message SET data = json_set(data,'$.content[0].state.input',json('{"replacement":"updated-input-marker"}')) WHERE id = 'projected'`,
+          )
+          expect((yield* search.search({ query: "projection-input-marker" })).hits).toEqual([])
+          expect((yield* search.search({ query: "updated-input-marker" })).hits).toMatchObject([
+            { category: "tool-input", truncated: false },
+          ])
+          expect(
+            (yield* db.get<{ data: string }>(
+              sql`SELECT data FROM transcript_search_v2 WHERE part_id = 'projection-call'`,
+            ))!.data.length,
+          ).toBeLessThan(100_000)
+        }),
+      ))
+  }
+
+  test("rejects a stale normalized batch without advancing its cursor or overwriting trigger updates", () =>
+    run(
+      Effect.gen(function* () {
+        const db = yield* seed
+        yield* part("historical", { type: "text", text: "obsolete needle" })
+        yield* TranscriptSearch.initialize(db)
+        const transaction: typeof db.transaction = (fn, options) =>
+          Effect.gen(function* () {
+            yield* db
+              .run(sql`UPDATE part SET data = '{"type":"text","text":"current needle"}' WHERE id = 'historical'`)
+              .pipe(Effect.orDie)
+            return yield* db.transaction(fn, options)
+          })
+        const interleaved = new Proxy(db, {
+          get: (target, key, receiver) => (key === "transaction" ? transaction : Reflect.get(target, key, receiver)),
+        })
+        expect(yield* TranscriptSearch.backfill(interleaved)).toEqual({ ready: false, backfillCursor: "" })
+        expect((yield* TranscriptSearch.read(db).search({ query: "current needle" })).hits).toHaveLength(1)
+        expect((yield* TranscriptSearch.read(db).search({ query: "obsolete needle" })).hits).toEqual([])
+        expect(yield* TranscriptSearch.backfill(db)).toEqual({ ready: true, backfillCursor: "" })
+      }),
+    ))
+
+  test("indexes a many-scalar outlier with the exact SQL tool-input prefix", () =>
+    run(
+      Effect.gen(function* () {
+        const db = yield* seed
+        yield* part("outlier", {
+          type: "tool",
+          tool: "read",
+          state: {
+            status: "completed",
+            input: [
+              "\u{1f600}\u0000after-nul",
+              true,
+              1.25,
+              null,
+              ...Array.from({ length: 100000 }, (_, i) => `scalar-${i}-value`),
+            ],
+          },
+        })
+        const search = yield* TranscriptSearch.make
+        const started = performance.now()
+        expect(yield* search.advance()).toEqual({ ready: true, backfillCursor: "" })
+        const elapsed = performance.now() - started
+        expect(elapsed).toBeLessThan(600)
+        const expected = yield* db.get<{
+          body: string
+        }>(sql`SELECT coalesce(group_concat(substr(value,1,max(0,65536-start)),char(10)),'') AS body FROM (
+          SELECT fullkey || ': ' || value AS value,
+            sum(length(fullkey || ': ' || value)) OVER (ORDER BY id) - length(fullkey || ': ' || value) AS start
+          FROM json_tree((SELECT data FROM part WHERE id = 'outlier'),'$.state.input')
+          WHERE type NOT IN ('object','array','null')
+        ) WHERE start < 65536`)
+        const indexed = yield* db.get<{ body: string }>(
+          sql`SELECT body FROM transcript_search WHERE part_id = 'outlier'`,
+        )
+        expect(indexed?.body).toBe(`\n${expected!.body}\n\n\n\n\n`)
+        expect((yield* search.search({ query: "scalar-123-value", categories: ["tool-input"] })).hits).toMatchObject([
+          { offset: expected!.body.indexOf("scalar-123-value") },
+        ])
+      }),
+    ))
+
+  for (const table of ["part", "message", "session_message"] as const) {
+    test(`snapshots ${table} without exporting private payloads and rejects an excluded-only change`, () =>
+      run(
+        Effect.gen(function* () {
+          const db = yield* seed
+          const payload = "excluded-private-payload".repeat(1000)
+          yield* part("historical", { type: "file", filename: "public.pdf", url: payload })
+          yield* durable("historical", "user", { text: "public text", files: [{ name: "public.pdf", data: payload }] })
+          yield* db.run(sql`UPDATE message SET data = json_set(data,'$.private',${payload})`)
+          yield* TranscriptSearch.initialize(db)
+          const id = table === "message" ? "message" : "historical"
+          const field = table === "part" ? "$.url" : table === "message" ? "$.private" : "$.files[0].data"
+          const transaction: typeof db.transaction = (fn, options) =>
+            Effect.gen(function* () {
+              // Same length, rowid, timestamps and public content; only excluded bytes change.
+              yield* db
+                .run(
+                  sql`UPDATE ${sql.identifier(table)} SET data = json_set(data,${field},${payload.replaceAll("private", "changed")}) WHERE id = ${id}`,
+                )
+                .pipe(Effect.orDie)
+              return yield* db.transaction(fn, options)
+            })
+          const all = (query: Parameters<typeof db.all>[0]) =>
+            db.all(query).pipe(
+              Effect.tap((rows) =>
+                Effect.sync(() => {
+                  expect(JSON.stringify(rows)).not.toContain(payload)
+                }),
+              ),
+            )
+          const interleaved = new Proxy(db, {
+            get: (target, key, receiver) =>
+              key === "transaction" ? transaction : key === "all" ? all : Reflect.get(target, key, receiver),
+          })
+          expect(yield* TranscriptSearch.backfill(interleaved)).toEqual({ ready: false, backfillCursor: "" })
+          expect(yield* TranscriptSearch.backfill(db)).toEqual({ ready: true, backfillCursor: "" })
+          expect((yield* TranscriptSearch.read(db).search({ query: "public.pdf" })).hits).toHaveLength(2)
+        }),
+      ))
+
+    for (const change of ["update", "delete"] as const) {
+      test(`rejects ${table} ${change} between normalization and commit`, () =>
+        run(
+          Effect.gen(function* () {
+            const db = yield* seed
+            yield* part("historical", { type: "text", text: "obsolete needle" })
+            yield* db.run(
+              sql`UPDATE message SET data = '{"role":"assistant","error":{"data":{"message":"obsolete needle"}}}' WHERE id = 'message'`,
+            )
+            yield* durable("historical", "assistant", {
+              content: [{ type: "text", text: "obsolete needle" }],
+              error: { message: "obsolete needle" },
+            })
+            yield* TranscriptSearch.initialize(db)
+            const id = table === "message" ? "message" : "historical"
+            const data =
+              table === "part"
+                ? { type: "text", text: "current needle" }
+                : table === "message"
+                  ? { role: "assistant", error: { data: { message: "current needle" } } }
+                  : { content: [{ type: "text", text: "current needle" }], error: { message: "current needle" } }
+            const transaction: typeof db.transaction = (fn, options) =>
+              Effect.gen(function* () {
+                yield* db
+                  .run(
+                    change === "delete"
+                      ? sql`DELETE FROM ${sql.identifier(table)} WHERE id = ${id}`
+                      : sql`UPDATE ${sql.identifier(table)} SET data = ${JSON.stringify(data)} WHERE id = ${id}`,
+                  )
+                  .pipe(Effect.orDie)
+                return yield* db.transaction(fn, options)
+              })
+            const interleaved = new Proxy(db, {
+              get: (target, key, receiver) =>
+                key === "transaction" ? transaction : Reflect.get(target, key, receiver),
+            })
+            expect(yield* TranscriptSearch.backfill(interleaved)).toEqual({ ready: false, backfillCursor: "" })
+            expect(yield* TranscriptSearch.backfill(db)).toEqual({ ready: true, backfillCursor: "" })
+            const search = TranscriptSearch.read(db)
+            const hits = (yield* search.search({ query: "current needle" })).hits
+            expect(hits.length).toBe(change === "delete" ? 0 : table === "session_message" ? 2 : 1)
+            if (table === "session_message") {
+              expect(
+                yield* db.all(
+                  sql`SELECT * FROM transcript_search_v2 WHERE message_id = 'historical' AND body LIKE '%obsolete needle%'`,
+                ),
+              ).toEqual([])
+              expect(
+                yield* db.all(
+                  sql`SELECT * FROM transcript_search_v2_error WHERE transcript_search_v2_error MATCH '"obsolete needle"'`,
+                ),
+              ).toEqual([])
+            }
+          }),
+        ))
+    }
+  }
+
+  test("does not regress a cursor advanced by another backfill or miss inserts behind its snapshot", () =>
+    run(
+      Effect.gen(function* () {
+        const db = yield* seed
+        yield* part("middle", { type: "text", text: "middle needle" })
+        yield* part("tail", { type: "text", text: "tail needle" })
+        yield* TranscriptSearch.initialize(db)
+        const transaction: typeof db.transaction = (fn, options) =>
+          Effect.gen(function* () {
+            yield* db
+              .run(
+                sql`INSERT INTO part(id,message_id,session_id,data,time_created,time_updated)
+          VALUES ('ahead','message','session','{"type":"text","text":"inserted needle"}',1,1)`,
+              )
+              .pipe(Effect.orDie)
+            yield* TranscriptSearch.backfill(db, 1).pipe(Effect.orDie)
+            return yield* db.transaction(fn, options)
+          })
+        const interleaved = new Proxy(db, {
+          get: (target, key, receiver) => (key === "transaction" ? transaction : Reflect.get(target, key, receiver)),
+        })
+        expect(yield* TranscriptSearch.backfill(interleaved)).toEqual({ ready: false, backfillCursor: "ahead" })
+        expect(yield* TranscriptSearch.backfill(db)).toEqual({ ready: true, backfillCursor: "" })
+        expect((yield* TranscriptSearch.read(db).search({ query: "needle" })).hits).toHaveLength(3)
+      }),
+    ))
+
+  test("commits its snapshot without deleting newer trigger-maintained inserts", () =>
+    run(
+      Effect.gen(function* () {
+        const db = yield* seed
+        yield* part("tail", { type: "text", text: "historical needle" })
+        yield* durable("v-tail", "user", { text: "durable needle" })
+        yield* TranscriptSearch.initialize(db)
+        const transaction: typeof db.transaction = (fn, options) =>
+          Effect.gen(function* () {
+            yield* db
+              .run(
+                sql`INSERT INTO part(id,message_id,session_id,data,time_created,time_updated)
+              VALUES ('ahead','message','session','{"type":"text","text":"inserted needle"}',1,1)`,
+              )
+              .pipe(Effect.orDie)
+            yield* db
+              .run(
+                sql`INSERT INTO message(id,session_id,data,time_created,time_updated)
+              VALUES ('ahead','session','{"role":"assistant","error":{"data":{"message":"inserted needle"}}}',2,2)`,
+              )
+              .pipe(Effect.orDie)
+            yield* db
+              .run(
+                sql`INSERT INTO session_message(id,session_id,type,seq,data,time_created,time_updated)
+              VALUES ('v-ahead','session','user',2,'{"text":"inserted needle"}',2,2)`,
+              )
+              .pipe(Effect.orDie)
+            return yield* db.transaction(fn, options)
+          })
+        const interleaved = new Proxy(db, {
+          get: (target, key, receiver) => (key === "transaction" ? transaction : Reflect.get(target, key, receiver)),
+        })
+        expect(yield* TranscriptSearch.backfill(interleaved)).toEqual({ ready: true, backfillCursor: "" })
+        expect((yield* TranscriptSearch.read(db).search({ query: "inserted needle" })).hits).toHaveLength(3)
+        expect((yield* TranscriptSearch.read(db).search({ query: "historical needle" })).hits).toHaveLength(1)
+        expect((yield* TranscriptSearch.read(db).search({ query: "durable needle" })).hits).toHaveLength(1)
+      }),
+    ))
+
   test("searches durable V2 content with Web identities, historical filters and query-independent facets", () =>
     run(
       Effect.gen(function* () {
@@ -349,6 +696,98 @@ describe("persisted transcript search", () => {
         expect(hits.find((x) => x.messageID === "second")?.truncated).toBe(true)
         expect((yield* search.search({ query: "needle first", categories: ["tool-output"] })).scanned).toBe(1)
         expect((yield* search.search({ query: "outside-bound" })).hits).toEqual([])
+      }),
+    ))
+
+  test("paginates across source kinds without reviving shadowed parts or borrowing tool metadata", () =>
+    run(
+      Effect.gen(function* () {
+        const db = yield* seed
+        yield* db.run(sql`INSERT INTO message (id, session_id, data, time_created, time_updated) VALUES
+          ('shadowed', 'session', '{"role":"assistant","error":{"data":{"message":"needle shadowed error"}}}', 10, 10),
+          ('legacy-error', 'session', '{"role":"assistant","error":{"data":{"message":"needle legacy error"}}}', 10, 10)`)
+        yield* part("shadowed-part", { type: "text", text: "needle shadowed part" }, "shadowed")
+        yield* part("shared", { type: "tool", tool: "legacy-tool", state: { output: "needle legacy output" } })
+        yield* durable("shadowed", "user", { text: "needle durable user" })
+        yield* durable("durable-error", "assistant", {
+          error: { message: "needle durable error" },
+          content: [
+            {
+              type: "tool",
+              id: "shared",
+              name: "durable-tool",
+              state: {
+                status: "completed",
+                content: [{ type: "text", text: "needle durable output" }],
+              },
+            },
+          ],
+        })
+        const search = yield* TranscriptSearch.make
+        yield* search.advance()
+        const request = { query: "needle", limit: 1, sort: "oldest" } as const
+        const actual: string[] = []
+        let cursor: string | undefined
+        do {
+          const page = yield* search.search({ ...request, cursor })
+          actual.push(...page.hits.map((hit) => hit.documentID))
+          cursor = page.nextCursor
+        } while (cursor)
+        expect(actual).toEqual([
+          "shared:tool-output",
+          "v2:durable-error:durable-error:assistant-error",
+          "v2:durable-error:shared:tool-output",
+          "legacy-error:assistant-error",
+          "v2:shadowed:shadowed:text:0:text",
+        ])
+        expect((yield* search.search({ query: "needle", toolNames: ["durable-tool"] })).hits).toMatchObject([
+          { messageID: "durable-error", partID: "shared", category: "tool-output", toolStatus: "completed" },
+        ])
+        expect(
+          (yield* search.search({ query: "needle", categories: ["assistant-error"], toolNames: ["legacy-tool"] }))
+            .scanned,
+        ).toBe(0)
+      }),
+    ))
+
+  test("facets keep tied recency, independent provider and model values, and visible tools before backfill", () =>
+    run(
+      Effect.gen(function* () {
+        const db = yield* seed
+        yield* db.run(sql`INSERT INTO project (id, worktree, sandboxes, time_created, time_updated)
+          VALUES ('another', '/another', '[]', 1, 1)`)
+        yield* db.run(sql`UPDATE session SET project_id = 'another' WHERE id = 'other'`)
+        yield* durable("z-assistant", "assistant", { agent: "z-agent", model: { id: "solo-model" } })
+        yield* durable(
+          "a-assistant",
+          "assistant",
+          { agent: "a-agent", model: { providerID: "solo-provider" } },
+          "other",
+        )
+        yield* durable("shell-facet", "shell", {}, "other")
+        yield* durable("hidden-facet", "assistant", {
+          agent: "hidden-agent",
+          content: [{ type: "tool", name: "hidden-tool", id: "hidden-tool" }],
+        })
+        yield* db.run(sql`INSERT INTO session_queue_import VALUES ('session', '["hidden-facet"]')`)
+        yield* part("legacy-facet", { type: "tool", tool: "legacy-tool" })
+        const search = yield* TranscriptSearch.make
+        expect((yield* search.status()).ready).toBe(false)
+        expect(yield* search.facets()).toMatchObject({
+          projects: ["another", "project"],
+          projectDetails: [
+            { id: "another", path: "/another", lastUsed: 10 },
+            { id: "project", path: "/repo", lastUsed: 10 },
+          ],
+          agents: ["a-agent", "z-agent", "user-agent", "deleted-agent"],
+          providers: ["solo-provider", "old-provider"],
+          models: ["solo-model", "old-model"],
+          modelIdentities: [{ providerID: "old-provider", modelID: "old-model", lastUsed: 2 }],
+          toolDetails: [
+            { value: "bash", lastUsed: 10 },
+            { value: "legacy-tool", lastUsed: 1 },
+          ],
+        })
       }),
     ))
 

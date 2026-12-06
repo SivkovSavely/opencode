@@ -1,8 +1,9 @@
-import { NodeHttpServer } from "@effect/platform-node"
+import { NodeHttpServer, NodeServices } from "@effect/platform-node"
 import { describe, expect } from "bun:test"
 import { Context, Effect, Layer, Option } from "effect"
-import { HttpBody, HttpClient, HttpClientRequest, HttpRouter } from "effect/unstable/http"
+import { HttpBody, HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter } from "effect/unstable/http"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
+import path from "node:path"
 import { Auth } from "../../src/auth"
 import { Config } from "../../src/config/config"
 import { Installation } from "../../src/installation"
@@ -16,16 +17,17 @@ import { controlPlaneHandlers } from "../../src/server/routes/instance/httpapi/h
 import { globalHandlers } from "../../src/server/routes/instance/httpapi/handlers/global"
 import { authorizationLayer } from "../../src/server/routes/instance/httpapi/middleware/authorization"
 import { schemaErrorLayer } from "../../src/server/routes/instance/httpapi/middleware/schema-error"
-import { testEffect } from "../lib/effect"
+import { tmpdirScoped } from "../fixture/fixture"
+import { pollWithTimeout, testEffect } from "../lib/effect"
 import { transcriptSearchHandlers } from "../../src/server/routes/instance/httpapi/handlers/transcript-search"
 import { TranscriptSearch } from "@opencode-ai/core/session/transcript-search"
+import { TranscriptSearchService } from "@opencode-ai/core/session/transcript-search-service"
 import { Database } from "@opencode-ai/core/database/database"
 
 const apiLayer = HttpRouter.serve(
   HttpApiBuilder.layer(RootHttpApi).pipe(
     Layer.provide([controlHandlers, controlPlaneHandlers, globalHandlers, transcriptSearchHandlers]),
-    Layer.provide(TranscriptSearch.layer),
-    Layer.provide(Database.layerFromPath(":memory:")),
+    Layer.provide(TranscriptSearchService.layer),
     Layer.provide([authorizationLayer, schemaErrorLayer]),
     // Raw HttpApi routes expose an opaque handler context at the request boundary.
     // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
@@ -57,57 +59,76 @@ const apiLayer = HttpRouter.serve(
   ),
   Layer.provide(ServerAuth.Config.configLayer({ password: Option.none(), username: "opencode" })),
 )
-const it = testEffect(apiLayer)
+const it = testEffect(apiLayer.pipe(Layer.provide(Database.layerFromPath(":memory:"))))
+const transcript = testEffect(
+  apiLayer.pipe(
+    Layer.provide(
+      Layer.unwrap(tmpdirScoped().pipe(Effect.map((dir) => Database.layerFromPath(path.join(dir, "transcripts.db"))))),
+    ),
+    Layer.provide(NodeServices.layer),
+  ),
+)
 
 describe("global HttpApi", () => {
-  it.live("exposes global transcript readiness, search and historical facets", () =>
-    Effect.gen(function* () {
-      const status = yield* HttpClientRequest.get("/global/transcript/search/status").pipe(HttpClient.execute)
-      expect(status.status).toBe(200)
-      expect(yield* status.json).toEqual({ ready: false, backfillCursor: "" })
-      const search = yield* HttpClientRequest.post("/global/transcript/search").pipe(
-        HttpClientRequest.bodyJsonUnsafe({ query: "literal.*", limit: 5, projectID: "absent" }),
-        HttpClient.execute,
-      )
-      expect([search.status, yield* search.json]).toEqual([
-        200,
-        {
-          hits: [],
-          nextCursor: null,
-          scanned: 0,
-          complete: false,
-          scanLimit: 500,
-          contentLimit: 65536,
-          scanLimited: false,
-          truncatedDocuments: 0,
-          status: { ready: false, backfillCursor: "" },
-        },
-      ])
-      const backfill = yield* HttpClientRequest.post("/global/transcript/search/backfill").pipe(HttpClient.execute)
-      expect(backfill.status).toBe(200)
-      expect(yield* backfill.json).toEqual({ ready: true, backfillCursor: "" })
-      const indexed = yield* HttpClientRequest.get("/global/transcript/search/status").pipe(HttpClient.execute)
-      expect(yield* indexed.json).toEqual({ ready: true, backfillCursor: "" })
-      const facets = yield* HttpClientRequest.get("/global/transcript/search/facets").pipe(HttpClient.execute)
-      expect(facets.status).toBe(200)
-      expect(yield* facets.json).toEqual({
-        projects: [],
-        agents: [],
-        providers: [],
-        models: [],
-        tools: [],
-        agentDetails: [],
-        providerDetails: [],
-        modelDetails: [],
-        toolDetails: [],
-        modelIdentities: [],
-        projectDetails: [],
-        truncated: false,
-      })
-    }),
+  transcript.live(
+    "exposes global transcript readiness, search and historical facets",
+    () =>
+      Effect.gen(function* () {
+        const status = yield* HttpClientRequest.get("/global/transcript/search/status").pipe(HttpClient.execute)
+        expect(status.status).toBe(200)
+        expect(yield* status.json).toEqual({ ready: false, backfillCursor: "" })
+        const search = yield* HttpClientRequest.post("/global/transcript/search").pipe(
+          HttpClientRequest.bodyJsonUnsafe({ query: "literal.*", limit: 5, projectID: "absent" }),
+          HttpClient.execute,
+        )
+        expect([search.status, yield* search.json]).toEqual([
+          200,
+          {
+            hits: [],
+            scanned: 0,
+            complete: false,
+            scanLimit: 500,
+            contentLimit: 65536,
+            scanLimited: false,
+            truncatedDocuments: 0,
+            status: { ready: false, backfillCursor: "" },
+          },
+        ])
+        const backfill = yield* HttpClientRequest.post("/global/transcript/search/backfill").pipe(HttpClient.execute)
+        expect(backfill.status).toBe(200)
+        expect(yield* backfill.json).toEqual({ ready: false, backfillCursor: "" })
+        const indexed = yield* pollWithTimeout(
+          Effect.gen(function* () {
+            const response = yield* HttpClientRequest.get("/global/transcript/search/status").pipe(HttpClient.execute)
+            expect(response.status).toBe(200)
+            const state = yield* HttpClientResponse.schemaBodyJson(TranscriptSearch.Status)(response)
+            return state.ready ? state : undefined
+          }),
+          "Transcript backfill did not become ready",
+          "10 seconds",
+        )
+        expect(indexed).toEqual({ ready: true, backfillCursor: "" })
+        const facets = yield* HttpClientRequest.get("/global/transcript/search/facets").pipe(HttpClient.execute)
+        expect(facets.status).toBe(200)
+        expect(yield* facets.json).toEqual({
+          projects: [],
+          agents: [],
+          providers: [],
+          models: [],
+          tools: [],
+          agentDetails: [],
+          providerDetails: [],
+          modelDetails: [],
+          toolDetails: [],
+          modelIdentities: [],
+          projectDetails: [],
+          truncated: false,
+        })
+      }),
+    15_000,
   )
 
-  it.live("rejects unsafe regex with a typed public error", () =>
+  transcript.live("rejects unsafe regex with a typed public error", () =>
     Effect.gen(function* () {
       const response = yield* HttpClientRequest.post("/global/transcript/search").pipe(
         HttpClientRequest.bodyJsonUnsafe({ query: "(a+)+$", mode: "regex" }),
@@ -121,7 +142,7 @@ describe("global HttpApi", () => {
     }),
   )
 
-  it.live("rejects unbounded transcript search payloads", () =>
+  transcript.live("rejects unbounded transcript search payloads", () =>
     Effect.gen(function* () {
       for (const payload of [
         { query: "" },

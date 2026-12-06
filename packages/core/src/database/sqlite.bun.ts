@@ -176,7 +176,7 @@ const nativeLayer = (config: Config) =>
   Layer.effect(
     Sqlite.Native,
     Effect.gen(function* () {
-      if (config.filename !== ":memory:" && existsSync(config.filename)) {
+      if (!config.readonly && config.filename !== ":memory:" && existsSync(config.filename)) {
         const probe = new Database(config.filename, { readonly: true })
         try {
           DatabaseCompatibility.check(config.filename, (sql) =>
@@ -190,8 +190,8 @@ const nativeLayer = (config: Config) =>
       }
       const native = new Database(config.filename, {
         readonly: config.readonly,
-        readwrite: config.readwrite ?? true,
-        create: config.create ?? true,
+        readwrite: config.readonly ? false : (config.readwrite ?? true),
+        create: config.readonly ? false : (config.create ?? true),
       })
       yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
       if (config.disableWAL !== true) {

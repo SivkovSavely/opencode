@@ -19,7 +19,7 @@ import { authorizationLayer } from "../../src/server/routes/instance/httpapi/mid
 import { schemaErrorLayer } from "../../src/server/routes/instance/httpapi/middleware/schema-error"
 import { testEffect } from "../lib/effect"
 import { transcriptSearchHandlers } from "../../src/server/routes/instance/httpapi/handlers/transcript-search"
-import { TranscriptSearch } from "@opencode-ai/core/session/transcript-search"
+import { TranscriptSearchService } from "@opencode-ai/core/session/transcript-search-service"
 import { Database } from "@opencode-ai/core/database/database"
 
 const input = MoveSession.Input.make({
@@ -32,7 +32,7 @@ const called = Ref.makeUnsafe<MoveSession.Input | undefined>(undefined)
 const apiLayer = HttpRouter.serve(
   HttpApiBuilder.layer(RootHttpApi).pipe(
     Layer.provide([controlHandlers, controlPlaneHandlers, globalHandlers, transcriptSearchHandlers]),
-    Layer.provide(TranscriptSearch.layer),
+    Layer.provide(TranscriptSearchService.layer),
     Layer.provide(Database.layerFromPath(":memory:")),
     Layer.provide([authorizationLayer, schemaErrorLayer]),
     // Raw HttpApi routes expose an opaque handler context at the request boundary.

@@ -2086,6 +2086,18 @@ export type EffectHttpApiErrorInternalServerError = {
   _tag: "InternalServerError"
 }
 
+export type ServiceUnavailableError = {
+  _tag: "ServiceUnavailableError"
+  message: string
+  service?: string
+}
+
+export type TimeoutError = {
+  _tag: "TimeoutError"
+  message: string
+  operation?: string
+}
+
 export type HistoricalFenceIdentity = {
   databaseID: string
   projectID: string
@@ -2874,12 +2886,6 @@ export type PromptInput = {
   agent?: string
   model?: ModelRef
   selection?: PromptSelection
-}
-
-export type ServiceUnavailableError = {
-  _tag: "ServiceUnavailableError"
-  message: string
-  service?: string
 }
 
 export type MessageNotFoundError = {
@@ -8651,6 +8657,14 @@ export type TranscriptSearchSearchErrors = {
    * InvalidRequestError
    */
   400: InvalidRequestError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+  /**
+   * TimeoutError
+   */
+  504: TimeoutError
 }
 
 export type TranscriptSearchSearchError = TranscriptSearchSearchErrors[keyof TranscriptSearchSearchErrors]
@@ -8743,6 +8757,10 @@ export type TranscriptSearchBackfillErrors = {
    * Bad request
    */
   400: BadRequestError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
 }
 
 export type TranscriptSearchBackfillError = TranscriptSearchBackfillErrors[keyof TranscriptSearchBackfillErrors]
@@ -8772,6 +8790,14 @@ export type TranscriptSearchFacetsErrors = {
    * Bad request
    */
   400: BadRequestError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+  /**
+   * TimeoutError
+   */
+  504: TimeoutError
 }
 
 export type TranscriptSearchFacetsError = TranscriptSearchFacetsErrors[keyof TranscriptSearchFacetsErrors]

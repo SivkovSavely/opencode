@@ -14,12 +14,14 @@ const generated = await import("./generate.ts")
 
 await Bun.build({
   target: "node",
-  entrypoints: ["./src/node.ts"],
+  entrypoints: ["./src/node.ts", "../core/src/session/transcript-search-child.ts"],
+  naming: { entry: "[name].[ext]" },
   outdir: "./dist/node",
   format: "esm",
   sourcemap: "linked",
   external: ["jsonc-parser", "@lydell/node-pty"],
   define: {
+    OPENCODE_TRANSCRIPT_NODE_BUNDLE: "true",
     OPENCODE_MODELS_DEV: generated.modelsData,
     OPENCODE_VERSION: `'${Script.version}'`,
     OPENCODE_CHANNEL: `'${Script.channel}'`,
