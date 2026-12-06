@@ -152,6 +152,14 @@ for (const syntax of ["while", "until", "single"] as const)
           expect(response.status).toBe(200)
           return Schema.decodeUnknownSync(SessionHandoffV1.ExecutionView)(await response.json())
         }
+        const selectedView = async (url: string, id: string, queueID: string, userMessageID: string) => {
+          const response = await request(
+            url,
+            `/session/${id}/execution?queueID=${encodeURIComponent(queueID)}&userMessageID=${encodeURIComponent(userMessageID)}`,
+          )
+          expect(response.status).toBe(200)
+          return Schema.decodeUnknownSync(SessionHandoffV1.ExecutionView)(await response.json())
+        }
         const command = `printf x >> '${launches}'; ${syntax === "while" ? `while test -e '${gate}'` : `until test ! -e '${gate}'`}; do sleep 0.05; done`
         yield* llm.push(
           reply().wait(initialGate.promise).tool("task", {
@@ -786,6 +794,30 @@ for (const syntax of ["while", "until", "single"] as const)
         expect((yield* Effect.promise(() => view(recovered.url, session.id))).interruptedResources).toContainEqual(
           expect.objectContaining({ partID: resource.partID, liveness: "unknown", effect: "uncertain" }),
         )
+        if (syntax === "single") {
+          if (!noticeFixture) throw new Error("Missing disposable interrupted-call fixture")
+          const expected = recovery.expected
+          if (!expected) throw new Error("Missing selected recovery identity")
+          for (const selected of [false, true]) {
+            const result = yield* Effect.promise(() =>
+              selected
+                ? selectedView(
+                    recovered.url,
+                    session.id,
+                    expected.queueID,
+                    expected.userMessageID,
+                  )
+                : view(recovered.url, session.id),
+            )
+            expect(result.interruptedResources).toContainEqual(
+              expect.objectContaining({ partID: noticeFixture.rootPartID, liveness: "unknown" }),
+            )
+            expect(
+              result.descendants.find((child) => child.childSessionID === noticeFixture.childSessionID)
+                ?.interruptedResources,
+            ).toContainEqual(expect.objectContaining({ partID: noticeFixture.childPartID, liveness: "unknown" }))
+          }
+        }
         const calls = (yield* llm.inputs).length
         yield* Effect.promise(async () => {
           using db = new Database(database, { readonly: true })

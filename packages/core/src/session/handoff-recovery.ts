@@ -219,6 +219,29 @@ export const Evidence = Schema.Struct({
 })
 export type Evidence = typeof Evidence.Type
 
+export function projectHistoricalNotice(retained: Evidence, observed: Evidence, projected: Evidence): Evidence {
+  return {
+    ...retained,
+    descendants: retained.descendants.map((child) => {
+      const current = observed.descendants.find((item) => item.childSessionID === child.childSessionID)
+      const view = projected.descendants.find((item) => item.childSessionID === child.childSessionID)
+      const proofDelta = child.proof === "ambiguous_lineage" && current?.proof === "verified"
+      if (
+        !current ||
+        !view ||
+        (child.proof !== current.proof && !proofDelta) ||
+        canonical({ ...child, proof: current.proof, interruptedResources: [] }) !==
+          canonical({ ...current, interruptedResources: [] }) ||
+        canonical(child.interruptedResources) !== canonical(current.interruptedResources) ||
+        canonical({ ...current, interruptedResources: [] }) !== canonical({ ...view, interruptedResources: [] }) ||
+        view.interruptedResources.length !== 0
+      )
+        return child
+      return { ...child, proof: current.proof, interruptedResources: view.interruptedResources }
+    }),
+  }
+}
+
 /** Read retained evidence only. Never consult a reused child's current metadata. */
 export const retained = Effect.fn("SessionHandoffRecovery.retained")(function* (
   database: Connection,
@@ -764,6 +787,118 @@ function resources(parts: readonly IndexedPart[], probe?: ResourceProbe): Interr
   })
 }
 
+const HistoricalRecoveryRequest = Schema.Struct({
+  sessionID: Schema.String,
+  queueID: Schema.String,
+  userMessageID: Schema.String,
+  requestID: Schema.String,
+  directory: Schema.String,
+  kind: Schema.Literal("recovery"),
+  payload: Schema.Record(Schema.String, Schema.Json),
+})
+
+function sameHistoricalResource(left: InterruptedResource, right: InterruptedResource) {
+  return (
+    left.liveness !== "live" &&
+    right.liveness !== "live" &&
+    left.assistantMessageID === right.assistantMessageID &&
+    left.partID === right.partID &&
+    left.callID === right.callID &&
+    left.tool === right.tool &&
+    left.resourceKind === right.resourceKind &&
+    left.resourceRef === right.resourceRef &&
+    left.effect === right.effect &&
+    left.commandSHA256 === right.commandSHA256
+  )
+}
+
+function hasAppliedHistoricalNotice(
+  database: Connection,
+  link: TaskLink,
+  parentUserMessageID: string,
+  directory: string,
+  requestID: string,
+  resources: readonly InterruptedResource[],
+) {
+  return Effect.gen(function* () {
+    const request = yield* database.db.get<{
+      queue_id: string
+      user_message_id: string
+      identity: string
+    }>(sql`SELECT queue_id,user_message_id,identity FROM session_handoff_request
+      WHERE session_id=${link.parentSessionID} AND request_id=${requestID}`)
+    if (!request) return false
+    const identity = Option.getOrUndefined(
+      Schema.decodeUnknownOption(Schema.fromJsonString(HistoricalRecoveryRequest))(request.identity),
+    )
+    if (
+      !identity ||
+      identity.sessionID !== link.parentSessionID ||
+      identity.userMessageID !== parentUserMessageID ||
+      identity.queueID !== request.queue_id ||
+      identity.userMessageID !== request.user_message_id ||
+      identity.directory !== directory ||
+      identity.requestID !== requestID ||
+      identity.payload.interruptedToolRecovery !== "notice-and-continue/1"
+    )
+      return false
+    if (
+      yield* database.db
+        .get(sql`SELECT 1 FROM session_handoff_control WHERE session_id=${link.parentSessionID} AND pending_request_id IS NOT NULL
+        UNION ALL SELECT 1 FROM session_cooperative_pause WHERE session_id=${link.parentSessionID} AND state IN ('accepted','draining','paused') LIMIT 1`)
+    )
+      return false
+    const history = yield* SessionHandoffStore.lookup(database, {
+      sessionID: link.parentSessionID,
+      queueID: identity.queueID,
+      userMessageID: identity.userMessageID,
+    }).pipe(Effect.mapError(() => new RecoveryError({ code: "history_unavailable" })))
+    if (
+      !history ||
+      history.action.directory !== directory ||
+      !history.assistants.some(
+        (assistant) =>
+          assistant.messageID === link.parentAssistantMessageID &&
+          assistant.parentUserMessageID === parentUserMessageID &&
+          assistant.authorizationUserMessageID === parentUserMessageID,
+      )
+    )
+      return false
+    if (
+      yield* database.db.get(sql`SELECT 1 FROM session_handoff_root
+        WHERE session_id=${link.childSessionID} AND enrolled_request_id IS NOT NULL
+        UNION ALL SELECT 1 FROM session_handoff_recovery_child WHERE session_id=${link.childSessionID} LIMIT 1`)
+    )
+      return false
+    const receipt = yield* SessionHandoffStore.receipt(database, link.parentSessionID, requestID).pipe(
+      Effect.mapError(() => new RecoveryError({ code: "history_unavailable" })),
+    )
+    const applied = Option.getOrUndefined(Schema.decodeUnknownOption(SessionHandoffV1.ControlReceipt)(receipt))
+    if (
+      !applied ||
+      applied.state !== "applied" ||
+      applied.requestID !== requestID ||
+      applied.sessionID !== link.parentSessionID ||
+      applied.directory !== directory ||
+      applied.expected.queueID !== identity.queueID ||
+      applied.expected.userMessageID !== identity.userMessageID ||
+      identity.payload.requestID !== requestID ||
+      canonical(applied.expected) !== canonical(identity.payload.expected) ||
+      canonical(applied.target) !== canonical(identity.payload.target) ||
+      applied.recoveryFence !== applied.expected.fence + 1 ||
+      applied.interruptedToolNotice?.version !== "notice-and-continue/1"
+    )
+      return false
+    const noticed = applied.interruptedToolNotice.resources
+      .filter((item) => item.sessionID === link.childSessionID)
+      .map((item) => item.resource)
+    return (
+      noticed.length === resources.length &&
+      resources.every((resource) => noticed.filter((item) => sameHistoricalResource(item, resource)).length === 1)
+    )
+  })
+}
+
 export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
   database: Connection,
   rootSessionID: string,
@@ -771,6 +906,7 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
   probe?: ResourceProbe,
   key?: Pick<SessionHandoffStore.ActionKey, "queueID" | "userMessageID">,
   metrics?: InspectionMetrics,
+  projection?: "execution" | "claim",
 ) {
   const full = yield* graph(database, [rootSessionID])
   const action = key
@@ -995,6 +1131,7 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
     else queueStatesBySession.set(state.session_id, [state])
   }
   const descendants: TaskDescendant[] = []
+  const noticedHistorical = new Set<string>()
   for (const id of ids.filter((id) => id !== rootSessionID)) {
     const session = sessionsByID.get(id)
     const runtime = runtimesBySession.get(id)
@@ -1248,6 +1385,19 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
     )
     const result = latest && object(latest.value.time).completed !== undefined ? latest : undefined
     const resultInfo = result?.value ?? {}
+    const resultState: TaskDescendant["resultState"] = !result
+      ? "none"
+      : resultInfo.error
+        ? "error"
+        : interruptedResources.some(
+              (resource) => resource.liveness !== "dead" && resource.liveness !== "not_applicable",
+            )
+          ? "uncertain"
+          : typeof resultInfo.finish === "string" &&
+              (!(["tool-calls", "unknown"] as const).includes(resultInfo.finish as "tool-calls" | "unknown") ||
+                resultInfo.structured !== undefined)
+            ? "completed"
+            : "uncertain"
     const allReturned =
       metadata.handoffRecovery !== true &&
       invocations.length > 0 &&
@@ -1260,7 +1410,7 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
       ) &&
       !(queueStatesBySession.get(id) ?? []).some((queue) => queue.paused || queue.blocked)
     )
-    const historicalTerminal = !!(
+    const historicalTerminalCandidate = !!(
       historicalPart &&
       historicalPart === part &&
       historicalPart === current[0] &&
@@ -1291,13 +1441,43 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
       allCandidates.every(
         (candidate) =>
           (candidate.state.status === "completed" || candidate.state.status === "error") &&
-          candidate.metadata.interrupted !== true &&
           candidate.metadata.handoffRecovery !== true,
       ) &&
       ownerLiveness === "dead" &&
-      mode === "foreground" &&
-      interruptedResources.length === 0
+      mode === "foreground"
     )
+    const noticeRequestID = interruptedResources[0]
+      ? index.parts.get(interruptedResources[0].partID)?.metadata.interruptionNoticeRequestID
+      : undefined
+    const allResourcesShareNotice =
+      typeof noticeRequestID === "string" &&
+      interruptedResources.every(
+        (resource) => index.parts.get(resource.partID)?.metadata.interruptionNoticeRequestID === noticeRequestID,
+      )
+    const historicalInvocation = invocations.find((invocation) => invocation.candidate === historicalPart)
+    const parentUserMessageID =
+      typeof historicalInvocation?.caller?.value.parentID === "string"
+        ? historicalInvocation.caller.value.parentID
+        : undefined
+    const historicalNotice =
+      historicalTerminalCandidate &&
+      interruptedResources.length > 0 &&
+      allResourcesShareNotice &&
+      link &&
+      parent &&
+      historicalInvocation?.caller &&
+      parentUserMessageID
+        ? yield* hasAppliedHistoricalNotice(
+            database,
+            link,
+            parentUserMessageID,
+            parent.directory,
+            noticeRequestID,
+            interruptedResources,
+          )
+        : false
+    const historicalTerminal = historicalTerminalCandidate && (interruptedResources.length === 0 || historicalNotice)
+    if (historicalTerminal && historicalNotice) noticedHistorical.add(id)
     const lineage = lineageFacts && (selected.length === 1 || historicalTerminal)
     const observedInvocation = invocations.find((invocation) => invocation.candidate === current[0])
     const runtimeCorroborated =
@@ -1341,22 +1521,17 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
       recoveryRevision: revisions.find((revision) => revision.session_id === id)?.recovery_revision ?? 0,
       ownerLiveness,
       resultAssistantMessageID: result?.row.id ?? null,
-      resultState: !result
-        ? "none"
-        : resultInfo.error
-          ? "error"
-          : interruptedResources.some(
-                (resource) => resource.liveness !== "dead" && resource.liveness !== "not_applicable",
-              )
-            ? "uncertain"
-            : typeof resultInfo.finish === "string" &&
-                (!["tool-calls", "unknown"].includes(resultInfo.finish) || resultInfo.structured !== undefined)
-              ? "completed"
-              : "uncertain",
+      resultState,
       interruptedResources,
     })
   }
   const interruptedResources = resources(index.dataPartsBySession.get(rootSessionID) ?? [], probe)
+  const actionableDescendants =
+    projection === "execution" || projection === "claim"
+      ? descendants.map((child) =>
+          noticedHistorical.has(child.childSessionID) ? { ...child, interruptedResources: [] } : child,
+        )
+      : descendants
   return {
     sealed:
       data.runtimes.some(
@@ -1366,7 +1541,8 @@ export const inspect = Effect.fn("SessionHandoffRecovery.inspect")(function* (
       [...interruptedResources, ...descendants.flatMap((child) => child.interruptedResources)].every(
         (resource) => resource.liveness === "dead" || resource.liveness === "not_applicable",
       ),
-    descendants,
+    descendants: projection === "execution" ? actionableDescendants : descendants,
+    ...(projection === "claim" ? { actionableDescendants } : {}),
     descendantDigest: digest({
       version: 1,
       rootSessionID,
@@ -1468,10 +1644,19 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
           if (!runtime || !["completed", "cancelled"].includes(runtime.state))
             return yield* new RecoveryError({ code: "stale_context" })
         }
-        const snapshot = yield* inspect(connection, input.sessionID, liveness, probe, {
-          queueID: enrolled.queue_id,
-          userMessageID: enrolled.user_message_id,
-        })
+        const snapshot = yield* inspect(
+          connection,
+          input.sessionID,
+          liveness,
+          probe,
+          {
+            queueID: enrolled.queue_id,
+            userMessageID: enrolled.user_message_id,
+          },
+          undefined,
+          "claim",
+        )
+        const actionableDescendants = snapshot.actionableDescendants ?? snapshot.descendants
         if (snapshot.descendantDigest !== input.expectedDescendantDigest)
           return yield* new RecoveryError({ code: "stale_context" })
         for (const child of snapshot.descendants)
@@ -1506,7 +1691,7 @@ export const claim = Effect.fn("SessionHandoffRecovery.claim")(function* <A, E>(
         }
         const resources = [
           ...snapshot.interruptedResources.map((resource) => ({ sessionID: input.sessionID, resource })),
-          ...snapshot.descendants.flatMap((child) =>
+          ...actionableDescendants.flatMap((child) =>
             child.interruptedResources.map((resource) => ({ sessionID: child.childSessionID, resource })),
           ),
         ]

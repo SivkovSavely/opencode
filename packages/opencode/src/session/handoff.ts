@@ -635,6 +635,17 @@ export const execution = Effect.fn("SessionHandoff.execution")(function* (
     owner?.owner_lineage === control.identity.ownerLineage &&
     owner.owner_instance === control.identity.ownerInstance &&
     owner.fence === control.identity.fence
+  const latest = yield* database.db.get<{ queue_id: string; user_message_id: string }>(sql`
+    SELECT queue_id,user_message_id FROM session_handoff_root
+    WHERE session_id=${sessionID} AND state!='aborted' AND enrolled_request_id IS NOT NULL
+    ORDER BY rowid DESC LIMIT 1`)
+  const selectedAction =
+    control &&
+    latest &&
+    control.identity.queueID === latest.queue_id &&
+    control.identity.userMessageID === latest.user_message_id
+      ? control
+      : undefined
   const evidence = control
     ? yield* SessionHandoffRecovery.retained(database, {
         sessionID,
@@ -651,18 +662,47 @@ export const execution = Effect.fn("SessionHandoff.execution")(function* (
           recoveryRequestID,
         )
       : undefined
-  const closure =
-    current && (!selector || !evidence?.sealed)
+  const projectionBasis = settled ?? evidence
+  const derived =
+    selectedAction && projectionBasis && (!current || (selector && evidence?.sealed))
+      ? yield* Effect.gen(function* () {
+          const basis = projectionBasis
+          const observed = yield* SessionHandoffRecovery.inspect(
+            database,
+            sessionID,
+            runtime.verifyOwner,
+            RuntimeLifecycle.processLiveness,
+            { queueID: selectedAction.identity.queueID, userMessageID: selectedAction.identity.userMessageID },
+          ).pipe(Effect.match({ onFailure: () => undefined, onSuccess: (value) => value }))
+          if (!observed) return undefined
+          const projected = yield* SessionHandoffRecovery.inspect(
+            database,
+            sessionID,
+            runtime.verifyOwner,
+            RuntimeLifecycle.processLiveness,
+            { queueID: selectedAction.identity.queueID, userMessageID: selectedAction.identity.userMessageID },
+            undefined,
+            "execution",
+          ).pipe(Effect.match({ onFailure: () => undefined, onSuccess: (value) => value }))
+          if (!projected) return undefined
+          return SessionHandoffRecovery.projectHistoricalNotice(basis, observed, projected)
+        })
+      : undefined
+  const closure = derived ?? (
+    current && control && (!selector || !evidence?.sealed)
       ? yield* SessionHandoffRecovery.inspect(
           database,
           sessionID,
           runtime.verifyOwner,
           RuntimeLifecycle.processLiveness,
           { queueID: control.identity.queueID, userMessageID: control.identity.userMessageID },
+          undefined,
+          "execution",
         )
       : selector && !evidence?.sealed
         ? (settled ?? evidence)
         : evidence
+  )
   if (control && !current && !closure)
     return yield* new HandoffError({
       code: "history_unavailable",

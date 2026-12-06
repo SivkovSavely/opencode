@@ -13,6 +13,136 @@ import { SessionHandoffStore } from "../src/session/handoff-store"
 import { SessionV1 } from "../src/v1/session"
 import { tmpdir } from "./fixture/tmpdir"
 
+test("selected sealed notice projection preserves the retained closure and unrelated resources", () => {
+  const link: SessionHandoffRecovery.TaskLink = {
+    parentSessionID: "root",
+    parentAssistantMessageID: "assistant",
+    parentCallID: "task-call",
+    childSessionID: "child",
+    childUserMessageID: "child-user",
+    mode: "foreground",
+  }
+  const resource: SessionHandoffRecovery.InterruptedResource = {
+    assistantMessageID: "child-assistant",
+    partID: "interrupted-part",
+    callID: "tool-call",
+    tool: "bash",
+    resourceKind: "process",
+    resourceRef: null,
+    liveness: "unknown",
+    effect: "uncertain",
+    evidence: null,
+  }
+  const child: SessionHandoffRecovery.TaskDescendant = {
+    link,
+    childSessionID: "child",
+    parentSessionID: "root",
+    proof: "verified",
+    state: "terminal",
+    selection: null,
+    agent: "general",
+    inputDigest: "input",
+    ownerLineage: "lineage",
+    ownerInstance: "instance",
+    fence: 1,
+    recoveryRevision: 0,
+    ownerLiveness: "dead",
+    resultAssistantMessageID: "result",
+    resultState: "uncertain",
+    interruptedResources: [resource],
+  }
+  const unknown: SessionHandoffRecovery.TaskDescendant = {
+    ...child,
+    link: { ...link, childSessionID: "unknown-child", childUserMessageID: "unknown-user" },
+    childSessionID: "unknown-child",
+    inputDigest: "unknown-input",
+    interruptedResources: [{ ...resource, partID: "unknown-part" }],
+  }
+  const retained: SessionHandoffRecovery.Evidence = {
+    sealed: true,
+    descendants: [child, unknown],
+    descendantDigest: "retained-digest",
+    interruptedResources: [{ ...resource, partID: "root-part" }],
+  }
+  const observed = { ...retained, descendantDigest: "fresh-digest" }
+  const projected = {
+    ...observed,
+    descendants: [
+      { ...child, interruptedResources: [] },
+      unknown,
+    ],
+  }
+  const result = SessionHandoffRecovery.projectHistoricalNotice(retained, observed, projected)
+  expect(result).toEqual({
+    ...retained,
+    descendants: [{ ...child, interruptedResources: [] }, unknown],
+  })
+  expect(retained.descendants).toEqual([child, unknown])
+})
+
+test("selected successor projection reconciles only a legacy ambiguous proof before removing its noticed resource", () => {
+  const link: SessionHandoffRecovery.TaskLink = {
+    parentSessionID: "root",
+    parentAssistantMessageID: "assistant",
+    parentCallID: "task-call",
+    childSessionID: "child",
+    childUserMessageID: "child-user",
+    mode: "foreground",
+  }
+  const resource: SessionHandoffRecovery.InterruptedResource = {
+    assistantMessageID: "child-assistant",
+    partID: "noticed-part",
+    callID: "tool-call",
+    tool: "batch_read",
+    resourceKind: "unknown",
+    resourceRef: null,
+    liveness: "unknown",
+    effect: "uncertain",
+    evidence: null,
+  }
+  const current: SessionHandoffRecovery.TaskDescendant = {
+    link,
+    childSessionID: "child",
+    parentSessionID: "root",
+    proof: "verified",
+    state: "terminal",
+    selection: null,
+    agent: "general",
+    inputDigest: "same-input",
+    ownerLineage: "lineage",
+    ownerInstance: "instance",
+    fence: 1,
+    recoveryRevision: 0,
+    ownerLiveness: "dead",
+    resultAssistantMessageID: "result",
+    resultState: "uncertain",
+    interruptedResources: [resource],
+  }
+  const retained: SessionHandoffRecovery.Evidence = {
+    sealed: false,
+    descendants: [{ ...current, proof: "ambiguous_lineage" }],
+    descendantDigest: "old-action-digest",
+    interruptedResources: [],
+  }
+  const observed: SessionHandoffRecovery.Evidence = {
+    sealed: false,
+    descendants: [current],
+    descendantDigest: "successor-action-digest",
+    interruptedResources: [],
+  }
+  const projected = {
+    ...observed,
+    descendants: [{ ...current, interruptedResources: [] }],
+  }
+  expect(SessionHandoffRecovery.projectHistoricalNotice(retained, observed, projected)).toEqual({
+    ...retained,
+    descendants: [{ ...current, interruptedResources: [] }],
+  })
+  expect(
+    SessionHandoffRecovery.projectHistoricalNotice(retained, observed, observed),
+  ).toEqual(retained)
+})
+
 function run<A, E>(
   filename: string,
   body: (db: Effect.Success<ReturnType<typeof EffectDrizzleSqlite.makeWithDefaults>>) => Effect.Effect<A, E>,
@@ -1727,6 +1857,412 @@ test("a uniquely proven returned Task from a delivered prior root input remains 
     }),
   )
 })
+
+for (const childTool of ["batch_read", "bash"] as const)
+  test(`an empty-children parent receipt validates only its exact terminal historical Task resource: ${childTool}`, async () => {
+    await using tmp = await tmpdir()
+    await run(`${tmp.path}/parent-historical-notice-${childTool}.db`, (db) =>
+      Effect.gen(function* () {
+        yield* db.run(sql`INSERT INTO project (id,worktree,time_created,time_updated,sandboxes)
+          VALUES ('project',${tmp.path},0,0,'[]')`)
+        yield* db.run(sql`INSERT INTO session (id,project_id,slug,directory,title,version,agent,metadata,permission,time_created,time_updated)
+          VALUES ('root','project','root',${tmp.path},'root','1','reviewer','{}','[]',0,0)`)
+        yield* db.run(sql`INSERT INTO runtime_execution
+          (id,session_id,directory,owner_lineage,owner_instance,fence,state,desired_active,time_created,time_updated)
+          VALUES ('root','root',${tmp.path},'lineage','prior-root-owner',8,'active',1,0,0)`)
+        const priorKey = { sessionID: "root", queueID: "prior-queue", userMessageID: "prior-user" }
+        const currentKey = { queueID: "queue", userMessageID: "user" }
+        const laterKey = { sessionID: "root", ...currentKey }
+        const childSessionID = "prior-child"
+        const childUserMessageID = "prior-child-user"
+        const requestID = "prior-root-notice"
+        const selection = { providerID: "synthetic", modelID: "reviewer", variant: "max" }
+        const processIdentity = {
+          host: "synthetic-host",
+          machineID: "synthetic-machine",
+          bootID: "synthetic-boot",
+          pidNamespace: "synthetic-pidns",
+          pid: 73,
+          startTime: "synthetic-start",
+        }
+        const task = {
+          parentSessionId: priorKey.sessionID,
+          parentMessageID: "prior-assistant",
+          parentCallID: "prior-call",
+          messageID: childUserMessageID,
+          model: selection,
+          variant: "max",
+        }
+        const link = {
+          parentSessionID: priorKey.sessionID,
+          parentAssistantMessageID: "prior-assistant",
+          parentCallID: "prior-call",
+          childSessionID,
+          childUserMessageID,
+          mode: "foreground" as const,
+        }
+        const childInput = childTool === "bash" ? { command: "printf child" } : { filePath: "/tmp/disposable-evidence" }
+        const childMetadata = {
+          interrupted: true,
+          interruptionNoticeRequestID: requestID,
+          ...(childTool === "bash" ? { processIdentity: { ...processIdentity, pid: processIdentity.pid + 1 } } : {}),
+        }
+        yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+        ('prior-user','root',0,0,'{"role":"user","agent":"reviewer"}'),
+        ('prior-assistant','root',1,1,'{"role":"assistant","parentID":"prior-user","finish":"tool-calls"}'),
+        ('prior-child-user','prior-child',2,2,${JSON.stringify({ role: "user", agent: "reviewer", model: selection, variant: "max" })}),
+        ('prior-child-interrupt-assistant','prior-child',3,3,'{"role":"assistant","parentID":"prior-child-user"}'),
+        ('prior-child-result','prior-child',4,4,'{"role":"assistant","parentID":"prior-child-user","finish":"stop","time":{"completed":4}}')`)
+        yield* db.run(sql`INSERT INTO session (id,project_id,parent_id,slug,directory,title,version,agent,metadata,permission,time_created,time_updated)
+        VALUES (${childSessionID},'project','root',${childSessionID},${tmp.path},'prior','1','reviewer',${JSON.stringify({ task })},'[]',0,0)`)
+        yield* db.run(sql`INSERT INTO runtime_execution
+        (id,session_id,directory,owner_lineage,owner_instance,fence,state,desired_active,parent_session_id,parent_message_id,parent_call_id,parent_mode,time_created,time_updated)
+        VALUES (${childSessionID},${childSessionID},${tmp.path},'lineage','prior-child-owner',3,'completed',0,'root','prior-assistant','prior-call','foreground',0,0)`)
+        yield* db.run(sql`INSERT INTO session_queue
+        (id,session_id,delivery,state,position,payload,submission,message_id,time_created)
+        VALUES ('prior-queue','root','queue','delivered',0,'{"kind":"prompt"}','{}','prior-user',0)`)
+        yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+        ('prior-task','prior-assistant','root',1,1,${JSON.stringify({
+          type: "tool",
+          tool: "task",
+          callID: "prior-call",
+          state: {
+            status: "completed",
+            input: { prompt: "prior work", subagent_type: "reviewer", task_id: childSessionID },
+            output: "Child returned; prior interrupted effect remains uncertain.",
+            title: "reviewer",
+            metadata: { ...task, sessionId: childSessionID },
+            time: { start: 1, end: 4 },
+          },
+        })}),
+        ('prior-root-bash','prior-assistant','root',1,1,${JSON.stringify({
+          type: "tool",
+          tool: "bash",
+          callID: "prior-root-bash-call",
+          state: {
+            status: "error",
+            input: { command: "printf historical" },
+            error: "Interrupted call outcome is unknown. Do not replay this call.",
+            metadata: {
+              interrupted: true,
+              processIdentity,
+              interruptionNoticeRequestID: requestID,
+            },
+            time: { start: 1, end: 1 },
+          },
+        })}),
+        ('prior-child-text','prior-child-user','prior-child',2,2,'{"type":"text","text":"prior work"}'),
+        ('prior-child-interrupted','prior-child-interrupt-assistant','prior-child',3,3,${JSON.stringify({
+          type: "tool",
+          tool: childTool,
+          callID: "prior-read-call",
+          state: {
+            status: "error",
+            input: childInput,
+            error: "Interrupted call outcome is unknown. Do not replay this call.",
+            metadata: childMetadata,
+            time: { start: 3, end: 3 },
+          },
+        })})`)
+        yield* SessionHandoffStore.persistAction(
+          { db },
+          { ...priorKey, directory: tmp.path, baselineSelection: selection, createdAt: 0 },
+        )
+        yield* SessionHandoffStore.appendAssistant({ db }, priorKey, {
+          kind: "ordinary",
+          messageID: "prior-assistant",
+          parentUserMessageID: priorKey.userMessageID,
+          authorizationUserMessageID: priorKey.userMessageID,
+          epochSequence: 0,
+          controlRequestID: null,
+          selection,
+          selectionEvidence: "persisted_message",
+          dispatch: "completed",
+        })
+        const dead = () => Effect.succeed("dead" as const)
+        const noticeProbe: SessionHandoffRecovery.ResourceProbe = (identity) =>
+          identity.pid === processIdentity.pid ? "dead" : "unknown"
+        const currentProbe: SessionHandoffRecovery.ResourceProbe = () => "dead"
+        const old = yield* SessionHandoffRecovery.inspect({ db }, "root", dead, noticeProbe)
+        const terminal = old.descendants.find((child) => child.childSessionID === childSessionID)
+        if (!terminal?.link || !terminal.resultAssistantMessageID) throw new Error("Missing terminal historical child")
+        expect(terminal).toMatchObject({
+          proof: "verified",
+          state: "terminal",
+          resultState: "uncertain",
+          ownerLiveness: "dead",
+          fence: 3,
+          link,
+        })
+        const rootBash = old.interruptedResources.find((resource) => resource.partID === "prior-root-bash")
+        if (!rootBash) throw new Error("Missing prior root Bash notice resource")
+        expect(rootBash).toMatchObject({ liveness: "dead", effect: "uncertain" })
+        expect(terminal.interruptedResources).toMatchObject([
+          { partID: "prior-child-interrupted", liveness: "unknown", effect: "uncertain" },
+        ])
+        const expected = {
+          revision: 0,
+          contextDigest: old.descendantDigest,
+          queueID: priorKey.queueID,
+          userMessageID: priorKey.userMessageID,
+          ownerLineage: "lineage",
+          ownerInstance: "prior-root-owner",
+          fence: 8,
+        }
+        const request = {
+          ...priorKey,
+          requestID,
+          directory: tmp.path,
+          kind: "recovery" as const,
+          payload: {
+            requestID,
+            expected,
+            expectedRecoveryRevision: 0,
+            target: selection,
+            expectedDescendantDigest: old.descendantDigest,
+            children: [],
+            interruptedToolRecovery: "notice-and-continue/1",
+          },
+        }
+        const pendingReceipt = {
+          kind: "recovery",
+          requestID,
+          sessionID: priorKey.sessionID,
+          directory: tmp.path,
+          expected,
+          target: selection,
+          state: "pending",
+          reason: null,
+          boundary: null,
+          dispatch: "none",
+          recoveryFence: null,
+          interruptedResources: old.interruptedResources,
+          createdAt: 2,
+          updatedAt: 2,
+          children: [],
+        }
+        const recorded = yield* SessionHandoffStore.recordRequest({ db }, request, pendingReceipt)
+        const appliedReceipt = {
+          ...pendingReceipt,
+          state: "applied",
+          recoveryFence: 9,
+          children: [],
+          interruptedToolNotice: {
+            version: "notice-and-continue/1",
+            resources: [
+              ...old.interruptedResources.map((resource) => ({ sessionID: priorKey.sessionID, resource })),
+              ...old.descendants.flatMap((child) =>
+                child.interruptedResources.map((resource) => ({ sessionID: child.childSessionID, resource })),
+              ),
+            ],
+          },
+        }
+        expect(appliedReceipt.children).toEqual([])
+        yield* SessionHandoffStore.appendReceipt({ db }, request, recorded, appliedReceipt)
+        yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+        VALUES ('prior-root-result','root',6,6,'{"role":"assistant","parentID":"prior-user","finish":"stop","time":{"completed":6}}')`)
+        yield* SessionHandoffStore.appendAssistant({ db }, priorKey, {
+          kind: "ordinary",
+          messageID: "prior-root-result",
+          parentUserMessageID: priorKey.userMessageID,
+          authorizationUserMessageID: priorKey.userMessageID,
+          epochSequence: 0,
+          controlRequestID: null,
+          selection,
+          selectionEvidence: "persisted_message",
+          dispatch: "completed",
+        })
+        expect(yield* SessionHandoffStore.receipt({ db }, priorKey.sessionID, requestID)).toMatchObject({
+          state: "applied",
+          recoveryFence: 9,
+          children: [],
+          interruptedToolNotice: { version: "notice-and-continue/1" },
+        })
+        yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0 WHERE session_id='root'`)
+        expect(
+          yield* db.get(sql`SELECT fence,owner_instance FROM runtime_execution WHERE session_id=${childSessionID}`),
+        ).toEqual({ fence: 3, owner_instance: "prior-child-owner" })
+        expect(
+          yield* db.get(sql`SELECT count(*) AS count FROM session_handoff_root WHERE session_id=${childSessionID}`),
+        ).toEqual({ count: 0 })
+        expect(
+          yield* db.get(sql`SELECT count(*) AS count FROM session_handoff_action WHERE session_id=${childSessionID}`),
+        ).toEqual({ count: 0 })
+        expect(
+          yield* db.get(
+            sql`SELECT count(*) AS count FROM session_handoff_recovery_child WHERE session_id=${childSessionID}`,
+          ),
+        ).toEqual({ count: 0 })
+        expect(
+          yield* db.get(sql`SELECT count(*) AS count FROM session_handoff_request WHERE session_id=${childSessionID}`),
+        ).toEqual({ count: 0 })
+        expect(yield* SessionHandoffStore.receipt({ db }, childSessionID, requestID)).toBeUndefined()
+
+        yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+        VALUES ('user','root',10,10,'{"role":"user","agent":"reviewer","model":{"providerID":"synthetic","modelID":"reviewer","variant":"max"}}')`)
+        yield* db.run(sql`INSERT INTO session_queue
+        (id,session_id,delivery,state,position,payload,submission,message_id,time_created)
+        VALUES ('queue','root','queue','delivered',1,'{"kind":"prompt"}','{}','user',10)`)
+        yield* db.run(
+          sql`UPDATE runtime_execution SET owner_instance='later-root-owner',fence=10,state='active',desired_active=1 WHERE session_id='root'`,
+        )
+        yield* SessionHandoffStore.persistAction(
+          { db },
+          { ...laterKey, directory: tmp.path, baselineSelection: selection, createdAt: 10 },
+        )
+        yield* db.run(sql`INSERT INTO session_handoff_root
+        (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
+        VALUES ('root','later-reservation','active','queue','user','later-enrollment')`)
+        expect(
+          yield* db.get(sql`SELECT session_id,reservation,state,queue_id,user_message_id,enrolled_request_id FROM session_handoff_root
+          WHERE session_id='root' ORDER BY rowid DESC LIMIT 1`),
+        ).toEqual({
+          session_id: "root",
+          reservation: "later-reservation",
+          state: "active",
+          queue_id: "queue",
+          user_message_id: "user",
+          enrolled_request_id: "later-enrollment",
+        })
+        const later = yield* SessionHandoffRecovery.inspect({ db }, "root", dead, currentProbe, currentKey)
+        const laterChild = later.descendants.find((child) => child.childSessionID === childSessionID)
+        if (!laterChild) throw new Error("Missing later historical child projection")
+        expect(later.descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
+          proof: "verified",
+          state: "terminal",
+          resultAssistantMessageID: "prior-child-result",
+          resultState: childTool === "bash" ? "completed" : "uncertain",
+          fence: 3,
+          interruptedResources: [
+            {
+              partID: "prior-child-interrupted",
+              liveness: childTool === "bash" ? "dead" : "unknown",
+              effect: "uncertain",
+            },
+          ],
+        })
+        expect(later.interruptedResources).toContainEqual(
+          expect.objectContaining({ partID: "prior-root-bash", liveness: "dead", effect: "uncertain" }),
+        )
+        const execution = yield* SessionHandoffRecovery.inspect(
+          { db },
+          "root",
+          dead,
+          currentProbe,
+          currentKey,
+          undefined,
+          "execution",
+        )
+        expect(execution.descendantDigest).toBe(later.descendantDigest)
+        expect(execution.descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
+          proof: "verified",
+          state: "terminal",
+          resultAssistantMessageID: "prior-child-result",
+          resultState: childTool === "bash" ? "completed" : "uncertain",
+          fence: 3,
+          interruptedResources: [],
+        })
+        expect(execution.interruptedResources).toContainEqual(
+          expect.objectContaining({ partID: "prior-root-bash", liveness: "dead", effect: "uncertain" }),
+        )
+        const continued = yield* SessionHandoffRecovery.claim(
+          { db },
+          {
+            sessionID: "root",
+            expectedDescendantDigest: later.descendantDigest,
+            children: [],
+            owner: { lineage: "lineage", instance: "later-recovery" },
+          },
+          dead,
+          () => Effect.void,
+          currentProbe,
+        )
+        expect(continued.records.map((record) => record.sessionID)).toEqual(["root"])
+        expect(continued.children).toEqual([])
+        expect(
+          yield* db.get(sql`SELECT fence,owner_instance FROM runtime_execution WHERE session_id=${childSessionID}`),
+        ).toEqual({ fence: 3, owner_instance: "prior-child-owner" })
+        const project = (owner: (sessionID: string) => Effect.Effect<SessionHandoffRecovery.Liveness> = dead) =>
+          SessionHandoffRecovery.inspect({ db }, "root", owner, currentProbe, currentKey, undefined, "execution")
+        const live = (id: string) => Effect.succeed(id === childSessionID ? ("live" as const) : ("dead" as const))
+        expect(
+          (yield* project(live)).descendants.find((child) => child.childSessionID === childSessionID),
+        ).toMatchObject({
+          proof: "ambiguous_lineage",
+          ownerLiveness: "live",
+          interruptedResources: laterChild.interruptedResources,
+        })
+        yield* db.run(sql`INSERT INTO session_handoff_control
+        (session_id,queue_id,user_message_id,reservation,state,pending_request_id,data)
+        VALUES ('root','queue','user','later-reservation','active','pending-later-control',
+          '{"recoveryRevision":1,"identity":{"revision":0,"contextDigest":"pending","ownerLineage":"lineage","ownerInstance":"later-root-owner","fence":10}}')`)
+        expect((yield* project()).descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
+          proof: "ambiguous_lineage",
+          interruptedResources: laterChild.interruptedResources,
+        })
+        yield* db.run(sql`DELETE FROM session_handoff_control WHERE session_id='root' AND queue_id='queue'`)
+        yield* db.run(sql`INSERT INTO session_queue
+        (id,session_id,delivery,state,position,payload,submission,time_created)
+        VALUES ('pending-child-queue',${childSessionID},'queue','pending',0,'{"kind":"prompt"}','{}',5)`)
+        expect((yield* project()).descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
+          proof: "ambiguous_lineage",
+          interruptedResources: laterChild.interruptedResources,
+        })
+        yield* db.run(sql`DELETE FROM session_queue WHERE id='pending-child-queue'`)
+        yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+        VALUES ('prior-child-unlisted','prior-child-interrupt-assistant',${childSessionID},5,5,${JSON.stringify({
+          type: "tool",
+          tool: "read",
+          callID: "prior-read-unlisted",
+          state: {
+            status: "error",
+            input: {},
+            error: "Interrupted call outcome is unknown. Do not replay this call.",
+            metadata: { interrupted: true, interruptionNoticeRequestID: requestID },
+            time: { start: 5, end: 5 },
+          },
+        })})`)
+        expect((yield* project()).descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
+          proof: "ambiguous_lineage",
+          resultState: "uncertain",
+          interruptedResources: [
+            {
+              partID: "prior-child-interrupted",
+              liveness: childTool === "bash" ? "dead" : "unknown",
+              effect: "uncertain",
+            },
+            { partID: "prior-child-unlisted", liveness: "unknown", effect: "uncertain" },
+          ],
+        })
+        yield* db.run(sql`DELETE FROM part WHERE id='prior-child-unlisted'`)
+        yield* db.run(
+          sql`UPDATE part SET data=json_set(data,'$.callID','changed-read-call') WHERE id='prior-child-interrupted'`,
+        )
+        expect((yield* project()).descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
+          proof: "ambiguous_lineage",
+          interruptedResources: [
+            {
+              partID: "prior-child-interrupted",
+              callID: "changed-read-call",
+              liveness: childTool === "bash" ? "dead" : "unknown",
+              effect: "uncertain",
+            },
+          ],
+        })
+        expect(
+          yield* db.get<{ status: string; error: string; requestID: string }>(sql`SELECT
+          json_extract(data,'$.state.status') AS status,
+          json_extract(data,'$.state.error') AS error,
+          json_extract(data,'$.state.metadata.interruptionNoticeRequestID') AS requestID
+          FROM part WHERE id='prior-child-interrupted'`),
+        ).toEqual({
+          status: "error",
+          error: "Interrupted call outcome is unknown. Do not replay this call.",
+          requestID,
+        })
+      }),
+    )
+  })
 
 test("recovery inspection bounds candidate-part visits on a large closure", async () => {
   await using tmp = await tmpdir()
