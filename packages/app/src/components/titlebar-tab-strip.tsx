@@ -318,6 +318,8 @@ export function TitlebarTabStrip(props: {
   let resizeFrame: number | undefined
   let dragging = false
   let groupDrag: ReturnType<typeof startGroupDrag>
+  let cancelSettlement: (() => void) | undefined
+  let settlementVersion: string | undefined
   let dragVersion: string | undefined
   const [projected, setProjected] = createSignal<TabEntry[]>()
   const [selection, setSelection] = createStore({
@@ -353,6 +355,11 @@ export function TitlebarTabStrip(props: {
     }),
   )
   const clearSelection = () => setSelection({ keys: [], anchor: undefined, target: "" })
+  const cancelVisualSettlement = () => {
+    cancelSettlement?.()
+    cancelSettlement = undefined
+    settlementVersion = undefined
+  }
   const dismissOnEscape = (event: KeyboardEvent) => {
     if (event.key !== "Escape") return
     if (!selection.target && selection.keys.length) clearSelection()
@@ -368,9 +375,12 @@ export function TitlebarTabStrip(props: {
   }
   document.addEventListener("keydown", dismissOnEscape, true)
   document.addEventListener("pointerdown", dismissOutside, true)
+  window.addEventListener("resize", cancelVisualSettlement)
   onCleanup(() => {
     document.removeEventListener("keydown", dismissOnEscape, true)
     document.removeEventListener("pointerdown", dismissOutside, true)
+    window.removeEventListener("resize", cancelVisualSettlement)
+    cancelVisualSettlement()
     groupDrag?.dispose()
     manager.destroy()
   })
@@ -380,6 +390,7 @@ export function TitlebarTabStrip(props: {
       version,
       (value) => {
         if (dragVersion !== undefined && value !== dragVersion) manager.actions.stop({ canceled: true })
+        if (settlementVersion !== undefined && value !== settlementVersion) cancelVisualSettlement()
       },
       { defer: true },
     ),
@@ -624,6 +635,7 @@ export function TitlebarTabStrip(props: {
             Feedback.configure({ dropAnimation: null, feedback: () => (groups().length ? "none" : "default") }),
           ]}
           onDragStart={(event) => {
+            cancelVisualSettlement()
             dragging = true
             const source = event.operation.source
             if (!source) return
@@ -652,14 +664,21 @@ export function TitlebarTabStrip(props: {
             dragging = false
             scheduleResize()
             const valid = !event.canceled && dragVersion === version()
+            const invalidated = dragVersion !== version()
             dragVersion = undefined
             if (groupDrag) {
               const drag = groupDrag
               groupDrag = undefined
               drag.restoreProjectedDOM()
+              if (invalidated) {
+                setProjected(undefined)
+                drag.dispose()
+                return
+              }
               if (valid && projected()) tabs.commitOrganization(drag.result)
               setProjected(undefined)
-              drag.settle()
+              cancelSettlement = drag.settle(valid, resizeTabs)
+              settlementVersion = version()
               return
             }
             const current = visibleTabIds()

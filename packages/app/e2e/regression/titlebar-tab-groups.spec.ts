@@ -41,9 +41,16 @@ async function open(page: Page, orientation: "horizontal" | "vertical" = "horizo
     sessions,
     directory,
     project,
-    provider: { all: [], connected: [], default: {} },
+    provider: {
+      all: [{ id: "opencode", name: "OpenCode", models: { test: { id: "test", name: "Test model" } } }],
+      connected: ["opencode"],
+      default: { providerID: "opencode", modelID: "test" },
+    },
     pageMessages: () => ({ items: [] }),
   })
+  await page.route(/\/pty\/shells(?:\?.*)?$/, (route) =>
+    route.fulfill({ json: [], headers: { "access-control-allow-origin": "*" } }),
+  )
   await page.route(/\/api\/(location|model\/default)$/, (route) =>
     route.fulfill({ status: 404, json: {}, headers: { "access-control-allow-origin": "*" } }),
   )
@@ -107,6 +114,33 @@ async function bounds(locator: Locator) {
   const box = await locator.boundingBox()
   if (!box) throw new Error("Missing tab bounds")
   return box
+}
+
+async function boundaryGeometry(boundary: Locator, orientation: "horizontal" | "vertical") {
+  return boundary.evaluate((line, vertical) => {
+    const list = line.parentElement!
+    const rect = line.getBoundingClientRect()
+    const strip = list.getBoundingClientRect()
+    const members = Array.from(list.querySelectorAll<HTMLElement>("[data-titlebar-tab-slot]:not([hidden])")).filter(
+      (row) => row.dataset.groupId === (line as HTMLElement).dataset.groupId,
+    )
+    const origin = vertical ? strip.top - list.scrollTop : strip.left - list.scrollLeft
+    const start = (row: HTMLElement) => (vertical ? row.offsetTop : row.offsetLeft)
+    const end = (row: HTMLElement) => start(row) + (vertical ? row.offsetHeight : row.offsetWidth)
+    const rtl = !vertical && getComputedStyle(list).direction === "rtl"
+    const carried = members.find((row) => row.hasAttribute("data-tab-carried"))
+    const carriedRect = carried?.getBoundingClientRect()
+    return {
+      error: Math.max(
+        Math.abs(
+          (vertical ? rect.top : rect.left) - origin - Math.min(...members.map(start)) + (vertical ? 4 : rtl ? 0 : 6),
+        ),
+        Math.abs((vertical ? rect.bottom : rect.right) - origin - Math.max(...members.map(end)) - (rtl ? 6 : 0)),
+      ),
+      carriedOffset:
+        carried && carriedRect ? (vertical ? carriedRect.top : carriedRect.left) - origin - start(carried) : 0,
+    }
+  }, orientation === "vertical")
 }
 
 async function dragHeld(page: Page, source: Locator, target: Locator, orientation: "horizontal" | "vertical") {
@@ -200,6 +234,318 @@ test("Escape cancels a held drop into a group without changing its membership or
     .toEqual(["Alpha", "Beta", "Gamma", "Delta"])
 })
 
+test("animates the projected boundary extent when a held tab joins a group", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await open(page)
+  const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+  const first = await bounds(member(page, sessions[0].id))
+  const last = await bounds(member(page, sessions[1].id))
+  const originalExtent = last.x + last.width - first.x + 6
+  const source = tab(page, sessions[3].id)
+  await dragHeld(page, source, member(page, sessions[1].id), "horizontal")
+  await expect(source).toHaveAttribute("data-group-id", groupID)
+  await expect.poll(() => boundary.evaluate((el) => el.getAnimations().length)).toBeGreaterThan(0)
+  const { extent, targetExtent } = await boundary.evaluate((el) => {
+    const animation = el.getAnimations()[0]
+    animation.pause()
+    animation.currentTime = Number(animation.effect!.getTiming().duration) / 2
+    return { extent: el.getBoundingClientRect().width, targetExtent: parseFloat(getComputedStyle(el).width) }
+  })
+  expect(extent).toBeGreaterThan(Math.min(originalExtent, targetExtent))
+  expect(extent).toBeLessThan(Math.max(originalExtent, targetExtent))
+  await page.mouse.up()
+})
+
+for (const orientation of ["horizontal", "vertical"] as const) {
+  test(`keeps a continuous ${orientation} boundary at the projected group during a held drag`, async ({ page }) => {
+    await open(page, orientation)
+    const source = tab(page, sessions[3].id)
+    await dragHeld(page, source, member(page, sessions[1].id), orientation)
+    await expect(source).toHaveAttribute("data-group-id", groupID)
+    const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+    await expect(boundary).toBeVisible()
+    await expect.poll(async () => (await boundaryGeometry(boundary, orientation)).error).toBeLessThan(1)
+    expect(Math.abs((await boundaryGeometry(boundary, orientation)).carriedOffset)).toBeGreaterThan(8)
+    await test
+      .info()
+      .attach(`${orientation}-boundary-held`, { body: await page.screenshot(), contentType: "image/png" })
+    await page.mouse.up()
+    await expect(boundary).toHaveCount(0)
+    const first = await bounds(member(page, sessions[0].id))
+    const last = await bounds(member(page, sessions[1].id))
+    const committed = await member(page, sessions[0].id).evaluate((el) => {
+      const style = getComputedStyle(el, "::after")
+      return {
+        display: style.display,
+        left: parseFloat(style.left),
+        right: parseFloat(style.right),
+        top: parseFloat(style.top),
+        bottom: parseFloat(style.bottom),
+      }
+    })
+    expect(committed.display).not.toBe("none")
+    if (orientation === "horizontal") {
+      expect(first.x + committed.left).toBeCloseTo(first.x - 6, 0)
+      expect(last.x + last.width - committed.right).toBeCloseTo(last.x + last.width, 0)
+    } else {
+      expect(first.y + committed.top).toBeCloseTo(first.y - 4, 0)
+      expect(last.y + last.height - committed.bottom).toBeCloseTo(last.y + last.height, 0)
+    }
+  })
+}
+
+test("keeps the projected boundary through an early release FLIP before revealing the committed edge", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await open(page)
+  const source = tab(page, sessions[3].id)
+  await dragHeld(page, source, member(page, sessions[1].id), "horizontal")
+  const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+  const list = page.locator("[data-titlebar-tab-list]")
+  await expect(boundary).toBeVisible()
+  await page.mouse.up()
+  await expect(boundary).toHaveCount(1)
+  await expect(list).toHaveAttribute("data-tab-group-dragging", "")
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          Array.from(document.querySelectorAll<HTMLElement>("[data-titlebar-tab-slot]")).filter((element) =>
+            element.getAnimations().some((animation) => animation.playState === "running"),
+          ).length,
+      ),
+    )
+    .toBeGreaterThan(0)
+  await expect
+    .poll(() => member(page, sessions[0].id).evaluate((el) => getComputedStyle(el, "::after").display))
+    .toBe("none")
+  await test
+    .info()
+    .attach("early-release-boundary-settling", { body: await page.screenshot(), contentType: "image/png" })
+  await expect(boundary).toHaveCount(0)
+  await expect(list).not.toHaveAttribute("data-tab-group-dragging")
+  const first = await bounds(member(page, sessions[0].id))
+  const last = await bounds(member(page, sessions[1].id))
+  const style = await member(page, sessions[0].id).evaluate((el) => getComputedStyle(el, "::after"))
+  expect(style.display).not.toBe("none")
+  expect(first.x + parseFloat(style.left)).toBeCloseTo(first.x - 6, 0)
+  expect(last.x + last.width - parseFloat(style.right)).toBeCloseTo(last.x + last.width, 0)
+})
+
+test("starts the restored boundary and row settlement on the same release snapshot", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await open(page)
+  const header = group(page)
+  const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+  const source = tab(page, sessions[3].id)
+  const start = await bounds(header)
+  const target = await bounds(source)
+  await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(start.x + start.width / 2 + 8, start.y + start.height / 2)
+  await expect(header).toHaveAttribute("data-tab-carried", "")
+  await page.mouse.move(target.x + target.width * 0.8, start.y + start.height / 2, { steps: 12 })
+  await expect(header).toHaveAttribute("data-tab-carried", "")
+  await page.mouse.up()
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const line = document.querySelector<HTMLElement>('[data-titlebar-tab-boundary][data-group-id="group:research"]')
+        const lineAnimation = line?.getAnimations()[0]
+        const rowAnimations = Array.from(
+          document.querySelectorAll<HTMLElement>('[data-tab-row][data-group-id="group:research"]'),
+        ).flatMap((row) => row.getAnimations())
+        if (!lineAnimation || !rowAnimations.length) return false
+        return rowAnimations.some(
+          (animation) => Math.abs(Number(animation.currentTime) - Number(lineAnimation.currentTime)) < 20,
+        )
+      }),
+    )
+    .toBe(true)
+  await expect(boundary).toHaveCount(1)
+})
+
+test("paints the horizontal boundary above overlapping carried rows", async ({ page }) => {
+  await open(page)
+  const header = group(page)
+  const target = await bounds(tab(page, sessions[3].id))
+  const start = await bounds(header)
+  await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(start.x + start.width / 2 + 8, start.y + start.height / 2)
+  await expect(header).toHaveAttribute("data-tab-carried", "")
+  await page.mouse.move(target.x + target.width * 0.8, start.y + start.height / 2, { steps: 12 })
+  const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+  const carried = member(page, sessions[0].id)
+  await expect(carried).toHaveAttribute("data-tab-carried", "")
+  await expect
+    .poll(async () => {
+      const line = await bounds(boundary)
+      const row = await bounds(carried)
+      const layers = await boundary.evaluate((element) => ({
+        boundary: Number(getComputedStyle(element).zIndex),
+        carried: Number(getComputedStyle(document.querySelector<HTMLElement>("[data-tab-carried]")!).zIndex),
+      }))
+      return line.y >= row.y && line.y <= row.y + row.height && layers.boundary > layers.carried
+    })
+    .toBe(true)
+  await page.mouse.up()
+})
+
+test("restores the boundary when Escape rolls back the projected last group member", async ({ page }) => {
+  await open(page)
+  await member(page, sessions[1].id).locator("[data-titlebar-tab-link]").click({ button: "right" })
+  await page.getByRole("menuitem", { name: "Remove from group", exact: true }).click()
+  const source = tab(page, sessions[0].id)
+  await dragHeld(page, source, tab(page, sessions[3].id), "horizontal")
+  await expect(source).not.toHaveAttribute("data-group-id", groupID)
+  const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+  await expect(boundary).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await expect(source).toHaveAttribute("data-group-id", groupID)
+  await expect(boundary).toBeVisible()
+  await page.mouse.up()
+})
+
+test("animates vertical indentation when a projected group drop is cancelled", async ({ page }) => {
+  await open(page, "vertical")
+  const source = tab(page, sessions[3].id)
+  await dragHeld(page, source, member(page, sessions[1].id), "vertical")
+  await expect(source).toHaveAttribute("data-group-id", groupID)
+  await expect.poll(() => source.evaluate((el) => getComputedStyle(el).paddingInlineStart)).toBe("12px")
+  await page.evaluate(() => {
+    document.addEventListener("transitionrun", (event) => {
+      if (event.propertyName.startsWith("padding")) document.documentElement.dataset.paddingTransition = "running"
+    })
+  })
+  await page.keyboard.press("Escape")
+  await expect(page.locator("html")).toHaveAttribute("data-padding-transition", "running")
+  await page.mouse.up()
+})
+
+test("preserves the same padding animation when Gamma is dropped at the end of Research", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await open(page, "vertical")
+  const source = tab(page, sessions[2].id)
+  const target = member(page, sessions[1].id)
+  const start = await bounds(source.locator("[data-titlebar-tab-icon]"))
+  const end = await bounds(target)
+  const x = start.x + start.width / 2
+  const y = start.y + start.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x, y + 8)
+  await expect(source.locator("[data-titlebar-tab]")).toHaveAttribute("data-dragging", "true")
+  await page.mouse.move(x, end.y + end.height * 0.8, { steps: 12 })
+  await expect(source).toHaveAttribute("data-group-id", groupID)
+  await expect
+    .poll(() => page.locator("[data-titlebar-tab-slot]:not([inert]) [data-titlebar-tab-title]").allTextContents())
+    .toEqual(["Alpha", "Beta", "Gamma", "Delta"])
+  await expect.poll(() => source.evaluate((el) => el.getAnimations().length)).toBeGreaterThan(0)
+
+  await source.evaluate((el) => {
+    const transition = el
+      .getAnimations()
+      .find((item) =>
+        (item.effect as KeyframeEffect)
+          .getKeyframes()
+          .some((frame) => "paddingInlineStart" in frame || "padding-inline-start" in frame || "paddingLeft" in frame),
+      )!
+    transition.pause()
+    transition.currentTime = Number(transition.effect!.getTiming().duration) / 2
+    Object.assign(el, { paddingAnimation: transition })
+  })
+  const midpointPadding = await source.evaluate((el) => parseFloat(getComputedStyle(el).paddingInlineStart))
+  expect(midpointPadding).toBeGreaterThan(0)
+  expect(midpointPadding).toBeLessThan(12)
+  await page.mouse.up()
+  expect(
+    await source.evaluate((el) => {
+      const transition = Reflect.get(el, "paddingAnimation") as Animation
+      return transition.playState === "paused" && el.getAnimations().includes(transition)
+    }),
+  ).toBe(true)
+  await source.evaluate((el) => (Reflect.get(el, "paddingAnimation") as Animation).play())
+  await expect(source).not.toHaveAttribute("data-tab-padding-transition")
+})
+
+for (const movement of ["enter", "leave"] as const) {
+  test(`finishes vertical indentation after a successful mouseup during ${movement}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" })
+    await open(page, "vertical")
+    const source = tab(page, movement === "enter" ? sessions[3].id : sessions[0].id)
+    const target = movement === "enter" ? member(page, sessions[1].id) : tab(page, sessions[3].id)
+    const start = await bounds(source.locator("[data-titlebar-tab-icon]"))
+    const end = await bounds(target)
+    const x = start.x + start.width / 2
+    const y = start.y + start.height / 2
+    const row = source.locator("[data-titlebar-tab]")
+    const original = await bounds(row)
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x, y + 8)
+    await expect(source.locator("[data-titlebar-tab]")).toHaveAttribute("data-dragging", "true")
+    await source.evaluate((el) => Reflect.set(window, "dragSourceRow", el))
+    await page.mouse.move(x, movement === "enter" ? end.y + end.height * 0.65 : end.y + end.height * 0.8)
+    if (movement === "enter") await expect(source).toHaveAttribute("data-group-id", groupID)
+    else await expect(source).not.toHaveAttribute("data-group-id", groupID)
+    await expect.poll(() => source.evaluate((el) => el.getAnimations().length)).toBeGreaterThan(0)
+    await source.evaluate((el) => {
+      const animation = el
+        .getAnimations()
+        .find((item) => (item.effect as KeyframeEffect).getKeyframes().some((frame) => "paddingInlineStart" in frame))!
+      animation.pause()
+      animation.currentTime = Number(animation.effect!.getTiming().duration) / 2
+      Object.assign(el, { paddingAnimation: animation })
+    })
+    const midpoint = await bounds(row)
+    const delta = movement === "enter" ? 12 : -12
+    expect((midpoint.x - original.x) / delta).toBeGreaterThan(0)
+    expect((midpoint.x - original.x) / delta).toBeLessThan(1)
+    expect(midpoint.x + midpoint.width).toBeCloseTo(original.x + original.width)
+    await test.info().attach(`${movement}-midpoint`, { body: await page.screenshot(), contentType: "image/png" })
+    await page.mouse.up()
+    if (movement === "enter") await expect(source).toHaveAttribute("data-group-id", groupID)
+    else await expect(source).not.toHaveAttribute("data-group-id", groupID)
+    expect(
+      await source.evaluate((el) => {
+        const animation = Reflect.get(el, "paddingAnimation") as Animation
+        return (
+          el === Reflect.get(window, "dragSourceRow") &&
+          animation.playState === "paused" &&
+          el.getAnimations().includes(animation)
+        )
+      }),
+    ).toBe(true)
+    const released = await bounds(row)
+    expect(released.x).toBeCloseTo(midpoint.x)
+    expect(released.x + released.width).toBeCloseTo(original.x + original.width)
+    await expect
+      .poll(() =>
+        page.evaluate(
+          ({ groupID, id }) => {
+            const stored = JSON.parse(localStorage.getItem("opencode.window.browser.dat:tabs")!)
+            const group = stored.find((entry: { id?: string }) => entry.id === groupID)
+            return group.tabs.some((entry: { sessionId?: string }) => entry.sessionId === id)
+          },
+          { groupID, id: movement === "enter" ? sessions[3].id : sessions[0].id },
+        ),
+      )
+      .toBe(movement === "enter")
+    await source.evaluate((el) => (Reflect.get(el, "paddingAnimation") as Animation).play())
+    await expect
+      .poll(async () => {
+        const current = await bounds(row)
+        return { x: current.x, right: current.x + current.width }
+      })
+      .toEqual({ x: original.x + (movement === "enter" ? 12 : -12), right: original.x + original.width })
+    await expect(source).not.toHaveAttribute("data-tab-padding-transition")
+    const screenshot = await page.screenshot()
+    await test.info().attach(`${movement}-mouseup.png`, { body: screenshot, contentType: "image/png" })
+  })
+}
+
 test("keeps an empty group after its last tab is removed, moves it live and restores it", async ({ page }) => {
   await open(page)
   await member(page, sessions[0].id).locator("[data-titlebar-tab-link]").click({ button: "right" })
@@ -208,6 +554,7 @@ test("keeps an empty group after its last tab is removed, moves it live and rest
   await page.getByRole("menuitem", { name: "Remove from group", exact: true }).click()
   await expect(group(page)).toBeVisible()
   await expect(page.locator(`[data-tab-key][data-group-id="${groupID}"]`)).toHaveCount(0)
+  await expect(page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)).toHaveCount(0)
   const before = await bounds(group(page).locator("[data-titlebar-tab-group-toggle]"))
   const target = await bounds(tab(page, sessions[3].id))
   await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2)
@@ -406,14 +753,42 @@ for (const dismiss of ["Escape", "outside click"] as const) {
   })
 }
 
-test("projects leaving a group while the drag is held", async ({ page }) => {
-  await open(page)
+for (const orientation of ["horizontal", "vertical"] as const) {
+  test(`keeps both ${orientation} boundaries distinct while dragging between groups`, async ({ page }) => {
+    await open(page, orientation, true)
+    const source = tab(page, sessions[0].id)
+    const destination = tab(page, sessions[3].id)
+    await dragHeld(page, source, destination, orientation)
+    await expect(source).toHaveAttribute("data-group-id", "group:planning")
+    await expect(member(page, sessions[1].id)).toBeVisible()
+    const research = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+    const planning = page.locator('[data-titlebar-tab-boundary][data-group-id="group:planning"]')
+    await expect(research).toBeVisible()
+    await expect(planning).toBeVisible()
+    await expect
+      .poll(async () => {
+        const geometry = await Promise.all([research, planning].map((line) => boundaryGeometry(line, orientation)))
+        return Math.max(...geometry.map(({ error }) => error))
+      })
+      .toBeLessThan(1)
+    await test.info().attach("between-groups-held", { body: await page.screenshot(), contentType: "image/png" })
+    await page.mouse.up()
+    await expect(source).toHaveAttribute("data-group-id", "group:planning")
+  })
+}
+
+test("animates group boundary shifts in physical coordinates in RTL", async ({ page }) => {
+  await open(page, "horizontal", true)
+  await page.locator("[data-titlebar-tab-list]").evaluate((el) => ((el as HTMLElement).dir = "rtl"))
   const source = member(page, sessions[0].id)
   await dragHeld(page, source, tab(page, sessions[3].id), "horizontal")
   await expect(tab(page, sessions[0].id)).not.toHaveAttribute("data-group-id", groupID)
-  await expect(member(page, sessions[1].id)).toBeVisible()
+  const research = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+  await expect(research).toBeVisible()
+  await expect.poll(() => research.evaluate((el) => getComputedStyle(el).transformOrigin)).toBe("0px 0px")
+  await expect.poll(() => research.evaluate((el) => el.getAnimations().length)).toBeGreaterThan(0)
   await page.mouse.up()
-  await expect(tab(page, sessions[0].id)).not.toHaveAttribute("data-group-id", groupID)
+  await expect(research).toHaveCount(0)
 })
 
 test("projects a tab into an empty group while held", async ({ page }) => {
@@ -429,6 +804,107 @@ test("projects a tab into an empty group while held", async ({ page }) => {
   await expect(member(page, sessions[3].id)).toBeVisible()
 })
 
+test("keeps an authoritative new tab ungrouped when it cancels a held projection", async ({ page }) => {
+  await open(page)
+  const source = tab(page, sessions[3].id)
+  await dragHeld(page, source, member(page, sessions[1].id), "horizontal")
+  await page.keyboard.press("Control+t")
+  const added = page.locator('[data-titlebar-tab-slot][data-tab-key^="draft:"]')
+  await expect(added).toBeVisible()
+  await expect(added).not.toHaveAttribute("data-group-id", groupID)
+  await expect(source).not.toHaveAttribute("data-group-id", groupID)
+  await expect(page.locator("[data-titlebar-tab-boundary], [data-tab-carried]")).toHaveCount(0)
+  await page.keyboard.press("Control+w")
+  await expect(added).toHaveCount(0)
+  await page.mouse.up()
+  await expect(source).not.toHaveAttribute("data-group-id", groupID)
+  await expect(added).toHaveCount(0)
+})
+
+test("keeps the carried tab closed when removal cancels a held projection", async ({ page }) => {
+  await open(page)
+  const source = tab(page, sessions[3].id)
+  await dragHeld(page, source, member(page, sessions[1].id), "horizontal")
+  await expect(source).toHaveAttribute("data-group-id", groupID)
+  await expect(page).toHaveURL(new RegExp(`/session/${sessions[3].id}$`))
+  await page.keyboard.press("Control+w")
+  await expect(source).toHaveCount(0)
+  await expect(page.locator("[data-titlebar-tab-boundary], [data-tab-carried]")).toHaveCount(0)
+  await page.mouse.up()
+  await page.reload()
+  await expect(source).toHaveCount(0)
+  await expect(member(page, sessions[0].id)).toBeVisible()
+  await expect(member(page, sessions[1].id)).toBeVisible()
+})
+
+test("cancels a held projection when settings change the tab orientation", async ({ page }) => {
+  await open(page)
+  const source = tab(page, sessions[3].id)
+  await dragHeld(page, source, member(page, sessions[1].id), "horizontal")
+  await expect(source).toHaveAttribute("data-group-id", groupID)
+  await page.keyboard.press("Control+Comma")
+  await expect(page.locator(".settings-v2-dialog")).toBeVisible()
+  const position = page
+    .locator('.settings-v2-dialog [data-component="settings-v2-row"]')
+    .filter({ has: page.getByText("Tab position", { exact: true }) })
+    .getByRole("button")
+  await position.focus()
+  await page.keyboard.press("Enter")
+  await page.keyboard.press("ArrowDown")
+  await page.keyboard.press("Enter")
+  await expect(page.locator('[data-slot="titlebar-tabs"]')).toHaveAttribute("data-orientation", "vertical")
+  await expect(source).not.toHaveAttribute("data-group-id", groupID)
+  await expect(
+    page.locator("[data-titlebar-tab-boundary], [data-tab-carried], [data-tab-padding-transition]"),
+  ).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await page.mouse.up()
+  await expect(source).not.toHaveAttribute("data-group-id", groupID)
+})
+
+test("promotes the active draft from a group with the submitted prompt", async ({ page }) => {
+  await open(page)
+  const prompts: string[] = []
+  await page.route(/\/session(?:\/[^/]+)?(?:\/prompt_async)?(?:\?.*)?$/, async (route) => {
+    const url = new URL(route.request().url())
+    if (route.request().method() === "POST" && url.pathname === "/session")
+      return route.fulfill({
+        json: { ...sessions[0], id: "ses_groups_promoted", title: "Promoted draft" },
+        headers: { "access-control-allow-origin": "*" },
+      })
+    if (route.request().method() === "POST" && url.pathname.endsWith("/prompt_async")) {
+      prompts.push(route.request().postDataJSON().parts[0].text)
+      return route.fulfill({ json: {}, headers: { "access-control-allow-origin": "*" } })
+    }
+    return route.fallback()
+  })
+  await group(page).locator("[data-titlebar-tab-group-toggle]").click({ button: "right" })
+  await page.getByRole("button", { name: "New tab in group", exact: true }).click()
+  const draft = page.locator('[data-titlebar-tab-slot][data-tab-key^="draft:"]')
+  await expect(draft).toHaveAttribute("data-group-id", groupID)
+  await expect(page.locator('[data-component="prompt-input"]')).toBeEditable()
+  await page.locator('[data-component="prompt-input"]').fill("Promote this grouped draft")
+  await page.getByRole("button", { name: "Send", exact: true }).click()
+  await expect(page).toHaveURL(/\/session\/ses_groups_promoted$/)
+  await expect.poll(() => prompts).toEqual(["Promote this grouped draft"])
+  await expect(draft).toHaveCount(0)
+  await expect(tab(page, "ses_groups_promoted")).toHaveCount(1)
+  await expect
+    .poll(() =>
+      page.evaluate((id) => {
+        const entries = JSON.parse(localStorage.getItem("opencode.window.browser.dat:tabs")!)
+        return entries
+          .find((entry: { id?: string }) => entry.id === id)
+          ?.tabs.map((entry: { sessionId?: string; draftID?: string }) => entry.sessionId ?? entry.draftID)
+      }, groupID),
+    )
+    .toEqual([sessions[0].id, sessions[1].id, "ses_groups_promoted"])
+  await page.reload()
+  await expect(page).toHaveURL(/\/session\/ses_groups_promoted$/)
+  await expect(tab(page, "ses_groups_promoted")).toHaveAttribute("data-group-id", groupID)
+  await expect(member(page, "ses_groups_promoted")).toBeVisible()
+})
+
 test("moves a collapsed group as a whole while held", async ({ page }) => {
   await open(page)
   const toggle = group(page).locator("[data-titlebar-tab-group-toggle]")
@@ -440,11 +916,148 @@ test("moves a collapsed group as a whole while held", async ({ page }) => {
   await page.mouse.down()
   await page.mouse.move(target.x + target.width * 0.8, start.y + start.height / 2, { steps: 12 })
   await expect(page.locator("[data-tab-row]").last()).toHaveAttribute("data-group-id", groupID)
+  await expect(page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)).toHaveCount(0)
   await page.mouse.up()
   await expect(toggle).toHaveAttribute("aria-expanded", "false")
   await toggle.click()
   await expect(member(page, sessions[0].id)).toBeVisible()
   await expect(member(page, sessions[1].id)).toBeVisible()
+})
+
+for (const orientation of ["horizontal", "vertical"] as const) {
+  test(`carries an expanded group together on the ${orientation} axis and settles it`, async ({ page }) => {
+    await open(page, orientation)
+    const header = group(page)
+    const members = [member(page, sessions[0].id), member(page, sessions[1].id)]
+    const source = await bounds(header)
+    const target = await bounds(tab(page, sessions[3].id))
+    const start = { x: source.x + source.width / 2, y: source.y + source.height / 2 }
+    const original = await Promise.all([header, ...members].map(bounds))
+    await page.mouse.move(start.x, start.y)
+    await page.mouse.down()
+    await page.mouse.move(
+      start.x + (orientation === "horizontal" ? 8 : 0),
+      start.y + (orientation === "vertical" ? 8 : 0),
+    )
+    await expect(header).toHaveAttribute("data-tab-carried", "")
+    await page.mouse.move(
+      orientation === "horizontal" ? target.x + target.width * 0.8 : start.x,
+      orientation === "vertical" ? target.y + target.height * 0.8 : start.y,
+      { steps: 12 },
+    )
+
+    const axisPosition = (box: { x: number; y: number }) => (orientation === "horizontal" ? box.x : box.y)
+    await expect.poll(async () => axisPosition(await bounds(header))).toBeGreaterThan(axisPosition(original[0]) + 20)
+    for (const [index, row] of [header, ...members].entries()) {
+      await expect(row).toHaveAttribute("data-tab-carried", "")
+      expect(axisPosition(await bounds(row))).toBeGreaterThan(axisPosition(original[index]) + 20)
+    }
+    const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+    await expect(boundary).toBeVisible()
+    const line = await bounds(boundary)
+    const first = await bounds(members[0])
+    const last = await bounds(members[1])
+    if (orientation === "horizontal") {
+      expect(line.x).toBeCloseTo(first.x - 6, 0)
+      expect(line.x + line.width).toBeCloseTo(last.x + last.width, 0)
+    } else {
+      expect(line.y).toBeCloseTo(first.y - 4, 0)
+      expect(line.y + line.height).toBeCloseTo(last.y + last.height, 0)
+    }
+    await test
+      .info()
+      .attach(`${orientation}-expanded-group-held`, { body: await page.screenshot(), contentType: "image/png" })
+
+    await page.mouse.up()
+    await expect.poll(() => page.evaluate(() => document.querySelectorAll("[data-tab-carried]").length)).toBe(0)
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            Array.from(
+              document.querySelectorAll<HTMLElement>("[data-titlebar-tab-group], [data-titlebar-tab-slot]"),
+            ).filter((element) => element.getAnimations().length > 0).length,
+        ),
+      )
+      .toBe(0)
+    await expect
+      .poll(() => page.locator("[data-titlebar-tab-slot]:not([inert]) [data-titlebar-tab-title]").allTextContents())
+      .toEqual(["Gamma", "Delta", "Alpha", "Beta"])
+    await test
+      .info()
+      .attach(`${orientation}-expanded-group-settled`, { body: await page.screenshot(), contentType: "image/png" })
+  })
+}
+
+test("pointer cancellation with reduced motion discards the projection and boundary", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await open(page)
+  const source = tab(page, sessions[3].id)
+  await dragHeld(page, source, member(page, sessions[1].id), "horizontal")
+  await expect(source).toHaveAttribute("data-group-id", groupID)
+  const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+  await expect(boundary).toBeVisible()
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          Array.from(document.querySelectorAll<HTMLElement>("[data-titlebar-tab-slot]")).flatMap((element) =>
+            element.getAnimations(),
+          ).length,
+      ),
+    )
+    .toBe(0)
+  await page.evaluate(() => document.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerId: 1 })))
+  await expect(source).not.toHaveAttribute("data-group-id", groupID)
+  await expect(boundary).toHaveCount(0)
+  await expect(page.locator("[data-tab-carried]")).toHaveCount(0)
+})
+
+test("auto-scrolls a carried vertical group through overflowing members", async ({ page }) => {
+  await open(page, "vertical")
+  await page.setViewportSize({ width: 1600, height: 520 })
+  await page.evaluate(
+    ({ groupID, server, directory }) => {
+      const key = "opencode.window.browser.dat:tabs"
+      const stored = JSON.parse(localStorage.getItem(key)!)
+      stored
+        .find((entry: { id?: string }) => entry.id === groupID)
+        .tabs.push(
+          ...Array.from({ length: 16 }, (_, index) => ({
+            type: "draft",
+            draftID: `overflow-${index}`,
+            server,
+            directory,
+          })),
+        )
+      localStorage.setItem(key, JSON.stringify(stored))
+    },
+    { groupID, server, directory },
+  )
+  await page.reload()
+  await expect(page.locator('[data-tab-key="draft:overflow-15"]')).toBeVisible()
+  const header = group(page)
+  const start = await bounds(header)
+  const scroll = page.locator('[data-slot="titlebar-tabs-scroll"]')
+  const viewport = await bounds(scroll)
+  await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(start.x + 8, start.y)
+  await expect(header).toHaveAttribute("data-tab-carried", "")
+  await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + viewport.height - 2, { steps: 20 })
+  await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
+  await expect(header).toHaveAttribute("data-tab-carried", "")
+  const boundary = page.locator(`[data-titlebar-tab-boundary][data-group-id="${groupID}"]`)
+  await expect(boundary).toBeVisible()
+  await expect
+    .poll(async () => {
+      const line = await bounds(boundary)
+      const first = await bounds(member(page, sessions[0].id))
+      const last = await bounds(page.locator('[data-tab-key="draft:overflow-15"]'))
+      return line.y <= first.y && line.y + line.height >= last.y + last.height
+    })
+    .toBe(true)
+  await page.mouse.up()
 })
 
 test("closes a group from its header and reopens its tabs", async ({ page }) => {
