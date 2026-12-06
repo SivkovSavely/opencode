@@ -8,7 +8,7 @@ import { MenuV2 } from "@opencode-ai/ui/v2/menu-v2"
 import { useGlobal } from "@/context/global"
 import { useLanguage } from "@/context/language"
 import { ServerConnection, serverName } from "@/context/server"
-import { displayName, projectForSessionPresentation } from "@/pages/layout/helpers"
+import { displayName } from "@/pages/layout/helpers"
 import { SessionTabAvatar } from "@/pages/layout/session-tab-avatar"
 import type { Session } from "@opencode-ai/sdk/v2"
 import type { TabContent } from "@/context/settings"
@@ -73,11 +73,7 @@ export function TabNavItem(props: {
     if (!directory) return
     const ctx = serverCtx()
     if (!ctx) return
-    return projectForSessionPresentation(
-      session ?? { projectID: "", directory },
-      ctx.projects.list(),
-      () => ctx.sync.data.project,
-    )
+    return ctx.presentation()(session ?? { projectID: "", directory })
   })
   const title = createMemo(() => props.session()?.title ?? props.fallbackTitle)
 
@@ -98,6 +94,7 @@ export function TabNavItem(props: {
       ctx?.sync.data.project ?? [],
       ctx?.sync.gitCheckouts(),
       ctx?.sync.gitCheckoutPathStyle(),
+      project(),
     )
   })
   const previewPath = createMemo(() => {

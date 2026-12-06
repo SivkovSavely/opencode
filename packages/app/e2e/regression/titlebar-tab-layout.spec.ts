@@ -4,7 +4,7 @@ import type { Session } from "@opencode-ai/sdk/v2"
 import { mockOpenCodeServer } from "../utils/mock-server"
 import { installSseTransport } from "../utils/sse-transport"
 
-const server = "http://127.0.0.1:4096"
+const server = `http://${process.env.PLAYWRIGHT_SERVER_HOST ?? "127.0.0.1"}:${process.env.PLAYWRIGHT_SERVER_PORT ?? "4096"}`
 const directory = "C:/a-long-repository-name-for-tab-layout"
 const project = {
   id: "project-tab-layout",
@@ -495,7 +495,7 @@ test("updates delayed project names while distinguishing worktrees, other reposi
 test("keeps repository metadata with its owning server and preserves resized width while switching servers", async ({
   page,
 }) => {
-  const secondary = "http://localhost:4096"
+  const secondary = `http://localhost:${process.env.PLAYWRIGHT_SERVER_PORT ?? "4096"}`
   await open(
     page,
     { tabPosition: "left", tabContent: "two-line", tabSidebarWidth: 276 },
@@ -602,7 +602,7 @@ test("uses owning-server Git metadata instead of selector results for draft and 
 }) => {
   const external = "C:/worktrees/external"
   const clone = "C:/independent-clone"
-  const secondary = "http://localhost:4096"
+  const secondary = `http://localhost:${process.env.PLAYWRIGHT_SERVER_PORT ?? "4096"}`
   const repository = { ...project, name: "Custom Project", sandboxes: [clone] }
   const requests: string[] = []
   const headers = { "access-control-allow-origin": "*" }

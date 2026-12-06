@@ -795,6 +795,11 @@ export function TitlebarTabStrip(props: {
                           ctx?.sync.data.project ?? [],
                           ctx?.sync.gitCheckouts(),
                           ctx?.sync.gitCheckoutPathStyle(),
+                          ctx?.presentation()({
+                            projectID:
+                              tab.worktree === "main" ? (ctx.sync.project.idForDirectory(tab.directory) ?? "") : "",
+                            directory: tab.directory,
+                          }),
                         )
                       })
 

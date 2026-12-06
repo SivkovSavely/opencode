@@ -21,11 +21,10 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
   const language = useLanguage()
   const serverCtx = createMemo(() => global.ensureServerCtx(props.server))
   const folderName = createMemo(() => getFilename(props.project.worktree))
-  const defaultName = createMemo(() => props.project.name || folderName())
   const initial = {
-    name: defaultName(),
-    color: props.project.icon?.color,
-    iconOverride: props.project.icon?.override,
+    name: undefined as string | undefined,
+    color: undefined as string | null | undefined,
+    iconOverride: undefined as string | null | undefined,
     startup: props.project.commands?.start ?? "",
     dragOver: false,
     iconHover: false,
@@ -79,20 +78,33 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
   }
 
   function iconClick() {
-    if (store.iconOverride) {
+    if (hasIcon()) {
       iconReader = undefined
-      setStore({ iconOverride: "", iconStatus: undefined })
+      setStore({ iconOverride: null, iconStatus: undefined })
       return
     }
     iconInput?.click()
   }
 
-  const avatar = () =>
-    getProjectAvatarSource(props.project.id, {
-      color: store.color,
-      url: store.iconOverride === "" || (store.color && store.color !== initial.color) ? "" : props.project.icon?.url,
-      override: store.iconOverride,
-    })
+  const edits = () => ({
+    ...(store.color !== undefined && { color: store.color }),
+    ...(store.iconOverride !== undefined && { icon: store.iconOverride }),
+  })
+  const fields = () => ({ ...serverCtx().appearance.get(props.project.worktree), ...edits() })
+  const preview = createMemo(() =>
+    serverCtx().projectAppearance({ worktree: props.project.worktree, expanded: props.project.expanded }, fields()),
+  )
+  const defaultName = () => preview().name || folderName()
+  const name = () => store.name ?? defaultName()
+  const effectiveColor = () => preview().icon?.color
+  const hasIcon = () => !!avatar()
+  const hasCustomIcon = () => !!fields().icon
+  const explicitColor = () => fields().color
+  const avatar = () => getProjectAvatarSource(preview().id, preview().icon)
+
+  function changeColor(color: string | undefined) {
+    setStore("color", color ?? null)
+  }
 
   const loadFailure = () => language.t("toast.project.reloadFailed.title", { project: defaultName() })
 
@@ -157,11 +169,13 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
     mutationFn: async () => {
       const ctx = serverCtx()
       const { worktree } = props.project
-      const name = store.name.trim()
+      const editedName = store.name?.trim()
       const patch: ProjectAppearance.Fields = {
-        ...(name !== initial.name.trim() && { name: name && name !== folderName() ? name : null }),
-        ...(store.color !== initial.color && { color: store.color || null }),
-        ...(store.iconOverride !== initial.iconOverride && { icon: store.iconOverride || null }),
+        ...(editedName !== undefined &&
+          editedName !== defaultName().trim() && {
+            name: editedName && editedName !== folderName() ? editedName : null,
+          }),
+        ...edits(),
       }
       if (store.iconStatus === "failed" || !isAppearance(patch)) {
         throw new Error(language.t("dialog.project.edit.icon.invalid"))
@@ -196,10 +210,15 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
     store,
     setStore,
     folderName,
-    defaultName,
+    name,
+    changeName: (value: string) => setStore("name", value),
     save,
     saveDisabled,
     avatar,
+    effectiveColor,
+    hasIcon,
+    hasCustomIcon,
+    explicitColor,
     submit,
     drop,
     dragOver,
@@ -208,6 +227,7 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
     iconClick,
     focusStartup,
     changeStartup,
+    changeColor,
     close() {
       dialog.close()
     },

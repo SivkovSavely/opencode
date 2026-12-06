@@ -98,6 +98,7 @@ export function createHomeSessionsController(home: HomeController) {
       projectDirectories,
       openedProjects: home.project.list,
       repositoryProjects,
+      presentation: home.server.focusedContext()?.presentation(),
     }),
   )
   const bookmarkRecords = createMemo(() =>
@@ -106,6 +107,7 @@ export function createHomeSessionsController(home: HomeController) {
       projectDirectories,
       openedProjects: home.project.list,
       repositoryProjects,
+      presentation: home.server.focusedContext()?.presentation(),
       allDirectories: true,
     }),
   )

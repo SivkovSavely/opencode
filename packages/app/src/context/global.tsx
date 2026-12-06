@@ -10,7 +10,7 @@ import { createServerProjectSync } from "./project-list-sync"
 import { getOwner } from "solid-js/web"
 import { QueryClient, QueryClientContext } from "@tanstack/solid-query"
 import type { ServerScope } from "@/utils/server-scope"
-import { applyProjectAppearance, createServerProjectAppearance } from "./project-appearance"
+import { applyProjectAppearance, createProjectPresentation, createServerProjectAppearance } from "./project-appearance"
 import { usePlatform } from "./platform"
 import { metrics } from "@/diagnostics/metrics"
 
@@ -118,22 +118,46 @@ function createServerCtx(
   const projectSync = createServerProjectSync({ sdk, projects })
   const appearance = createServerProjectAppearance(sdk, usePlatform().fetch ?? globalThis.fetch)
 
-  function enrich(project: { worktree: string; expanded: boolean }) {
-    const [childStore] = sync.child(project.worktree, { bootstrap: false })
-    const projectID = childStore.project
+  function projectAppearance(
+    project: { worktree: string; expanded: boolean },
+    fields = appearance.get(project.worktree),
+  ) {
+    const childStore = sync.existingDirectory(project.worktree)
+    const projectID = childStore?.project
     const metadata =
       projectID && projectID !== "global"
         ? sync.data.project.find((x) => x.id === projectID)
         : sync.data.project.find((x) => pathKey(x.worktree) === pathKey(project.worktree))
     return applyProjectAppearance(
       { ...metadata, id: metadata?.id ?? (projectID || undefined), ...project },
-      appearance.get(project.worktree),
-      !projectID || projectID === "global" ? childStore.projectMeta : undefined,
-      childStore.icon,
+      fields,
+      !projectID || projectID === "global" ? childStore?.projectMeta : undefined,
+      childStore?.icon,
     )
   }
 
+  function enrich(project: { worktree: string; expanded: boolean }) {
+    sync.child(project.worktree, { bootstrap: false })
+    return projectAppearance(project)
+  }
+
   const projectsList = createMemo(() => projects.list().map(enrich))
+  const presentation = createMemo(() =>
+    createProjectPresentation({
+      opened: projectsList(),
+      repository: sync.data.project,
+      get: appearance.get,
+      legacy: (directory) => {
+        const store = sync.existingDirectory(directory)
+        return {
+          projectMeta: !store?.project || store.project === "global" ? store?.projectMeta : undefined,
+          icon: store?.icon,
+        }
+      },
+      checkouts: sync.gitCheckouts(),
+      style: sync.gitCheckoutPathStyle(),
+    }),
+  )
   const recentlyClosedList = createMemo(() => {
     const known = new Set(sync.data.project.map((project) => pathKey(project.worktree)))
     return projects
@@ -151,6 +175,8 @@ function createServerCtx(
     sdk,
     sync,
     appearance,
+    projectAppearance,
+    presentation,
     isLocal,
     projects: {
       ...projects,

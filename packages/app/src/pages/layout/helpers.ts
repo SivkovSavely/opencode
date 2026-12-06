@@ -56,7 +56,10 @@ export function draftProjectName(
   stored: { name?: string; worktree: string; sandboxes?: string[] }[],
 ) {
   const session = { projectID: "", directory: draft.directory }
-  const project = projectForSession(session, opened) ?? projectForSession(session, stored)
+  const project =
+    opened.find((item) => pathKey(item.worktree) === pathKey(draft.directory)) ??
+    projectForSession(session, opened) ??
+    projectForSession(session, stored)
   return displayName(project ?? { worktree: draft.directory })
 }
 

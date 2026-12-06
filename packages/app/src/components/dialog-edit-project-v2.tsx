@@ -30,9 +30,9 @@ export function DialogEditProjectV2(props: { project: LocalProject; server: Serv
               autofocus
               appearance="large"
               class="!w-full"
-              value={model.store.name}
+              value={model.name()}
               placeholder={model.folderName()}
-              onInput={(event) => model.setStore("name", event.currentTarget.value)}
+              onInput={(event) => model.changeName(event.currentTarget.value)}
             />
           </Field>
 
@@ -56,9 +56,9 @@ export function DialogEditProjectV2(props: { project: LocalProject; server: Serv
                 onClick={model.iconClick}
               >
                 <ProjectAvatar
-                  fallback={model.store.name || model.defaultName()}
+                  fallback={model.name() || model.folderName()}
                   src={model.avatar()}
-                  variant={getProjectAvatarVariant(model.store.color)}
+                  variant={getProjectAvatarVariant(model.effectiveColor())}
                   class="!size-16 [&_[data-slot=project-avatar-surface]]:!rounded-[6px] [&_[data-slot=project-avatar-surface]]:!text-[32px]"
                 />
                 <span
@@ -68,7 +68,7 @@ export function DialogEditProjectV2(props: { project: LocalProject; server: Serv
                     "opacity-0": !model.store.iconHover,
                   }}
                 >
-                  <Icon name={model.store.iconOverride ? "close" : "outline-share"} />
+                  <Icon name={model.hasIcon() ? "close" : "outline-share"} />
                 </span>
               </button>
               <input
@@ -87,7 +87,7 @@ export function DialogEditProjectV2(props: { project: LocalProject; server: Serv
             </div>
           </div>
 
-          <Show when={!model.store.iconOverride}>
+          <Show when={!model.hasCustomIcon()}>
             <div class="flex w-full flex-col gap-2">
               <div class="select-none text-[13px] font-[530] leading-none tracking-[-0.04px] text-v2-text-text-base">
                 {language.t("dialog.project.edit.color")}
@@ -98,22 +98,19 @@ export function DialogEditProjectV2(props: { project: LocalProject; server: Serv
                     <button
                       type="button"
                       aria-label={language.t("dialog.project.edit.color.select", { color })}
-                      aria-pressed={getProjectAvatarVariant(model.store.color) === color}
+                      aria-pressed={getProjectAvatarVariant(model.effectiveColor()) === color}
                       class="flex size-8 items-center justify-center rounded-[10px] p-1 outline outline-1 outline-transparent transition-[background-color,outline-color] hover:bg-v2-overlay-simple-overlay-hover focus-visible:outline-v2-border-border-focus"
                       classList={{
                         "bg-v2-overlay-simple-overlay-hover [box-shadow:inset_0_0_0_2px_var(--v2-border-border-focus)]":
-                          getProjectAvatarVariant(model.store.color) === color,
+                          getProjectAvatarVariant(model.effectiveColor()) === color,
                       }}
                       onClick={() => {
-                        if (getProjectAvatarVariant(model.store.color) === color && !props.project.icon?.url) return
-                        model.setStore(
-                          "color",
-                          getProjectAvatarVariant(model.store.color) === color ? undefined : color,
-                        )
+                        const explicit = model.explicitColor()
+                        model.changeColor(explicit && getProjectAvatarVariant(explicit) === color ? undefined : color)
                       }}
                     >
                       <ProjectAvatar
-                        fallback={model.store.name || model.defaultName()}
+                        fallback={model.name() || model.folderName()}
                         variant={getProjectAvatarVariant(color)}
                         class="!size-6 [&_[data-slot=project-avatar-surface]]:!rounded-[6px]"
                       />

@@ -14,6 +14,7 @@ export function buildHomeSessionRecords(input: {
   projectDirectories: () => string[]
   openedProjects: () => LocalProject[]
   repositoryProjects: () => Project[]
+  presentation?: (session: Pick<Session, "projectID" | "directory">) => LocalProject | undefined
   allDirectories?: boolean
 }) {
   const directories = new Set(input.projectDirectories().map(pathKey))
@@ -22,11 +23,12 @@ export function buildHomeSessionRecords(input: {
   )
   const opened = input.openedProjects()
   return sessions.sort(compareSessionTime).map((session) => {
-    const project = projectForSessionPresentation(session, opened, input.repositoryProjects) ?? {
-      id: session.projectID,
-      worktree: session.directory,
-      expanded: false,
-    }
+    const project = input.presentation?.(session) ??
+      projectForSessionPresentation(session, opened, input.repositoryProjects) ?? {
+        id: session.projectID,
+        worktree: session.directory,
+        expanded: false,
+      }
     return { session, project, projectName: displayName(project) }
   })
 }

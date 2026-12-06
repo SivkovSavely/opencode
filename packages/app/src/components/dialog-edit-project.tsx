@@ -24,8 +24,8 @@ export function DialogEditProject(props: { project: LocalProject; server: Server
             type="text"
             label={language.t("dialog.project.edit.name")}
             placeholder={model.folderName()}
-            value={model.store.name}
-            onChange={(v) => model.setStore("name", v)}
+            value={model.name()}
+            onChange={model.changeName}
           />
 
           <div class="flex flex-col gap-2">
@@ -41,7 +41,7 @@ export function DialogEditProject(props: { project: LocalProject; server: Server
                   classList={{
                     "border-text-interactive-base bg-surface-info-base/20": model.store.dragOver,
                     "border-border-base hover:border-border-strong": !model.store.dragOver,
-                    "overflow-hidden": !!model.store.iconOverride,
+                    "overflow-hidden": model.hasIcon(),
                   }}
                   onDrop={model.drop}
                   onDragOver={model.dragOver}
@@ -53,8 +53,8 @@ export function DialogEditProject(props: { project: LocalProject; server: Server
                     fallback={
                       <div class="size-full flex items-center justify-center">
                         <Avatar
-                          fallback={model.store.name || model.defaultName()}
-                          {...getAvatarColors(model.store.color)}
+                          fallback={model.name() || model.folderName()}
+                          {...getAvatarColors(model.effectiveColor())}
                           class="size-full text-[32px]"
                         />
                       </div>
@@ -72,8 +72,8 @@ export function DialogEditProject(props: { project: LocalProject; server: Server
                 <div
                   class="absolute inset-0 size-16 bg-surface-raised-stronger-non-alpha/90 rounded-[6px] z-10 pointer-events-none flex items-center justify-center transition-opacity"
                   classList={{
-                    "opacity-100": model.store.iconHover && !model.store.iconOverride,
-                    "opacity-0": !(model.store.iconHover && !model.store.iconOverride),
+                    "opacity-100": model.store.iconHover && !model.hasIcon(),
+                    "opacity-0": !(model.store.iconHover && !model.hasIcon()),
                   }}
                 >
                   <Icon name="cloud-upload" size="large" class="text-icon-on-interactive-base drop-shadow-sm" />
@@ -81,8 +81,8 @@ export function DialogEditProject(props: { project: LocalProject; server: Server
                 <div
                   class="absolute inset-0 size-16 bg-surface-raised-stronger-non-alpha/90 rounded-[6px] z-10 pointer-events-none flex items-center justify-center transition-opacity"
                   classList={{
-                    "opacity-100": model.store.iconHover && !!model.store.iconOverride,
-                    "opacity-0": !(model.store.iconHover && !!model.store.iconOverride),
+                    "opacity-100": model.store.iconHover && model.hasIcon(),
+                    "opacity-0": !(model.store.iconHover && model.hasIcon()),
                   }}
                 >
                   <Icon name="trash" size="large" class="text-icon-on-interactive-base drop-shadow-sm" />
@@ -105,7 +105,7 @@ export function DialogEditProject(props: { project: LocalProject; server: Server
             </div>
           </div>
 
-          <Show when={!model.store.iconOverride}>
+          <Show when={!model.hasCustomIcon()}>
             <div class="flex flex-col gap-2">
               <label class="text-12-medium text-text-weak">{language.t("dialog.project.edit.color")}</label>
               <div class="flex gap-1.5">
@@ -114,21 +114,18 @@ export function DialogEditProject(props: { project: LocalProject; server: Server
                     <button
                       type="button"
                       aria-label={language.t("dialog.project.edit.color.select", { color })}
-                      aria-pressed={model.store.color === color}
+                      aria-pressed={model.effectiveColor() === color}
                       classList={{
                         "flex items-center justify-center size-10 p-0.5 rounded-lg overflow-hidden transition-colors cursor-default": true,
                         "bg-transparent border-2 border-icon-strong-base hover:bg-surface-base-hover":
-                          model.store.color === color,
+                          model.effectiveColor() === color,
                         "bg-transparent border border-transparent hover:bg-surface-base-hover hover:border-border-weak-base":
-                          model.store.color !== color,
+                          model.effectiveColor() !== color,
                       }}
-                      onClick={() => {
-                        if (model.store.color === color && !props.project.icon?.url) return
-                        model.setStore("color", model.store.color === color ? undefined : color)
-                      }}
+                      onClick={() => model.changeColor(model.explicitColor() === color ? undefined : color)}
                     >
                       <Avatar
-                        fallback={model.store.name || model.defaultName()}
+                        fallback={model.name() || model.folderName()}
                         {...getAvatarColors(color)}
                         class="size-full rounded"
                       />

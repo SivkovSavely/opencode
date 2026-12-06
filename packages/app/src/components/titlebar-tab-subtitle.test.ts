@@ -29,6 +29,27 @@ test("a primary checkout wins over a stale linked claim for the same path", () =
   }
 })
 
+test("a linked subtitle does not inherit its outer workspace under an independently owned path", () => {
+  expect(
+    tabSubtitle(
+      { directory: "/linked/independent/src", projectID: "independent" },
+      [],
+      [
+        { id: "outer", worktree: "/repo", name: "Outer" },
+        { id: "independent", worktree: "/linked/independent", name: "Independent" },
+      ],
+      [{ primary: "/repo", linked: ["/linked"] }],
+    ),
+  ).toBe("Independent")
+})
+
+test("an unknown session project omits a stale linked suffix under a nested repository", () => {
+  const projects = [{ id: "b", worktree: "/linked/nested", name: "B" }]
+  const checkouts = [{ primary: "/repo-a", linked: ["/linked"] }]
+  expect(tabSubtitle({ directory: "/linked/nested/src" }, [], projects, checkouts)).toBe("B")
+  expect(tabSubtitle({ directory: "/linked/nested" }, [], projects, checkouts)).toBe("B")
+})
+
 test("keeps the existing project label in a primary checkout subdirectory", () => {
   const opened = [{ ...project, name: "Window Name" }]
   expect(tabSubtitle({ directory: "C:/repo/pkg", projectID: project.id }, opened, [project], checkouts)).toBe(
@@ -171,6 +192,40 @@ test("an opened project override preserves its name without becoming the canonic
   )
 })
 
+test("uses the appearance of the exact opened directory when sessions share a repository ID", () => {
+  const left = { id: project.id, worktree: "C:/repo/left", name: "Left appearance" }
+  const right = { id: project.id, worktree: "C:/repo/right", name: "Right appearance" }
+  const opened = [left, right]
+  expect(tabSubtitle({ directory: left.worktree, projectID: project.id }, opened, [project])).toBe("Left appearance")
+  expect(tabSubtitle({ directory: right.worktree, projectID: project.id }, opened, [project])).toBe("Right appearance")
+})
+
+test("draft subtitle prefers its exact opened directory to another project's sandbox", () => {
+  expect(
+    tabSubtitle(
+      { type: "draft", directory: "/repo/right" },
+      [
+        { worktree: "/repo/left", name: "Left", sandboxes: ["/repo/right"] },
+        { worktree: "/repo/right", name: "Right" },
+      ],
+      [],
+    ),
+  ).toBe("Right")
+})
+
+test("draft subtitles use the resolved directory presentation before repository fallback", () => {
+  expect(
+    tabSubtitle(
+      { type: "draft", directory: "/repo/closed", worktree: "create" },
+      [],
+      [{ id: "repo", worktree: "/repo", name: "Repository" }],
+      [],
+      undefined,
+      { id: "repo", worktree: "/repo/closed", name: "Closed appearance" },
+    ),
+  ).toBe("Closed appearance")
+})
+
 test("an opened project name reset uses its folder instead of the server name", () => {
   const reset = { ...project, name: undefined }
   expect(tabSubtitle({ directory: project.worktree, projectID: project.id }, [reset], [project])).toBe("repo")
@@ -206,4 +261,29 @@ test("draft subtitles track the effective destination and never show selection s
   )
   expect(tabSubtitle({ ...draft, worktree: "create" }, [], [project])).toBe("My Project \u00b7 api-debugging")
   expect(tabSubtitle({ directory: draft.directory, worktree: "create" }, [], [project])).toBe("My Project")
+})
+test("omits a stale workspace suffix when the session repository claims the destination", () => {
+  const other = { id: "other", worktree: "/other", name: "Other", sandboxes: ["/linked"] }
+  const original = { id: "original", worktree: "/original", name: "Original" }
+  expect(
+    tabSubtitle(
+      { type: "session", projectID: other.id, directory: "/linked" },
+      [],
+      [other, original],
+      [{ primary: original.worktree, linked: ["/linked"] }],
+    ),
+  ).toBe("Other")
+})
+
+test("omits a stale workspace suffix for a more specific sandbox before the project ID loads", () => {
+  const other = { id: "other", worktree: "/other", name: "Other", sandboxes: ["/linked/nested"] }
+  const original = { id: "original", worktree: "/original", name: "Original" }
+  expect(
+    tabSubtitle(
+      { type: "session", directory: "/linked/nested" },
+      [original],
+      [other, original],
+      [{ primary: original.worktree, linked: ["/linked"] }],
+    ),
+  ).toBe("Other")
 })

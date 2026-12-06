@@ -913,6 +913,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
     ),
     refreshGitCheckouts,
     peek: children.peek,
+    existingDirectory: (directory: string) => children.children[directoryKey(directory)]?.[0],
     disableMcp: children.disableMcp,
     queryOptions: queryOptionsApi,
     refreshProviders,

@@ -147,6 +147,7 @@ export function createCommandPaletteModel(props: { filesOnly?: () => boolean; on
     server: ServerConnection.key(serverSDK.server),
     opened: serverCtx.projects.list,
     stored: () => serverCtx.sync.data.project,
+    presentation: (session) => serverCtx.presentation()(session),
     load: (search, signal) => serverSDK.api.session.list({ parentID: null, search, limit: 50 }, { signal }),
     untitled: () => language.t("command.session.new"),
     category: () => language.t("command.category.session"),
@@ -221,6 +222,7 @@ export function createServerSessionEntries(props: {
   server: ServerConnection.Key
   opened: () => LocalProject[]
   stored: () => Project[]
+  presentation?: (session: { projectID: string; directory: string }) => LocalProject | undefined
   load: (search: string, signal: AbortSignal) => Promise<{ data: SessionInfo[] }>
   untitled: () => string
   category: () => string
@@ -263,7 +265,10 @@ export function createServerSessionEntries(props: {
           .map((session) => {
             const project =
               projectForSession(session, opened, openedByID) ?? projectForSession(session, stored, storedByID)
-            const presentationProject = () => projectForSessionPresentation(session, props.opened(), props.stored)
+            const presentationProject = () =>
+              props.presentation
+                ? props.presentation(session)
+                : projectForSessionPresentation(session, props.opened(), props.stored)
             return {
               id: `session:${props.server}:${session.id}`,
               type: "session" as const,
