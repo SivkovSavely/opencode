@@ -1158,11 +1158,12 @@ test("promotes a submitted draft after returning to its project during held admi
     await input.fill("keep draft A after changing projects")
     await page.getByRole("button", { name: "Send", exact: true }).click()
     await admission.promise
-    for (const directory of [otherProject.worktree, root]) {
-      await page.locator('[data-action="prompt-project"]').click()
-      const option = page.locator(`[data-option-key="project::${encodeURIComponent(directory)}"]`)
+    const picker = page.locator('[data-action="prompt-project"]')
+    for (const target of [otherProject, project]) {
+      await picker.click()
+      const option = page.locator(`[data-option-key="project::${encodeURIComponent(target.worktree)}"]`)
       await option.click()
-      await expect(option).toBeHidden()
+      await expect(picker.getByText(target.name, { exact: true })).toBeVisible()
     }
     await expect(draftTab(page).locator('[data-slot="tab-project"]')).toHaveText(project.name)
 
