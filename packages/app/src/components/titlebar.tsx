@@ -72,7 +72,10 @@ export function Titlebar(props: {
   const platform = usePlatform()
   const command = useCommand()
   const dialog = useDialog()
-  const openTranscriptSearch = () => dialog.show(() => <DialogTranscriptSearch />)
+  const openTranscriptSearch = () => {
+    const controller = new AbortController()
+    dialog.show(() => <DialogTranscriptSearch signal={controller.signal} />, () => controller.abort())
+  }
   const language = useLanguage()
   const settings = useSettings()
   const server = useServer()

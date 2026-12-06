@@ -3,6 +3,28 @@ import { parseMessageSearch } from "@/pages/session/timeline/message-search"
 
 export type TranscriptHit = TranscriptSearchSearchResponse["hits"][number]
 export type TranscriptResult = { server: string; hit: TranscriptHit }
+export type TranscriptFailure = "timeout" | "stale" | "invalid" | "retry"
+
+function transcriptFailure(error: unknown, cursor: string | undefined): TranscriptFailure {
+  if (error instanceof DOMException && error.name === "TimeoutError") return "timeout"
+  if (typeof error === "object" && error !== null && "status" in error) {
+    if (error.status === 408 || error.status === 504) return "timeout"
+    if (error.status === 409 || error.status === 410) return "stale"
+    if (error.status === 400 || error.status === 422) {
+      const body = "body" in error ? error.body : undefined
+      if (
+        cursor &&
+        body &&
+        typeof body === "object" &&
+        (("field" in body && body.field === "cursor") ||
+          ("message" in body && body.message === "Invalid cursor or changed search parameters"))
+      )
+        return "stale"
+      return "invalid"
+    }
+  }
+  return "retry"
+}
 const utf8 = new TextEncoder()
 
 export function createTranscriptPagination(
@@ -14,15 +36,15 @@ export function createTranscriptPagination(
   const servers = keys.map((key) => ({
     key,
     cursor: undefined as string | undefined,
-    started: false,
     exhausted: false,
     buffer: [] as TranscriptResult[],
     cursors: new Set<string>(),
-    error: undefined as unknown,
-    ready: false,
+    failure: undefined as TranscriptFailure | undefined,
+    incompleteIndex: false,
+    complete: false,
+    scanLimited: false,
   }))
   const seen = new Set<string>()
-  let scanLimited = false
   let truncatedDocuments = 0
   let busy = false
 
@@ -38,7 +60,7 @@ export function createTranscriptPagination(
           // Bound work per invocation even when a server returns many empty scan-limited pages.
           if (missing.some((server) => (attempts.get(server.key) ?? 0) >= 8)) break
           const results = await Promise.allSettled(
-            missing.map((server) => {
+            missing.map(async (server) => {
               attempts.set(server.key, (attempts.get(server.key) ?? 0) + 1)
               return fetch(server.key, server.cursor)
             }),
@@ -47,25 +69,25 @@ export function createTranscriptPagination(
           results.forEach((result, index) => {
             const server = missing[index]!
             if (result.status === "rejected") {
-              server.error = result.reason ?? new Error()
+              server.failure = transcriptFailure(result.reason, server.cursor)
               return
             }
             const data = result.value
             if (data.nextCursor !== undefined && (!data.nextCursor || server.cursors.has(data.nextCursor))) {
-              server.error = new Error()
+              server.failure = "retry"
               return
             }
-            server.error = undefined
-            server.started = true
+            server.failure = undefined
             server.cursor = data.nextCursor
             if (data.nextCursor !== undefined) server.cursors.add(data.nextCursor)
             server.exhausted = data.nextCursor === undefined
             server.buffer = data.hits.map((hit) => ({ server: server.key, hit }))
-            server.ready = data.status.ready
-            scanLimited ||= data.scanLimited
+            server.incompleteIndex ||= !data.status.ready
+            server.complete = data.complete
+            server.scanLimited = data.scanLimited
             truncatedDocuments += Number(data.truncatedDocuments)
           })
-          if (missing.some((server) => server.error !== undefined)) break
+          if (missing.some((server) => server.failure !== undefined)) break
           continue
         }
         const heads = servers.flatMap((server) => (server.buffer.length ? [server.buffer[0]!] : []))
@@ -80,12 +102,16 @@ export function createTranscriptPagination(
       if (signal.aborted) return
       return {
         hits,
-        failed: servers.filter((server) => server.error !== undefined).map((server) => server.key),
-        error: servers.find((server) => server.error !== undefined)?.error,
+        failed: servers.filter((server) => server.failure !== undefined).map((server) => server.key),
+        timeouts: servers.filter((server) => server.failure === "timeout").map((server) => server.key),
+        stale: servers.some((server) => server.failure === "stale"),
+        invalid: servers.some((server) => server.failure === "invalid"),
         more: servers.some((server) => !server.exhausted || server.buffer.length > 0),
-        complete: servers.every((server) => server.started && server.exhausted && !server.buffer.length && server.ready),
-        ready: Object.fromEntries(servers.filter((server) => server.started).map((server) => [server.key, server.ready])),
-        scanLimited: scanLimited && servers.some((server) => !server.exhausted),
+        complete: servers.every(
+          (server) => server.exhausted && !server.buffer.length && server.complete && !server.incompleteIndex,
+        ),
+        incompleteIndex: servers.filter((server) => server.incompleteIndex).map((server) => server.key),
+        scanLimited: servers.some((server) => server.scanLimited && !server.exhausted),
         truncatedDocuments,
       }
     } finally {
@@ -115,9 +141,18 @@ export function rankTranscriptFacets(
     const label = !previous
       ? option.label
       : previous.configured !== (option.configured === true)
-        ? previous.configured ? previous.label : option.label
-        : compareText(previous.label, option.label) <= 0 ? previous.label : option.label
-    merged.set(option.key, { key: option.key, label, lastUsed: lastUsed === -Infinity ? undefined : lastUsed, configured })
+        ? previous.configured
+          ? previous.label
+          : option.label
+        : compareText(previous.label, option.label) <= 0
+          ? previous.label
+          : option.label
+    merged.set(option.key, {
+      key: option.key,
+      label,
+      lastUsed: lastUsed === -Infinity ? undefined : lastUsed,
+      configured,
+    })
   }
   const recentSince = now - 30 * 24 * 60 * 60 * 1000
   return Array.from(merged.values()).sort((left, right) => {

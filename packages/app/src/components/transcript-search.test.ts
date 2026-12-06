@@ -191,6 +191,14 @@ test("pagination merges buffered server pages without moving previously emitted 
   }
 })
 
+test("a later ready page does not certify coverage of a search that started before indexing finished", async () => {
+  const next = createTranscriptPagination(["a"], "newest", new AbortController().signal, async (_key, cursor) =>
+    cursor ? page([paginationHit("older", 1)]) : page([paginationHit("newer", 2)], "next", false),
+  )
+  expect(await next(1)).toMatchObject({ complete: false, incompleteIndex: ["a"] })
+  expect(await next(1)).toMatchObject({ complete: false, more: false, incompleteIndex: ["a"] })
+})
+
 test("pagination pauses on failure and retries the same cursor while retaining other buffers", async () => {
   const calls: string[] = []
   let failed = false
@@ -221,14 +229,17 @@ test("pagination bounds empty pages, follows cursors and detects cycles without 
   expect(await next()).toMatchObject({ hits: [], more: true, complete: false })
   expect(calls).toBe(8)
   expect(await next()).toMatchObject({ hits: [], failed: ["a"], more: true })
-  expect(await next()).toMatchObject({ hits: [{ hit: { documentID: "final" } }], failed: [], more: false, complete: false })
+  expect(await next()).toMatchObject({
+    hits: [{ hit: { documentID: "final" } }],
+    failed: [],
+    more: false,
+    complete: false,
+  })
 })
 
 test("pagination clears the scan-limit warning once all results are consumed", async () => {
   const next = createTranscriptPagination(["a"], "oldest", new AbortController().signal, async (_key, cursor) =>
-    cursor
-      ? page([paginationHit("last", 2)])
-      : { ...page([paginationHit("first", 1)], "next"), scanLimited: true },
+    cursor ? page([paginationHit("last", 2)]) : { ...page([paginationHit("first", 1)], "next"), scanLimited: true },
   )
   expect(await next(1)).toMatchObject({ scanLimited: true, more: true })
   expect(await next(1)).toMatchObject({ scanLimited: false, more: false, complete: true })
@@ -248,10 +259,14 @@ test("pagination clears the scan warning when only already-fetched hits remain",
 test("pagination ignores stale in-flight responses after abort", async () => {
   const controller = new AbortController()
   let resolve!: (value: TranscriptSearchSearchResponse) => void
-  const next = createTranscriptPagination(["a"], "newest", controller.signal, () =>
-    new Promise((done) => {
-      resolve = done
-    }),
+  const next = createTranscriptPagination(
+    ["a"],
+    "newest",
+    controller.signal,
+    () =>
+      new Promise((done) => {
+        resolve = done
+      }),
   )
   const pending = next()
   controller.abort()
@@ -263,10 +278,15 @@ test("pagination ignores stale in-flight responses after abort", async () => {
 test("pagination uses server and document tie breaks and deduplicates repeated hits", async () => {
   const a = paginationHit("a", 1, "same")
   const z = paginationHit("z", 1, "same")
-  const next = createTranscriptPagination(["b", "a"], "session-title", new AbortController().signal, async (key, cursor) => {
-    if (key === "b") return page([a])
-    return cursor ? page([a, z]) : page([a], "next")
-  })
+  const next = createTranscriptPagination(
+    ["b", "a"],
+    "session-title",
+    new AbortController().signal,
+    async (key, cursor) => {
+      if (key === "b") return page([a])
+      return cursor ? page([a, z]) : page([a], "next")
+    },
+  )
   const first = await next(1)
   const rest = await next(3)
   expect(first?.hits.map((x) => `${x.server}:${x.hit.documentID}`)).toEqual(["a:a"])
