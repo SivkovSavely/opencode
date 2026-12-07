@@ -1,5 +1,6 @@
 import "@/index.css"
 import * as Sentry from "@sentry/solid"
+import { Button } from "@opencode-ai/ui/button"
 import { I18nProvider } from "@opencode-ai/ui/context"
 import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { FileComponentProvider } from "@opencode-ai/ui/context/file"
@@ -13,7 +14,7 @@ import {
   Navigate,
   Route,
   Router,
-  useLocation,
+  useMatch,
   useNavigate,
   useParams,
   useSearchParams,
@@ -42,7 +43,7 @@ import { makeEventListener } from "@solid-primitives/event-listener"
 import { CommandProvider, useCommand, type CommandOption } from "@/context/command"
 import { CommentsProvider } from "@/context/comments"
 import { FileProvider } from "@/context/file"
-import { ServerSDKProvider } from "@/context/server-sdk"
+import { ServerSDKProvider, useServerProtocol } from "@/context/server-sdk"
 import { ServerSyncProvider, useServerSync } from "@/context/server-sync"
 import { GlobalProvider, useGlobal } from "@/context/global"
 import { HighlightsProvider } from "@/context/highlights"
@@ -64,6 +65,7 @@ import LegacyLayout from "@/pages/layout"
 import NewLayout from "@/pages/layout-new"
 import { ErrorPage } from "./pages/error"
 import { useCheckServerHealth } from "./utils/server-health"
+import { decode64 } from "./utils/base64"
 import { legacySessionHref, legacySessionServer, requireServerKey, sessionHref } from "./utils/session-route"
 import { createSessionLineage } from "@/pages/session/session-lineage"
 import { ServerLifecycleCommands } from "@/components/server-lifecycle-commands"
@@ -125,7 +127,9 @@ function TargetServerRoute(props: ParentProps) {
     <Show when={requireServerKey(params.serverKey)} keyed>
       <ServerSDKProvider server={conn}>
         <ServerLifecycleCommands />
-        <ServerSyncProvider server={conn}>{props.children}</ServerSyncProvider>
+        <ServerSyncProvider server={conn}>
+          <ServerProtocolReady>{props.children}</ServerProtocolReady>
+        </ServerSyncProvider>
       </ServerSDKProvider>
     </Show>
   )
@@ -187,6 +191,8 @@ function LegacyServerLayout(props: ParentProps<{ serverScoped?: JSX.Element }>) 
   )
 }
 
+const draftRoutePath = "/new-session"
+
 function DraftRoute() {
   const [search] = useSearchParams<{ draftId?: string }>()
   const settings = useSettings()
@@ -221,15 +227,17 @@ function ResolvedDraftRoute(props: { draft: DraftTab }) {
     <Show when={`${props.draft.server}\0${props.draft.directory}`} keyed>
       <ServerSDKProvider server={conn}>
         <ServerSyncProvider server={conn}>
-          <ModelsProvider directory={directory}>
-            <SDKProvider directory={directory}>
-              <DirectoryDataProvider directory={directory} server={serverKey}>
-                <DraftProviders>
-                  <NewSession />
-                </DraftProviders>
-              </DirectoryDataProvider>
-            </SDKProvider>
-          </ModelsProvider>
+          <ServerProtocolReady>
+            <ModelsProvider directory={directory}>
+              <SDKProvider directory={directory}>
+                <DirectoryDataProvider directory={directory} server={serverKey}>
+                  <DraftProviders>
+                    <NewSession />
+                  </DraftProviders>
+                </DirectoryDataProvider>
+              </SDKProvider>
+            </ModelsProvider>
+          </ServerProtocolReady>
         </ServerSyncProvider>
       </ServerSDKProvider>
     </Show>
@@ -556,6 +564,58 @@ function ConnectionError(props: { onRetry?: () => void; onServerSelected?: (key:
   )
 }
 
+function ProtocolConnectionNotice() {
+  const global = useGlobal()
+  const server = useServer()
+  const language = useLanguage()
+  const tabs = useTabs()
+  const params = useParams<{ serverKey?: string }>()
+  const draftRoute = useMatch(() => draftRoutePath)
+  const [search] = useSearchParams<{ draftId?: string }>()
+  const sdk = createMemo(() => {
+    const key = draftRoute() && search.draftId ? tabs.draft(search.draftId)?.server : decode64(params.serverKey)
+    const conn = server.list.find((conn) => ServerConnection.key(conn) === key) ?? server.current
+    return conn ? global.ensureServerCtx(conn).sdk : undefined
+  })
+  const failed = () => {
+    const active = sdk()
+    return active?.protocolUnavailable() ? active : undefined
+  }
+
+  return (
+    <Show when={failed()}>
+      {(active) => (
+        <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border-base bg-surface-base px-4 py-2">
+          <div role="alert" class="min-w-0 wrap-anywhere text-12-regular text-text-base">
+            <p class="font-medium text-text-strong">
+              {language.t("app.server.protocolUnavailable", { server: `\u2068${serverName(active().server)}\u2069` })}
+            </p>
+            <p>{language.t("app.server.protocolHelp")}</p>
+            <p>{language.t("app.server.retrying")}</p>
+          </div>
+          <Button
+            size="small"
+            variant="secondary"
+            onClick={() =>
+              void active()
+                .retryProtocol()
+                .catch(() => {})
+            }
+          >
+            {language.t("app.server.retryConnection")}
+          </Button>
+        </div>
+      )}
+    </Show>
+  )
+}
+
+function ServerProtocolReady(props: ParentProps) {
+  const protocol = useServerProtocol()
+  // Open the route without suspending navigation on detection. Reconnects retain the last validated kind.
+  return <Show when={protocol()}>{props.children}</Show>
+}
+
 function ServerKey(props: ParentProps) {
   const server = useServer()
   return (
@@ -583,6 +643,7 @@ export function AppInterface(props: {
       <SharedProviders>
         {props.children}
         {shellProps.children}
+        <ProtocolConnectionNotice />
       </SharedProviders>
     </QueryProvider>
   )
@@ -653,7 +714,7 @@ function Routes(props: { serverScoped?: JSX.Element }) {
         <Route path="/:dir/session/:id" component={NewLayoutLegacySessionRedirect} />
         <Route path="/server/:serverKey/session/:id" component={TargetSessionRoute} />
       </Show>
-      <Route path="/new-session" component={DraftRoute} />
+      <Route path={draftRoutePath} component={DraftRoute} />
     </>
   )
 }

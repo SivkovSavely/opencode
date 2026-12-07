@@ -6,6 +6,7 @@ import { Effect, Exit, Layer, Option, RcMap, Schema, Context, TxReentrantLock } 
 import { NonNegativeInt } from "@opencode-ai/core/schema"
 import { Git } from "@/git"
 import { writePrivateJson } from "@/util/private-file"
+import { scopedInitializer } from "@/effect/scoped-initializer"
 
 type Migration = (dir: string, fs: FSUtil.Interface, git: Git.Interface) => Effect.Effect<void, FSUtil.Error>
 
@@ -221,7 +222,7 @@ const layer = Layer.effect(
       lookup: () => TxReentrantLock.make(),
       idleTimeToLive: 0,
     })
-    const state = yield* Effect.cached(
+    const { get: state } = yield* scopedInitializer(
       Effect.gen(function* () {
         const dir = path.join(Global.Path.data, "storage")
         const marker = path.join(dir, "migration")

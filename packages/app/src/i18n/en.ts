@@ -629,6 +629,10 @@ export const dict = {
   "app.server.unreachable": "Could not reach {{server}}",
   "app.server.retrying": "Retrying automatically...",
   "app.server.otherServers": "Other servers",
+  "app.server.protocolUnavailable": "Could not verify the OpenCode API on {{server}}",
+  "app.server.protocolHelp":
+    "The server can answer health checks even when its application API fails. Check the address and credentials, and make sure any proxy forwards the API routes.",
+  "app.server.retryConnection": "Retry connection",
 
   "dialog.server.title": "Servers",
   "dialog.server.description": "Switch which OpenCode server this app connects to.",

@@ -3,8 +3,9 @@ import type { Event } from "@opencode-ai/sdk/v2/client"
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { createGlobalEmitter } from "@solid-primitives/event-bus"
 import { makeEventListener } from "@solid-primitives/event-listener"
-import { type Accessor, batch, createMemo, createSignal, onCleanup, onMount } from "solid-js"
-import { createApiForServer, createSdkForServer, type ServerApi } from "@/utils/server"
+import { type Accessor, batch, createEffect, createMemo, onCleanup, onMount } from "solid-js"
+import { createStore } from "solid-js/store"
+import { authTokenFromCredentials, createApiForServer, createSdkForServer, type ServerApi } from "@/utils/server"
 import { useLanguage } from "./language"
 import { usePlatform } from "./platform"
 import { ServerConnection, useServer } from "./server"
@@ -182,6 +183,8 @@ type ServerSDKBase = {
   protocol: Promise<ServerProtocol>
   getProtocol: () => Promise<ServerProtocol>
   protocolKind: Accessor<ServerProtocol | undefined>
+  protocolUnavailable: Accessor<boolean>
+  retryProtocol: () => Promise<ServerProtocol>
   url: string
   client: ReturnType<typeof createSdkForServer>
   api: CompatibleApi
@@ -198,11 +201,26 @@ type ServerSDKBase = {
 }
 
 function createServerSdkContextBase(
-  server: ServerConnection.Any,
+  connection: Accessor<ServerConnection.Any>,
   scope: ServerScope,
   platformFetch: typeof globalThis.fetch | undefined,
 ): ServerSDKBase {
   const abort = new AbortController()
+  const server = connection()
+  const transport = (fetch: typeof globalThis.fetch) =>
+    Object.assign(
+      (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const http = connection().http
+        if (http.password)
+          request.headers.set(
+            "Authorization",
+            `Basic ${authTokenFromCredentials({ username: http.username, password: http.password })}`,
+          )
+        return fetch(request)
+      },
+      { preconnect: fetch.preconnect },
+    )
 
   const eventFetch = (() => {
     if (!platformFetch || !server) return
@@ -215,16 +233,19 @@ function createServerSdkContextBase(
     }
   })()
 
-  const eventApi = createApiForServer({ server: server.http, fetch: eventFetch })
+  const apiFetch = transport(platformFetch ?? globalThis.fetch)
+  const streamFetch = transport(eventFetch ?? globalThis.fetch)
+  const endpoint = { url: server.http.url }
+  const eventApi = createApiForServer({ server: endpoint, fetch: streamFetch })
   const eventSdk = createSdkForServer({
     signal: abort.signal,
-    fetch: eventFetch,
-    server: server.http,
+    fetch: streamFetch,
+    server: endpoint,
   })
   const emitter = createGlobalEmitter<{
     [key: string]: ServerEvent
   }>()
-  const [protocolKind, setProtocolKind] = createSignal<ServerProtocol>()
+  const [protocol, setProtocol] = createStore<{ kind?: ServerProtocol; unavailable: boolean }>({ unavailable: false })
 
   type Queued = QueuedServerEvent
   const FLUSH_FRAME_MS = 16
@@ -239,7 +260,8 @@ function createServerSdkContextBase(
   let queueHasV2 = false
   let queuedAt: number | undefined
   let stopMetrics: VoidFunction | undefined
-  const protocolState = createServerProtocol(server.http, platformFetch ?? globalThis.fetch, {
+  const protocolState = createServerProtocol(() => connection().http, platformFetch ?? globalThis.fetch, {
+    onUnavailable: (value) => setProtocol("unavailable", value),
     onChange(protocol, previous) {
       stopMetrics?.()
       stopMetrics =
@@ -252,7 +274,7 @@ function createServerSdkContextBase(
               }
             })
           : undefined
-      setProtocolKind(protocol)
+      setProtocol("kind", protocol)
       if (previous && previous !== protocol)
         emitter.emit("global", {
           id: "server-protocol-changed",
@@ -302,7 +324,17 @@ function createServerSdkContextBase(
   }
 
   let streamErrorLogged = false
-  const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+  const wait = (ms: number, signal?: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      if (signal?.aborted) return resolve()
+      const done = () => {
+        clearTimeout(timeout)
+        signal?.removeEventListener("abort", done)
+        resolve()
+      }
+      const timeout = setTimeout(done, ms)
+      signal?.addEventListener("abort", done, { once: true })
+    })
   let attempt: AbortController | undefined
   let run: Promise<void> | undefined
   let started = false
@@ -315,29 +347,39 @@ function createServerSdkContextBase(
     const previous = run
     const current = (async () => {
       if (previous) await previous
+      let v1RetryDelay = 3_000
       // oxlint-disable-next-line no-unmodified-loop-condition -- `started` is set to false by stop() which also aborts; both flags are checked to allow graceful exit
       while (!abort.signal.aborted && started && generation === active) {
-        attempt = new AbortController()
-        const onAbort = () => {
-          attempt?.abort()
-        }
+        const controller = new AbortController()
+        const signal = controller.signal
+        attempt = controller
+        const onAbort = () => controller.abort()
         abort.signal.addEventListener("abort", onAbort)
         let kind: ServerProtocol | undefined
+        let reconnectDelay = RECONNECT_DELAY_MS
         try {
           kind = await protocolState.get()
+          if (signal.aborted || generation !== active) return
           const events =
             kind === "v1"
               ? (
                   await eventSdk.global.event({
-                    signal: attempt.signal,
+                    signal,
+                    // Revalidate the API between retries rather than letting the SDK retry forever.
+                    sseMaxRetryAttempts: 1,
                     onSseError: (error) => {
-                      if (metrics.enabled && !isStreamClosed(error, attempt?.signal)) metrics.add("events.failures")
+                      if (isStreamClosed(error, signal)) return
+                      metrics.add("events.failures")
+                      reconnectDelay = v1RetryDelay
+                      v1RetryDelay = Math.min(30_000, v1RetryDelay * 2)
                     },
                   })
                 ).stream
-              : eventApi.event.subscribe({ signal: attempt.signal })
+              : eventApi.event.subscribe({ signal })
           let yielded = Date.now()
           for await (const event of events) {
+            if (signal.aborted || generation !== active) break
+            v1RetryDelay = 3_000
             streamErrorLogged = false
             const legacy = "payload" in event
             if (kind === "v1" && legacy && metrics.enabled) countReceivedEvent(event.payload.type)
@@ -358,7 +400,7 @@ function createServerSdkContextBase(
             await wait(0)
           }
         } catch (error) {
-          const closed = isStreamClosed(error, attempt?.signal)
+          const closed = isStreamClosed(error, signal)
           if (kind === "v1" && !closed) metrics.add("events.failures")
           if (!closed && !streamErrorLogged) {
             streamErrorLogged = true
@@ -370,12 +412,11 @@ function createServerSdkContextBase(
           }
         } finally {
           abort.signal.removeEventListener("abort", onAbort)
-          attempt = undefined
         }
 
-        if (abort.signal.aborted || !started || generation !== active) return
-        await wait(RECONNECT_DELAY_MS)
-        if (abort.signal.aborted || !started || generation !== active) return
+        if (signal.aborted || !started || generation !== active) return
+        await wait(reconnectDelay, signal)
+        if (signal.aborted || !started || generation !== active) return
         if (kind === "v1") metrics.add("events.reconnects")
         await protocolState.refresh().catch((error) => {
           if (!abort.signal.aborted) throw error
@@ -384,6 +425,7 @@ function createServerSdkContextBase(
     })().finally(() => {
       if (run !== current) return
       run = undefined
+      attempt = undefined
       flush()
     })
     run = current
@@ -395,6 +437,18 @@ function createServerSdkContextBase(
     generation++
     attempt?.abort()
   }
+
+  let credentials = `${server.http.url}\0${server.http.username ?? ""}\0${server.http.password ?? ""}`
+  createEffect(() => {
+    const http = connection().http
+    const next = `${http.url}\0${http.username ?? ""}\0${http.password ?? ""}`
+    if (credentials === next) return
+    credentials = next
+    const restart = started
+    if (restart) stop()
+    void protocolState.invalidate().catch(() => {})
+    if (restart) void start()
+  })
 
   onMount(() => {
     makeEventListener(window, "pagehide", stop)
@@ -410,15 +464,15 @@ function createServerSdkContextBase(
   })
 
   const sdk = createSdkForServer({
-    server: server.http,
-    fetch: platformFetch,
+    server: endpoint,
+    fetch: apiFetch,
     throwOnError: true,
   })
-  const currentApi: ServerApi = createApiForServer({ server: server.http, fetch: platformFetch })
+  const currentApi: ServerApi = createApiForServer({ server: endpoint, fetch: apiFetch })
   const legacy = (directory?: string) =>
     createSdkForServer({
-      server: server.http,
-      fetch: platformFetch,
+      server: endpoint,
+      fetch: apiFetch,
       throwOnError: true,
       directory,
     })
@@ -427,13 +481,17 @@ function createServerSdkContextBase(
     createCompatibleApi({ protocol: protocolState.get, current: currentApi, legacy, directory })
 
   return {
-    server,
+    get server() {
+      return connection()
+    },
     scope,
     get protocol() {
       return protocolState.get()
     },
     getProtocol: protocolState.get,
-    protocolKind,
+    protocolKind: () => protocol.kind,
+    protocolUnavailable: () => protocol.unavailable,
+    retryProtocol: protocolState.retry,
     url: server.http.url,
     client: sdk,
     api,
@@ -446,8 +504,8 @@ function createServerSdkContextBase(
     },
     createClient(opts: Omit<Parameters<typeof createSdkForServer>[0], "server" | "fetch">) {
       return createSdkForServer({
-        server: server.http,
-        fetch: platformFetch,
+        server: endpoint,
+        fetch: apiFetch,
         ...opts,
       })
     },
@@ -459,11 +517,11 @@ export type ServerSDK = ServerSDKBase & {
 }
 
 export function createServerSdkContext(
-  server: ServerConnection.Any,
+  server: ServerConnection.Any | Accessor<ServerConnection.Any>,
   scope: ServerScope,
   platformFetch = usePlatform().fetch,
 ): ServerSDK {
-  const sdk = createServerSdkContextBase(server, scope, platformFetch)
+  const sdk = createServerSdkContextBase(typeof server === "function" ? server : () => server, scope, platformFetch)
   return Object.assign(sdk, {
     ensureDirSdkContext: createRefCountMap((dir) => createDirSdkContext(dir, sdk)),
   })

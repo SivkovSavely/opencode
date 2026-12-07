@@ -143,13 +143,13 @@ export function createProjectAppearance(remote: {
 export function createServerProjectAppearance(sdk: ServerSDK, fetch: typeof globalThis.fetch) {
   const abort = new AbortController()
   const decode = Schema.decodeUnknownSync(ProjectAppearance.Snapshot)
-  const server = sdk.server.http
   const url = `${sdk.url.replace(/\/+$/, "")}${ProjectAppearance.path}`
-  const authorization = server.password
-    ? `Basic ${authTokenFromCredentials({ username: server.username, password: server.password })}`
-    : undefined
 
   async function request(patch?: ProjectAppearance.Patch) {
+    const server = sdk.server.http
+    const authorization = server.password
+      ? `Basic ${authTokenFromCredentials({ username: server.username, password: server.password })}`
+      : undefined
     const headers = new Headers()
     if (authorization) headers.set("Authorization", authorization)
     if (patch) headers.set("Content-Type", "application/json")

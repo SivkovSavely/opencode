@@ -66,6 +66,9 @@ const appLocales = [
 ] as const
 const desktopLocales = appLocales
 const appFallbackKeys = new Set([
+  "app.server.protocolUnavailable",
+  "app.server.protocolHelp",
+  "app.server.retryConnection",
   "dialog.model.favorites",
   "dialog.model.group.collapse",
   "dialog.model.group.expand",

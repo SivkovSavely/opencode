@@ -2,12 +2,10 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import path from "path"
-import { pathToFileURL } from "url"
 import os from "os"
 import { isDeepStrictEqual } from "node:util"
 import { isPlainObject, mergeDeep } from "remeda"
 import { Global } from "@opencode-ai/core/global"
-import fsNode from "fs/promises"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Auth } from "../auth"
 import { Env } from "../env"
@@ -19,7 +17,8 @@ import { isRecord } from "@/util/record"
 import type { ConsoleState } from "@opencode-ai/core/v1/config/console-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { InstanceState } from "@/effect/instance-state"
-import { Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
+import { scopedInitializer } from "@/effect/scoped-initializer"
+import { Context, Effect, Exit, Fiber, Layer, Option, References, Schema, Semaphore } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { containsPath, type InstanceContext } from "../project/instance-context"
@@ -259,6 +258,20 @@ const layer = Layer.effect(
     const env = yield* Env.Service
     const npmSvc = yield* Npm.Service
     const http = yield* HttpClient.HttpClient
+    const globalWrites = yield* Semaphore.make(1)
+    let globalRevision = 0
+    let activeReloads = 0
+    const withGlobalWrite = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.flatMap(Effect.service(References.PreventSchedulerYield), (prevent) =>
+        globalWrites
+          .withPermit(effect.pipe(Effect.provideService(References.PreventSchedulerYield, prevent)))
+          // beta.83 can yield after taking a permit but before registering its release.
+          .pipe(Effect.provideService(References.PreventSchedulerYield, true)),
+      )
+
+    // Implicit maintenance must not change the files of a staged reload.
+    const maintainGlobal = (revision: number, write: Effect.Effect<void>) =>
+      withGlobalWrite(Effect.suspend(() => (!activeReloads && revision === globalRevision ? write : Effect.void)))
 
     const readConfigFile = Effect.fnUntraced(function* (filepath: string) {
       if (!(yield* InstanceState.reloading)) return yield* fs.readFileStringSafe(filepath).pipe(Effect.orDie)
@@ -320,6 +333,7 @@ const layer = Layer.effect(
       text: string,
       options: { path: string } | { dir: string; source: string },
       env?: Record<string, string>,
+      revision?: number,
     ) {
       const strict = yield* InstanceState.reloading
       const source = "path" in options ? options.path : options.source
@@ -334,40 +348,57 @@ const layer = Layer.effect(
       const data = yield* decodeConfig(parsed, source)
       if (!("path" in options)) return data
 
-      yield* Effect.promise(() => resolveLoadedPlugins(data, options.path))
+      const file = options.path
+      yield* Effect.promise(() => resolveLoadedPlugins(data, file))
       if (!data.$schema) {
         data.$schema = "https://opencode.ai/config.json"
         if (!strict) {
           const updated = text.replace(/^\s*\{/, '{\n  "$schema": "https://opencode.ai/config.json",')
-          yield* fs.writeFileString(options.path, updated).pipe(Effect.catch(() => Effect.void))
+          const write = fs.writeFileString(file, updated).pipe(Effect.catch(() => Effect.void))
+          yield* revision === undefined
+            ? write
+            : maintainGlobal(
+                revision,
+                fs.readFileStringSafe(file).pipe(
+                  Effect.flatMap((current) => (current === text ? Effect.uninterruptible(write) : Effect.void)),
+                  Effect.catch(() => Effect.void),
+                ),
+              )
         }
       }
       return data
     })
 
-    const loadFile = Effect.fnUntraced(function* (filepath: string, env?: Record<string, string>) {
+    const loadFile = Effect.fnUntraced(function* (filepath: string, env?: Record<string, string>, revision?: number) {
       yield* Effect.logInfo("loading", { path: filepath })
       const text = yield* readConfigFile(filepath)
       if (text === undefined || (!text && !(yield* InstanceState.reloading))) return {} as Info
-      return yield* loadConfig(text, { path: filepath }, env)
+      return yield* loadConfig(text, { path: filepath }, env, revision)
     })
 
     const loadGlobal = Effect.fnUntraced(function* (env?: Record<string, string>) {
       const strict = yield* InstanceState.reloading
+      const revision = globalRevision
       let result: Info = {}
       // Seed the default global config with the schema for editor completion, but avoid writing when the user
       // explicitly routes config through env-provided paths or content.
       if (!strict && !Flag.OPENCODE_CONFIG && !Flag.OPENCODE_CONFIG_DIR && !Flag.OPENCODE_CONFIG_CONTENT) {
         const file = globalConfigFile()
-        if (!existsSync(file)) {
-          yield* fs
-            .writeWithDirs(file, JSON.stringify({ $schema: "https://opencode.ai/config.json" }, null, 2))
-            .pipe(Effect.catch(() => Effect.void))
-        }
+        if (!existsSync(file))
+          yield* maintainGlobal(
+            revision,
+            Effect.suspend(() =>
+              existsSync(file)
+                ? Effect.void
+                : fs.writeWithDirs(file, JSON.stringify({ $schema: "https://opencode.ai/config.json" }, null, 2)).pipe(
+                    Effect.uninterruptible,
+                    Effect.catch(() => Effect.void),
+                  ),
+            ),
+          )
       }
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "config.json"), env))
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "opencode.json"), env))
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "opencode.jsonc"), env))
+      for (const name of ["config.json", "opencode.json", "opencode.jsonc"])
+        result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, name), env, revision))
 
       const legacy = path.join(Global.Path.config, "config")
       if (strict) {
@@ -389,47 +420,71 @@ const layer = Layer.effect(
           result.$schema = "https://opencode.ai/config.json"
         }
       }
-      if (!strict && existsSync(legacy)) {
-        yield* Effect.promise(() =>
-          import(pathToFileURL(legacy).href, { with: { type: "toml" } })
-            .then(async (mod) => {
-              const { provider, model, ...rest } = mod.default
-              if (provider && model) result.model = `${provider}/${model}`
-              result["$schema"] = "https://opencode.ai/config.json"
-              result = mergeConfig(result, rest)
-              await fsNode.writeFile(path.join(Global.Path.config, "config.json"), JSON.stringify(result, null, 2))
-              await fsNode.unlink(legacy)
-            })
-            .catch(() => {}),
-        )
+      if (!strict) {
+        yield* Effect.gen(function* () {
+          const text = yield* fs.readFileStringSafe(legacy)
+          if (text === undefined) return
+          const parsed = yield* Effect.try({ try: () => Bun.TOML.parse(text), catch: (error) => error })
+          if (!isRecord(parsed)) return
+          const { provider, model, ...rest } = parsed
+          if (provider && model) result.model = `${provider}/${model}`
+          result.$schema = "https://opencode.ai/config.json"
+          result = mergeConfig(result, rest)
+          yield* maintainGlobal(
+            revision,
+            fs.writeFileString(path.join(Global.Path.config, "config.json"), JSON.stringify(result, null, 2)).pipe(
+              Effect.uninterruptible,
+              Effect.andThen(fs.remove(legacy).pipe(Effect.uninterruptible)),
+              Effect.catch(() => Effect.void),
+            ),
+          )
+        }).pipe(Effect.catch(() => Effect.void))
       }
 
       return strict ? ConfigParse.schema(ConfigV1.Info, result, Global.Path.config) : result
     })
 
-    const [initialGlobal, invalidateGlobal] = yield* Effect.cachedInvalidateWithTTL(
+    const globalConfig = yield* scopedInitializer(
       loadGlobal().pipe(
         Effect.tapError((error) =>
           Effect.logError("failed to load global config, using defaults", { error: String(error) }),
         ),
         Effect.orElseSucceed((): Info => ({})),
+        Effect.onExit((exit) => {
+          if (Exit.hasInterrupts(exit)) return Effect.logWarning("shared global configuration load interrupted")
+          if (Exit.isSuccess(exit)) return Effect.logDebug("shared global configuration initialized")
+          return Effect.void
+        }),
       ),
-      Duration.infinity,
     )
-    let cachedGlobal = initialGlobal
 
     const getGlobal = Effect.fn("Config.getGlobal")(function* () {
-      return (yield* stagedGlobal) ?? (yield* cachedGlobal)
+      return (yield* stagedGlobal) ?? (yield* globalConfig.get)
     })
 
     const reload: Interface["reload"] = Effect.fn("Config.reload")(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
       return yield* Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          const global = yield* restore(loadGlobal())
-          const result = yield* restore(effect.pipe(Effect.provideService(stagedGlobal, global)))
-          cachedGlobal = Effect.succeed(global)
-          return result
-        }).pipe(Effect.provideService(InstanceState.reloading, true)),
+        Effect.sync(() => {
+          globalRevision++
+          activeReloads++
+        }).pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              const global = yield* restore(withGlobalWrite(loadGlobal()))
+              const result = yield* restore(effect.pipe(Effect.provideService(stagedGlobal, global)))
+              yield* withGlobalWrite(Effect.sync(() => globalConfig.set(global)))
+              return result
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  globalRevision++
+                  activeReloads--
+                }),
+              ),
+              Effect.provideService(InstanceState.reloading, true),
+            ),
+          ),
+        ),
       )
     })
 
@@ -831,10 +886,9 @@ const layer = Layer.effect(
         .pipe(Effect.orDie)
     })
 
-    const invalidate = Effect.fn("Config.invalidate")(function* () {
-      yield* invalidateGlobal
-      cachedGlobal = initialGlobal
-    })
+    const invalidate = Effect.fn("Config.invalidate")(() =>
+      withGlobalWrite(Effect.sync(() => globalRevision++).pipe(Effect.andThen(globalConfig.invalidate))),
+    )
 
     const updateGlobal = Effect.fn("Config.updateGlobal")(function* (
       config: Info,
@@ -845,25 +899,26 @@ const layer = Layer.effect(
       const patch = writableGlobal(config)
 
       let next: Info
-      let changed: boolean
+      let serialized: string
       if (!file.endsWith(".jsonc")) {
         const existing = ConfigParse.jsonc(before, file)
         ConfigParse.schema(ConfigV1.Info, ConfigV2Compat.lower(normalizeLoadedConfig(existing), file).value, file)
         const merged = mergeDeep(isRecord(existing) ? existing : {}, patch)
-        const serialized = JSON.stringify(merged, null, 2)
+        serialized = JSON.stringify(merged, null, 2)
         next = yield* decodeConfig(merged, file)
-        changed = serialized !== before
-        if (changed) yield* fs.writeFileString(file, serialized).pipe(Effect.orDie)
       } else {
-        const updated = patchJsonc(before, patch)
-        next = yield* decodeConfig(ConfigParse.jsonc(updated, file), file)
-        changed = updated !== before
-        if (changed) yield* fs.writeFileString(file, updated).pipe(Effect.orDie)
+        serialized = patchJsonc(before, patch)
+        next = yield* decodeConfig(ConfigParse.jsonc(serialized, file), file)
       }
 
-      if (changed && !options?.deferInvalidate) yield* invalidate()
-      return { info: next, changed }
-    })
+      if (serialized === before) return { info: next, changed: false }
+      yield* Effect.gen(function* () {
+        yield* fs.writeFileString(file, serialized).pipe(Effect.orDie)
+        globalRevision++
+        if (!options?.deferInvalidate) yield* globalConfig.invalidate
+      }).pipe(Effect.uninterruptible)
+      return { info: next, changed: true }
+    }, withGlobalWrite)
 
     return Service.of({
       get,

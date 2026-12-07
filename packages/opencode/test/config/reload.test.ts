@@ -7,7 +7,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Npm } from "@opencode-ai/core/npm"
-import { Cause, Context, Effect, Exit, Layer, Logger, Option } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Option, References, Scope } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { Account } from "../../src/account/account"
 import { Auth } from "../../src/auth"
@@ -17,16 +17,18 @@ import { InstanceState } from "../../src/effect/instance-state"
 import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
 import { provideInstanceEffect, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 
 const configLayer = (
   options: {
     account?: Layer.Layer<Account.Service>
     auth?: Layer.Layer<Auth.Service>
     client?: HttpClient.HttpClient
+    fs?: Layer.Layer<FSUtil.Service>
   } = {},
 ) =>
   LayerNode.compile(LayerNode.group([Config.node, FSUtil.node, CrossSpawnSpawner.node]), [
+    [FSUtil.node, options.fs ?? LayerNode.compile(FSUtil.node)],
     [Auth.node, options.auth ?? AuthTest.empty],
     [Account.node, options.account ?? AccountTest.empty],
     [
@@ -91,6 +93,240 @@ const setEnv = (entries: Record<string, string | undefined>) =>
   )
 
 class ReloadValue extends Context.Service<ReloadValue, string>()("@test/ConfigReloadValue") {}
+
+const withColdGlobalRead = <E>(
+  run: (
+    config: Config.Interface,
+    gate: {
+      file: string
+      started: Effect.Effect<void, Error>
+      release: Effect.Effect<void>
+      stopped: Effect.Effect<void, Error>
+      reads: () => number
+      close: Effect.Effect<void>
+    },
+  ) => Effect.Effect<void, E>,
+  schema = true,
+) =>
+  Effect.gen(function* () {
+    const file = yield* globalFile
+    const fs = yield* FSUtil.Service
+    yield* fs.writeJson(file, { $schema: schema ? "https://opencode.ai/config.json" : undefined, model: "global/old" })
+    const started = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const stopped = yield* Deferred.make<void>()
+    let reads = 0
+    const layer = configLayer({
+      fs: Layer.succeed(FSUtil.Service, {
+        ...fs,
+        readFileStringSafe: (target) =>
+          Effect.gen(function* () {
+            const text = yield* fs.readFileStringSafe(target)
+            if (target === file && ++reads === 1) {
+              yield* Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.ensuring(Deferred.succeed(stopped, undefined)),
+              )
+            }
+            return text
+          }),
+      }),
+    })
+    const scope = yield* Scope.make()
+    const close = Scope.close(scope, Exit.void)
+    const open = Deferred.succeed(release, undefined).pipe(Effect.asVoid)
+    yield* Effect.gen(function* () {
+      const context = yield* Layer.buildWithScope(Layer.fresh(layer), scope)
+      const config = Context.get(context, Config.Service)
+      yield* run(config, {
+        file,
+        started: awaitWithTimeout(Deferred.await(started), "initial config read did not reach the gate"),
+        release: open,
+        stopped: awaitWithTimeout(Deferred.await(stopped), "owned config read did not stop"),
+        reads: () => reads,
+        close,
+      })
+    }).pipe(Effect.ensuring(open), Effect.ensuring(close))
+  })
+
+it.live("cancelling concurrent global config readers does not cancel their shared initialization", () =>
+  withColdGlobalRead((config, gate) =>
+    Effect.gen(function* () {
+      const first = yield* Effect.forkChild(config.getGlobal(), { startImmediately: true })
+      yield* gate.started
+      const cancelled = yield* Effect.forkChild(config.getGlobal(), { startImmediately: true })
+      const waiting = yield* Effect.forkChild(config.getGlobal(), { startImmediately: true })
+      yield* Fiber.interrupt(first)
+      yield* Fiber.interrupt(cancelled)
+      yield* gate.release
+      expect((yield* awaitWithTimeout(Fiber.join(waiting), "shared config read did not finish")).model).toBe(
+        "global/old",
+      )
+      expect((yield* config.getGlobal()).model).toBe("global/old")
+      expect(gate.reads()).toBe(1)
+    }),
+  ),
+)
+
+it.live("a pending global read cannot overwrite a successful reload", () =>
+  withColdGlobalRead(
+    (config, gate) =>
+      Effect.gen(function* () {
+        const old = yield* Effect.forkChild(config.getGlobal())
+        yield* gate.started
+        yield* Effect.promise(() => Bun.write(gate.file, JSON.stringify({ model: "global/new" })))
+        yield* config.reload(
+          Effect.gen(function* () {
+            expect((yield* config.getGlobal()).model).toBe("global/new")
+          }),
+        )
+        expect((yield* config.getGlobal()).model).toBe("global/new")
+        yield* gate.release
+        expect((yield* Fiber.join(old)).model).toBe("global/old")
+        expect((yield* config.getGlobal()).model).toBe("global/new")
+        yield* config.invalidate()
+        expect((yield* config.getGlobal()).model).toBe("global/new")
+      }),
+    false,
+  ),
+)
+
+it.live("a cold legacy migration cannot change the files of an in-progress reload", () =>
+  Effect.gen(function* () {
+    yield* globalFile
+    const fs = yield* FSUtil.Service
+    const target = path.join(Global.Path.config, "config.json")
+    const legacy = path.join(Global.Path.config, "config")
+    const old = { $schema: "https://opencode.ai/config.json", model: "global/old" }
+    const next = { ...old, model: "global/new" }
+    yield* fs.writeJson(target, old)
+    yield* fs.writeFileString(legacy, 'username = "legacy"')
+    const reading = yield* Deferred.make<void>()
+    const resumeRead = yield* Deferred.make<void>()
+    const readOld = yield* Deferred.make<void>()
+    const staged = yield* Deferred.make<void>()
+    const publish = yield* Deferred.make<void>()
+    const layer = configLayer({
+      fs: Layer.succeed(FSUtil.Service, {
+        ...fs,
+        readFileString: (file) =>
+          file === target
+            ? Deferred.succeed(reading, undefined).pipe(
+                Effect.andThen(Deferred.await(resumeRead)),
+                Effect.andThen(fs.readFileString(file)),
+              )
+            : fs.readFileString(file),
+        readFileStringSafe: (file) =>
+          fs
+            .readFileStringSafe(file)
+            .pipe(Effect.tap(() => (file === target ? Deferred.succeed(readOld, undefined) : Effect.void))),
+      }),
+    })
+    const context = yield* Layer.build(Layer.fresh(layer))
+    const config = Context.get(context, Config.Service)
+    const reload = yield* Effect.forkChild(
+      config.reload(Deferred.succeed(staged, undefined).pipe(Effect.andThen(Deferred.await(publish)))),
+    )
+    yield* awaitWithTimeout(Deferred.await(reading), "reload did not start reading")
+    const cold = yield* Effect.forkChild(config.getGlobal())
+    yield* awaitWithTimeout(Deferred.await(readOld), "cold load did not read the old file")
+    yield* fs.writeJson(target, next)
+    yield* Deferred.succeed(resumeRead, undefined)
+    yield* awaitWithTimeout(Deferred.await(staged), "reload did not reach staging")
+    expect((yield* awaitWithTimeout(Fiber.join(cold), "cold load did not finish")).model).toBe("global/old")
+    yield* Deferred.succeed(publish, undefined)
+    yield* awaitWithTimeout(Fiber.join(reload), "reload did not publish")
+    expect((yield* config.getGlobal()).model).toBe("global/new")
+    expect(yield* fs.readJson(target)).toEqual(next)
+    expect(yield* fs.readFileString(legacy)).toBe('username = "legacy"')
+  }),
+)
+
+it.live("interruption at automatic yield boundaries cannot strand the global write permit", () =>
+  Effect.gen(function* () {
+    yield* globalFile
+    const config = yield* Config.Service
+    for (let padding = 0; padding < 48; padding++) {
+      const invalidate = yield* Effect.gen(function* () {
+        for (let i = 0; i < padding; i++) yield* Effect.sync(() => {})
+        yield* config.invalidate()
+      }).pipe(Effect.provideService(References.MaxOpsBeforeYield, 32), Effect.forkChild({ startImmediately: true }))
+      yield* Fiber.interrupt(invalidate)
+      yield* awaitWithTimeout(config.reload(Effect.void), `global write permit leaked at padding ${padding}`)
+    }
+  }),
+)
+
+it.live("closing Config interrupts its pending initializer and unblocks readers", () =>
+  withColdGlobalRead((config, gate) =>
+    Effect.gen(function* () {
+      const reader = yield* Effect.forkChild(config.getGlobal())
+      yield* gate.started
+      yield* awaitWithTimeout(gate.close, "closing Config did not finish")
+      yield* gate.stopped
+      expect(Exit.hasInterrupts(yield* awaitWithTimeout(Fiber.await(reader), "config reader did not finish"))).toBe(
+        true,
+      )
+    }),
+  ),
+)
+
+it.live("closing Config waits for a legacy migration write without starting the unlink", () =>
+  Effect.gen(function* () {
+    yield* globalFile
+    const fs = yield* FSUtil.Service
+    const legacy = path.join(Global.Path.config, "config")
+    const target = path.join(Global.Path.config, "config.json")
+    const toml = 'provider = "legacy"\nmodel = "shutdown"'
+    yield* fs.writeJson(target, { $schema: "https://opencode.ai/config.json" })
+    yield* fs.writeFileString(legacy, toml)
+
+    const started = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const open = Deferred.succeed(release, undefined)
+    const layer = configLayer({
+      fs: Layer.succeed(FSUtil.Service, {
+        ...fs,
+        writeFileString: (file, text) => {
+          const write = fs.writeFileString(file, text)
+          if (file !== target) return write
+          return Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(write),
+          )
+        },
+      }),
+    })
+    const scope = yield* Scope.make()
+    const close = Scope.close(scope, Exit.void)
+    yield* Effect.gen(function* () {
+      const context = yield* Layer.buildWithScope(Layer.fresh(layer), scope)
+      const reader = yield* Effect.forkChild(Context.get(context, Config.Service).getGlobal())
+      yield* awaitWithTimeout(Deferred.await(started), "legacy migration did not start writing")
+      const shutdown = yield* Effect.forkChild(close, { startImmediately: true })
+      yield* open
+      yield* awaitWithTimeout(Fiber.join(shutdown), "Config shutdown did not finish")
+      expect(Exit.hasInterrupts(yield* awaitWithTimeout(Fiber.await(reader), "config reader did not finish"))).toBe(
+        true,
+      )
+      expect(yield* fs.readJson(target)).toMatchObject({ model: "legacy/shutdown" })
+      expect(yield* fs.readFileString(legacy)).toBe(toml)
+    }).pipe(Effect.ensuring(open), Effect.ensuring(close))
+  }),
+)
+
+it.live("a malformed initial global config reports its error and the next read can load repaired config", () =>
+  Effect.gen(function* () {
+    const file = yield* globalFile
+    const fs = yield* FSUtil.Service
+    const config = yield* Config.Service
+    yield* fs.writeFileString(file, "{")
+    const exit = yield* Effect.exit(config.getGlobal())
+    expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true)
+    yield* fs.writeJson(file, { model: "global/repaired" })
+    expect((yield* config.getGlobal()).model).toBe("global/repaired")
+  }),
+)
 
 it.live("reload reads fresh global config without loaded directories and preserves the supplied effect result", () =>
   Effect.gen(function* () {

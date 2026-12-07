@@ -11,6 +11,38 @@ const mockFetch = (run: (input: string | URL | Request, init?: RequestInit) => P
   Object.assign(run, { preconnect: globalThis.fetch.preconnect })
 const pathOf = (input: string | URL | Request) => new URL(input instanceof Request ? input.url : input).pathname
 
+test("credential changes abort an outstanding probe and discard its result", async () => {
+  let password = "old"
+  const started = Promise.withResolvers<void>()
+  let aborted = false
+  const fetcher = mockFetch(async (input, init) => {
+    if (init?.headers && new Headers(init.headers).get("authorization") === `Basic ${btoa("opencode:old")}`) {
+      started.resolve()
+      return new Promise<Response>((resolve) => {
+        init.signal?.addEventListener(
+          "abort",
+          () => {
+            aborted = true
+            resolve(json({ healthy: true }))
+          },
+          { once: true },
+        )
+      })
+    }
+    return v2Response(pathOf(input))
+  })
+  const changes: string[] = []
+  const protocol = createServerProtocol(() => ({ ...server, password }), fetcher, {
+    onChange: (kind) => changes.push(kind),
+  })
+  await started.promise
+  password = "new"
+  expect(await protocol.invalidate()).toBe("v2")
+  expect(aborted).toBe(true)
+  expect(changes).toEqual(["v2"])
+  protocol.dispose()
+})
+
 function v1Response(path: string) {
   if (path === "/global/health") return json({ healthy: true, version: "1.18.4" })
   if (path === "/api/health") return json({ healthy: true })
@@ -197,6 +229,7 @@ describe("detectServerProtocol", () => {
 
   test("retries after health probes time out and recovers without a page refresh", async () => {
     const calls = new Map<string, number>()
+    const availability: boolean[] = []
     const fetcher = mockFetch(async (input, init) => {
       const path = pathOf(input)
       const count = (calls.get(path) ?? 0) + 1
@@ -209,7 +242,11 @@ describe("detectServerProtocol", () => {
         )
       return v1Response(path)
     })
-    const state = createServerProtocol(server, fetcher, { timeoutMs: 5, retryDelayMs: () => 1 })
+    const state = createServerProtocol(server, fetcher, {
+      timeoutMs: 5,
+      retryDelayMs: () => 1,
+      onUnavailable: (value) => availability.push(value),
+    })
 
     expect(await state.protocol).toBe("v1")
     expect(calls.get("/global/health")).toBe(2)
@@ -218,7 +255,74 @@ describe("detectServerProtocol", () => {
     expect(calls.get("/api/project")).toBe(1)
     expect(calls.get("/api/model/default")).toBe(1)
     expect(calls.get("/project")).toBe(1)
+    expect(availability).toEqual([])
     state.dispose()
+  })
+
+  test("reports persistent failure and keeps the original detection pending for recovery", async () => {
+    const availability: boolean[] = []
+    const reported = Promise.withResolvers<void>()
+    let restored = false
+    const fetcher = mockFetch(async (input, init) => {
+      if (new Headers(init?.headers).get("authorization") !== "Basic b3BlbmNvZGU6dGVzdA==") return json({}, 401)
+      return restored ? v2Response(pathOf(input)) : json({}, 503)
+    })
+    const state = createServerProtocol({ ...server, password: "test" }, fetcher, {
+      retryDelayMs: (attempt) => (attempt === 0 ? 0 : 60_000),
+      onUnavailable: (value) => {
+        availability.push(value)
+        if (value) reported.resolve()
+      },
+    })
+
+    const timeout = setTimeout(() => reported.reject(new Error("Protocol failure was not reported")), 1_000)
+    try {
+      await reported.promise
+      expect(state.current()).toBeUndefined()
+      expect(availability).toEqual([true])
+      restored = true
+      expect(state.retry()).toBe(state.protocol)
+      expect(await state.protocol).toBe("v2")
+      expect(availability).toEqual([true, false])
+    } finally {
+      clearTimeout(timeout)
+      state.dispose()
+    }
+  })
+
+  test("clears a reconnect failure when the server recovers on the same protocol", async () => {
+    let remainingFailures = 0
+    const availability: boolean[] = []
+    const changes: string[] = []
+    const state = createServerProtocol(
+      server,
+      mockFetch(async (input) => {
+        const path = pathOf(input)
+        if (path === "/global/health" && remainingFailures > 0) return json({}, 503)
+        if (path === "/api/health" && remainingFailures > 0) {
+          remainingFailures--
+          return json({}, 503)
+        }
+        return v1Response(path)
+      }),
+      {
+        retryDelayMs: () => 0,
+        onChange: (protocol) => changes.push(protocol),
+        onUnavailable: (value) => availability.push(value),
+      },
+    )
+
+    try {
+      expect(await state.protocol).toBe("v1")
+      remainingFailures = 2
+      const reconnect = state.refresh()
+      expect(state.get()).toBe(reconnect)
+      expect(await reconnect).toBe("v1")
+      expect(availability).toEqual([true, false])
+      expect(changes).toEqual(["v1"])
+    } finally {
+      state.dispose()
+    }
   })
 
   test("leaves the protocol unknown while unavailable and cancels retry activity", async () => {
@@ -262,6 +366,7 @@ describe("detectServerProtocol", () => {
 
     expect(state.get()).toBe(pending)
     expect(state.refresh()).toBe(pending)
+    expect(state.retry()).toBe(pending)
     expect(calls.get("/api/location")).toBe(1)
     state.dispose()
     await expect(pending).rejects.toMatchObject({ name: "AbortError" })

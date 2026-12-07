@@ -52,7 +52,11 @@ export const { use: useGlobal, provider: GlobalProvider } = createSimpleContext(
       const existing = serverCtxs.get(key)
       if (existing) return existing.serverCtx
       const root = createRoot((dispose) => {
-        const serverCtx = createServerCtx(conn, server.scope(key), server.projects.forServer(key))
+        const serverCtx = createServerCtx(
+          () => server.list.find((item) => ServerConnection.key(item) === key) ?? conn,
+          server.scope(key),
+          server.projects.forServer(key),
+        )
         return { dispose, serverCtx }
       }, owner as any)
       serverCtxs.set(key, root)
@@ -99,7 +103,7 @@ export const { use: useGlobal, provider: GlobalProvider } = createSimpleContext(
 })
 
 function createServerCtx(
-  conn: ServerConnection.Any,
+  connection: () => ServerConnection.Any,
   scope: ServerScope,
   projects: ReturnType<typeof createServerProjects>,
 ) {
@@ -113,7 +117,7 @@ function createServerCtx(
     },
   })
   onCleanup(metrics.observeQueries(queryClient))
-  const sdk = createServerSdkContext(conn, scope)
+  const sdk = createServerSdkContext(connection, scope)
   const sync = createServerSyncContext(sdk)
   const projectSync = createServerProjectSync({ sdk, projects })
   const appearance = createServerProjectAppearance(sdk, usePlatform().fetch ?? globalThis.fetch)
@@ -167,6 +171,7 @@ function createServerCtx(
       .map((worktree) => enrich({ worktree, expanded: false }))
   })
 
+  const conn = connection()
   const isLocal =
     (conn?.type === "sidecar" && conn.variant === "base") || (conn?.type === "http" && isLocalHost(conn.http.url))
 

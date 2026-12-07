@@ -12,6 +12,7 @@ type DetectionOptions = {
 type ServerProtocolOptions = DetectionOptions & {
   retryDelayMs?: (attempt: number) => number
   onChange?: (protocol: ServerProtocol, previous?: ServerProtocol) => void
+  onUnavailable?: (unavailable: boolean) => void
 }
 
 function headers(server: ServerConnection.HttpBase) {
@@ -137,13 +138,17 @@ export function resolveServerProtocol(source?: ServerProtocolSource) {
 }
 
 export function createServerProtocol(
-  server: ServerConnection.HttpBase,
+  server: ServerConnection.HttpBase | (() => ServerConnection.HttpBase),
   fetch: typeof globalThis.fetch,
   options?: ServerProtocolOptions,
 ) {
   const controller = new AbortController()
   let current: ServerProtocol | undefined
   let pending: Promise<ServerProtocol> | undefined
+  let wake: (() => void) | undefined
+  let unavailable = false
+  let probeController: AbortController | undefined
+  let revision = 0
 
   const wait = (ms: number) =>
     new Promise<void>((resolve, reject) => {
@@ -151,30 +156,52 @@ export function createServerProtocol(
         reject(controller.signal.reason ?? new DOMException("Protocol detection stopped", "AbortError"))
         return
       }
-      const timer = setTimeout(() => {
-        controller.signal.removeEventListener("abort", abort)
-        resolve()
-      }, ms)
-      const abort = () => {
+      const cleanup = () => {
         clearTimeout(timer)
+        controller.signal.removeEventListener("abort", abort)
+        wake = undefined
+      }
+      const resume = () => {
+        cleanup()
+        resolve()
+      }
+      const abort = () => {
+        cleanup()
         reject(controller.signal.reason ?? new DOMException("Protocol detection stopped", "AbortError"))
       }
+      const timer = setTimeout(resume, ms)
+      wake = resume
       controller.signal.addEventListener("abort", abort, { once: true })
     })
 
   const detect = async () => {
     let attempt = 0
     while (!controller.signal.aborted) {
-      const protocol = await detectServerProtocol(server, fetch, {
-        signal: controller.signal,
+      const active = revision
+      probeController = new AbortController()
+      const abort = () => probeController?.abort()
+      controller.signal.addEventListener("abort", abort, { once: true })
+      const protocol = await detectServerProtocol(typeof server === "function" ? server() : server, fetch, {
+        signal: probeController.signal,
         timeoutMs: options?.timeoutMs,
       }).catch(() => undefined)
+      controller.signal.removeEventListener("abort", abort)
+      probeController = undefined
       if (controller.signal.aborted) break
+      if (revision !== active) continue
       if (protocol) {
         const previous = current
         current = protocol
         if (previous !== protocol) options?.onChange?.(protocol, previous)
+        if (unavailable) {
+          unavailable = false
+          options?.onUnavailable?.(false)
+        }
         return protocol
+      }
+      if (attempt > 0 && !unavailable) {
+        unavailable = true
+        options?.onUnavailable?.(true)
       }
       await wait(options?.retryDelayMs?.(attempt) ?? Math.min(10_000, 250 * 2 ** attempt))
       attempt++
@@ -198,6 +225,16 @@ export function createServerProtocol(
     current: () => current,
     get: () => pending ?? (current ? Promise.resolve(current) : protocol),
     refresh,
+    retry: () => {
+      wake?.()
+      return refresh()
+    },
+    invalidate: () => {
+      revision++
+      probeController?.abort()
+      wake?.()
+      return refresh()
+    },
     dispose: () => controller.abort(new DOMException("Protocol detection stopped", "AbortError")),
   }
 }

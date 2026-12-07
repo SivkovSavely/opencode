@@ -2,6 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Context, Effect, Layer, Option, Schema, SynchronizedRef } from "effect"
 import { directoryKey, ProjectAppearance } from "@opencode-ai/schema/project-appearance"
 import { GlobalBus } from "@/bus/global"
+import { scopedInitializer } from "@/effect/scoped-initializer"
 import { Storage } from "@/storage/storage"
 
 export * as GlobalProjectList from "./global-project-list"
@@ -72,7 +73,7 @@ const layer = Layer.effect(
     // Loaded once per process. SynchronizedRef serializes the effectful
     // read-modify-write so concurrent mutations from different clients cannot lose
     // each other's updates.
-    const state = yield* Effect.cached(
+    const { get: state } = yield* scopedInitializer(
       Effect.gen(function* () {
         const content = yield* storage.read<unknown>(KEY)
         return SynchronizedRef.makeUnsafe(
@@ -99,7 +100,7 @@ const layer = Layer.effect(
       )
     })
 
-    const appearanceState = yield* Effect.cached(
+    const { get: appearanceState } = yield* scopedInitializer(
       storage.read<unknown>(APPEARANCE_KEY).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(ProjectAppearance.Snapshot)),
         Effect.catchTag("NotFoundError", () => Effect.succeed({ revision: 0, entries: {} })),

@@ -1,13 +1,13 @@
 import { describe, expect } from "bun:test"
 import path from "path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Effect, Layer, Result } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer, Result } from "effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Global } from "@opencode-ai/core/global"
 import { GlobalProjectList } from "@/server/global-project-list"
 import { tmpdirScoped } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(LayerNode.group([FSUtil.node, CrossSpawnSpawner.node, GlobalProjectList.node])))
 const posix = process.platform === "win32" ? it.live.skip : it.live
@@ -18,7 +18,7 @@ function remap(root: string, file: string) {
   return file
 }
 
-function remappedFs(root: string) {
+function remappedFs(root: string, gate?: { file: string; wait: Effect.Effect<void> }) {
   return Layer.effect(
     FSUtil.Service,
     Effect.gen(function* () {
@@ -26,7 +26,11 @@ function remappedFs(root: string) {
       return FSUtil.Service.of({
         ...fs,
         isDir: (file) => fs.isDir(remap(root, file)),
-        readJson: (file) => fs.readJson(remap(root, file)),
+        readJson: (file) => {
+          const target = remap(root, file)
+          const read = fs.readJson(target)
+          return target === gate?.file ? gate.wait.pipe(Effect.andThen(read)) : read
+        },
         writeWithDirs: (file, content, mode) => fs.writeWithDirs(remap(root, file), content, mode),
         readFileString: (file) => fs.readFileString(remap(root, file)),
         remove: (file) => fs.remove(remap(root, file)),
@@ -39,15 +43,67 @@ function remappedFs(root: string) {
 
 // Layer.fresh forces a new GlobalProjectList (and Storage) so each build re-reads
 // the persisted file from `root` instead of reusing an in-memory copy.
-const service = (root: string) =>
-  Layer.fresh(LayerNode.compile(GlobalProjectList.node, [[FSUtil.node, remappedFs(root)]]))
+const service = (fs: Layer.Layer<FSUtil.Service>) =>
+  Layer.fresh(LayerNode.compile(GlobalProjectList.node, [[FSUtil.node, fs]]))
 
 const withService = <A, E>(root: string, run: (svc: GlobalProjectList.Interface) => Effect.Effect<A, E>) =>
   Effect.gen(function* () {
     return yield* run(yield* GlobalProjectList.Service)
-  }).pipe(Effect.provide(service(root)))
+  }).pipe(Effect.provide(service(remappedFs(root))))
+
+const readAfterCancellation = Effect.fnUntraced(function* <A, E>(
+  name: string,
+  contents: unknown,
+  read: (svc: GlobalProjectList.Interface) => Effect.Effect<A, E>,
+) {
+  const fs = yield* FSUtil.Service
+  const root = yield* tmpdirScoped()
+  const file = path.join(root, "storage", "global", name)
+  yield* fs.writeWithDirs(file, JSON.stringify(contents))
+  // Keep Storage's own lazy migration out of the gated project read.
+  yield* fs.writeWithDirs(path.join(root, "storage", "migration"), "2")
+
+  const started = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  const open = Deferred.succeed(release, undefined)
+  let reads = 0
+  const wait = Effect.sync(() => reads++).pipe(
+    Effect.andThen(Deferred.succeed(started, undefined)),
+    Effect.andThen(Deferred.await(release)),
+  )
+
+  return yield* Effect.gen(function* () {
+    const svc = yield* GlobalProjectList.Service
+    const first = yield* read(svc).pipe(Effect.forkScoped)
+    yield* awaitWithTimeout(Deferred.await(started), `first read of ${name} did not reach the gate`)
+    const waiting = yield* Effect.forkScoped(read(svc), { startImmediately: true })
+    yield* awaitWithTimeout(Fiber.interrupt(first), `first read of ${name} did not cancel`)
+    expect(Exit.hasInterrupts(yield* Fiber.await(first))).toBe(true)
+
+    yield* open
+    const exit = yield* awaitWithTimeout(Fiber.await(waiting), `waiting read of ${name} did not finish`)
+    expect(reads).toBe(1)
+    return exit
+  }).pipe(Effect.ensuring(open), Effect.provide(service(remappedFs(root, { file, wait }))))
+})
 
 describe("GlobalProjectList", () => {
+  it.live("lists saved projects after cancellation of the first read", () =>
+    Effect.gen(function* () {
+      const projects = ["/first", "/second"]
+      const exit = yield* readAfterCancellation("projects.json", { projects }, (svc) => svc.list())
+      expect(exit).toEqual(Exit.succeed(projects))
+    }),
+  )
+
+  it.live("loads saved appearance after cancellation of the first read", () =>
+    Effect.gen(function* () {
+      const snapshot = { revision: 3, entries: { "/first": { name: "First" } } }
+      const exit = yield* readAfterCancellation("project-appearance.json", snapshot, (svc) => svc.getAppearance())
+      expect(exit).toEqual(Exit.succeed(snapshot))
+    }),
+  )
+
   it.live("starts empty and persists an additive migration merge", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped()
