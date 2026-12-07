@@ -137,7 +137,13 @@ type Session = {
 }
 type Message = { id: string; session_id: string; data: string; time_created: number; position: number }
 type Part = { id: string; message_id: string; session_id: string; data: string; time_created: number }
-type Generation = { session_id: string; reservation: string; state: string; user_message_id: string | null }
+type Generation = {
+  session_id: string
+  reservation: string
+  state: string
+  user_message_id: string | null
+  queue_id?: string
+}
 type Lineage = {
   sessions: Pick<Session, "id" | "parent_id" | "metadata">[]
   runtimes: Pick<Runtime, "session_id" | "parent_session_id" | "parent_message_id">[]
@@ -574,7 +580,7 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
       Effect.gen(function* () {
         // Closing root input does not settle its Task dependencies or their pending delivery.
         const roots = yield* tx.all<Generation>(sql`
-       SELECT h.session_id, h.reservation, h.state, h.user_message_id FROM session_handoff_root h
+       SELECT h.session_id, h.reservation, h.state, h.user_message_id, h.queue_id FROM session_handoff_root h
        WHERE h.enrolled_request_id IS NOT NULL`)
         if (roots.length === 0) return []
         const data = yield* graph(
@@ -597,36 +603,175 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
         for (const root of roots) {
           const scoped = generation(data, root, roots)
           const ids = scoped.ids
-          if (
-            root.state !== "active" &&
-            !ids.some(
+          const parts = scoped.data.parts.filter((part) => ids.includes(part.session_id))
+          const interrupted = parts.filter((part) => {
+            const tool = object(json(part.data))
+            const state = object(tool.state)
+            const metadata = object(state.metadata)
+            return (
+              tool.type === "tool" &&
+              (state.status === "pending" ||
+                state.status === "running" ||
+                (metadata.interrupted === true && metadata.handoffRecovery !== true))
+            )
+          })
+          const noticedPartIDs = new Set<string>()
+          if (root.queue_id && root.user_message_id && interrupted.some((part) => {
+            const metadata = object(object(object(json(part.data)).state).metadata)
+            return typeof metadata.interruptionNoticeRequestID === "string"
+          })) {
+            const snapshot = yield* inspect(
+              { db: tx },
+              root.session_id,
+              liveness ?? ((sessionID) =>
+                Effect.succeed(
+                  data.runtimes.find((runtime) => runtime.session_id === sessionID)?.owner_instance === currentInstance
+                    ? ("live" as const)
+                    : ("unknown" as const),
+                )),
+              undefined,
+              { queueID: root.queue_id, userMessageID: root.user_message_id },
+            )
+            for (const child of snapshot.descendants) {
+              const noticeRequestID = parts
+                .filter((part) => part.session_id === child.childSessionID)
+                .map((part) => object(object(object(json(part.data)).state).metadata).interruptionNoticeRequestID)
+                .find((value): value is string => typeof value === "string")
+              const resourcesShareNotice = child.interruptedResources.every((resource) => {
+                const part = parts.find((item) => item.id === resource.partID)
+                return (
+                  part?.session_id === child.childSessionID &&
+                  object(object(object(json(part.data)).state).metadata).interruptionNoticeRequestID === noticeRequestID
+                )
+              })
+              const notified =
+                child.proof === "verified" &&
+                child.state === "terminal" &&
+                child.ownerLiveness === "dead" &&
+                child.link?.parentSessionID === root.session_id &&
+                !!noticeRequestID &&
+                resourcesShareNotice &&
+                (yield* hasAppliedHistoricalNotice(
+                  { db: tx },
+                  child.link,
+                  root.user_message_id,
+                  data.sessions.find((session) => session.id === root.session_id)?.directory ?? "",
+                  noticeRequestID,
+                  child.interruptedResources,
+                ))
+              if (
+                child.proof !== "verified" ||
+                child.state !== "terminal" ||
+                child.ownerLiveness !== "dead" ||
+                child.link?.parentSessionID !== root.session_id ||
+                !child.interruptedResources.length
+              )
+                continue
+              if (
+                !noticeRequestID ||
+                !notified
+              )
+                continue
+              for (const resource of child.interruptedResources) noticedPartIDs.add(resource.partID)
+            }
+            const directory = data.sessions.find((session) => session.id === root.session_id)?.directory ?? ""
+            for (const requestID of new Set(
+              interrupted
+                .filter((part) => part.session_id === root.session_id)
+                .map((part) => object(object(object(json(part.data)).state).metadata).interruptionNoticeRequestID)
+                .filter((value): value is string => typeof value === "string"),
+            )) {
+              const resourcesForNotice = snapshot.interruptedResources.filter((resource) => {
+                const part = parts.find((item) => item.id === resource.partID)
+                return (
+                  part?.session_id === root.session_id &&
+                  object(object(object(json(part.data)).state).metadata).interruptionNoticeRequestID === requestID
+                )
+              })
+              const notice = yield* appliedHistoricalNotice(
+                { db: tx },
+                root.session_id,
+                directory,
+                requestID,
+              )
+              if (
+                !notice ||
+                notice.identity.queueID !== root.queue_id ||
+                notice.identity.userMessageID !== root.user_message_id ||
+                notice.resources.filter((item) => item.sessionID === root.session_id).length !==
+                  resourcesForNotice.length ||
+                !resourcesForNotice.every(
+                  (resource) =>
+                    notice.resources.filter(
+                      (item) =>
+                        item.sessionID === root.session_id && sameHistoricalResource(item.resource, resource),
+                    ).length === 1 &&
+                    notice.history.assistants.some(
+                      (assistant) =>
+                        assistant.messageID === resource.assistantMessageID &&
+                        assistant.parentUserMessageID === root.user_message_id &&
+                        assistant.authorizationUserMessageID === root.user_message_id,
+                    ),
+                )
+              )
+                continue
+              for (const resource of resourcesForNotice) noticedPartIDs.add(resource.partID)
+            }
+          }
+          const needsHold =
+            root.state === "active" ||
+            ids.some(
               (id) =>
                 id !== root.session_id &&
                 !["completed", "cancelled"].includes(
                   data.runtimes.find((row) => row.session_id === id)?.state ?? "missing",
                 ),
-            ) &&
-            !data.runtimes.some(
+            ) ||
+            data.runtimes.some(
               (row) =>
                 ids.includes(row.session_id) &&
                 row.session_id !== root.session_id &&
                 row.parent_mode === "background" &&
                 row.parent_notification_state !== "delivered",
-            ) &&
-            !scoped.data.parts.some((part) => {
-              const tool = object(json(part.data))
-              const state = object(tool.state)
-              const metadata = object(state.metadata)
-              return (
-                ids.includes(part.session_id) &&
-                tool.type === "tool" &&
-                (state.status === "pending" ||
-                  state.status === "running" ||
-                  (metadata.interrupted === true && metadata.handoffRecovery !== true))
+            ) ||
+            interrupted.some((part) => !noticedPartIDs.has(part.id))
+          if (!needsHold) {
+            const scope = sql`(SELECT value FROM json_each(${JSON.stringify(ids)}))`
+            const stale = yield* tx.all<{ session_id: string }>(sql`SELECT session_id
+              FROM session_handoff_recovery_hold WHERE root_session_id=${root.session_id} AND reservation=${root.reservation}`)
+            if (stale.length && stale.every((item) => ids.includes(item.session_id))) {
+              const owners = yield* Effect.forEach(ids, (id) =>
+                liveness
+                  ? liveness(id)
+                  : Effect.succeed(
+                      data.runtimes.find((runtime) => runtime.session_id === id)?.owner_instance === currentInstance
+                        ? ("live" as const)
+                        : ("unknown" as const),
+                    ),
               )
-            })
-          )
+              const barriers = yield* tx.get(sql`SELECT 1 FROM session_cooperative_pause
+                WHERE session_id IN ${scope} AND state!='terminal'
+                UNION ALL SELECT 1 FROM session_handoff_control
+                WHERE session_id IN ${scope} AND pending_request_id IS NOT NULL
+                UNION ALL SELECT 1 FROM session_handoff_recovery_queue_block
+                WHERE session_id IN ${scope} AND state NOT IN ('restored','released')
+                UNION ALL SELECT 1 FROM session_handoff_recovery_child
+                WHERE session_id IN ${scope} LIMIT 1`)
+              if (diagnostics)
+                yield* Effect.logInfo("recovery startup resolved hold cleanup", {
+                  sessionID: root.session_id,
+                  reservation: root.reservation,
+                  holdCount: stale.length,
+                  inScope: stale.every((item) => ids.includes(item.session_id)),
+                  owners,
+                  blockedByBarrier: !!barriers,
+                })
+              if (owners.every((owner) => owner === "dead") && !barriers)
+                yield* tx.run(sql`DELETE FROM session_handoff_recovery_hold
+                  WHERE root_session_id=${root.session_id} AND reservation=${root.reservation}`)
+            }
             continue
+          }
           for (const id of ids) protectedIDs.add(id)
           // Generations share the root admission boundary. A live child of an
           // older generation must not be disrupted by a hold on a newer one.
@@ -812,29 +957,21 @@ function sameHistoricalResource(left: InterruptedResource, right: InterruptedRes
   )
 }
 
-function hasAppliedHistoricalNotice(
-  database: Connection,
-  link: TaskLink,
-  parentUserMessageID: string,
-  directory: string,
-  requestID: string,
-  resources: readonly InterruptedResource[],
-) {
+function appliedHistoricalNotice(database: Connection, sessionID: string, directory: string, requestID: string) {
   return Effect.gen(function* () {
     const request = yield* database.db.get<{
       queue_id: string
       user_message_id: string
       identity: string
     }>(sql`SELECT queue_id,user_message_id,identity FROM session_handoff_request
-      WHERE session_id=${link.parentSessionID} AND request_id=${requestID}`)
-    if (!request) return false
+      WHERE session_id=${sessionID} AND request_id=${requestID}`)
+    if (!request) return
     const identity = Option.getOrUndefined(
       Schema.decodeUnknownOption(Schema.fromJsonString(HistoricalRecoveryRequest))(request.identity),
     )
     if (
       !identity ||
-      identity.sessionID !== link.parentSessionID ||
-      identity.userMessageID !== parentUserMessageID ||
+      identity.sessionID !== sessionID ||
       identity.queueID !== request.queue_id ||
       identity.userMessageID !== request.user_message_id ||
       identity.directory !== directory ||
@@ -844,12 +981,12 @@ function hasAppliedHistoricalNotice(
       return false
     if (
       yield* database.db
-        .get(sql`SELECT 1 FROM session_handoff_control WHERE session_id=${link.parentSessionID} AND pending_request_id IS NOT NULL
-        UNION ALL SELECT 1 FROM session_cooperative_pause WHERE session_id=${link.parentSessionID} AND state IN ('accepted','draining','paused') LIMIT 1`)
+        .get(sql`SELECT 1 FROM session_handoff_control WHERE session_id=${sessionID} AND pending_request_id IS NOT NULL
+        UNION ALL SELECT 1 FROM session_cooperative_pause WHERE session_id=${sessionID} AND state IN ('accepted','draining','paused') LIMIT 1`)
     )
-      return false
+      return
     const history = yield* SessionHandoffStore.lookup(database, {
-      sessionID: link.parentSessionID,
+      sessionID,
       queueID: identity.queueID,
       userMessageID: identity.userMessageID,
     }).pipe(Effect.mapError(() => new RecoveryError({ code: "history_unavailable" })))
@@ -857,6 +994,53 @@ function hasAppliedHistoricalNotice(
       !history ||
       history.action.directory !== directory ||
       !history.assistants.some(
+        (assistant) =>
+          assistant.parentUserMessageID === identity.userMessageID &&
+          assistant.authorizationUserMessageID === identity.userMessageID,
+      )
+    )
+      return
+    const receipt = yield* SessionHandoffStore.receipt(database, sessionID, requestID).pipe(
+      Effect.mapError(() => new RecoveryError({ code: "history_unavailable" })),
+    )
+    const applied = Option.getOrUndefined(Schema.decodeUnknownOption(SessionHandoffV1.ControlReceipt)(receipt))
+    if (
+      !applied ||
+      applied.state !== "applied" ||
+      applied.requestID !== requestID ||
+      applied.sessionID !== sessionID ||
+      applied.directory !== directory ||
+      applied.expected.queueID !== identity.queueID ||
+      applied.expected.userMessageID !== identity.userMessageID ||
+      identity.payload.requestID !== requestID ||
+      canonical(applied.expected) !== canonical(identity.payload.expected) ||
+      canonical(applied.target) !== canonical(identity.payload.target) ||
+      applied.recoveryFence !== applied.expected.fence + 1 ||
+      applied.interruptedToolNotice?.version !== "notice-and-continue/1"
+    )
+      return
+    return {
+      identity,
+      history,
+      resources: applied.interruptedToolNotice.resources,
+    }
+  })
+}
+
+function hasAppliedHistoricalNotice(
+  database: Connection,
+  link: TaskLink,
+  parentUserMessageID: string,
+  directory: string,
+  requestID: string,
+  resources: readonly InterruptedResource[],
+) {
+  return Effect.gen(function* () {
+    const notice = yield* appliedHistoricalNotice(database, link.parentSessionID, directory, requestID)
+    if (
+      !notice ||
+      notice.identity.userMessageID !== parentUserMessageID ||
+      !notice.history.assistants.some(
         (assistant) =>
           assistant.messageID === link.parentAssistantMessageID &&
           assistant.parentUserMessageID === parentUserMessageID &&
@@ -870,31 +1054,12 @@ function hasAppliedHistoricalNotice(
         UNION ALL SELECT 1 FROM session_handoff_recovery_child WHERE session_id=${link.childSessionID} LIMIT 1`)
     )
       return false
-    const receipt = yield* SessionHandoffStore.receipt(database, link.parentSessionID, requestID).pipe(
-      Effect.mapError(() => new RecoveryError({ code: "history_unavailable" })),
-    )
-    const applied = Option.getOrUndefined(Schema.decodeUnknownOption(SessionHandoffV1.ControlReceipt)(receipt))
-    if (
-      !applied ||
-      applied.state !== "applied" ||
-      applied.requestID !== requestID ||
-      applied.sessionID !== link.parentSessionID ||
-      applied.directory !== directory ||
-      applied.expected.queueID !== identity.queueID ||
-      applied.expected.userMessageID !== identity.userMessageID ||
-      identity.payload.requestID !== requestID ||
-      canonical(applied.expected) !== canonical(identity.payload.expected) ||
-      canonical(applied.target) !== canonical(identity.payload.target) ||
-      applied.recoveryFence !== applied.expected.fence + 1 ||
-      applied.interruptedToolNotice?.version !== "notice-and-continue/1"
-    )
-      return false
-    const noticed = applied.interruptedToolNotice.resources
+    const childResources = notice.resources
       .filter((item) => item.sessionID === link.childSessionID)
       .map((item) => item.resource)
     return (
-      noticed.length === resources.length &&
-      resources.every((resource) => noticed.filter((item) => sameHistoricalResource(item, resource)).length === 1)
+      childResources.length === resources.length &&
+      resources.every((resource) => childResources.filter((item) => sameHistoricalResource(item, resource)).length === 1)
     )
   })
 }

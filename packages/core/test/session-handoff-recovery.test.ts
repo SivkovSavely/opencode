@@ -2260,6 +2260,45 @@ for (const childTool of ["batch_read", "bash"] as const)
           error: "Interrupted call outcome is unknown. Do not replay this call.",
           requestID,
         })
+        yield* db.run(sql`UPDATE part SET data=json_set(data,'$.callID','prior-read-call') WHERE id='prior-child-interrupted'`)
+        yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0 WHERE session_id='root'`)
+        yield* db.run(sql`UPDATE session_handoff_root SET state='terminal' WHERE session_id='root'`)
+        yield* db.run(sql`INSERT INTO session_handoff_root
+        (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
+        VALUES ('root','reservation','terminal','prior-queue','prior-user','prior-enrollment')`)
+        yield* db.run(sql`INSERT INTO session_queue
+        (id,session_id,delivery,state,position,payload,submission,time_created)
+        VALUES ('successor-pending','root','queue','pending',0,'{"kind":"prompt"}','immutable-successor-input',7)`)
+        yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id) VALUES
+        ('root','reservation','root'),('root','reservation',${childSessionID})`)
+        expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "later", dead)).toEqual([])
+        expect(yield* SessionHandoffRecovery.held({ db }, "root")).toBe(false)
+        expect(yield* SessionHandoffRecovery.held({ db }, childSessionID)).toBe(false)
+        expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([])
+        expect(yield* db.all(sql`SELECT id,state,position,message_id,submission FROM session_queue WHERE id='successor-pending'`))
+          .toEqual([
+            {
+              id: "successor-pending",
+              state: "pending",
+              position: 0,
+              message_id: null,
+              submission: "immutable-successor-input",
+            },
+          ])
+        yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id) VALUES
+        ('root','reservation','root'),('root','reservation',${childSessionID})`)
+        expect(
+          yield* SessionHandoffRecovery.installStartupHolds({ db }, "later", () => Effect.succeed("unknown" as const)),
+        ).toEqual([childSessionID, "root"])
+        expect(yield* SessionHandoffRecovery.held({ db }, childSessionID)).toBe(true)
+        expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "later", dead)).toEqual([])
+        expect(yield* SessionHandoffRecovery.held({ db }, childSessionID)).toBe(false)
+        yield* db.run(sql`UPDATE part SET data=json_set(data,'$.state.metadata.interruptionNoticeRequestID','missing-notice')
+        WHERE id IN ('prior-root-bash','prior-child-interrupted')`)
+        yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id) VALUES
+        ('root','reservation','root'),('root','reservation',${childSessionID})`)
+        expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "later", dead)).toEqual([childSessionID, "root"])
+        expect(yield* SessionHandoffRecovery.held({ db }, childSessionID)).toBe(true)
       }),
     )
   })
