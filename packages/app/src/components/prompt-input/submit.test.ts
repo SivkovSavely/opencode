@@ -71,6 +71,7 @@ let selected = "/repo/worktree-a"
 let draftDirectory = "/repo/main"
 let draftProject = "/repo"
 let draftServer = "project-server"
+let draftWorktree: string | undefined
 let project: { id: string; worktree: string; vcs?: string } | undefined
 let variant: string | undefined
 let selectedVariant: string | null | undefined
@@ -89,6 +90,10 @@ let worktreeCreateError: Error | undefined
 let worktreeCreateReady: boolean | undefined
 let strictCheckoutSupported = true
 let gitCheckouts: { primary: string; linked: string[] }
+let cachedCheckouts: (typeof gitCheckouts)[]
+let pathReads: string[]
+let checkoutRead: (directory: string) => Promise<typeof gitCheckouts | undefined>
+let createdProjectID: string | undefined
 let onPromptStarted: () => void = () => undefined
 let onImageEncodingStarted: () => void = () => undefined
 let imageGate: Promise<void> | undefined
@@ -182,7 +187,7 @@ const clientFor = (directory: string) => {
           sessionCreateInputs.push(input)
           return {
             id: sessionIDOverride ?? `session-${createdSessions.length}`,
-            projectID: "project",
+            projectID: createdProjectID ?? project?.id ?? "global",
             agent: input.agent,
             model: input.model,
             cost: 0,
@@ -245,13 +250,19 @@ const clientFor = (directory: string) => {
       abort: async () => ({ data: undefined }),
     },
     vcs: { get: async () => ({ data: { branch: "main", checkoutRoot: strictCheckoutSupported || undefined } }) },
-    path: { get: async () => ({ data: { home: "/home", gitCheckouts } }) },
+    path: {
+      get: async ({ directory }: { directory: string }) => {
+        pathReads.push(directory)
+        return { data: { home: "/home", gitCheckouts: await checkoutRead(directory) } }
+      },
+    },
     worktree: {
       create: async (input: unknown) => {
         createdWorktrees.push(input)
         onWorktreeCreate()
         await createWorktreeGate
         if (worktreeCreateError) throw worktreeCreateError
+        gitCheckouts.linked.push(newWorktreeDirectory)
         return {
           data: {
             directory: newWorktreeDirectory,
@@ -357,7 +368,7 @@ beforeAll(async () => {
 
   mock.module("@/context/tabs", () => ({
     useTabs: () => ({
-      draft: (draftID: string) => ({ draftID, server: draftServer, directory: draftProject }),
+      draft: (draftID: string) => ({ draftID, server: draftServer, directory: draftProject, worktree: draftWorktree }),
       state: (tab: { draftID: string }, name: string, init: () => unknown) => {
         const key = JSON.stringify([tab.draftID, name])
         if (!draftState.has(key)) draftState.set(key, init())
@@ -447,6 +458,8 @@ beforeAll(async () => {
 
   mock.module("@/context/server-sync", () => ({
     useServerSync: () => () => ({
+      gitCheckouts: () => cachedCheckouts,
+      gitCheckoutPathStyle: () => "posix",
       session: {
         remember: () => undefined,
         set: (...args: unknown[]) => {
@@ -544,8 +557,13 @@ beforeEach(() => {
   draftDirectory = "/repo/main"
   draftProject = "/repo"
   draftServer = "project-server"
+  draftWorktree = undefined
   project = { id: "project", worktree: "/repo/main", vcs: "git" }
   gitCheckouts = { primary: "/repo/main", linked: ["/repo/worktree-a"] }
+  cachedCheckouts = [gitCheckouts]
+  pathReads = []
+  checkoutRead = async () => gitCheckouts
+  createdProjectID = undefined
   variant = undefined
   selectedVariant = undefined
   parentID = undefined
@@ -1686,6 +1704,7 @@ describe("prompt submit worktree selection", () => {
     await submit.handleSubmit(new Event("submit"), delivery)
 
     expect(createdSessions).toEqual([draftDirectory])
+    expect(pathReads).toEqual([])
     if (delivery === "steer") expect(sentPrompts).toEqual([draftDirectory, draftDirectory])
     if (delivery === "queue") {
       expect(queuedInputs).toHaveLength(2)
@@ -1714,6 +1733,301 @@ describe("prompt submit worktree selection", () => {
     expect(createdSessions).toEqual([])
     expect(promptValue).toEqual([text("ls")])
     expect(toasts).toContainEqual(expect.objectContaining({ title: "common.requestFailed" }))
+  })
+
+  test.each(["steer", "queue"] as const)("blocks a %s retry when the Git project at the same path changes", async (delivery) => {
+    selected = "main"
+    const submit = createSubmit()
+    promptError = queueError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"), delivery)
+    const original = project!
+    project = { ...original, id: "replacement-project" }
+    promptError = queueError = undefined
+
+    await submit.handleSubmit(new Event("submit"), delivery)
+
+    expect(createdSessions).toEqual(["/repo/main"])
+    expect(promptValue).toEqual([text("ls")])
+    expect(delivery === "queue" ? queuedInputs : sentPrompts).toHaveLength(1)
+    expect(removedWorktrees).toEqual([])
+
+    project = original
+    await submit.handleSubmit(new Event("submit"), delivery)
+    expect(createdSessions).toEqual(["/repo/main"])
+    if (delivery === "queue") expect(queuedInputs[1]).toEqual(queuedInputs[0])
+    else expect(sentPrompts).toEqual(["/repo/main", "/repo/main"])
+  })
+
+  test("uses the created session's project ID when the original draft had no metadata", async () => {
+    selected = "main"
+    project = undefined
+    createdProjectID = "original"
+    const submit = createSubmit()
+    queueError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"), "queue")
+    queueError = undefined
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs).toHaveLength(1)
+
+    project = { id: "replacement", vcs: "git", worktree: "/repo/main" }
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs).toHaveLength(1)
+
+    project = { ...project, id: "original" }
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(createdSessions).toEqual(["/repo/main"])
+    expect(queuedInputs[1]).toEqual(queuedInputs[0])
+    expect(pathReads).toEqual(["/repo/main", "/repo/main"])
+  })
+
+  test("cancels post-create verification of a Git session from a draft without project metadata", async () => {
+    selected = draftDirectory = draftProject = "/repo/main"
+    search.draftId = "draft-a"
+    currentPathname = "/new-session"
+    project = undefined
+    createdProjectID = "original"
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<typeof gitCheckouts>()
+    checkoutRead = () => {
+      started.resolve()
+      return release.promise
+    }
+    const submit = createSubmit()
+    const request = submit.handleSubmit(new Event("submit"), "queue")
+    await started.promise
+    await submit.abort()
+    await request
+    release.resolve(gitCheckouts)
+    expect(createdSessions).toEqual([draftDirectory])
+    expect(queuedInputs).toEqual([])
+    expect(promptValue).toEqual([text("ls")])
+
+    project = { id: "original", vcs: "git", worktree: draftDirectory }
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(createdSessions).toEqual([draftDirectory])
+    expect(queuedInputs).toEqual([])
+  })
+
+  test("rejects a retry when the old primary is now a linked checkout of another repository", async () => {
+    selected = "main"
+    const submit = createSubmit()
+    promptError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"))
+    promptError = undefined
+    gitCheckouts = { primary: "/repo/other", linked: ["/repo/main"] }
+
+    await submit.handleSubmit(new Event("submit"))
+
+    expect(createdSessions).toEqual(["/repo/main"])
+    expect(sentPrompts).toEqual(["/repo/main"])
+    expect(promptValue).toEqual([text("ls")])
+  })
+
+  test.each([false, true])("reuses a Git session when V1 first registered a linked checkout as the project root (cached: %s)", async (cached) => {
+    selected = "main"
+    draftDirectory = "/repo/worktree-a"
+    project = { ...project!, worktree: draftDirectory }
+    cachedCheckouts = cached ? [gitCheckouts] : []
+    const submit = createSubmit()
+    promptError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"))
+    promptError = undefined
+    await submit.handleSubmit(new Event("submit"))
+
+    expect(createdSessions).toEqual([draftDirectory])
+    expect(sentPrompts).toEqual([draftDirectory, draftDirectory])
+  })
+
+  test("keeps exact registration for an explicitly selected checkout at the draft path", async () => {
+    selected = draftWorktree = draftDirectory = draftProject = "/repo/main/nested"
+    search.draftId = "draft-a"
+    currentPathname = "/new-session"
+    gitCheckouts = { primary: "/repo/main", linked: [draftDirectory] }
+    const submit = createSubmit()
+    promptError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"))
+    promptError = undefined
+    gitCheckouts = { ...gitCheckouts, linked: [] }
+
+    await submit.handleSubmit(new Event("submit"))
+
+    expect(createdSessions).toEqual([draftDirectory])
+    expect(sentPrompts).toEqual([draftDirectory])
+    expect(promptValue).toEqual([text("ls")])
+  })
+
+  test("does not adopt a contradictory session owner returned when retrying preparation", async () => {
+    selected = "create"
+    sessionCreateError = new Error("offline")
+    const submit = createSubmit()
+    await submit.handleSubmit(new Event("submit"), "queue")
+    sessionCreateError = undefined
+    createdProjectID = "replacement-project"
+
+    await submit.handleSubmit(new Event("submit"), "queue")
+    await submit.handleSubmit(new Event("submit"), "queue")
+
+    expect(createdWorktrees).toHaveLength(1)
+    expect(createdSessions).toEqual([newWorktreeDirectory])
+    expect(queuedInputs).toEqual([])
+    expect(removedWorktrees).toEqual([])
+    expect(promptValue).toEqual([text("ls")])
+  })
+
+  test.each([
+    ["steer", "project"],
+    ["queue", "project"],
+    ["steer", "workspace"],
+    ["queue", "workspace"],
+  ] as const)("rechecks a %s retry after a %s change during encoding", async (delivery, change) => {
+    selected = draftWorktree = "main"
+    search.draftId = "draft-a"
+    currentPathname = "/new-session"
+    const submit = createSubmit()
+    promptError = queueError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"), delivery)
+    promptError = queueError = undefined
+    // An edited prompt requires a new payload, even when reusing the pending session.
+    const image = {
+      type: "image",
+      id: "image-retry",
+      filename: "image.png",
+      mime: "image/png",
+      blob: {} as ImageAttachmentPart["blob"],
+    } satisfies ImageAttachmentPart
+    prompt.set([text("ls"), image])
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    imageGate = release.promise
+    onImageEncodingStarted = started.resolve
+    const request = submit.handleSubmit(new Event("submit"), delivery)
+    await started.promise
+    if (change === "project") project = { ...project!, id: "replacement-project" }
+    if (change === "workspace") draftWorktree = "/repo/worktree-a"
+    release.resolve()
+    await request
+
+    expect(createdSessions).toEqual(["/repo/main"])
+    expect(delivery === "queue" ? queuedInputs : sentPrompts).toHaveLength(1)
+    expect(promptValue).toEqual([text("ls"), image])
+  })
+
+  test("does not replace a Git session when persisted Local resolves to a non-Git directory", async () => {
+    selected = draftWorktree = "main"
+    draftDirectory = draftProject = "/repo/main/subdir"
+    search.draftId = "draft-a"
+    currentPathname = "/new-session"
+    const submit = createSubmit()
+    queueError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"), "queue")
+    queueError = undefined
+    const original = project
+    project = { id: "global", worktree: "/" }
+    selected = draftDirectory // The non-Git controller resolves Local to the draft directory.
+
+    await submit.handleSubmit(new Event("submit"), "queue")
+
+    expect(createdSessions).toEqual(["/repo/main"])
+    expect(queuedInputs).toHaveLength(1)
+    expect(promptValue).toEqual([text("ls")])
+    project = original
+    selected = "main"
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(createdSessions).toEqual(["/repo/main"])
+    expect(queuedInputs[1]).toEqual(queuedInputs[0])
+  })
+
+  test("does not replace a prepared worktree when unchanged New workspace intent resolves to a different root", async () => {
+    selected = "create"
+    const submit = createSubmit()
+    promptError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"))
+    project = { ...project!, worktree: "/repo/other" }
+    gitCheckouts = { primary: "/repo/other", linked: ["/repo/main"] }
+    promptError = undefined
+    await submit.handleSubmit(new Event("submit"))
+    expect(createdWorktrees).toHaveLength(1)
+    expect(createdSessions).toEqual([newWorktreeDirectory])
+    expect(sentPrompts).toEqual([newWorktreeDirectory])
+    expect(removedWorktrees).toEqual([])
+
+    selected = "main"
+    await submit.handleSubmit(new Event("submit"))
+    expect(createdSessions).toEqual([newWorktreeDirectory, "/repo/other"])
+    expect(sentPrompts).toEqual([newWorktreeDirectory, "/repo/other"])
+  })
+
+  test.each(["removed", "unrelated", "unavailable"])("keeps a %s prepared workspace retry without creating or sending", async (failure) => {
+    selected = "create"
+    newWorktreeDirectory = "/repo/worktrees/try-this-collision-suffix"
+    const submit = createSubmit({ newSessionWorkspace: () => ({ name: "try-this" }) })
+    queueError = new Error("offline")
+    const event = new Event("submit")
+    await submit.handleSubmit(event, "queue")
+    const inventory = gitCheckouts
+    checkoutRead = async () => {
+      if (failure === "unavailable") throw new Error("checkout read failed")
+      return failure === "removed" ? { ...inventory, linked: [] } : { primary: newWorktreeDirectory, linked: [] }
+    }
+    queueError = undefined
+
+    await submit.handleSubmit(event, "queue")
+
+    expect(promptValue).toEqual([text("ls")])
+    expect(createdSessions).toEqual([newWorktreeDirectory])
+    expect(queuedInputs).toHaveLength(1)
+    expect(removedWorktrees).toEqual([])
+
+    checkoutRead = async () => inventory
+    await submit.handleSubmit(event, "queue")
+    expect(queuedInputs[1]).toEqual(queuedInputs[0])
+    expect(queuedInputs[1]).toMatchObject({ directory: newWorktreeDirectory, sessionID: "session-1" })
+    expect(createdWorktrees).toHaveLength(1)
+    expect(createdSessions).toEqual([newWorktreeDirectory])
+  })
+
+  test.each(["project", "server", "workspace", "stop"])("invalidates a held retry check on %s", async (change) => {
+    selected = draftWorktree = "create"
+    search.draftId = "draft-a"
+    currentPathname = "/new-session"
+    const submit = createSubmit()
+    const event = new Event("submit")
+    queueError = new Error("offline")
+    await submit.handleSubmit(event, "queue")
+    queueError = undefined
+    const inventory = gitCheckouts
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<typeof gitCheckouts>()
+    checkoutRead = () => {
+      started.resolve()
+      return release.promise
+    }
+    const retry = submit.handleSubmit(event, "queue")
+    await started.promise
+    if (change === "project") draftProject = "/repo/other"
+    if (change === "server") draftServer = "other-server"
+    if (change === "workspace") draftWorktree = "main"
+    if (change === "stop") {
+      await submit.abort()
+      await retry
+      expect(queuedInputs).toHaveLength(1)
+      expect(promptValue).toEqual([text("ls")])
+      checkoutRead = async () => inventory
+      await submit.handleSubmit(event, "queue")
+    }
+    release.resolve(inventory)
+    await retry
+
+    expect(createdWorktrees).toHaveLength(1)
+    expect(createdSessions).toEqual([newWorktreeDirectory])
+    expect(removedWorktrees).toEqual([])
+    if (change === "stop") {
+      expect(queuedInputs).toHaveLength(2)
+      expect(queuedInputs[1]).toEqual(queuedInputs[0])
+    } else {
+      expect(queuedInputs).toHaveLength(1)
+      expect(promptValue).toEqual([text("ls")])
+    }
   })
 
   test.each(["main", "create"])("does not resolve %s using a stale repository owner", async (destination) => {
@@ -2086,6 +2400,35 @@ describe("prompt submit worktree selection", () => {
     expect(sentPrompts).toHaveLength(0)
   })
 
+  test("retains a late worktree when cancellation cannot safely remove it", async () => {
+    selected = "create"
+    worktreeCreateReady = true
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    onWorktreeCreate = started.resolve
+    createWorktreeGate = release.promise
+    const inventory = gitCheckouts
+    checkoutRead = async () => undefined
+    const submit = createSubmit({ newSessionWorkspace: () => ({ name: "late-workspace" }) })
+    const event = new Event("submit")
+    const request = submit.handleSubmit(event)
+    await started.promise
+    await submit.abort()
+    release.resolve()
+    await request
+    await submit.handleSubmit(event)
+
+    expect(createdWorktrees).toHaveLength(1)
+    expect(createdSessions).toEqual([])
+    expect(removedWorktrees).toEqual([])
+    expect(promptValue).toEqual([text("ls")])
+
+    checkoutRead = async () => inventory
+    await submit.handleSubmit(event)
+    expect(createdWorktrees).toHaveLength(1)
+    expect(createdSessions).toEqual([newWorktreeDirectory])
+  })
+
   test("cancels an older server readiness wait without creating a session", async () => {
     selected = "create"
     worktreeCreateReady = undefined
@@ -2370,6 +2713,53 @@ describe("prompt submit worktree selection", () => {
     expect(createdWorktrees).toHaveLength(2)
     expect(createdSessions).toEqual([newWorktreeDirectory])
     expect(sentPrompts).toEqual([newWorktreeDirectory])
+  })
+
+  test("honors Stop before continuing from a cached ready event", async () => {
+    selected = "create"
+    worktreeCreateReady = false
+    const submit = createSubmit({ worktreeReadyTimeoutMs: 0 })
+    const event = new Event("submit")
+    await submit.handleSubmit(event)
+    WorktreeState.ready(ServerScope.local, newWorktreeDirectory)
+    const retry = submit.handleSubmit(event)
+    await submit.abort()
+    await retry
+
+    expect(createdWorktrees).toHaveLength(1)
+    expect(createdSessions).toEqual([])
+    expect(sentPrompts).toEqual([])
+    expect(removedWorktrees).toEqual([])
+  })
+
+  test.each(["ready", "stopped", "late failure"])("rechecks a reused unready workspace on %s", async (transition) => {
+    selected = "create"
+    worktreeCreateReady = false
+    const submit = createSubmit({ worktreeReadyTimeoutMs: 0 })
+    const event = new Event("submit")
+    await submit.handleSubmit(event)
+    expect(createdSessions).toEqual([])
+    const inventory = gitCheckouts
+    checkoutRead = async () => ({ primary: "/repo/main", linked: [] })
+    const retry = submit.handleSubmit(event)
+    if (transition === "ready") WorktreeState.ready(ServerScope.local, newWorktreeDirectory)
+    if (transition === "stopped") await submit.abort()
+    if (transition === "late failure") WorktreeState.failed(ServerScope.local, newWorktreeDirectory, "late failure")
+    await retry
+
+    expect(pathReads).toEqual(["/repo/main"])
+    expect(createdWorktrees).toHaveLength(1)
+    expect(createdSessions).toEqual([])
+    expect(removedWorktrees).toEqual([])
+    expect(promptValue).toEqual([text("ls")])
+    if (transition !== "late failure") {
+      checkoutRead = async () => inventory
+      WorktreeState.ready(ServerScope.local, newWorktreeDirectory)
+      await submit.handleSubmit(event)
+      expect(createdWorktrees).toHaveLength(1)
+      expect(createdSessions).toEqual([newWorktreeDirectory])
+      expect(sentPrompts).toEqual([newWorktreeDirectory])
+    }
   })
 
   test("preserves an edited comment while promoting a worktree prompt", async () => {

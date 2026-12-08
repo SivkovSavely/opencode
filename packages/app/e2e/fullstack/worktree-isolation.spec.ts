@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test"
 import { execFileSync } from "node:child_process"
 import { watch } from "node:fs"
-import { access, mkdir, open, readFile, rm, writeFile } from "node:fs/promises"
+import { access, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 
 const required = (key: string) => {
@@ -713,6 +713,76 @@ test("retries the first prompt through the real backend after its first request 
   expect(await worktrees(main)).toHaveLength(1)
   expect(await providerCounts()).toMatchObject({ gamma: 3 })
   expect((await control("state")).models).toMatchObject({ gamma: "test-model" })
+  check()
+})
+
+test("keeps a named-workspace draft when its registered path is replaced before retry", async ({ page }) => {
+  const main = await createProject("stale-workspace-retry-project")
+  const check = observeRealServer(page)
+  await openRestoredDraft(page, "draft_stale_workspace_retry", main, [main])
+  await page.getByRole("button", { name: "Local", exact: true }).click()
+  await page.getByRole("menuitem", { name: "New workspace", exact: true }).click()
+  const naming = page.getByRole("dialog", { name: "New workspace" })
+  await naming.getByRole("textbox", { name: "Workspace name" }).fill("Retry target")
+  await naming.getByRole("button", { name: "Create", exact: true }).click()
+  await expect(page.getByRole("button", { name: "retry-target", exact: true })).toBeVisible()
+  await expect(page.locator('[data-action="prompt-model"]')).toContainText("Isolated E2E Model")
+
+  const prompt = "E2E_STALE_WORKSPACE_RETRY"
+  const admissionPath = /\/session\/(ses_[^/]+)\/prompt_async$/
+  let firstSession: string | undefined
+  const admissions: string[] = []
+  await page.route(
+    (url) => url.origin === backendOrigin && admissionPath.test(url.pathname),
+    async (route) => {
+      const request = route.request()
+      if (request.method() !== "POST") return route.continue()
+      const id = admissionPath.exec(new URL(request.url()).pathname)![1]!
+      admissions.push(id)
+      if (firstSession) return route.continue()
+      firstSession = id
+      await route.fulfill({ status: 503, json: { message: "retry admission" }, headers: { "access-control-allow-origin": "*" } })
+    },
+  )
+  const failedAdmission = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return url.origin === backendOrigin && admissionPath.test(url.pathname) && response.status() === 503
+  })
+  const editor = await submit(page, prompt)
+  await failedAdmission
+  const send = page.locator('[data-component="prompt-input-v2"]').getByRole("button", { name: "Send", exact: true })
+  await expect(send).toBeVisible()
+  await expect(editor).toHaveText(prompt)
+
+  expect(firstSession).toMatch(/^ses_/)
+  const created = (await sessionInfo(firstSession!, main)).data.location.directory
+  expect(created).not.toBe(main)
+  expect(withinTestRoot(created)).toBe(true)
+  const renamed = path.join(root, "home", "stale-workspace-original")
+  await rename(created, renamed) // Leave the original Git registration pointing at the old path.
+  await mkdir(created)
+  await git(created, "init", "-b", "main")
+
+  const retryRequests: string[] = []
+  page.on("request", (request) => {
+    const url = new URL(request.url())
+    if (url.origin === backendOrigin) retryRequests.push(`${request.method()} ${url.pathname}`)
+  })
+  await send.click()
+  await expect(page.getByText(/Could not verify the previous submission/)).toBeVisible()
+  await expect(editor).toHaveText(prompt)
+  await expect(page).toHaveURL(/\/new-session\?draftId=/)
+  expect(admissions).toEqual([firstSession])
+  expect(retryRequests.filter((request) => /^(POST \/(?:api\/)?session$|DELETE .*\/worktree$)/.test(request))).toEqual([])
+
+  await rename(created, `${renamed}-replacement`)
+  await rename(renamed, created)
+  await git(main, "commit", "--allow-empty", "-m", "ordinary HEAD change before retry")
+  await send.click()
+  await expect(page).toHaveURL(new RegExp(`/session/${firstSession}$`))
+  expect(admissions).toEqual([firstSession, firstSession])
+  expect((await sessionInfo(firstSession!, main)).data.location.directory).toBe(created)
+
   check()
 })
 

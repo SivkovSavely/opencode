@@ -198,7 +198,7 @@ describe("new session workspace selection", () => {
     )
   })
 
-  test("falls back to local when the selected worktree disappears", () => {
+  test("preserves explicit workspace intent", () => {
     expect(
       resolveNewSessionWorktree({
         enabled: true,
@@ -213,7 +213,6 @@ describe("new session workspace selection", () => {
         selected: "main",
         directory: "/project/feature",
         projectWorktree: "/project",
-        workspaces: [],
       }),
     ).toBe("main")
     expect(
@@ -222,16 +221,14 @@ describe("new session workspace selection", () => {
         selected: "/external/removed",
         directory: "/project",
         projectWorktree: "/project",
-        workspaces: ["/project/registered"],
       }),
-    ).toBe("main")
+    ).toBe("/external/removed")
     expect(
       resolveNewSessionWorktree({
         enabled: true,
         selected: "/project/registered",
         directory: "/project",
         projectWorktree: "/project",
-        workspaces: ["/project/registered"],
       }),
     ).toBe("/project/registered")
   })

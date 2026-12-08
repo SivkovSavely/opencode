@@ -12,15 +12,9 @@ export function resolveNewSessionWorktree(input: {
   selected?: string
   directory: string
   projectWorktree?: string
-  workspaces?: string[]
 }) {
   if (!input.enabled) return "main"
-  if (input.selected) {
-    if (input.selected === "main" || input.selected === "create" || input.selected === input.projectWorktree)
-      return input.selected
-    if (input.workspaces && !input.workspaces.includes(input.selected)) return "main"
-    return input.selected
-  }
+  if (input.selected) return input.selected
   if (input.projectWorktree && input.directory !== input.projectWorktree) return input.directory
   return "main"
 }
@@ -134,7 +128,6 @@ export function createNewSessionWorkspaceController(input: {
       selected: input.selectedWorktree(),
       directory: sdk().directory,
       projectWorktree: sync().project?.worktree,
-      workspaces: workspaceList.discovered(),
     }),
   )
   const selectedWorkspace = () => {
@@ -143,11 +136,7 @@ export function createNewSessionWorkspaceController(input: {
       return selected
   }
   createEffect(() => {
-    const selected = selectedWorkspace()
-    if (!selected) return
-    const discovered = workspaceList.discovered()
-    if (!discovered) void workspaceList.refresh()
-    else if (!discovered.includes(selected)) input.setSelectedWorktree("main")
+    if (selectedWorkspace() && !workspaceList.discovered()) void workspaceList.refresh()
   })
 
   const resolveSubmission = () => {
@@ -160,10 +149,11 @@ export function createNewSessionWorkspaceController(input: {
     if (!visible()) {
       return selected === "main" || selected === client.directory ? client.directory : Promise.resolve(undefined)
     }
-    const discovery = selectedWorkspace()
-      ? (workspaceList.pending() ?? (workspaceList.needsRefresh() ? workspaceList.refresh() : undefined))
-      : undefined
-    if (!discovery) return value() === selected ? selected : Promise.resolve(undefined)
+    const workspace = selectedWorkspace()
+    if (!workspace) return selected
+    const discovery = workspaceList.pending() ??
+      (workspaceList.needsRefresh() || !workspaceList.discovered()?.includes(workspace) ? workspaceList.refresh() : undefined)
+    if (!discovery) return selected
     return discovery.then((confirmed) => {
       if (!confirmed || sdk() !== client || input.selectedWorktree() !== selected) return
       if (workspaceList.discovered()?.includes(selected)) return selected

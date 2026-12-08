@@ -523,11 +523,39 @@ test("keeps local and create workspace choices available when discovery fails", 
   await expect(page.getByRole("menuitem", { name: "Workspace…" })).toHaveCount(0)
 })
 
-test("falls back to Local when discovery confirms the selected worktree was removed", async ({ page }) => {
-  const input = await open(page, { worktree: sandbox, worktrees: [] })
-  await expect(page.getByRole("button", { name: "Local" })).toBeVisible()
-  await input.fill("send to local after worktree removal")
-  expect(await submittedDirectory(page, "send to local after worktree removal")).toBe(root)
+test("removing a pending session's workspace requires explicitly choosing Local", async ({ page }) => {
+  const input = await open(page, { worktree: sandbox, worktrees: [sandbox], refreshedWorktrees: [] })
+  let admissions = 0
+  await page.route(/\/prompt_async(?:\?.*)?$/, async (route) => {
+    if (++admissions > 1) return route.fallback()
+    await route.fulfill({ status: 503, json: { error: "Offline" }, headers: { "access-control-allow-origin": "*" } })
+  })
+  const creates: string[] = []
+  page.on("request", (request) => {
+    if (request.method() === "POST" && pathname(request.url()) === "/session")
+      creates.push(new URL(request.url()).searchParams.get("directory") ?? "")
+  })
+  const text = "keep the workspace destination on retry"
+  await input.fill(text)
+  await input.press("Enter")
+  await expect.poll(() => admissions).toBe(1)
+  await expect(page.locator('[data-action="prompt-submit"]')).toHaveAccessibleName("Send")
+  const removed = page.waitForResponse(
+    (response) => pathname(response.url()).endsWith("/worktree") && response.request().method() === "GET" && response.ok(),
+  )
+  await workspaceButton(page, "workspace-draft-project-existing").click()
+  expect(await (await removed).json()).toEqual([])
+  await page.keyboard.press("Escape")
+  await input.press("Enter")
+  await expect(page.getByText(/^Could not verify the previous submission/)).toBeVisible()
+  await expect(input).toHaveText(text)
+  expect(creates).toEqual([sandbox])
+  expect(admissions).toBe(1)
+
+  await workspaceButton(page, "workspace-draft-project-existing").click()
+  await page.getByRole("menuitem", { name: "Local repository" }).click()
+  await expect(workspaceButton(page, "Local")).toBeVisible()
+  expect(await submittedDirectory(page, text)).toBe(root)
 })
 
 test("retries failed workspace discovery after the pending request completes", async ({ page }) => {
@@ -630,10 +658,13 @@ test("does not submit a removed worktree while refreshing its draft directory", 
   await expect(page.getByRole("button", { name: "Stop" })).toBeVisible()
   expect(creates).toEqual([])
   releaseRefresh()
-  await expect(page.getByRole("button", { name: "Local" })).toBeVisible()
+  await expect(workspaceButton(page, "workspace-draft-project-existing")).toBeVisible()
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible()
   await expect(input).toHaveText("submit after removed workspace refresh")
   expect(creates).toEqual([])
+  await workspaceButton(page, "workspace-draft-project-existing").click()
+  await page.getByRole("menuitem", { name: "Local repository" }).click()
+  await expect(workspaceButton(page, "Local")).toBeVisible()
   await input.press("Enter")
   await expect.poll(() => creates).toHaveLength(1)
   expect(new URL(creates[0]!).searchParams.get("directory")).toBe(root)
@@ -762,6 +793,20 @@ test("reuses a created workspace when a switched draft's session creation fails"
   const release = Promise.withResolvers<void>()
   let worktreeCreates = 0
   let sessionCreates = 0
+  await page.route(/\/path(?:\?.*)?$/, (route) => {
+    if (!worktreeCreates) return route.fallback()
+    return route.fulfill({
+      json: {
+        home: "C:/",
+        state: "",
+        config: "",
+        directory: root,
+        worktree: root,
+        gitCheckouts: { primary: root, linked: [sandbox, `${root}-created`] },
+      },
+      headers: { "access-control-allow-origin": "*" },
+    })
+  })
   await page.route(/\/worktree(?:\?.*)?$/, async (route) => {
     if (route.request().method() !== "POST") return route.fallback()
     worktreeCreates++
@@ -885,10 +930,13 @@ test("revalidates an external workspace after its sending-time refresh fails", a
   )
   await input.press("Enter")
   await retryDiscovery
-  await expect(page.getByRole("button", { name: "Local" })).toBeVisible()
+  await expect(workspaceButton(page, "workspace-draft-project-existing")).toBeVisible()
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible()
   await expect(input).toHaveText("do not send to a stale external workspace")
   expect(creates).toEqual([])
+  await workspaceButton(page, "workspace-draft-project-existing").click()
+  await page.getByRole("menuitem", { name: "Local repository" }).click()
+  await expect(workspaceButton(page, "Local")).toBeVisible()
   await input.press("Enter")
   await expect.poll(() => creates).toHaveLength(1)
   expect(new URL(creates[0]!).searchParams.get("directory")).toBe(root)
@@ -1034,7 +1082,7 @@ test("Stop cancels a held existing-worktree submission after switching drafts", 
   await expect(page.getByRole("button", { name: "workspace-draft-project-existing", exact: true })).toBeVisible()
 })
 
-test("a failed menu refresh after worktree removal still submits to the displayed Local choice", async ({ page }) => {
+test("a failed menu refresh after worktree removal still permits choosing Local", async ({ page }) => {
   const input = await open(page, {
     directory: sandbox,
     worktree: sandbox,
@@ -1048,16 +1096,14 @@ test("a failed menu refresh after worktree removal still submits to the displaye
   await page.getByRole("button", { name: "workspace-draft-project-existing", exact: true }).click()
   expect(await removed.then((response) => response.json())).toEqual([])
   await page.keyboard.press("Escape")
-  await expect(page.getByRole("button", { name: "Local", exact: true })).toBeVisible()
 
   const failedMenu = page.waitForResponse(
     (response) =>
       response.url().includes("/worktree") && response.request().method() === "GET" && response.status() === 500,
   )
-  await page.getByRole("button", { name: "Local", exact: true }).click()
+  await workspaceButton(page, "workspace-draft-project-existing").click()
   await failedMenu
-  await expect(page.getByRole("menuitem", { name: "Local repository" })).toBeVisible()
-  await page.keyboard.press("Escape")
+  await page.getByRole("menuitem", { name: "Local repository" }).click()
   await expect(page.getByRole("button", { name: "Local", exact: true })).toBeVisible()
 
   await input.fill("submit with intentional Local after menu failure")
