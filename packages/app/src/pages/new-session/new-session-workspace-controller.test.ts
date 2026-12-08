@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
   createNewSessionWorkspaceListController,
-  normalizeNewSessionWorktree,
   resolveNewSessionGitDirectory,
   resolveNewSessionWorktree,
 } from "./new-session-workspace-controller"
@@ -235,11 +234,6 @@ describe("new session workspace selection", () => {
         workspaces: ["/project/registered"],
       }),
     ).toBe("/project/registered")
-  })
-
-  test("normalizes main to the project root outside the main worktree", () => {
-    expect(normalizeNewSessionWorktree("main", "/project/feature", "/project")).toBe("/project")
-    expect(normalizeNewSessionWorktree("main", "/project", "/project")).toBe("main")
   })
 
   test("uses the canonical checkout only for Local and New workspace", () => {

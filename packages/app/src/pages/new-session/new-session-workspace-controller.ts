@@ -25,11 +25,6 @@ export function resolveNewSessionWorktree(input: {
   return "main"
 }
 
-export function normalizeNewSessionWorktree(value: string, directory: string, projectWorktree?: string) {
-  if (value === "main" && projectWorktree !== directory) return projectWorktree
-  return value
-}
-
 export function resolveNewSessionGitDirectory(worktree: string, projectWorktree: string | undefined) {
   if (worktree === "main" || worktree === "create") return projectWorktree
   return worktree
@@ -57,6 +52,7 @@ export function createNewSessionWorkspaceListController<Client extends object>(i
       context.scope,
       context.directory,
       context.project?.id ?? "",
+      context.project?.vcs ?? "",
       context.project?.worktree ?? "",
       JSON.stringify(context.project?.sandboxes ?? []),
     ].join("\0")
@@ -157,25 +153,23 @@ export function createNewSessionWorkspaceController(input: {
   const resolveSubmission = () => {
     const client = sdk()
     const selected = input.selectedWorktree()
+    if (!selected) return client.directory
     // Let submission report the creation error if the canonical source is unknown.
     if (selected === "create") return selected
-    const destination = () =>
-      visible() ? normalizeNewSessionWorktree(value(), client.directory, sync().project?.worktree) : "main"
-    if (selected && !sync().project) return Promise.resolve(undefined)
+    if (!sync().project) return Promise.resolve(undefined)
+    if (!visible()) {
+      return selected === "main" || selected === client.directory ? client.directory : Promise.resolve(undefined)
+    }
     const discovery = selectedWorkspace()
       ? (workspaceList.pending() ?? (workspaceList.needsRefresh() ? workspaceList.refresh() : undefined))
       : undefined
-    if (!discovery) return destination() ?? client.directory
+    if (!discovery) return value() === selected ? selected : Promise.resolve(undefined)
     return discovery.then((confirmed) => {
-      const discovered = workspaceList.discovered()
-      if (!confirmed || sdk() !== client || !discovered) return
-      const current = input.selectedWorktree()
-      // The confirmed result may have persisted the Local fallback for the removed selection.
-      if (current !== selected && !(current === "main" && selected && !discovered.includes(selected))) return
-      return destination()
+      if (!confirmed || sdk() !== client || input.selectedWorktree() !== selected) return
+      if (workspaceList.discovered()?.includes(selected)) return selected
     })
   }
-  const projectRoot = createMemo(() => sync().project?.worktree ?? sdk().directory)
+  const projectRoot = createMemo(() => (visible() ? sync().project?.worktree : undefined) ?? sdk().directory)
   const gitQuery = createQuery(() => {
     const client = sdk()
     const selection = value()

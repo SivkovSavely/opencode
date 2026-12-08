@@ -24,7 +24,6 @@ export type PromptProject = {
   name?: string
   id?: string
   worktree: string
-  sandboxes?: string[]
   icon?: { color?: string; url?: string; override?: string }
   server?: { key: string; name: string }
 }
@@ -32,6 +31,7 @@ export type PromptProject = {
 export type PromptProjectControls = {
   available: PromptProject[]
   directory: string
+  linkedProjectDirectory?: string
   server?: string
   select: (worktree: string, server?: string) => void
   add: (title: string, server?: string) => void
@@ -55,18 +55,17 @@ export function createPromptProjectController(input: {
   const language = useLanguage()
   const [store, setStore] = createStore({ open: false, search: "", active: "" })
   let searchRef: HTMLInputElement | undefined
+  const directory = () => input.controls().directory
 
-  const current = () => {
-    const key = pathKey(input.controls().directory)
-    return input
-      .controls()
-      .available.find(
-        (project) =>
-          (!project.server || project.server.key === input.controls().server) &&
-          (pathKey(project.worktree) === key || project.sandboxes?.some((sandbox) => pathKey(sandbox) === key)),
-      )
+  const selected = () => {
+    const key = pathKey(directory())
+    const projects = input.controls().available.filter((project) => project.server?.key === input.controls().server)
+    const linked = input.controls().linkedProjectDirectory
+    return (
+      projects.find((project) => pathKey(project.worktree) === key) ??
+      (linked ? projects.find((project) => pathKey(project.worktree) === pathKey(linked)) : undefined)
+    )
   }
-  const selected = () => current() ?? input.controls().available[0]
   const projects = () => {
     const search = store.search.trim().toLowerCase()
     if (!search) return input.controls().available
@@ -101,9 +100,9 @@ export function createPromptProjectController(input: {
     input.onDone()
   }
   const select = (project: PromptProject) => {
+    const current = selected()
     if (
-      pathKey(project.worktree) !== pathKey(current()?.worktree ?? "") ||
-      project.server?.key !== current()?.server?.key
+      !current || pathKey(project.worktree) !== pathKey(current.worktree) || project.server?.key !== current.server?.key
     ) {
       input.controls().select(project.worktree, project.server?.key)
     }
@@ -126,6 +125,7 @@ export function createPromptProjectController(input: {
 
   return {
     selected,
+    directory,
     empty: () => input.controls().available.length === 0,
     projects,
     servers,
@@ -266,7 +266,7 @@ export function PromptProjectSelector(props: {
   }
   const selectedValue = () => {
     const project = props.controller.selected()
-    return project ? props.controller.projectKey(project) : undefined
+    return project ? props.controller.projectKey(project) : ""
   }
 
   createEffect(() => {
@@ -464,6 +464,7 @@ function ProjectTrigger(props: ComponentProps<"button"> & { controller: PromptPr
       data-action="prompt-project"
       type="button"
       class="flex h-7 min-w-0 max-w-[203px] items-center gap-1.5 rounded-sm px-1.5 transition-colors focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:outline-none"
+      title={!project() ? local.controller.directory() : undefined}
       classList={{
         ...local.classList,
         "hover:bg-v2-overlay-simple-overlay-hover": !local.controller.open(),
@@ -492,8 +493,8 @@ function ProjectTrigger(props: ComponentProps<"button"> & { controller: PromptPr
           />
         )}
       </Show>
-      <span class="min-w-0 truncate leading-5">
-        {project() ? displayName(project()!) : local.controller.labels.new()}
+      <span dir={!project() && local.controller.directory() ? "ltr" : undefined} class="min-w-0 truncate leading-5">
+        {project() ? displayName(project()!) : local.controller.directory() || local.controller.labels.new()}
       </span>
       <Icon name="chevron-down" size="small" class="shrink-0 text-v2-icon-icon-muted" />
     </button>

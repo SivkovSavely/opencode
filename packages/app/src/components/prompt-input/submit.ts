@@ -22,6 +22,7 @@ import {
 import { useSDK, type DirectorySDK } from "@/context/sdk"
 import { useSync, type DirectorySync } from "@/context/sync"
 import { Identifier } from "@/utils/id"
+import { checkoutKey, checkoutPathStyle } from "@/utils/path-key"
 import { Worktree as WorktreeState } from "@/utils/worktree"
 import { buildRequestParts } from "./build-request-parts"
 import { formatServerError } from "@/utils/server-errors"
@@ -508,10 +509,12 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const isNewSession = !params.id
     const project = isNewSession ? sourceDirectorySync.project : undefined
     const projectID = project?.id
-    const canonicalDirectory = project?.worktree
-    const creationSource = project?.vcs === "git" ? canonicalDirectory : undefined
+    const vcs = project?.vcs
+    // The global non-Git project's worktree is a registry placeholder, not a destination.
+    const gitRoot = vcs === "git" ? project?.worktree : undefined
     const origin = initialDraftID ? tabs.draft(initialDraftID) : undefined
     const initialDraft = origin && { draftID: origin.draftID, server: origin.server, directory: origin.directory }
+    const initialWorktree = origin?.worktree
     const draftUnchanged = () => {
       if (!initialDraftID) return true
       const draft = tabs.draft(initialDraftID)
@@ -658,7 +661,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const model = { modelID: currentModel.id, providerID: currentModel.provider.id }
     const agent = currentAgent.name
     const enqueue = delivery === "queue" || queueCommand?.type === "enqueue"
-    const requestedWorktree = isNewSession ? input.newSessionWorktree?.() || "main" : "main"
+    const worktree = isNewSession ? input.newSessionWorktree?.() : undefined
+    const requestedWorktree = typeof worktree === "object" ? worktree.catch(() => undefined) : worktree || draftDirectory
     const requestedWorkspace = isNewSession ? input.newSessionWorkspace?.() : undefined
     const pendingEdit = mode === "normal" ? pendingModelSelectionEdit(sourceSDK, params.id) : undefined
     const reconciling = !enqueue && pendingEdit && local.session.reconcilingEdit()
@@ -704,26 +708,45 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     if (!enqueue) setPreparing(true)
 
     let worktreeSelection: string
-    if (typeof requestedWorktree !== "string") {
+    const checkoutToVerify = (selection: string) => {
+      if (selection === "main" || selection === "create") return gitRoot !== draftDirectory ? gitRoot : undefined
+      if (selection !== draftDirectory || (gitRoot && selection === initialWorktree)) return selection
+    }
+    if (typeof requestedWorktree !== "string" || checkoutToVerify(requestedWorktree)) {
       const controller = new AbortController()
       active.abort = validatingWorktree = controller
       const { promise: aborted, resolve: cancel } = Promise.withResolvers<undefined>()
       const onAbort = () => cancel(undefined)
       controller.signal.addEventListener("abort", onAbort, { once: true })
-      const resolved = await Promise.race([requestedWorktree, aborted]).finally(() => {
+      const validated = Promise.resolve(requestedWorktree)
+        .then(async (selection) => {
+          if (!selection || controller.signal.aborted) return
+          const checkout = checkoutToVerify(selection)
+          if (!checkout) return selection
+          if (!gitRoot) return
+          // A cached project or workspace list may still claim a replaced checkout.
+          const { data } = await sourceSDK.client.path.get({ directory: draftDirectory }, { signal: controller.signal })
+          if (!data?.gitCheckouts) return
+          const style = checkoutPathStyle(data.home)
+          const { primary, linked } = data.gitCheckouts
+          const roots = new Set([primary, ...linked].map((directory) => checkoutKey(directory, style)))
+          if (roots.has(checkoutKey(gitRoot, style)) && roots.has(checkoutKey(checkout, style))) return selection
+        })
+        .catch(() => undefined)
+      const resolved = await Promise.race([validated, aborted]).finally(() => {
         controller.signal.removeEventListener("abort", onAbort)
         if (validatingWorktree === controller) validatingWorktree = undefined
       })
-      if (
-        controller.signal.aborted ||
-        destinationKey() !== initialKey ||
-        sdk() !== sourceSDK ||
-        !draftUnchanged() ||
-        projectID !== sourceDirectorySync.project?.id ||
-        canonicalDirectory !== sourceDirectorySync.project?.worktree
-      )
+      if (controller.signal.aborted || destinationKey() !== initialKey || sdk() !== sourceSDK || !draftUnchanged())
         return
-      if (!resolved) {
+      const current = sourceDirectorySync.project
+      if (
+        !resolved ||
+        projectID !== current?.id ||
+        vcs !== current?.vcs ||
+        (gitRoot && gitRoot !== current?.worktree) ||
+        (initialDraftID && tabs.draft(initialDraftID)?.worktree !== initialWorktree)
+      ) {
         showToast({ title: language.t("common.requestFailed") })
         return
       }
@@ -731,7 +754,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       worktreeSelection = resolved
     } else worktreeSelection = requestedWorktree
 
-    if (isNewSession && worktreeSelection === "create" && !creationSource) {
+    const creationSource = worktreeSelection === "create" ? gitRoot : undefined
+    if (worktreeSelection === "create" && !creationSource) {
       showToast({
         title: language.t("prompt.toast.worktreeCreateFailed.title"),
         description: language.t("common.requestFailed"),
@@ -741,13 +765,13 @@ export function createPromptSubmit(input: PromptSubmitInput) {
 
     const workspace = worktreeSelection === "create" ? requestedWorkspace : undefined
     const worktreeName = workspace?.name
+    const targetDirectory = creationSource ?? (worktreeSelection === "main" ? gitRoot ?? draftDirectory : worktreeSelection)
     const workspaceKey = ScopedKey.from(
       sourceSDK.scope,
       sourceSDK.url,
-      projectID ?? "",
       draftDirectory,
-      canonicalDirectory ?? "",
-      worktreeSelection,
+      targetDirectory,
+      creationSource ? "create" : "existing",
       worktreeName ?? "",
       workspace?.revision ?? "",
     )
@@ -811,7 +835,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         queueRetries.delete(queueKey(prepared.directory, prepared.session.id, prepared.workspaceKey))
     }
 
-    let sessionDirectory = reuse?.directory ?? (isNewSession ? (canonicalDirectory ?? draftDirectory) : draftDirectory)
+    let sessionDirectory = reuse?.directory ?? targetDirectory
     let worktreeReady = reuse?.ready === true
 
     if (isNewSession) {
@@ -890,10 +914,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           })
           return
         }
-      }
-
-      if (worktreeSelection !== "main" && worktreeSelection !== "create") {
-        sessionDirectory = worktreeSelection
       }
 
       if (sessionDirectory !== draftDirectory) {

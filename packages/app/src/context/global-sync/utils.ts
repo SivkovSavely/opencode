@@ -174,5 +174,8 @@ export function projectForDirectory<T extends { worktree: string; sandboxes?: st
   directory: string,
   projects: T[],
 ) {
-  return projects.find((project) => project.worktree === directory || project.sandboxes?.includes(directory))
+  return (
+    projects.find((project) => project.worktree === directory) ??
+    projects.find((project) => project.sandboxes?.includes(directory))
+  )
 }

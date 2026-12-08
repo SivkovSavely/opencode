@@ -5,7 +5,12 @@ import type {
   ModelListOutput,
   ProviderListOutput,
 } from "@opencode-ai/client/promise"
-import { directoryKey, normalizeAgentList, normalizePermissionRequest, normalizeProviderList } from "./utils"
+import { directoryKey, normalizeAgentList, normalizePermissionRequest, normalizeProviderList, projectForDirectory } from "./utils"
+
+test("prefers a repository's exact root over another project's stale sandbox", () => {
+  const nested = { worktree: "/outer/nested" }
+  expect(projectForDirectory(nested.worktree, [{ worktree: "/outer", sandboxes: [nested.worktree] }, nested])).toBe(nested)
+})
 
 describe("normalizeAgentList", () => {
   test("adapts current agents to the app agent shape", () => {

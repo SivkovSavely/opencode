@@ -31,7 +31,7 @@ function withinTestRoot(target: string) {
 type APIMessage = {
   info?: { role?: string }
   role?: string
-  parts?: Array<{ type?: string; tool?: string }>
+  parts?: Array<{ type?: string; tool?: string; state?: { input?: { command?: string }; output?: string } }>
 }
 
 async function waitForFile(file: string) {
@@ -81,18 +81,9 @@ async function control(endpoint: string, value?: unknown) {
   return response.json() as Promise<Record<string, unknown>>
 }
 
-async function createProject(name: string) {
+async function createProject(name: string, versionControl: "git" | "none" = "git") {
   const directory = path.join(root, "home", name)
   await mkdir(directory, { recursive: true })
-  execFileSync(gitBinary, ["init", "-b", "main"], { cwd: directory, env: process.env, stdio: "pipe" })
-  execFileSync(gitBinary, ["config", "core.fsmonitor", "false"], { cwd: directory, env: process.env, stdio: "pipe" })
-  execFileSync(gitBinary, ["config", "commit.gpgsign", "false"], { cwd: directory, env: process.env, stdio: "pipe" })
-  execFileSync(gitBinary, ["config", "user.email", "e2e@opencode.test"], {
-    cwd: directory,
-    env: process.env,
-    stdio: "pipe",
-  })
-  execFileSync(gitBinary, ["config", "user.name", "OpenCode E2E"], { cwd: directory, env: process.env, stdio: "pipe" })
   await writeFile(path.join(directory, "baseline.txt"), "main-checkout-baseline\n")
   await writeFile(
     path.join(directory, "opencode.json"),
@@ -127,17 +118,25 @@ async function createProject(name: string) {
       },
     }),
   )
-  execFileSync(gitBinary, ["add", "baseline.txt", "opencode.json"], { cwd: directory, env: process.env, stdio: "pipe" })
-  execFileSync(gitBinary, ["commit", "-m", "isolated E2E baseline"], {
-    cwd: directory,
-    env: process.env,
-    stdio: "pipe",
-  })
+  if (versionControl === "git") {
+    for (const args of [
+      ["init", "-b", "main"],
+      ["config", "core.fsmonitor", "false"],
+      ["config", "commit.gpgsign", "false"],
+      ["config", "user.email", "e2e@opencode.test"],
+      ["config", "user.name", "OpenCode E2E"],
+      ["add", "baseline.txt", "opencode.json"],
+      ["commit", "-m", "isolated E2E baseline"],
+    ]) {
+      execFileSync(gitBinary, args, { cwd: directory, env: process.env, stdio: "pipe" })
+    }
+  }
 
   const current = new URL("/project/current", serverURL)
   current.searchParams.set("directory", directory)
   const response = await fetch(current)
   expect(response.status).toBe(200)
+  if (versionControl === "none") expect((await response.json()).vcs).not.toBe("git")
   const providers = new URL("/provider", serverURL)
   providers.searchParams.set("directory", directory)
   const providerResponse = await fetch(providers)
@@ -178,7 +177,6 @@ function observeRealServer(page: Page) {
 }
 
 async function openNewSession(page: Page, directory: string) {
-  const projectName = path.basename(directory)
   await page.goto(baseURL)
   const addProject = page.locator('[data-action="home-add-project"]')
   await expect(addProject).toBeVisible()
@@ -187,13 +185,49 @@ async function openNewSession(page: Page, directory: string) {
   await expect(folder).toBeVisible()
   await folder.click()
 
-  const project = page.locator('[data-component="home-project-row"]').filter({ hasText: projectName })
+  const project = page
+    .locator('[data-component="home-project-row"]')
+    .filter({ has: page.getByText(path.basename(directory), { exact: true }) })
   await expect(project).toBeVisible()
   await project.click()
   const newSession = page.locator('[data-action="home-new-session"]')
   await expect(newSession).toBeVisible()
   await newSession.click()
   await expect(page.locator('[data-component="session-new-design"]')).toBeVisible()
+}
+
+async function openRestoredDraft(page: Page, draftID: string, directory: string, projects: string[]) {
+  // The disposable backend is shared by the tests, unlike browser storage.
+  const endpoint = `${backendOrigin}/global/projects`
+  const previous = await fetch(endpoint)
+  expect(previous.ok).toBe(true)
+  const update = (operation: { type: "remove"; directory: string } | { type: "merge"; projects: string[] }) =>
+    fetch(endpoint, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(operation),
+    })
+  for (const directory of (await previous.json()).projects as string[]) {
+    expect((await update({ type: "remove", directory })).ok).toBe(true)
+  }
+  const seeded = await update({ type: "merge", projects })
+  expect(seeded.ok).toBe(true)
+  expect(await seeded.json()).toEqual({ projects })
+  await page.addInitScript(
+    ({ draft, projects }) => {
+      localStorage.setItem("opencode.settings.dat:defaultServerUrl", JSON.stringify(draft.server))
+      localStorage.setItem(
+        "opencode.global.dat:server",
+        JSON.stringify({
+          list: [draft.server],
+          projects: { local: projects.map((worktree) => ({ worktree, expanded: true })) },
+        }),
+      )
+      localStorage.setItem("opencode.window.browser.dat:tabs", JSON.stringify([draft]))
+    },
+    { draft: { type: "draft", draftID, server: backendOrigin, directory }, projects },
+  )
+  await page.goto(`${baseURL}/new-session?draftId=${draftID}`)
 }
 
 async function chooseWorktreeAndModel(page: Page) {
@@ -373,6 +407,95 @@ test.beforeEach(async ({ context }) => {
   await context.addInitScript(() => {
     localStorage.setItem("settings.v3", JSON.stringify({ general: { newLayoutDesigns: true } }))
   })
+})
+
+test("runs a session in the selected non-Git project instead of the filesystem root", async ({ page }) => {
+  const first = await createProject("plain-first", "none")
+  const selected = await createProject("plain-selected", "none")
+  const check = observeRealServer(page)
+  await openRestoredDraft(page, "draft_non_git", first, [first, selected])
+  const titlebar = page.locator("[data-titlebar-tabs-host]")
+
+  const trigger = page.locator('[data-action="prompt-project"]')
+  await expect(trigger.getByText("plain-first", { exact: true })).toBeVisible()
+  await trigger.click()
+  await page.getByRole("menuitemradio").filter({ has: page.getByText("plain-selected", { exact: true }) }).click()
+  await expect(trigger.getByText("plain-selected", { exact: true })).toBeVisible()
+  await expect(page.locator('[data-component="prompt-git-status"]')).toHaveText("No Git")
+  await expect(page.locator('[data-action="prompt-model"]')).toContainText("Isolated E2E Model")
+
+  const [created] = await Promise.all([
+    page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return (
+        url.origin === backendOrigin &&
+        /^\/(?:api\/)?session$/.test(url.pathname) &&
+        response.request().method() === "POST"
+      )
+    }),
+    submit(page, "Non-Git project cwd regression"),
+  ])
+  expect(created.ok()).toBe(true)
+  const body = await created.json()
+  const id = (body.data ?? body).id as string
+  expect(id).toMatch(/^ses_/)
+  // The pre-fix session can be created at `/`. Do not send a shell command until placement is verified.
+  expect((await sessionInfo(id, selected)).data).toEqual({ id, location: { directory: selected } })
+  await expect(page).toHaveURL(new RegExp(`/session/${id}$`))
+  await expect(page.getByText("Unmatched fake-provider request", { exact: true })).toBeVisible()
+
+  const composer = page.locator('[data-component="prompt-input-v2"]')
+  const editor = composer.locator('[data-component="prompt-input"]')
+  await expect(composer.getByRole("button", { name: "Stop", exact: true })).toBeHidden()
+  await expect(editor).toBeEditable()
+  await editor.press("Control+Shift+x")
+  await expect(composer.getByText(/^Enter shell command/)).toBeVisible()
+  const command = "pwd -P"
+  await submit(page, command)
+  await expect
+    .poll(async () => {
+      const messages = (await sessionMessages(id, selected)).data
+      return messages
+        .flatMap((message) => message.parts ?? [])
+        .filter((part) => part.type === "tool" && part.tool === "bash" && part.state?.input?.command === command)
+        .map((part) => part.state?.output?.trim())
+    })
+    .toEqual([selected])
+
+  const activeTab = titlebar.locator('[data-titlebar-tab-slot][data-active="true"]')
+  await expect(activeTab.locator("[data-titlebar-tab-link]")).toHaveAttribute(
+    "href",
+    new RegExp(`/session/${id}(?:[?#]|$)`),
+  )
+  await titlebar.getByRole("button", { name: "New session", exact: true }).click()
+  await expect(page).toHaveURL(/\/new-session\?draftId=/)
+  await expect(trigger.getByText("plain-selected", { exact: true })).toBeVisible()
+  check()
+})
+
+test("prepares a named workspace in the owning repository of a linked draft", async ({ page }) => {
+  const main = await createProject("linked-draft-owner")
+  const linked = await createLinkedWorktree(main, "linked-draft")
+  const mainHead = await git(main, "rev-parse", "HEAD")
+  expect(await git(linked, "rev-parse", "HEAD")).not.toBe(mainHead)
+
+  const check = observeRealServer(page)
+  await openRestoredDraft(page, "draft_linked_owner", linked, [main])
+  await page.getByRole("button", { name: path.basename(linked), exact: true }).click()
+  await page.getByRole("menuitem", { name: "New workspace", exact: true }).click()
+  const naming = page.getByRole("dialog", { name: "New workspace" })
+  await naming.getByRole("textbox", { name: "Workspace name" }).fill("Owning repo")
+  await naming.getByRole("button", { name: "Create", exact: true }).click()
+  await expect(page.getByRole("button", { name: "owning-repo", exact: true })).toBeVisible()
+  await expect(page.locator('[data-action="prompt-model"]')).toContainText("Isolated E2E Model")
+
+  await submit(page, "E2E_CANONICAL_HEAD")
+  await expect(page).toHaveURL(/\/session\/ses_[^/]+$/)
+  const { data } = await sessionInfo(sessionID(page), main)
+  expect(data.location.directory).not.toBe(main)
+  expect(data.location.directory).not.toBe(linked)
+  expect(await git(data.location.directory, "rev-parse", "HEAD")).toBe(mainHead)
+  check()
 })
 
 test("creates a New workspace from the canonical HEAD when its draft starts in a linked worktree", async ({ page }) => {

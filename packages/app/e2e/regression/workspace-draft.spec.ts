@@ -606,12 +606,13 @@ test("Stop releases a submitting draft and retry joins held discovery", async ({
   await expect(page).toHaveURL(/\/session\/ses_created_existing$/)
 })
 
-test("does not submit a removed worktree while its refresh is pending", async ({ page }) => {
+test("does not submit a removed worktree while refreshing its draft directory", async ({ page }) => {
   let startRefresh!: () => void
   let releaseRefresh!: () => void
   const refreshStarted = new Promise<void>((resolve) => (startRefresh = resolve))
   const refreshRelease = new Promise<void>((resolve) => (releaseRefresh = resolve))
   const input = await open(page, {
+    directory: sandbox,
     worktree: sandbox,
     worktrees: [sandbox],
     refreshedWorktrees: [],
@@ -629,6 +630,11 @@ test("does not submit a removed worktree while its refresh is pending", async ({
   await expect(page.getByRole("button", { name: "Stop" })).toBeVisible()
   expect(creates).toEqual([])
   releaseRefresh()
+  await expect(page.getByRole("button", { name: "Local" })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible()
+  await expect(input).toHaveText("submit after removed workspace refresh")
+  expect(creates).toEqual([])
+  await input.press("Enter")
   await expect.poll(() => creates).toHaveLength(1)
   expect(new URL(creates[0]!).searchParams.get("directory")).toBe(root)
   await expect(page).toHaveURL(/\/session\/ses_created_local$/)
@@ -654,12 +660,66 @@ test("shows and submits to a linked checkout when V1 registered it as Local", as
   expect(await submittedDirectory(page, text)).toBe(sandbox)
 })
 
+test("uses the independent repository when another project still lists it as a sandbox", async ({ page }) => {
+  const nested = { ...otherProject, worktree: `${root}/nested` }
+  const input = await open(page, {
+    directory: nested.worktree,
+    worktree: "main",
+    projects: [{ ...project, sandboxes: [nested.worktree] }, nested],
+  })
+  await expect(page.locator('[data-action="prompt-project"]').getByText(nested.name, { exact: true })).toBeVisible()
+  const text = "send to the independent nested repository"
+  await input.fill(text)
+  expect(await submittedDirectory(page, text)).toBe(nested.worktree)
+})
+
 test("reselecting the same project does not clear the workspace selection", async ({ page }) => {
-  await open(page, { worktree: sandbox, projects: [project, otherProject] })
+  await open(page, {
+    directory: sandbox,
+    worktree: sandbox,
+    projects: [{ ...project, sandboxes: [sandbox] }, otherProject],
+  })
   await page.locator('[data-action="prompt-project"]').click()
-  await page.getByRole("menuitemradio", { name: project.name, exact: true }).click()
+  const selected = page.getByRole("menuitemradio", { name: project.name, exact: true })
+  await expect(selected).toBeChecked()
+  await selected.click()
   await expect(page.getByRole("menuitemradio", { name: project.name, exact: true })).toBeHidden()
   await expect(page.getByRole("button", { name: "workspace-draft-project-existing", exact: true })).toBeVisible()
+  await nameWorkspace(page, "workspace-draft-project-existing", "Keep this name")
+  await page.locator('[data-action="prompt-project"]').click()
+  await selected.click()
+  await expect(selected).toBeHidden()
+  await expect(workspaceButton(page, "keep-this-name")).toBeVisible()
+})
+
+test("does not show an independent clone as the project of a linked checkout", async ({ page }) => {
+  const clone = { ...otherProject, id: project.id, sandboxes: [sandbox] }
+  await open(page, { directory: sandbox, projects: [clone] })
+  const trigger = page.locator('[data-action="prompt-project"]')
+  await expect(trigger).toHaveText(sandbox)
+  await trigger.click()
+  await expect(page.getByRole("menuitemradio", { name: clone.name })).toBeVisible()
+  await expect(page.getByRole("menuitemradio", { checked: true })).toHaveCount(0)
+})
+
+test("shows no selected project for an unmatched draft until the first project is chosen", async ({ page }) => {
+  const directory = `${root}-unopened`
+  const input = await open(page, { directory, projects: [project, otherProject] })
+  const trigger = page.locator('[data-action="prompt-project"]')
+  await expect(trigger).toHaveText(directory)
+  await trigger.click()
+  const checked = page.getByRole("menuitemradio", { checked: true })
+  const first = page.getByRole("menuitemradio", { name: project.name, exact: true })
+  await expect(first).toBeVisible()
+  await expect(checked).toHaveCount(0)
+  await first.click()
+  await expect(trigger.getByText(project.name, { exact: true })).toBeVisible()
+  await trigger.click()
+  await expect(checked).toHaveAccessibleName(project.name)
+  await page.keyboard.press("Escape")
+  const text = "send after explicitly choosing the first project"
+  await input.fill(text)
+  expect(await submittedDirectory(page, text)).toBe(root)
 })
 
 test("switches projects without carrying the prior project's workspace selection", async ({ page }) => {
@@ -825,6 +885,11 @@ test("revalidates an external workspace after its sending-time refresh fails", a
   )
   await input.press("Enter")
   await retryDiscovery
+  await expect(page.getByRole("button", { name: "Local" })).toBeVisible()
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible()
+  await expect(input).toHaveText("do not send to a stale external workspace")
+  expect(creates).toEqual([])
+  await input.press("Enter")
   await expect.poll(() => creates).toHaveLength(1)
   expect(new URL(creates[0]!).searchParams.get("directory")).toBe(root)
   await expect(page).toHaveURL(/\/session\/ses_created_local$/)

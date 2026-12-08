@@ -15,7 +15,7 @@ import { useSDK } from "@/context/sdk"
 import { useSync } from "@/context/sync"
 import { useTabs } from "@/context/tabs"
 import { useProviders } from "@/hooks/use-providers"
-import { pathKey } from "@/utils/path-key"
+import { checkoutKey, pathKey } from "@/utils/path-key"
 
 export function createPromptInputController(input: {
   sessionKey: Accessor<string>
@@ -72,6 +72,14 @@ export function createPromptProjectControls() {
   const [search] = useSearchParams<{ draftId?: string }>()
   const projectServer = () => serverSDK().server
   const projectServerCtx = createMemo(() => global.ensureServerCtx(projectServer()))
+  const linkedProjectDirectory = createMemo(() => {
+    const ctx = projectServerCtx()
+    const key = (path: string) => checkoutKey(path, ctx.sync.gitCheckoutPathStyle())
+    const directory = key(sdk().directory)
+    const owner = ctx.sync.gitCheckouts().find((item) => item.linked.some((path) => key(path) === directory))
+    if (!owner) return
+    return ctx.projects.list().find((project) => key(project.worktree) === key(owner.primary))?.worktree
+  })
   const projects = createMemo(() => {
     if (server.list.length <= 1) {
       return search.draftId ? projectServerCtx().projects.list() : layout.projects.list()
@@ -134,6 +142,7 @@ export function createPromptProjectControls() {
   return createMemo<PromptProjectControls>(() => ({
     available: projects(),
     directory: sdk().directory,
+    linkedProjectDirectory: linkedProjectDirectory(),
     server: server.list.length > 1 ? ServerConnection.key(projectServer()) : undefined,
     select: selectProject,
     add: addProject,

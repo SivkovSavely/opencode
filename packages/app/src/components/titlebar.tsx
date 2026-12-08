@@ -220,7 +220,7 @@ export function Titlebar(props: {
             const tabs = useTabs()
             const tabsStore = () => tabs.store
             const tabsStoreActions = tabs
-            const [lineage] = createResource(
+            const [resolvedLineage] = createResource(
               () => {
                 const route = layout.route()
                 if (route.type !== "session") return undefined
@@ -229,9 +229,15 @@ export function Titlebar(props: {
                   .find((item) => ServerConnection.key(item) === (route.server ?? server.key))
                 return conn ? { route, sync: global.ensureServerCtx(conn).sync } : undefined
               },
-              ({ route, sync }) => sync.session.lineage.resolve(route.sessionId).catch(() => undefined),
+              async ({ route, sync }) => {
+                const lineage = await sync.session.lineage.resolve(route.sessionId).catch(() => undefined)
+                return { route, lineage }
+              },
             )
-            const session = () => lineage()?.session
+            const lineage = () => {
+              const resolved = resolvedLineage()
+              if (resolved?.route === layout.route()) return resolved.lineage
+            }
 
             const matchRoute = (route: LayoutRoute) => {
               if (route.type === "home") return
@@ -275,8 +281,9 @@ export function Titlebar(props: {
 
             const openNewTab = (groupID?: string) => {
               const route = layout.route()
-              const activeSession = session()
-              if (route.type === "session" && activeSession) {
+              if (route.type === "session") {
+                const activeSession = lineage()?.session
+                if (!activeSession?.directory) return
                 const sessionTab = {
                   type: "session" as const,
                   server: route.server ?? server.key,
@@ -293,25 +300,19 @@ export function Titlebar(props: {
                 tabs.newDraft({ server: activeTab.server, directory: activeTab.directory }, "", model, groupID)
                 return
               }
+              if (route.type !== "home") return
 
-              if (route.type === "home") {
-                const selection = layout.home.selection()
-                const conn = global.servers.list().find((item) => ServerConnection.key(item) === selection.server)
-                const project = conn
-                  ? global
-                      .ensureServerCtx(conn)
-                      .projects.list()
-                      .find((item) => item.worktree === selection.directory)
-                  : undefined
-                if (conn && project) {
-                  tabs.newDraft(
-                    { server: ServerConnection.key(conn), directory: project.worktree },
-                    "",
-                    undefined,
-                    groupID,
-                  )
-                  return
-                }
+              const selection = layout.home.selection()
+              const conn = global.servers.list().find((item) => ServerConnection.key(item) === selection.server)
+              const project = conn
+                ? global
+                    .ensureServerCtx(conn)
+                    .projects.list()
+                    .find((item) => item.worktree === selection.directory)
+                : undefined
+              if (conn && project) {
+                tabs.newDraft({ server: ServerConnection.key(conn), directory: project.worktree }, "", undefined, groupID)
+                return
               }
 
               const current = layout.projects.list()[0]

@@ -70,7 +70,8 @@ let search: { draftId?: string } = {}
 let selected = "/repo/worktree-a"
 let draftDirectory = "/repo/main"
 let draftProject = "/repo"
-let project: { id: string; worktree: string; vcs: string } | undefined
+let draftServer = "project-server"
+let project: { id: string; worktree: string; vcs?: string } | undefined
 let variant: string | undefined
 let selectedVariant: string | null | undefined
 let admittedModel: Extract<Message, { role: "user" }>["model"] | undefined
@@ -87,6 +88,7 @@ let sessionIDOverride: string | undefined
 let worktreeCreateError: Error | undefined
 let worktreeCreateReady: boolean | undefined
 let strictCheckoutSupported = true
+let gitCheckouts: { primary: string; linked: string[] }
 let onPromptStarted: () => void = () => undefined
 let onImageEncodingStarted: () => void = () => undefined
 let imageGate: Promise<void> | undefined
@@ -243,6 +245,7 @@ const clientFor = (directory: string) => {
       abort: async () => ({ data: undefined }),
     },
     vcs: { get: async () => ({ data: { branch: "main", checkoutRoot: strictCheckoutSupported || undefined } }) },
+    path: { get: async () => ({ data: { home: "/home", gitCheckouts } }) },
     worktree: {
       create: async (input: unknown) => {
         createdWorktrees.push(input)
@@ -354,7 +357,7 @@ beforeAll(async () => {
 
   mock.module("@/context/tabs", () => ({
     useTabs: () => ({
-      draft: (draftID: string) => ({ draftID, server: "project-server", directory: draftProject }),
+      draft: (draftID: string) => ({ draftID, server: draftServer, directory: draftProject }),
       state: (tab: { draftID: string }, name: string, init: () => unknown) => {
         const key = JSON.stringify([tab.draftID, name])
         if (!draftState.has(key)) draftState.set(key, init())
@@ -540,7 +543,9 @@ beforeEach(() => {
   selected = "/repo/worktree-a"
   draftDirectory = "/repo/main"
   draftProject = "/repo"
+  draftServer = "project-server"
   project = { id: "project", worktree: "/repo/main", vcs: "git" }
+  gitCheckouts = { primary: "/repo/main", linked: ["/repo/worktree-a"] }
   variant = undefined
   selectedVariant = undefined
   parentID = undefined
@@ -1653,6 +1658,93 @@ describe("native queue submission", () => {
 })
 
 describe("prompt submit worktree selection", () => {
+  test.each(["/plain/one", "/plain/two", "/"])("keeps %s as the destination of a global project draft", async (directory) => {
+    project = { id: "global", worktree: "/" }
+    draftDirectory = directory
+    selected = "main"
+
+    await createSubmit().handleSubmit(new Event("submit"))
+
+    expect(createdSessions).toEqual([directory])
+    expect(sessionCreateCallers).toEqual([directory])
+    expect(sentPrompts).toEqual([directory])
+  })
+
+  test.each(["steer", "queue"] as const)("reuses the same session on %s retry after non-Git metadata loads", async (delivery) => {
+    draftDirectory = draftProject = "/plain/project"
+    search.draftId = "draft-a"
+    currentPathname = "/new-session"
+    project = undefined
+    selected = "main"
+    promptError = queueError = new Error("offline")
+    const submit = createSubmit()
+    await submit.handleSubmit(new Event("submit"), delivery)
+    expect(promptValue).toEqual([text("ls")])
+
+    promptError = queueError = undefined
+    project = { id: "global", worktree: "/" }
+    await submit.handleSubmit(new Event("submit"), delivery)
+
+    expect(createdSessions).toEqual([draftDirectory])
+    if (delivery === "steer") expect(sentPrompts).toEqual([draftDirectory, draftDirectory])
+    if (delivery === "queue") {
+      expect(queuedInputs).toHaveLength(2)
+      expect(queuedInputs[0]).toMatchObject({ directory: draftDirectory, sessionID: "session-1" })
+      expect(queuedInputs[1]).toEqual(queuedInputs[0])
+    }
+  })
+
+  test.each(["directory", "server"])("does not validate a workspace after the draft changes %s", async (change) => {
+    search.draftId = "draft-a"
+    currentPathname = "/new-session"
+    const selection = Promise.withResolvers<string>()
+    const request = createSubmit({ newSessionWorktree: () => selection.promise }).handleSubmit(new Event("submit"))
+    if (change === "directory") draftProject = "/other/project"
+    if (change === "server") draftServer = "other-server"
+    selection.resolve("/repo/worktree-a")
+    await request
+
+    expect(createdSessions).toEqual([])
+    expect(promptValue).toEqual([text("ls")])
+  })
+
+  test("reports a failed workspace lookup and keeps the draft", async () => {
+    const submit = createSubmit({ newSessionWorktree: () => Promise.reject(new Error("offline")) })
+    await submit.handleSubmit(new Event("submit"))
+    expect(createdSessions).toEqual([])
+    expect(promptValue).toEqual([text("ls")])
+    expect(toasts).toContainEqual(expect.objectContaining({ title: "common.requestFailed" }))
+  })
+
+  test.each(["main", "create"])("does not resolve %s using a stale repository owner", async (destination) => {
+    draftDirectory = "/repo/main/independent"
+    gitCheckouts = { primary: draftDirectory, linked: [] }
+    selected = destination
+    await createSubmit().handleSubmit(new Event("submit"))
+
+    expect(createdSessions).toEqual([])
+    expect(createdWorktrees).toEqual([])
+    expect(promptValue).toEqual([text("ls")])
+    expect(toasts).toContainEqual(expect.objectContaining({ title: "common.requestFailed" }))
+  })
+
+  test.each([false, true])("rejects a replaced linked workspace (pending session: %s)", async (retry) => {
+    const submit = createSubmit()
+    if (retry) {
+      promptError = new Error("offline")
+      await submit.handleSubmit(new Event("submit"))
+      promptError = undefined
+    }
+    gitCheckouts = { primary: "/repo/main", linked: [] }
+
+    await submit.handleSubmit(new Event("submit"))
+
+    expect(createdSessions).toEqual(retry ? [selected] : [])
+    expect(sentPrompts).toEqual(retry ? [selected] : [])
+    expect(promptValue).toEqual([text("ls")])
+    expect(toasts).toContainEqual(expect.objectContaining({ title: "common.requestFailed" }))
+  })
+
   test("captures the confirmed name before asynchronous selection and uses the returned collision directory", async () => {
     const selection = Promise.withResolvers<string>()
     let name = "review-fixes"
@@ -2362,6 +2454,7 @@ describe("prompt submit worktree selection", () => {
     await submit.handleSubmit(event)
     prompt.set([{ type: "text", content: "pwd", start: 0, end: 3 }])
     selected = "/repo/worktree-b"
+    gitCheckouts.linked.push(selected)
     await submit.handleSubmit(event)
 
     expect(createdClients).toEqual(["/repo/worktree-a", "/repo/worktree-b"])
