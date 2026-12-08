@@ -2059,6 +2059,9 @@ for (const childTool of ["batch_read", "bash"] as const)
         }
         expect(appliedReceipt.children).toEqual([])
         yield* SessionHandoffStore.appendReceipt({ db }, request, recorded, appliedReceipt)
+        yield* db.run(sql`INSERT INTO session_handoff_root
+        (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
+        VALUES ('root','prior-reservation','terminal','prior-queue','prior-user','prior-enrollment')`)
         yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
         VALUES ('prior-root-result','root',6,6,'{"role":"assistant","parentID":"prior-user","finish":"stop","time":{"completed":6}}')`)
         yield* SessionHandoffStore.appendAssistant({ db }, priorKey, {
@@ -2125,9 +2128,12 @@ for (const childTool of ["batch_read", "bash"] as const)
           enrolled_request_id: "later-enrollment",
         })
         const later = yield* SessionHandoffRecovery.inspect({ db }, "root", dead, currentProbe, currentKey)
-        const laterChild = later.descendants.find((child) => child.childSessionID === childSessionID)
-        if (!laterChild) throw new Error("Missing later historical child projection")
-        expect(later.descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
+        expect(later.descendants.find((child) => child.childSessionID === childSessionID)).toBeUndefined()
+        expect(later.interruptedResources).toEqual([])
+        const prior = yield* SessionHandoffRecovery.inspect({ db }, "root", dead, currentProbe, priorKey)
+        const priorChild = prior.descendants.find((child) => child.childSessionID === childSessionID)
+        if (!priorChild) throw new Error("Missing prior-generation historical child projection")
+        expect(priorChild).toMatchObject({
           proof: "verified",
           state: "terminal",
           resultAssistantMessageID: "prior-child-result",
@@ -2141,9 +2147,6 @@ for (const childTool of ["batch_read", "bash"] as const)
             },
           ],
         })
-        expect(later.interruptedResources).toContainEqual(
-          expect.objectContaining({ partID: "prior-root-bash", liveness: "dead", effect: "uncertain" }),
-        )
         const execution = yield* SessionHandoffRecovery.inspect(
           { db },
           "root",
@@ -2154,17 +2157,8 @@ for (const childTool of ["batch_read", "bash"] as const)
           "execution",
         )
         expect(execution.descendantDigest).toBe(later.descendantDigest)
-        expect(execution.descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
-          proof: "verified",
-          state: "terminal",
-          resultAssistantMessageID: "prior-child-result",
-          resultState: childTool === "bash" ? "completed" : "uncertain",
-          fence: 3,
-          interruptedResources: [],
-        })
-        expect(execution.interruptedResources).toContainEqual(
-          expect.objectContaining({ partID: "prior-root-bash", liveness: "dead", effect: "uncertain" }),
-        )
+        expect(execution.descendants).toEqual([])
+        expect(execution.interruptedResources).toEqual([])
         const continued = yield* SessionHandoffRecovery.claim(
           { db },
           {
@@ -2183,30 +2177,30 @@ for (const childTool of ["batch_read", "bash"] as const)
           yield* db.get(sql`SELECT fence,owner_instance FROM runtime_execution WHERE session_id=${childSessionID}`),
         ).toEqual({ fence: 3, owner_instance: "prior-child-owner" })
         const project = (owner: (sessionID: string) => Effect.Effect<SessionHandoffRecovery.Liveness> = dead) =>
-          SessionHandoffRecovery.inspect({ db }, "root", owner, currentProbe, currentKey, undefined, "execution")
+          SessionHandoffRecovery.inspect({ db }, "root", owner, currentProbe, priorKey)
         const live = (id: string) => Effect.succeed(id === childSessionID ? ("live" as const) : ("dead" as const))
         expect(
           (yield* project(live)).descendants.find((child) => child.childSessionID === childSessionID),
         ).toMatchObject({
-          proof: "ambiguous_lineage",
+          proof: "verified",
           ownerLiveness: "live",
-          interruptedResources: laterChild.interruptedResources,
+          interruptedResources: priorChild.interruptedResources,
         })
         yield* db.run(sql`INSERT INTO session_handoff_control
         (session_id,queue_id,user_message_id,reservation,state,pending_request_id,data)
         VALUES ('root','queue','user','later-reservation','active','pending-later-control',
           '{"recoveryRevision":1,"identity":{"revision":0,"contextDigest":"pending","ownerLineage":"lineage","ownerInstance":"later-root-owner","fence":10}}')`)
         expect((yield* project()).descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
-          proof: "ambiguous_lineage",
-          interruptedResources: laterChild.interruptedResources,
+          proof: "verified",
+          interruptedResources: priorChild.interruptedResources,
         })
         yield* db.run(sql`DELETE FROM session_handoff_control WHERE session_id='root' AND queue_id='queue'`)
         yield* db.run(sql`INSERT INTO session_queue
         (id,session_id,delivery,state,position,payload,submission,time_created)
         VALUES ('pending-child-queue',${childSessionID},'queue','pending',0,'{"kind":"prompt"}','{}',5)`)
         expect((yield* project()).descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
-          proof: "ambiguous_lineage",
-          interruptedResources: laterChild.interruptedResources,
+          proof: "ambiguous_input",
+          interruptedResources: priorChild.interruptedResources,
         })
         yield* db.run(sql`DELETE FROM session_queue WHERE id='pending-child-queue'`)
         yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
@@ -2223,7 +2217,7 @@ for (const childTool of ["batch_read", "bash"] as const)
           },
         })})`)
         expect((yield* project()).descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
-          proof: "ambiguous_lineage",
+          proof: "verified",
           resultState: "uncertain",
           interruptedResources: [
             {
@@ -2239,7 +2233,7 @@ for (const childTool of ["batch_read", "bash"] as const)
           sql`UPDATE part SET data=json_set(data,'$.callID','changed-read-call') WHERE id='prior-child-interrupted'`,
         )
         expect((yield* project()).descendants.find((child) => child.childSessionID === childSessionID)).toMatchObject({
-          proof: "ambiguous_lineage",
+          proof: "verified",
           interruptedResources: [
             {
               partID: "prior-child-interrupted",
@@ -2263,20 +2257,17 @@ for (const childTool of ["batch_read", "bash"] as const)
         yield* db.run(sql`UPDATE part SET data=json_set(data,'$.callID','prior-read-call') WHERE id='prior-child-interrupted'`)
         yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0 WHERE session_id='root'`)
         yield* db.run(sql`UPDATE session_handoff_root SET state='terminal' WHERE session_id='root'`)
-        yield* db.run(sql`INSERT INTO session_handoff_root
-        (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
-        VALUES ('root','reservation','terminal','prior-queue','prior-user','prior-enrollment')`)
         yield* db.run(sql`INSERT INTO session_queue
         (id,session_id,delivery,state,position,payload,submission,time_created)
         VALUES ('successor-pending','root','queue','pending',0,'{"kind":"prompt"}','immutable-successor-input',7)`)
         yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id) VALUES
-        ('root','reservation','root'),('root','reservation',${childSessionID})`)
+        ('root','later-reservation','root'),('root','later-reservation',${childSessionID})`)
         expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "later", dead)).toEqual([])
         expect(yield* SessionHandoffRecovery.held({ db }, "root")).toBe(false)
         expect(yield* SessionHandoffRecovery.held({ db }, childSessionID)).toBe(false)
         expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([])
         expect(yield* db.all(sql`SELECT id,state,position,message_id,submission FROM session_queue WHERE id='successor-pending'`))
-          .toEqual([
+        .toEqual([
             {
               id: "successor-pending",
               state: "pending",
@@ -2284,24 +2275,311 @@ for (const childTool of ["batch_read", "bash"] as const)
               message_id: null,
               submission: "immutable-successor-input",
             },
-          ])
+        ])
         yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id) VALUES
-        ('root','reservation','root'),('root','reservation',${childSessionID})`)
+        ('root','prior-reservation','root'),('root','prior-reservation',${childSessionID})`)
         expect(
           yield* SessionHandoffRecovery.installStartupHolds({ db }, "later", () => Effect.succeed("unknown" as const)),
         ).toEqual([childSessionID, "root"])
         expect(yield* SessionHandoffRecovery.held({ db }, childSessionID)).toBe(true)
         expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "later", dead)).toEqual([])
+        expect(yield* db.all(sql`SELECT root_session_id,reservation,session_id FROM session_handoff_recovery_hold`)).toEqual([])
         expect(yield* SessionHandoffRecovery.held({ db }, childSessionID)).toBe(false)
         yield* db.run(sql`UPDATE part SET data=json_set(data,'$.state.metadata.interruptionNoticeRequestID','missing-notice')
         WHERE id IN ('prior-root-bash','prior-child-interrupted')`)
         yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id) VALUES
-        ('root','reservation','root'),('root','reservation',${childSessionID})`)
+        ('root','prior-reservation','root'),('root','prior-reservation',${childSessionID})`)
         expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "later", dead)).toEqual([childSessionID, "root"])
         expect(yield* SessionHandoffRecovery.held({ db }, childSessionID)).toBe(true)
       }),
     )
   })
+
+test("successor startup scope excludes a prior child with multiple old Task links but retains cross-generation reuse", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/successor-generation-scope.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedLinked(db, tmp.path)
+      yield* db.run(sql`UPDATE runtime_execution SET state='completed'`)
+      yield* db.run(sql`UPDATE part SET data=json_set(data,'$.state.status','completed','$.state.output','prior returned') WHERE id='task'`)
+      const reused = "reused-child"
+      const reusedUser = "reused-child-user"
+      const model = { providerID: "synthetic", modelID: "reviewer", variant: "max" }
+      yield* db.run(sql`INSERT INTO session (id,project_id,parent_id,slug,directory,title,version,agent,metadata,permission,time_created,time_updated)
+        VALUES (${reused},'project','root',${reused},${tmp.path},'reused','1','reviewer',${JSON.stringify({ task: {
+          parentSessionId: "root",
+          parentMessageID: "assistant",
+          parentCallID: "reused-old-call",
+          messageID: reusedUser,
+          model,
+          variant: "max",
+        } })},'[]',1,1)`)
+      yield* db.run(sql`INSERT INTO runtime_execution
+        (id,session_id,directory,owner_lineage,owner_instance,fence,state,desired_active,parent_session_id,parent_message_id,parent_call_id,parent_mode,time_created,time_updated)
+        VALUES (${reused},${reused},${tmp.path},'lineage','reused-owner',3,'completed',0,'root','assistant','reused-old-call','foreground',1,1)`)
+      yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+        ('prior-assistant-second','root',3,3,'{"role":"assistant","parentID":"user"}'),
+        (${reusedUser},${reused},3,3,${JSON.stringify({ role: "user", agent: "reviewer", model, variant: "max" })}),
+        ('later-user','root',10,10,'{"role":"user","agent":"build"}'),
+        ('later-assistant','root',11,11,'{"role":"assistant","parentID":"later-user"}')`)
+      yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+        ('prior-task-second','prior-assistant-second','root',3,3,${JSON.stringify({
+          type: "tool",
+          tool: "task",
+          callID: "prior-second-call",
+          state: {
+            status: "completed",
+            input: { prompt: "review", subagent_type: "reviewer", task_id: "child" },
+            metadata: {
+              parentSessionId: "root",
+              parentMessageID: "prior-assistant-second",
+              parentCallID: "prior-second-call",
+              messageID: "child-user",
+              model,
+              variant: "max",
+              sessionId: "child",
+            },
+            output: "prior child reused",
+          },
+        })}),
+        ('reused-task-old','assistant','root',4,4,${JSON.stringify({
+          type: "tool",
+          tool: "task",
+          callID: "reused-old-call",
+          state: {
+            status: "completed",
+            input: { prompt: "reused review", subagent_type: "reviewer", task_id: reused },
+            metadata: {
+              parentSessionId: "root",
+              parentMessageID: "assistant",
+              parentCallID: "reused-old-call",
+              messageID: reusedUser,
+              model,
+              variant: "max",
+              sessionId: reused,
+            },
+            output: "reused in prior generation",
+          },
+        })}),
+        ('reused-task-later','later-assistant','root',11,11,${JSON.stringify({
+          type: "tool",
+          tool: "task",
+          callID: "reused-later-call",
+          state: {
+            status: "completed",
+            input: { prompt: "reused review again", subagent_type: "reviewer", task_id: reused },
+            metadata: {
+              parentSessionId: "root",
+              parentMessageID: "later-assistant",
+              parentCallID: "reused-later-call",
+              messageID: reusedUser,
+              model,
+              variant: "max",
+              sessionId: reused,
+            },
+            output: "reused in successor generation",
+          },
+        })})`)
+      const later = { sessionID: "root", queueID: "later-queue", userMessageID: "later-user" }
+      yield* SessionHandoffStore.persistAction({ db }, {
+        ...later,
+        directory: tmp.path,
+        baselineSelection: { ...model, variant: "default" },
+        createdAt: 10,
+      })
+      yield* SessionHandoffStore.appendAssistant({ db }, later, {
+        kind: "ordinary",
+        messageID: "later-assistant",
+        parentUserMessageID: later.userMessageID,
+        authorizationUserMessageID: later.userMessageID,
+        epochSequence: 0,
+        controlRequestID: null,
+        selection: { ...model, variant: "default" },
+        selectionEvidence: "persisted_message",
+        dispatch: "completed",
+      })
+      yield* db.run(sql`INSERT INTO session_handoff_root (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
+        VALUES ('root','successor-reservation','terminal','later-queue','later-user','later-enrollment')`)
+      const view = yield* SessionHandoffRecovery.inspect(
+        { db },
+        "root",
+        () => Effect.succeed("dead" as const),
+        undefined,
+        { queueID: later.queueID, userMessageID: later.userMessageID },
+      )
+      expect(view.descendants.map((child) => child.childSessionID)).toContain(reused)
+      expect(view.descendants.map((child) => child.childSessionID)).not.toContain("child")
+    }),
+  )
+})
+
+function seedQuietHistoricalSuccessor(
+  db: SessionHandoffRecovery.Connection["db"],
+  directory: string,
+  resultFinish: "stop" | "tool-calls",
+) {
+  return Effect.gen(function* () {
+    yield* seedLinked(db, directory)
+    const model = { providerID: "synthetic", modelID: "reviewer", variant: "max" }
+    const secondTask = {
+      parentSessionId: "root",
+      parentMessageID: "assistant-second",
+      parentCallID: "call-second",
+      messageID: "child-user-second",
+      model,
+      variant: "max",
+      sessionId: "child",
+    }
+    yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=1 WHERE session_id='root'`)
+    yield* db.run(sql`UPDATE runtime_execution SET state='completed',desired_active=0,
+      parent_message_id='assistant-second',parent_call_id='call-second' WHERE session_id='child'`)
+    yield* db.run(sql`UPDATE session_handoff_root SET state='terminal' WHERE session_id='root'`)
+    yield* db.run(sql`UPDATE part SET data=json_set(data,'$.state.status','completed','$.state.output','prior returned') WHERE id='task'`)
+    yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+      ('user','root',0,0,${JSON.stringify({ role: "user", agent: "reviewer", model, variant: "max", time: { created: 0 } })}),
+      ('assistant-second','root',1,1,'{"role":"assistant","parentID":"user","finish":"tool-calls","time":{"created":1}}'),
+      ('child-result-first','child',3,3,'{"role":"assistant","parentID":"child-user","agent":"reviewer","providerID":"synthetic","modelID":"reviewer","finish":"stop","cost":0,"time":{"created":3,"completed":3}}'),
+      ('child-user-second','child',4,4,${JSON.stringify({ role: "user", agent: "reviewer", model, variant: "max", time: { created: 4 } })}),
+      ('child-result','child',5,5,${JSON.stringify({
+        role: "assistant",
+        parentID: "child-user-second",
+        agent: "reviewer",
+        providerID: "synthetic",
+        modelID: "reviewer",
+        finish: resultFinish,
+        cost: 0,
+        time: { created: 5, completed: 5 },
+      })}),
+      ('later-user','root',10,10,'{"role":"user","agent":"reviewer","model":{"providerID":"synthetic","modelID":"reviewer","variant":"max"},"time":{"created":10}}'),
+      ('later-assistant','root',11,11,'{"role":"assistant","parentID":"later-user","agent":"reviewer","providerID":"synthetic","modelID":"reviewer","finish":"stop","cost":0,"time":{"created":11,"completed":11}}')`)
+    yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+      ('task-second','assistant-second','root',1,1,${JSON.stringify({
+        type: "tool",
+        tool: "task",
+        callID: "call-second",
+        state: {
+          status: "completed",
+          input: { prompt: "review second", subagent_type: "reviewer", task_id: "child" },
+          output: "second invocation returned",
+          metadata: secondTask,
+        },
+      })}),
+      ('child-first-result-part','child-result-first','child',3,3,'{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}'),
+      ('child-text-second','child-user-second','child',4,4,'{"type":"text","text":"review second"}'),
+      ('child-result-part','child-result','child',5,5,${JSON.stringify({
+        type: "step-finish",
+        reason: resultFinish,
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      })}),
+      ('later-result-part','later-assistant','root',11,11,'{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}')`)
+    yield* SessionHandoffStore.appendAssistant({ db }, { sessionID: "root", queueID: "queue", userMessageID: "user" }, {
+      kind: "ordinary",
+      messageID: "assistant-second",
+      parentUserMessageID: "user",
+      authorizationUserMessageID: "user",
+      epochSequence: 0,
+      controlRequestID: null,
+      selection: model,
+      selectionEvidence: "persisted_message",
+      dispatch: "completed",
+    })
+    const later = { sessionID: "root", queueID: "later-queue", userMessageID: "later-user" }
+    const selection = { providerID: "synthetic", modelID: "reviewer", variant: "max" }
+    yield* SessionHandoffStore.persistAction({ db }, {
+      ...later,
+      directory,
+      baselineSelection: selection,
+      createdAt: 10,
+    })
+    yield* SessionHandoffStore.appendAssistant({ db }, later, {
+      kind: "ordinary",
+      messageID: "later-assistant",
+      parentUserMessageID: later.userMessageID,
+      authorizationUserMessageID: later.userMessageID,
+      epochSequence: 0,
+      controlRequestID: null,
+      selection,
+      selectionEvidence: "persisted_message",
+      dispatch: "completed",
+    })
+    yield* db.run(sql`INSERT INTO session_handoff_root (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
+      VALUES ('root','successor-reservation','terminal','later-queue','later-user','later-enrollment')`)
+    yield* db.run(sql`INSERT INTO session_queue_state (session_id,revision,paused,blocked)
+      VALUES ('root',1,0,1)`)
+    yield* db.run(sql`DELETE FROM session_handoff_recovery_hold WHERE root_session_id='root'`)
+    yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id) VALUES
+      ('root','successor-reservation','root'),('root','successor-reservation','child')`)
+  })
+}
+
+test("successor startup clears holds for a verified terminal quiet historical child", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/successor-quiet-cleanup.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedQuietHistoricalSuccessor(db, tmp.path, "stop")
+      const previous = yield* SessionHandoffRecovery.inspect(
+        { db },
+        "root",
+        () => Effect.succeed("dead" as const),
+        undefined,
+        { queueID: "queue", userMessageID: "user" },
+      )
+      expect(previous.descendants.find((child) => child.childSessionID === "child")).toMatchObject({
+        proof: "verified",
+        state: "terminal",
+        ownerLiveness: "dead",
+        resultState: "completed",
+        recoveryRevision: 0,
+        link: {
+          parentSessionID: "root",
+          parentAssistantMessageID: "assistant-second",
+          parentCallID: "call-second",
+          childUserMessageID: "child-user-second",
+          mode: "foreground",
+        },
+        interruptedResources: [],
+      })
+      expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "restarted", () => Effect.succeed("dead" as const)))
+        .toEqual([])
+      expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([])
+      expect(yield* SessionHandoffRecovery.held({ db }, "root")).toBe(false)
+      expect(yield* SessionHandoffRecovery.held({ db }, "child")).toBe(false)
+    }),
+  )
+})
+
+test("successor startup retains a quiet historical hold when its terminal result is uncertain", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/successor-quiet-hold.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedQuietHistoricalSuccessor(db, tmp.path, "tool-calls")
+      const previous = yield* SessionHandoffRecovery.inspect(
+        { db },
+        "root",
+        () => Effect.succeed("dead" as const),
+        undefined,
+        { queueID: "queue", userMessageID: "user" },
+      )
+      expect(previous.descendants.find((child) => child.childSessionID === "child")).toMatchObject({
+        proof: "ambiguous_input",
+        state: "terminal",
+        ownerLiveness: "dead",
+        resultState: "uncertain",
+        interruptedResources: [],
+      })
+      expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "restarted", () => Effect.succeed("dead" as const)))
+        .toEqual([])
+      expect(yield* db.all(sql`SELECT root_session_id,reservation,session_id FROM session_handoff_recovery_hold ORDER BY session_id`))
+        .toEqual([
+          { root_session_id: "root", reservation: "successor-reservation", session_id: "child" },
+          { root_session_id: "root", reservation: "successor-reservation", session_id: "root" },
+        ])
+      expect(yield* SessionHandoffRecovery.held({ db }, "root")).toBe(true)
+      expect(yield* SessionHandoffRecovery.held({ db }, "child")).toBe(true)
+    }),
+  )
+})
 
 test("recovery inspection bounds candidate-part visits on a large closure", async () => {
   await using tmp = await tmpdir()

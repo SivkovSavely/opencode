@@ -138,6 +138,7 @@ type Session = {
 type Message = { id: string; session_id: string; data: string; time_created: number; position: number }
 type Part = { id: string; message_id: string; session_id: string; data: string; time_created: number }
 type Generation = {
+  rowid?: number
   session_id: string
   reservation: string
   state: string
@@ -535,9 +536,8 @@ function generation<T extends Lineage>(data: T, root: Generation, roots: readonl
       .map((message) => message.id),
   )
   if (otherMessages.size === 0) return { data, ids: closure(data, root.session_id) }
-  // Exclude another generation only when every retained direct link agrees on
-  // its original parent assistant. Index those links once instead of decoding
-  // the root transcript for each candidate. Unknown links still count.
+  // Exclude another generation only when every direct Task link belongs to
+  // its other user messages. Multiple old invocations can reuse one child.
   const directParents = new Map<string, Set<unknown>>()
   const add = (child: string, parent: unknown) => {
     const parents = directParents.get(child)
@@ -559,8 +559,7 @@ function generation<T extends Lineage>(data: T, root: Generation, roots: readonl
         if (session.parent_id === root.session_id || task.parentSessionId === root.session_id)
           add(session.id, task.parentMessageID)
         const parents = directParents.get(session.id)
-        const parent = parents?.values().next().value
-        return parents?.size === 1 && typeof parent === "string" && otherMessages.has(parent)
+        return !!parents?.size && [...parents].every((parent) => typeof parent === "string" && otherMessages.has(parent))
       })
       .map((session) => session.id),
   )
@@ -580,7 +579,7 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
       Effect.gen(function* () {
         // Closing root input does not settle its Task dependencies or their pending delivery.
         const roots = yield* tx.all<Generation>(sql`
-       SELECT h.session_id, h.reservation, h.state, h.user_message_id, h.queue_id FROM session_handoff_root h
+        SELECT h.rowid AS rowid, h.session_id, h.reservation, h.state, h.user_message_id, h.queue_id FROM session_handoff_root h
        WHERE h.enrolled_request_id IS NOT NULL`)
         if (roots.length === 0) return []
         const data = yield* graph(
@@ -736,11 +735,109 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
             ) ||
             interrupted.some((part) => !noticedPartIDs.has(part.id))
           if (!needsHold) {
-            const scope = sql`(SELECT value FROM json_each(${JSON.stringify(ids)}))`
             const stale = yield* tx.all<{ session_id: string }>(sql`SELECT session_id
               FROM session_handoff_recovery_hold WHERE root_session_id=${root.session_id} AND reservation=${root.reservation}`)
-            if (stale.length && stale.every((item) => ids.includes(item.session_id))) {
-              const owners = yield* Effect.forEach(ids, (id) =>
+            const obsolete = new Set<string>()
+            const previousRoots = roots.filter(
+              (item) =>
+                item.session_id === root.session_id &&
+                item.rowid !== undefined &&
+                root.rowid !== undefined &&
+                item.rowid < root.rowid &&
+                item.state === "terminal" &&
+                !!item.queue_id &&
+                !!item.user_message_id,
+            )
+            for (const item of stale) {
+              if (ids.includes(item.session_id)) continue
+              for (const previous of previousRoots) {
+                if (!previous.queue_id || !previous.user_message_id) continue
+                const snapshot = yield* inspect(
+                  { db: tx },
+                  root.session_id,
+                  liveness ?? ((sessionID) =>
+                    Effect.succeed(
+                      data.runtimes.find((runtime) => runtime.session_id === sessionID)?.owner_instance === currentInstance
+                        ? ("live" as const)
+                        : ("unknown" as const),
+                    )),
+                  undefined,
+                  { queueID: previous.queue_id, userMessageID: previous.user_message_id },
+                ).pipe(Effect.catchTag("SessionHandoffRecoveryError", () => Effect.succeed(undefined)))
+                if (!snapshot) continue
+                const child = snapshot.descendants.find((candidate) => candidate.childSessionID === item.session_id)
+                const link = child?.link
+                if (
+                  !child ||
+                  !link ||
+                  link.parentSessionID !== root.session_id ||
+                  child.proof !== "verified" ||
+                  child.state !== "terminal" ||
+                  child.ownerLiveness !== "dead"
+                )
+                  continue
+                if (child.interruptedResources.length === 0) {
+                  const parent = data.messages.find(
+                    (candidate) =>
+                      candidate.session_id === root.session_id && candidate.id === link.parentAssistantMessageID,
+                  )
+                  const parentInfo = parent ? object(json(parent.data)) : {}
+                  if (
+                    child.resultState !== "completed" ||
+                    child.recoveryRevision !== 0 ||
+                    link.mode !== "foreground" ||
+                    parentInfo.role !== "assistant" ||
+                    parentInfo.parentID !== previous.user_message_id ||
+                    (yield* tx.get(sql`SELECT 1 FROM session_handoff_root
+                      WHERE session_id=${item.session_id} AND enrolled_request_id IS NOT NULL
+                      UNION ALL SELECT 1 FROM session_handoff_recovery_child
+                      WHERE session_id=${item.session_id} LIMIT 1`))
+                  )
+                    continue
+                  obsolete.add(item.session_id)
+                  break
+                }
+                const noticeRequestIDs = new Set(
+                  child.interruptedResources.map((resource) => {
+                    const part = data.parts.find((candidate) => candidate.id === resource.partID)
+                    return part?.session_id === item.session_id
+                      ? object(object(object(json(part.data)).state).metadata).interruptionNoticeRequestID
+                      : undefined
+                  }),
+                )
+                if (noticeRequestIDs.size !== 1) continue
+                const [requestID] = noticeRequestIDs
+                if (typeof requestID !== "string") continue
+                if (
+                  !child.interruptedResources.every((resource) => {
+                    const part = data.parts.find((candidate) => candidate.id === resource.partID)
+                    return (
+                      part?.session_id === item.session_id &&
+                      object(object(object(json(part.data)).state).metadata).interruptionNoticeRequestID === requestID
+                    )
+                  })
+                )
+                  continue
+                if (
+                  yield* hasAppliedHistoricalNotice(
+                    { db: tx },
+                    link,
+                    previous.user_message_id,
+                    data.sessions.find((session) => session.id === root.session_id)?.directory ?? "",
+                    requestID,
+                    child.interruptedResources,
+                  )
+                ) {
+                  obsolete.add(item.session_id)
+                  break
+                }
+              }
+            }
+            const inScope = (item: { session_id: string }) => ids.includes(item.session_id) || obsolete.has(item.session_id)
+            if (stale.length && stale.every(inScope)) {
+              const ownerIDs = [...new Set([...ids, ...stale.map((item) => item.session_id)])]
+              const scope = sql`(SELECT value FROM json_each(${JSON.stringify(ownerIDs)}))`
+              const owners = yield* Effect.forEach(ownerIDs, (id) =>
                 liveness
                   ? liveness(id)
                   : Effect.succeed(
@@ -762,7 +859,8 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
                   sessionID: root.session_id,
                   reservation: root.reservation,
                   holdCount: stale.length,
-                  inScope: stale.every((item) => ids.includes(item.session_id)),
+                  inScope: stale.every(inScope),
+                  obsoleteHistoricalHolds: obsolete.size,
                   owners,
                   blockedByBarrier: !!barriers,
                 })
