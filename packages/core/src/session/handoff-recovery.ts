@@ -717,41 +717,53 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
               for (const resource of resourcesForNotice) noticedPartIDs.add(resource.partID)
             }
           }
-          const needsHold =
-            root.state === "active" ||
-            ids.some(
-              (id) =>
-                id !== root.session_id &&
-                !["completed", "cancelled"].includes(
-                  data.runtimes.find((row) => row.session_id === id)?.state ?? "missing",
-                ),
-            ) ||
-            data.runtimes.some(
-              (row) =>
-                ids.includes(row.session_id) &&
-                row.session_id !== root.session_id &&
-                row.parent_mode === "background" &&
-                row.parent_notification_state !== "delivered",
-            ) ||
-            interrupted.some((part) => !noticedPartIDs.has(part.id))
+          const activeChildren = ids.filter(
+            (id) =>
+              id !== root.session_id &&
+              !["completed", "cancelled"].includes(data.runtimes.find((row) => row.session_id === id)?.state ?? "missing"),
+          )
+          const pendingBackgroundNotifications = data.runtimes.filter(
+            (row) =>
+              ids.includes(row.session_id) &&
+              row.session_id !== root.session_id &&
+              row.parent_mode === "background" &&
+              row.parent_notification_state !== "delivered",
+          )
+          const unprovenInterrupted = interrupted.filter((part) => !noticedPartIDs.has(part.id))
+          const holdReasons = [
+            ...(root.state === "active" ? ["generation_active"] : []),
+            ...(activeChildren.length ? ["child_active"] : []),
+            ...(pendingBackgroundNotifications.length ? ["background_notification_pending"] : []),
+            ...(unprovenInterrupted.length ? ["interrupted_resource_unproven"] : []),
+          ]
+          const needsHold = holdReasons.length > 0
+          if (diagnostics && needsHold)
+            yield* Effect.logInfo("recovery startup retained generation hold", {
+              sessionID: root.session_id,
+              reservation: root.reservation,
+              reasons: holdReasons,
+              activeChildCount: activeChildren.length,
+              pendingBackgroundNotificationCount: pendingBackgroundNotifications.length,
+              unprovenInterruptedCount: unprovenInterrupted.length,
+            })
           if (!needsHold) {
             const stale = yield* tx.all<{ session_id: string }>(sql`SELECT session_id
               FROM session_handoff_recovery_hold WHERE root_session_id=${root.session_id} AND reservation=${root.reservation}`)
             const obsolete = new Set<string>()
-            const previousRoots = roots.filter(
+            const otherRoots = roots.filter(
               (item) =>
                 item.session_id === root.session_id &&
                 item.rowid !== undefined &&
                 root.rowid !== undefined &&
-                item.rowid < root.rowid &&
+                item.rowid !== root.rowid &&
                 item.state === "terminal" &&
                 !!item.queue_id &&
                 !!item.user_message_id,
             )
             for (const item of stale) {
               if (ids.includes(item.session_id)) continue
-              for (const previous of previousRoots) {
-                if (!previous.queue_id || !previous.user_message_id) continue
+              for (const other of otherRoots) {
+                if (!other.queue_id || !other.user_message_id) continue
                 const snapshot = yield* inspect(
                   { db: tx },
                   root.session_id,
@@ -762,7 +774,7 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
                         : ("unknown" as const),
                     )),
                   undefined,
-                  { queueID: previous.queue_id, userMessageID: previous.user_message_id },
+                  { queueID: other.queue_id, userMessageID: other.user_message_id },
                 ).pipe(Effect.catchTag("SessionHandoffRecoveryError", () => Effect.succeed(undefined)))
                 if (!snapshot) continue
                 const child = snapshot.descendants.find((candidate) => candidate.childSessionID === item.session_id)
@@ -787,7 +799,7 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
                     child.recoveryRevision !== 0 ||
                     link.mode !== "foreground" ||
                     parentInfo.role !== "assistant" ||
-                    parentInfo.parentID !== previous.user_message_id ||
+                    parentInfo.parentID !== other.user_message_id ||
                     (yield* tx.get(sql`SELECT 1 FROM session_handoff_root
                       WHERE session_id=${item.session_id} AND enrolled_request_id IS NOT NULL
                       UNION ALL SELECT 1 FROM session_handoff_recovery_child
@@ -822,7 +834,7 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
                   yield* hasAppliedHistoricalNotice(
                     { db: tx },
                     link,
-                    previous.user_message_id,
+                    other.user_message_id,
                     data.sessions.find((session) => session.id === root.session_id)?.directory ?? "",
                     requestID,
                     child.interruptedResources,
@@ -834,6 +846,15 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
               }
             }
             const inScope = (item: { session_id: string }) => ids.includes(item.session_id) || obsolete.has(item.session_id)
+            if (diagnostics && stale.length && !stale.every(inScope))
+              yield* Effect.logInfo("recovery startup retained stale holds", {
+                sessionID: root.session_id,
+                reservation: root.reservation,
+                holdCount: stale.length,
+                inScopeHoldCount: stale.filter(inScope).length,
+                outOfScopeUnprovenHoldCount: stale.filter((item) => !inScope(item)).length,
+                reason: "out_of_scope_generation_not_proven",
+              })
             if (stale.length && stale.every(inScope)) {
               const ownerIDs = [...new Set([...ids, ...stale.map((item) => item.session_id)])]
               const scope = sql`(SELECT value FROM json_each(${JSON.stringify(ownerIDs)}))`
@@ -863,6 +884,7 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
                   obsoleteHistoricalHolds: obsolete.size,
                   owners,
                   blockedByBarrier: !!barriers,
+                  refusal: !owners.every((owner) => owner === "dead") ? "owner_not_dead" : barriers ? "active_barrier" : null,
                 })
               if (owners.every((owner) => owner === "dead") && !barriers)
                 yield* tx.run(sql`DELETE FROM session_handoff_recovery_hold

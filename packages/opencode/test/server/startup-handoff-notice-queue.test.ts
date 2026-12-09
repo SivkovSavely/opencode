@@ -67,8 +67,8 @@ startupWake(
       if (!process) throw new Error("Missing disposable process identity")
       const old = {
         sessionID: root.id,
-        queueID: "prior-queue",
-      userMessageID: "msg_prior_user",
+        queueID: "a73c0ecf26b7441795b95635ded90ebc",
+        userMessageID: "msg_queue_a73c0ecf26b7441795b95635ded90ebc",
       }
       const childUserMessageID = "msg_prior_child_user"
       const childUserMessageIDSecond = "msg_prior_child_user_second"
@@ -88,7 +88,11 @@ startupWake(
         queueID: "bd7726ee927d49aa90421778eef06814",
         userMessageID: "msg_queue_bd7726ee927d49aa90421778eef06814",
       }
-      const successorAction = { sessionID: root.id, queueID: "successor-action", userMessageID: "msg_successor_user" }
+      const successorAction = {
+        sessionID: root.id,
+        queueID: "6a3266091e74458f9e23a3dd12452994",
+        userMessageID: "msg_queue_6a3266091e74458f9e23a3dd12452994",
+      }
       const requestID = "prior-interruption-notice"
       const task = {
         parentSessionId: root.id,
@@ -113,31 +117,31 @@ startupWake(
       })
       const reusedChildren = [
         {
-          id: "reused-child-one",
+          id: "ses_reused_child_one",
           holdIn: ["earliest", "cleanup"],
           invocations: [
-            invocation(priorAssistantSecond, "reused-one-a73-call", "reused-one-a73-user", "reused one in a73", 30),
-            invocation("msg_successor_assistant", "reused-one-6a-call", "reused-one-6a-user", "reused one in 6a", 120),
+            invocation(priorAssistantSecond, "reused-one-a73-call", "msg_reused_one_a73_user", "reused one in a73", 30),
+            invocation("msg_successor_assistant", "reused-one-6a-call", "msg_reused_one_6a_user", "reused one in 6a", 120),
           ],
         },
         {
-          id: "reused-child-two",
+          id: "ses_reused_child_two",
           holdIn: ["earliest", "cleanup"],
           invocations: [
-            invocation(priorAssistantSecond, "reused-two-a73-call", "reused-two-a73-user", "reused two in a73", 40),
-            invocation("msg_successor_assistant", "reused-two-6a-call", "reused-two-6a-user", "reused two in 6a", 130),
+            invocation(priorAssistantSecond, "reused-two-a73-call", "msg_reused_two_a73_user", "reused two in a73", 40),
+            invocation("msg_successor_assistant", "reused-two-6a-call", "msg_reused_two_6a_user", "reused two in 6a", 130),
           ],
         },
       ]
       const earlyOnlyChild = {
-        id: "early-only-child",
+        id: "ses_early_only_child",
         holdIn: ["earliest"],
-        invocations: [invocation("msg_earliest_assistant", "early-only-call", "early-only-user", "early-only review", 50)],
+        invocations: [invocation("msg_earliest_assistant", "early-only-call", "msg_early_only_user", "early-only review", 50)],
       }
       const legacyChildren = Array.from({ length: 6 }, (_, index) => {
         const suffix = index + 1
         return {
-          id: `legacy-child-${suffix}`,
+          id: `ses_legacy_child_${suffix}`,
           parentUserID: `msg_unenrolled_user_${suffix}`,
           parentAssistantID: `msg_unenrolled_assistant_${suffix}`,
           holdIn: ["earliest", "cleanup"],
@@ -145,7 +149,7 @@ startupWake(
             invocation(
               `msg_unenrolled_assistant_${suffix}`,
               `legacy-call-${suffix}`,
-              `legacy-user-${suffix}`,
+              `msg_legacy_user_${suffix}`,
               `legacy review ${suffix}`,
               60 + suffix,
             ),
@@ -154,26 +158,26 @@ startupWake(
       })
       const overlapChildren = [
         {
-          id: "overlap-child-one",
+          id: "ses_overlap_child_one",
           holdIn: ["earliest", "cleanup"],
           invocations: [
-            invocation("msg_earliest_assistant", "overlap-one-early-call", "overlap-one-early-user", "overlap one early", 80),
-            invocation("msg_unenrolled_assistant_1", "overlap-one-legacy-call", "overlap-one-legacy-user", "overlap one legacy", 90),
+            invocation("msg_earliest_assistant", "overlap-one-early-call", "msg_overlap_one_early_user", "overlap one early", 80),
+            invocation("msg_unenrolled_assistant_1", "overlap-one-legacy-call", "msg_overlap_one_legacy_user", "overlap one legacy", 90),
           ],
         },
         {
-          id: "overlap-child-two",
+          id: "ses_overlap_child_two",
           holdIn: ["earliest", "cleanup"],
           invocations: [
-            invocation("msg_earliest_assistant", "overlap-two-early-call", "overlap-two-early-user", "overlap two early", 100),
-            invocation("msg_unenrolled_assistant_2", "overlap-two-legacy-call", "overlap-two-legacy-user", "overlap two legacy", 110),
+            invocation("msg_earliest_assistant", "overlap-two-early-call", "msg_overlap_two_early_user", "overlap two early", 100),
+            invocation("msg_unenrolled_assistant_2", "overlap-two-legacy-call", "msg_overlap_two_legacy_user", "overlap two legacy", 110),
           ],
         },
       ]
       const auditChild = {
-        id: "audit-only-child",
+        id: "ses_audit_only_child",
         holdIn: [],
-        invocations: [invocation(priorAssistantSecond, "audit-only-call", "audit-only-user", "audit only", 115)],
+        invocations: [invocation(priorAssistantSecond, "audit-only-call", "msg_audit_only_user", "audit only", 115)],
       }
       const auxiliaryChildren = [...reusedChildren, earlyOnlyChild, ...legacyChildren, ...overlapChildren, auditChild]
       const earliestHeld = [child.id, quietChild.id, ...auxiliaryChildren.filter((item) => item.holdIn.includes("earliest")).map((item) => item.id)]
@@ -186,9 +190,9 @@ startupWake(
         db.run(
           `INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
             ('${earliestAction.userMessageID}',?,0,0,'{"role":"user","agent":"build","model":{"providerID":"test","modelID":"test-model","variant":"default"},"time":{"created":0}}'),
-            ('msg_earliest_assistant',?,1,1,'{"role":"assistant","parentID":"${earliestAction.userMessageID}","agent":"build","providerID":"test","modelID":"test-model","finish":"tool-calls","cost":0,"time":{"created":1}}'),
+            ('msg_earliest_assistant',?,1,1,'{"role":"assistant","parentID":"${earliestAction.userMessageID}","agent":"build","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"tool-calls","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1}}'),
             ('${cleanupAction.userMessageID}',?,0,0,'{"role":"user","agent":"build","model":{"providerID":"test","modelID":"test-model","variant":"default"},"time":{"created":0}}'),
-            ('msg_cleanup_assistant',?,1,1,'{"role":"assistant","parentID":"${cleanupAction.userMessageID}","agent":"build","providerID":"test","modelID":"test-model","finish":"stop","cost":0,"time":{"created":1,"completed":1}}')`,
+            ('msg_cleanup_assistant',?,1,1,'{"role":"assistant","parentID":"${cleanupAction.userMessageID}","agent":"build","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"stop","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"completed":1}}')`,
           [root.id, root.id, root.id, root.id],
         )
         for (const [generation, assistantID, createdAt] of [
@@ -229,10 +233,36 @@ startupWake(
             [root.id, `${generation.queueID}-reservation`, generation.queueID, generation.userMessageID, `${generation.queueID}-enrollment`],
           )
         }
+        for (const fixture of legacyChildren) {
+          db.run(
+            `INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+              (?, ?, 0, 0, ?), (?, ?, 1, 1, ?)`,
+            [
+              fixture.parentUserID,
+              root.id,
+              JSON.stringify({ role: "user", agent: "build", model: selection, variant: "default", time: { created: 0 } }),
+              fixture.parentAssistantID,
+              root.id,
+              JSON.stringify({
+                role: "assistant",
+                parentID: fixture.parentUserID,
+                agent: "build",
+                providerID: selection.providerID,
+                modelID: selection.modelID,
+                mode: "build",
+                path: { cwd: directory, root: directory },
+                finish: "tool-calls",
+                cost: 0,
+                tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                time: { created: 1 },
+              }),
+            ],
+          )
+        }
         db.run(
         `INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
-          ('msg_prior_user',?,1,1,'{"role":"user","agent":"build","model":{"providerID":"test","modelID":"test-model","variant":"default"},"time":{"created":1}}'),
-          ('msg_prior_assistant',?,2,2,'{"role":"assistant","parentID":"msg_prior_user","agent":"build","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"tool-calls","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":2}}'),
+          ('${old.userMessageID}',?,1,1,'{"role":"user","agent":"build","model":{"providerID":"test","modelID":"test-model","variant":"default"},"time":{"created":1}}'),
+          ('msg_prior_assistant',?,2,2,'{"role":"assistant","parentID":"${old.userMessageID}","agent":"build","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"tool-calls","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":2}}'),
           ('msg_prior_child_user',?,3,3,'{"role":"user","agent":"general","model":{"providerID":"test","modelID":"test-model","variant":"default"},"variant":"default","time":{"created":3}}'),
           ('msg_prior_child_result',?,4,4,'{"role":"assistant","parentID":"msg_prior_child_user","agent":"general","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"stop","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":4,"completed":4}}'),
           ('${quietChildUserMessageID}',?,3,3,'{"role":"user","agent":"general","model":{"providerID":"test","modelID":"test-model","variant":"default"},"variant":"default","time":{"created":3}}'),
@@ -241,8 +271,8 @@ startupWake(
         )
         db.run(
           `INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
-            ('${priorAssistantSecond}',? ,3,3,'{"role":"assistant","parentID":"msg_prior_user","agent":"build","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"tool-calls","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":3}}'),
-            ('msg_prior_root_result',?,7,7,'{"role":"assistant","parentID":"msg_prior_user","agent":"build","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"stop","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":7,"completed":7}}'),
+            ('${priorAssistantSecond}',? ,3,3,'{"role":"assistant","parentID":"${old.userMessageID}","agent":"build","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"tool-calls","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":3}}'),
+            ('msg_prior_root_result',?,7,7,'{"role":"assistant","parentID":"${old.userMessageID}","agent":"build","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"stop","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":7,"completed":7}}'),
             ('${childUserMessageIDSecond}',?,5,5,'{"role":"user","agent":"general","model":{"providerID":"test","modelID":"test-model","variant":"default"},"variant":"default","time":{"created":5}}'),
             ('msg_prior_child_result_second',?,6,6,'{"role":"assistant","parentID":"${childUserMessageIDSecond}","agent":"general","providerID":"test","modelID":"test-model","mode":"build","path":{"cwd":"${directory}","root":"${directory}"},"finish":"stop","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":6,"completed":6}}'),
             ('${quietChildUserMessageIDSecond}',?,5,5,'{"role":"user","agent":"general","model":{"providerID":"test","modelID":"test-model","variant":"default"},"variant":"default","time":{"created":5}}'),
@@ -456,8 +486,8 @@ startupWake(
           )
         db.run(
           `INSERT INTO session_queue (id,session_id,delivery,state,position,payload,submission,message_id,time_created)
-           VALUES ('prior-queue',?,'queue','delivered',0,'{"kind":"prompt"}','{}','msg_prior_user',1)`,
-          [root.id],
+           VALUES (?,?,'queue','delivered',0,'{"kind":"prompt"}','{}',?,1)`,
+          [old.queueID, root.id, old.userMessageID],
         )
         db.run(
           "INSERT INTO session_handoff_action (session_id,queue_id,user_message_id,data) VALUES (?,?,?,?)",
@@ -516,11 +546,6 @@ startupWake(
           1,
           JSON.stringify(appliedReceipt),
         ])
-        db.run(
-          `INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
-           VALUES (?,'prior-reservation',?),(?,'prior-reservation',?)`,
-          [root.id, root.id, root.id, child.id],
-        )
         db.run("UPDATE session_queue_state SET blocked=1,revision=revision+1 WHERE session_id=?", [root.id])
       }
       const priorExecution = (yield* Effect.promise(() => first.client.session.execution({
@@ -547,6 +572,177 @@ startupWake(
       {
         using db = new Database(database)
         db.run("PRAGMA busy_timeout=1000")
+        const projectID = db.query<{ project_id: string }, [string]>("SELECT project_id FROM session WHERE id=?").get(root.id)!.project_id
+        for (const fixture of auxiliaryChildren) {
+          const firstInvocation = fixture.invocations[0]!
+          const latestInvocation = fixture.invocations.at(-1)!
+          const childTask = {
+            parentSessionId: root.id,
+            parentMessageID: firstInvocation.parentMessageID,
+            parentCallID: firstInvocation.parentCallID,
+            messageID: firstInvocation.messageID,
+            model: selection,
+            variant: "default",
+          }
+          db.run(
+            `INSERT INTO session (id,project_id,parent_id,slug,directory,title,version,agent,metadata,permission,time_created,time_updated)
+             VALUES (?, ?, ?, ?, ?, ?, '1', 'general', ?, '[]', ?, ?)`,
+            [fixture.id, projectID, root.id, fixture.id, directory, fixture.id, JSON.stringify({ task: childTask }), firstInvocation.createdAt, firstInvocation.createdAt],
+          )
+          db.run(
+            `INSERT INTO runtime_execution
+              (id,session_id,directory,owner_lineage,owner_instance,owner_host,owner_machine_id,owner_boot_id,
+               owner_pid_namespace,owner_pid,owner_start_time,fence,state,desired_active,
+               parent_session_id,parent_message_id,parent_call_id,parent_mode,time_created,time_updated)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [
+              fixture.id,
+              fixture.id,
+              directory,
+              lineage,
+              `prior-${fixture.id}`,
+              priorProcess.host,
+              priorProcess.machineID,
+              priorProcess.bootID,
+              priorProcess.pidNamespace,
+              priorProcess.pid,
+              priorProcess.startTime,
+              3,
+              "completed",
+              1,
+              root.id,
+              latestInvocation.parentMessageID,
+              latestInvocation.parentCallID,
+              "foreground",
+              firstInvocation.createdAt,
+              firstInvocation.createdAt,
+            ],
+          )
+          for (const invocationData of fixture.invocations) {
+            const resultMessageID = `${invocationData.messageID}-assistant`
+            const metadata = {
+              parentSessionId: root.id,
+              parentMessageID: invocationData.parentMessageID,
+              parentCallID: invocationData.parentCallID,
+              messageID: invocationData.messageID,
+              model: selection,
+              variant: "default",
+              sessionId: fixture.id,
+            }
+            db.run(
+              `INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES
+                (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)`,
+              [
+                invocationData.messageID,
+                fixture.id,
+                invocationData.createdAt,
+                invocationData.createdAt,
+                JSON.stringify({ role: "user", agent: "general", model: selection, variant: "default", time: { created: invocationData.createdAt } }),
+                resultMessageID,
+                fixture.id,
+                invocationData.createdAt + 1,
+                invocationData.createdAt + 1,
+                JSON.stringify({
+                  role: "assistant",
+                  parentID: invocationData.messageID,
+                  agent: "general",
+                  providerID: selection.providerID,
+                  modelID: selection.modelID,
+                  finish: "stop",
+                  cost: 0,
+                  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                  time: { created: invocationData.createdAt + 1, completed: invocationData.createdAt + 1 },
+                }),
+              ],
+            )
+            db.run(
+              `INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES
+                (?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?)`,
+              [
+                `prt_task_${fixture.id}_${invocationData.parentCallID}`,
+                invocationData.parentMessageID,
+                root.id,
+                invocationData.createdAt,
+                invocationData.createdAt,
+                JSON.stringify({
+                  type: "tool",
+                  tool: "task",
+                  callID: invocationData.parentCallID,
+                  state: {
+                    status: "completed",
+                    input: { prompt: invocationData.prompt, subagent_type: "general", task_id: fixture.id },
+                    output: `returned ${fixture.id}`,
+                    title: `Prior reviewer ${fixture.id}`,
+                    metadata,
+                    time: { start: invocationData.createdAt, end: invocationData.createdAt + 1 },
+                  },
+                }),
+                `prt_text_${fixture.id}_${invocationData.messageID}`,
+                invocationData.messageID,
+                fixture.id,
+                invocationData.createdAt,
+                invocationData.createdAt,
+                JSON.stringify({ type: "text", text: invocationData.prompt, cost: 0 }),
+                `prt_finish_${fixture.id}_${invocationData.messageID}`,
+                resultMessageID,
+                fixture.id,
+                invocationData.createdAt + 1,
+                invocationData.createdAt + 1,
+                JSON.stringify({
+                  type: "step-finish",
+                  reason: "stop",
+                  cost: 0,
+                  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                }),
+              ],
+            )
+          }
+        }
+        for (const [messageID, assistantID, userMessageID, queueID] of [
+          ["msg_earliest_result", "msg_earliest_assistant", earliestAction.userMessageID, earliestAction.queueID],
+          ["msg_successor_root_result", "msg_successor_assistant", successorAction.userMessageID, successorAction.queueID],
+        ] as const) {
+          const time = messageID === "msg_earliest_result" ? 200 : 150
+          db.run(
+            "INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?)",
+            [messageID, root.id, time, time, JSON.stringify({
+              role: "assistant",
+              parentID: userMessageID,
+              agent: "build",
+              providerID: selection.providerID,
+              modelID: selection.modelID,
+              mode: "build",
+              path: { cwd: directory, root: directory },
+              finish: "stop",
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              time: { created: time, completed: time },
+            })],
+          )
+          db.run(
+            "INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?,?)",
+            [`prt_${messageID}`, messageID, root.id, time, time, JSON.stringify({
+              type: "step-finish",
+              reason: "stop",
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            })],
+          )
+          db.run(
+            "INSERT INTO session_handoff_assistant (message_id,session_id,queue_id,user_message_id,data) VALUES (?,?,?,?,?)",
+            [messageID, root.id, queueID, userMessageID, JSON.stringify({
+              kind: "ordinary",
+              messageID,
+              parentUserMessageID: userMessageID,
+              authorizationUserMessageID: userMessageID,
+              epochSequence: 0,
+              controlRequestID: null,
+              selection,
+              selectionEvidence: "persisted_message",
+              dispatch: "completed",
+            })],
+          )
+        }
         db.run(
           `INSERT INTO session_queue (id,session_id,delivery,state,position,payload,submission,message_id,time_created)
            VALUES (?,?,'queue','delivered',1,'{"kind":"prompt"}','{}',?,10)`,
@@ -582,15 +778,20 @@ startupWake(
            VALUES (?,'successor-reservation','terminal',?,?,'successor-enrollment')`,
           [root.id, successorAction.queueID, successorAction.userMessageID],
         )
-        db.run(
-          `INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
-           VALUES (?,'successor-reservation',?),(?,'successor-reservation',?),(?,'successor-reservation',?)`,
-          [root.id, root.id, root.id, child.id, root.id, quietChild.id],
-        )
+        for (const [generation, held] of [
+          [earliestAction, earliestHeld],
+          [cleanupAction, cleanupHeld],
+        ] as const)
+          for (const sessionID of [root.id, ...held])
+            db.run(
+              `INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
+               VALUES (?,?,?)`,
+              [root.id, `${generation.queueID}-reservation`, sessionID],
+            )
         db.run("UPDATE runtime_execution SET fence=10,state='completed',desired_active=1 WHERE session_id=?", [root.id])
       }
       const successor = {
-        id: "startup-wake-successor",
+        id: "5e47b27987e04b99809be877375b696c",
         payload: {
           kind: "prompt" as const,
           agent: "build",
