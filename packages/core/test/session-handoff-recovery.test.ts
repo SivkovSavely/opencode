@@ -162,7 +162,7 @@ function run<A, E>(
   )
 }
 
-test("held uses indexed Task lookups without loading historical transcripts on repeated misses", async () => {
+test("hold and admission checks use indexed Task lookups without loading historical transcripts on misses", async () => {
   await using tmp = await tmpdir()
   const queries = new Map<string, unknown[]>()
   await run(
@@ -189,6 +189,11 @@ test("held uses indexed Task lookups without loading historical transcripts on r
         for (let i = 0; i < 12; i++) {
           expect(yield* SessionHandoffRecovery.held({ db }, "unrelated")).toBe(false)
           expect(yield* SessionHandoffRecovery.held({ db }, "child")).toBe(true)
+          expect(
+            yield* db.transaction((tx) => SessionHandoffRecovery.mayMatchAdmission({ db: tx }, ["unrelated"]), {
+              behavior: "immediate",
+            }),
+          ).toBe(false)
         }
         const plans: string[] = []
         const recursivePlans: string[] = []
@@ -200,10 +205,14 @@ test("held uses indexed Task lookups without loading historical transcripts on r
               .split("?")
               .flatMap((chunk, i) => (i === 0 ? [sql.raw(chunk)] : [sql`${params[i - 1]}`, sql.raw(chunk)])),
           )
-          if (!recursive)
+          if (/^\s*SELECT data FROM part\b/.test(query)) {
+            expect(yield* db.get(sql`SELECT count(*) AS count FROM (${statement})`)).toEqual({ count: 1 })
+          }
+          if (!recursive && /\bmessage_id\b/.test(query)) {
             expect(
               yield* db.get(sql`SELECT count(*) AS count FROM (${statement}) WHERE message_id LIKE 'history-%'`),
             ).toEqual({ count: 0 })
+          }
           const target = recursive ? recursivePlans : plans
           target.push(
             ...(yield* db.all<{ detail: string }>(sql`EXPLAIN QUERY PLAN ${statement}`)).map((row) => row.detail),
@@ -3339,6 +3348,60 @@ test("a live child from an older generation prevents disruptive holds on their s
       ).toEqual(["child", "root"])
       expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([])
       expect(yield* db.all(sql`SELECT * FROM runtime_execution ORDER BY session_id`)).toEqual(before)
+    }),
+  )
+})
+
+test("startup probes shared owners once before installing generation holds, but rechecks on the next pass", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/recovery.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedLinked(db, tmp.path)
+      yield* db.run(sql`DELETE FROM session_handoff_recovery_hold`)
+      yield* db.run(sql`INSERT INTO session_handoff_root
+        (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
+        VALUES ('root','later','active','later-queue','later-user','later-enrollment')`)
+      const verified: string[] = []
+      const install = (child: "live" | "dead") =>
+        SessionHandoffRecovery.installStartupHolds({ db }, "second", (id) =>
+          Effect.sync(() => {
+            verified.push(id)
+            return id === "child" ? child : "dead"
+          }),
+        )
+
+      expect(yield* install("live")).toEqual(["child", "root"])
+      expect(yield* db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([])
+      expect(verified).toEqual(["child", "root"])
+
+      verified.length = 0
+      expect(yield* install("dead")).toEqual(["child", "root"])
+      expect(
+        yield* db.all(sql`SELECT reservation, session_id FROM session_handoff_recovery_hold ORDER BY 1, 2`),
+      ).toEqual([
+        { reservation: "later", session_id: "root" },
+        { reservation: "reservation", session_id: "child" },
+        { reservation: "reservation", session_id: "root" },
+      ])
+      expect(verified).toEqual(["child", "root"])
+    }),
+  )
+})
+
+test("startup holds a terminal tree for interrupted tools spelled with escaped JSON", async () => {
+  await using tmp = await tmpdir()
+  await run(`${tmp.path}/recovery.db`, (db) =>
+    Effect.gen(function* () {
+      yield* seedLinked(db, tmp.path)
+      yield* db.run(sql`DELETE FROM session_handoff_recovery_hold`)
+      yield* db.run(sql`UPDATE runtime_execution SET state='completed'`)
+      yield* db.run(sql`UPDATE session_handoff_root SET state='terminal'`)
+      yield* db.run(sql`UPDATE part SET data=json_set(data,'$.state.status','completed') WHERE id='task'`)
+      yield* db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+        VALUES ('escaped','assistant','root',3,3,${String.raw`{"type":"\u0074ool","state":{"status":"running"}}`})`)
+
+      expect(yield* SessionHandoffRecovery.installStartupHolds({ db }, "second")).toEqual(["child", "root"])
+      expect(yield* SessionHandoffRecovery.held({ db }, "child")).toBe(true)
     }),
   )
 })

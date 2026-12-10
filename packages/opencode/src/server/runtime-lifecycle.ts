@@ -1043,17 +1043,17 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           ownerLineage: identity.lineage,
           ownerInstance: identity.instance,
         }))
-      if (
+      const ownerChange = !row || row.owner_instance !== identity.instance
+      const sessionIDs =
+        input.parentSessionID === undefined ? [input.sessionID] : [input.sessionID, input.parentSessionID]
+      const checkRecovery =
         input.recoveryFence === undefined &&
-        !newTask &&
-        ((yield* SessionHandoffRecovery.held(database, input.sessionID)) ||
-          (input.parentSessionID !== undefined &&
-            (yield* SessionHandoffRecovery.held(database, input.parentSessionID))))
-      )
+        (!ownerChange || (yield* SessionHandoffRecovery.mayMatchAdmission(database, sessionIDs)))
+      if (checkRecovery && !newTask && (yield* SessionHandoffRecovery.heldAny(database, sessionIDs)))
         return yield* new RuntimeDrainingError({
           message: "Enrolled execution is held for guarded same-input recovery",
         })
-      if (input.recoveryFence === undefined && (!row || row.owner_instance !== identity.instance)) {
+      if (checkRecovery && ownerChange) {
         const protectedIDs = yield* SessionHandoffRecovery.installStartupHolds(
           database,
           identity.instance,

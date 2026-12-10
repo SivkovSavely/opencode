@@ -331,12 +331,16 @@ export const captureCurrent = Effect.fn("SessionHandoffRecovery.captureCurrent")
   )
 })
 
+// Candidate JSON can spell the sessionId key literally or with ASCII escapes.
+const partSessionID = sql`(data GLOB '*"sessionId"*' OR data GLOB ${String.raw`*\u00[4-7]*`})`
+
 const graphScope = Effect.fnUntraced(function* (database: Connection, roots: readonly string[]) {
   // Scope the large tables by parent before extracting any Task JSON. Session
   // metadata has no parent index; extract those edges once, not at each step.
   // Keep SQLite's text extraction of arrays/objects, as in the full graph:
   // duplicate keys can turn an ambiguous SQL edge into a string in JSON.parse.
-  const ids = yield* database.db.all<{ id: string }>(sql`
+  const taskChild = sql`json_extract(p.data, '$.state.metadata.sessionId')`
+  const rows = yield* database.db.all<{ id: string }>(sql`
     WITH RECURSIVE metadata_edges(parent, child) AS MATERIALIZED (
       SELECT json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.task.parentSessionId'), id
       FROM session WHERE metadata IS NOT NULL AND typeof(id) = 'text'
@@ -346,29 +350,74 @@ const graphScope = Effect.fnUntraced(function* (database: Connection, roots: rea
       UNION SELECT e.session_id FROM potential a CROSS JOIN runtime_execution e ON e.parent_session_id = a.id
         WHERE typeof(e.session_id) = 'text'
       UNION SELECT m.child FROM potential a CROSS JOIN metadata_edges m ON m.parent = a.id
-      UNION SELECT CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.state.metadata.sessionId') END
+      UNION SELECT CASE WHEN json_valid(p.data) THEN ${taskChild} END
         FROM potential a CROSS JOIN part p ON p.session_id = a.id
         WHERE CASE WHEN json_valid(p.data) THEN
           json_extract(p.data, '$.type') = 'tool' AND json_extract(p.data, '$.tool') = 'task'
-          AND typeof(json_extract(p.data, '$.state.metadata.sessionId')) = 'text' END
+          AND typeof(${taskChild}) = 'text' END
     ) SELECT id FROM potential`)
-  return sql`(SELECT value FROM json_each(${JSON.stringify(ids.map((row) => row.id))}))`
+  const ids = rows.map((row) => row.id)
+  return { ids, scope: sql`(SELECT value FROM json_each(${JSON.stringify(ids)}))` }
 })
 
-const graph = Effect.fnUntraced(function* (database: Connection, roots: readonly string[]) {
-  const scope = yield* graphScope(database, roots)
+const directlyHeld = Effect.fnUntraced(function* (database: Connection, sessionIDs: readonly string[]) {
+  // Match the execution claim's bound IDs: JSON extraction can encode lone surrogates differently.
+  for (const id of sessionIDs) {
+    if (yield* database.db.get(sql`SELECT 1 FROM session_handoff_recovery_hold WHERE session_id = ${id} LIMIT 1`))
+      return true
+  }
+  return false
+})
+
+/** A negative proof only. Call within the same transaction as the execution claim. */
+export const mayMatchAdmission = Effect.fn("SessionHandoffRecovery.mayMatchAdmission")(function* (
+  database: Connection,
+  sessionIDs: readonly string[],
+) {
+  // Unusual IDs may not round-trip through the graph scope, so keep the full check.
+  if (sessionIDs.some((id) => !/^[A-Za-z0-9_-]+$/.test(id))) return true
+  if (yield* directlyHeld(database, sessionIDs)) return true
+  const targets = new Set(sessionIDs)
+  const roots = (yield* database.db.all<{ session_id: string }>(sql`
+    SELECT session_id FROM session_handoff_root WHERE enrolled_request_id IS NOT NULL
+    UNION SELECT root_session_id FROM session_handoff_recovery_hold`)).map((row) => row.session_id)
+  if (roots.length === 0) return false
+  if (roots.some((id) => targets.has(id))) return true
+  // Use the same SQLite -> JS -> SQLite scope that loads rows for hold recovery.
+  const { ids, scope } = yield* graphScope(database, roots)
+  if (ids.some((id) => targets.has(id))) return true
+
+  // Only Task links can add an ID outside the loaded scope. Decode them just
+  // as lineageWalker does: SQL and JS can disagree on duplicate JSON keys.
+  const parts = yield* database.db.all<Pick<Part, "data">>(sql`
+    SELECT data FROM part WHERE session_id IN ${scope} AND ${partSessionID}`)
+  return parts.some((part) => {
+    const child = taskChildID(part.data)
+    return child !== undefined && targets.has(child)
+  })
+})
+
+const graph = Effect.fnUntraced(function* (database: Connection, roots: readonly string[], mode?: "holds") {
+  const { scope } = yield* graphScope(database, roots)
   const sessions = yield* database.db.all<Session>(
     sql`SELECT id, parent_id, directory, project_id, workspace_id, metadata, permission, agent, model FROM session WHERE id IN ${scope} ORDER BY id`,
   )
   const runtimes = yield* database.db.all<Runtime>(
     sql`SELECT * FROM runtime_execution WHERE session_id IN ${scope} ORDER BY session_id`,
   )
+  // Hold rules only use root messages and parts with potential tool evidence.
+  // A non-Task part can still contradict another generation's lineage.
   const messages = yield* database.db.all<Message>(
-    sql`SELECT id, session_id, data, time_created, rowid AS position FROM message WHERE session_id IN ${scope} ORDER BY time_created, id`,
+    sql`SELECT id, session_id, data, time_created, rowid AS position FROM message
+      WHERE session_id IN ${mode === "holds" ? sql`(SELECT value FROM json_each(${JSON.stringify(roots)}))` : scope}
+      ORDER BY time_created, id`,
   )
   const parts = yield* database.db.all<Part>(
-    sql`SELECT id, message_id, session_id, data, time_created FROM part WHERE session_id IN ${scope} ORDER BY time_created, id`,
+    sql`SELECT id, message_id, session_id, data, time_created FROM part WHERE session_id IN ${scope}
+      ${mode === "holds" ? sql`AND (instr(data, '"tool"') > 0 OR ${partSessionID})` : sql``}
+      ORDER BY time_created, id`,
   )
+  if (mode === "holds") return { sessions, runtimes, messages, parts, queues: [], queueStates: [] }
   const queues = yield* database.db.all<Record<string, unknown> & { session_id: string }>(
     sql`SELECT * FROM session_queue WHERE session_id IN ${scope} ORDER BY session_id, position, id`,
   )
@@ -484,36 +533,66 @@ function indexKey(sessionID: string, id: string) {
   return canonical([sessionID, id])
 }
 
+function taskChildID(data: string) {
+  const tool = object(json(data))
+  if (tool.type !== "tool" || tool.tool !== "task") return undefined
+  const child = object(object(tool.state).metadata).sessionId
+  return typeof child === "string" ? child : undefined
+}
+
 // Potential links intentionally include incomplete and contradictory evidence.
-function closure(data: Lineage, root: string, excluded = new Set<string>()) {
-  const ids = new Set([root])
-  while (true) {
-    const size = ids.size
-    for (const session of data.sessions) {
-      if (excluded.has(session.id)) continue
-      const task = object(object(json(session.metadata)).task)
-      if (
-        (session.parent_id && ids.has(session.parent_id)) ||
-        (typeof task.parentSessionId === "string" && ids.has(task.parentSessionId))
-      )
-        ids.add(session.id)
+function lineageWalker(data: Lineage) {
+  const edges = new Map<string, Set<string>>()
+  const add = (parent: string, child: string) => {
+    const children = edges.get(parent)
+    if (children) children.add(child)
+    else edges.set(parent, new Set([child]))
+  }
+  for (const session of data.sessions) {
+    if (session.parent_id) add(session.parent_id, session.id)
+    const task = object(object(json(session.metadata)).task)
+    if (typeof task.parentSessionId === "string") add(task.parentSessionId, session.id)
+  }
+  for (const runtime of data.runtimes) if (runtime.parent_session_id) add(runtime.parent_session_id, runtime.session_id)
+  for (const part of data.parts) {
+    const child = taskChildID(part.data)
+    if (child !== undefined) add(part.session_id, child)
+  }
+  return (root: string, excluded = new Set<string>()) => {
+    const ids = new Set([root])
+    for (const parent of ids) for (const child of edges.get(parent) ?? []) if (!excluded.has(child)) ids.add(child)
+    return [...ids].sort()
+  }
+}
+
+function closure(data: Lineage, root: string, excluded?: Set<string>) {
+  return lineageWalker(data)(root, excluded)
+}
+
+function lineageTrees<T extends Lineage>(data: T) {
+  const walk = lineageWalker(data)
+  const sessions = Map.groupBy(data.sessions, (row) => row.id)
+  const runtimes = Map.groupBy(data.runtimes, (row) => row.session_id)
+  const messages = Map.groupBy(data.messages, (row) => row.session_id)
+  const parts = Map.groupBy(data.parts, (row) => row.session_id)
+  const read = (root: string) => {
+    const ids = walk(root)
+    return {
+      ids,
+      data: {
+        ...data,
+        sessions: ids.flatMap((id) => sessions.get(id) ?? []),
+        runtimes: ids.flatMap((id) => runtimes.get(id) ?? []),
+        messages: messages.get(root) ?? [],
+        parts: ids.flatMap((id) => parts.get(id) ?? []),
+      },
     }
-    for (const runtime of data.runtimes)
-      if (!excluded.has(runtime.session_id) && runtime.parent_session_id && ids.has(runtime.parent_session_id))
-        ids.add(runtime.session_id)
-    for (const part of data.parts) {
-      const tool = object(json(part.data))
-      const metadata = object(object(tool.state).metadata)
-      if (
-        ids.has(part.session_id) &&
-        tool.type === "tool" &&
-        tool.tool === "task" &&
-        typeof metadata.sessionId === "string" &&
-        !excluded.has(metadata.sessionId)
-      )
-        ids.add(metadata.sessionId)
-    }
-    if (ids.size === size) return [...ids].sort()
+  }
+  const trees = new Map<string, ReturnType<typeof read>>()
+  return (root: string) => {
+    const tree = trees.get(root) ?? read(root)
+    trees.set(root, tree)
+    return tree
   }
 }
 
@@ -582,10 +661,8 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
         SELECT h.rowid AS rowid, h.session_id, h.reservation, h.state, h.user_message_id, h.queue_id FROM session_handoff_root h
        WHERE h.enrolled_request_id IS NOT NULL`)
         if (roots.length === 0) return []
-        const data = yield* graph(
-          { db: tx },
-          roots.map((root) => root.session_id),
-        )
+        const bySession = Map.groupBy(roots, (root) => root.session_id)
+        const data = yield* graph({ db: tx }, [...bySession.keys()], "holds")
         if (diagnostics)
           yield* Effect.logInfo("recovery hold graph loaded", {
             elapsedMs: performance.now() - started,
@@ -597,10 +674,29 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
           })
         const protectedIDs = new Set<string>()
         const scanStarted = diagnostics ? performance.now() : 0
+        // Build from the union graph so ambiguous links shared by roots still
+        // have the same evidence. Each generation then sees only its tree.
+        const tree = lineageTrees(data)
         let ownerChecks = 0
         let holdAttempts = 0
+        const ownersBySession = new Map<string, Liveness>()
+        const verify = Effect.fnUntraced(function* (id: string) {
+          const checked = ownersBySession.get(id)
+          if (checked !== undefined) return checked
+          const owner = liveness
+            ? yield* liveness(id)
+            : data.runtimes.find((row) => row.session_id === id)?.owner_instance === currentInstance
+              ? "live"
+              : "unknown"
+          ownersBySession.set(id, owner)
+          ownerChecks++
+          return owner
+        })
         for (const root of roots) {
-          const scoped = generation(data, root, roots)
+          const full = tree(root.session_id)
+          const data = full.data
+          const generations = bySession.get(root.session_id) ?? []
+          const scoped = generation(data, root, generations)
           const ids = scoped.ids
           const parts = scoped.data.parts.filter((part) => ids.includes(part.session_id))
           const interrupted = parts.filter((part) => {
@@ -750,9 +846,8 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
             const stale = yield* tx.all<{ session_id: string }>(sql`SELECT session_id
               FROM session_handoff_recovery_hold WHERE root_session_id=${root.session_id} AND reservation=${root.reservation}`)
             const obsolete = new Set<string>()
-            const otherRoots = roots.filter(
+            const otherRoots = generations.filter(
               (item) =>
-                item.session_id === root.session_id &&
                 item.rowid !== undefined &&
                 root.rowid !== undefined &&
                 item.rowid !== root.rowid &&
@@ -895,17 +990,7 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
           for (const id of ids) protectedIDs.add(id)
           // Generations share the root admission boundary. A live child of an
           // older generation must not be disrupted by a hold on a newer one.
-          const ownerIDs = closure(data, root.session_id)
-          ownerChecks += ownerIDs.length
-          const owners = yield* Effect.forEach(ownerIDs, (id) =>
-            liveness
-              ? liveness(id)
-              : Effect.succeed(
-                  data.runtimes.find((row) => row.session_id === id)?.owner_instance === currentInstance
-                    ? ("live" as const)
-                    : ("unknown" as const),
-                ),
-          )
+          const owners = yield* Effect.forEach(full.ids, verify)
           // A second server must not install admission barriers into another live owner's execution tree.
           // The returned closure still excludes this tree from every automatic startup mutation.
           if (owners.includes("live")) continue
@@ -929,12 +1014,18 @@ export const installStartupHolds = Effect.fn("SessionHandoffRecovery.installStar
 })
 
 export const held = Effect.fn("SessionHandoffRecovery.held")(function* (database: Connection, sessionID: string) {
+  return yield* heldAny(database, [sessionID])
+})
+
+export const heldAny = Effect.fn("SessionHandoffRecovery.heldAny")(function* (
+  database: Connection,
+  sessionIDs: readonly string[],
+) {
   // Use one read snapshot, including when the caller already owns an admission transaction.
   return yield* database.db
     .transaction((tx) =>
       Effect.gen(function* () {
-        if (yield* tx.get(sql`SELECT 1 FROM session_handoff_recovery_hold WHERE session_id = ${sessionID} LIMIT 1`))
-          return true
+        if (yield* directlyHeld({ db: tx }, sessionIDs)) return true
         const roots = yield* tx.all<{ root_session_id: string; reservation: string }>(
           sql`SELECT DISTINCT root_session_id, reservation FROM session_handoff_recovery_hold`,
         )
@@ -942,35 +1033,24 @@ export const held = Effect.fn("SessionHandoffRecovery.held")(function* (database
         // Discover new descendants on every call. Generation checks need only
         // lineage fields, not the transcripts or queue state used by inspect().
         const rootIDs = sql`(SELECT DISTINCT root_session_id FROM session_handoff_recovery_hold)`
-        const scope = yield* graphScope(
-          { db: tx },
-          roots.map((root) => root.root_session_id),
-        )
+        const bySession = Map.groupBy(roots, (root) => root.root_session_id)
+        const { scope } = yield* graphScope({ db: tx }, [...bySession.keys()])
         const sessions = yield* tx.all<Lineage["sessions"][number]>(
           sql`SELECT id, parent_id, metadata FROM session WHERE id IN ${scope}`,
         )
         const runtimes = yield* tx.all<Lineage["runtimes"][number]>(
           sql`SELECT session_id, parent_session_id, parent_message_id FROM runtime_execution WHERE session_id IN ${scope}`,
         )
-        // This is a prefilter, not a JSON interpretation. Even non-Task parts
-        // can contradict generation proof, and escaped or duplicate keys must
-        // still use the same decoder as full inspection. Escaped letters are
-        // in the \u0040 to \u007f range, unlike ANSI escapes such as \u001b.
+        // Even non-Task parts can contradict generation proof.
         const parts = yield* tx.all<Lineage["parts"][number]>(sql`
         SELECT message_id, session_id, data FROM part WHERE session_id IN ${scope}
-        AND (instr(data, '"sessionId"') > 0 OR data GLOB ${String.raw`*\u00[4-7]*`})`)
+        AND ${partSessionID}`)
         const generations = yield* tx.all<Generation>(sql`
         SELECT session_id, reservation, state, user_message_id FROM session_handoff_root
         WHERE session_id IN ${rootIDs} AND enrolled_request_id IS NOT NULL`)
-        const needsMessages = generations.some(
-          (item) =>
-            item.user_message_id &&
-            generations.some(
-              (other) =>
-                other.session_id === item.session_id &&
-                other.user_message_id !== null &&
-                other.user_message_id !== item.user_message_id,
-            ),
+        const byGeneration = Map.groupBy(generations, (item) => item.session_id)
+        const needsMessages = [...byGeneration.values()].some(
+          (items) => new Set(items.map((item) => item.user_message_id).filter((id) => id !== null)).size > 1,
         )
         const parentMessages = needsMessages
           ? new Set([
@@ -989,20 +1069,25 @@ export const held = Effect.fn("SessionHandoffRecovery.held")(function* (database
             WHERE id IN (SELECT value FROM json_each(${JSON.stringify([...parentMessages])}))
             AND session_id IN ${rootIDs}`)
             : []
-        return roots.some((root) =>
-          generation(
-            { sessions, runtimes, messages, parts },
-            generations.find(
-              (item) => item.session_id === root.root_session_id && item.reservation === root.reservation,
-            ) ?? {
-              session_id: root.root_session_id,
-              reservation: root.reservation,
-              state: "invalidated",
-              user_message_id: null,
-            },
-            generations,
-          ).ids.includes(sessionID),
-        )
+        const tree = lineageTrees({ sessions, runtimes, messages, parts })
+        const targets = new Set(sessionIDs)
+        return [...bySession].some(([rootID, holds]) => {
+          const full = tree(rootID)
+          if (!full.ids.some((id) => targets.has(id))) return false
+          const candidates = byGeneration.get(rootID) ?? []
+          return holds.some((hold) =>
+            generation(
+              full.data,
+              candidates.find((item) => item.reservation === hold.reservation) ?? {
+                session_id: rootID,
+                reservation: hold.reservation,
+                state: "invalidated",
+                user_message_id: null,
+              },
+              candidates,
+            ).ids.some((id) => targets.has(id)),
+          )
+        })
       }),
     )
     .pipe(

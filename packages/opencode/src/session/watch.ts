@@ -1,5 +1,5 @@
-import { and, asc, eq, gt, inArray, sql } from "drizzle-orm"
-import { Cause, Context, Effect, Layer } from "effect"
+import { and, asc, eq, gt, inArray, sql, type SQLWrapper } from "drizzle-orm"
+import { Cause, Clock, Context, Effect, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { SessionTable } from "@opencode-ai/core/session/sql"
@@ -29,7 +29,21 @@ export function engine(input: {
   agents: Agent.Interface
 }) {
   const db = input.database.db
-  const cursor = { id: "" }
+  const cursor = { id: "", audit: false, nextAudit: 0 }
+  const auditedClaims = new Set<string>()
+  const recoveryHeld = new Map<string, boolean>()
+  const retryWake = new Map<string, number>()
+  const wakeBlocked = (destination: SQLWrapper, parent: SQLWrapper) => sql`
+    EXISTS (SELECT 1 FROM session_queue_state WHERE session_id = ${destination} AND (paused OR blocked))
+    OR EXISTS (SELECT 1 FROM session_queue WHERE session_id = ${destination} AND state = 'claimed')
+    OR EXISTS (SELECT 1 FROM runtime_execution WHERE session_id = ${destination} AND (
+      state IN ('cancelled', 'parked', 'retry_wait', 'recovery_needed', 'cooperative_paused')
+      OR (state = 'active' AND (owner_instance <> ${input.runtime.identity.instance}
+        OR owner_lineage <> ${input.runtime.identity.lineage}))))
+    OR EXISTS (SELECT 1 FROM session_cooperative_pause WHERE session_id = ${destination}
+      AND state IN ('accepted', 'draining', 'paused'))
+    OR EXISTS (SELECT 1 FROM runtime_retirement WHERE session_id = ${destination})
+    OR EXISTS (SELECT 1 FROM session_handoff_recovery_hold WHERE session_id IN (${destination}, ${parent}))`
   const tick = Effect.gen(function* () {
     if (
       ManagedSkill.enabled ||
@@ -37,9 +51,27 @@ export function engine(input: {
       (yield* input.runtime.status()).state !== "running"
     )
       return
+    const now = yield* Clock.currentTimeMillis
+    for (const [id, until] of retryWake) if (until <= now) retryWake.delete(id)
+    if (!cursor.id) {
+      cursor.audit = now >= cursor.nextAudit
+      auditedClaims.clear()
+      recoveryHeld.clear()
+    }
     const rows = yield* db
-      .select()
+      .select({
+        row: SessionWatchDeliveryTable,
+        queueState: SessionQueueTable.state,
+        queueSession: SessionQueueTable.session_id,
+        parentID: SessionTable.parent_id,
+        wakeBlocked: sql<number>`CASE WHEN ${wakeBlocked(SessionWatchDeliveryTable.destination_id, SessionTable.parent_id)} THEN 1 ELSE 0 END`,
+        hasClaim: sql<number>`EXISTS (SELECT 1 FROM session_queue WHERE session_id =
+          ${SessionWatchDeliveryTable.destination_id} AND state = 'claimed')`,
+        hasRecoveryHolds: sql<number>`EXISTS (SELECT 1 FROM session_handoff_recovery_hold)`,
+      })
       .from(SessionWatchDeliveryTable)
+      .leftJoin(SessionQueueTable, eq(SessionQueueTable.id, SessionWatchDeliveryTable.queue_id))
+      .leftJoin(SessionTable, eq(SessionTable.id, SessionWatchDeliveryTable.destination_id))
       .where(
         and(
           inArray(SessionWatchDeliveryTable.state, ["pending", "accepted"]),
@@ -50,9 +82,30 @@ export function engine(input: {
       .limit(32)
       .all()
       .pipe(Effect.orDie)
-    cursor.id = rows.at(-1)?.id ?? ""
-    for (const row of rows) {
+    cursor.id = rows.at(-1)?.row.id ?? ""
+    if (!cursor.id && cursor.audit) cursor.nextAudit = now + 30_000
+    for (const page of rows) {
+      const row = page.row
+      const queuedHere = row.state === "accepted" && page.queueSession === row.destination_id
+      const pending = queuedHere && page.queueState === "pending"
+      const blocked = (queuedHere && page.queueState === "claimed") || (pending && page.wakeBlocked === 1)
+      // Re-read durable eligibility on every sweep, but audit authorization and
+      // orphaned claims on a slower cadence while a destination cannot run.
+      if (blocked && !cursor.audit) continue
       yield* Effect.gen(function* () {
+        // A root-only hold can also block late descendants. Probe outside the
+        // gate once per destination per sweep; the wake path rechecks in its transaction.
+        const probeHold = !blocked && pending && page.hasRecoveryHolds === 1
+        if (probeHold && !recoveryHeld.has(row.destination_id))
+          recoveryHeld.set(
+            row.destination_id,
+            yield* SessionHandoffRecovery.heldAny(
+              input.database,
+              page.parentID === null ? [row.destination_id] : [row.destination_id, page.parentID],
+            ),
+          )
+        const waiting = blocked || (probeHold && recoveryHeld.get(row.destination_id) === true)
+        if (waiting && !cursor.audit) return
         const watch = yield* db.select().from(SessionWatchTable).where(eq(SessionWatchTable.id, row.watch_id)).get()
         if (!watch) return
         const stale = { value: false }
@@ -113,15 +166,22 @@ export function engine(input: {
           )
           return
         }
+        if (waiting && (page.hasClaim !== 1 || auditedClaims.has(row.destination_id))) return
         const destination = watch.scopes.find((scope) => scope.sessionID === row.destination_id)
         if (!destination) return
         yield* input.store.provide(
           { directory: destination.directory },
           Effect.gen(function* () {
             const sessionID = SessionID.make(row.destination_id)
-            // Legacy queue import/config loading must finish before admission takes
-            // the lifecycle gate and the SQLite writer lock, in that order.
-            yield* input.queue.list(sessionID)
+            if (waiting) {
+              // Recover claims once per destination, not once per watcher. The
+              // next page or sweep will pick up any entry moved to uncertain.
+              yield* input.queue.list(sessionID)
+              auditedClaims.add(sessionID)
+              return
+            }
+            // Legacy import takes its own transaction before admitting new input.
+            if (row.state === "pending") yield* input.queue.list(sessionID)
             const payload =
               row.state === "pending"
                 ? yield* input.prompt.textPayload(sessionID, render(row, destination), { synthetic: true })
@@ -147,6 +207,7 @@ export function engine(input: {
                       (active.status === "cancelled" || active.status === "invalidated")
                     )
                       return false
+                    let parentID: string | null = null
                     for (const scope of active.scopes) {
                       const scoped = yield* db
                         .select()
@@ -163,12 +224,14 @@ export function engine(input: {
                         return false
                       if (scoped.id === watch.owner_id && JSON.stringify(scoped.permission ?? []) !== authorized)
                         return false
+                      if (scoped.id === sessionID) parentID = scoped.parent_id
                     }
-                    if (yield* SessionHandoffRecovery.held(input.database, sessionID)) return false
-                    if (yield* db.get(sql`SELECT 1 FROM runtime_retirement WHERE session_id = ${sessionID}`))
-                      return false
                     const queued = yield* db
-                      .select()
+                      .select({
+                        session_id: SessionQueueTable.session_id,
+                        state: SessionQueueTable.state,
+                        message_id: SessionQueueTable.message_id,
+                      })
                       .from(SessionQueueTable)
                       .where(eq(SessionQueueTable.id, row.queue_id))
                       .get()
@@ -182,16 +245,27 @@ export function engine(input: {
                         .run()
                       return false
                     }
-                    if (queued && ["uncertain", "deleted"].includes(queued.state)) {
+                    if (
+                      (current.state === "accepted" && !queued) ||
+                      (queued && ["uncertain", "deleted", "delivered"].includes(queued.state))
+                    ) {
                       yield* db
                         .update(SessionWatchDeliveryTable)
-                        .set({ state: "uncertain", error: "Queue requires explicit reconciliation" })
+                        .set({
+                          state: "uncertain",
+                          error: queued
+                            ? "Queue requires explicit reconciliation"
+                            : "Accepted delivery has no queue entry",
+                        })
                         .where(eq(SessionWatchDeliveryTable.id, row.id))
                         .run()
                       return false
                     }
                     if (current.state === "pending") {
                       if (!payload) return false
+                      if (yield* db.get(sql`SELECT 1 FROM runtime_retirement WHERE session_id = ${sessionID}`))
+                        return false
+                      if (yield* SessionHandoffRecovery.held(input.database, sessionID)) return false
                       if (!queued) yield* input.queue.enqueue(sessionID, { id: row.queue_id, payload })
                       yield* db
                         .update(SessionWatchDeliveryTable)
@@ -201,7 +275,17 @@ export function engine(input: {
                         )
                         .run()
                     }
-                    return !queued || queued.state === "pending"
+                    if ((queued && queued.state !== "pending") || retryWake.has(sessionID)) return false
+                    if (yield* db.get(sql`SELECT 1 WHERE ${wakeBlocked(sql`${sessionID}`, sql`${parentID}`)}`))
+                      return false
+                    retryWake.set(sessionID, now + 2_000)
+                    return (
+                      (current.state === "pending" && parentID === null) ||
+                      !(yield* SessionHandoffRecovery.heldAny(
+                        input.database,
+                        parentID === null ? [sessionID] : [sessionID, parentID],
+                      ))
+                    )
                   }),
                 { behavior: "immediate" },
               ),

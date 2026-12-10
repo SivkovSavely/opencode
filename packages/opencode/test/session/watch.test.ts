@@ -5,6 +5,7 @@ import { Context, Deferred, Effect, Fiber, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { SessionHandoffRecovery } from "@opencode-ai/core/session/handoff-recovery"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionWatchStore } from "@opencode-ai/core/session/watch-store"
 import { AppNodeBuilderV1 } from "@/effect/app-node-builder-v1"
@@ -1044,6 +1045,355 @@ it.live("paused pending deliveries survive worker reconstruction and acknowledge
         expect(
           (yield* sessions.messages({ sessionID: destination.id })).filter((item) => item.info.role === "user"),
         ).toHaveLength(1)
+      }).pipe(Effect.provide(f.context)),
+    )
+  }),
+)
+
+it.live("blocked, directly held, and inherited-held notifications skip admission and resume when eligible", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.llm.text("notification processed")
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompt = yield* SessionPrompt.Service
+        const queue = yield* SessionQueue.Service
+        const source = yield* sessions.create({})
+        const blocked = yield* sessions.create({})
+        const destination = yield* sessions.create({})
+        yield* queue.block(blocked.id)
+        yield* queue.block(destination.id)
+        const watches = yield* Effect.forEach(
+          Array.from({ length: 37 }, (_, i) => i),
+          (i) =>
+            SessionWatchStore.create(f.database, {
+              id: randomUUID(),
+              owner: i === 36 ? destination.id : blocked.id,
+              source: source.id,
+              destination: i === 36 ? destination.id : blocked.id,
+              events: ["completed"],
+              mode: "once",
+              delivery: "auto",
+              limit: 1,
+            }),
+        )
+        const run = yield* f.runtime.admit({ sessionID: source.id, directory: f.directory })
+        yield* SessionWatchStore.result(f.database, source.id, {
+          outcome: "completed",
+          summary: "done",
+          ownerLineage: f.runtime.identity.lineage,
+          ownerInstance: f.runtime.identity.instance,
+          fence: run.fence,
+        })
+        yield* f.runtime.release(source.id, run.fence)
+        const worker = SessionWatch.engine({ ...f, prompt, queue })
+        yield* worker.tick
+        yield* worker.tick
+        expect((yield* queue.list(blocked.id)).items).toHaveLength(36)
+        expect((yield* queue.list(destination.id)).items).toHaveLength(1)
+
+        const history = yield* sessions.create({})
+        const db = f.database.db
+        yield* db.run(sql`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32)
+          INSERT INTO session_handoff_root (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
+          SELECT ${history.id},'reservation-'||i,'terminal','queue-'||i,'user-'||i,'enrolled-'||i FROM n`)
+        yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
+          VALUES (${history.id},'reservation-1',${history.id})`)
+        yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+          VALUES ('watch-history-assistant',${history.id},1,1,'{"role":"assistant"}')`)
+        yield* db.run(sql`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+          INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+          SELECT 'watch-history-'||i,'watch-history-assistant',${history.id},i,i,
+            json_object('type','text','text',hex(zeroblob(512))) FROM n`)
+        yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
+          VALUES (${history.id},'reservation-1',${destination.id})`)
+        yield* queue.unblock(destination.id)
+
+        let admissions = 0
+        let wakes = 0
+        const restarted = SessionWatch.engine({
+          ...f,
+          queue,
+          runtime: {
+            ...f.runtime,
+            withDurableAdmission: (effect) => {
+              admissions++
+              return f.runtime.withDurableAdmission(effect)
+            },
+          },
+          prompt: {
+            ...prompt,
+            controlWake: (sessionID) => {
+              wakes++
+              return prompt.controlWake(sessionID)
+            },
+          },
+        })
+        for (let i = 0; i < 12; i++) yield* restarted.tick
+        expect(admissions).toBe(0)
+        expect(wakes).toBe(0)
+        expect(yield* f.llm.calls).toBe(0)
+
+        // A descendant can become visible after recovery only held the root.
+        const ancestor = yield* sessions.create({})
+        yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
+          VALUES (${ancestor.id},'ancestor-reservation',${ancestor.id})`)
+        yield* db.run(sql`UPDATE session SET parent_id=${ancestor.id} WHERE id=${destination.id}`)
+        yield* db.run(sql`DELETE FROM session_handoff_recovery_hold WHERE session_id=${destination.id}`)
+        for (let i = 0; i < 12; i++) yield* restarted.tick
+        expect(admissions).toBe(0)
+        expect(wakes).toBe(0)
+
+        yield* db.run(sql`DELETE FROM session_handoff_recovery_hold WHERE session_id=${ancestor.id}`)
+        const watch = watches.at(-1)
+        if (!watch) throw new Error("Missing watch")
+        yield* pollWithTimeout(
+          Effect.gen(function* () {
+            yield* restarted.tick
+            const [delivery] = yield* SessionWatchStore.deliveries(f.database, destination.id, watch.id)
+            return delivery?.state === "delivered" ? true : undefined
+          }),
+          "released notification was not delivered",
+        )
+        yield* f.runtime.waitForIdle(destination.id)
+        expect(
+          (yield* sessions.messages({ sessionID: destination.id })).filter((item) => item.info.role === "user"),
+        ).toHaveLength(1)
+        expect(yield* f.llm.calls).toBe(1)
+      }).pipe(Effect.provide(f.context)),
+    )
+  }),
+)
+
+it.live("an older generation's accepted notification skips admission while its parent is held", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.llm.text("notification processed")
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompt = yield* SessionPrompt.Service
+        const queue = yield* SessionQueue.Service
+        const source = yield* sessions.create({})
+        const parent = yield* sessions.create({})
+        const destination = yield* sessions.create({
+          parentID: parent.id,
+          metadata: { task: { parentSessionId: parent.id, parentMessageID: "old-assistant" } },
+        })
+        const oldRun = yield* f.runtime.admit({
+          sessionID: destination.id,
+          parentSessionID: parent.id,
+          parentMessageID: "old-assistant",
+          directory: f.directory,
+        })
+        yield* f.runtime.release(destination.id, oldRun.fence)
+        yield* queue.block(destination.id)
+        const watch = yield* SessionWatchStore.create(f.database, {
+          id: randomUUID(),
+          owner: destination.id,
+          source: source.id,
+          destination: destination.id,
+          events: ["completed"],
+          mode: "once",
+          delivery: "auto",
+          limit: 1,
+        })
+        const run = yield* f.runtime.admit({ sessionID: source.id, directory: f.directory })
+        yield* SessionWatchStore.result(f.database, source.id, {
+          outcome: "completed",
+          summary: "done",
+          ownerLineage: f.runtime.identity.lineage,
+          ownerInstance: f.runtime.identity.instance,
+          fence: run.fence,
+        })
+        yield* f.runtime.release(source.id, run.fence)
+        yield* SessionWatch.engine({ ...f, prompt, queue }).tick
+        expect((yield* SessionWatchStore.deliveries(f.database, destination.id, watch.id))[0]?.state).toBe("accepted")
+
+        const db = f.database.db
+        yield* db.run(sql`INSERT INTO session_handoff_root (session_id,reservation,state,user_message_id,enrolled_request_id)
+          VALUES (${parent.id},'old','terminal','old-user','old-enrollment'),
+            (${parent.id},'new','terminal','new-user','new-enrollment')`)
+        yield* db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+          VALUES ('old-assistant',${parent.id},1,1,'{"role":"assistant","parentID":"old-user"}')`)
+        yield* db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
+          VALUES (${parent.id},'new',${parent.id})`)
+        expect(yield* SessionHandoffRecovery.held(f.database, destination.id)).toBe(false)
+        expect(yield* SessionHandoffRecovery.held(f.database, parent.id)).toBe(true)
+        yield* queue.unblock(destination.id)
+
+        let admissions = 0
+        let wakes = 0
+        const worker = SessionWatch.engine({
+          ...f,
+          queue,
+          runtime: {
+            ...f.runtime,
+            withDurableAdmission: (effect) => {
+              admissions++
+              return f.runtime.withDurableAdmission(effect)
+            },
+          },
+          prompt: {
+            ...prompt,
+            controlWake: (sessionID) => {
+              wakes++
+              return prompt.controlWake(sessionID)
+            },
+          },
+        })
+        for (let i = 0; i < 5; i++) yield* worker.tick
+        expect({ admissions, wakes }).toEqual({ admissions: 0, wakes: 0 })
+        expect((yield* SessionWatchStore.deliveries(f.database, destination.id, watch.id))[0]?.state).toBe("accepted")
+
+        yield* db.run(sql`DELETE FROM session_handoff_recovery_hold WHERE session_id=${parent.id}`)
+        yield* pollWithTimeout(
+          Effect.gen(function* () {
+            yield* worker.tick
+            const [delivery] = yield* SessionWatchStore.deliveries(f.database, destination.id, watch.id)
+            return delivery?.state === "delivered" ? true : undefined
+          }),
+          "notification did not resume after releasing its parent hold",
+        )
+        yield* f.runtime.waitForIdle(destination.id)
+        expect(yield* f.llm.calls).toBe(1)
+      }).pipe(Effect.provide(f.context)),
+    )
+  }),
+)
+
+it.live("an accepted backlog audits a claim once per destination and reconciles a dead owner without replay", () =>
+  Effect.gen(function* () {
+    const processIdentity = RuntimeLifecycle.processIdentity()
+    if (!processIdentity) return
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompt = yield* SessionPrompt.Service
+        const queue = yield* SessionQueue.Service
+        const source = yield* sessions.create({})
+        const destination = yield* sessions.create({})
+        yield* queue.block(destination.id)
+        yield* Effect.forEach(Array.from({ length: 33 }), () =>
+          SessionWatchStore.create(f.database, {
+            id: randomUUID(),
+            owner: destination.id,
+            source: source.id,
+            destination: destination.id,
+            events: ["completed"],
+            mode: "once",
+            delivery: "auto",
+            limit: 1,
+          }),
+        )
+        const run = yield* f.runtime.admit({ sessionID: source.id, directory: f.directory })
+        yield* SessionWatchStore.result(f.database, source.id, {
+          outcome: "completed",
+          summary: "done",
+          ownerLineage: f.runtime.identity.lineage,
+          ownerInstance: f.runtime.identity.instance,
+          fence: run.fence,
+        })
+        yield* f.runtime.release(source.id, run.fence)
+        const worker = SessionWatch.engine({ ...f, prompt, queue })
+        yield* worker.tick
+        yield* worker.tick
+        yield* queue.unblock(destination.id)
+        const claim = yield* queue.claimNext(destination.id)
+        if (!claim) throw new Error("Missing notification claim")
+
+        let lists = 0
+        let admissions = 0
+        const start = () =>
+          SessionWatch.engine({
+            ...f,
+            prompt,
+            queue: {
+              ...queue,
+              list: (sessionID) => {
+                lists++
+                return queue.list(sessionID)
+              },
+            },
+            runtime: {
+              ...f.runtime,
+              withDurableAdmission: (effect) => {
+                admissions++
+                return f.runtime.withDurableAdmission(effect)
+              },
+            },
+          })
+        const restarted = start()
+        for (let i = 0; i < 6; i++) yield* restarted.tick
+        expect(lists).toBe(1)
+        expect(admissions).toBe(0)
+        const db = f.database.db
+        expect(yield* db.get(sql`SELECT state FROM session_queue WHERE id=${claim.id}`)).toEqual({ state: "claimed" })
+
+        const owner = JSON.stringify({ id: "exited-process", process: { ...processIdentity, startTime: "old" } })
+        yield* db.run(sql`UPDATE session_queue SET owner=${owner} WHERE id=${claim.id}`)
+        const afterExit = start()
+        for (let i = 0; i < 6; i++) yield* afterExit.tick
+        expect(lists).toBe(2)
+        expect(admissions).toBe(1)
+        expect(yield* db.get(sql`SELECT state FROM session_queue WHERE id=${claim.id}`)).toEqual({ state: "uncertain" })
+        expect(yield* db.get(sql`SELECT state FROM session_watch_delivery WHERE queue_id=${claim.id}`)).toEqual({
+          state: "uncertain",
+        })
+        expect(yield* f.llm.calls).toBe(0)
+      }).pipe(Effect.provide(f.context)),
+    )
+  }),
+)
+
+it.live("an accepted notification whose queue entry is missing never replays input", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompt = yield* SessionPrompt.Service
+        const queue = yield* SessionQueue.Service
+        const source = yield* sessions.create({})
+        const destination = yield* sessions.create({})
+        yield* queue.block(destination.id)
+        const watch = yield* SessionWatchStore.create(f.database, {
+          id: randomUUID(),
+          owner: destination.id,
+          source: source.id,
+          destination: destination.id,
+          events: ["completed"],
+          mode: "once",
+          delivery: "auto",
+          limit: 1,
+        })
+        const run = yield* f.runtime.admit({ sessionID: source.id, directory: f.directory })
+        yield* SessionWatchStore.result(f.database, source.id, {
+          outcome: "completed",
+          summary: "done",
+          ownerLineage: f.runtime.identity.lineage,
+          ownerInstance: f.runtime.identity.instance,
+          fence: run.fence,
+        })
+        yield* f.runtime.release(source.id, run.fence)
+        yield* SessionWatch.engine({ ...f, prompt, queue }).tick
+        const [accepted] = yield* SessionWatchStore.deliveries(f.database, destination.id, watch.id)
+        expect(accepted?.state).toBe("accepted")
+        if (!accepted) throw new Error("Missing accepted delivery")
+        yield* f.database.db.run(sql`DELETE FROM session_queue WHERE id=${accepted.queue_id}`)
+
+        yield* SessionWatch.engine({ ...f, prompt, queue }).tick
+        expect(yield* SessionWatchStore.deliveries(f.database, destination.id, watch.id)).toMatchObject([
+          { state: "uncertain" },
+        ])
+        expect((yield* queue.list(destination.id)).items).toHaveLength(0)
+        expect(yield* f.llm.calls).toBe(0)
       }).pipe(Effect.provide(f.context)),
     )
   }),

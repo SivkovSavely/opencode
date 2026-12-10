@@ -408,6 +408,234 @@ it.live("runtime admission racing startup protection rejects a new Task-only des
   }),
 )
 
+it.live("unrelated admission skips recovery holds, but a matching ownership transfer installs them atomically", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const filename = `${directory}/admission.db`
+    const database = Context.get(yield* Layer.build(Database.layerFromPath(filename)), Database.Service)
+    const observer = Context.get(yield* Layer.build(Database.layerFromPath(filename)), Database.Service)
+    yield* observer.db.run(sql`INSERT INTO project (id,worktree,time_created,time_updated,sandboxes)
+      VALUES ('project',${directory},1,1,'[]')`)
+    yield* observer.db
+      .run(sql`INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated)
+      VALUES ('enrolled','project','enrolled',${directory},'test','1',1,1),
+             ('old-child','project','old-child',${directory},'test','1',1,1),
+             ('independent','project','independent',${directory},'test','1',1,1)`)
+    yield* observer.db.run(sql`INSERT INTO runtime_execution
+      (id,session_id,directory,owner_lineage,owner_instance,fence,state,desired_active,time_created,time_updated)
+      VALUES ('enrolled','enrolled',${directory},'lineage','prior',4,'completed',0,1,1),
+             ('old-child','old-child',${directory},'lineage','prior',4,'completed',0,1,1)`)
+    yield* observer.db
+      .run(sql`UPDATE runtime_execution SET parent_session_id='enrolled', parent_message_id='old-assistant'
+      WHERE session_id='old-child'`)
+    yield* observer.db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+      VALUES ('old-assistant','enrolled',1,1,'{"role":"assistant","parentID":"old-user"}')`)
+    yield* observer.db.run(sql`INSERT INTO session_handoff_root
+      (session_id,reservation,state,queue_id,user_message_id,enrolled_request_id)
+      VALUES ('enrolled','old','terminal','old-queue','old-user','old-enrollment'),
+             ('enrolled','reservation','active','queue','user','enrollment')`)
+
+    const runtime = RuntimeLifecycle.make({ lineage: "lineage" }, yield* Effect.scope, database)
+    expect((yield* runtime.admit({ sessionID: "independent", directory })).fence).toBe(0)
+    expect(yield* observer.db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([])
+
+    // The old child intersects the recovery tree but is not part of its active generation.
+    yield* observer.db.run(sql`CREATE TRIGGER reject_admission BEFORE UPDATE OF owner_instance ON runtime_execution
+      WHEN NEW.session_id = 'old-child' BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`)
+    expect(yield* Effect.exit(runtime.admit({ sessionID: "old-child", directory }))).toMatchObject({ _tag: "Failure" })
+    expect(yield* observer.db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([])
+    expect(
+      yield* observer.db.get(sql`SELECT owner_instance, fence FROM runtime_execution WHERE session_id='old-child'`),
+    ).toEqual({ owner_instance: "prior", fence: 4 })
+    yield* observer.db.run(sql`DROP TRIGGER reject_admission`)
+    expect((yield* runtime.admit({ sessionID: "old-child", directory })).fence).toBe(5)
+    expect(yield* observer.db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([
+      { root_session_id: "enrolled", reservation: "reservation", session_id: "enrolled" },
+    ])
+
+    const other = RuntimeLifecycle.make({ lineage: "lineage" }, yield* Effect.scope, observer)
+    expect(yield* Effect.flip(other.admit({ sessionID: "enrolled", directory, manualRecovery: true }))).toMatchObject({
+      _tag: "RuntimeDrainingError",
+    })
+    expect(
+      yield* database.db.get(
+        sql`SELECT owner_instance, fence, state FROM runtime_execution WHERE session_id='enrolled'`,
+      ),
+    ).toEqual({ owner_instance: "prior", fence: 4, state: "completed" })
+  }),
+)
+
+it.live("admission sees Task children outside SQLite's potential graph and late metadata-only descendants", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const directory = yield* tmpdirScoped()
+    yield* database.db.run(sql`INSERT INTO project (id,worktree,time_created,time_updated,sandboxes)
+      VALUES ('scope-project',${directory},1,1,'[]')`)
+    for (const id of ["scope-root", "duplicate-child", "escaped-child", "other/ref", "metadata-child"])
+      yield* database.db
+        .run(sql`INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated)
+        VALUES (${id},'scope-project',${id},${directory},'test','1',1,1)`)
+    yield* database.db.run(sql`INSERT INTO session_handoff_root (session_id,reservation,state,enrolled_request_id)
+      VALUES ('scope-root','r','active','enrollment')`)
+    const runtime = RuntimeLifecycle.make({ lineage: "lineage" }, yield* Effect.scope, database)
+
+    yield* database.db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+      VALUES ('scope-assistant','scope-root',1,1,'{"role":"assistant"}')`)
+    const task = (id: string, data: string) =>
+      database.db.run(sql`INSERT INTO part
+      (id,message_id,session_id,time_created,time_updated,data) VALUES (${id},'scope-assistant','scope-root',1,1,${data})`)
+    yield* task(
+      "duplicate",
+      '{"type":"tool","tool":"task","state":{"metadata":{"sessionId":"decoy","sessionId":"duplicate-child"}}}',
+    )
+    yield* task(
+      "escaped",
+      String.raw`{"type":"tool","tool":"task","state":{"metadata":{"sessionId":"decoy","\u0073essionId":"\u0065scaped-child"}}}`,
+    )
+    yield* task("arbitrary", '{"type":"tool","tool":"task","state":{"metadata":{"sessionId":"other/ref"}}}')
+    yield* database.db.run(sql`UPDATE session SET metadata='{"task":{"parentSessionId":"scope-root"}}'
+      WHERE id='metadata-child'`)
+    for (const id of ["duplicate-child", "escaped-child", "other/ref", "metadata-child"]) {
+      expect(yield* Effect.flip(runtime.admit({ sessionID: id, directory }))).toMatchObject({
+        message: "Enrolled ownership changes require guarded same-input recovery",
+      })
+      expect(yield* database.db.get(sql`SELECT 1 FROM runtime_execution WHERE session_id=${id}`)).toBeUndefined()
+    }
+    expect(
+      yield* database.db.all(sql`SELECT * FROM session_handoff_recovery_hold WHERE root_session_id='scope-root'`),
+    ).toEqual([])
+  }),
+)
+
+it.live("admission sees a Task descendant loaded through a SQLite ID that changes in JavaScript", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const directory = yield* tmpdirScoped()
+    // SQLite takes the first key, then the driver replaces the lone surrogate
+    // when reading it into JS. The last key points at that loadable session.
+    const surrogate = String.raw`{"sessionId":"\ud800"}`
+    const bridge = (yield* database.db.get<{ id: string }>(sql`SELECT json_extract(${surrogate}, '$.sessionId') AS id`))
+      ?.id
+    if (!bridge) throw new Error("Missing SQLite-to-JS bridge ID")
+    yield* database.db.run(sql`INSERT INTO project (id,worktree,time_created,time_updated,sandboxes)
+      VALUES ('roundtrip',${directory},1,1,'[]')`)
+    for (const id of ["root", bridge, "child", "fresh"])
+      yield* database.db.run(sql`INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated)
+        VALUES (${id},'roundtrip',${id},${directory},'test','1',1,1)`)
+    yield* database.db.run(sql`INSERT INTO session_handoff_root (session_id,reservation,state,enrolled_request_id)
+      VALUES ('root','r','active','enrollment')`)
+    yield* database.db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+      VALUES ('root-message','root',1,1,'{}'),('bridge-message',${bridge},1,1,'{}')`)
+    yield* database.db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+      VALUES ('bridge-link','root-message','root',1,1,
+        ${String.raw`{"type":"tool","tool":"task","state":{"metadata":{"sessionId":"\ud800","sessionId":"${bridge}"}}}`}),
+        ('child-link','bridge-message',${bridge},1,1,
+        '{"type":"tool","tool":"task","state":{"metadata":{"sessionId":"child"}}}')`)
+
+    const runtime = RuntimeLifecycle.make({ lineage: "lineage" }, yield* Effect.scope, database)
+    expect(yield* Effect.result(runtime.admit({ sessionID: "child", directory }))).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "RuntimeDrainingError" },
+    })
+    expect(yield* database.db.get(sql`SELECT 1 FROM runtime_execution WHERE session_id='child'`)).toBeUndefined()
+    // Only the parent is present in recovery lineage, but this still triggers reconstruction.
+    expect((yield* runtime.admit({ sessionID: "fresh", parentSessionID: "child", directory })).fence).toBe(0)
+    expect(yield* database.db.get(sql`SELECT 1 AS held FROM session_handoff_recovery_hold WHERE session_id='child'`)).toEqual(
+      { held: 1 },
+    )
+  }),
+)
+
+for (const parentSessionID of [undefined, "unrelated-parent"]) {
+  it.live(`literal Unicode escape in a Task prompt cannot install holds during unrelated ${parentSessionID ? "child" : "root"} admission`, () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const directory = yield* tmpdirScoped()
+      const task = JSON.stringify({
+        type: "tool",
+        tool: "task",
+        state: { status: "running", input: { prompt: String.raw`Explain \u0020` }, metadata: { sessionId: "task-child" } },
+      })
+      yield* database.db.run(sql`INSERT INTO project (id,worktree,time_created,time_updated,sandboxes)
+        VALUES ('prompt-scope',${directory},1,1,'[]')`)
+      for (const id of ["enrolled", "task-child", "unrelated", "unrelated-parent"])
+        yield* database.db.run(sql`INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated)
+          VALUES (${id},'prompt-scope',${id},${directory},'test','1',1,1)`)
+      yield* database.db.run(sql`INSERT INTO session_handoff_root (session_id,reservation,state,enrolled_request_id)
+        VALUES ('enrolled','r','active','enrollment')`)
+      yield* database.db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+        VALUES ('task-message','enrolled',1,1,'{}')`)
+      yield* database.db.run(sql`INSERT INTO part (id,message_id,session_id,time_created,time_updated,data)
+        VALUES ('task-part','task-message','enrolled',1,1,${task})`)
+
+      const runtime = RuntimeLifecycle.make({ lineage: "lineage" }, yield* Effect.scope, database)
+      expect((yield* runtime.admit({ sessionID: "unrelated", directory, parentSessionID })).fence).toBe(0)
+      expect(yield* database.db.all(sql`SELECT * FROM session_handoff_recovery_hold`)).toEqual([])
+    }),
+  )
+}
+
+it.live("a persisted hold still blocks a new child of a parent no longer linked to the recovery graph", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const directory = yield* tmpdirScoped()
+    const root = randomUUID()
+    const parent = randomUUID()
+    const child = randomUUID()
+    yield* database.db.run(sql`INSERT INTO project (id,worktree,time_created,time_updated,sandboxes)
+      VALUES (${root},${directory},1,1,'[]')`)
+    for (const id of [root, parent, child])
+      yield* database.db
+        .run(sql`INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated)
+        VALUES (${id},${root},${id},${directory},'test','1',1,1)`)
+    yield* database.db.run(sql`INSERT INTO session_handoff_root (session_id,reservation,state,enrolled_request_id)
+      VALUES (${root},'r','terminal','enrollment')`)
+    yield* database.db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
+      VALUES (${root},'r',${parent})`)
+    const runtime = RuntimeLifecycle.make({ lineage: randomUUID() }, yield* Effect.scope, database)
+    expect(yield* Effect.flip(runtime.admit({ sessionID: child, directory, parentSessionID: parent }))).toMatchObject({
+      message: "Enrolled execution is held for guarded same-input recovery",
+    })
+    expect(yield* database.db.get(sql`SELECT 1 FROM runtime_execution WHERE session_id=${child}`)).toBeUndefined()
+  }),
+)
+
+for (const match of ["target", "parent"]) {
+  it.live(`a direct recovery hold matches a bound ${match} ID containing a lone surrogate`, () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const directory = yield* tmpdirScoped()
+      const root = randomUUID()
+      const heldID = `${root}-\ud800`
+      const sessionID = match === "target" ? heldID : randomUUID()
+      const parentSessionID = match === "parent" ? heldID : undefined
+      yield* database.db.run(sql`INSERT INTO project (id,worktree,time_created,time_updated,sandboxes)
+        VALUES (${root},${directory},1,1,'[]')`)
+      for (const id of new Set([root, heldID, sessionID]))
+        yield* database.db.run(sql`INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated)
+          VALUES (${id},${root},${id},${directory},'test','1',1,1)`)
+      // The persisted hold is the only link to the recovery root.
+      yield* database.db.run(sql`INSERT INTO session_handoff_recovery_hold (root_session_id,reservation,session_id)
+        VALUES (${root},'r',${heldID})`)
+      const runtime = RuntimeLifecycle.make({ lineage: randomUUID() }, yield* Effect.scope, database)
+      const held = yield* SessionHandoffRecovery.held(database, heldID)
+      const admission = yield* Effect.result(runtime.admit({ sessionID, directory, parentSessionID }))
+
+      expect({ held, admission }).toMatchObject({
+        held: true,
+        admission: {
+          _tag: "Failure",
+          failure: {
+            _tag: "RuntimeDrainingError",
+            message: "Enrolled execution is held for guarded same-input recovery",
+          },
+        },
+      })
+      expect(yield* database.db.get(sql`SELECT 1 FROM runtime_execution WHERE session_id = ${sessionID}`)).toBeUndefined()
+    }),
+  )
+}
+
 integration.live(
   "guarded recovery resumes the exact persisted child input against a synthetic provider before root continuation",
   () =>
