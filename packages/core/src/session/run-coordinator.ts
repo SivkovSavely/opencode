@@ -27,8 +27,8 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly run: (key: Key, user?: boolean, continued?: boolean) => Effect.Effect<void, E>
   /** After local settlement, checks readiness and reserves an idle execution under admission. */
   readonly runWhenIdle: (key: Key, prepare: Effect.Effect<(() => void) | undefined, E>) => Effect.Effect<boolean, E>
-  /** Rings the doorbell. User authorization travels only with this start or pending wake. */
-  readonly wake: (key: Key, scope?: Promotable, user?: boolean) => Effect.Effect<void>
+  /** Rings the doorbell: an idle key starts an execution; an active one drains again before settling. */
+  readonly wake: (key: Key, scope?: Promotable) => Effect.Effect<void>
   /**
    * Stops the active execution and clears its doorbell. No-op when idle. Resolves once the
    * interruption is accepted, not when cleanup settles: the execution fiber finishes its
@@ -54,6 +54,8 @@ export interface Coordinator<Key, E, Reason = never> {
  */
 type Execution<E, Reason> = {
   readonly done: Deferred.Deferred<void, E>
+  readonly ready: Deferred.Deferred<void>
+  started: boolean
   owner?: Fiber.Fiber<void>
   scope: Promotable
   pendingWake?: Promotable
@@ -108,6 +110,8 @@ export const make = <Key, E, Reason = never>(options: {
     const start = (key: Key, force: boolean, scope: Promotable, user = false, continued = false) => {
       const execution: Execution<E, Reason> = {
         done: Deferred.makeUnsafe<void, E>(),
+        ready: Deferred.makeUnsafe<void>(),
+        started: false,
         scope,
         stopping: false,
       }
@@ -119,10 +123,9 @@ export const make = <Key, E, Reason = never>(options: {
         Effect.yieldNow.pipe(
           Effect.andThen(
             Effect.uninterruptible(
-              (options.started?.(key, claimUserIntent) ?? Effect.void).pipe(
+              (options.started?.(key) ?? Effect.void).pipe(
                 Effect.tap(() =>
                   Effect.sync(() => {
-                    execution.startUser = undefined
                     execution.started = true
                     Deferred.doneUnsafe(execution.ready, Effect.void)
                   }),
@@ -134,6 +137,7 @@ export const make = <Key, E, Reason = never>(options: {
           Effect.onExit((exit) =>
             Effect.sync(() => {
               execution.owner = undefined
+              Deferred.doneUnsafe(execution.ready, Effect.void)
             }).pipe(Effect.andThen(options.settled?.(key, exit, execution.interruptionReason) ?? Effect.void)),
           ),
           Effect.onExit((exit) => admission.withLock(key)(Effect.sync(() => settle(key, execution, exit)))),
@@ -263,7 +267,45 @@ export const make = <Key, E, Reason = never>(options: {
       draining,
       isActive,
       withAdmission: (key, admit) => admission.withLock(key)(Effect.suspend(() => admit(executions.has(key)))),
+      withStarted: (key, admit) =>
+        Effect.gen(function* () {
+          for (;;) {
+            const current = yield* admission.withLock(key)(
+              Effect.gen(function* () {
+                const execution = executions.get(key)
+                if (execution && !execution.owner)
+                  return { type: "wait" as const, effect: Deferred.await(execution.done).pipe(Effect.ignoreCause) }
+                if (execution && !execution.started)
+                  return { type: "wait" as const, effect: Deferred.await(execution.ready) }
+                return { type: "admit" as const, value: yield* admit(!!execution) }
+              }),
+            )
+            if (current.type === "admit") return current.value
+            yield* current.effect
+          }
+        }),
       run,
+      runWhenIdle: (key: Key, prepare: Effect.Effect<(() => void) | undefined, E>) =>
+        Effect.gen(function* () {
+          for (;;) {
+            const reservation = yield* admission.withLock(key)(
+              Effect.gen(function* () {
+                const active = executions.get(key)
+                if (active) return { busy: active.done }
+                const prepared = yield* prepare
+                if (!prepared) return
+                return yield* Effect.sync(() => {
+                  prepared()
+                  return { started: start(key, true, "input").done }
+                })
+              }),
+            )
+            if (!reservation) return false
+            if ("started" in reservation) return yield* Deferred.await(reservation.started).pipe(Effect.as(true))
+            // Wait on the observed busy period, not a second activity snapshot that can miss its exit.
+            yield* Deferred.await(reservation.busy).pipe(Effect.ignoreCause)
+          }
+        }),
       wake,
       interrupt,
       interruption,

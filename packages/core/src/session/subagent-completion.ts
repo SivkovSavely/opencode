@@ -112,24 +112,22 @@ export const deliverLinked = Effect.fnUntraced(function* (
   link: SessionChild.Link,
   terminal?: Pick<Job.Info, "status">,
   outstanding?: ReadonlyArray<RunningBackgroundItem>,
-  options?: { readonly beforeDelete: true },
 ) {
-  const beforeDelete = options?.beforeDelete
-  if (!beforeDelete) {
-    yield* execution.awaitPrepared(link.parent_id)
-    yield* execution.awaitIdle(link.parent_id)
-    yield* execution.awaitIdle(link.child_id)
-  }
+  yield* execution.awaitPrepared(link.parent_id)
+  yield* execution.awaitIdle(link.parent_id)
+  yield* execution.awaitIdle(link.child_id)
   const readOutcome = Effect.gen(function* () {
     if (terminal?.status !== "cancelled") return yield* children.result(link)
     if (yield* children.isCurrentPrompt(link)) return { status: "cancelled" as const, error: "Subagent cancelled" }
   })
-  for (let attempt = 0; attempt < (beforeDelete ? 1 : 3); attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) yield* Effect.sleep(attempt === 1 ? "1 second" : "5 seconds")
     const current = yield* children.read(link.prompt_id)
     if (current?.notification_state === "delivered") {
       yield* jobs.completeBackground(link.notification_id)
-      if (!beforeDelete) yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
+      yield* execution
+        .notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id))
+        .pipe(Effect.orDie)
       return true
     }
     const outcome = yield* readOutcome
@@ -146,7 +144,6 @@ export const deliverLinked = Effect.fnUntraced(function* (
       })
     if (!(yield* children.claim(link))) return
     const body = outcome.status === "completed" ? outcome.output : outcome.error
-    const state = outcome.status === "completed" && outstanding?.length ? "running" : outcome.status
     const delivered = yield* children
       .deliver(
         link,
@@ -156,20 +153,7 @@ export const deliverLinked = Effect.fnUntraced(function* (
             id: link.notification_id,
             sessionID: link.parent_id,
             resume: false,
-            description: link.description,
-            text: BackgroundResult.render(
-              `kind="subagent" sessionID="${link.child_id}" state="${state}" description="${link.description}"`,
-              formatBody(body, link.child_id, outstanding),
-            ),
-            metadata: {
-              source: "subagent",
-              childID: link.child_id,
-              agent: link.agent,
-              promptID: link.prompt_id,
-              parentMessageID: link.parent_message_id,
-              parentCallID: link.parent_call_id,
-              state: outcome.status,
-            },
+            ...linkedPayload(link, outcome, outstanding),
           }),
         readOutcome.pipe(
           Effect.map(
@@ -193,11 +177,80 @@ export const deliverLinked = Effect.fnUntraced(function* (
         state: outcome.status,
       })
       yield* jobs.completeBackground(link.notification_id)
-      if (!beforeDelete) yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
+      yield* execution
+        .notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id))
+        .pipe(Effect.orDie)
       return true
     }
     yield* children.release(link)
     if (Exit.isFailure(delivered) && Cause.hasInterrupts(delivered.cause))
       return yield* Effect.failCause(delivered.cause)
+  }
+})
+
+export function linkedPayload(
+  link: SessionChild.Link,
+  outcome: { status: "completed"; output: string } | { status: "error" | "cancelled"; error: string },
+  outstanding?: ReadonlyArray<RunningBackgroundItem>,
+) {
+  const body = outcome.status === "completed" ? outcome.output : outcome.error
+  const state = outcome.status === "completed" && outstanding?.length ? "running" : outcome.status
+  return {
+    description: link.description,
+    text: BackgroundResult.render(
+      `kind="subagent" sessionID="${link.child_id}" state="${state}" description="${link.description}"`,
+      formatBody(body, link.child_id, outstanding),
+    ),
+    metadata: {
+      source: "subagent",
+      childID: link.child_id,
+      agent: link.agent,
+      promptID: link.prompt_id,
+      parentMessageID: link.parent_message_id,
+      parentCallID: link.parent_call_id,
+      state: outcome.status,
+    },
+  }
+}
+
+export const deliverDeleted = Effect.fn("SubagentCompletion.deliverDeleted")(function* (
+  children: SessionChild.Store,
+  execution: SessionExecution.Interface,
+  sessions: Pick<Session.Interface, "synthetic">,
+  report: SessionChild.DeletedReport,
+) {
+  const parentID = report.parent_id
+  const valid = children.deletedReportEligible(report)
+  yield* execution.awaitPrepared(parentID)
+  for (;;) {
+    if (yield* children.deletedReportDelivered(report)) return yield* children.finishDeletedReport(report)
+    const state = yield* execution.withAdmission(parentID, (active) =>
+      active
+        ? Effect.succeed("busy" as const)
+        : valid.pipe(Effect.map((ok) => (ok ? ("ready" as const) : ("blocked" as const)))),
+    )
+    if (state === "blocked") return
+    if (state === "busy") {
+      yield* execution.awaitIdle(parentID)
+      continue
+    }
+    const changed = Symbol("Deleted child notice is no longer eligible")
+    const admitted = yield* sessions
+      .synthetic({
+        sessionID: parentID,
+        id: report.id,
+        resume: false,
+        ...report.payload,
+        commit: () => valid.pipe(Effect.flatMap((ok) => (ok ? Effect.void : Effect.die(changed)))),
+      })
+      .pipe(
+        Effect.as(true),
+        Effect.catchDefect((error) => (error === changed ? Effect.succeed(false) : Effect.die(error))),
+      )
+    // Recheck at idle even if a competing execution already settled after the failed commit.
+    if (!admitted) continue
+    yield* execution.notify(parentID, report.id, children.deletedReportEligible(report, false))
+    if (yield* children.deletedReportDelivered(report)) yield* children.finishDeletedReport(report)
+    return
   }
 })

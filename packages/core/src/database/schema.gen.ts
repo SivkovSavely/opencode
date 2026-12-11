@@ -532,6 +532,18 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_deleted_child_report\` (
+          \`id\` text PRIMARY KEY,
+          \`parent_id\` text NOT NULL,
+          \`directory\` text NOT NULL,
+          \`workspace_id\` text,
+          \`project_id\` text NOT NULL,
+          \`source\` text NOT NULL,
+          \`payload\` text NOT NULL,
+          CONSTRAINT \`fk_session_deleted_child_report_parent_id_session_v2_id_fk\` FOREIGN KEY (\`parent_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`session_execution_import\` (
           \`id\` text PRIMARY KEY,
           \`session_id\` text,
@@ -817,6 +829,9 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         `CREATE INDEX \`session_child_call_idx\` ON \`session_child\` (\`parent_message_id\`,\`parent_call_id\`);`,
       )
       yield* tx.run(`CREATE INDEX \`session_child_session_idx\` ON \`session_child\` (\`child_id\`);`)
+      yield* tx.run(
+        `CREATE INDEX \`session_deleted_child_report_parent_idx\` ON \`session_deleted_child_report\` (\`parent_id\`);`,
+      )
       yield* tx.run(
         `CREATE INDEX \`session_execution_recovery_idx\` ON \`session_execution\` (\`desired_active\`,\`state\`);`,
       )

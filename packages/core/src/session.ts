@@ -321,6 +321,8 @@ const layer = Layer.effect(
     const repl = yield* CodeModeRepl.Service
     const childLinks = yield* SessionChild.make(db, store, bus)
     const scope = yield* Scope.Scope
+    const stoppingDeletes = new Map<SessionSchema.ID, Deferred.Deferred<SessionChild.DeletedReport[]>>()
+    const observingDeletes = new Set<SessionMessage.ID>()
     const environments = yield* SessionEnvironment.Service
     const locations = yield* LocationServiceMap.Service
     const sessions = yield* Session.make()
@@ -476,59 +478,81 @@ const layer = Layer.effect(
       view: (input) => sessions.operations.view(input.sessionID, input),
       remove: Effect.fn("Session.remove")(function* (sessionID) {
         const session = yield* result.get(sessionID)
-        const running = session.parentID
-          ? (yield* jobs.runningBackground).filter(
-              (job) =>
-                job.kind === "subagent" && job.childSessionID === sessionID && job.parentSessionID === session.parentID,
-            )
-          : []
-        const interrupted = yield* execution.interrupt(sessionID)
-        yield* execution.awaitIdle(sessionID)
-        // Deletion cascades the link and clears the job. Admit the cancellation while the
-        // exact prompt and parent call still exist, without joining the parent's runner.
-        const notices = yield* Effect.forEach(interrupted ? running : [], (job) =>
+        const stop = Effect.gen(function* () {
+          const parentID = session.parentID
+          yield* execution.interrupt(
+            sessionID,
+            parentID
+              ? {
+                  retainDelete: (promptID) =>
+                    childLinks.retainDeleted(parentID, sessionID, true, promptID).pipe(Effect.map((result) => result.linked)),
+                }
+              : undefined,
+          )
+          yield* execution.awaitIdle(sessionID)
+          return parentID ? (yield* childLinks.retainDeleted(parentID, sessionID, false)).reports : []
+        })
+        const observe = (notices: SessionChild.DeletedReport[]) =>
           Effect.gen(function* () {
-            if (job.kind !== "subagent" || !job.promptID) return
-            const link = yield* childLinks.read(job.promptID)
-            if (!link || !childLinks.matches(link, job)) return
-            const admitted = yield* SubagentCompletion.deliverLinked(
-              childLinks,
-              execution,
-              result,
-              jobs,
-              link,
-              { status: "cancelled" },
-              undefined,
-              { beforeDelete: true },
-            ).pipe(
-              Effect.orDie,
-              Effect.catchCause((cause) =>
-                Cause.hasInterrupts(cause)
-                  ? Effect.failCause(cause)
-                  : Effect.logWarning("Failed to admit deleted subagent cancellation", { sessionID, cause }).pipe(
-                      Effect.as(false),
+            for (const notice of notices) {
+              if (observingDeletes.has(notice.id)) continue
+              observingDeletes.add(notice.id)
+              yield* SubagentCompletion.deliverDeleted(childLinks, execution, result, notice).pipe(
+                Effect.ignoreCause({ log: "Warn", message: "Deleted subagent notification remains pending" }),
+                Effect.ensuring(Effect.sync(() => observingDeletes.delete(notice.id))),
+                Effect.interruptible,
+                Effect.forkIn(scope),
+              )
+            }
+          })
+        yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const notices = yield* session.parentID
+              ? Effect.gen(function* () {
+                  // A second remover must not discard the link before the owner of the accepted stop retains it.
+                  const previous = stoppingDeletes.get(sessionID)
+                  const pending = previous ?? Deferred.makeUnsafe<SessionChild.DeletedReport[]>()
+                  if (!previous) {
+                    stoppingDeletes.set(sessionID, pending)
+                    yield* stop.pipe(
+                      Effect.onExit((exit) =>
+                        Effect.sync(() => {
+                          stoppingDeletes.delete(sessionID)
+                          Deferred.doneUnsafe(pending, exit)
+                        }),
+                      ),
+                      Effect.interruptible,
+                      Effect.forkIn(scope),
+                    )
+                  }
+                  const retained = Deferred.await(pending)
+                  return yield* restore(retained).pipe(
+                    Effect.onInterrupt(() =>
+                      retained.pipe(
+                        Effect.flatMap(observe),
+                        Effect.ignoreCause,
+                        Effect.interruptible,
+                        Effect.forkIn(scope),
+                        Effect.asVoid,
+                      ),
                     ),
-              ),
-            )
-            if (admitted) return link
+                  )
+                })
+              : restore(stop)
+            yield* restore(
+              Effect.gen(function* () {
+                yield* jobs.cancelSession(sessionID)
+                yield* transport.close(sessionID)
+                const children = yield* store.list({ parentID: sessionID })
+                // Remove the parent before recursive cleanup can report a child's interruption to it.
+                yield* environments.clear(sessionID)
+                yield* bus.publish(SessionEvent.Deleted, { sessionID })
+                yield* bus.remove(sessionID)
+                yield* Effect.forEach(children, (child) => result.remove(child.id), { concurrency: 1, discard: true })
+              }),
+            ).pipe(Effect.ensuring(observe(notices)))
           }),
         )
-        yield* jobs.cancelSession(sessionID)
-        yield* transport.close(sessionID)
-        const children = yield* store.list({ parentID: sessionID })
-        // Delete the parent before its children: an interrupted child settles through the report
-        // path, and a report admitted just before the parent's deletion wakes an execution whose
-        // lifecycle write then fails on the deleted row.
-        yield* environments.clear(sessionID)
-        yield* bus.publish(SessionEvent.Deleted, { sessionID })
-        yield* bus.remove(sessionID)
-        yield* Effect.forEach(children, (child) => result.remove(child.id), { concurrency: 1, discard: true })
-        for (const link of notices) {
-          if (!link) continue
-          yield* execution
-            .notify(link.parent_id, link.notification_id)
-            .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
-        }
       }),
       list: Effect.fn("Session.list")(function* (input = {}) {
         const filter =

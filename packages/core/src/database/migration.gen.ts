@@ -109,6 +109,7 @@ import m106 from "./migration/20261203211648_session_parent_time_updated.js"
 import m107 from "./migration/20261206024613_codemode_repl.js"
 import m108 from "./migration/20261206082423_codemode_repl_metadata.js"
 import m109 from "./migration/20261209143635_add_env_secret.js"
+import m110 from "./migration/20261211154827_deleted_child_report.js"
 
 export const migrations = [
   m00,
@@ -221,4 +222,5 @@ export const migrations = [
   m107,
   m108,
   m109,
+  m110,
 ] satisfies DatabaseMigration.Migration[]
