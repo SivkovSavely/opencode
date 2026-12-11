@@ -286,7 +286,7 @@ interface CommandHost<E> {
 
 interface CommandProcess {
   readonly info: CommandInfo
-  readonly store: (metadata: Stored) => Effect.Effect<void, CommandError>
+  readonly store: (metadata: Stored, drainForMs: number) => Effect.Effect<void, CommandError>
   readonly wait: () => Effect.Effect<CommandExit, CommandError>
   readonly signal: (signal: "SIGTERM" | "SIGKILL") => Effect.Effect<void, CommandError>
   readonly remove: () => Effect.Effect<void, CommandError>
@@ -301,6 +301,7 @@ type CommandCreate = {
   readonly projectID: string
   readonly outputPath: string
   readonly metadata: Stored
+  readonly drainForMs: number
 }
 
 type CommandInfo = {
@@ -329,6 +330,11 @@ type CommandExit = {
 
 /** A host's failure on anything but `create`. The lifecycle only logs it. */
 type CommandError = { readonly message: string }
+
+// Core still owns timeout and stop. The daemon keeps reading through the timeout and capture grace,
+// with its own bound in case there is no server to ask it to stop (e.g. during handoff).
+const drainFor = (timeout: number) =>
+  Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(timeout + Duration.toMillis(CAPTURE_GRACE)))
 
 const commandRuns = <E>(host: CommandHost<E>) =>
   Effect.gen(function* () {
@@ -366,9 +372,9 @@ const commandRuns = <E>(host: CommandHost<E>) =>
       })
 
       // Records the command's latest timeout and stop reason in the host, so a restart sees them.
-      const store = (run: Run) =>
+      const store = (run: Run, drainForMs: number) =>
         run.process
-          .store(persisted(run))
+          .store(persisted(run), drainForMs)
           .pipe(
             Effect.catch((error) =>
               Effect.logWarning("failed to update shell command metadata", { id: run.info.id, error: error.message }),
@@ -438,7 +444,7 @@ const commandRuns = <E>(host: CommandHost<E>) =>
           if (run.stopReason !== undefined || run.info.status !== "running") return
           run.stopReason = reason
           run.timeoutDeadline = undefined
-          yield* store(run)
+          yield* store(run, drainFor(0))
           yield* run.process.signal("SIGTERM").pipe(Effect.ignore)
           run.stopping = yield* fork(
             Effect.gen(function* () {
@@ -460,7 +466,7 @@ const commandRuns = <E>(host: CommandHost<E>) =>
         if (run.timeoutFiber) yield* Fiber.interrupt(run.timeoutFiber)
         run.timeoutFiber = undefined
         run.timeoutDeadline = duration === 0 ? undefined : Date.now() + duration
-        yield* store(run)
+        yield* store(run, duration > 0 ? drainFor(duration) : 0)
         if (duration !== 0) yield* arm(run, duration)
       })
 
@@ -518,6 +524,7 @@ const commandRuns = <E>(host: CommandHost<E>) =>
           projectID: location.project.id,
           outputPath: input.info.file,
           metadata: persisted(pending),
+          drainForMs: input.timeout > 0 ? drainFor(input.timeout) : 0,
         })
         const run: Run = { kind: "host", ...pending, process: created }
         run.info = produce(input.info, (draft) => {
@@ -591,6 +598,8 @@ const commandRuns = <E>(host: CommandHost<E>) =>
           if (running) {
             // A deadline that passed while no server ran fires at once.
             const deadline = stored.timeoutDeadline
+            // Foreground-wait timeouts intentionally do not survive a server handoff.
+            if (deadline === undefined && stored.stopReason === undefined) yield* store(run, 0)
             yield* attach(run, deadline === undefined ? undefined : Math.max(0, deadline - Date.now()))
             continue
           }
@@ -648,7 +657,7 @@ const daemonLayer = Layer.effect(
     const pty = yield* PersistentPty.Service
     const pipe = (info: PersistentPty.PipeInfo): CommandProcess => ({
       info,
-      store: (metadata) => pty.setPipeMetadata(info.id, metadata),
+      store: (metadata, drainForMs) => pty.setPipeMetadata(info.id, metadata, drainForMs),
       wait: () => pty.waitPipe(info.id),
       signal: (signal) => pty.signalPipe(info.id, signal),
       remove: () => pty.terminatePipe(info.id),

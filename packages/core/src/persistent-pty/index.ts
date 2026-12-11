@@ -124,6 +124,8 @@ export type CreatePipeInput = {
   /** Absolute; truncated on open, symlinks refused. */
   readonly outputPath: string
   readonly metadata: Metadata
+  /** Bounds post-exit capture from creation; zero or absent uses the default drain. */
+  readonly drainForMs?: number
 }
 
 export interface Interface {
@@ -185,8 +187,12 @@ export interface Interface {
   readonly getPipe: (id: number) => Effect.Effect<PipeInfo, ProcessNotFoundError | UnavailableError>
   /** Signals the process group without forgetting the process; `waitPipe` then reports the signal. */
   readonly signalPipe: (id: number, signal: Signal) => Effect.Effect<void, UnavailableError | RequestError>
-  /** Replaces the stored metadata. */
-  readonly setPipeMetadata: (id: number, metadata: Metadata) => Effect.Effect<void, UnavailableError | RequestError>
+  /** Replaces the stored metadata and, when provided, the post-exit capture limit. */
+  readonly setPipeMetadata: (
+    id: number,
+    metadata: Metadata,
+    drainForMs?: number,
+  ) => Effect.Effect<void, UnavailableError | RequestError>
   /** Kills the process if it still runs and forgets it; the output file is left alone. */
   readonly terminatePipe: (id: number) => Effect.Effect<void, UnavailableError | RequestError>
   /** Never starts the daemon; empty when none is running. */
@@ -467,6 +473,7 @@ const makeLayer = (options: Options = {}) =>
               group_id: input.groupID,
               output_path: input.outputPath,
               metadata: input.metadata,
+              drain_for_ms: input.drainForMs,
             },
             true,
           )
@@ -495,8 +502,9 @@ const makeLayer = (options: Options = {}) =>
         pipeCommand({ op: "signal", id, signal }),
       )
 
-      const setPipeMetadata = Effect.fn("PersistentPty.setPipeMetadata")((id: number, metadata: Metadata) =>
-        pipeCommand({ op: "set_metadata", id, metadata }),
+      const setPipeMetadata = Effect.fn("PersistentPty.setPipeMetadata")(
+        (id: number, metadata: Metadata, drainForMs?: number) =>
+          pipeCommand({ op: "set_metadata", id, metadata, drain_for_ms: drainForMs }),
       )
 
       const terminatePipe = Effect.fn("PersistentPty.terminatePipe")((id: number) =>

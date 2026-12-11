@@ -25,7 +25,7 @@ use crossbeam_utils::sync::WaitGroup;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
-use super::{DRAIN_AFTER_EXIT, Exit, OutputSink, exit_message, start_pipe};
+use super::{Drain, Exit, OutputSink, exit_message, start_pipe};
 use crate::service::{CreatePipe, ProcessSignal, TerminalHandle, TerminalId};
 
 /// Serializes pipe creation against `spawn`. macOS has no `pipe2`, so std
@@ -71,6 +71,7 @@ impl TerminalHandle {
         id: TerminalId,
         order: u64,
         request: CreatePipe,
+        drain_for_ms: u64,
         escalations: WaitGroup,
     ) -> Result<Self> {
         let Pipes {
@@ -122,7 +123,9 @@ impl TerminalHandle {
         let process = Arc::new(Process {
             pid: child.id(),
             child: Mutex::new(Some(child)),
+            drain: Drain::new(drain_for_ms),
         });
+        let reader_process = Arc::clone(&process);
 
         start_pipe(
             id,
@@ -130,7 +133,15 @@ impl TerminalHandle {
             request,
             Arc::clone(&process),
             Box::new(cancel_writer),
-            move |actor| read_output(output, OutputSink::new(sink, actor), cancel, exited),
+            move |actor| {
+                read_output(
+                    output,
+                    OutputSink::new(sink, actor),
+                    cancel,
+                    exited,
+                    &reader_process.drain,
+                )
+            },
             move |actor| {
                 let _ = actor.send(exit_message(process.wait(escalations)));
                 drop(exited_writer); // start the reader's drain deadline
@@ -171,6 +182,7 @@ fn reset_signals() -> io::Result<()> {
 pub(in crate::service) struct Process {
     pid: u32,
     child: Mutex<Option<Child>>,
+    pub(in crate::service) drain: Drain,
 }
 
 impl Process {
@@ -347,20 +359,26 @@ fn signal_name(signal: i32) -> String {
     name.to_string()
 }
 
-/// Forwards output until EOF, until [`DRAIN_AFTER_EXIT`] after `exited`
+/// Forwards output until EOF, until the drain deadline after `exited`
 /// closes, or until `cancel` closes. Once every writer has closed the output
 /// pipe, what is left is finite, so it is read to the end regardless of the
 /// deadline.
-fn read_output(output: PipeReader, sink: OutputSink, cancel: PipeReader, exited: PipeReader) {
+fn read_output(
+    output: PipeReader,
+    sink: OutputSink,
+    cancel: PipeReader,
+    exited: PipeReader,
+    drain: &Drain,
+) {
     let mut output = output;
     let mut sink = sink;
     let mut buffer = [0_u8; 8192];
-    let mut deadline = None::<Instant>;
+    let mut exit_time = None;
     let mut writers_closed = false;
     loop {
-        let timeout = match deadline {
-            Some(deadline) if !writers_closed => {
-                let left = deadline.saturating_duration_since(Instant::now());
+        let timeout = match exit_time {
+            Some(exit_time) if !writers_closed => {
+                let left = drain.remaining(exit_time);
                 if left.is_zero() {
                     // The reader may have been stalled past the deadline; take
                     // one last look before giving up on a held-open pipe.
@@ -370,7 +388,8 @@ fn read_output(output: PipeReader, sink: OutputSink, cancel: PipeReader, exited:
                             .revents()
                             .is_some_and(|events| events.contains(PollFlags::POLLHUP));
                     if !hung_up {
-                        sink.eof();
+                        drop(output);
+                        sink.cutoff();
                         return;
                     }
                     writers_closed = true;
@@ -389,7 +408,7 @@ fn read_output(output: PipeReader, sink: OutputSink, cancel: PipeReader, exited:
             PollFd::new(exited.as_fd(), PollFlags::POLLIN),
         ];
         // Once the exit is seen, stop polling its closed pipe.
-        let count = if deadline.is_some() { 2 } else { 3 };
+        let count = if exit_time.is_some() { 2 } else { 3 };
         match poll(&mut fds[..count], timeout) {
             Err(Errno::EINTR) | Ok(0) => continue,
             Err(error) => {
@@ -412,7 +431,7 @@ fn read_output(output: PipeReader, sink: OutputSink, cancel: PipeReader, exited:
             return;
         }
         if count == 3 && ready(&fds[2]) {
-            deadline = Some(Instant::now() + DRAIN_AFTER_EXIT);
+            exit_time = Some(Instant::now());
         }
         if fds[0]
             .revents()
