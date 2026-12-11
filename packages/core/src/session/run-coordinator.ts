@@ -191,6 +191,7 @@ export const make = <Key, E, Reason = never>(options: {
                   // A successful claim can consume authorization before the start hook finishes.
                   if (execution.startUser !== undefined) execution.startUser = true
                   execution.forceFirstDrain = true
+                  execution.scope = "input"
                 }
                 return Deferred.await(execution.done)
               }
