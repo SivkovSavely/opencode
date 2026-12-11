@@ -646,6 +646,70 @@ const binary = process.env.OPENCODE_PTY_BIN ?? binaryPath
 const real = binary !== undefined && existsSync(binary) ? it.live : it.live.skip
 
 describe("Shell on a real process daemon", () => {
+  // These cases require a daemon built from the checkout, not the bundled release.
+  const drain = !windows && process.env.OPENCODE_PTY_BIN && real === it.live ? it.live : it.live.skip
+  for (const mode of ["unlimited", "finite", "retimed", "expired"] as const) {
+    drain(`handles ${mode} inherited output after the direct parent exits`, () =>
+      Effect.gen(function* () {
+        const directory = (yield* tmpdirScoped()).path
+        const data = (yield* tmpdirScoped()).path
+        const release = path.join(directory, "release")
+        yield* Effect.gen(function* () {
+          const shell = yield* Shell.Service
+          const pty = yield* PersistentPty.Service
+          yield* Effect.addFinalizer(() => pty.shutdown().pipe(Effect.ignore))
+          yield* Effect.addFinalizer(() => Effect.promise(() => writeFile(release, "")))
+          const info = yield* shell.create({
+            shell: "/bin/sh",
+            // A private writer inherited stdout. It exits on release even if reading was cut off,
+            // and has a finite fallback if the test itself is interrupted.
+            command: `(i=0; while [ ! -e release ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; printf 'late\n') & printf 'ready\n'; exit 0`,
+            timeout: mode === "unlimited" ? 0 : mode === "expired" ? 1800 : 20_000,
+          })
+          const [pipe] = yield* pty.listPipes()
+          expect(pipe).toMatchObject({ pid: info.pid, metadata: { id: info.id } })
+          const page = yield* shell.output(info.id, { experimental: { waitForOutput: true } })
+          expect(page).toEqual({ output: "ready\n", cursor: 6, size: 6, truncated: false })
+          if (mode === "finite" || mode === "retimed") {
+            const waiting = yield* shell.wait(info.id).pipe(Effect.timeoutOption("1400 millis"))
+            // Longer than the fixed old cutoff, with the descendant still holding the pipe.
+            expect(waiting._tag).toBe("None")
+          }
+          if (mode === "finite") yield* Effect.promise(() => writeFile(release, ""))
+          if (mode === "retimed") yield* shell.timeout(info.id, 0)
+          const result = yield* shell.result(info).pipe(Effect.timeout("8 seconds"))
+          expect(result.info).toMatchObject({ status: mode === "expired" ? "timeout" : "exited", exit: 0 })
+          if (mode === "finite") {
+            expect(result.capture).toMatchObject({ output: "ready\nlate\n", truncated: false })
+          } else {
+            expect(result.capture).toMatchObject({ output: expect.stringContaining("before EOF"), truncated: true })
+            expect(yield* shell.output(info.id, { cursor: page.cursor })).toEqual({
+              output: "",
+              cursor: 6,
+              size: 6,
+              truncated: true,
+            })
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            AppNodeBuilder.build(LayerNode.group([Shell.node, PersistentPty.node]), [
+              Location.node.replace(
+                Layer.succeed(
+                  Location.Service,
+                  Location.Service.of(location(Location.Ref.make({ directory: AbsolutePath.make(directory) }))),
+                ),
+              ),
+              Global.node.replace(Global.layerWith({ data, state: path.join(data, "state") })),
+              Config.node.replace(Config.testLayer()),
+              Environment.node.replace(hostEnvironmentLayer),
+            ]),
+          ),
+        )
+      }),
+    )
+  }
+
   real(
     "starts the daemon only on first command, captures its environment and allows independent progressive reads",
     () =>

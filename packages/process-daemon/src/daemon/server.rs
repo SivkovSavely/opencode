@@ -617,16 +617,20 @@ fn dispatch(
             group_id,
             output_path,
             metadata,
+            drain_for_ms,
         } => Response::Created {
-            process: service.create_pipe(CreatePipe {
-                program,
-                args,
-                cwd,
-                env,
-                group_id,
-                output_path,
-                metadata,
-            })?,
+            process: service.create_pipe_with_drain(
+                CreatePipe {
+                    program,
+                    args,
+                    cwd,
+                    env,
+                    group_id,
+                    output_path,
+                    metadata,
+                },
+                drain_for_ms.unwrap_or_default(),
+            )?,
         },
         Request::List { mode } => Response::Processes {
             processes: service.list(mode)?,
@@ -638,8 +642,12 @@ fn dispatch(
             service.signal(id, signal)?;
             Response::Ok
         }
-        Request::SetMetadata { id, metadata } => {
-            service.set_metadata(id, metadata)?;
+        Request::SetMetadata {
+            id,
+            metadata,
+            drain_for_ms,
+        } => {
+            service.set_metadata_with_drain(id, metadata, drain_for_ms)?;
             Response::Ok
         }
         Request::Write {
@@ -1075,6 +1083,7 @@ mod tests {
                 group_id: "test".into(),
                 output_path,
                 metadata: Default::default(),
+                drain_for_ms: None,
             },
         ) {
             Response::Created { process } => process,

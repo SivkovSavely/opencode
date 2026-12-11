@@ -183,6 +183,7 @@ impl TerminalClient {
             group_id: request.group_id,
             output_path: request.output_path,
             metadata: request.metadata,
+            drain_for_ms: None,
         })? {
             Response::Created { process } => Ok(process),
             response => unexpected(response),
@@ -216,7 +217,11 @@ impl TerminalClient {
     }
 
     pub fn set_metadata(&self, id: TerminalId, metadata: PipeMetadata) -> Result<()> {
-        self.expect_ok(Request::SetMetadata { id, metadata })
+        self.expect_ok(Request::SetMetadata {
+            id,
+            metadata,
+            drain_for_ms: None,
+        })
     }
 
     pub fn write(&self, id: TerminalId, data: Vec<u8>) -> Result<()> {

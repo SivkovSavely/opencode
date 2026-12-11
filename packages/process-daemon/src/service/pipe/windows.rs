@@ -55,7 +55,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject,
 };
 
-use super::{DRAIN_AFTER_EXIT, Exit, OutputSink, exit_message, start_pipe};
+use super::{Drain, Exit, OutputSink, exit_message, start_pipe};
 use crate::service::{CreatePipe, ProcessSignal, TerminalHandle, TerminalId};
 use crate::transport::retained::Retained;
 use crate::transport::windows::{event, owned_handle, security::PrivateSecurity, wide};
@@ -76,6 +76,7 @@ impl TerminalHandle {
         id: TerminalId,
         order: u64,
         request: CreatePipe,
+        drain_for_ms: u64,
     ) -> Result<Self> {
         let OutputPipe { server, client } = output_pipe()?;
         // Before spawning, so a bad path fails the request with nothing to
@@ -84,7 +85,8 @@ impl TerminalHandle {
         let job = Job::new(id);
         let cancel = SignalOnDrop::new()?;
         let exited = SignalOnDrop::new()?;
-        let process = Arc::new(spawn(id, &request, job, client)?);
+        let process = Arc::new(spawn(id, &request, job, client, drain_for_ms)?);
+        let reader_process = Arc::clone(&process);
         let reader_cancel = Arc::clone(&cancel.0);
         let reader_exited = Arc::clone(&exited.0);
         start_pipe(
@@ -99,6 +101,7 @@ impl TerminalHandle {
                     OutputSink::new(sink, actor),
                     reader_cancel,
                     reader_exited,
+                    &reader_process.drain,
                 )
             },
             move |actor| {
@@ -115,6 +118,7 @@ impl TerminalHandle {
 pub(in crate::service) struct Process {
     pid: u32,
     state: Mutex<State>,
+    pub(in crate::service) drain: Drain,
 }
 
 #[derive(Debug)]
@@ -217,6 +221,7 @@ fn spawn(
     request: &CreatePipe,
     job: Option<Job>,
     client: OwnedHandle,
+    drain_for_ms: u64,
 ) -> Result<Process> {
     let created = create_process(request, &client)
         .with_context(|| format!("failed to spawn {}", request.program))?;
@@ -243,6 +248,7 @@ fn spawn(
         .with_context(|| format!("failed to start {}", request.program))?;
     Ok(Process {
         pid,
+        drain: Drain::new(drain_for_ms),
         state: Mutex::new(State {
             handles: Some(Handles {
                 process: Arc::new(process),
@@ -510,7 +516,7 @@ impl Drop for Read {
     }
 }
 
-/// Reads output until every writer is gone, until [`DRAIN_AFTER_EXIT`] after
+/// Reads output until every writer is gone, until the drain deadline after
 /// the process exits, or until the cancel event fires. Dropping `Read` cancels
 /// and reaps a pending read and closes the pipe.
 fn read_output(
@@ -518,6 +524,7 @@ fn read_output(
     sink: OutputSink,
     cancel: Arc<OwnedHandle>,
     exit_event: Arc<OwnedHandle>,
+    drain: &Drain,
 ) {
     let mut sink = sink;
     let mut read = match Read::new(pipe) {
@@ -528,8 +535,7 @@ fn read_output(
         }
     };
     // The process may have exited before the reader started.
-    let mut exited = is_signalled(&exit_event);
-    let mut deadline = exited.then(|| Instant::now() + DRAIN_AFTER_EXIT);
+    let mut exit_time = None;
     loop {
         // Cancellation and the exit win over output, so a descendant that
         // writes without pause cannot keep the reader from noticing them.
@@ -537,21 +543,21 @@ fn read_output(
             // Like Unix, shutdown is not an EOF the actor needs to observe.
             return;
         }
-        if !exited && is_signalled(&exit_event) {
-            exited = true;
-            deadline = Some(Instant::now() + DRAIN_AFTER_EXIT);
+        if exit_time.is_none() && is_signalled(&exit_event) {
+            exit_time = Some(Instant::now());
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            // Close the pipe before reporting EOF.
+        let remaining = exit_time.map(|exit_time| drain.remaining(exit_time));
+        if remaining.is_some_and(|left| left.is_zero())
+            && !(read.is_pending() && is_signalled(&read.event))
+        {
             drop(read);
-            sink.eof();
+            sink.cutoff();
             return;
         }
         let completed = if read.is_pending() {
-            let timeout = match deadline {
+            let timeout = match remaining {
                 None => INFINITE,
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
+                Some(left) => {
                     // Round up: a sub-millisecond remainder must not be a busy 0.
                     left.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32
                 }
@@ -564,22 +570,16 @@ fn read_output(
                 exit_event.as_raw_handle(),
             ];
             // Once the exit is seen, stop waiting on its signalled handle.
-            let count = if exited { 2 } else { 3 };
+            let count = if exit_time.is_some() { 2 } else { 3 };
             // SAFETY: every handle stays live through the wait.
             match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout) } {
                 CANCEL_READY => return,
                 READ_READY => Some(read.complete()),
                 PROCESS_READY => {
-                    exited = true;
-                    deadline = Some(Instant::now() + DRAIN_AFTER_EXIT);
+                    exit_time = Some(Instant::now());
                     None
                 }
-                WAIT_TIMEOUT => {
-                    // The drain deadline passed with a descendant still holding the pipe open.
-                    drop(read);
-                    sink.eof();
-                    return;
-                }
+                WAIT_TIMEOUT => continue,
                 _ => {
                     let error = io::Error::last_os_error();
                     drop(read);
@@ -1114,7 +1114,7 @@ mod tests {
     fn signal_kills_a_jobless_child() {
         let request = test_request("ping.exe", &["-n", "30", "127.0.0.1"]);
         let OutputPipe { client, .. } = output_pipe().unwrap();
-        let process = Arc::new(spawn(1, &request, None, client).unwrap());
+        let process = Arc::new(spawn(1, &request, None, client, 0).unwrap());
         assert!(!is_signalled(&process.process_handle().unwrap()));
         process.signal(ProcessSignal::Kill).unwrap();
         assert!(matches!(
@@ -1155,7 +1155,7 @@ mod tests {
         let restricted = Job(query_only_job(job.handle()));
         let request = test_request("cmd.exe", &["/d", "/c", "exit /b 5"]);
         let OutputPipe { client, .. } = output_pipe().unwrap();
-        let process = Arc::new(spawn(2, &request, Some(restricted), client).unwrap());
+        let process = Arc::new(spawn(2, &request, Some(restricted), client, 0).unwrap());
         let mut in_job = 0;
         // SAFETY: the process and job handles stay open through this call.
         assert_ne!(
@@ -1222,7 +1222,7 @@ mod tests {
             request.env = std::env::vars().collect();
             let OutputPipe { server, client } = output_pipe().unwrap();
             Guarded {
-                process: spawn(id, &request, Job::new(id), client).unwrap(),
+                process: spawn(id, &request, Job::new(id), client, 0).unwrap(),
                 _server: server,
             }
         };

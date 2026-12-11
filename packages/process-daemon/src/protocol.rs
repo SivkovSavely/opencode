@@ -61,6 +61,9 @@ pub enum Request {
         group_id: String,
         output_path: PathBuf,
         metadata: PipeMetadata,
+        /// Post-exit capture limit in milliseconds from this request; zero uses the default drain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain_for_ms: Option<u64>,
     },
     List {
         mode: ProcessMode,
@@ -81,6 +84,9 @@ pub enum Request {
     SetMetadata {
         id: TerminalId,
         metadata: PipeMetadata,
+        /// Omit to keep the current drain limit, or send zero to restore the default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain_for_ms: Option<u64>,
     },
     Write {
         id: TerminalId,
@@ -464,7 +470,7 @@ mod tests {
         );
         assert!(matches!(
             round_trip::<Request>(json!({"op": "set_metadata", "id": 3, "metadata": {"a": 1}})),
-            Request::SetMetadata { id: 3, metadata } if metadata["a"] == 1
+            Request::SetMetadata { id: 3, metadata, drain_for_ms: None } if metadata["a"] == 1
         ));
         assert!(matches!(
             request(json!({"op": "read_rows", "id": 1})),

@@ -8,9 +8,9 @@
 //!   actor, which keeps no replay buffer: the file is the only copy of the
 //!   output.
 //! - A descendant can keep the pipe open after the child exits (`cmd &`, build
-//!   servers). The reader stops [`DRAIN_AFTER_EXIT`] after the exit instead of
-//!   waiting for an EOF that may never come.
-//! - The file is closed before `ReaderEof` or `ReaderFailed`, so whoever
+//!   servers). The reader uses a bounded drain instead of waiting for an EOF
+//!   that may never come. A cutoff is reported as incomplete output, not EOF.
+//! - The file is closed before reporting capture completion, so whoever
 //!   observes the exit can read everything the file will ever get.
 //! - A process the daemon terminated is reported as the signal the daemon sent
 //!   (`SIGTERM`, `SIGINT`, `SIGKILL`) with no exit code, not as the platform's
@@ -18,9 +18,9 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Sender, bounded};
@@ -41,8 +41,37 @@ pub(in crate::service) use unix::Process;
 #[cfg(windows)]
 pub(in crate::service) use windows::Process;
 
-/// How long output is still read after the child exits.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
+// Recheck retiming only while draining inherited handles, never while the child is alive.
+const DRAIN_RECHECK: Duration = Duration::from_millis(50);
+
+#[derive(Debug)]
+pub(super) struct Drain(Mutex<(Instant, Option<Instant>)>);
+
+impl Drain {
+    fn new(drain_for_ms: u64) -> Self {
+        Self(Mutex::new(Self::limit(drain_for_ms)))
+    }
+
+    fn limit(drain_for_ms: u64) -> (Instant, Option<Instant>) {
+        let now = Instant::now();
+        // Bound to the largest integer representable exactly by the JSON client.
+        let duration = Duration::from_millis(drain_for_ms.min((1 << 53) - 1));
+        (now, now.checked_add(duration).filter(|_| drain_for_ms != 0))
+    }
+
+    pub(super) fn set(&self, drain_for_ms: u64) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Self::limit(drain_for_ms);
+    }
+
+    fn remaining(&self, exited: Instant) -> Duration {
+        let (updated, deadline) = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        deadline
+            .unwrap_or_else(|| exited.max(updated) + DRAIN_AFTER_EXIT)
+            .saturating_duration_since(Instant::now())
+            .min(DRAIN_RECHECK)
+    }
+}
 
 /// The output file and the actor queue, in the order every byte goes through
 /// them: the file first, so it always holds at least what subscribers have
@@ -97,6 +126,12 @@ impl OutputSink {
     fn failed(mut self, message: String) {
         self.file = None;
         let _ = self.actor.send(ActorMessage::ReaderFailed(message));
+    }
+
+    fn cutoff(mut self) {
+        self.file = None;
+        // The actor records incomplete capture before it releases the exit.
+        let _ = self.actor.send(ActorMessage::ReaderCutoff);
     }
 }
 

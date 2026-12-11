@@ -171,6 +171,7 @@ fn fast_exit_without_output_is_reported() {
     assert_eq!(finished.exit.exit_code, Some(3));
     assert_eq!(finished.exit.final_offset, 0);
     assert_eq!(finished.exit.output_lines, Some(0));
+    assert_eq!(finished.exit.output_error, None);
     service.terminate(info.id).unwrap();
 }
 
@@ -179,6 +180,7 @@ fn a_descendant_holding_the_pipe_delays_the_exit_by_at_most_the_drain() {
     let service = TerminalService::default();
     let (info, file) = start(&service, "sleep 30 & echo $!; echo started");
     let finished = run(&service, info.id, &file);
+    let sleeper = KillOnDrop(finished.output.lines().next().unwrap().parse().unwrap());
     assert!(
         finished.output.ends_with("started\n"),
         "{}",
@@ -190,11 +192,19 @@ fn a_descendant_holding_the_pipe_delays_the_exit_by_at_most_the_drain() {
         "{:?}",
         finished.elapsed
     );
-    let sleeper = KillOnDrop(finished.output.lines().next().unwrap().parse().unwrap());
+    assert_eq!(
+        finished.exit.output_error.as_deref(),
+        Some("output capture stopped before EOF")
+    );
     assert!(alive(sleeper.0));
     // The leader has already been reaped, but its record can still be read.
     assert!(!alive(info.pid.unwrap() as i32));
-    assert_eq!(service.list(ProcessMode::Pipe).unwrap()[0].id, info.id);
+    let retained = &service.list(ProcessMode::Pipe).unwrap()[0];
+    assert_eq!(retained.id, info.id);
+    assert_eq!(
+        retained.pipe.as_ref().unwrap().output_error,
+        finished.exit.output_error
+    );
     service.signal(info.id, ProcessSignal::Kill).unwrap();
     service.terminate(info.id).unwrap();
     assert!(service.list(ProcessMode::Pipe).unwrap().is_empty());

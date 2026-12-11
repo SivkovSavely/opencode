@@ -319,6 +319,14 @@ impl TerminalService {
 
     /// Starts a pipe process.
     pub fn create_pipe(&self, request: CreatePipe) -> Result<ProcessInfo> {
+        self.create_pipe_with_drain(request, 0)
+    }
+
+    pub(crate) fn create_pipe_with_drain(
+        &self,
+        request: CreatePipe,
+        drain_for_ms: u64,
+    ) -> Result<ProcessInfo> {
         // Everything is checked before the output file is opened, so a
         // rejected request never creates or truncates it.
         validate_program(&request.program)?;
@@ -334,6 +342,7 @@ impl TerminalService {
                 id,
                 order,
                 request,
+                drain_for_ms,
                 #[cfg(unix)]
                 self.escalations.clone(),
             )
@@ -419,6 +428,15 @@ impl TerminalService {
 
     /// Replaces a pipe process's metadata.
     pub fn set_metadata(&self, id: TerminalId, metadata: PipeMetadata) -> Result<()> {
+        self.set_metadata_with_drain(id, metadata, None)
+    }
+
+    pub(crate) fn set_metadata_with_drain(
+        &self,
+        id: TerminalId,
+        metadata: PipeMetadata,
+        drain_for_ms: Option<u64>,
+    ) -> Result<()> {
         validate_metadata(&metadata)?;
         let process = self.pipe(id)?;
         let mut info = process
@@ -429,6 +447,9 @@ impl TerminalService {
             .as_mut()
             .ok_or_else(|| anyhow!("process {id} is not a pipe process"))?
             .metadata = metadata;
+        if let (Some(drain_for_ms), Some(child)) = (drain_for_ms, &process.process) {
+            child.drain.set(drain_for_ms);
+        }
         Ok(())
     }
 
@@ -1008,6 +1029,7 @@ enum ActorMessage {
         newlines: u64,
     },
     ReaderEof,
+    ReaderCutoff,
     ReaderFailed(String),
     WriterFailed(String),
     ChildExited(Result<Option<u32>, String>),
@@ -1590,6 +1612,15 @@ fn run_actor(config: ActorConfig) -> Result<()> {
                     && let Ok(mut value) = info.write()
                 {
                     value.lifecycle = TerminalLifecycle::Failed { message };
+                }
+            }
+            Ok(ActorMessage::ReaderCutoff) => {
+                reader_eof = true;
+                if let Ok(mut value) = info.write()
+                    && let Some(pipe) = value.pipe.as_mut()
+                {
+                    pipe.output_error
+                        .get_or_insert_with(|| "output capture stopped before EOF".into());
                 }
             }
             Ok(ActorMessage::ReaderEof) => reader_eof = true,
