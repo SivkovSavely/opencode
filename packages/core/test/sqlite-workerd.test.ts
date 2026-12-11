@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Cause, Effect, Exit, Layer, type Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import { SqlError } from "effect/sql/SqlError"
+import { Database } from "@opencode/core/database/database"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
 import { DatabaseMigration } from "@opencode/core/database/migration"
 import workspaceNameMigration from "@opencode/core/database/migration/20260410174513_workspace-name"
@@ -12,8 +13,10 @@ import type { DurableObjectStorage } from "@opencode/core/database/sqlite.worker
 import { makeDurableObjectStorage } from "./fixture/durable-object-storage"
 import { tempGlobalLayer } from "./fixture/global"
 
-const run = <A, E>(storage: DurableObjectStorage, effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
+const run = <A, E>(storage: DurableObjectStorage, effect: Effect.Effect<A, E, SqlClient.SqlClient | Scope.Scope>) =>
   Effect.runPromise(effect.pipe(Effect.provide(sqliteLayer({ storage })), Effect.scoped))
+
+const buildDatabase = Layer.build(Database.layerFromClient)
 
 describe("sqlite.workerd", () => {
   test("executes statements with bindings and maps rows to records", async () => {
@@ -141,33 +144,22 @@ describe("sqlite.workerd", () => {
 
   test("boots the full database layer with migrations over injected storage", async () => {
     const storage = makeDurableObjectStorage()
-    const core = await import("@opencode/core/database/database")
-    await Effect.runPromise(
-      Effect.scoped(
-        Layer.build(
-          core.Database.layerFromClient.pipe(Layer.provide(sqliteLayer({ storage })), Layer.provide(tempGlobalLayer)),
-        ),
-      ),
-    )
-    const names = storage.sql
-      .exec("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-      .toArray()
-      .map((row) => row.name)
-    expect(names).toContain("migration")
-    expect(names).toContain("session_v2")
-    expect(() => storage.sql.exec("PRAGMA foreign_keys = OFF")).toThrow("not authorized")
-
     await run(
       storage,
       Effect.gen(function* () {
+        yield* buildDatabase
         const sql = yield* SqlClient.SqlClient
+        const tables = yield* sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`
+        expect(tables).toContainEqual({ name: "migration" })
+        expect(tables).toContainEqual({ name: "session_v2" })
+        expect(() => storage.sql.exec("PRAGMA foreign_keys = OFF")).toThrow("not authorized")
         yield* sql`CREATE TABLE _parent (id TEXT PRIMARY KEY)`
         yield* sql`CREATE TABLE _child (parent_id TEXT NOT NULL REFERENCES _parent(id) ON DELETE CASCADE)`
         yield* sql`INSERT INTO _parent (id) VALUES (${"p1"})`
         yield* sql`INSERT INTO _child (parent_id) VALUES (${"p1"})`
         yield* sql`DELETE FROM _parent WHERE id = ${"p1"}`
         expect(yield* sql`SELECT * FROM _child`).toEqual([])
-      }),
+      }).pipe(Effect.provide(tempGlobalLayer)),
     )
   })
 
@@ -263,4 +255,67 @@ describe("sqlite.workerd", () => {
       { project_id: "prj_1", directory: "/repo", type: "main", strategy: null, time_created: 1 },
     ])
   })
+
+  for (const dropped of [true, false]) {
+    test(
+      dropped
+        ? "refuses injected stock automation schedule loss without migration writes"
+        : "upgrades injected automation lineage with an intact schedule",
+      async () => {
+        const storage = makeDurableObjectStorage()
+        const pending = "20261211154827_deleted_child_report"
+        await run(
+          storage,
+          Effect.gen(function* () {
+            const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+            yield* DatabaseMigration.apply(db, { legacyCredentials: false })
+            const sql = yield* SqlClient.SqlClient
+            // Leave a real pending migration so opening the damaged lineage would be observable.
+            yield* sql`DROP TABLE session_deleted_child_report`
+            yield* sql`DELETE FROM migration WHERE id = ${pending}`
+            yield* sql`
+              INSERT INTO schedule (id, name, action, "when", tz, time_created, time_updated)
+              VALUES ('sch_fork', 'Fork schedule', '{}', '{"type":"manual"}', 'UTC', 1, 21)
+            `
+            yield* sql`
+              INSERT INTO schedule_occurrence
+                (id, schedule_id, session_id, scheduled_at, revision, status, directory, project_id, time_created, time_updated)
+              VALUES ('occ_retained', 'sch_fork', 'ses_fork', 10, 2, 'delivered', '/synthetic', 'prj_fork', 1, 2)
+            `
+            yield* sql`
+              INSERT INTO automation (id, project_id, directory, name, "trigger", tz, action, time_created, time_updated)
+              VALUES ('aut_converted', 'prj_fork', '/synthetic', 'Fork schedule', '{"type":"manual"}', 'UTC', '{}', 1, 21)
+            `
+            if (!dropped) {
+              yield* buildDatabase
+              expect(yield* sql`SELECT id FROM migration WHERE id = ${pending}`).toEqual([{ id: pending }])
+              expect(yield* sql`SELECT id FROM session_deleted_child_report`).toEqual([])
+              expect(yield* sql`SELECT id FROM schedule`).toEqual([{ id: "sch_fork" }])
+              expect(yield* sql`SELECT schedule_id FROM schedule_occurrence`).toEqual([{ schedule_id: "sch_fork" }])
+              return
+            }
+
+            yield* sql`DROP TABLE schedule`
+            const snapshot = () =>
+              Effect.gen(function* () {
+                return {
+                  schema: yield* sql`SELECT * FROM sqlite_master ORDER BY type, name`,
+                  journal: yield* sql`SELECT * FROM migration ORDER BY id`,
+                  occurrences: yield* sql`SELECT * FROM schedule_occurrence`,
+                  automation: yield* sql`SELECT * FROM automation`,
+                  changes: yield* sql`SELECT total_changes()`,
+                }
+              })
+            const before = yield* snapshot()
+            const exit = yield* buildDatabase.pipe(Effect.exit)
+            const reason = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "opened"
+            expect(reason).toContain("stock automation migration may have converted and dropped fork schedules")
+            expect(reason).toContain("Restore a backup from before the stock automation migration")
+            expect(reason).toContain("Do not create an empty schedule table")
+            expect(yield* snapshot()).toEqual(before)
+          }).pipe(Effect.provide(tempGlobalLayer)),
+        )
+      },
+    )
+  }
 })

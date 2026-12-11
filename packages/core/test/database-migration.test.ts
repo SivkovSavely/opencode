@@ -56,7 +56,7 @@ const parkedClient = (arrived: Deferred.Deferred<void>, gate: Deferred.Deferred<
       const client = yield* SqlClient.SqlClient
       const connection = yield* client.reserve
       const park = <A, E>(query: string, effect: Effect.Effect<A, E>) =>
-        query.includes("sqlite_master")
+        query.includes("substr(name, 1, 1)")
           ? Deferred.succeed(arrived, undefined).pipe(Effect.andThen(Deferred.await(gate)), Effect.andThen(effect))
           : effect
       return yield* SqlClient.make({

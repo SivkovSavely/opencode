@@ -105,11 +105,11 @@ async function restrictToOwner(filename: string) {
 
 // The database service over an injected SqlClient, for runtimes that receive
 // database storage instead of opening a filesystem path. Any client provided
-// here still goes through the pragma guards and migrations; Global is required
-// because migrations may read it (the v1 import). The lock is created per build
-// because every Durable Object builds this layer over its own storage.
-export const layerFromClient: Layer.Layer<Service, never, SqlClient.SqlClient | Global.Service> = databaseLayer(
-  Semaphore.make(1),
+// here gets the targeted lineage check before pragma tuning or migrations.
+// Global is required because migrations may read it (the v1 import). The lock
+// is created per build because each Durable Object has its own storage.
+export const layerFromClient: Layer.Layer<Service, never, SqlClient.SqlClient | Global.Service> = Layer.unwrap(
+  DatabaseCompatibility.checkScheduleLineage.pipe(Effect.orDie, Effect.as(databaseLayer(Semaphore.make(1)))),
 )
 
 export function configured(options?: Options) {
