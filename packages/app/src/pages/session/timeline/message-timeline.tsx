@@ -59,7 +59,7 @@ import { SnapshotDiff } from "@opencode-ai/core/snapshot-diff"
 import { Popover as KobaltePopover } from "@kobalte/core/popover"
 import { normalize } from "@opencode-ai/session-ui/session-diff"
 import { useFileComponent } from "@opencode-ai/ui/context/file"
-import { shouldMarkBoundaryGesture, normalizeWheelDelta } from "@/pages/session/message-gesture"
+import { normalizeWheelDelta } from "@/pages/session/message-gesture"
 import { SessionContextUsage } from "@/components/session-context-usage"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { useCommand } from "@/context/command"
@@ -108,35 +108,24 @@ const taskDescription = (part: PartType, sessionID: string) => {
   if (typeof value === "string" && value) return value
 }
 
-const boundaryTarget = (root: HTMLElement, target: EventTarget | null) => {
-  const current = target instanceof Element ? target : undefined
-  const nested = current?.closest("[data-scrollable]")
-  if (!nested || nested === root) return root
-  if (!(nested instanceof HTMLElement)) return root
-  return nested
-}
-
 const markBoundaryGesture = (input: {
   root: HTMLDivElement
   target: EventTarget | null
   delta: number
   onMarkScrollGesture: (target?: EventTarget | null) => void
 }) => {
-  const target = boundaryTarget(input.root, input.target)
-  if (target === input.root) {
-    input.onMarkScrollGesture(input.root)
-    return
+  const element = input.target instanceof Element ? input.target : undefined
+  let nested = element instanceof HTMLElement ? element : element?.parentElement
+  while (nested && nested !== input.root && input.root.contains(nested)) {
+    const style = getComputedStyle(nested)
+    if (nested.hasAttribute("data-scrollable") || ["auto", "scroll", "overlay"].includes(style.overflowY)) {
+      if (input.delta < 0 && nested.scrollTop > 0) return
+      if (input.delta > 0 && nested.scrollHeight - nested.clientHeight - nested.scrollTop > 1) return
+      if (style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") return
+    }
+    nested = nested.parentElement
   }
-  if (
-    shouldMarkBoundaryGesture({
-      delta: input.delta,
-      scrollTop: target.scrollTop,
-      scrollHeight: target.scrollHeight,
-      clientHeight: target.clientHeight,
-    })
-  ) {
-    input.onMarkScrollGesture(input.root)
-  }
+  input.onMarkScrollGesture(input.root)
 }
 
 function TimelineThinkingRow(props: { reasoningHeading?: string; showReasoningSummaries: boolean }) {
@@ -272,6 +261,8 @@ export function MessageTimeline(props: {
   setScrollRef: (el: HTMLDivElement | undefined) => void
   onScheduleScrollState: (el: HTMLDivElement) => void
   onAutoScrollHandleScroll: () => void
+  writeScroll: (purpose: "correction" | "navigation" | "bottom", write: () => void, expected?: number) => boolean
+  userIntentVersion: () => number
   onMarkScrollGesture: (target?: EventTarget | null) => void
   hasScrollGesture: () => boolean
   onUserScroll: () => void
@@ -434,7 +425,7 @@ export function MessageTimeline(props: {
   const timelineRows = projection.rows
   const partRowIndex = projection.partRowIndex
 
-  let prependAnchor: { key: string; offset: number } | undefined
+  let prependAnchor: { key: string; offset: number; version: number } | undefined
   let prependAnchorFrame: number | undefined
   let prependLoading = false
   const clearPrependAnchor = () => {
@@ -458,7 +449,11 @@ export function MessageTimeline(props: {
       .sort((a, b) => a.rect.top - b.rect.top)[0]
     if (!anchor) return
     if (!anchor.element.dataset.timelineKey) return
-    prependAnchor = { key: anchor.element.dataset.timelineKey, offset: anchor.rect.top - view.top }
+    prependAnchor = {
+      key: anchor.element.dataset.timelineKey,
+      offset: anchor.rect.top - view.top,
+      version: props.userIntentVersion(),
+    }
   }
   const restorePrependAnchor = (done: boolean) => {
     if (done) prependLoading = false
@@ -474,12 +469,32 @@ export function MessageTimeline(props: {
       prependAnchorFrame = undefined
       const anchor = prependAnchor
       if (!anchor) return
+      if (
+        root !== listRoot() ||
+        !root.isConnected ||
+        sessionKey() !== ownerSessionKey ||
+        anchor.version !== props.userIntentVersion()
+      ) {
+        clearPrependAnchor()
+        return
+      }
       const element = root.querySelector<HTMLElement>(`[data-timeline-key="${CSS.escape(anchor.key)}"]`)
       const delta = element
         ? element.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset
         : undefined
       if (delta !== undefined && Math.abs(delta) > 0.5) {
-        root.scrollTop += delta
+        if (
+          !props.writeScroll(
+            "correction",
+            () => {
+              root.scrollTop += delta
+            },
+            anchor.version,
+          )
+        ) {
+          clearPrependAnchor()
+          return
+        }
         stable = 0
       } else {
         stable += 1
@@ -499,6 +514,14 @@ export function MessageTimeline(props: {
   let resizePinnedIndexes: number[] = []
   let resizePinFrame: number | undefined
   let virtualContent: HTMLDivElement | undefined
+  let scrollRequest:
+    | {
+        purpose: "navigation" | "bottom"
+        version: number
+        root: HTMLDivElement
+        started: boolean
+      }
+    | undefined
   const virtualizer = createVirtualizer<HTMLDivElement, HTMLDivElement>({
     get count() {
       return timelineRows().length
@@ -509,9 +532,31 @@ export function MessageTimeline(props: {
     initialMeasurementsCache: initialMeasurements,
     estimateSize: () => timelineFallbackItemSize,
     scrollToFn: (offset, options, instance) => {
-      // Expose the computed range before core writes an anchor correction so the browser does not clamp it to the old height.
-      if (virtualContent) virtualContent.style.height = `${instance.getTotalSize()}px`
-      elementScroll(offset, options, instance)
+      const root = listRoot()
+      if (!root?.isConnected || instance.scrollElement !== root || sessionKey() !== ownerSessionKey) return
+      // In pinned core 3.17.3, only requested navigation/reconciliation supplies
+      // behavior; anchor/measurement corrections leave it undefined.
+      const request = options.behavior === undefined ? undefined : scrollRequest
+      if (request && (request.root !== root || (request.purpose === "bottom" && !props.shouldAnchorBottom()))) {
+        instance.cancelScroll()
+        return
+      }
+      const accepted = props.writeScroll(
+        request?.purpose === "navigation" && request.started ? "correction" : (request?.purpose ?? "correction"),
+        () => {
+          // Publish the range before writing, otherwise the browser clamps to the old height.
+          if (virtualContent) virtualContent.style.height = `${instance.getTotalSize()}px`
+          elementScroll(offset, options, instance)
+        },
+        request?.version,
+      )
+      if (!request) return
+      if (!accepted) {
+        instance.cancelScroll()
+        return
+      }
+      request.version = props.userIntentVersion()
+      request.started = true
     },
     get getItemKey() {
       const rows = timelineRows()
@@ -523,30 +568,56 @@ export function MessageTimeline(props: {
       }
     },
     anchorTo: "end",
-    followOnAppend: true,
-    scrollEndThreshold: 80,
+    get followOnAppend() {
+      return props.shouldAnchorBottom() && !props.hasScrollGesture()
+    },
+    get scrollEndThreshold() {
+      // Core uses this threshold for resize following too, independently of followOnAppend.
+      return props.shouldAnchorBottom() && !props.hasScrollGesture() ? 80 : -1
+    },
     get scrollMargin() {
       return showHeader() ? 64 : 0
     },
     overscan: 50,
     paddingEnd: 64,
-    rangeExtractor: (range) => {
-      const id = activeMessageID()
-      const active = id ? (messageLastRowIndex().get(id) ?? -1) : -1
-      const indexes = defaultRangeExtractor({ ...range, overscan: renderOverscan() })
-      return filterVirtualIndexes(
-        [...new Set([...resizePinnedIndexes, ...indexes, ...(active < 0 ? [] : [active])])].sort((a, b) => a - b),
-        range.count,
-      )
+    get rangeExtractor() {
+      // Changing only the closed-over signal leaves core's range memo cached.
+      const overscan = renderOverscan()
+      return (range: Parameters<typeof defaultRangeExtractor>[0]) => {
+        const id = activeMessageID()
+        const active = id ? (messageLastRowIndex().get(id) ?? -1) : -1
+        const indexes = defaultRangeExtractor({ ...range, overscan })
+        return filterVirtualIndexes(
+          [...new Set([...resizePinnedIndexes, ...indexes, ...(active < 0 ? [] : [active])])].sort((a, b) => a - b),
+          range.count,
+        )
+      }
     },
   })
+  const scrollToEnd = virtualizer.scrollToEnd
+  virtualizer.scrollToEnd = (options) => {
+    const root = listRoot()
+    if (!root?.isConnected || sessionKey() !== ownerSessionKey || !props.shouldAnchorBottom()) return
+    scrollRequest = { purpose: "bottom", version: props.userIntentVersion(), root, started: false }
+    scrollToEnd(options)
+  }
+  const navigateToIndex = (index: number) => {
+    const root = listRoot()
+    if (!root?.isConnected || sessionKey() !== ownerSessionKey) return
+    clearPrependAnchor()
+    scrollRequest = { purpose: "navigation", version: props.userIntentVersion(), root, started: false }
+    virtualizer.scrollToIndex(index, { align: "center" })
+  }
   const resizeItem = virtualizer.resizeItem
   let resizeAnchorScheduled = false
   const anchorResizedBottom = () => {
     if (resizeAnchorScheduled || props.hasScrollGesture()) return
     resizeAnchorScheduled = true
+    const version = props.userIntentVersion()
+    const root = listRoot()
     queueMicrotask(() => {
       resizeAnchorScheduled = false
+      if (version !== props.userIntentVersion() || root !== listRoot() || sessionKey() !== ownerSessionKey) return
       if (!props.shouldAnchorBottom() || props.hasScrollGesture()) return
       virtualizer.scrollToEnd()
     })
@@ -595,7 +666,7 @@ export function MessageTimeline(props: {
     props.setRevealMessage?.((id) => {
       const index = messageRowIndex().get(id)
       if (index === undefined) return
-      virtualizer.scrollToIndex(index, { align: "center" })
+      navigateToIndex(index)
     })
     props.setRevealTarget?.((target) => {
       const message = messageByID().get(target.messageID)
@@ -609,7 +680,7 @@ export function MessageTimeline(props: {
           if (row.group.type === "context") setToolOpen(`context:${row.group.key}`, true)
           if (getMsgPart(target.messageID, target.partID!)?.type === "tool") setToolOpen(target.partID!, true)
         }
-        virtualizer.scrollToIndex(partIndex, { align: "center" })
+        navigateToIndex(partIndex)
         return
       }
       const errorIndex = timelineRows().findIndex(
@@ -618,7 +689,7 @@ export function MessageTimeline(props: {
           (row._tag === "TurnDivider" && row.messageID === target.messageID),
       )
       const index = errorIndex >= 0 ? errorIndex : messageRowIndex().get(userMessageID)
-      if (index !== undefined) virtualizer.scrollToIndex(index, { align: "center" })
+      if (index !== undefined) navigateToIndex(index)
     })
     props.setScrollToEnd?.(() => virtualizer.scrollToEnd())
     props.setHistoryAnchor?.({
@@ -631,12 +702,13 @@ export function MessageTimeline(props: {
   let overscanFrame: number | undefined
   onMount(() => {
     metrics.add("timeline.mounts")
+    const version = props.userIntentVersion()
     overscanFrame = requestAnimationFrame(() => {
-      if (props.shouldAnchorBottom()) virtualizer.scrollToEnd()
+      if (version === props.userIntentVersion() && props.shouldAnchorBottom()) virtualizer.scrollToEnd()
       overscanFrame = requestAnimationFrame(() => {
         overscanFrame = undefined
         if (renderOverscan() < 20) setRenderOverscan(20)
-        if (props.shouldAnchorBottom()) virtualizer.scrollToEnd()
+        if (version === props.userIntentVersion() && props.shouldAnchorBottom()) virtualizer.scrollToEnd()
       })
     })
   })
@@ -663,6 +735,8 @@ export function MessageTimeline(props: {
 
   onCleanup(() => {
     metrics.add("timeline.disposals")
+    virtualizer.cancelScroll()
+    scrollRequest = undefined
     clearPrependAnchor()
     cachedMeasurements -= timelineCache.get(ownerSessionKey)?.measurements.length ?? 0
     timelineCache.delete(ownerSessionKey)
@@ -702,8 +776,16 @@ export function MessageTimeline(props: {
 
   const bindListRoot = (root: HTMLDivElement) => {
     if (root === listRoot()) return
-    setListRoot(root)
+    virtualizer.cancelScroll()
+    scrollRequest = undefined
+    clearPrependAnchor()
     props.setScrollRef(root)
+    setListRoot(root)
+  }
+
+  const markScrollGesture = (target?: EventTarget | null) => {
+    props.onMarkScrollGesture(target)
+    if (props.hasScrollGesture()) virtualizer.cancelScroll()
   }
 
   const handleListWheel = (event: WheelEvent & { currentTarget: HTMLDivElement }) => {
@@ -715,7 +797,7 @@ export function MessageTimeline(props: {
       rootHeight: root.clientHeight,
     })
     if (!delta) return
-    markBoundaryGesture({ root, target: event.target, delta, onMarkScrollGesture: props.onMarkScrollGesture })
+    markBoundaryGesture({ root, target: event.target, delta, onMarkScrollGesture: markScrollGesture })
   }
 
   const handleListTouchStart = (event: TouchEvent) => {
@@ -736,7 +818,7 @@ export function MessageTimeline(props: {
       root: event.currentTarget,
       target: event.target,
       delta,
-      onMarkScrollGesture: props.onMarkScrollGesture,
+      onMarkScrollGesture: markScrollGesture,
     })
   }
 
@@ -746,12 +828,12 @@ export function MessageTimeline(props: {
 
   const handleListPointerDown = (event: PointerEvent & { currentTarget: HTMLDivElement }) => {
     if (!prependLoading) clearPrependAnchor()
-    props.onMarkScrollGesture(event.target)
+    markScrollGesture(event.target)
   }
 
   const handleListPointerMove = (event: PointerEvent) => {
     if (event.buttons !== 1) return
-    props.onMarkScrollGesture(event.target)
+    markScrollGesture(event.target)
   }
 
   const handleListKeyDown = (event: KeyboardEvent & { currentTarget: HTMLDivElement }) => {
@@ -760,16 +842,16 @@ export function MessageTimeline(props: {
     if (!isScrollKeyTarget(event.target, key)) return
     if (scrollKeyOwner(event.currentTarget, event.target, key) !== event.currentTarget) return
     if (!prependLoading) clearPrependAnchor()
-    props.onMarkScrollGesture(event.currentTarget)
+    markScrollGesture(event.currentTarget)
   }
 
   const handleListScroll = (event: Event & { currentTarget: HTMLDivElement }) => {
+    props.onAutoScrollHandleScroll()
     if (prependLoading) updatePrependAnchor()
     props.onScheduleScrollState(event.currentTarget)
     props.onHistoryScroll()
     if (!props.hasScrollGesture()) return
     props.onUserScroll()
-    props.onAutoScrollHandleScroll()
     props.onMarkScrollGesture(event.currentTarget)
   }
 

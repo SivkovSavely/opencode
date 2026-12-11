@@ -15,6 +15,7 @@ import { createStore } from "solid-js/store"
 import { useI18n } from "../context/i18n"
 
 export type ScrollViewThumbVisibility = "hover" | "scroll"
+export type ScrollIntent = { type: "home" | "end" } | { type: "move"; delta: number }
 
 export interface ScrollViewProps extends ComponentProps<"div"> {
   viewportRef?: (el: HTMLDivElement) => void
@@ -65,10 +66,16 @@ export function scrollKeyOwner(
   key: NonNullable<ReturnType<typeof scrollKey>>,
 ) {
   const element = target instanceof Element ? target : undefined
-  const owner = element?.closest<HTMLElement>("[data-scrollable]")
-  if (!owner || owner === root) return root
-  if (!root.contains(owner)) return owner
-  return canScrollKey(owner, key) ? owner : root
+  let owner = element instanceof HTMLElement ? element : element?.parentElement
+  while (owner && owner !== root && root.contains(owner)) {
+    const style = getComputedStyle(owner)
+    if (owner.hasAttribute("data-scrollable") || ["auto", "scroll", "overlay"].includes(style.overflowY)) {
+      if (canScrollKey(owner, key)) return owner
+      if (style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") return owner
+    }
+    owner = owner.parentElement
+  }
+  return root
 }
 
 export function isScrollKeyTarget(target: EventTarget | null, key: NonNullable<ReturnType<typeof scrollKey>>) {
@@ -237,6 +244,9 @@ export function ScrollView(props: ScrollViewProps) {
   const onThumbPointerDown = (e: PointerEvent) => {
     e.preventDefault()
     e.stopPropagation()
+    // Grabbing supersedes pending navigation even before the pointer moves.
+    viewportRef.dispatchEvent(new CustomEvent("scrollgrab"))
+    viewportRef.scrollTo({ top: viewportRef.scrollTop, behavior: "instant" })
     setState("isDragging", true)
     const grabOffset = e.clientY - thumbRef.getBoundingClientRect().top
     const track = thumbMount() ?? viewportRef
@@ -245,7 +255,7 @@ export function ScrollView(props: ScrollViewProps) {
 
     const onPointerMove = (e: PointerEvent) => {
       const { scrollHeight, clientHeight } = viewportRef
-      viewportRef.scrollTop = scrollTopFromThumbPointer({
+      const top = scrollTopFromThumbPointer({
         pointer: e.clientY,
         viewportTop: track.getBoundingClientRect().top,
         grabOffset,
@@ -254,6 +264,8 @@ export function ScrollView(props: ScrollViewProps) {
         scrollHeight,
         thumbHeight: thumbHeight(),
       })
+      viewportRef.dispatchEvent(new CustomEvent<ScrollIntent>("scrollintent", { detail: { type: "move", delta: top - viewportRef.scrollTop } }))
+      viewportRef.scrollTop = top
     }
 
     const done = (e: PointerEvent) => {
@@ -302,6 +314,16 @@ export function ScrollView(props: ScrollViewProps) {
 
     const scrollAmount = viewportRef.clientHeight * 0.8
     const lineAmount = 40
+    const delta = {
+      home: -viewportRef.scrollTop,
+      end: viewportRef.scrollHeight - viewportRef.clientHeight - viewportRef.scrollTop,
+      up: -lineAmount,
+      down: lineAmount,
+      "page-up": -scrollAmount,
+      "page-down": scrollAmount,
+    }[next]
+    const intent: ScrollIntent = next === "home" || next === "end" ? { type: next } : { type: "move", delta }
+    viewportRef.dispatchEvent(new CustomEvent<ScrollIntent>("scrollintent", { detail: intent }))
 
     switch (next) {
       case "page-down":

@@ -1,7 +1,10 @@
 import type { Message, Part, UserMessage } from "@opencode-ai/sdk/v2"
 import { useLocation, useNavigate } from "@solidjs/router"
-import { createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
 import { messageIdFromHash, searchMessageTargetFromHash, type SearchMessageTarget } from "./message-id-from-hash"
+
+export const jumpToLatestVisible = (scroll: { overflow: boolean; jump: boolean }, paused: boolean) =>
+  scroll.overflow && (scroll.jump || paused)
 
 export const useSessionHashScroll = (input: {
   sessionKey: () => string
@@ -18,7 +21,12 @@ export const useSessionHashScroll = (input: {
   pendingMessage: () => string | undefined
   setPendingMessage: (value: string | undefined) => void
   setActiveMessage: (message: UserMessage | undefined) => void
-  autoScroll: { pause: () => void; forceScrollToBottom: () => void }
+  autoScroll: {
+    pause: () => void
+    forceScrollToBottom: () => void
+    userIntentVersion?: (() => number) & { input?: () => number }
+    writeScroll?: (purpose: "navigation" | "bottom", write: () => void, expected?: number) => boolean
+  }
   scroller: () => HTMLDivElement | undefined
   anchor: (id: string) => string
   revealMessage?: (id: string) => void
@@ -30,7 +38,16 @@ export const useSessionHashScroll = (input: {
   const messageById = createMemo(() => new Map(visibleUserMessages().map((m) => [m.id, m])))
   let pendingKey = ""
   let clearing = false
+  let clearedSession: string | undefined
   let navigation = 0
+  let searchNavigation: {
+    hash: string
+    sessionKey: string
+    applied: boolean
+    version: number
+    input: number
+    root?: HTMLDivElement
+  } = { hash: "", sessionKey: "", applied: false, version: 0, input: 0 }
   const searchHistoryRequests = new Map<
     string,
     { count: number; attempts: number; inFlight: boolean; retry: boolean }
@@ -39,6 +56,37 @@ export const useSessionHashScroll = (input: {
 
   const location = useLocation()
   const navigate = useNavigate()
+  const version = () => input.autoScroll.userIntentVersion?.() ?? 0
+  const userInput = () => input.autoScroll.userIntentVersion?.input?.() ?? version()
+  const valid = (generation: number, sessionKey: string) => {
+    if (generation !== navigation || input.sessionKey() !== sessionKey) return false
+    const root = input.scroller()
+    const current = version()
+    if (
+      root &&
+      !searchNavigation.applied &&
+      (!searchNavigation.root ||
+        searchMessageTargetFromHash(searchNavigation.hash) ||
+        messageIdFromHash(searchNavigation.hash) ||
+        input.pendingMessage()) &&
+      userInput() === searchNavigation.input
+    ) {
+      searchNavigation.root = root
+      searchNavigation.version = current
+    }
+    return current === searchNavigation.version && !!root && searchNavigation.root === root
+  }
+  const write = (purpose: "navigation" | "bottom", action: () => void) => {
+    const target = searchNavigation
+    const success = input.autoScroll.writeScroll
+      ? input.autoScroll.writeScroll(purpose, action, target.version)
+      : (action(), true)
+    if (success && searchNavigation === target) {
+      target.version = version()
+      target.input = userInput()
+    }
+    return success
+  }
 
   const frames = new Set<number>()
   let highlightTimer: number | undefined
@@ -56,11 +104,15 @@ export const useSessionHashScroll = (input: {
   }
 
   const clearMessageHash = () => {
+    navigation++
     cancel()
+    if (location.hash) {
+      clearing = true
+      clearedSession = input.sessionKey()
+    }
     input.consumePendingMessage(input.sessionKey())
     if (input.pendingMessage()) input.setPendingMessage(undefined)
     if (!location.hash) return
-    clearing = true
     navigate(location.pathname + location.search, { replace: true })
   }
 
@@ -68,6 +120,7 @@ export const useSessionHashScroll = (input: {
     const hash = `#${input.anchor(id)}`
     if (location.hash === hash) return
     clearing = false
+    if (searchNavigation.applied) searchNavigation.hash = hash
     navigate(location.pathname + location.search + hash, {
       replace: true,
     })
@@ -86,23 +139,35 @@ export const useSessionHashScroll = (input: {
     return true
   }
 
-  const seek = (id: string, behavior: ScrollBehavior, left = 4): boolean => {
-    input.revealMessage?.(id)
-    const el = document.getElementById(input.anchor(id))
-    if (el) return scrollToElement(el, behavior)
+  const seek = (id: string, behavior: ScrollBehavior, generation: number, sessionKey: string, left = 4): boolean => {
+    if (!valid(generation, sessionKey)) return false
+    let found = false
+    write("navigation", () => {
+      input.revealMessage?.(id)
+      const el = input.scroller()?.querySelector<HTMLElement>(`#${CSS.escape(input.anchor(id))}`)
+      if (el) found = scrollToElement(el, behavior)
+    })
+    if (found) {
+      searchNavigation.applied = true
+      return true
+    }
     if (left <= 0) return false
     queue(() => {
-      seek(id, behavior, left - 1)
+      seek(id, behavior, generation, sessionKey, left - 1)
     })
     return false
   }
 
   const scrollToMessage = (message: UserMessage, behavior: ScrollBehavior = "smooth") => {
     cancel()
+    searchNavigation.version = version()
+    searchNavigation.input = userInput()
+    searchNavigation.root = input.scroller()
+    const generation = navigation
+    const sessionKey = input.sessionKey()
     if (input.currentMessageId() !== message.id) input.setActiveMessage(message)
-    input.revealMessage?.(message.id)
 
-    if (seek(message.id, behavior)) {
+    if (seek(message.id, behavior, generation, sessionKey)) {
       updateHash(message.id)
       return
     }
@@ -117,13 +182,19 @@ export const useSessionHashScroll = (input: {
     sessionKey: string,
     left = 32,
   ) => {
-    if (generation !== navigation || input.sessionKey() !== sessionKey) return
-    input.revealTarget?.(target)
+    if (!valid(generation, sessionKey)) return
     const selector = target.partID
       ? `[data-timeline-message-id="${CSS.escape(target.messageID)}"][data-timeline-part-id="${CSS.escape(target.partID)}"]`
       : `[data-search-message-id="${CSS.escape(target.messageID)}"]`
-    const element = document.querySelector<HTMLElement>(selector)
-    if (element) {
+    const result: { element?: HTMLElement } = {}
+    write("navigation", () => {
+      input.revealTarget?.(target)
+      const element = input.scroller()?.querySelector<HTMLElement>(selector)
+      if (element && scrollToElement(element, behavior)) result.element = element
+    })
+    if (result.element) {
+      const element = result.element
+      searchNavigation.applied = true
       highlightedElement?.classList.remove("timeline-search-target")
       if (highlightTimer !== undefined) window.clearTimeout(highlightTimer)
       highlightedElement = element
@@ -133,7 +204,6 @@ export const useSessionHashScroll = (input: {
         if (highlightedElement === element) highlightedElement = undefined
         highlightTimer = undefined
       }, 1800)
-      scrollToElement(element, behavior)
       return
     }
     if (left > 0) {
@@ -152,7 +222,7 @@ export const useSessionHashScroll = (input: {
     if (target.partID && !input.parts?.(target.messageID).some((part) => part.id === target.partID)) return
     const userMessage = input.userMessageForTarget?.(target)
     if (!userMessage) return
-    input.autoScroll.pause()
+    if (!valid(generation, sessionKey)) return
     if (input.currentMessageId() !== userMessage.id) input.setActiveMessage(userMessage)
     seekSearchTarget(target, behavior, generation, sessionKey)
   }
@@ -160,13 +230,14 @@ export const useSessionHashScroll = (input: {
   const applyHash = (behavior: ScrollBehavior, generation = navigation, sessionKey = input.sessionKey()) => {
     const hash = location.hash.slice(1)
     if (!hash) {
-      input.autoScroll.forceScrollToBottom()
+      if (!write("bottom", input.autoScroll.forceScrollToBottom)) return
       const el = input.scroller()
       if (el) input.scheduleScrollState(el)
       return
     }
 
     const searchTarget = searchMessageTargetFromHash(hash)
+    if (messageIdFromHash(hash) && searchNavigation.applied) return
     if (searchTarget) {
       applySearchTarget(searchTarget, behavior, generation, sessionKey)
       return
@@ -174,23 +245,22 @@ export const useSessionHashScroll = (input: {
 
     const messageId = messageIdFromHash(hash)
     if (messageId) {
-      input.autoScroll.pause()
       const msg = messageById().get(messageId)
       if (msg) {
         scrollToMessage(msg, behavior)
         return
       }
+      write("navigation", () => {})
       return
     }
 
     const target = document.getElementById(hash)
     if (target) {
-      input.autoScroll.pause()
-      scrollToElement(target, behavior)
+      write("navigation", () => scrollToElement(target, behavior))
       return
     }
 
-    input.autoScroll.forceScrollToBottom()
+    if (!write("bottom", input.autoScroll.forceScrollToBottom)) return
     const el = input.scroller()
     if (el) input.scheduleScrollState(el)
   }
@@ -198,15 +268,39 @@ export const useSessionHashScroll = (input: {
   createEffect(() => {
     const hash = location.hash
     const sessionKey = input.sessionKey()
-    const generation = ++navigation
+    if (hash !== searchNavigation.hash || sessionKey !== searchNavigation.sessionKey) {
+      navigation++
+      if (hash || sessionKey !== searchNavigation.sessionKey) {
+        clearedSession = undefined
+        clearing = false
+      }
+      searchNavigation = {
+        hash,
+        sessionKey,
+        applied: false,
+        version: untrack(version),
+        input: untrack(userInput),
+        root: untrack(input.scroller),
+      }
+    }
+    const generation = navigation
     cancel()
     if (!hash) clearing = false
+    // Clearing an anchor is not a request to resume following the timeline.
+    if (!hash && clearedSession === sessionKey) return
+    if (clearing) return
     if (!input.sessionID() || !input.messagesReady()) return
     const searchTarget = searchMessageTargetFromHash(hash)
-    if (searchTarget) input.parts?.(searchTarget.messageID)
-    input.messages?.()
+    if (searchTarget) {
+      // Keep tracking target updates until the seek succeeds; an explicit retry rearms it.
+      historyRetry()
+      if (searchNavigation.applied) return
+      version()
+      input.parts?.(searchTarget.messageID)
+      input.messages?.()
+    }
     queue(() => {
-      if (generation !== navigation || input.sessionKey() !== sessionKey) return
+      if (!valid(generation, sessionKey) || location.hash !== hash || !input.messagesReady()) return
       applyHash("auto", generation, sessionKey)
     })
   })
@@ -239,12 +333,17 @@ export const useSessionHashScroll = (input: {
     const msg = messageById().get(targetId)
     if (!msg) return
 
-    if (pending) input.setPendingMessage(undefined)
     if (input.currentMessageId() === targetId && !pending) return
 
-    input.autoScroll.pause()
+    const generation = navigation
+    const sessionKey = input.sessionKey()
+    if (!valid(generation, sessionKey)) return
     cancel()
-    queue(() => scrollToMessage(msg, "auto"))
+    queue(() => {
+      if (!valid(generation, sessionKey) || !input.messagesReady()) return
+      if (pending) input.setPendingMessage(undefined)
+      scrollToMessage(msg, "auto")
+    })
   })
 
   createEffect(() => {
@@ -305,20 +404,19 @@ export const useSessionHashScroll = (input: {
     const repeatSearchNavigation = () => {
       const target = searchMessageTargetFromHash(location.hash)
       if (!target) return
-      const generation = ++navigation
+      ++navigation
       const sessionKey = input.sessionKey()
-      const hash = location.hash
       cancel()
+      searchNavigation.applied = false
+      searchNavigation.version = version()
+      searchNavigation.input = userInput()
+      searchNavigation.root = input.scroller()
       if (!input.sessionID() || !input.messagesReady()) return
       const requestKey = `${sessionKey}\0${target.messageID}\0${target.partID ?? ""}`
       const request = searchHistoryRequests.get(requestKey)
       if (request?.inFlight) request.retry = true
       else searchHistoryRequests.delete(requestKey)
       setHistoryRetry((value) => value + 1)
-      queue(() => {
-        if (generation !== navigation || input.sessionKey() !== sessionKey || location.hash !== hash) return
-        applyHash("auto", generation, sessionKey)
-      })
     }
     window.addEventListener("opencode:repeat-search-navigation", repeatSearchNavigation)
     onCleanup(() => window.removeEventListener("opencode:repeat-search-navigation", repeatSearchNavigation))

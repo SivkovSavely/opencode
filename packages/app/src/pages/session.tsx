@@ -96,7 +96,7 @@ import { TerminalPanel } from "@/pages/session/terminal-panel"
 import { TerminalPanelV2 } from "@/pages/session/terminal-panel-v2"
 import { useComposerCommands } from "@/pages/session/use-composer-commands"
 import { useSessionCommands } from "@/pages/session/use-session-commands"
-import { useSessionHashScroll } from "@/pages/session/use-session-hash-scroll"
+import { jumpToLatestVisible, useSessionHashScroll } from "@/pages/session/use-session-hash-scroll"
 import { Identifier } from "@/utils/id"
 import { diffs as list } from "@/utils/diffs"
 import { SnapshotDiff } from "@opencode-ai/core/snapshot-diff"
@@ -954,6 +954,7 @@ export default function Page() {
       () => {
         setStore(sessionViewState())
         setUi("pendingMessage", undefined)
+        setUi("jumpToMessageHistoryLoading", false)
       },
       { defer: true },
     ),
@@ -1517,12 +1518,20 @@ export default function Page() {
   let jumpToMessageDialogSessionKey: string | undefined
   let jumpToMessageWasFollowing = false
   let jumpToMessageHadHistory = false
-  const [restoreJumpToMessageFollow, setRestoreJumpToMessageFollow] = createSignal<string>()
+  type JumpFollow = {
+    key: string
+    owner: ReturnType<typeof sessionOwnership.capture>
+    version: number
+    root?: HTMLDivElement
+  }
+  let jumpFollow: JumpFollow | undefined
+  const [restoreJumpToMessageFollow, setRestoreJumpToMessageFollow] = createSignal<JumpFollow>()
   createEffect(() => {
-    const key = restoreJumpToMessageFollow()
-    if (!key || ui.jumpToMessageOpen || historyLoading() || ui.jumpToMessageHistoryLoading) return
+    const restore = restoreJumpToMessageFollow()
+    if (!restore || ui.jumpToMessageOpen || historyLoading() || ui.jumpToMessageHistoryLoading) return
     setRestoreJumpToMessageFollow(undefined)
-    if (sessionKey() === key) autoScroll.resume()
+    if (!restore.owner.current() || sessionKey() !== restore.key || scroller !== restore.root) return
+    autoScroll.writeScroll("bottom", autoScroll.resume, restore.version)
   })
   createEffect(
     on(
@@ -1536,7 +1545,7 @@ export default function Page() {
   )
 
   let scrollStateFrame: number | undefined
-  let scrollStateTarget: HTMLDivElement | undefined
+  let scrollStateTarget: { element: HTMLDivElement; owner: ReturnType<typeof sessionOwnership.capture> } | undefined
   let fillFrame: number | undefined
 
   const jumpThreshold = (el: HTMLDivElement) => Math.max(400, el.clientHeight)
@@ -1553,7 +1562,7 @@ export default function Page() {
   }
 
   const scheduleScrollState = (el: HTMLDivElement) => {
-    scrollStateTarget = el
+    scrollStateTarget = { element: el, owner: sessionOwnership.capture() }
     if (scrollStateFrame !== undefined) return
 
     scrollStateFrame = requestAnimationFrame(() => {
@@ -1561,9 +1570,9 @@ export default function Page() {
 
       const target = scrollStateTarget
       scrollStateTarget = undefined
-      if (!target) return
+      if (!target || !target.owner.current() || target.element !== scroller) return
 
-      updateScrollState(target)
+      updateScrollState(target.element)
     })
   }
 
@@ -1633,8 +1642,7 @@ export default function Page() {
       })
       .finally(() => {
         historyRequests.delete(owner.key)
-        if (expectedSessionKey) {
-          if (owner.current() && ui.jumpToMessageOpen) autoScroll.pause()
+        if (expectedSessionKey && owner.current()) {
           setUi("jumpToMessageHistoryLoading", false)
         }
       })
@@ -1934,10 +1942,7 @@ export default function Page() {
       if (next === dockHeight) return
 
       const el = scroller
-      const delta = next - dockHeight
-      const stick = el
-        ? !autoScroll.userScrolled() || el.scrollHeight - el.clientHeight - el.scrollTop < 10 + Math.max(0, delta)
-        : false
+      const stick = !!el && !autoScroll.userScrolled()
 
       dockHeight = next
 
@@ -1974,6 +1979,8 @@ export default function Page() {
     setActiveMessage,
     autoScroll: {
       pause: autoScroll.pause,
+      userIntentVersion: autoScroll.userIntentVersion,
+      writeScroll: autoScroll.writeScroll,
       forceScrollToBottom: () => {
         autoScroll.resume()
         scrollToEnd()
@@ -2100,7 +2107,19 @@ export default function Page() {
                 <MessageTimeline
                   queue={nativeQueue}
                   actions={actions}
-                  scroll={ui.scroll}
+                  writeScroll={autoScroll.writeScroll}
+                  userIntentVersion={autoScroll.userIntentVersion}
+                  scroll={{
+                    get overflow() {
+                      return ui.scroll.overflow
+                    },
+                    get bottom() {
+                      return ui.scroll.bottom
+                    },
+                    get jump() {
+                      return jumpToLatestVisible(ui.scroll, autoScroll.userScrolled())
+                    },
+                  }}
                   onResumeScroll={resumeScroll}
                   setScrollRef={setScrollRef}
                   onScheduleScrollState={scheduleScrollState}
@@ -2130,10 +2149,28 @@ export default function Page() {
                   historyMore={() => historyMore()}
                   historyLoading={() => historyLoading() || ui.jumpToMessageHistoryLoading}
                   loadOlder={loadOlder}
-                  onPauseAutoScroll={autoScroll.pause}
+                  onPauseAutoScroll={() => {
+                    const restore = restoreJumpToMessageFollow()
+                    if (
+                      restore &&
+                      (restore.version !== autoScroll.userIntentVersion() ||
+                        !restore.owner.current() ||
+                        restore.root !== scroller)
+                    )
+                      jumpToMessageWasFollowing = false
+                    autoScroll.pause()
+                    if (jumpToMessageDialogSessionKey === sessionKey()) {
+                      jumpFollow = {
+                        key: sessionKey(),
+                        owner: sessionOwnership.capture(),
+                        version: autoScroll.userIntentVersion(),
+                        root: scroller,
+                      }
+                    }
+                  }}
                   onJumpDialogOpen={(open, key, selected) => {
                     if (open) {
-                      if (jumpToMessageDialogSessionKey !== key && restoreJumpToMessageFollow() !== key) {
+                      if (jumpToMessageDialogSessionKey !== key && restoreJumpToMessageFollow()?.key !== key) {
                         jumpToMessageWasFollowing = !autoScroll.userScrolled()
                       }
                       jumpToMessageDialogSessionKey = key
@@ -2143,13 +2180,20 @@ export default function Page() {
                     }
                     if (jumpToMessageDialogSessionKey !== key) return
                     jumpToMessageDialogSessionKey = undefined
-                    if (!selected && jumpToMessageWasFollowing && jumpToMessageHadHistory && sessionKey() === key) {
-                      setRestoreJumpToMessageFollow(key)
+                    if (
+                      !selected &&
+                      jumpToMessageWasFollowing &&
+                      jumpToMessageHadHistory &&
+                      sessionKey() === key &&
+                      jumpFollow
+                    ) {
+                      setRestoreJumpToMessageFollow(jumpFollow)
                     } else {
                       setRestoreJumpToMessageFollow(undefined)
                     }
                     jumpToMessageWasFollowing = false
                     jumpToMessageHadHistory = false
+                    jumpFollow = undefined
                     setUi("jumpToMessageOpen", false)
                   }}
                   onJumpToMessage={(messageID, key) => {
