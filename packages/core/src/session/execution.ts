@@ -109,6 +109,7 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionExecution") {}
 
 type InterruptReason = "user" | "shutdown"
+type OpeningClaim = { permit?: SessionExecutionStore.Permit; stopped?: true }
 
 export function terminal(exit: Exit.Exit<void, SessionRunner.RunError>, reason?: InterruptReason) {
   if (Exit.isSuccess(exit)) return { type: "succeeded" as const }
@@ -186,7 +187,10 @@ export const layer = Layer.effect(
     const recoveryControl = yield* ExecutionRecovery.make(db, ownership)
     const children = yield* SessionChild.make(db, store, bus)
     const childPrompts = new Map<SessionSchema.ID, SessionMessage.ID>()
-    const notices = new Map<SessionSchema.ID, { id: SessionMessage.ID; guard?: Effect.Effect<boolean> }>()
+    const notices = new Map<
+      SessionSchema.ID,
+      OpeningClaim & { id: SessionMessage.ID; guard?: Effect.Effect<boolean> }
+    >()
     const noticeLocks = new Map<SessionSchema.ID, ReturnType<typeof Semaphore.makeUnsafe>>()
     const noticeUnavailable = Symbol("Exact notification cannot start")
     const dependencyError = (message: string, deferred = false) =>
@@ -207,6 +211,7 @@ export const layer = Layer.effect(
           if (link.mode === "foreground") yield* checkCycles(link.child_id, next)
       })
     const permits = new Map<SessionSchema.ID, SessionExecutionStore.Permit>()
+    const openingClaims = new Map<SessionSchema.ID, OpeningClaim>()
     const retries = new Map<
       SessionSchema.ID,
       { permit: SessionExecutionStore.Permit; attempt: number; at: number; wake: Deferred.Deferred<void> }
@@ -608,7 +613,7 @@ export const layer = Layer.effect(
       })
     })
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
-      started: (sessionID): Effect.Effect<void> =>
+      started: (sessionID, claimUserIntent): Effect.Effect<void> =>
         Effect.gen(function* () {
           // Authorized recovery can be admitted before its coordinator fiber starts.
           yield* checkpoint
@@ -620,7 +625,6 @@ export const layer = Layer.effect(
           const event = yield* notice
             ? Effect.gen(function* () {
                 // A recoverable claim must never exist without the exact notification in history.
-                const start: { permit?: SessionExecutionStore.Permit } = {}
                 const [event] = yield* bus.publishAll([
                   [
                     SessionEvent.Execution.Started,
@@ -643,7 +647,9 @@ export const layer = Layer.effect(
                           if (!permit) return yield* Effect.die(noticeUnavailable)
                           yield* requireOwned(permit).pipe(Effect.orDie)
                           yield* store.claim(sessionID)
-                          start.permit = permit
+                          // Stop can use this candidate before publishAll returns. Its fenced SQL
+                          // update can only succeed if this transaction actually commits.
+                          notice.permit = permit
                         }),
                     },
                   ],
@@ -654,31 +660,45 @@ export const layer = Layer.effect(
                       // The coordinator start hook is uninterruptible. Honor a Stop accepted before commit.
                       commit: () =>
                         Effect.suspend(() =>
-                          coordinator.interruption(sessionID) === "user" ? Effect.die(noticeUnavailable) : Effect.void,
+                          notice.stopped || coordinator.interruption(sessionID) === "user"
+                            ? Effect.die(noticeUnavailable)
+                            : Effect.void,
                         ),
                     },
                   ],
                 ])
-                if (!start.permit) return yield* lost().pipe(Effect.orDie)
-                permits.set(sessionID, start.permit)
+                if (!notice.permit) return yield* lost().pipe(Effect.orDie)
+                permits.set(sessionID, notice.permit)
                 yield* queue.begin(sessionID, true)
                 return event
               })
             : Effect.gen(function* () {
-                const user = userIntents.delete(sessionID)
-                const permit = yield* db
-                  .transaction(() =>
-                    Effect.gen(function* () {
-                      yield* ManagedTask.running(managedRuns.get(sessionID), ManagedTask.assertRun(db, sessionID))
-                      return (
-                        permits.get(sessionID) ?? (yield* ownership.begin(sessionID, recovering.has(sessionID), user))
-                      )
-                    }),
+                const opening: OpeningClaim = {}
+                const permit = yield* Effect.gen(function* () {
+                  yield* coordinator.withAdmission(sessionID, () =>
+                    Effect.sync(() => void openingClaims.set(sessionID, opening)),
                   )
-                  .pipe(Effect.orDie)
+                  const permit = yield* db
+                    .transaction(() =>
+                      Effect.gen(function* () {
+                        yield* ManagedTask.running(managedRuns.get(sessionID), ManagedTask.assertRun(db, sessionID))
+                        const existing = permits.get(sessionID)
+                        if (existing) yield* claimUserIntent()
+                        const permit =
+                          existing ?? (yield* ownership.begin(sessionID, recovering.has(sessionID), claimUserIntent))
+                        // Stop either vetoes the uncommitted claim or observes its candidate and fences it in SQL.
+                        if (opening.stopped || coordinator.interruption(sessionID) === "user")
+                          return yield* Effect.interrupt
+                        opening.permit = permit
+                        return permit
+                      }),
+                    )
+                    .pipe(Effect.orDie)
+                  if (permit) permits.set(sessionID, permit)
+                  return permit
+                }).pipe(Effect.ensuring(Effect.sync(() => void openingClaims.delete(sessionID))))
                 if (!permit) return yield* lost().pipe(Effect.orDie)
                 yield* requireOwned(permit).pipe(Effect.orDie)
-                permits.set(sessionID, permit)
                 yield* queue.begin(sessionID, recovering.has(sessionID))
                 return yield* bus.publish(
                   SessionEvent.Execution.Started,
@@ -1017,7 +1037,6 @@ export const layer = Layer.effect(
           for (const id of sessionIDs) {
             retries.delete(id)
             pendingStarts.delete(id)
-            userIntents.delete(id)
             yield* openGate(id)
           }
           const exits = yield* Effect.forEach(
@@ -1048,7 +1067,6 @@ export const layer = Layer.effect(
             for (const sessionID of result.sessionIDs) {
               retries.delete(sessionID)
               pendingStarts.delete(sessionID)
-              userIntents.delete(sessionID)
               yield* openGate(sessionID)
               yield* coordinator.interrupt(sessionID, "user")
               // Each existing owner cancels independently; a slow finalizer must not
@@ -1410,10 +1428,8 @@ export const layer = Layer.effect(
             const row = yield* ownership.read(sessionID)
             if (row && row.state !== "completed") return false
           }
-          const permit = permits.get(sessionID)
-          if (permit && !(yield* ownership.cancel(permit))) return false
-          if (permit) yield* cancelDescendants(sessionID)
-          const interrupted = active ? yield* coordinator.interrupt(sessionID, "user") : false
+          if (stopped.permit) yield* cancelDescendants(sessionID)
+          const { interrupted } = stopped
           HangDiagnostics.diagnostics.mark("stop.acknowledged", { sessionID, accepted: interrupted, phase })
           if (!options?.resume) return interrupted
           // Resume steering input and between-turn control work from the interrupted
@@ -1427,8 +1443,7 @@ export const layer = Layer.effect(
           const next = yield* SessionInbox.boundary(db, sessionID, "control")
           if (next._tag === "Control" || next._tag === "Promote") {
             if (phase !== "running") return interrupted
-            userIntents.add(sessionID)
-            yield* coordinator.wake(sessionID, "steer")
+            yield* coordinator.wake(sessionID, "steer", true)
           }
           return interrupted
         }),
@@ -1456,7 +1471,6 @@ export const layer = Layer.effect(
           Effect.andThen(admitRuntime(sessionID)),
           Effect.andThen(
             Effect.sync(() => {
-              if (user) userIntents.add(sessionID)
               HangDiagnostics.diagnostics.mark("execution.wake.requested", {
                 sessionID,
                 phase,
@@ -1464,7 +1478,7 @@ export const layer = Layer.effect(
               })
             }),
           ),
-          Effect.andThen(coordinator.wake(sessionID)),
+          Effect.andThen(coordinator.wake(sessionID, "input", user)),
           Effect.ignore,
         ),
       retryNow: Effect.fn("SessionExecution.retryNow")(function* (sessionID, input) {
