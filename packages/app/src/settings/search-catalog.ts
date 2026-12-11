@@ -59,12 +59,6 @@ export const clientSettings: Entry<SettingsRootTab>[] = [
   },
   {
     tab: "general",
-    label: "settings.general.row.followUpBehavior.title",
-    target: "settings-follow-up-behavior",
-    keywords: "queue steer follow up",
-  },
-  {
-    tab: "general",
     label: "settings.general.row.questionSubmitKey.title",
     target: "settings-question-submit-key",
     keywords: "question answer enter shift submit send keyboard newline multiline custom",

@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
-import type { PromptAttachment } from "@opencode/client/promise"
+import type { PromptAttachment, SessionInboxInfo } from "@opencode/client/promise"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { ComposerDelivery, ComposerSession } from "@/composer/adapter"
 import type { ComposerStateTarget } from "@/composer/submission-state"
@@ -9,12 +9,10 @@ import { buildPromptRequest } from "@/composer/request"
 import { type BlobReference, blobDataUrl } from "@/runtime/persistence/drafts"
 import { pinPromptMedia } from "@/composer/media"
 import { extractPromptContext, extractPromptFromMessage } from "@/composer/prompt"
-import { useData } from "@/runtime/server/current"
-import { useServerSDK } from "@/runtime/server/client"
-import { useWorkspaceLocation } from "@/workspaces/location"
-import { useLanguage } from "@/runtime/i18n/language"
-import { showToast } from "@/shell/notifications/toast"
+import type { useData } from "@/runtime/server/current"
+import type { ServerApi } from "@/runtime/server/api"
 import type { createDurableQueue } from "@/session/queue"
+import { inboxOwnership } from "@/session/queue-state"
 import {
   createQueueState,
   editingID,
@@ -30,33 +28,52 @@ import {
   type QueueEffect,
   type QueueEvent,
   type QueueMutationStage,
+  type QueueToastKey,
   type QueuedPrompt,
 } from "./queue-machine"
 
+type SessionData = ReturnType<typeof useData>["session"]
+
 export function createSessionQueue(input: {
   sessionID: string
-  durable: ReturnType<typeof createDurableQueue>
+  durable: Pick<ReturnType<typeof createDurableQueue>, "state" | "owns" | "authoritative" | "refresh">
+  session: Pick<SessionData, "prompt"> & {
+    get: (sessionID: string) => Pick<ReturnType<SessionData["get"]>, "title" | "revert"> | undefined
+    pending: Pick<SessionData["pending"], "list" | "sync" | "invalidate">
+  }
+  inbox: ServerApi["session"]["inbox"]
   draft: ComposerStateTarget
   working: Accessor<boolean>
   restoreFocus: (cursor: number) => void
   background: NonNullable<ComposerSession["background"]>
+  directory: Accessor<string>
+  attachmentName: Accessor<string>
+  notify: (key: QueueToastKey) => void
 }) {
-  const data = useData()
-  const server = useServerSDK()
-  const location = useWorkspaceLocation()
-  const language = useLanguage()
   const durable = input.durable
+  const ownership = (id: string) => inboxOwnership(id, durable.owns(input.sessionID, id))
+  const isQueuedPrompt = (item: SessionInboxInfo): item is QueuedPrompt =>
+    item.sessionID === input.sessionID && item.type === "user" && item.delivery === "queue"
+  const pending = () => input.session.pending.list(input.sessionID)
 
-  const queued = createMemo(() =>
-    data.session.pending
-      .list(input.sessionID)
-      .filter(
-        (item): item is QueuedPrompt =>
-          !!durable.state.snapshot && !durable.owns(item.id) && item.type === "user" && item.delivery === "queue",
-      ),
-  )
+  const queued = createMemo(() => {
+    const verified = durable.authoritative()?.sessionID === input.sessionID
+    const items: QueuedPrompt[] = []
+    const unverified: string[] = []
+    for (const item of pending()) {
+      if (!isQueuedPrompt(item)) continue
+      const owner = ownership(item.id)
+      if (owner === "strict") continue
+      if (owner === "unknown" && !verified) {
+        unverified.push(item.id)
+        continue
+      }
+      items.push(item)
+    }
+    return { items, unverified }
+  })
 
-  const [state, setState] = createSignal(createQueueState(untrack(queued)))
+  const [state, setState] = createSignal(createQueueState(untrack(queued).items))
   // F007 keeps Enter as steer. The old App preference does not change the durable queue shortcut.
   const view = createMemo(() => viewQueue(state(), { working: input.working(), behavior: "steer" }))
   // OS handles for the machine's expiry timers, keyed by its expiry IDs.
@@ -206,70 +223,80 @@ export function createSessionQueue(input: {
       return
     }
 
-    showToast({ title: language.t(effect.key) })
+    input.notify(effect.key)
+  }
+
+  const verifyNative = async (ids: string[], signal: AbortSignal) => {
+    signal.throwIfAborted()
+    const owners = ids.map(ownership)
+    if (owners.includes("strict")) throw new Error("Strict queue entries must be managed separately")
+    const snapshot = owners.includes("unknown") ? await durable.refresh() : undefined
+    return () => {
+      signal.throwIfAborted()
+      const verified = snapshot?.sessionID === input.sessionID && snapshot === durable.authoritative()
+      if (
+        ids.some((id) => {
+          const owner = ownership(id)
+          return owner === "strict" || (owner === "unknown" && !verified)
+        })
+      )
+        throw new Error("Inbox input ownership could not be verified")
+    }
+  }
+
+  const requirePending = (id: string) => {
+    if (ownership(id) === "strict" || !pending().some((item) => isQueuedPrompt(item) && item.id === id))
+      throw new Error("Inbox input is no longer a native queued prompt")
   }
 
   // Runs the operation in flight and reports its progress. Each report carries the operation's attempt, so the machine
   // ignores one that arrives after the operation stopped being current.
   const run = async (operation: ActiveOperation, progress: MutationProgress) => {
     const attempt = operation.attempt
-
-    if (
-      operation.type === "steer" ||
-      operation.type === "remove" ||
-      operation.type === "undo" ||
-      operation.type === "edit"
-    ) {
-      const id =
-        operation.type === "undo" ? operation.item.id : operation.type === "edit" ? operation.original : operation.id
-      const snapshot = await durable.refresh()?.catch(() => undefined)
-      if (!snapshot || durable.owns(id)) return dispatch({ type: "mutation.failed", attempt, hidden: [] })
-      if (progress.controller.signal.aborted) return
-    }
+    const signal = progress.controller.signal
+    const failed = () => dispatch({ type: "mutation.failed", attempt, hidden: [] })
 
     // SSE retracts and updates materialized timeline messages for a steer or removal, so neither re-syncs the queue.
-    if (operation.type === "steer") {
-      const background = input.background()
-
-      return server.api.session.inbox
-        .update({ sessionID: input.sessionID, inboxID: operation.id, delivery: "steer" })
-        .then(
-          () => {
-            void background?.move()
-            dispatch({ type: "mutation.succeeded", attempt })
-          },
-          () => dispatch({ type: "mutation.failed", attempt, hidden: [] }),
-        )
-    }
-
-    if (operation.type === "remove")
-      return server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.id }).then(
-        () => dispatch({ type: "mutation.succeeded", attempt }),
-        () => dispatch({ type: "mutation.failed", attempt, hidden: [] }),
-      )
+    if (operation.type === "steer" || operation.type === "remove")
+      return verifyNative([operation.id], signal)
+        .then(async (verify) => {
+          verify()
+          requirePending(operation.id)
+          const target = { sessionID: input.sessionID, inboxID: operation.id }
+          if (operation.type === "steer") {
+            const background = input.background()
+            await input.inbox.update({ ...target, delivery: "steer" })
+            if (!signal.aborted) void background?.move()
+          } else await input.inbox.cancel(target)
+          dispatch({ type: "mutation.succeeded", attempt })
+        })
+        .catch(failed)
 
     if (operation.type === "undo") {
       const source = { id: operation.item.id, ...operation.item.payload }
-      const context = extractPromptContext(source, { directory: location().directory })
+      const context = extractPromptContext(source, { directory: input.directory() })
 
       await undoQueuedPrompt({
         prompt: extractPromptFromMessage(source, {
-          directory: location().directory,
-          attachmentName: language.t("common.attachment"),
-          sessionTitle: (id) => data.session.get(id)?.title,
+          directory: input.directory(),
+          attachmentName: input.attachmentName(),
+          sessionTitle: (id) => input.session.get(id)?.title,
         }),
-        signal: progress.controller.signal,
-        cancelInboxItem: () => {
+        signal,
+        cancelInboxItem: async () => {
+          const verify = await verifyNative([operation.item.id], signal)
+          verify()
+          requirePending(operation.item.id)
           progress.stage = "committed"
 
-          return server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.item.id })
+          return input.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.item.id })
         },
       }).then(
         (prompt) =>
           dispatch({ type: "mutation.undone", attempt, prompt, context: [...context.comments, ...context.files] }),
         () => dispatch({ type: "mutation.failed", attempt, hidden: [] }),
       )
-      await data.session.pending.sync(input.sessionID).catch(() => undefined)
+      await input.session.pending.sync(input.sessionID).catch(() => undefined)
 
       return
     }
@@ -283,9 +310,9 @@ export function createSessionQueue(input: {
 
     if (settled) progress.stage = "settled"
 
-    if (operation.type === "reorder") data.session.pending.invalidate(input.sessionID)
+    if (operation.type === "reorder") input.session.pending.invalidate(input.sessionID)
     // The rows keep their optimistic state until the server's queue has caught up.
-    await data.session.pending.sync(input.sessionID).catch(() => undefined)
+    await input.session.pending.sync(input.sessionID).catch(() => undefined)
     dispatch(
       settled ? { type: "mutation.succeeded", attempt } : { type: "mutation.failed", attempt, hidden: progress.hidden },
     )
@@ -296,7 +323,7 @@ export function createSessionQueue(input: {
 
     const replacement = await editedPromptInput(
       input.sessionID,
-      location().directory,
+      input.directory(),
       operation.item,
       operation.prompt,
       operation.raw,
@@ -315,20 +342,22 @@ export function createSessionQueue(input: {
 
     signal.throwIfAborted()
     // Like a queued edit, an original the server delivered meanwhile keeps the edit draft instead of sending twice.
-    const pending = await server.api.session.inbox.list({ sessionID: input.sessionID })
+    const listed = await input.inbox.list({ sessionID: input.sessionID })
 
-    if (!pending.some((item) => item.id === operation.original && item.type === "user" && item.delivery === "queue"))
+    if (!listed.some((item) => item.id === operation.original && isQueuedPrompt(item)))
       throw new Error("Queued prompt was delivered before the edit")
-    signal.throwIfAborted()
+    const verify = await verifyNative([operation.original], signal)
+    verify()
+    requirePending(operation.original)
     const background = input.background()
     // A steered replacement can be delivered before a withdrawal reaches it, so the bound waits for the admission and
     // the edit returns to the composer only if it really did not go out.
     progress.stage = "committed"
-    await data.session.prompt(admission)
+    await input.session.prompt(admission)
     void background?.move()
     dispatch({ type: "mutation.admitted", attempt: operation.attempt })
     // Cancelling is a no-op once the original is gone, so one retry is safe.
-    const cancel = () => server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.original })
+    const cancel = () => input.inbox.cancel({ sessionID: input.sessionID, inboxID: operation.original })
     await cancel().catch(cancel)
   }
 
@@ -340,20 +369,19 @@ export function createSessionQueue(input: {
     inboxIDs: string[] | undefined,
     replace?: {
       original: string
-      admission: Parameters<typeof data.session.prompt>[0]
+      admission: Parameters<SessionData["prompt"]>[0]
       moved: Readonly<Record<string, string>>
     },
   ) => {
     const signal = progress.controller.signal
     signal.throwIfAborted()
-    const pending = await server.api.session.inbox.list({ sessionID: input.sessionID })
-    if (!(await durable.refresh()) || pending.some((item) => item.delivery === "queue" && durable.owns(item.id)))
-      throw new Error("Strict queue entries must be managed separately")
-    signal.throwIfAborted()
+    const listed = await input.inbox.list({ sessionID: input.sessionID })
 
-    if (pending.some((item) => item.delivery === "queue" && item.type !== "user"))
+    if (listed.some((item) => item.delivery === "queue" && !isQueuedPrompt(item)))
       throw new Error("Queued control items block reordering")
-    const current = pending.filter((item): item is QueuedPrompt => item.type === "user" && item.delivery === "queue")
+    const current = listed.filter(isQueuedPrompt)
+    if (inboxIDs && (inboxIDs.length !== current.length || new Set(inboxIDs).size !== inboxIDs.length))
+      throw new Error("Reorder requires each queued prompt exactly once")
     const ordered = inboxIDs ? inboxIDs.flatMap((id) => current.filter((item) => item.id === id)) : current
 
     // An edited prompt delivered meanwhile is no longer queued; fail so the edit draft stays.
@@ -362,6 +390,11 @@ export function createSessionQueue(input: {
     const changed = ordered.findIndex((item, index) => item.id !== current[index]?.id || item.id === replace?.original)
 
     if (changed < 0) return
+    const verify = await verifyNative(
+      current.map((item) => item.id),
+      signal,
+    )
+    verify()
 
     // Existing inbox APIs cannot reorder rows, so replace only the changed suffix. A replacement
     // can fail (its file may be gone), so withdraw the ones already sent to keep the queue intact.
@@ -371,7 +404,7 @@ export function createSessionQueue(input: {
     const withdraw = () =>
       Promise.all(
         replacements.map((inboxID) =>
-          server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID }).then(
+          input.inbox.cancel({ sessionID: input.sessionID, inboxID }).then(
             () => void progress.hidden.push(inboxID),
             () => undefined,
           ),
@@ -416,8 +449,9 @@ export function createSessionQueue(input: {
       const id = admission.id ?? SessionMessage.ID.create()
 
       await stopped()
+      if (replacements.length === 0) verify()
       replacements.push(id)
-      await data.session.prompt({ ...admission, id }).catch(async (error) => {
+      await input.session.prompt({ ...admission, id }).catch(async (error) => {
         await withdraw()
         throw error
       })
@@ -434,19 +468,18 @@ export function createSessionQueue(input: {
     const replaced = current.slice(changed)
 
     for (const item of replace ? replaced.reverse() : replaced) {
-      await server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: item.id })
+      await input.inbox.cancel({ sessionID: input.sessionID, inboxID: item.id })
       progress.hidden.push(item.id)
     }
   }
 
   createEffect(() => {
-    const items = queued()
-    dispatch({ type: "inbox.synced", items })
+    dispatch({ type: "inbox.synced", ...queued() })
   })
 
   onCleanup(() => dispatch({ type: "dispose" }))
 
-  const reverted = () => !!data.session.get(input.sessionID)?.revert
+  const reverted = () => !!input.session.get(input.sessionID)?.revert
 
   const edit = (id: string) => {
     const draft = input.draft.current()
@@ -469,8 +502,9 @@ export function createSessionQueue(input: {
   return {
     count: () =>
       view().rows.length +
-      (durable.state.snapshot?.items.filter((item) => item.delivery === "queue" && item.state === "pending").length ??
-        0),
+      (durable.state.snapshot?.sessionID === input.sessionID
+        ? durable.state.snapshot.items.filter((item) => item.delivery === "queue" && item.state === "pending").length
+        : 0),
     delivery: () => view().delivery,
     alternate: () => view().alternate,
     editing: () => view().editing,
@@ -480,7 +514,7 @@ export function createSessionQueue(input: {
         delivery,
         reverted: reverted(),
         prompt: clonePrompt(input.draft.current()),
-        ids: queued().map(() => SessionMessage.ID.create()),
+        ids: queued().items.map(() => SessionMessage.ID.create()),
       }),
     cancelEdit: () => dispatch({ type: "edit.cancel" }),
     editFirst: () => {

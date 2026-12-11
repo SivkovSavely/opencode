@@ -77,7 +77,9 @@ describe("settings search index", () => {
         .filter((item) => item.title === "Agent")
         .map((item) => item.page),
     ).toEqual(["Desktop notifications", "Sound effects"])
-    expect(rankSettings("follow-up behavior", items)[0].page).toBe("Preferences / General")
+    expect(rankSettings("follow-up behavior", items).map((item) => item.view.target)).not.toContain(
+      "settings-follow-up-behavior",
+    )
     expect(rankSettings("fold long messages", items)[0]).toMatchObject({
       page: "Preferences / Timeline",
       view: { tab: "general", target: "settings-fold-user-messages" },
@@ -116,9 +118,7 @@ describe("settings search ranking", () => {
 
   test("qualifies project settings by project name on the selected server", () => {
     expect(rankSettings("opencode name", index()).map((item) => item.view.target)).toEqual(["settings-project-name"])
-    expect(rankSettings("opencode name", index({ selected: "remote" })).map((item) => item.server)).toEqual([
-      "remote",
-    ])
+    expect(rankSettings("opencode name", index({ selected: "remote" })).map((item) => item.server)).toEqual(["remote"])
     expect(rankSettings("opencode skills", index()).map((item) => item.view.subtab)).toEqual(["skills"])
   })
 
