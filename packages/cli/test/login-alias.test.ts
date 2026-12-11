@@ -47,8 +47,8 @@ async function run(args: ReadonlyArray<string>) {
     Runtime.run(
       Commands,
       [
-        { spec: Commands.commands.login.spec, load: capture("login") },
-        { spec: Commands.commands.auth.commands.login.spec, load: capture("auth login") },
+        { spec: Commands.commands.login.spec, path: ["login"], load: capture("login") },
+        { spec: Commands.commands.auth.commands.login.spec, path: ["auth", "login"], load: capture("auth login") },
       ],
       { version: "test" },
     ).pipe(

@@ -57,9 +57,10 @@ describe("ShellResult.output", () => {
     expect(ShellResult.metadata(lost)).toMatchObject({ killed: true })
   })
 
-  test("keeps a removed command's result unchanged", () => {
+  test("retains cancellation when a removed command's capture is unavailable", () => {
     const removed = ShellResult.output({ info: info("killed"), capture: undefined })
-    expect(removed).toEqual({ output: ShellResult.unavailable.output, truncated: false })
-    expect(ShellResult.notice(removed)).toBeUndefined()
+    expect(removed).toEqual({ output: ShellResult.unavailable.output, truncated: false, cancelled: true })
+    expect(ShellResult.notice(removed)).toBe("Command cancelled")
+    expect(ShellResult.metadata(removed)).toEqual({ truncated: false, cancelled: true })
   })
 })

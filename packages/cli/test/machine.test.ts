@@ -459,6 +459,7 @@ async function runMachine(args: ReadonlyArray<string>) {
       Commands,
       [machine.add, machine.list, machine.remove, machine.update].map((node) => ({
         spec: node.spec,
+        path: ["machine", node.name],
         load: load(node.name),
       })),
       { version: "test" },

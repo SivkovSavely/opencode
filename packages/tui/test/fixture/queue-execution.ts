@@ -29,6 +29,7 @@ import { SessionQueue } from "@opencode/schema/session-queue"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { AppProcess } from "@opencode/util/process"
+import { offlineModels } from "../../../core/test/fixture/models"
 import { tmpdirScoped } from "../../../core/test/fixture/tmpdir"
 import { host } from "../../../core/test/plugin/host"
 
@@ -45,6 +46,7 @@ export const queueExecutionLayer = AppNodeBuilder.build(
     SubagentJob.node,
   ]),
   [
+    offlineModels,
     LayerNodePlatform.llmClient.replace(llm),
     Config.node.replace(
       Config.testLayer([
@@ -64,6 +66,7 @@ export const queueExecutionLayer = AppNodeBuilder.build(
       Layer.mock(InstructionDiscovery.Service, {
         project: false,
         global: false,
+        claude: false,
         load: () => Effect.succeed(Instructions.empty),
       }),
     ),
@@ -94,9 +97,9 @@ export const executeCapturedQueue = (input: unknown, variant: string) =>
         })
         editor.models.update(Provider.ID.make("demo"), Model.ID.make("model"), (model) => {
           model.package = "@opencode/ai/providers/openai/chat"
-          model.body = { temperature: 0.5 }
-          model.variants = [{ id: Model.VariantID.make("high"), body: { temperature: 0.9 } }]
-          model.capabilities = { ...model.capabilities, temperature: true, input: ["text"], output: ["text"] }
+          model.settings = { ...model.settings, reasoningEffort: "medium" }
+          model.variants = [{ id: Model.VariantID.make("high"), settings: { reasoningEffort: "high" } }]
+          model.capabilities = { ...model.capabilities, input: ["text"], output: ["text"] }
         })
       })
       const agents = yield* Agent.Service
@@ -134,8 +137,7 @@ export const executeCapturedQueue = (input: unknown, variant: string) =>
     const client = yield* TestLLM.Test
     expect(yield* Effect.forEach(yield* client.requests(), compileRequest)).toMatchObject([
       {
-        body: { model: "model" },
-        model: { route: { defaults: { http: { body: { temperature: variant === "high" ? 0.9 : 0.5 } } } } },
+        body: { model: "model", reasoning_effort: variant === "high" ? "high" : "medium" },
       },
     ])
     expect(String(snapshot.items[0]?.payload.model.variant)).toBe(variant)
