@@ -35,6 +35,8 @@ import path from "path"
 import { SessionRunner } from "./session/runner/index.js"
 import { SessionStore } from "./session/store.js"
 import { SessionExecution } from "./session/execution.js"
+import { SessionChild } from "./session/child.js"
+import { SubagentCompletion } from "./session/subagent-completion.js"
 import {
   BookmarkChildError,
   AttachmentError,
@@ -319,8 +321,6 @@ const layer = Layer.effect(
     const repl = yield* CodeModeRepl.Service
     const childLinks = yield* SessionChild.make(db, store, bus)
     const scope = yield* Scope.Scope
-    const stoppingDeletes = new Map<SessionSchema.ID, Deferred.Deferred<SessionChild.DeletedReport[]>>()
-    const observingDeletes = new Set<SessionMessage.ID>()
     const environments = yield* SessionEnvironment.Service
     const locations = yield* LocationServiceMap.Service
     const sessions = yield* Session.make()
@@ -475,9 +475,44 @@ const layer = Layer.effect(
       }),
       view: (input) => sessions.operations.view(input.sessionID, input),
       remove: Effect.fn("Session.remove")(function* (sessionID) {
-        yield* result.get(sessionID)
-        yield* execution.interrupt(sessionID)
+        const session = yield* result.get(sessionID)
+        const running = session.parentID
+          ? (yield* jobs.runningBackground).filter(
+              (job) =>
+                job.kind === "subagent" && job.childSessionID === sessionID && job.parentSessionID === session.parentID,
+            )
+          : []
+        const interrupted = yield* execution.interrupt(sessionID)
         yield* execution.awaitIdle(sessionID)
+        // Deletion cascades the link and clears the job. Admit the cancellation while the
+        // exact prompt and parent call still exist, without joining the parent's runner.
+        const notices = yield* Effect.forEach(interrupted ? running : [], (job) =>
+          Effect.gen(function* () {
+            if (job.kind !== "subagent" || !job.promptID) return
+            const link = yield* childLinks.read(job.promptID)
+            if (!link || !childLinks.matches(link, job)) return
+            const admitted = yield* SubagentCompletion.deliverLinked(
+              childLinks,
+              execution,
+              result,
+              jobs,
+              link,
+              { status: "cancelled" },
+              undefined,
+              { beforeDelete: true },
+            ).pipe(
+              Effect.orDie,
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause)
+                  ? Effect.failCause(cause)
+                  : Effect.logWarning("Failed to admit deleted subagent cancellation", { sessionID, cause }).pipe(
+                      Effect.as(false),
+                    ),
+              ),
+            )
+            if (admitted) return link
+          }),
+        )
         yield* jobs.cancelSession(sessionID)
         yield* transport.close(sessionID)
         const children = yield* store.list({ parentID: sessionID })
@@ -488,6 +523,12 @@ const layer = Layer.effect(
         yield* bus.publish(SessionEvent.Deleted, { sessionID })
         yield* bus.remove(sessionID)
         yield* Effect.forEach(children, (child) => result.remove(child.id), { concurrency: 1, discard: true })
+        for (const link of notices) {
+          if (!link) continue
+          yield* execution
+            .notify(link.parent_id, link.notification_id)
+            .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
+        }
       }),
       list: Effect.fn("Session.list")(function* (input = {}) {
         const filter =
