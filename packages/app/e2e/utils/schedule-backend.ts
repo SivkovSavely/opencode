@@ -52,7 +52,6 @@ export async function scheduleBackend(options: { now?: number } = {}) {
   const start = new Date().toISOString()
   let stdout = ""
   let stderr = ""
-  let verified = false
   const ready = Promise.withResolvers<{ token: string; pid: number; url: string }>()
 
   const exited = new Promise<number | null>((resolve, reject) => {
@@ -75,7 +74,6 @@ export async function scheduleBackend(options: { now?: number } = {}) {
       )(JSON.parse(line.slice(14)))
 
       if (value.token !== token || value.pid !== child.pid) throw new Error("Owned child identity mismatch")
-      verified = true
       ready.resolve(value)
     } catch (error) {
       ready.reject(error)
@@ -84,8 +82,16 @@ export async function scheduleBackend(options: { now?: number } = {}) {
   let timer: ReturnType<typeof setTimeout> | undefined
 
   const stop = async () => {
-    if (verified && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
-    const exit = await exited
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    const exit = await Promise.race([
+      exited,
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error(`Private server did not exit after SIGKILL: ${stderr}`)), 5_000)
+      }),
+    ]).finally(() => {
+      if (deadline) clearTimeout(deadline)
+    })
     console.log(
       JSON.stringify({
         token,
@@ -116,8 +122,11 @@ export async function scheduleBackend(options: { now?: number } = {}) {
       if (timer) clearTimeout(timer)
     })
     .catch(async (error) => {
-      await stop()
-      await rm(directory, { recursive: true })
+      try {
+        await stop()
+      } finally {
+        await rm(directory, { recursive: true })
+      }
       throw error
     })
 

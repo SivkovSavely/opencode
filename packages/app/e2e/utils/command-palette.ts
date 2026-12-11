@@ -12,6 +12,31 @@ export const paletteSession = {
   time: { created: 1700000000000, updated: 1700000000000 },
 }
 
+export async function observeStalePreview(page: Page, message: string) {
+  await page.addInitScript((expected) => {
+    const text = Response.prototype.text
+    Response.prototype.text = function () {
+      return text.call(this).then((body) => {
+        if (
+          this.status === 401 &&
+          this.url.includes("/api/experimental/automation/recurring/preview") &&
+          body.includes(expected)
+        ) {
+          // The SDK and manager finish their promise reactions before this posted task runs.
+          const channel = new MessageChannel()
+          channel.port1.onmessage = () => {
+            document.documentElement.dataset.stalePreviewProcessed = "true"
+            channel.port1.close()
+            channel.port2.close()
+          }
+          channel.port2.postMessage(null)
+        }
+        return body
+      })
+    }
+  }, message)
+}
+
 // Production builds strip DEV-only warnings (such as duplicate command IDs), so CI cannot observe them here.
 export function captureConsoleWarnings(page: Page) {
   const warnings: string[] = []

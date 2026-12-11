@@ -6,14 +6,78 @@ import {
   openPaletteWorkspace,
   openRuntimeWorkspace,
   openSessionSearch,
+  observeStalePreview,
   paletteSession,
 } from "../utils/command-palette"
 import { REMOTE_SERVER, SERVER, sessionHref } from "../utils/app"
 import { mockRemoteServer, mockWorkspace } from "../utils/workspace"
 import { scheduleBackend } from "../utils/schedule-backend"
+import { scheduleMock } from "../utils/schedule-mock"
 import { UnauthorizedError } from "../../../protocol/src/errors"
 
 test.use({ serviceWorkers: "block", permissions: ["clipboard-read", "clipboard-write"] })
+
+test("mock schedule manager preserves selection and ignores stale preview during create edit history and delete", async ({
+  page,
+}) => {
+  const mock = scheduleMock()
+  await observeStalePreview(page, "stale preview")
+  const view = await openRuntimeWorkspace(page, mock.fetch)
+  try {
+    await page.keyboard.press("Control+Shift+P")
+    await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
+    await page.getByRole("option", { name: "Session schedules", exact: true }).click()
+    const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+    const record = (name: string) =>
+      manager.getByRole("article").filter({ has: page.getByRole("heading", { name, exact: true }) })
+    await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+    await manager.getByLabel("Name", { exact: true }).fill("record A")
+    await manager.getByLabel("Prompt", { exact: true }).fill("A input")
+    await manager.getByRole("button", { name: "Preview on server", exact: true }).click()
+    await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveText([
+      "2026-03-10T09:00:00.000Z",
+    ])
+    await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+    await expect(record("record A")).toBeVisible()
+    await manager.getByRole("button", { name: "New schedule", exact: true }).click()
+    await manager.getByLabel("Name", { exact: true }).fill("record B")
+    await manager.getByLabel("Prompt", { exact: true }).fill("B input")
+    await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+    await expect(record("record B")).toBeVisible()
+    await record("record A").getByRole("button", { name: "Occurrence history", exact: true }).click()
+    await expect(manager.getByText("mock audit", { exact: true })).toBeVisible()
+    await record("record B").getByRole("button", { name: "Edit", exact: true }).click()
+    await manager.getByLabel("Prompt", { exact: true }).fill("B edited")
+    mock.holdPreview()
+    await manager.getByRole("button", { name: "Preview on server", exact: true }).click()
+    await mock.arrived
+    await manager.getByLabel("Prompt", { exact: true }).fill("B newer draft")
+    const received = page.waitForResponse(/\/api\/experimental\/automation\/recurring\/preview/)
+    mock.release()
+    expect((await received).status()).toBe(401)
+    await page.waitForFunction(() => document.documentElement.dataset.stalePreviewProcessed === "true")
+    await expect(manager.getByRole("alert")).toHaveCount(0)
+    await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveCount(0)
+    await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("B newer draft")
+    await record("record A").getByRole("button", { name: "Delete schedule", exact: true }).click()
+    await manager.getByRole("alertdialog").getByRole("button", { name: "Confirm deletion", exact: true }).click()
+    await expect(record("record A")).toHaveCount(0)
+    await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("B newer draft")
+    await manager.getByRole("button", { name: "Save schedule", exact: true }).click()
+    await expect(manager.getByLabel("Prompt", { exact: true })).toHaveCount(0)
+    await record("record B").getByRole("button", { name: "Edit", exact: true }).click()
+    await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("B newer draft")
+    expect(mock.calls.filter((call) => call.method === "PATCH").map((call) => call.path)).toEqual([
+      "/api/experimental/automation/recurring/sch_mock_2",
+    ])
+    expect(mock.calls.filter((call) => call.path.endsWith("/history")).map((call) => call.path)).toEqual([
+      "/api/experimental/automation/recurring/sch_mock_1/history",
+    ])
+  } finally {
+    mock.release()
+    view.release()
+  }
+})
 
 test("native TUI calendar input rejects incomplete clock text and preserves valid create and edit controls", async () => {
   await using backend = await scheduleBackend()
@@ -140,6 +204,7 @@ test("Web DST preview displays the exact native server spring-gap calculation", 
 test("calendar and cron forms use server preview and stale preview errors cannot replace an edited draft", async ({
   page,
 }) => {
+  await observeStalePreview(page, "late preview auth failure")
   await using backend = await scheduleBackend()
   const target = await backend.open(page)
   await page.keyboard.press("Control+Shift+P")
@@ -179,9 +244,10 @@ test("calendar and cron forms use server preview and stale preview errors cannot
   await manager.getByRole("button", { name: "Preview on server", exact: true }).click()
   await barrier.arrived
   await manager.getByLabel("Prompt", { exact: true }).fill("newer draft")
-  const received = page.waitForResponse(/\/api\/experimental\/schedule\/preview/)
+  const received = page.waitForResponse(/\/api\/experimental\/automation\/recurring\/preview/)
   barrier.release()
   await received
+  await page.waitForFunction(() => document.documentElement.dataset.stalePreviewProcessed === "true")
   await expect(manager.getByLabel("Prompt", { exact: true })).toHaveValue("newer draft")
   await expect(manager.getByRole("alert")).toHaveCount(0)
   await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveCount(0)
@@ -227,7 +293,7 @@ test("native advanced edits preserve conditions and paged audit remains visible 
   await staleHistory.arrived
   await page.keyboard.press("Escape")
   await expect(manager).toHaveCount(0)
-  const historyResponse = page.waitForResponse(/\/api\/experimental\/schedule\/[^/]+\/history/)
+  const historyResponse = page.waitForResponse(/\/api\/experimental\/automation\/recurring\/[^/]+\/history/)
   staleHistory.release()
   await historyResponse
   await page.keyboard.press("Control+Shift+P")
