@@ -502,11 +502,10 @@ function normalizeExperimental(
       unsupportedExperimental.forEach((key) =>
         unsupportedIfPresent(experimental, key, ["experimental", key], diagnostics),
       )
-      for (const key of ["automations", "schedules"]) {
-        if (!own(experimental, key)) continue
+      if (own(experimental, "automations")) {
         diagnostics.push({
           kind: "removed",
-          path: ["experimental", key],
+          path: ["experimental", "automations"],
           message: "Use the top-level automations setting. Automations are enabled by default.",
         })
       }

@@ -660,13 +660,25 @@ describe("ConfigNormalize", () => {
       },
     })
     expect(result.encoded.automations).toBe(false)
-    expect(result.encoded.experimental).toEqual({ todo: true, media_blob: false, full_codemode: true })
+    expect(result.encoded.experimental).toEqual({ todo: true, media_blob: false, full_codemode: true, schedules: false })
     expect(result.diagnostics.map((item) => [item.kind, item.path])).toEqual([
       ["removed", ["experimental", "automations"]],
-      ["removed", ["experimental", "schedules"]],
       ["invalid", ["experimental", "artifacts"]],
     ])
-    expect(normalized({ experimental: { automations: false, schedules: false } }).encoded).toEqual({})
+    expect(normalized({ experimental: { automations: false } }).encoded).toEqual({})
+  })
+
+  test("preserves the opt-in schedules flag without a removal diagnostic", () => {
+    for (const value of [true, false]) {
+      const result = normalized({ experimental: { schedules: value } })
+      expect(result.encoded.experimental).toEqual({ schedules: value })
+      expect(result.diagnostics).toEqual([])
+    }
+    const invalid = normalized({ experimental: { schedules: "yes" } })
+    expect(invalid.encoded.experimental).toBeUndefined()
+    expect(invalid.diagnostics.map((item) => [item.kind, item.path])).toEqual([
+      ["invalid", ["experimental", "schedules"]],
+    ])
   })
 
   test("accepts deprecated codemode_vm and ignores retired codemodeVm without diagnostics", () => {
