@@ -25,7 +25,7 @@ export async function buildLocalWslCli(input: { version: string; script: string;
     })
     await execFileAsync(
       "bunx",
-      [packageManager, input.script, "--skip-install", "--skip-web-ui", `--outdir=${directory}`],
+      [packageManager, input.script, "--skip-install", "--skip-web-ui", "--published-pty", `--outdir=${directory}`],
       {
         cwd: root,
         env: { ...process.env, OPENCODE_VERSION: input.version, OPENCODE_TARGET: target },
