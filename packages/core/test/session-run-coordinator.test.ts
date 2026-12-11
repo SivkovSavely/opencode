@@ -784,7 +784,7 @@ describe("SessionRunCoordinator", () => {
         const finishStart = yield* Deferred.make<void>()
         const claims: boolean[] = []
         let attempts = 0
-        let drains = 0
+        const drains: { force: boolean; scope: SessionInbox.Promotable }[] = []
         const coordinator = yield* SessionRunCoordinator.make<string, never, "user">({
           started: (_key, claimUserIntent) =>
             Effect.gen(function* () {
@@ -798,11 +798,11 @@ describe("SessionRunCoordinator", () => {
               yield* Deferred.succeed(claimed, undefined)
               yield* Deferred.await(finishStart)
             }),
-          drain: () => Effect.sync(() => void drains++),
+          drain: (_key, force, scope) => Effect.sync(() => void drains.push({ force, scope })),
         })
 
         const resume = yield* Effect.gen(function* () {
-          yield* coordinator.wake("session")
+          yield* coordinator.wake("session", "steer")
           yield* Deferred.await(beforeClaim)
           if (order === "after claim") {
             yield* Deferred.succeed(releaseClaim, undefined)
@@ -823,15 +823,16 @@ describe("SessionRunCoordinator", () => {
         if (order === "Stop before claim") {
           expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
           expect(claims).toEqual([])
-          expect(drains).toBe(0)
+          expect(drains).toEqual([])
         } else {
           expect(Exit.isSuccess(exit)).toBe(true)
           expect(claims).toEqual([order === "before claim"])
-          expect(drains).toBe(1)
+          expect(drains).toEqual([{ force: true, scope: "input" }])
         }
 
-        yield* coordinator.wake("session")
+        yield* coordinator.wake("session", "steer")
         yield* coordinator.awaitIdle("session")
+        expect(drains.at(-1)).toEqual({ force: false, scope: "steer" })
         expect(claims).toEqual(order === "Stop before claim" ? [false] : [order === "before claim", false])
         expect(attempts).toBe(2)
       }),
