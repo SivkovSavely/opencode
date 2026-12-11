@@ -4,6 +4,10 @@
 - This repository does not use Changesets. Do not add `.changeset` files; follow the existing release workflow instead.
 - The default branch is `dev`. Base branches and worktrees on `origin/dev`, target PRs at `dev`, and diff against `origin/dev` unless told otherwise.
 
+## Personal fork
+
+For fork work, first read and follow the [maintenance policy](docs/personal-migration/POLICY.md) and [feature registry](docs/personal-migration/features/README.md). Use the authorized fork pins, not the upstream branch default. Live access and restart/relaunch tests require explicit owner authorization; the examples below do not grant it.
+
 ## Live TUI Testing
 
 - Run `bun run dev:live` from a development worktree to test its TUI against the currently elected `opencode` background server and live sessions.
