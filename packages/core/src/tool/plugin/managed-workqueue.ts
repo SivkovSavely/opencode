@@ -10,7 +10,6 @@ import { Database } from "../../database/database.js"
 import { Location } from "../../location.js"
 import { ManagedCommand } from "../../managed-command.js"
 import { ManagedProfile } from "../../managed-profile.js"
-import { ManagedWorkQueue } from "../../mcp/managed-workqueue.js"
 import { Permission } from "../../permission.js"
 import { SessionChild } from "../../session/child.js"
 import { SessionStore } from "../../session/store.js"
@@ -36,6 +35,8 @@ export const Plugin = {
   effect: Effect.fn("ManagedWorkQueueTool.Plugin")(function* (ctx: PluginContext) {
     const profile = yield* ManagedProfile.Policy
     const raw = yield* OperatorPolicy
+    if (!profile.enabled || raw === undefined) return
+    const { ManagedWorkQueue } = yield* Effect.promise(() => import("../../mcp/managed-workqueue.js"))
     const policy = yield* Effect.tryPromise(() => ManagedWorkQueue.loadPolicy(raw, profile.enabled)).pipe(
       Effect.catch(() =>
         Effect.logWarning("Invalid managed WorkQueue launch policy; tools disabled").pipe(Effect.as(undefined)),
