@@ -8,6 +8,60 @@ import { makeDaemonTransport } from "../src/persistent-pty/daemon"
 import { frame, listen, pong, temporaryDirectory, terminal, writeRegistration } from "./fixture/persistent-pty-daemon"
 import { it } from "./lib/effect"
 
+for (const advertised of [[], ["pipe-drain"]]) {
+  it.live(`negotiates pipe drain from pong with registration features ${JSON.stringify(advertised)}`, () =>
+    Effect.gen(function* () {
+      const { root, directory } = yield* temporaryRuntime()
+      const socketPath = path.join(directory, "daemon.sock")
+      const requests: Record<string, unknown>[] = []
+      yield* listen(socketPath, (_socket, request) => {
+        if (request.op === "ping") return pong
+        requests.push(request)
+        return { type: "ok" }
+      })
+      yield* Effect.promise(() => writeRegistration(directory, socketPath, "test", "test", advertised))
+      const daemon = yield* makeDaemonTransport(root, "daemon", () => {
+        throw new Error("must not try to launch another daemon")
+      })
+      for (const drain_for_ms of [0, 5000]) {
+        const error = yield* Effect.flip(daemon.request({ op: "create_pipe", drain_for_ms }, true))
+        expect(error).toMatchObject({ kind: "unsupported", message: expect.stringContaining("pipe-drain") })
+      }
+      yield* daemon.request({ op: "set_metadata", id: 1, metadata: { stopReason: "killed" }, drain_for_ms: 5000 })
+      yield* daemon.request({ op: "signal", id: 1, signal: "SIGTERM" })
+      expect(requests).toEqual([
+        { op: "set_metadata", id: 1, metadata: { stopReason: "killed" } },
+        { op: "signal", id: 1, signal: "SIGTERM" },
+      ])
+    }),
+  )
+}
+
+it.live("negotiates pipe drain for create, retiming and clearing on a capable daemon", () =>
+  Effect.gen(function* () {
+    const { root, directory } = yield* temporaryRuntime()
+    const socketPath = path.join(directory, "daemon.sock")
+    const requests: Record<string, unknown>[] = []
+    yield* listen(socketPath, (_socket, request) => {
+      if (request.op === "ping") return { ...pong, features: ["pipe-drain", "unknown-feature"] }
+      requests.push(request)
+      return { type: "ok" }
+    })
+    yield* Effect.promise(() => writeRegistration(directory, socketPath, "test", "test", ["pipe-drain"]))
+    const daemon = yield* makeDaemonTransport(root, "daemon", () => {
+      throw new Error("must use the registered daemon")
+    })
+    yield* daemon.request({ op: "create_pipe", drain_for_ms: 5000 }, true)
+    yield* daemon.request({ op: "set_metadata", id: 1, metadata: {}, drain_for_ms: 7000 })
+    yield* daemon.request({ op: "set_metadata", id: 1, metadata: {}, drain_for_ms: 0 })
+    expect(requests).toEqual([
+      { op: "create_pipe", drain_for_ms: 5000 },
+      { op: "set_metadata", id: 1, metadata: {}, drain_for_ms: 7000 },
+      { op: "set_metadata", id: 1, metadata: {}, drain_for_ms: 0 },
+    ])
+  }),
+)
+
 it.live("rediscovers a same-protocol daemon after its registration rotates", () =>
   Effect.gen(function* () {
     const { root, directory } = yield* temporaryRuntime()

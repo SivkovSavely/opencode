@@ -272,10 +272,19 @@ connection, once the token has been checked. Clients can therefore probe for
 a request.
 
 `Pong` and the registration carry `features` (required), the daemon's additive
-capabilities. Protocol 9 needs none, so the list is empty. Later additive
-changes, such as a new request or field older clients can ignore, extend
-`features` and keep the protocol version. Only breaking changes bump
-`PROTOCOL_VERSION`, which clients reject on mismatch.
+capabilities. The original protocol 9 daemon advertises an empty list. Additive
+changes extend `features` without changing the protocol version. Only breaking
+changes bump `PROTOCOL_VERSION`, which clients reject on mismatch.
+
+`pipe-drain` advertises support for `drain_for_ms` on `CreatePipe` and
+`SetMetadata`, and for reporting a drain cutoff as incomplete in `output_error`
+(on both the exit reply and the retained process). Core uses the authenticated
+`Pong` after checking daemon identity, not the registration's feature list, to
+decide whether to use these semantics. With a legacy daemon it does not send
+`CreatePipe`: it logs a warning and captures the new shell command with its
+local spawner instead. Existing legacy commands remain accessible on the same
+daemon; Core can update their metadata but logs when it cannot set a drain
+limit. This does not change daemon ownership or lifecycle.
 
 Registration is written atomically with private permissions and contains an
 instance ID, PID, protocol version, features, socket path, and random credential. A

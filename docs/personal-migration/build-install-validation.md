@@ -17,14 +17,33 @@ live service, production profile, real provider or user browser was used.
 
 ## Build And Install
 
-The existing root `build-and-install.sh` remains the implementation. It resolves
-its own canonical source root and invokes `packages/cli/script/build.ts` with
-`--single --skip-install` and a fresh private `--outdir`. It validates an
+The existing root `build-and-install.sh` remains the implementation. It requires
+the workspace Bun dependencies, GNU/Linux x86-64, GNU installation tools,
+Cargo (the daemon pins Rust 1.90.0), a native linker, Git, and Zig 0.16.0 on
+`PATH`. Initial native builds need access to the locked Cargo dependencies,
+pinned Ghostty source, and its Zig dependencies or a populated build cache.
+The helper resolves its own source root and invokes `packages/cli/script/build.ts`
+with `--single --skip-install` and a private `--outdir`. It validates an
 executable Linux x86-64 ELF and the exact expected version before installation.
 `--build-only` retains the validated artifact and does not install it.
 The native build also produces ignored App `dist` and CLI Web-archive cache
 artifacts inside the active checkout; those are build outputs, not generated
 public API changes or an installation into the user's profile.
+
+With dependencies already available, `bun run build --single --skip-install` and
+`bun run build:node --single --skip-install` from `packages/cli` use the same
+checkout-built `opencode-pty` on a GNU/Linux x86-64 host. This also applies to the
+Bun x64 glibc baseline variant. These builds fail if the daemon cannot be built;
+no environment override is required to select the daemon. `OPENCODE_PTY_BIN`
+is a runtime override only. The Linux x64 release and CI builds use
+`--portable-pty` to build the same checkout daemon with `cargo-zigbuild`
+against the published daemon's glibc 2.30 baseline. They fail if the required
+toolchain is missing or `readelf` detects a higher glibc symbol requirement.
+Other targets continue to use their published daemon packages and report that
+choice. `--published-pty` is an explicit choice for a legacy build and is
+required to cross-build the Linux x64 glibc artifact from a non-Linux-x64 host.
+A published daemon without `pipe-drain` does not host new persistent shell
+commands; those use the local nonpersistent spawner instead.
 
 The ordinary install destination is `$HOME/.local/bin/opencode-fork`. Without
 `--build-only`, the helper intentionally replaces that destination after staging

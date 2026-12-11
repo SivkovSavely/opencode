@@ -6,7 +6,7 @@ if [[ $# -gt 1 || ($# -eq 1 && "${1-}" != --build-only) ]]; then
   exit 2
 fi
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
-  printf 'This helper requires Linux x86-64 and GNU installation tools.\n' >&2
+  printf 'This helper requires GNU/Linux x86-64 and GNU installation tools.\n' >&2
   exit 1
 fi
 

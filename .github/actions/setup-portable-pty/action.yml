@@ -1,0 +1,15 @@
+name: Set up the Linux x64 CLI daemon build
+description: Prepare the checkout daemon toolchain for the published glibc baseline
+runs:
+  using: composite
+  steps:
+    - uses: mlugg/setup-zig@8d6198c65fb0feaa111df26e6b467fea8345e46f # v2.0.5
+      with:
+        version: 0.16.0
+        use-cache: false
+    - uses: ./.github/actions/prefetch-ghostty
+    - name: Set up the Rust target and glibc linker
+      shell: bash
+      run: |
+        rustup toolchain install 1.90.0 --profile minimal --target x86_64-unknown-linux-gnu
+        cargo +1.90.0 install cargo-zigbuild --locked --version 0.23.2

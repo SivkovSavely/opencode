@@ -314,10 +314,10 @@ fn rename_is_served() {
     use opencode_pty::protocol::{SubscriptionEvent, read_subscription_event};
 
     let mut daemon = Daemon::start();
-    assert!(daemon.registration.features.is_empty());
     assert!(matches!(
         daemon.request(Request::Ping),
-        Response::Pong { protocol: 9, features, .. } if features.is_empty()
+        Response::Pong { protocol: 9, features, .. }
+            if features == daemon.registration.features && features.iter().any(|feature| feature == "pipe-drain")
     ));
     let (owner, response) = daemon.own(None);
     assert!(matches!(response, Response::Owned));

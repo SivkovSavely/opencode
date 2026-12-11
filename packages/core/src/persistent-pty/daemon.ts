@@ -6,6 +6,7 @@ import { Cause, Data, Duration, Effect, Schema, Semaphore } from "effect"
 import type { Handoff } from "@opencode/schema/persistent-pty"
 
 const ProtocolVersion = 9
+const PipeDrain = "pipe-drain"
 const MaxFrameBytes = 8 * 1024 * 1024
 
 const Lifecycle = Schema.Union([
@@ -175,12 +176,11 @@ export type DaemonAttachment = {
 }
 
 /**
- * `connect`, `spawn`, `registration` and `protocol` mean the daemon could not be reached or started and the
- * request never ran. `response` means the request was sent but its reply was lost. `request` is the daemon's
- * own `error` reply.
+ * `connect`, `spawn`, `registration`, `protocol` and `unsupported` are failures before dispatch.
+ * `response` means the request was sent but its reply was lost. `request` is the daemon's own `error` reply.
  */
 export class DaemonError extends Data.TaggedError("PersistentPty.DaemonError")<{
-  readonly kind: "connect" | "response" | "registration" | "protocol" | "spawn" | "request"
+  readonly kind: "connect" | "response" | "registration" | "protocol" | "spawn" | "request" | "unsupported"
   readonly message: string
   readonly pid?: number
 }> {}
@@ -264,7 +264,7 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
       response.protocol !== ProtocolVersion
     )
       return yield* Effect.fail(new DaemonError({ kind: "protocol", message: "opencode-pty registration mismatch" }))
-    return decoded
+    return { ...decoded, features: response.features }
   })
 
   const spawnDaemon = Effect.fn("PersistentPty.daemon.spawn")(function* () {
@@ -373,7 +373,23 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
     })
 
   const attempt = Effect.fn("PersistentPty.daemon.request-attempt")((value: object, shouldStart: boolean) =>
-    withRegistration(shouldStart, (current) => oneShot(current, value)),
+    withRegistration(shouldStart, (current) =>
+      Effect.gen(function* () {
+        if (!("op" in value) || current.features.includes(PipeDrain)) return yield* oneShot(current, value)
+        // Even the default drain can silently cut off output on a legacy daemon. Fall back before creating anything.
+        if (value.op === "create_pipe")
+          return yield* new DaemonError({ kind: "unsupported", message: `opencode-pty does not support ${PipeDrain}` })
+        if (value.op === "set_metadata" && "drain_for_ms" in value && value.drain_for_ms !== undefined) {
+          // Keep persisting timeout/stop metadata for commands already owned by a legacy daemon.
+          const { drain_for_ms, ...metadata } = value
+          yield* Effect.logWarning(
+            `opencode-pty does not support ${PipeDrain}; updating metadata without a drain limit`,
+          )
+          return yield* oneShot(current, metadata)
+        }
+        return yield* oneShot(current, value)
+      }),
+    ),
   )
 
   const request = Effect.fn("PersistentPty.daemon.request")(function* (value: object, shouldStart = false) {

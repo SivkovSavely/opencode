@@ -191,9 +191,11 @@ jobs:
         with:
           name: models-catalog
           path: .cache/models-catalog
+      - name: Set up the Linux x64 daemon build
+        uses: ./.github/actions/setup-portable-pty
       - name: Build
         working-directory: packages/cli
-        run: bun run build && rm -rf dist/.bun
+        run: bun run build --portable-pty && rm -rf dist/.bun
         env:
           BUN_COMPILE_RELEASE: bun-v1.4.4
           OPENCODE_MODELS_SNAPSHOT: ${{ github.workspace }}/.cache/models-catalog/api.json
@@ -232,9 +234,12 @@ jobs:
         with:
           node-version: "26.4.0"
       - *download-models-catalog
+      - name: Set up the Linux x64 daemon build
+        if: matrix.target == 'linux-x64'
+        uses: ./.github/actions/setup-portable-pty
       - name: Build
         working-directory: packages/cli
-        run: bun run build:node
+        run: bun run build:node ${{ matrix.target == 'linux-x64' && '--portable-pty' || '' }}
         env:
           OPENCODE_TARGET: ${{ matrix.target }}
           OPENCODE_MODELS_SNAPSHOT: ${{ github.workspace }}/.cache/models-catalog/api.json

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { getNodeAssets } from "@opentui/core/node-assets"
 import { attentionSoundAssets, type NodeTarget, photonWasmAsset } from "../src/node/target"
 import { collectFiles } from "./files"
-import { resolveOpencodePty } from "./opencode-pty"
+import { resolveOpencodePty, type OpencodePtyMode } from "./opencode-pty"
 
 const dir = path.resolve(import.meta.dirname, "..")
 
@@ -18,12 +18,15 @@ export type NodeAsset = {
   readonly source: string
 }
 
-export async function collectNodeAssets(target: NodeTarget) {
-  const opencodePty = await resolveOpencodePty({
-    platform: target.platform,
-    arch: target.arch,
-    ...(target.platform === "linux" ? { libc: "glibc" as const } : {}),
-  })
+export async function collectNodeAssets(target: NodeTarget, mode: OpencodePtyMode = "checkout") {
+  const opencodePty = await resolveOpencodePty(
+    {
+      platform: target.platform,
+      arch: target.arch,
+      ...(target.platform === "linux" ? { libc: "glibc" as const } : {}),
+    },
+    mode,
+  )
   const ptyEntry = fileURLToPath(import.meta.resolve(target.nodePtyPackage))
   const ptyRoot = path.resolve(path.dirname(ptyEntry), "..")
   const assets: NodeAsset[] = [
