@@ -137,6 +137,21 @@ export const check = Effect.gen(function* () {
   )
 })
 
+// Injected storage cannot open a separate read-only connection and may not
+// support transaction SQL. Probe only the stock schedule-loss lineage here.
+export const checkScheduleLineage = Effect.gen(function* () {
+  const client = yield* SqlClient.SqlClient
+  const sql = client.withoutTransforms()
+  const tables = new Set(
+    (yield* sql<{ name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('migration', 'schedule', 'schedule_occurrence')
+    `).map((row) => row.name),
+  )
+  if (!tables.has("migration") || !hasMissingForkSchedule(tables)) return
+  const rows = yield* sql<{ id: string }>`SELECT id FROM migration WHERE id IN (${foundation}, ${automation})`
+  requireRetainedSchedule(new Set(rows.map((row) => row.id)))
+})
+
 function inspect(sql: SqlClient.SqlClient) {
   return Effect.gen(function* () {
     const tables = new Set(
@@ -227,15 +242,7 @@ function requireTables(tables: Set<string>, completed: Set<string>) {
     )
   }
   const missing = [...required].find(([table]) => !tables.has(table))
-  if (
-    missing?.[0] === "schedule" &&
-    completed.has(foundation) &&
-    completed.has(automation) &&
-    tables.has("schedule_occurrence")
-  )
-    throw new Error(
-      "Missing schedule table after recurring schedule foundation and automation migrations; stock automation migration may have converted and dropped fork schedules. Stop using this database and preserve a backup including any WAL and SHM files. Restore a backup from before the stock automation migration to recover schedules; contact support for help reconciling later changes. Do not create an empty schedule table.",
-    )
+  if (missing?.[0] === "schedule" && hasMissingForkSchedule(tables)) requireRetainedSchedule(completed)
   if (missing) throw new Error(`Missing ${missing[0]} table after completed migration ${missing[1]}`)
   const introduced = new Map<string, string>()
   stages.forEach((stage) =>
@@ -261,6 +268,17 @@ function requireTables(tables: Set<string>, completed: Set<string>) {
     )
     .find((entry) => tables.has(entry.table))
   if (removed) throw new Error(`Unexpected ${removed.table} table after completed removal migration ${removed.id}`)
+}
+
+function hasMissingForkSchedule(tables: Set<string>) {
+  return !tables.has("schedule") && tables.has("schedule_occurrence")
+}
+
+function requireRetainedSchedule(completed: Set<string>) {
+  if (completed.has(foundation) && completed.has(automation))
+    throw new Error(
+      "Missing schedule table after recurring schedule foundation and automation migrations; stock automation migration may have converted and dropped fork schedules. Stop using this database and preserve a backup including any WAL and SHM files. Restore a backup from before the stock automation migration to recover schedules; contact support for help reconciling later changes. Do not create an empty schedule table.",
+    )
 }
 
 function usesDroppedScheduleBase(completed: Set<string>) {
