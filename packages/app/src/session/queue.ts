@@ -72,7 +72,8 @@ export function createDurableQueue(id: string | Accessor<string | undefined>) {
         for (const source of sources) {
           await importQueueFollowups({ api: server.api, scope: target, ...source })
         }
-        await current.refresh()
+        // A failed projection read is not a failed import (including on servers without this endpoint).
+        await current.refresh().catch(() => undefined)
       }
       const pending = imports.get(key) ?? run().finally(() => imports.delete(key))
       imports.set(key, pending)
@@ -101,7 +102,8 @@ export function createDurableQueue(id: string | Accessor<string | undefined>) {
   })
   return {
     state,
-    owns: (messageID: string) => owned.has(messageID),
+    owns: (sessionID: string, messageID: string) => state.snapshot?.sessionID === sessionID && owned.has(messageID),
+    authoritative: () => projection?.authoritative(),
     refresh: () => projection?.refresh(),
     async mutate(mutation: SessionQueue.Mutation | "resume" | "flush", revision = state.snapshot?.revision) {
       if (state.busy || !scope || revision === undefined || !projection) return false

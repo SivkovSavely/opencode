@@ -63,6 +63,7 @@ import { SessionPluginPills } from "./plugin-pills"
 import { createTimelineActions, type TimelineActionsView, type TimelinePendingActions } from "./timeline-actions"
 import type { MountedSession, SessionScreen } from "@opencode/plugin/gui"
 import { createDurableQueue } from "@/session/queue"
+import { inboxOwnership } from "@/session/queue-state"
 
 export function createActiveSessionRegion(input: {
   session: SessionModel
@@ -300,6 +301,40 @@ export function createActiveSessionRegion(input: {
   }
 
   const handoffs = useServer().ctx.handoff
+  const ownership = (sessionID: string, messageID: string) =>
+    inboxOwnership(messageID, durable.owns(sessionID, messageID))
+
+  const mutatePendingSteer = async (
+    { sessionID, messageID }: { sessionID: string; messageID: string },
+    action: "convert" | "delete",
+  ) => {
+    const active = () => input.session.identity.sessionID() === sessionID
+    if (!active()) return notifyFailed()
+    if (ownership(sessionID, messageID) !== "native") {
+      const snapshot = await durable.refresh()?.catch(() => undefined)
+      if (!active() || snapshot?.sessionID !== sessionID || snapshot !== durable.authoritative()) return notifyFailed()
+      const strict = snapshot.items.find((item) => item.messageID === messageID)
+      if (strict) {
+        const mutation =
+          action === "convert" ? { action, id: strict.id, delivery: "queue" as const } : { action, id: strict.id }
+        if (!(await durable.mutate(mutation, snapshot.revision))) notifyFailed()
+        return
+      }
+      if (ownership(sessionID, messageID) === "strict") return notifyFailed()
+    }
+    if (
+      !data.session.pending
+        .list(sessionID)
+        .some((item) => item.id === messageID && item.type === "user" && item.delivery === "steer")
+    )
+      return notifyFailed()
+    const target = { sessionID, inboxID: messageID }
+    const request =
+      action === "convert"
+        ? server.api.session.inbox.update({ ...target, delivery: "queue" })
+        : server.api.session.inbox.cancel(target)
+    return request.then(() => undefined, notifyFailed)
+  }
 
   const pendingSteer: TimelinePendingActions = {
     confirmed: (sessionID, messageID) =>
@@ -310,40 +345,18 @@ export function createActiveSessionRegion(input: {
     status: (sessionID, messageID) => {
       if (handoffs.held(sessionID, messageID)) return "sending"
       const snapshot = durable.state.snapshot
-      if (snapshot?.sessionID !== sessionID) return data.session.pending.status(sessionID, messageID)
-      const strict = snapshot.items.find((item) => item.messageID === messageID)
+      const strict =
+        snapshot?.sessionID === sessionID ? snapshot.items.find((item) => item.messageID === messageID) : undefined
       return strict
         ? strict.state === "pending" && strict.delivery === "steer"
           ? "steering"
           : undefined
-        : durable.owns(messageID)
+        : durable.owns(sessionID, messageID)
           ? undefined
           : data.session.pending.status(sessionID, messageID)
     },
-    queue: async ({ sessionID, messageID }) => {
-      const snapshot = await durable.refresh()?.catch(() => undefined)
-      if (snapshot?.sessionID !== sessionID) return notifyFailed()
-      const strict = snapshot.items.find((item) => item.messageID === messageID)
-      if (strict) {
-        if (!(await durable.mutate({ action: "convert", id: strict.id, delivery: "queue" }))) notifyFailed()
-        return
-      }
-      if (durable.owns(messageID)) return
-      return server.api.session.inbox
-        .update({ sessionID, inboxID: messageID, delivery: "queue" })
-        .then(() => undefined, notifyFailed)
-    },
-    remove: async ({ sessionID, messageID }) => {
-      const snapshot = await durable.refresh()?.catch(() => undefined)
-      if (snapshot?.sessionID !== sessionID) return notifyFailed()
-      const strict = snapshot.items.find((item) => item.messageID === messageID)
-      if (strict) {
-        if (!(await durable.mutate({ action: "delete", id: strict.id }))) notifyFailed()
-        return
-      }
-      if (durable.owns(messageID)) return
-      return server.api.session.inbox.cancel({ sessionID, inboxID: messageID }).then(() => undefined, notifyFailed)
-    },
+    queue: (target) => mutatePendingSteer(target, "convert"),
+    remove: (target) => mutatePendingSteer(target, "delete"),
   }
 
   useComposerCommands()

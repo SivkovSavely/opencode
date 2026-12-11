@@ -4,6 +4,11 @@ import type { ComposerControls } from "@/composer/adapter"
 import { setCursorPosition } from "@/composer/editor/dom"
 import { promptLength } from "@/composer/prompt-parts"
 import { createComposerModel } from "@/composer/model"
+import { useData } from "@/runtime/server/current"
+import { useServerSDK } from "@/runtime/server/client"
+import { useWorkspaceLocation } from "@/workspaces/location"
+import { useLanguage } from "@/runtime/i18n/language"
+import { showToast } from "@/shell/notifications/toast"
 import { createActiveComposerAdapter } from "./adapter"
 import { useComposerFocus } from "./focus"
 import { needsRealComposerFocus } from "./focus-machine"
@@ -19,6 +24,10 @@ export function createSessionComposerController(input: {
   takeBack: () => Promise<void>
 }) {
   const dialog = useDialog()
+  const data = useData()
+  const server = useServerSDK()
+  const location = useWorkspaceLocation()
+  const language = useLanguage()
   const focus = useComposerFocus(input.sessionID)
   const region = createSessionComposerRegionController(input.dock)
   const [editor, setEditor] = createSignal<HTMLDivElement>()
@@ -41,6 +50,13 @@ export function createSessionComposerController(input: {
   const queue = createSessionQueue({
     sessionID: input.sessionID,
     durable: input.durable,
+    session: data.session,
+    get inbox() {
+      return server.api.session.inbox
+    },
+    directory: () => location().directory,
+    attachmentName: () => language.t("common.attachment"),
+    notify: (key) => showToast({ title: language.t(key) }),
     draft: adapter.state,
     working: adapter.working,
     background,

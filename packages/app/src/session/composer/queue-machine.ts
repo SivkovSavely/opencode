@@ -138,7 +138,7 @@ export type QueueState =
 type LiveQueueState = Exclude<QueueState, { status: "disposed" }>
 
 export type QueueEvent =
-  | { readonly type: "inbox.synced"; readonly items: readonly QueuedPrompt[] }
+  | { readonly type: "inbox.synced"; readonly items: readonly QueuedPrompt[]; readonly unverified?: readonly string[] }
   | { readonly type: "edit.start"; readonly id: string; readonly reverted: boolean; readonly draft: EditStash }
   | { readonly type: "edit.mediaPinned"; readonly attempt: number; readonly blobs: ReadonlyMap<string, BlobReference> }
   | { readonly type: "edit.cancel" }
@@ -226,7 +226,7 @@ export function createQueueState(items: readonly QueuedPrompt[]): QueueState {
 export function transitionQueue(state: QueueState, event: QueueEvent): QueueTransition {
   if (state.status === "disposed") return settleDisposed(state, event)
 
-  if (event.type === "inbox.synced") return synced(state, event.items)
+  if (event.type === "inbox.synced") return synced(state, event)
 
   if (event.type === "edit.start") return startEdit(state, event)
 
@@ -417,9 +417,9 @@ export function editingID(state: QueueState) {
   return editOf(state)?.id
 }
 
-function synced(state: LiveQueueState, items: readonly QueuedPrompt[]): QueueTransition {
-  if (items === state.items) return unchanged(state)
-  const listed = new Set(items.map((item) => item.id))
+function synced(state: LiveQueueState, { items, unverified = [] }: Extract<QueueEvent, { type: "inbox.synced" }>) {
+  // An unverified item is still in the Inbox; hiding its controls is not evidence that it left.
+  const listed = new Set([...items.map((item) => item.id), ...unverified])
   const gone = state.gone.filter((entry) => listed.has(entry.id))
 
   const cleared = [...new Set(state.gone.map((entry) => entry.expiry))].flatMap((expiry): QueueEffect[] =>
@@ -491,6 +491,9 @@ function confirmEdit(state: LiveQueueState, event: Extract<QueueEvent, { type: "
   if (state.status !== "editing" && state.status !== "editing-while-mutating") return unchanged(state)
 
   if (event.reverted) return changed(state, [{ type: "toast", key: "session.queue.reverted" }])
+  const position = state.items.findIndex((entry) => entry.id === state.edit.id)
+  if (position < 0) return changed(state, [{ type: "toast", key: "common.requestFailed" }])
+
   const closed = closeEdit(state)
   // Optimistic: the composer returns to the draft it held before the edit and the strip shows the edited prompt as
   // pending. A failure hands the edit back to the composer.
@@ -499,8 +502,7 @@ function confirmEdit(state: LiveQueueState, event: Extract<QueueEvent, { type: "
   const attachments = event.prompt.filter(isAttachment)
 
   if (!raw.trim() && !attachments.length) return changed(closed, [restored])
-  const position = state.items.findIndex((entry) => entry.id === state.edit.id)
-  const item = state.items[position] ?? state.edit.item
+  const item = state.items[position]
   const pristine = isPristine(item, event.prompt)
 
   if (pristine && event.delivery === "queue") return changed(closed, [restored])
@@ -508,7 +510,7 @@ function confirmEdit(state: LiveQueueState, event: Extract<QueueEvent, { type: "
   // An unchanged prompt steers in place instead of being replaced.
   if (pristine) return enqueue(closed, { type: "steer", id: item.id }, [restored])
   // A queued edit re-admits the prompts after it, so they are pending too; their IDs are minted now.
-  const after = event.delivery === "queue" && position >= 0 ? state.items.slice(position + 1) : []
+  const after = event.delivery === "queue" ? state.items.slice(position + 1) : []
 
   return enqueue(
     closed,
