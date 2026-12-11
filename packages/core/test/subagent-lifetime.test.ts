@@ -20,22 +20,30 @@ import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
-import { Tool } from "@opencode/core/tool"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
-import { executeTool, toolIdentity } from "./lib/tool"
 
 const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("Review complete", "review") })
 const it = testEffect(
   Layer.merge(
     llmLayer,
     AppNodeBuilder.build(
-      LayerNode.group([Session.node, Job.node, LocationServiceMap.node, SessionStore.node, Bus.node, Database.node]),
+      LayerNode.group([
+        Session.node,
+        Job.node,
+        SubagentJob.node,
+        LocationServiceMap.node,
+        SessionStore.node,
+        Bus.node,
+        Database.node,
+      ]),
       [
         Global.node.replace(tempGlobalLayer),
         offlineModels,
@@ -44,10 +52,10 @@ const it = testEffect(
         SessionRunnerModel.node.replace(
           Layer.succeed(SessionRunnerModel.Service, {
             select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
-            resolve: () =>
+            resolve: (_session, _available, request) =>
               Effect.succeed(
                 SessionRunnerModel.resolved(
-                  LanguageModel.make({ id: "review", provider: "test", route: OpenAIChat.route }),
+                  LanguageModel.make({ id: request.agent, provider: "test", route: OpenAIChat.route }),
                   {
                     capabilities: { tools: true, input: ["text"], output: ["text"] },
                     cost: [],
@@ -75,112 +83,142 @@ describe("subagent observer lifetime", () => {
           const parentDir = yield* tmpdirScoped()
           const childDir = yield* tmpdirScoped()
           yield* Effect.promise(() =>
-            Bun.write(
-              `${parentDir.path}/opencode.json`,
-              JSON.stringify({
-                agents: { reviewer: { mode: "subagent" } },
-                permissions: [{ action: "*", resource: "*", effect: "allow" }],
-              }),
-            ),
-          )
-          yield* Effect.promise(() =>
             Bun.write(`${childDir.path}/opencode.json`, JSON.stringify({ agents: { reviewer: { mode: "subagent" } } })),
           )
           const sessions = yield* Session.Service
           const locations = yield* LocationServiceMap.Service
           const jobs = yield* Job.Service
+          const subagents = yield* SubagentJob.Service
           const llm = yield* TestLLM.Test
+          const model = Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") })
+          const agent = Agent.ID.make("reviewer")
           const parent = yield* sessions.create({
             location: { directory: AbsolutePath.make(parentDir.path) },
             agent: Agent.ID.make("build"),
-            model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
+            model,
           })
-          const child = yield* sessions.create({ parentID: parent.id, agent: Agent.ID.make("reviewer") })
+          const child = yield* sessions.create({ parentID: parent.id, agent, model })
           yield* sessions.move({ sessionID: child.id, directory: AbsolutePath.make(childDir.path) })
           yield* sessions.wait(child.id)
           expect((yield* sessions.get(child.id)).location.directory).toBe(AbsolutePath.make(childDir.path))
           yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(
             Effect.provide(locations.get(parent.location)),
           )
-          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
           const bus = yield* Bus.Service
-          const ownership = yield* SessionExecutionStore.make((yield* Database.Service).db)
+          const database = yield* Database.Service
+          const store = yield* SessionStore.Service
+          const ownership = yield* SessionExecutionStore.make(database.db)
           const permit = yield* ownership.begin(parent.id)
           if (!permit) return yield* Effect.die("Missing idle parent fixture ownership")
           yield* ownership.settle(permit, "completed")
+          const parentMessageID = SessionMessage.ID.create()
+          const parentCallID = "call-review"
+          const promptID = SessionMessage.ID.create()
           const input = {
-            agent: "reviewer",
+            agent,
             sessionID: child.id,
             description: "Review fixture",
             prompt: "Review the fixture",
           }
           yield* bus.publish(SessionEvent.Step.Started, {
             sessionID: parent.id,
-            assistantMessageID: toolIdentity.messageID,
-            agent: toolIdentity.agent,
-            model:
-              parent.model ?? Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
+            assistantMessageID: parentMessageID,
+            agent: Agent.ID.make("build"),
+            model,
             started: 0,
           })
           yield* bus.publish(SessionEvent.Tool.Input.Started, {
             sessionID: parent.id,
-            assistantMessageID: toolIdentity.messageID,
-            id: "call-review",
+            assistantMessageID: parentMessageID,
+            id: parentCallID,
             name: "subagent",
           })
           yield* bus.publish(SessionEvent.Tool.Called, {
             sessionID: parent.id,
-            assistantMessageID: toolIdentity.messageID,
-            id: "call-review",
+            assistantMessageID: parentMessageID,
+            id: parentCallID,
             input,
             executed: false,
           })
           yield* bus.publish(SessionEvent.Tool.Success, {
             sessionID: parent.id,
-            assistantMessageID: toolIdentity.messageID,
-            id: "call-review",
+            assistantMessageID: parentMessageID,
+            id: parentCallID,
             content: [{ type: "text", text: "Background admitted" }],
             executed: false,
           })
-          const gate = yield* llm.gate()
-          const result = yield* executeTool(registry, {
-            sessionID: parent.id,
-            ...toolIdentity,
-            call: {
-              type: "tool-call",
-              id: "call-review",
-              name: "subagent",
-              input,
-            },
+          // Tool continuation refuses a child in another location. Exercise the observer
+          // at the linked-job boundary with the recorded parent call and moved child.
+          const link = yield* subagents.prepare({
+            prompt_id: promptID,
+            child_id: child.id,
+            parent_id: parent.id,
+            parent_message_id: parentMessageID,
+            parent_call_id: parentCallID,
+            directory: parent.location.directory,
+            workspace_id: parent.location.workspaceID,
+            agent,
+            model,
+            description: input.description,
+            source: "tool",
+            input,
+            mode: "background",
           })
-          expect(result.status).toBe("completed")
-          expect(result.output).toMatchObject({ status: "running" })
-          const children = yield* SessionChild.make((yield* Database.Service).db, yield* SessionStore.Service, bus)
-          const link = (yield* children.links(parent.id))[0]
           if (!link) return yield* Effect.die("Missing moved child link")
+          expect(link).toMatchObject({
+            directory: parentDir.path,
+            child_directory: childDir.path,
+            original_input: input,
+          })
+          yield* sessions.prompt({ id: promptID, sessionID: child.id, text: input.prompt, resume: false })
+          const children = yield* SessionChild.make(database.db, store, bus)
           expect(yield* children.validate(link)).toBe(true)
+          const gate = yield* llm.gate()
+          const job = yield* subagents
+            .start({
+              kind: "subagent",
+              parentSessionID: parent.id,
+              childSessionID: child.id,
+              parentMessageID,
+              parentCallID,
+              promptID,
+              agent,
+              description: input.description,
+            })
+            .pipe(Effect.provide(locations.get(parent.location)))
+          expect(job).toMatchObject({ id: `child:${child.id}:${promptID}`, status: "running" })
           yield* gate.started
           expect((yield* sessions.context(parent.id)).filter((message) => message.type === "synthetic")).toEqual([])
           if (evict) {
+            expect(yield* locations.has(parent.location)).toBe(true)
             yield* locations.invalidate(parent.location)
             // Rebuilding a location must not lose or duplicate its former observer.
             yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(
               Effect.provide(locations.get(parent.location)),
             )
             yield* locations.invalidate(parent.location)
+            expect(yield* locations.has(parent.location)).toBe(false)
           }
-          const job = (yield* jobs.pendingBackground).find(
-            (job) => job.recovery.kind === "subagent" && job.recovery.childSessionID === child.id,
-          )
-          if (!job) return yield* Effect.die("Missing prompt-specific background Job")
+          expect(yield* jobs.pendingBackground).toMatchObject([{ id: job.id, status: "running" }])
           if (outcome === "cancelled") yield* jobs.cancel(job.id)
           yield* gate.release
-          yield* jobs.wait({ id: job.id })
+          expect((yield* jobs.wait({ id: job.id })).info?.status).toBe(outcome)
           yield* llm.wait(2).pipe(Effect.timeout("2 seconds"))
           yield* sessions.wait(parent.id)
           const notices = (yield* sessions.context(parent.id)).filter((message) => message.type === "synthetic")
           expect(notices).toHaveLength(1)
-          expect(notices[0]).toMatchObject({ metadata: { source: "subagent", childID: child.id, state: outcome } })
+          expect(notices[0]).toMatchObject({
+            id: link.notification_id,
+            metadata: {
+              source: "subagent",
+              childID: child.id,
+              promptID,
+              parentMessageID,
+              parentCallID,
+              state: outcome,
+            },
+          })
+          expect((yield* children.read(promptID))?.notification_state).toBe("delivered")
           expect(yield* jobs.pendingBackground).toEqual([])
           yield* locations.invalidate(parent.location)
           yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(
@@ -189,7 +227,7 @@ describe("subagent observer lifetime", () => {
           expect((yield* sessions.context(parent.id)).filter((message) => message.type === "synthetic")).toEqual(
             notices,
           )
-          expect(yield* llm.requests()).toHaveLength(2)
+          expect((yield* llm.requests()).map((request) => String(request.model.id))).toEqual(["reviewer", "build"])
         }),
       20_000,
     )

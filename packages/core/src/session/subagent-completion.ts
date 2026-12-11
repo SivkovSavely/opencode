@@ -112,21 +112,25 @@ export const deliverLinked = Effect.fnUntraced(function* (
   link: SessionChild.Link,
   terminal?: Pick<Job.Info, "status">,
   outstanding?: ReadonlyArray<RunningBackgroundItem>,
+  options?: { readonly beforeDelete: true },
 ) {
-  yield* execution.awaitPrepared(link.parent_id)
-  yield* execution.awaitIdle(link.parent_id)
-  yield* execution.awaitIdle(link.child_id)
+  const beforeDelete = options?.beforeDelete
+  if (!beforeDelete) {
+    yield* execution.awaitPrepared(link.parent_id)
+    yield* execution.awaitIdle(link.parent_id)
+    yield* execution.awaitIdle(link.child_id)
+  }
   const readOutcome = Effect.gen(function* () {
     if (terminal?.status !== "cancelled") return yield* children.result(link)
     if (yield* children.isCurrentPrompt(link)) return { status: "cancelled" as const, error: "Subagent cancelled" }
   })
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < (beforeDelete ? 1 : 3); attempt++) {
     if (attempt > 0) yield* Effect.sleep(attempt === 1 ? "1 second" : "5 seconds")
     const current = yield* children.read(link.prompt_id)
     if (current?.notification_state === "delivered") {
       yield* jobs.completeBackground(link.notification_id)
-      yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
-      return
+      if (!beforeDelete) yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
+      return true
     }
     const outcome = yield* readOutcome
     if (!outcome) return
@@ -189,8 +193,8 @@ export const deliverLinked = Effect.fnUntraced(function* (
         state: outcome.status,
       })
       yield* jobs.completeBackground(link.notification_id)
-      yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
-      return
+      if (!beforeDelete) yield* execution.notify(link.parent_id, link.notification_id).pipe(Effect.orDie)
+      return true
     }
     yield* children.release(link)
     if (Exit.isFailure(delivered) && Cause.hasInterrupts(delivered.cause))

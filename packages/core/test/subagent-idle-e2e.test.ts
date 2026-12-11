@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import path from "path"
-import { LanguageModel } from "@opencode/ai/effect"
+import { LanguageModel, LLMEvent } from "@opencode/ai/effect"
 import type { LLMClientService } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
@@ -19,13 +19,14 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionBackground } from "@opencode/core/session/background"
 import { SessionRetirement } from "@opencode/core/session/retirement"
 import { ManagedCommand } from "@opencode/core/managed-command"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { SessionChildTable } from "@opencode/core/session/execution/sql"
 import { SessionInbox } from "@opencode/core/session/inbox"
-import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
@@ -45,13 +46,14 @@ import { ShellSelect } from "@opencode/core/shell/select"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Ref, Schedule, Schema, Scope, Stream } from "effect"
+import { and, eq } from "drizzle-orm"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Schedule, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
-import { executeTool, registerToolPlugin, toolIdentity } from "./lib/tool"
+import { registerToolPlugin } from "./lib/tool"
 
 const e2e = testEffect(Layer.empty)
 
@@ -121,43 +123,41 @@ const modelLayer = Layer.succeed(
 
 const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("parent ack", "parent-ack") })
 
-/** Dies on the first synthetic admission, as if the process died after the child's terminal commit. */
+/** Fail the linked admission before its SQL receipt is committed. */
 const crashInbox = (crashed: Deferred.Deferred<void>) =>
   makeGlobalNode({
     service: SessionInbox.Service,
     layer: Layer.effect(
       SessionInbox.Service,
-      (SessionInbox.make() as unknown as Effect.Effect<SessionInbox.Interface>).pipe(
-        Effect.map((inner) => {
-          // Capture the original method before overriding the same object; calling `inner.admit`
-          // from the wrapper would recurse into itself.
-          const original = inner.admit
-          const fired = Ref.makeUnsafe(false)
-          const admit = (request: {
-            readonly id: SessionMessage.ID
-            readonly sessionID: Session.ID
-            readonly item: SessionInbox.Item
-          }) =>
-            Effect.gen(function* () {
-              if (request.item.type === "synthetic" && !(yield* Ref.get(fired))) {
-                yield* Ref.set(fired, true)
-                yield* Deferred.succeed(crashed, undefined)
-                return yield* Effect.die(new Error("simulated crash before subagent report delivery"))
-              }
-              return yield* original(request)
-            })
-          return Object.assign(inner, { admit })
-        }),
-      ),
+      Effect.gen(function* () {
+        const inbox = yield* SessionInbox.Service
+        const admit: typeof inbox.admit = (request) => {
+          const item: SessionInbox.Item = request.item
+          if (request.commit && item.type === "synthetic" && item.payload.metadata?.source === "subagent")
+            return Deferred.succeed(crashed, undefined).pipe(
+              Effect.andThen(Effect.die(new Error("simulated crash before linked subagent admission"))),
+            )
+          return inbox.admit(request)
+        }
+        return { ...inbox, admit }
+      }).pipe(Effect.provide(SessionInbox.layer)),
     ),
     deps: [Database.node, Bus.node],
   })
 
 type InboxNode = ReturnType<typeof crashInbox>
 
-type Response = ReturnType<typeof TestLLM.text>
+const blocked = Effect.fnUntraced(function* (...events: readonly LLMEvent[]) {
+  const started = yield* Deferred.make<void>()
+  return {
+    started: Deferred.await(started),
+    response: Stream.fromIterable(events).pipe(
+      Stream.concat(Stream.unwrap(Deferred.succeed(started, undefined).pipe(Effect.as(Stream.never)))),
+    ),
+  }
+})
 
-const script = (responses: Record<string, ReadonlyArray<Response>>) => {
+const script = (responses: Record<string, ReadonlyArray<TestLLM.Response>>) => {
   const queues = new Map(Object.entries(responses).map(([agent, queue]) => [agent, [...queue]]))
   return (request: { readonly model: { readonly id: string } }) => {
     const next = queues.get(request.model.id)?.shift()
@@ -202,8 +202,6 @@ const boot = (
 
 type HarnessInput = {
   readonly config?: Record<string, unknown>
-  readonly database?: string
-  readonly inbox?: InboxNode
 }
 
 const setup = Effect.fnUntraced(function* (input?: HarnessInput) {
@@ -219,7 +217,7 @@ const setup = Effect.fnUntraced(function* (input?: HarnessInput) {
     global,
     llmContext,
     llm: Context.get(llmContext, TestLLM.Test),
-    database: input?.database ?? ":memory:",
+    database: path.join(dir.path, "session.sqlite"),
   }
 })
 
@@ -236,7 +234,7 @@ const prepareLocation = (
             agent.permissions.push({ action: "*", resource: "*", effect: "allow" })
           })
         }
-        editor.update(toolIdentity.agent, (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.mode = "primary"
         })
         for (const id of ["reviewer", "fallback"]) {
@@ -254,7 +252,6 @@ const harness = Effect.fnUntraced(function* (input?: HarnessInput) {
     database: base.database,
     global: base.global,
     llm: base.llmContext,
-    inbox: input?.inbox,
   })
   yield* prepareLocation(app, base.location)
   const registry = yield* Tool.Service.pipe(Effect.provide(app.locations.get(base.location)))
@@ -262,22 +259,51 @@ const harness = Effect.fnUntraced(function* (input?: HarnessInput) {
     location: base.location,
     model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
   })
-  const call = (id: string, input: Record<string, unknown> = {}, sessionID = parent.id) =>
-    executeTool(registry, {
-      sessionID,
-      ...toolIdentity,
-      call: {
-        type: "tool-call" as const,
-        id,
-        name: SubagentTool.name,
-        input: { agent: "reviewer", description: "review", prompt: "review this", ...input },
-      },
-    })
+  const call = (id: string, input?: Record<string, unknown>) => callSubagent(app, base.llm, parent.id, id, input)
   return { ...base, ...app, registry, parent, call }
 })
 
-const outputSessionID = (value: unknown) =>
-  Schema.decodeUnknownSync(Schema.Struct({ sessionID: Session.ID }))(value).sessionID
+const callSubagent = Effect.fnUntraced(function* (
+  app: { readonly sessions: Session.Interface; readonly database: Database.Interface },
+  llm: TestLLM.TestInterface,
+  sessionID: Session.ID,
+  callID: string,
+  overrides?: Record<string, unknown>,
+) {
+  const input = { agent: "reviewer", description: "review", prompt: "review this", ...overrides }
+  yield* app.sessions.wait(sessionID)
+  yield* llm.push(TestLLM.toolCall(callID, SubagentTool.name, input))
+  yield* app.sessions.prompt({ sessionID, text: `Launch ${input.description}` })
+  yield* app.sessions.wait(sessionID)
+  const assistant = (yield* app.sessions.context(sessionID)).find(
+    (message) =>
+      message.type === "assistant" && message.content.some((part) => part.type === "tool" && part.id === callID),
+  )
+  const tool =
+    assistant?.type === "assistant"
+      ? assistant.content.find((part) => part.type === "tool" && part.id === callID)
+      : undefined
+  if (tool?.type !== "tool" || tool.state.status !== "completed")
+    return yield* Effect.die(new Error(`Native subagent tool ${callID} did not complete: ${JSON.stringify(tool)}`))
+  const metadata = Schema.decodeUnknownSync(
+    Schema.Struct({ sessionID: Session.ID, status: Schema.Literal("running") }),
+  )(tool.state.metadata)
+  const link = yield* app.database.db
+    .select()
+    .from(SessionChildTable)
+    .where(and(eq(SessionChildTable.parent_id, sessionID), eq(SessionChildTable.parent_call_id, callID)))
+    .get()
+    .pipe(Effect.orDie)
+  expect(link).toMatchObject({
+    child_id: metadata.sessionID,
+    parent_message_id: assistant?.id,
+    original_input: input,
+    source: "tool",
+    mode: "background",
+  })
+  if (!link) return yield* Effect.die(new Error(`Missing persisted child link for ${callID}`))
+  return { status: tool.state.status, metadata, link, jobID: `child:${link.child_id}:${link.prompt_id}` }
+})
 
 const deliveredReports = (app: { readonly sessions: Session.Interface }, sessionID: Session.ID) =>
   app.sessions
@@ -439,7 +465,7 @@ describe("subagent idle reports end to end", () => {
         const first = yield* deliveredReports(h, h.parent.id)
         expect(first).toHaveLength(1)
         expect(first[0]?.text).toContain(
-          `<background-result kind="subagent" sessionID="${outputSessionID(launched.metadata)}" state="running"`,
+          `<background-result kind="subagent" sessionID="${launched.metadata.sessionID}" state="running"`,
         )
         expect(first[0]?.metadata?.state).toBe("completed")
         expect(first[0]!.text).toContain("Started tests")
@@ -452,7 +478,7 @@ describe("subagent idle reports end to end", () => {
         expect(second).toHaveLength(2)
         expect(second[1]!.id).not.toBe(first[0]!.id)
         expect(second[1]?.text).toContain(
-          `<background-result kind="subagent" sessionID="${outputSessionID(launched.metadata)}" state="completed"`,
+          `<background-result kind="subagent" sessionID="${launched.metadata.sessionID}" state="completed"`,
         )
         expect(second[1]?.metadata?.state).toBe("completed")
         expect(second[1]!.text).toContain("Tests green")
@@ -480,21 +506,21 @@ describe("subagent idle reports end to end", () => {
           }),
         )
         const launched = yield* h.call("call-launch")
-        const childID = outputSessionID(launched.metadata)
+        const childID = launched.metadata.sessionID
         yield* waitForReports(h, h.parent.id, 1)
         const text = `<background-result kind="subagent" sessionID="${childID}" state="completed" description="review">\n${quote}\n</background-result>`
         expect((yield* deliveredReports(h, h.parent.id))[0]).toMatchObject({
           text,
           metadata: { source: "subagent", childID, agent: "reviewer", state: "completed" },
         })
-        const parent = (yield* h.llm.requests()).find((request) => request.model.id === "build")
+        const parent = (yield* h.llm.requests()).filter((request) => request.model.id === "build").at(-1)
         expect(parent?.messages).toContainEqual(
           expect.objectContaining({
             content: expect.arrayContaining([expect.objectContaining({ type: "text", text })]),
           }),
         )
         yield* h.sessions.wait(childID)
-        yield* h.jobs.wait({ id: childID })
+        yield* h.jobs.wait({ id: launched.jobID })
 
         yield* h.sessions.prompt({ sessionID: childID, text: "Follow up" })
         yield* waitForReports(h, h.parent.id, 2)
@@ -530,10 +556,10 @@ describe("subagent idle reports end to end", () => {
           }),
         )
         const launched = yield* h.call("call-launch")
-        const childID = outputSessionID(launched.metadata)
+        const childID = launched.metadata.sessionID
         yield* waitForReports(h, h.parent.id, 1)
         yield* h.sessions.wait(childID)
-        yield* h.jobs.wait({ id: childID })
+        yield* h.jobs.wait({ id: launched.jobID })
 
         const second = yield* h.call("call-follow-up", { sessionID: childID })
         expect(second).toMatchObject({ metadata: { sessionID: childID, status: "running" } })
@@ -591,7 +617,7 @@ describe("subagent idle reports end to end", () => {
         )
 
         const launched = yield* h.call("call-child", { description: "child review" })
-        const childID = outputSessionID(launched.metadata)
+        const childID = launched.metadata.sessionID
 
         yield* waitForReports(h, h.parent.id, 1)
         const firstRoot = (yield* deliveredReports(h, h.parent.id))[0]!
@@ -640,46 +666,66 @@ describe("subagent idle reports end to end", () => {
     () =>
       Effect.gen(function* () {
         const crashed = yield* Deferred.make<void>()
-        const h = yield* harness({ inbox: crashInbox(crashed) })
-        yield* h.llm.serve(
+        const base = yield* setup()
+        const firstScope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(firstScope, Exit.void))
+        const bootInput = { database: base.database, global: base.global, llm: base.llmContext }
+        const h = yield* boot(firstScope, { ...bootInput, inbox: crashInbox(crashed) })
+        yield* prepareLocation(h, base.location)
+        const parent = yield* h.sessions.create({
+          location: base.location,
+          model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
+        })
+        yield* base.llm.serve(
           script({
             reviewer: [TestLLM.text("crash-safe answer", "turn-1")],
             build: [TestLLM.text("parent ack", "parent-1")],
           }),
         )
 
-        const launched = yield* h.call("call-launch")
-        const childID = outputSessionID(launched.metadata)
+        const launched = yield* callSubagent(h, base.llm, parent.id, "call-launch")
+        const childID = launched.metadata.sessionID
         yield* Deferred.await(crashed)
         yield* h.sessions.wait(childID)
-        yield* h.jobs.wait({ id: childID })
+        yield* h.jobs.wait({ id: launched.jobID })
 
         // The terminal transaction released the claim and persisted the report,
         // but delivery never happened.
-        expect((yield* h.sessions.context(h.parent.id)).filter((message) => message.type === "synthetic")).toEqual([])
+        expect((yield* h.sessions.context(parent.id)).filter((message) => message.type === "synthetic")).toEqual([])
         expect(yield* h.jobs.pendingBackground).toMatchObject([
-          { id: childID, status: "completed", output: "crash-safe answer", recovery: { outstanding: [] } },
+          {
+            id: launched.jobID,
+            status: "completed",
+            output: "crash-safe answer",
+            notificationID: launched.link.notification_id,
+          },
         ])
-        expect(yield* claims(h)).toEqual({ [h.parent.id]: false, [childID]: false })
-        const requests = yield* h.llm.requests()
+        expect(yield* SessionBackground.outstanding(h.jobs, h.store, childID, yield* h.execution.active)).toEqual([])
+        expect(yield* claims(h)).toEqual({ [parent.id]: false, [childID]: false })
+        const requests = yield* base.llm.requests()
         const childRequests = requests.filter((request) => request.model.id === "reviewer").length
         expect(childRequests).toBe(1)
 
-        yield* h.restart.resumeSuspendedSessions
-        yield* waitForReports(h, h.parent.id, 1)
-        const reports = yield* deliveredReports(h, h.parent.id)
+        yield* Scope.close(firstScope, Exit.void)
+        const recovered = yield* boot(yield* Effect.scope, bootInput)
+        yield* prepareLocation(recovered, base.location)
+        yield* recovered.restart.resumeSuspendedSessions
+        yield* waitForReports(recovered, parent.id, 1)
+        const reports = yield* deliveredReports(recovered, parent.id)
+        expect(reports[0]?.id).toBe(launched.link.notification_id)
         expect(reports[0]!.text).toContain("crash-safe answer")
-        expect(yield* h.jobs.pendingBackground).toEqual([])
-        expect((yield* h.llm.requests()).filter((request) => request.model.id === "reviewer")).toHaveLength(
+        expect(reports[0]!.text).not.toContain("Background work still running:")
+        expect(yield* recovered.jobs.pendingBackground).toEqual([])
+        expect((yield* base.llm.requests()).filter((request) => request.model.id === "reviewer")).toHaveLength(
           childRequests,
         )
-        expect((yield* h.sessions.context(h.parent.id)).filter((message) => message.type === "synthetic")).toHaveLength(
-          1,
-        )
+        expect(
+          (yield* recovered.sessions.context(parent.id)).filter((message) => message.type === "synthetic"),
+        ).toHaveLength(1)
 
         // A second sweep is idempotent.
-        yield* h.restart.resumeSuspendedSessions
-        expect(yield* deliveredReports(h, h.parent.id)).toHaveLength(1)
+        yield* recovered.restart.resumeSuspendedSessions
+        expect(yield* deliveredReports(recovered, parent.id)).toHaveLength(1)
       }),
     30_000,
   )
@@ -689,62 +735,59 @@ describe("subagent idle reports end to end", () => {
     () =>
       Effect.gen(function* () {
         const base = yield* setup()
-        const database = path.join(base.dir.path, "restart.sqlite")
         const firstScope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(firstScope, Exit.void))
         const first = yield* boot(firstScope, {
-          database,
+          database: base.database,
           global: base.global,
           llm: base.llmContext,
         })
         yield* prepareLocation(first, base.location)
-        const registry = yield* Tool.Service.pipe(Effect.provide(first.locations.get(base.location)))
         const parent = yield* first.sessions.create({
           location: base.location,
           model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
         })
+        const gate = yield* blocked(
+          LLMEvent.stepStart({ index: 0 }),
+          LLMEvent.textStart({ id: "turn-1" }),
+          LLMEvent.textDelta({ id: "turn-1", text: "interrupted answer" }),
+          LLMEvent.textEnd({ id: "turn-1" }),
+        )
         yield* base.llm.serve(
           script({
-            reviewer: [TestLLM.text("interrupted answer", "turn-1"), TestLLM.text("recovered answer", "turn-2")],
+            reviewer: [gate.response, TestLLM.text("recovered answer", "turn-2")],
             build: [TestLLM.text("parent ack", "parent-1")],
           }),
         )
-        const gate = yield* base.llm.gate()
-        const launched = yield* executeTool(registry, {
-          sessionID: parent.id,
-          ...toolIdentity,
-          call: {
-            type: "tool-call",
-            id: "call-launch",
-            name: SubagentTool.name,
-            input: { agent: "reviewer", description: "restart review", prompt: "review this" },
-          },
+        const launched = yield* callSubagent(first, base.llm, parent.id, "call-launch", {
+          description: "restart review",
         })
-        const childID = outputSessionID(launched.metadata)
+        const childID = launched.metadata.sessionID
         yield* gate.started
-        expect(yield* first.jobs.pendingBackground).toMatchObject([{ id: childID, status: "running" }])
+        const pending = [{ id: launched.jobID, notificationID: launched.link.notification_id, status: "running" }]
+        expect(yield* first.jobs.pendingBackground).toMatchObject(pending)
         expect((yield* claims(first))[childID]).toBe(true)
 
         // Crash the first process mid-turn: the claim and running outbox row survive.
         yield* Scope.close(firstScope, Exit.void)
-        yield* gate.release
 
         const secondScope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(secondScope, Exit.void))
         const second = yield* boot(secondScope, {
-          database,
+          database: base.database,
           global: base.global,
           llm: base.llmContext,
         })
         yield* prepareLocation(second, base.location)
         expect((yield* claims(second))[childID]).toBe(true)
-        expect(yield* second.jobs.pendingBackground).toMatchObject([{ id: childID, status: "running" }])
+        expect(yield* second.jobs.pendingBackground).toMatchObject(pending)
         expect((yield* second.sessions.get(childID)).parentID).toBe(parent.id)
         yield* second.restart.resumeSuspendedSessions
 
         yield* waitForReports(second, parent.id, 1)
         const reports = yield* deliveredReports(second, parent.id)
         expect(reports).toHaveLength(1)
+        expect(reports[0]?.id).toBe(launched.link.notification_id)
         expect(reports[0]!.text).toContain("recovered answer")
         expect(reports[0]!.text).not.toContain("interrupted answer")
         expect(yield* second.jobs.pendingBackground).toEqual([])
@@ -767,25 +810,24 @@ describe("subagent idle reports end to end", () => {
       })
       return Effect.gen(function* () {
         const h = yield* harness()
+        const gate = yield* blocked()
         yield* h.llm.serve(
           script({
-            reviewer: [TestLLM.text("never delivered", "turn-1")],
+            reviewer: [gate.response],
             build: [TestLLM.text("parent ack", "parent-1")],
           }),
         )
-        const gate = yield* h.llm.gate()
         const launched = yield* h.call("call-launch")
-        const childID = outputSessionID(launched.metadata)
+        const childID = launched.metadata.sessionID
         yield* gate.started
         expect((yield* claims(h))[childID]).toBe(true)
 
         expect(Exit.isSuccess(yield* h.sessions.remove(h.parent.id).pipe(Effect.exit))).toBe(true)
         yield* h.execution.awaitIdle(h.parent.id)
-        yield* gate.release
         expect(yield* h.sessions.get(h.parent.id).pipe(Effect.exit)).toMatchObject({ _tag: "Failure" })
         expect(yield* h.sessions.get(childID).pipe(Effect.exit)).toMatchObject({ _tag: "Failure" })
         expect(yield* h.jobs.pendingBackground).toEqual([])
-        expect(yield* h.jobs.get(childID)).toBeUndefined()
+        expect(yield* h.jobs.get(launched.jobID)).toBeUndefined()
         expect(yield* h.database.db.select().from(JobTable).all().pipe(Effect.orDie)).toEqual([])
         expect(errors).toEqual([])
       }).pipe(Effect.provide(Logger.layer([logger])))
@@ -802,27 +844,27 @@ describe("subagent idle reports end to end", () => {
       })
       return Effect.gen(function* () {
         const h = yield* harness()
+        const gate = yield* blocked()
         yield* h.llm.serve(
           script({
-            reviewer: [TestLLM.text("never delivered", "turn-1")],
+            reviewer: [gate.response],
             build: [TestLLM.text("parent ack", "parent-1")],
           }),
         )
-        const gate = yield* h.llm.gate()
         const launched = yield* h.call("call-launch")
-        const childID = outputSessionID(launched.metadata)
+        const childID = launched.metadata.sessionID
         yield* gate.started
 
         expect(Exit.isSuccess(yield* h.sessions.remove(childID).pipe(Effect.exit))).toBe(true)
-        yield* gate.release
-        yield* h.sessions.wait(h.parent.id)
+        yield* waitForReports(h, h.parent.id, 1)
         expect(yield* h.sessions.get(childID).pipe(Effect.exit)).toMatchObject({ _tag: "Failure" })
         expect(yield* h.sessions.get(h.parent.id)).toMatchObject({ id: h.parent.id })
         expect(yield* h.jobs.pendingBackground).toEqual([])
-        expect(yield* h.jobs.get(childID)).toBeUndefined()
+        expect(yield* h.jobs.get(launched.jobID)).toBeUndefined()
         expect(yield* h.database.db.select().from(JobTable).all().pipe(Effect.orDie)).toEqual([])
         const reports = yield* deliveredReports(h, h.parent.id)
         expect(reports).toHaveLength(1)
+        expect(reports[0]?.id).toBe(launched.link.notification_id)
         expect(reports[0]!.metadata).toMatchObject({ source: "subagent", childID, state: "cancelled" })
         expect(errors).toEqual([])
       }).pipe(Effect.provide(Logger.layer([logger])))
