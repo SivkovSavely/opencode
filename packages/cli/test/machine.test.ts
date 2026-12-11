@@ -183,7 +183,11 @@ async function runMachine(args: ReadonlyArray<string>) {
   await Effect.runPromise(
     Runtime.run(
       Commands,
-      [machine.add, machine.list, machine.remove].map((node) => ({ spec: node.spec, load: load(node.name) })),
+      [machine.add, machine.list, machine.remove].map((node) => ({
+        spec: node.spec,
+        path: ["machine", node.name],
+        load: load(node.name),
+      })),
       { version: "test" },
     ).pipe(
       Effect.provideService(Console.Console, Object.assign(Object.create(console), { log: () => {}, error: () => {} })),

@@ -249,8 +249,8 @@ describe("Session.create", () => {
       const failure = yield* Ref.make<unknown>(undefined)
       yield* bus.project(SessionEvent.Created, () =>
         db.run(sql`SELECT * FROM f024_nonexistent_fixture_table`).pipe(
-          Effect.catchDefect((error) => Ref.set(failure, error).pipe(Effect.andThen(Effect.die(error)))),
           Effect.orDie,
+          Effect.catchDefect((error) => Ref.set(failure, error).pipe(Effect.andThen(Effect.die(error)))),
         ),
       )
       const result = yield* sessions.create({ id: childID, parentID: root.id }).pipe(Effect.exit)
