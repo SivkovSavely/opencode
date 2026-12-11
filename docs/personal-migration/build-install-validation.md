@@ -42,6 +42,10 @@ toolchain is missing or `readelf` detects a higher glibc symbol requirement.
 Other targets continue to use their published daemon packages and report that
 choice. `--published-pty` is an explicit choice for a legacy build and is
 required to cross-build the Linux x64 glibc artifact from a non-Linux-x64 host.
+The Nix package build and Windows development Desktop's WSL sidecar cross-build
+explicitly select `--published-pty` because their builders do not build the
+checkout daemon. This changes the daemon bundled in the new artifact only; it
+does not replace or restart any already-running daemon.
 A published daemon without `pipe-drain` does not host new persistent shell
 commands; those use the local nonpersistent spawner instead.
 
