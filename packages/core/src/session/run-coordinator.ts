@@ -56,6 +56,7 @@ type Execution<E, Reason> = {
   readonly done: Deferred.Deferred<void, E>
   readonly ready: Deferred.Deferred<void>
   started: boolean
+  forceFirstDrain: boolean
   startUser?: boolean
   advisoryRefused?: true
   owner?: Fiber.Fiber<void>
@@ -115,6 +116,7 @@ export const make = <Key, E, Reason = never>(options: {
         done: Deferred.makeUnsafe<void, E>(),
         ready: Deferred.makeUnsafe<void>(),
         started: false,
+        forceFirstDrain: force,
         startUser: user,
         scope,
         stopping: false,
@@ -189,7 +191,6 @@ export const make = <Key, E, Reason = never>(options: {
                   // A successful claim can consume authorization before the start hook finishes.
                   if (execution.startUser !== undefined) execution.startUser = true
                   execution.forceFirstDrain = true
-                  execution.scope = "input"
                 }
                 return Deferred.await(execution.done)
               }
