@@ -22,7 +22,7 @@ export interface Coordinator<Key, E, Reason = never> {
     key: Key,
     admit: (active: boolean) => Effect.Effect<A, E2, R>,
   ) => Effect.Effect<A, E2, R>
-  /** Joins the current period, authorizing its unopened claim, or reserves the successor of a stopping one. */
+  /** Joins the current period, authorizing and forcing an unopened start, or reserves a successor after Stop or refusal. */
   readonly run: (key: Key, user?: boolean) => Effect.Effect<void, E>
   /** After local settlement, checks readiness and reserves an idle execution under admission. */
   readonly runWhenIdle: (key: Key, prepare: Effect.Effect<(() => void) | undefined, E>) => Effect.Effect<boolean, E>
@@ -55,6 +55,7 @@ type Execution<E, Reason> = {
   readonly done: Deferred.Deferred<void, E>
   readonly ready: Deferred.Deferred<void>
   started: boolean
+  forceFirstDrain: boolean
   startUser?: boolean
   advisoryRefused?: true
   owner?: Fiber.Fiber<void>
@@ -109,6 +110,7 @@ export const make = <Key, E, Reason = never>(options: {
         done: Deferred.makeUnsafe<void, E>(),
         ready: Deferred.makeUnsafe<void>(),
         started: false,
+        forceFirstDrain: force,
         startUser: user,
         scope,
         stopping: false,
@@ -140,7 +142,7 @@ export const make = <Key, E, Reason = never>(options: {
               ),
             ),
           ),
-          Effect.andThen(loop(key, execution, force)),
+          Effect.andThen(Effect.suspend(() => loop(key, execution, execution.forceFirstDrain))),
           Effect.onExit((exit) =>
             Effect.sync(() => {
               execution.owner = undefined
@@ -178,7 +180,11 @@ export const make = <Key, E, Reason = never>(options: {
             Effect.sync(() => {
               const execution = executions.get(key) ?? start(key, true, "input", user)
               if (!execution.stopping && !(user && execution.advisoryRefused)) {
-                if (user && execution.startUser !== undefined) execution.startUser = true
+                if (user && !execution.started) {
+                  // A successful claim can consume authorization before the start hook finishes.
+                  if (execution.startUser !== undefined) execution.startUser = true
+                  execution.forceFirstDrain = true
+                }
                 return Deferred.await(execution.done)
               }
               if (!user) return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key)))

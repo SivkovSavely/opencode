@@ -76,6 +76,7 @@ class QueueBusFixture extends Context.Service<
   {
     before: (type: string) => Effect.Effect<void>
     afterTransaction: Effect.Effect<void>
+    read: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>
     beforeContext: Effect.Effect<void>
     beforeSelect: Effect.Effect<void>
     beforeResolve: Effect.Effect<void>
@@ -85,6 +86,7 @@ class QueueBusFixture extends Context.Service<
 const queueBusLayer = Layer.sync(QueueBusFixture, () => ({
   before: (_type: string) => Effect.void,
   afterTransaction: Effect.void,
+  read: <A, E>(effect: Effect.Effect<A, E>) => effect,
   beforeContext: Effect.void,
   beforeSelect: Effect.void,
   beforeResolve: Effect.void,
@@ -256,6 +258,8 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
               return {
                 db: new Proxy(database.db, {
                   get(target, key, receiver) {
+                    if (key === "get")
+                      return <A>(query: Parameters<typeof target.get>[0]) => fixture.read(target.get<A>(query))
                     // eslint-disable-next-line no-restricted-globals -- Preserve the real Drizzle handle's accessors and symbol properties.
                     if (key !== "transaction") return Reflect.get(target, key, receiver)
                     return (...args: Parameters<typeof target.transaction>) =>
@@ -432,6 +436,111 @@ const setup = Effect.gen(function* () {
     scope: { sessionID: session.id, projectID: session.projectID, ...session.location },
   }
 })
+
+for (const timing of [
+  "during the ownership read after Stop",
+  "during the ownership read after Stop with a follow-up wake",
+  "after the ownership claim commits",
+] as const)
+  it.effect(`explicit Resume forces an advisory execution ${timing}`, () =>
+    Effect.gen(function* () {
+      const { sessions, session, queue, scope } = yield* setup
+      const { db } = yield* Database.Service
+      const execution = yield* SessionExecution.Service
+      const client = yield* TestLLM.Test
+      const probe = yield* QueueBusFixture
+      const id = session.id
+      const ownership = db.select().from(SessionExecutionTable).where(eq(SessionExecutionTable.session_id, id)).get()
+      const beforeClaim = timing !== "after the ownership claim commits"
+
+      yield* sessions.prompt({ sessionID: id, text: "Deliver this before the advisory wake", resume: false })
+      if (beforeClaim) {
+        const model = yield* client.gate()
+        const initial = yield* execution.resume(id).pipe(Effect.forkChild)
+        yield* model.started
+        expect(yield* execution.interrupt(id)).toBe(true)
+        expect(Exit.isFailure(yield* Fiber.await(initial))).toBe(true)
+        yield* model.release
+      } else {
+        yield* execution.resume(id)
+      }
+      yield* execution.awaitIdle(id)
+      const previous = yield* ownership
+      expect(previous).toMatchObject({ state: beforeClaim ? "cancelled" : "completed", desired_active: false })
+      expect(yield* sessions.inbox(id)).toEqual([])
+      expect((yield* queue.snapshot(scope)).items).toEqual([])
+      expect(yield* client.requests()).toHaveLength(1)
+
+      const paused = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const pause = Deferred.succeed(paused, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      const followUp =
+        timing === "during the ownership read after Stop with a follow-up wake" ? yield* client.gate() : undefined
+      const resuming = yield* Effect.gen(function* () {
+        if (beforeClaim) {
+          const preflight = yield* Deferred.make<void>()
+          const join = yield* Deferred.make<void>()
+          // Finish Resume's SQL reads before the advisory transaction takes the only SQLite connection.
+          let reads = 0
+          probe.read = (effect) =>
+            ++reads === 2
+              ? effect.pipe(
+                  Effect.tap(() => Deferred.succeed(preflight, undefined).pipe(Effect.andThen(Deferred.await(join)))),
+                )
+              : effect
+          const resume = yield* execution.resume(id).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Effect.raceFirst(
+            Deferred.await(preflight),
+            Fiber.join(resume).pipe(Effect.andThen(Effect.die("Resume did not reach admission"))),
+          )
+          reads = 0
+          // The wake checks retirement twice, then ownership.begin checks it inside its transaction.
+          probe.read = (effect) => (++reads === 3 ? pause.pipe(Effect.andThen(effect)) : effect)
+          yield* execution.wake(id)
+          yield* Effect.raceFirst(
+            Deferred.await(paused),
+            execution.awaitIdle(id).pipe(Effect.andThen(Effect.die("Advisory claim did not reach the read"))),
+          )
+          yield* Deferred.succeed(join, undefined)
+          resume.currentDispatcher.flush()
+          expect(resume.pollUnsafe()).toBeUndefined()
+          return resume
+        }
+
+        probe.before = (type) => (type === SessionEvent.Execution.Started.type ? pause : Effect.void)
+        yield* execution.wake(id)
+        yield* Effect.raceFirst(
+          Deferred.await(paused),
+          execution.awaitIdle(id).pipe(Effect.andThen(Effect.die("Advisory claim did not reach publication"))),
+        )
+        expect(yield* ownership).toMatchObject({ state: "active", desired_active: true })
+        const resume = yield* execution.resume(id).pipe(Effect.forkChild({ startImmediately: true }))
+        resume.currentDispatcher.flush()
+        expect(resume.pollUnsafe()).toBeUndefined()
+        return resume
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+
+      if (followUp) {
+        yield* Effect.raceFirst(Fiber.join(resuming), followUp.started)
+        // Ring the doorbell while the forced first drain is at the model. The next drain must stay unforced.
+        expect(resuming.pollUnsafe()).toBeUndefined()
+        yield* execution.wake(id).pipe(Effect.ensuring(followUp.release))
+      }
+      yield* Fiber.join(resuming)
+      yield* execution.awaitIdle(id)
+      expect(yield* ownership).toMatchObject({
+        state: "completed",
+        desired_active: false,
+        fence: (previous?.fence ?? 0) + 1,
+      })
+      expect(yield* client.requests()).toHaveLength(2)
+
+      probe.before = () => Effect.void
+      yield* execution.wake(id)
+      yield* execution.awaitIdle(id)
+      expect(yield* client.requests()).toHaveLength(2)
+    }),
+  )
 
 it.effect("a captured queue-to-steer prompt keeps its native admission creation clock after delivery", () =>
   Effect.gen(function* () {
