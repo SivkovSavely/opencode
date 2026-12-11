@@ -175,6 +175,7 @@ describe("MCP pool", () => {
             access,
             refresh: "",
             expires: Date.now() + 3_600_000,
+            metadata: { serverUrl: server.url },
           },
         })
       yield* signIn("good")
