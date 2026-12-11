@@ -1,5 +1,6 @@
 import { onMount } from "solid-js"
 import { makeEventListener } from "@solid-primitives/event-listener"
+import { attachmentID } from "../../../attachment-id"
 import { editorCursor } from "./editor-dom"
 import type { PromptInputV2Attachment, PromptInputV2Prompt } from "./types"
 
@@ -223,10 +224,7 @@ export function createPromptInputV2Attachments(
 const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
 
 async function blobReference(file: File) {
-  const id = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer())))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("")
-  return { id, url: URL.createObjectURL(file) }
+  return { id: await attachmentID(file), url: URL.createObjectURL(file) }
 }
 const imageExtensions = new Map([
   ["gif", "image/gif"],

@@ -1,3 +1,4 @@
+import { attachmentID } from "@opencode-ai/session-ui/attachment-id"
 import type { AsyncStorage } from "@solid-primitives/storage"
 
 export type BlobReference = { id: string; url: string }
@@ -21,15 +22,8 @@ function blobUrl(id: string, blob: Blob) {
   return url
 }
 
-async function blobID(blob: Blob) {
-  const id = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("")
-  return id
-}
-
 export async function createBlobReference(blob: Blob): Promise<BlobReference> {
-  const id = await blobID(blob)
+  const id = await attachmentID(blob)
   return { id, url: blobUrl(id, blob) }
 }
 
@@ -145,7 +139,7 @@ export function createBrowserDraftStore(): DraftStore {
     set: (key, value) => write("documents", key, value),
     remove: (key) => write("documents", key),
     putBlob: async (blob) => {
-      const id = await blobID(blob)
+      const id = await attachmentID(blob)
       await write("blobs", id, blob)
       return id
     },
