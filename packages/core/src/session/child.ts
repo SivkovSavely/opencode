@@ -269,6 +269,13 @@ export const make = Effect.fn("SessionChild.make")(function* (
       .pipe(Effect.orDie)
     return !blocked
   })
+  const deletedReport = (parentID: SessionSchema.ID, id: SessionMessage.ID) =>
+    db
+      .select()
+      .from(SessionDeletedChildReportTable)
+      .where(and(eq(SessionDeletedChildReportTable.id, id), eq(SessionDeletedChildReportTable.parent_id, parentID)))
+      .get()
+      .pipe(Effect.orDie)
   const deletedReportParent = Effect.fnUntraced(function* (report: DeletedReport, idle: boolean) {
     const parent = yield* store.get(report.parent_id)
     if (
@@ -525,14 +532,13 @@ export const make = Effect.fn("SessionChild.make")(function* (
         .pipe(Effect.orDie)
     }),
     deletedReports: () => db.select().from(SessionDeletedChildReportTable).all().pipe(Effect.orDie),
+    retainedNotificationAllowed: Effect.fnUntraced(function* (parentID: SessionSchema.ID, id: SessionMessage.ID) {
+      const report = yield* deletedReport(parentID, id)
+      return !report || (yield* deletedReportParent(report, true))
+    }),
     deletedReportEligible: Effect.fnUntraced(function* (report: DeletedReport, idle = true) {
-      const current = yield* db
-        .select({ id: SessionDeletedChildReportTable.id })
-        .from(SessionDeletedChildReportTable)
-        .where(eq(SessionDeletedChildReportTable.id, report.id))
-        .get()
-        .pipe(Effect.orDie)
-      return !!current && (yield* deletedReportParent(report, idle))
+      const current = yield* deletedReport(report.parent_id, report.id)
+      return !!current && (yield* deletedReportParent(current, idle))
     }),
     deletedReportDelivered: Effect.fnUntraced(function* (report: DeletedReport) {
       const message = yield* store.message(report.id)

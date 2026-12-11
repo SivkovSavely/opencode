@@ -188,6 +188,7 @@ export const layer = Layer.effect(
     const childPrompts = new Map<SessionSchema.ID, SessionMessage.ID>()
     const notices = new Map<SessionSchema.ID, { id: SessionMessage.ID; guard?: Effect.Effect<boolean> }>()
     const noticeLocks = new Map<SessionSchema.ID, ReturnType<typeof Semaphore.makeUnsafe>>()
+    const noticeUnavailable = Symbol("Exact notification cannot start")
     const dependencyError = (message: string, deferred = false) =>
       new StepFailedError({
         error: {
@@ -394,8 +395,7 @@ export const layer = Layer.effect(
         yield* repair(sessionID, checkpoint.pipe(Effect.andThen(requireOwned(permit)), Effect.orDie))
         repairs.delete(sessionID)
       }
-      const notice = notices.get(sessionID)
-      const promptID = childPrompts.get(sessionID) ?? notice?.id
+      const promptID = childPrompts.get(sessionID)
       if (promptID)
         yield* ManagedTask.running(
           managedRuns.get(sessionID),
@@ -404,13 +404,7 @@ export const layer = Layer.effect(
             bus,
             sessionID,
             promptID,
-            requireOwned(permit).pipe(
-              Effect.orDie,
-              Effect.andThen(checkpoint),
-              Effect.andThen(
-                notice?.guard?.pipe(Effect.flatMap((ok) => (ok ? Effect.void : Effect.orDie(lost())))) ?? Effect.void,
-              ),
-            ),
+            requireOwned(permit).pipe(Effect.orDie, Effect.andThen(checkpoint)),
           ).pipe(Effect.provideService(SessionInbox.Service, inbox)),
         )
       const waiting = yield* children.waiting(sessionID)
@@ -614,7 +608,7 @@ export const layer = Layer.effect(
       })
     })
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
-      started: (sessionID) =>
+      started: (sessionID): Effect.Effect<void> =>
         Effect.gen(function* () {
           // Authorized recovery can be admitted before its coordinator fiber starts.
           yield* checkpoint
@@ -622,26 +616,78 @@ export const layer = Layer.effect(
           // that window still matches this generation.
           const before = yield* jobs.currentGeneration(sessionID)
           yield* trackLinkedPeriod(sessionID, true)
-          const user = userIntents.delete(sessionID)
-          const permit = yield* db
-            .transaction(() =>
-              Effect.gen(function* () {
-                const guard = notices.get(sessionID)?.guard
-                if (guard && !(yield* guard)) return undefined
-                yield* ManagedTask.running(managedRuns.get(sessionID), ManagedTask.assertRun(db, sessionID))
-                return permits.get(sessionID) ?? (yield* ownership.begin(sessionID, recovering.has(sessionID), user))
-              }),
-            )
-            .pipe(Effect.orDie)
+          const notice = notices.get(sessionID)
+          const event = yield* notice
+            ? Effect.gen(function* () {
+                // A recoverable claim must never exist without the exact notification in history.
+                const start: { permit?: SessionExecutionStore.Permit } = {}
+                const [event] = yield* bus.publishAll([
+                  [
+                    SessionEvent.Execution.Started,
+                    { sessionID },
+                    {
+                      commit: (): Effect.Effect<void> =>
+                        Effect.gen(function* () {
+                          yield* checkpoint
+                          const pending = yield* SessionInbox.find(db, notice.id)
+                          if (pending?.sessionID !== sessionID || pending.type !== "synthetic")
+                            return yield* Effect.die(noticeUnavailable)
+                          if (
+                            !(yield* children.retainedNotificationAllowed(sessionID, notice.id)) ||
+                            (notice.guard && !(yield* notice.guard))
+                          )
+                            return yield* Effect.die(noticeUnavailable)
+                          const row = yield* ownership.read(sessionID)
+                          if (row && row.state !== "completed") return yield* Effect.die(noticeUnavailable)
+                          const permit = yield* ownership.begin(sessionID)
+                          if (!permit) return yield* Effect.die(noticeUnavailable)
+                          yield* requireOwned(permit).pipe(Effect.orDie)
+                          yield* store.claim(sessionID)
+                          start.permit = permit
+                        }),
+                    },
+                  ],
+                  [
+                    SessionEvent.InboxDelivered,
+                    { sessionID, inboxID: notice.id },
+                    {
+                      // The coordinator start hook is uninterruptible. Honor a Stop accepted before commit.
+                      commit: () =>
+                        Effect.suspend(() =>
+                          coordinator.interruption(sessionID) === "user" ? Effect.die(noticeUnavailable) : Effect.void,
+                        ),
+                    },
+                  ],
+                ])
+                if (!start.permit) return yield* lost().pipe(Effect.orDie)
+                permits.set(sessionID, start.permit)
+                yield* queue.begin(sessionID, true)
+                return event
+              })
+            : Effect.gen(function* () {
+                const user = userIntents.delete(sessionID)
+                const permit = yield* db
+                  .transaction(() =>
+                    Effect.gen(function* () {
+                      yield* ManagedTask.running(managedRuns.get(sessionID), ManagedTask.assertRun(db, sessionID))
+                      return (
+                        permits.get(sessionID) ?? (yield* ownership.begin(sessionID, recovering.has(sessionID), user))
+                      )
+                    }),
+                  )
+                  .pipe(Effect.orDie)
+                if (!permit) return yield* lost().pipe(Effect.orDie)
+                yield* requireOwned(permit).pipe(Effect.orDie)
+                permits.set(sessionID, permit)
+                yield* queue.begin(sessionID, recovering.has(sessionID))
+                return yield* bus.publish(
+                  SessionEvent.Execution.Started,
+                  { sessionID },
+                  { commit: () => requireOwned(permit).pipe(Effect.andThen(store.claim(sessionID)), Effect.orDie) },
+                )
+              })
+          const permit = permits.get(sessionID)
           if (!permit) return yield* lost().pipe(Effect.orDie)
-          yield* requireOwned(permit).pipe(Effect.orDie)
-          permits.set(sessionID, permit)
-          yield* queue.begin(sessionID, recovering.has(sessionID) || notices.has(sessionID))
-          const event = yield* bus.publish(
-            SessionEvent.Execution.Started,
-            { sessionID },
-            { commit: () => requireOwned(permit).pipe(Effect.andThen(store.claim(sessionID)), Effect.orDie) },
-          )
           const bound = before?.running ? before : yield* jobs.currentGeneration(sessionID)
           if (!notice && !recovering.has(sessionID)) wakeThrough.set(sessionID, event.durable.seq)
           subagentReport.started(sessionID, {
@@ -1160,22 +1206,28 @@ export const layer = Layer.effect(
             Effect.gen(function* () {
               yield* ManagedTask.reject(db, sessionID)
               yield* admitRuntime(sessionID)
-              const ran = yield* coordinator.runWhenIdle(
-                sessionID,
-                Effect.gen(function* () {
-                  yield* SessionRetirement.assertOpen(db, sessionID)
-                  yield* requireRunning
-                  const row = yield* ownership.read(sessionID)
-                  if (row && row.state !== "completed") return
-                  const pending = yield* SessionInbox.find(db, messageID)
-                  if (!pending || pending.sessionID !== sessionID || pending.type !== "synthetic") return
-                  if (guard && !(yield* guard)) return
-                  yield* requireRunning
-                  return () => {
-                    notices.set(sessionID, { id: messageID, guard })
-                  }
-                }),
-              )
+              const ran = yield* coordinator
+                .runWhenIdle(
+                  sessionID,
+                  Effect.gen(function* () {
+                    yield* SessionRetirement.assertOpen(db, sessionID)
+                    yield* requireRunning
+                    const row = yield* ownership.read(sessionID)
+                    if (row && row.state !== "completed") return
+                    const pending = yield* SessionInbox.find(db, messageID)
+                    if (!pending || pending.sessionID !== sessionID || pending.type !== "synthetic") return
+                    if (guard && !(yield* guard)) return
+                    yield* requireRunning
+                    return () => {
+                      notices.set(sessionID, { id: messageID, guard })
+                    }
+                  }),
+                )
+                .pipe(
+                  Effect.catchDefect((error) =>
+                    error === noticeUnavailable ? Effect.succeed(false) : Effect.die(error),
+                  ),
+                )
               if (!ran) return false
               HangDiagnostics.diagnostics.mark("notification.parent.settled", {
                 sessionID,

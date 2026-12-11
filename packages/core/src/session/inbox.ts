@@ -4,7 +4,7 @@ import { ManagedTask } from "./managed-task.js"
 import { ManagedCommand } from "../managed-command.js"
 import { ManagedProfile } from "../managed-profile.js"
 import { SessionExecutionStore } from "./execution/store.js"
-import { SessionExecutionToolTable } from "./execution/sql.js"
+import { SessionDeletedChildReportTable, SessionExecutionToolTable } from "./execution/sql.js"
 import type { SessionStore } from "./store.js"
 import type { Permission } from "../permission.js"
 import type { Agent } from "@opencode/schema/agent"
@@ -44,6 +44,14 @@ import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
 // Compatibility steers remain visible through the native inbox, but only the
 // owning queue adapter may consume them together with their receipt/fence.
 const nativePending = sql`not exists (select 1 from ${SessionQueueEntryTable} where ${SessionQueueEntryTable.message_id} = ${SessionInboxTable.id})`
+
+// Receipt-owned reports are visible and cancellable, but only exact notification starts may deliver them.
+const runnerPending = and(
+  nativePending,
+  sql`not exists (select 1 from ${SessionDeletedChildReportTable}
+    where ${SessionDeletedChildReportTable.id} = ${SessionInboxTable.id}
+    and ${SessionDeletedChildReportTable.parent_id} = ${SessionInboxTable.session_id})`,
+)
 
 type DatabaseService = Database.Interface["db"]
 
@@ -592,10 +600,20 @@ export const projectCancelled = Effect.fn("SessionInbox.projectCancelled")(funct
         or(eq(SessionInboxTable.delivery, "queue"), eq(SessionInboxTable.delivery, "steer")),
       ),
     )
-    .returning({ id: SessionInboxTable.id })
+    .returning({ type: SessionInboxTable.type })
     .get()
     .pipe(Effect.orDie)
   if (!deleted) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
+  if (deleted.type === "synthetic")
+    yield* db
+      .delete(SessionDeletedChildReportTable)
+      .where(
+        and(
+          eq(SessionDeletedChildReportTable.id, input.id),
+          eq(SessionDeletedChildReportTable.parent_id, input.sessionID),
+        ),
+      )
+      .pipe(Effect.orDie)
   yield* SessionBlob.releaseMessage(db, input.sessionID, input.id)
 })
 
@@ -753,7 +771,7 @@ export const has = Effect.fn("SessionInbox.has")(function* (
     .where(
       and(
         eq(SessionInboxTable.session_id, sessionID),
-        nativePending,
+        runnerPending,
         scope === "input"
           ? or(eq(SessionInboxTable.delivery, "steer"), eq(SessionInboxTable.delivery, "queue"))
           : eq(SessionInboxTable.delivery, scope),
@@ -772,22 +790,48 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
   items: ReadonlyArray<Prompt>,
   guard: Effect.Effect<void>,
 ) {
-  yield* Effect.forEach(
-    items,
-    (item) =>
-      bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }, { commit: () => guard }).pipe(
+  const receiptOwned = Symbol("Only an exact notification start may deliver this report")
+  const promoted = yield* Effect.forEach(items, (item) =>
+    bus
+      .publish(
+        SessionEvent.InboxDelivered,
+        { sessionID, inboxID: item.id },
+        {
+          commit: () =>
+            Effect.gen(function* () {
+              yield* guard
+              if (item.type !== "synthetic") return
+              // A concurrent child deletion may transfer ownership after the inbox was read.
+              const receipt = yield* db
+                .select({ id: SessionDeletedChildReportTable.id })
+                .from(SessionDeletedChildReportTable)
+                .where(
+                  and(
+                    eq(SessionDeletedChildReportTable.id, item.id),
+                    eq(SessionDeletedChildReportTable.parent_id, sessionID),
+                  ),
+                )
+                .get()
+                .pipe(Effect.orDie)
+              if (receipt) return yield* Effect.die(receiptOwned)
+            }),
+        },
+      )
+      .pipe(
+        Effect.as(true),
         Effect.catchDefect((defect) =>
-          defect instanceof LifecycleConflict
-            ? promotedFromMessage(db, sessionID, item.id, item.delivery).pipe(
-                Effect.flatMap((stored) => (stored !== undefined ? Effect.void : Effect.die(defect))),
-                Effect.orDie,
-              )
-            : Effect.die(defect),
+          defect === receiptOwned
+            ? Effect.succeed(false)
+            : defect instanceof LifecycleConflict
+              ? promotedFromMessage(db, sessionID, item.id, item.delivery).pipe(
+                  Effect.flatMap((stored) => (stored !== undefined ? Effect.succeed(true) : Effect.die(defect))),
+                  Effect.orDie,
+                )
+              : Effect.die(defect),
         ),
       ),
-    { discard: true },
   )
-  return items.length
+  return promoted.filter(Boolean).length
 })
 
 const promoteUnlocked = (
@@ -824,7 +868,7 @@ export const promoteExact = Effect.fn("SessionInbox.promoteExact")(function* (
       const row = yield* db
         .select()
         .from(SessionInboxTable)
-        .where(and(eq(SessionInboxTable.id, id), eq(SessionInboxTable.session_id, sessionID), nativePending))
+        .where(and(eq(SessionInboxTable.id, id), eq(SessionInboxTable.session_id, sessionID), runnerPending))
         .get()
         .pipe(Effect.orDie)
       if (!row) return 0
@@ -856,7 +900,7 @@ const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>
       payload: SessionInboxTable.payload,
     })
     .from(SessionInboxTable)
-    .where(and(eq(SessionInboxTable.session_id, sessionID), nativePending))
+    .where(and(eq(SessionInboxTable.session_id, sessionID), runnerPending))
     .orderBy(asc(SessionInboxTable.enqueued_seq))
     .all()
     .pipe(Effect.orDie, Effect.map(Array.map(promotion)))

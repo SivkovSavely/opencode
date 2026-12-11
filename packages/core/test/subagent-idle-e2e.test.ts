@@ -3,6 +3,7 @@ import path from "path"
 import { AI, LanguageModel, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
+import { Event } from "@opencode/schema/event"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -104,6 +105,7 @@ const nodes = LayerNode.group([
   Session.node,
   SessionExecution.node,
   SessionRestart.node,
+  SessionInbox.node,
   LocationServiceMap.node,
   SessionStore.node,
   KV.node,
@@ -384,6 +386,54 @@ const deliveredReports = (app: { readonly sessions: Session.Interface }, session
 
 const retainedReports = (app: { readonly database: Database.Interface }) =>
   app.database.db.select().from(SessionDeletedChildReportTable).all().pipe(Effect.orDie)
+
+const noticeStart = Effect.fnUntraced(function* (when: "before" | "after") {
+  const reached = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  let armed = false
+  const node = Bus.node.mapLayer((layer) =>
+    Layer.effect(
+      Bus.Service,
+      Effect.gen(function* () {
+        const bus = yield* Bus.Service
+        const gate = Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(release)))
+        const around = <A, E>(effect: Effect.Effect<A, E>) =>
+          when === "before" ? gate.pipe(Effect.andThen(effect)) : effect.pipe(Effect.tap(() => gate))
+        const publish: typeof bus.publish = (event, data, options) => {
+          const effect = bus.publish(event, data, options)
+          return armed && event.type === SessionEvent.Execution.Started.type ? around(effect) : effect
+        }
+        type Item = Bus.PublishInput<Event.DurableDefinition, unknown>
+        const publishAll = <const I extends readonly [Item, ...Item[]]>(
+          events: I,
+        ): Effect.Effect<Bus.PublishResult<I>, Bus.PublishError<I>> => {
+          const effect = bus.publishAll(events)
+          return armed && events[0][0].type === SessionEvent.Execution.Started.type ? around(effect) : effect
+        }
+        return { ...bus, publish, publishAll }
+      }),
+    ).pipe(Layer.provide(layer)),
+  )
+  return {
+    replacement: Bus.node.replace(node),
+    arm: () => {
+      armed = true
+    },
+    reached: Deferred.await(reached),
+    release: Deferred.succeed(release, undefined),
+  }
+})
+
+const launchBlockedChild = Effect.fnUntraced(function* (
+  h: Effect.Success<ReturnType<typeof harness>>,
+  callID = "call-launch",
+) {
+  const child = yield* blocked()
+  yield* h.llm.serve(script({ reviewer: [child.response], build: [TestLLM.text("launched", "launch")] }))
+  const launched = yield* h.call(callID)
+  yield* child.started
+  return launched.link
+})
 
 const claims = (app: { readonly database: Database.Interface }) =>
   app.database.db
@@ -1225,6 +1275,156 @@ describe("subagent idle reports end to end", () => {
       expect(yield* h.llm.requests()).toHaveLength(2)
     }),
   )
+
+  e2e.live("an ordinary parent execution cannot promote a retained report after archive", () =>
+    Effect.gen(function* () {
+      const admitted = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const h = yield* harness({
+        inbox: beforeLinkedAdmission(
+          Effect.void,
+          Deferred.succeed(admitted, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        ),
+      })
+      const link = yield* launchBlockedChild(h)
+      yield* h.sessions.remove(link.child_id)
+      yield* Deferred.await(admitted)
+      yield* Effect.gen(function* () {
+        expect(yield* h.sessions.inbox(h.parent.id)).toMatchObject([{ id: link.notification_id, type: "synthetic" }])
+        yield* h.sessions.archive(h.parent.id)
+        const user = yield* h.sessions.prompt({ sessionID: h.parent.id, text: "Run other input", resume: false })
+        const inbox = Context.get(h.context, SessionInbox.Service)
+        yield* inbox.promote(h.parent.id, "input")
+        expect(yield* h.store.message(link.notification_id)).toBeUndefined()
+        expect(yield* h.store.message(user.id)).toBeDefined()
+        expect(yield* h.sessions.inbox(h.parent.id)).toMatchObject([{ id: link.notification_id }])
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+    }),
+  )
+
+  e2e.live("a retained report is durable input when its execution start is published", () =>
+    Effect.gen(function* () {
+      const start = yield* noticeStart("after")
+      const h = yield* harness({ replacements: [start.replacement] })
+      const link = yield* launchBlockedChild(h)
+      const neighbor = yield* h.sessions.prompt({
+        sessionID: h.parent.id,
+        text: "Keep queued",
+        delivery: "queue",
+        resume: false,
+      })
+      const count = (yield* h.llm.requests()).length
+      start.arm()
+      yield* h.sessions.remove(link.child_id)
+      yield* start.reached
+      yield* Effect.gen(function* () {
+        expect((yield* claims(h))[h.parent.id]).toBe(true)
+        expect(yield* h.llm.requests()).toHaveLength(count)
+        expect(yield* h.store.message(link.notification_id)).toMatchObject({
+          sessionID: h.parent.id,
+          message: { type: "synthetic", metadata: { childID: link.child_id, state: "cancelled" } },
+        })
+        expect((yield* h.sessions.inbox(h.parent.id)).map((item) => item.id)).toEqual([neighbor.id])
+      }).pipe(Effect.ensuring(start.release))
+      yield* h.sessions.wait(h.parent.id)
+      expect(yield* h.llm.requests()).toHaveLength(count + 1)
+      expect((yield* h.sessions.inbox(h.parent.id)).map((item) => item.id)).toEqual([neighbor.id])
+    }),
+  )
+
+  e2e.live("a failed exact report promotion rolls back its execution claim", () =>
+    Effect.gen(function* () {
+      const admitted = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const h = yield* harness({
+        inbox: beforeLinkedAdmission(
+          Effect.void,
+          Deferred.succeed(admitted, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        ),
+      })
+      const link = yield* launchBlockedChild(h)
+      yield* h.sessions.remove(link.child_id)
+      yield* Deferred.await(admitted)
+      yield* Effect.gen(function* () {
+        const db = h.database.db
+        const owner = db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, h.parent.id))
+          .get()
+        const before = yield* owner
+        const count = (yield* h.llm.requests()).length
+        yield* db.run(sql`CREATE TRIGGER reject_notice_delivery BEFORE DELETE ON session_inbox
+          BEGIN SELECT RAISE(ABORT, 'fixture rejects notice delivery'); END`)
+        const failed = yield* h.execution.notify(h.parent.id, link.notification_id).pipe(Effect.exit)
+        if (Exit.isSuccess(failed)) return yield* Effect.die("Expected notice delivery to roll back")
+        expect(Cause.pretty(failed.cause)).toContain("fixture rejects notice delivery")
+        expect(yield* owner).toEqual(before)
+        expect((yield* claims(h))[h.parent.id]).toBe(false)
+        expect(yield* h.store.message(link.notification_id)).toBeUndefined()
+        expect(yield* h.sessions.inbox(h.parent.id)).toMatchObject([{ id: link.notification_id }])
+        expect(yield* retainedReports(h)).toMatchObject([{ id: link.notification_id }])
+        expect(yield* h.llm.requests()).toHaveLength(count)
+        yield* db.run(sql`DROP TRIGGER reject_notice_delivery`)
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      yield* waitForReports(h, h.parent.id, 1)
+      expect((yield* deliveredReports(h, h.parent.id)).map((report) => report.id)).toEqual([link.notification_id])
+    }),
+  )
+
+  for (const change of ["archive", "placement change", "cancel", "stop"] as const)
+    e2e.live(`a retained report reserved before ${change} cannot start without its input`, () =>
+      Effect.gen(function* () {
+        const start = yield* noticeStart("before")
+        const h = yield* harness({ replacements: [start.replacement] })
+        const link = yield* launchBlockedChild(h)
+        const sibling = change === "cancel" ? yield* launchBlockedChild(h, "call-sibling") : undefined
+        const count = (yield* h.llm.requests()).length
+        const ref = { sessionID: h.parent.id, inboxID: link.notification_id }
+        start.arm()
+        yield* h.sessions.remove(link.child_id)
+        yield* start.reached
+        const receipts = yield* Effect.gen(function* () {
+          expect(yield* h.execution.isActive(h.parent.id)).toBe(true)
+          expect(yield* h.sessions.inbox(h.parent.id)).toMatchObject([{ id: ref.inboxID }])
+          if (change === "archive") yield* h.sessions.archive(h.parent.id)
+          if (change === "placement change")
+            yield* h.database.db
+              .update(SessionDeletedChildReportTable)
+              .set({ directory: path.join(h.dir.path, "different-placement") })
+              .where(eq(SessionDeletedChildReportTable.id, ref.inboxID))
+          if (change === "stop") expect(yield* h.execution.interrupt(h.parent.id)).toBe(true)
+          if (change === "cancel") {
+            const db = h.database.db
+            yield* db.run(sql`CREATE TRIGGER reject_notice_cancellation BEFORE DELETE ON session_deleted_child_report
+              BEGIN SELECT RAISE(ABORT, 'fixture rejects receipt cancellation'); END`)
+            const failed = yield* h.sessions.cancelInbox(ref).pipe(Effect.exit)
+            if (Exit.isSuccess(failed)) return yield* Effect.die("Expected inbox cancellation to roll back")
+            expect(Cause.pretty(failed.cause)).toContain("fixture rejects receipt cancellation")
+            expect(yield* h.sessions.inbox(h.parent.id)).toMatchObject([{ id: ref.inboxID }])
+            expect(yield* retainedReports(h)).toMatchObject([{ id: ref.inboxID }])
+            yield* db.run(sql`DROP TRIGGER reject_notice_cancellation`)
+            yield* h.sessions.cancelInbox(ref)
+          }
+          return yield* retainedReports(h)
+        }).pipe(Effect.ensuring(start.release))
+        yield* h.execution.awaitIdle(h.parent.id)
+        expect(yield* h.llm.requests()).toHaveLength(count)
+        expect((yield* claims(h))[h.parent.id]).toBe(false)
+        expect(yield* h.store.message(ref.inboxID)).toBeUndefined()
+        expect(receipts.map((report) => report.id)).toEqual(change === "cancel" ? [] : [ref.inboxID])
+        expect((yield* h.sessions.inbox(h.parent.id)).map((item) => item.id)).toEqual(
+          change === "cancel" ? [] : [ref.inboxID],
+        )
+        if (sibling) {
+          expect(yield* h.execution.isActive(sibling.child_id)).toBe(true)
+          expect(yield* h.jobs.get(`child:${sibling.child_id}:${sibling.prompt_id}`)).toMatchObject({
+            notificationID: sibling.notification_id,
+          })
+          expect(yield* h.store.message(sibling.notification_id)).toBeUndefined()
+        }
+      }),
+    )
 
   e2e.live("a deleted child notice retries if the parent settles after rejecting admission", () =>
     Effect.gen(function* () {
