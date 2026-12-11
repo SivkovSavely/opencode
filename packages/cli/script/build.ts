@@ -12,7 +12,7 @@ import pkg from "../package.json"
 import { discoverPluginRuntimeSpecifiers, pluginRuntimeLoaderCode } from "@opencode/plugin/runtime-modules"
 import { buildAppArchive } from "./app-assets"
 import { verifyArtifact, verifySimulationGraph } from "./verify-artifact"
-import { resolveOpencodePty } from "./opencode-pty"
+import { opencodePtyMode, resolveOpencodePty } from "./opencode-pty"
 import { resolveRipgrep } from "./ripgrep"
 import { NativeArch } from "../../../script/native-arch"
 import { bundledModelsSnapshot, modelsSnapshotPlugin } from "../../core/script/models-snapshot"
@@ -75,6 +75,20 @@ if (!targets.length) throw new Error(`Unknown build target: ${requestedTarget}`)
 // Bun 1.4.4 skips native packages for the other libc by default, but the musl targets need them.
 if (!skipInstall)
   await $`bun install --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]} @opencode/pty@${pkg.dependencies["@opencode/pty"]}`
+const ptyMode = opencodePtyMode(process.argv)
+const inputs = await Promise.all(
+  targets.map(async (item) => ({
+    item,
+    opencodePty: await resolveOpencodePty(
+      {
+        platform: item.os,
+        arch: item.arch,
+        ...(item.os === "linux" ? { libc: item.abi ?? "glibc" } : {}),
+      },
+      ptyMode,
+    ),
+  })),
+)
 const appArchive = path.join(dir, ".cache", "bun-app-archive.bin")
 await Bun.write(appArchive, await buildAppArchive(Script.channel, Script.version, { skipBuild: skipWebUi }))
 const appAssetsPlugin: BunPlugin = {
@@ -130,12 +144,7 @@ const wsReexportPlugin: BunPlugin = {
   },
 }
 
-for (const item of targets) {
-  const opencodePty = await resolveOpencodePty({
-    platform: item.os,
-    arch: item.arch,
-    ...(item.os === "linux" ? { libc: item.abi ?? "glibc" } : {}),
-  })
+for (const { item, opencodePty } of inputs) {
   const opencodePtyPlugin: BunPlugin = {
     name: "opencode-pty-binary",
     setup(build) {

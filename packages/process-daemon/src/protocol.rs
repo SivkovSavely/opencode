@@ -11,8 +11,8 @@ use crate::service::{
 
 pub const PROTOCOL_VERSION: u32 = 9;
 /// Additive capabilities of this daemon. Breaking changes bump
-/// `PROTOCOL_VERSION`; everything in protocol 9 needs no feature.
-pub const FEATURES: &[&str] = &[];
+/// `PROTOCOL_VERSION`; protocol 9's original operations need no feature.
+pub const FEATURES: &[&str] = &["pipe-drain"];
 
 pub fn features() -> Vec<String> {
     FEATURES.iter().map(|feature| feature.to_string()).collect()
@@ -369,9 +369,9 @@ mod tests {
     }
 
     #[test]
-    fn version_9_has_no_features() {
+    fn version_9_advertises_pipe_drain_without_changing_protocol() {
         assert_eq!(PROTOCOL_VERSION, 9);
-        assert!(features().is_empty());
+        assert!(features().iter().any(|feature| feature == "pipe-drain"));
         // `features` is required.
         assert!(
             serde_json::from_value::<Response>(

@@ -184,13 +184,17 @@ jobs:
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
 
+      - name: Set up the Linux x64 daemon build
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-portable-pty
+
       - name: Verify compiled service lifecycle
         timeout-minutes: 10
         working-directory: packages/cli
         env:
           NODE_OPTIONS: ${{ runner.os == 'Windows' && '--max-old-space-size=4096' || '' }}
         run: |
-          bun run script/build.ts --single --skip-install
+          bun run script/build.ts --single --skip-install ${{ runner.os == 'Linux' && '--portable-pty' || '' }}
           bun run script/service-smoke.ts
 
       # Unit tests import workspace sources and never build the libraries they use, so this checks those builds. The
@@ -219,7 +223,7 @@ jobs:
         env:
           NODE_OPTIONS: ${{ runner.os == 'Windows' && '--max-old-space-size=4096' || '' }}
         run: |
-          bun run script/build-node.ts --single --skip-install --outdir=dist/node
+          bun run script/build-node.ts --single --skip-install --outdir=dist/node ${{ runner.os == 'Linux' && '--portable-pty' || '' }}
           bun run script/service-smoke.ts --node
 
   e2e-suite:

@@ -711,7 +711,7 @@ describe("Shell on a real process daemon", () => {
   }
 
   real(
-    "starts the daemon only on first command, captures its environment and allows independent progressive reads",
+    "starts the daemon only on first command and preserves progressive capture with either daemon version",
     () =>
       Effect.gen(function* () {
         const data = (yield* tmpdirScoped()).path
@@ -724,6 +724,7 @@ describe("Shell on a real process daemon", () => {
         yield* Effect.gen(function* () {
           const shell = yield* Shell.Service
           const pty = yield* PersistentPty.Service
+          yield* Effect.addFinalizer(() => pty.shutdown().pipe(Effect.ignore))
           yield* Shell.cleanup()
           expect(started()).toBe(false)
           const info = yield* shell.create(
@@ -739,7 +740,14 @@ describe("Shell on a real process daemon", () => {
               }),
           )
           expect(started()).toBe(true)
-          expect(yield* pty.listPipes()).toMatchObject([{ pid: info.pid, metadata: { id: info.id } }])
+          const runtimes = readdirSync(path.join(state, "pty"))
+          expect(runtimes).toHaveLength(1)
+          const registration: { features: string[] } = yield* Effect.promise(() =>
+            Bun.file(path.join(state, "pty", runtimes[0], "service.json")).json(),
+          )
+          const hosted = registration.features.includes("pipe-drain")
+          if (hosted) expect(yield* pty.listPipes()).toMatchObject([{ pid: info.pid, metadata: { id: info.id } }])
+          else expect(yield* pty.listPipes()).toEqual([])
           expect(yield* shell.result(info)).toMatchObject({
             info: { status: "exited", exit: 0 },
             capture: {
@@ -760,7 +768,9 @@ describe("Shell on a real process daemon", () => {
           expect(abandoned.pollUnsafe()).toBeUndefined()
           yield* Fiber.interrupt(abandoned)
           expect((yield* shell.get(running.id)).status).toBe("running")
-          expect(yield* pty.listPipes()).toContainEqual(expect.objectContaining({ pid: running.pid }))
+          const pipes = yield* pty.listPipes()
+          if (hosted) expect(pipes).toContainEqual(expect.objectContaining({ pid: running.pid }))
+          else expect(pipes).toEqual([])
           const resumed = yield* next.pipe(Effect.forkScoped({ startImmediately: true }))
           yield* shell.cancel(running.id)
           expect(yield* Fiber.join(resumed)).toEqual({ output: "", cursor: 5, size: 5, truncated: false })

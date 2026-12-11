@@ -102,10 +102,16 @@ export function frame(value: object) {
   return output
 }
 
-export function writeRegistration(directory: string, socket: string, instance = "test", token = "test") {
+export function writeRegistration(
+  directory: string,
+  socket: string,
+  instance = "test",
+  token = "test",
+  features: string[] = [],
+) {
   return writeFile(
     path.join(directory, "service.json"),
-    JSON.stringify({ instance_id: instance, pid: process.pid, protocol: 9, socket, token, features: [] }),
+    JSON.stringify({ instance_id: instance, pid: process.pid, protocol: 9, socket, token, features }),
   )
 }
 
@@ -129,6 +135,7 @@ type Process = {
 // run nothing: they stay running until `exit` or a signal ends them (SIGTERM spares those in `trap`), and
 // write only what `output` gives them.
 export const fakeDaemon = Effect.fn(function* () {
+  const features = ["pipe-drain"]
   const base = yield* temporaryDirectory()
   const root = path.join(base, "root")
   const directory = path.join(root, "inherited")
@@ -182,7 +189,7 @@ export const fakeDaemon = Effect.fn(function* () {
   yield* listen(socket, (connection, request) => {
     ops.push(String(request.op))
     requests.push(request)
-    if (request.op === "ping") return pong
+    if (request.op === "ping") return { ...pong, features }
     if (request.op === "list") {
       const list = () => ({ type: "processes", processes: processes.filter((item) => item.mode === request.mode) })
       return holdList.until ? holdList.until.then(list) : list()
@@ -263,7 +270,7 @@ export const fakeDaemon = Effect.fn(function* () {
   })
   yield* Effect.promise(async () => {
     await mkdir(directory, { recursive: true })
-    await writeRegistration(directory, socket)
+    await writeRegistration(directory, socket, "test", "test", features)
   })
   return {
     failTerminate,
