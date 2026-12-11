@@ -227,6 +227,15 @@ function requireTables(tables: Set<string>, completed: Set<string>) {
     )
   }
   const missing = [...required].find(([table]) => !tables.has(table))
+  if (
+    missing?.[0] === "schedule" &&
+    completed.has(foundation) &&
+    completed.has(automation) &&
+    tables.has("schedule_occurrence")
+  )
+    throw new Error(
+      "Missing schedule table after recurring schedule foundation and automation migrations; stock automation migration may have converted and dropped fork schedules. Stop using this database and preserve a backup including any WAL and SHM files. Restore a backup from before the stock automation migration to recover schedules; contact support for help reconciling later changes. Do not create an empty schedule table.",
+    )
   if (missing) throw new Error(`Missing ${missing[0]} table after completed migration ${missing[1]}`)
   const introduced = new Map<string, string>()
   stages.forEach((stage) =>

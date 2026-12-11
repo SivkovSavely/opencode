@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
 import { Database } from "bun:sqlite"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
-import { chmodSync, mkdirSync, statSync } from "node:fs"
+import { chmodSync, copyFileSync, mkdirSync, readdirSync, statSync } from "node:fs"
 import path from "node:path"
 import { Cause, Effect, Exit, Layer, Schema } from "effect"
 import { layer, Service } from "@opencode/core/database/database"
@@ -120,6 +120,49 @@ function nativeAutomationHistory(filename: string, forkTip = sharedTip) {
     Effect.scoped,
   )
 }
+
+it.live("refuses stock automation loss of journaled fork schedules on first open", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const source = path.join(directory.path, "source.sqlite")
+    const filename = path.join(directory.path, "first-open.sqlite")
+    yield* nativeAutomationHistory(source, delivery)
+    using fixture = new Database(source)
+    fixture.exec(`
+      INSERT INTO schedule (id, name, action, "when", tz, time_created, time_updated)
+      VALUES ('sch_native', 'Native', '{"prompt":"hello"}', '{"type":"manual"}', 'UTC', 1, 21);
+      INSERT INTO schedule_occurrence
+        (id, schedule_id, session_id, scheduled_at, revision, status, directory, project_id, time_created, time_updated)
+      VALUES ('occ_retained', 'sch_native', 'ses_native', 10, 2, 'delivered', '/synthetic', 'prj_native', 1, 2);
+      DROP TABLE schedule;
+    `)
+    copyFileSync(source, filename)
+    const snapshot = () =>
+      Promise.all(
+        readdirSync(directory.path).sort().map(async (name) => ({
+          name,
+          mode: statSync(path.join(directory.path, name)).mode,
+          bytes: Buffer.from(await Bun.file(path.join(directory.path, name)).bytes()),
+        })),
+      )
+    const before = yield* Effect.promise(snapshot)
+    const exit = yield* Layer.build(layer({ path: filename })).pipe(
+      Effect.provideService(Global.Service, Global.make({ data: directory.path })),
+      Effect.scoped,
+      Effect.exit,
+    )
+    const reason = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "opened"
+    expect(reason).toContain("stock automation migration may have converted and dropped fork schedules")
+    expect(reason).toContain("preserve a backup including any WAL and SHM files")
+    expect(reason).toContain("Restore a backup from before the stock automation migration")
+    expect(reason).toContain("Do not create an empty schedule table")
+    expect(yield* Effect.promise(snapshot)).toEqual(before)
+    expect(fixture.query("SELECT id, schedule_id FROM schedule_occurrence").all()).toEqual([
+      { id: "occ_retained", schedule_id: "sch_native" },
+    ])
+    expect(fixture.query("SELECT id FROM automation").all()).toEqual([{ id: "aut_native" }])
+  }),
+)
 
 it.live("rolls back the target-native schedule rebuild when its journal write fails", () =>
   Effect.gen(function* () {
