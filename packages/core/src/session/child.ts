@@ -9,8 +9,14 @@ import { Effect } from "effect"
 import type { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import type { Job } from "../job.js"
+import { JobTable } from "../job/sql.js"
 import type { SessionStore } from "./store.js"
-import { SessionChildTable, SessionExecutionTable, SessionExecutionToolTable } from "./execution/sql.js"
+import {
+  SessionChildTable,
+  SessionDeletedChildReportTable,
+  SessionExecutionTable,
+  SessionExecutionToolTable,
+} from "./execution/sql.js"
 import { SessionExecutionStore } from "./execution/store.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionInboxTable, SessionMessageTable, SessionTable } from "./sql.js"
@@ -18,8 +24,10 @@ import { SessionMessage } from "./message.js"
 import { SessionEvent } from "./event.js"
 import type { SessionSchema } from "./schema.js"
 import { SubagentCompletion } from "./subagent-completion.js"
+import { SessionRetirement } from "./retirement.js"
 
 export type Link = typeof SessionChildTable.$inferSelect
+export type DeletedReport = typeof SessionDeletedChildReportTable.$inferSelect
 export type Input = Omit<
   typeof SessionChildTable.$inferInsert,
   | "notification_id"
@@ -244,6 +252,47 @@ export const make = Effect.fn("SessionChild.make")(function* (
       .pipe(Effect.orDie)
     return session?.time_suspended === null
   })
+  const notificationAncestry = Effect.fnUntraced(function* (parentID: SessionSchema.ID) {
+    const blocked = yield* db
+      .get(
+        sql`WITH RECURSIVE ancestry(id) AS (
+        SELECT ${parentID}
+        UNION SELECT s.parent_id FROM session_v2 s JOIN ancestry a ON s.id = a.id WHERE s.parent_id IS NOT NULL
+      ) SELECT 1 FROM ancestry a
+        LEFT JOIN session_v2 s ON s.id = a.id
+        LEFT JOIN session_execution e ON e.session_id = a.id
+        WHERE s.id IS NULL OR s.time_archived IS NOT NULL
+          OR e.state IN ('cancelled', 'recovery_needed')
+          OR (e.desired_active = 0 AND e.state IN ('active', 'retry_wait'))
+        LIMIT 1`,
+      )
+      .pipe(Effect.orDie)
+    return !blocked
+  })
+  const deletedReportParent = Effect.fnUntraced(function* (report: DeletedReport, idle: boolean) {
+    const parent = yield* store.get(report.parent_id)
+    if (
+      !parent ||
+      parent.projectID !== report.project_id ||
+      parent.location.directory !== report.directory ||
+      (parent.location.workspaceID ?? null) !== report.workspace_id ||
+      !(yield* notificationAncestry(parent.id)) ||
+      (yield* SessionRetirement.blockingRoot(db, parent.id)) ||
+      (yield* ManagedTask.read(db, parent.id))
+    )
+      return false
+    const execution = yield* identity.read(parent.id)
+    if (execution)
+      return (
+        execution.lineage === identity.lineage &&
+        execution.directory === report.directory &&
+        execution.workspace_id === report.workspace_id &&
+        (execution.state === "completed" ||
+          (!idle && execution.desired_active && (execution.state === "active" || execution.state === "retry_wait")))
+      )
+    const row = yield* db.select().from(SessionTable).where(eq(SessionTable.id, parent.id)).get().pipe(Effect.orDie)
+    return report.source === "queue" && row?.time_suspended === null
+  })
   const settle = Effect.fn("SessionChild.settle")(function* (link: Link, guard: Effect.Effect<void> = Effect.void) {
     yield* guard
     const snapshot = yield* db
@@ -372,6 +421,128 @@ export const make = Effect.fn("SessionChild.make")(function* (
     validate,
     result,
     settle,
+    notificationAncestry,
+    retainDeleted: Effect.fn("SessionChild.retainDeleted")(function* (
+      parentID: SessionSchema.ID,
+      childID: SessionSchema.ID,
+      interrupted: boolean,
+      pendingPrompt?: SessionMessage.ID,
+    ) {
+      return yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              const candidates = yield* db
+                .select({ link: SessionChildTable, job: JobTable })
+                .from(SessionChildTable)
+                .leftJoin(JobTable, eq(JobTable.notification_id, SessionChildTable.notification_id))
+                .where(
+                  and(
+                    eq(SessionChildTable.parent_id, parentID),
+                    eq(SessionChildTable.child_id, childID),
+                    eq(SessionChildTable.current, true),
+                    eq(SessionChildTable.mode, "background"),
+                  ),
+                )
+                .all()
+              const parent = yield* store.get(parentID)
+              if (!parent) return { reports: [], linked: false }
+              const childExecution = yield* identity.read(childID)
+              const pending = interrupted && pendingPrompt ? yield* SessionInbox.find(db, pendingPrompt) : undefined
+              const stoppedPrompt = interrupted
+                ? pending?.sessionID === childID && pending.type === "user"
+                  ? pending.id
+                  : (yield* latestPrompt(childID))?.id
+                : undefined
+              const retained: DeletedReport[] = []
+              for (const { link, job } of candidates) {
+                const existing = yield* db
+                  .select()
+                  .from(SessionDeletedChildReportTable)
+                  .where(
+                    and(
+                      eq(SessionDeletedChildReportTable.id, link.notification_id),
+                      eq(SessionDeletedChildReportTable.parent_id, parentID),
+                    ),
+                  )
+                  .get()
+                if (existing) {
+                  retained.push(existing)
+                  continue
+                }
+                if (!(yield* validate(link, true))) continue
+                const payload = yield* Effect.gen(function* () {
+                  if (link.notification_state === "delivered") {
+                    // Admission already won. Keep its exact payload if it still needs a wake.
+                    const pending = yield* SessionInbox.find(db, link.notification_id)
+                    if (pending?.sessionID === parentID && pending.type === "synthetic") return pending.payload
+                    return
+                  }
+                  if (
+                    job?.kind !== "subagent" ||
+                    job.session_id !== parentID ||
+                    job.child_session_id !== childID ||
+                    job.recovery.kind !== "subagent" ||
+                    !matches(link, job.recovery)
+                  )
+                    return
+                  if (childExecution && childExecution.lineage !== identity.lineage) return
+                  const verified =
+                    childExecution?.state === "completed" || childExecution?.state === "failed"
+                      ? yield* result(link)
+                      : undefined
+                  const outcome =
+                    verified ??
+                    (stoppedPrompt === link.prompt_id || job.status === "cancelled"
+                      ? { status: "cancelled" as const, error: "Subagent cancelled" }
+                      : undefined)
+                  if (outcome) return SubagentCompletion.linkedPayload(link, outcome)
+                })
+                if (!payload) continue
+                const report = {
+                  id: link.notification_id,
+                  parent_id: parentID,
+                  directory: link.directory,
+                  workspace_id: link.workspace_id,
+                  project_id: link.parent_project_id ?? parent.projectID,
+                  source: link.source,
+                  payload,
+                }
+                if (!(yield* deletedReportParent(report, false))) continue
+                yield* db.insert(SessionDeletedChildReportTable).values(report).onConflictDoNothing()
+                // Atomically retire the old path. A claimant still holding its claim cannot
+                // commit against the retired link, and recovery cannot redispatch the child.
+                yield* db
+                  .update(SessionChildTable)
+                  .set({ cancelled: true })
+                  .where(eq(SessionChildTable.prompt_id, link.prompt_id))
+                retained.push(report)
+              }
+              return { reports: retained, linked: candidates.some(({ link }) => link.prompt_id === stoppedPrompt) }
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+    }),
+    deletedReports: () => db.select().from(SessionDeletedChildReportTable).all().pipe(Effect.orDie),
+    deletedReportEligible: Effect.fnUntraced(function* (report: DeletedReport, idle = true) {
+      const current = yield* db
+        .select({ id: SessionDeletedChildReportTable.id })
+        .from(SessionDeletedChildReportTable)
+        .where(eq(SessionDeletedChildReportTable.id, report.id))
+        .get()
+        .pipe(Effect.orDie)
+      return !!current && (yield* deletedReportParent(report, idle))
+    }),
+    deletedReportDelivered: Effect.fnUntraced(function* (report: DeletedReport) {
+      const message = yield* store.message(report.id)
+      return message?.sessionID === report.parent_id && message.message.type === "synthetic"
+    }),
+    finishDeletedReport: (report: DeletedReport) =>
+      db
+        .delete(SessionDeletedChildReportTable)
+        .where(eq(SessionDeletedChildReportTable.id, report.id))
+        .pipe(Effect.orDie, Effect.asVoid),
     cancel: (parentID: SessionSchema.ID, promptID?: SessionMessage.ID) =>
       db
         .update(SessionChildTable)

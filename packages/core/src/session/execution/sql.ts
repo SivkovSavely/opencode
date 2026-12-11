@@ -76,6 +76,24 @@ export const SessionChildTable = sqliteTable(
   ],
 )
 
+/** Terminal reports detached from a deleted child. The surviving parent owns the receipt. */
+export const SessionDeletedChildReportTable = sqliteTable(
+  "session_deleted_child_report",
+  {
+    id: text().$type<SessionMessage.ID>().primaryKey(),
+    parent_id: text()
+      .$type<SessionSchema.ID>()
+      .notNull()
+      .references(() => SessionTable.id, { onDelete: "cascade" }),
+    directory: text().notNull(),
+    workspace_id: text(),
+    project_id: text().notNull(),
+    source: text().$type<"tool" | "queue">().notNull(),
+    payload: text({ mode: "json" }).$type<SessionInbox.SyntheticPayload>().notNull(),
+  },
+  (table) => [index("session_deleted_child_report_parent_idx").on(table.parent_id)],
+)
+
 export const SessionExecutionLineageTable = sqliteTable("session_execution_lineage", {
   key: integer().primaryKey(),
   id: text().notNull(),

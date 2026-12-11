@@ -588,6 +588,14 @@ export const layer = (options?: Options) =>
             )
           }
 
+          for (const report of yield* children.deletedReports()) {
+            if (!(yield* bound(report.parent_id))) continue
+            yield* SubagentCompletion.deliverDeleted(children, execution, sessions, report).pipe(
+              Effect.ignoreCause({ log: "Warn", message: "Deleted subagent notification remains pending" }),
+              Effect.forkIn(scope),
+            )
+          }
+
           const resumed = yield* execution.active
           yield* Effect.forEach(
             roots.filter((sessionID) => !resumed.has(sessionID)),

@@ -12,6 +12,7 @@ import { DatabaseMigration } from "@opencode/core/database/migration"
 import { migrations } from "@opencode/core/database/migration.gen"
 import workspaceNameMigration from "@opencode/core/database/migration/20260410174513_workspace-name"
 import { Database } from "@opencode/core/database/database"
+import { historicalMigrationIDs } from "./fixture/database-history"
 import { tmpdir } from "./fixture/tmpdir"
 import legacyCredentialsMigration from "@opencode/core/database/migration/20260805200742_import_legacy_credentials"
 import worktreeMigration from "@opencode/core/database/migration/20260812213948_worktree"
@@ -70,12 +71,16 @@ const parkedClient = (arrived: Deferred.Deferred<void>, gate: Deferred.Deferred<
   ).pipe(Layer.provide(SqliteClient.layer({ filename: ":memory:", disableWAL: true })), Layer.provide(Reactivity.layer))
 
 describe("DatabaseMigration", () => {
-  test("bootstraps both scheduling stores on a fresh database with the full historical journal", async () => {
+  test("bootstraps both scheduling stores on a fresh database with the exact migration journal", async () => {
     await run(
       Effect.gen(function* () {
         const db = yield* makeDb
         yield* DatabaseMigration.apply(db, { legacyCredentials: false })
-        expect(yield* db.get("SELECT count(*) AS count FROM migration")).toEqual({ count: 100 })
+        const journal = yield* db.all<{ id: string }>(sql`SELECT id FROM migration ORDER BY id`)
+        expect(journal.map((entry) => entry.id)).toEqual([
+          ...historicalMigrationIDs,
+          "20261211154827_deleted_child_report",
+        ])
         for (const table of ["schedule", "schedule_occurrence", "automation"]) {
           expect(yield* db.all(sql`SELECT id FROM ${sql.identifier(table)}`)).toEqual([])
         }

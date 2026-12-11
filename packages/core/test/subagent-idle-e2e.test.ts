@@ -25,8 +25,13 @@ import { ManagedCommand } from "@opencode/core/managed-command"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
-import { SessionChildTable } from "@opencode/core/session/execution/sql"
+import {
+  SessionChildTable,
+  SessionDeletedChildReportTable,
+  SessionExecutionTable,
+} from "@opencode/core/session/execution/sql"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
@@ -46,8 +51,8 @@ import { ShellSelect } from "@opencode/core/shell/select"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { and, eq } from "drizzle-orm"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Schedule, Schema, Scope, Stream } from "effect"
+import { and, eq, sql } from "drizzle-orm"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Schedule, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
@@ -123,8 +128,7 @@ const modelLayer = Layer.succeed(
 
 const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("parent ack", "parent-ack") })
 
-/** Fail the linked admission before its SQL receipt is committed. */
-const crashInbox = (crashed: Deferred.Deferred<void>) =>
+const beforeLinkedAdmission = (before: Effect.Effect<unknown>, after: Effect.Effect<unknown> = Effect.void) =>
   makeGlobalNode({
     service: SessionInbox.Service,
     layer: Layer.effect(
@@ -134,9 +138,7 @@ const crashInbox = (crashed: Deferred.Deferred<void>) =>
         const admit: typeof inbox.admit = (request) => {
           const item: SessionInbox.Item = request.item
           if (request.commit && item.type === "synthetic" && item.payload.metadata?.source === "subagent")
-            return Deferred.succeed(crashed, undefined).pipe(
-              Effect.andThen(Effect.die(new Error("simulated crash before linked subagent admission"))),
-            )
+            return before.pipe(Effect.andThen(inbox.admit(request).pipe(Effect.ensuring(after))))
           return inbox.admit(request)
         }
         return { ...inbox, admit }
@@ -145,7 +147,14 @@ const crashInbox = (crashed: Deferred.Deferred<void>) =>
     deps: [Database.node, Bus.node],
   })
 
-type InboxNode = ReturnType<typeof crashInbox>
+const crashInbox = (crashed: Deferred.Deferred<void>) =>
+  beforeLinkedAdmission(
+    Deferred.succeed(crashed, undefined).pipe(
+      Effect.andThen(Effect.die(new Error("simulated crash before linked subagent admission"))),
+    ),
+  )
+
+type InboxNode = ReturnType<typeof beforeLinkedAdmission>
 
 const blocked = Effect.fnUntraced(function* (...events: readonly LLMEvent[]) {
   const started = yield* Deferred.make<void>()
@@ -173,6 +182,7 @@ const boot = (
     readonly global: Context.Context<Global.Service>
     readonly llm: Context.Context<LLMClientService>
     readonly inbox?: InboxNode
+    readonly replacements?: ReadonlyArray<LayerNode.Replacement>
   },
 ) =>
   Effect.gen(function* () {
@@ -185,6 +195,7 @@ const boot = (
         LayerNodePlatform.llmClient.replace(Layer.succeedContext(input.llm)),
         SessionRunnerModel.node.replace(modelLayer),
         ...(input.inbox ? [SessionInbox.node.replace(input.inbox)] : []),
+        ...(input.replacements ?? []),
       ]),
       scope,
     )
@@ -202,6 +213,8 @@ const boot = (
 
 type HarnessInput = {
   readonly config?: Record<string, unknown>
+  readonly inbox?: InboxNode
+  readonly replacements?: ReadonlyArray<LayerNode.Replacement>
 }
 
 const setup = Effect.fnUntraced(function* (input?: HarnessInput) {
@@ -252,6 +265,8 @@ const harness = Effect.fnUntraced(function* (input?: HarnessInput) {
     database: base.database,
     global: base.global,
     llm: base.llmContext,
+    inbox: input?.inbox,
+    replacements: input?.replacements,
   })
   yield* prepareLocation(app, base.location)
   const registry = yield* Tool.Service.pipe(Effect.provide(app.locations.get(base.location)))
@@ -317,6 +332,9 @@ const deliveredReports = (app: { readonly sessions: Session.Interface }, session
         ),
       ),
     )
+
+const retainedReports = (app: { readonly database: Database.Interface }) =>
+  app.database.db.select().from(SessionDeletedChildReportTable).all().pipe(Effect.orDie)
 
 const claims = (app: { readonly database: Database.Interface }) =>
   app.database.db
@@ -829,6 +847,7 @@ describe("subagent idle reports end to end", () => {
         expect(yield* h.jobs.pendingBackground).toEqual([])
         expect(yield* h.jobs.get(launched.jobID)).toBeUndefined()
         expect(yield* h.database.db.select().from(JobTable).all().pipe(Effect.orDie)).toEqual([])
+        expect(yield* retainedReports(h)).toEqual([])
         expect(errors).toEqual([])
       }).pipe(Effect.provide(Logger.layer([logger])))
     },
@@ -854,6 +873,12 @@ describe("subagent idle reports end to end", () => {
         const launched = yield* h.call("call-launch")
         const childID = launched.metadata.sessionID
         yield* gate.started
+        const neighbor = yield* h.sessions.prompt({
+          sessionID: h.parent.id,
+          text: "Leave this queued",
+          delivery: "queue",
+          resume: false,
+        })
 
         expect(Exit.isSuccess(yield* h.sessions.remove(childID).pipe(Effect.exit))).toBe(true)
         yield* waitForReports(h, h.parent.id, 1)
@@ -866,9 +891,515 @@ describe("subagent idle reports end to end", () => {
         expect(reports).toHaveLength(1)
         expect(reports[0]?.id).toBe(launched.link.notification_id)
         expect(reports[0]!.metadata).toMatchObject({ source: "subagent", childID, state: "cancelled" })
+        expect((yield* h.sessions.inbox(h.parent.id)).map((item) => item.id)).toEqual([neighbor.id])
         expect(errors).toEqual([])
       }).pipe(Effect.provide(Logger.layer([logger])))
     },
     30_000,
+  )
+
+  for (const deleteParent of [false, true])
+    e2e.live(
+      deleteParent
+        ? "deleting the busy parent cascades a retained child report"
+        : "deleting a child preserves its cancellation while the parent remains busy",
+      () =>
+        Effect.gen(function* () {
+          const h = yield* harness()
+          const child = yield* blocked()
+          const parentStarted = yield* Deferred.make<void>()
+          const releaseParent = yield* Deferred.make<void>()
+          const parent = Stream.unwrap(
+            Deferred.succeed(parentStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseParent)),
+              Effect.as(Stream.fromIterable(TestLLM.text("busy parent finished", "busy"))),
+            ),
+          )
+          yield* h.llm.serve(
+            script({ reviewer: [child.response], build: [TestLLM.text("launched", "launch"), parent] }),
+          )
+          const launched = yield* h.call("call-launch")
+          yield* child.started
+          yield* h.sessions.prompt({ sessionID: h.parent.id, text: "Unrelated work in the parent" })
+          yield* Deferred.await(parentStarted)
+
+          yield* h.sessions.remove(launched.link.child_id).pipe(Effect.timeout("3 seconds"))
+          expect(yield* h.store.get(launched.link.child_id)).toBeUndefined()
+          expect(yield* h.jobs.get(launched.jobID)).toBeUndefined()
+          expect(yield* h.execution.isActive(h.parent.id)).toBe(true)
+          expect(yield* h.sessions.inbox(h.parent.id)).toEqual([])
+          expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
+          expect(yield* retainedReports(h)).toMatchObject([
+            {
+              id: launched.link.notification_id,
+              parent_id: h.parent.id,
+              payload: { metadata: { state: "cancelled" } },
+            },
+          ])
+
+          if (deleteParent) {
+            const requestCount = (yield* h.llm.requests()).length
+            yield* h.sessions.remove(h.parent.id)
+            expect(yield* h.store.get(h.parent.id)).toBeUndefined()
+            expect(yield* h.store.message(launched.link.notification_id)).toBeUndefined()
+            expect(yield* retainedReports(h)).toEqual([])
+            expect(yield* h.jobs.pendingBackground).toEqual([])
+            expect(yield* h.llm.requests()).toHaveLength(requestCount)
+            return
+          }
+
+          yield* Deferred.succeed(releaseParent, undefined)
+          yield* waitForReports(h, h.parent.id, 1)
+          expect(yield* deliveredReports(h, h.parent.id)).toEqual([
+            expect.objectContaining({
+              id: launched.link.notification_id,
+              metadata: expect.objectContaining({ state: "cancelled" }),
+            }),
+          ])
+          expect(yield* h.jobs.pendingBackground).toEqual([])
+        }),
+    )
+
+  e2e.live("deleting a child preserves the verified completion when a notification claim is in flight", () =>
+    Effect.gen(function* () {
+      const claimed = yield* Deferred.make<void>()
+      const releaseClaim = yield* Deferred.make<void>()
+      const h = yield* harness({
+        inbox: beforeLinkedAdmission(
+          Deferred.succeed(claimed, undefined).pipe(
+            Effect.flatMap((first) => (first ? Deferred.await(releaseClaim) : Effect.void)),
+          ),
+        ),
+      })
+      yield* h.llm.serve(script({ reviewer: [TestLLM.text("verified child answer", "answer")] }))
+      const launched = yield* h.call("call-launch")
+      yield* Deferred.await(claimed)
+      expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
+      const requestCount = (yield* h.llm.requests()).length
+
+      yield* Effect.gen(function* () {
+        const link = yield* h.database.db
+          .select()
+          .from(SessionChildTable)
+          .where(eq(SessionChildTable.prompt_id, launched.link.prompt_id))
+          .get()
+          .pipe(Effect.orDie)
+        expect(link?.notification_state).toBe("claimed")
+        yield* h.sessions.remove(launched.link.child_id).pipe(Effect.timeout("3 seconds"))
+        expect(yield* h.store.get(launched.link.child_id)).toBeUndefined()
+        expect(yield* h.jobs.get(launched.jobID)).toBeUndefined()
+      }).pipe(Effect.ensuring(Deferred.succeed(releaseClaim, undefined)))
+
+      yield* waitForReports(h, h.parent.id, 1)
+      expect(yield* deliveredReports(h, h.parent.id)).toEqual([
+        expect.objectContaining({
+          id: launched.link.notification_id,
+          text: expect.stringContaining("verified child answer"),
+          metadata: expect.objectContaining({ state: "completed" }),
+        }),
+      ])
+      expect(yield* h.jobs.pendingBackground).toEqual([])
+      const requests = yield* h.llm.requests()
+      expect(requests.filter((request) => request.model.id === "reviewer")).toHaveLength(1)
+      expect(requests).toHaveLength(requestCount + 1)
+    }),
+  )
+
+  e2e.live("interrupting deletion after durable transfer does not strand the child notice", () =>
+    Effect.gen(function* () {
+      const closing = yield* Deferred.make<void>()
+      const transport = SessionModelTransport.node.mapLayer((layer) =>
+        Layer.effect(
+          SessionModelTransport.Service,
+          Effect.gen(function* () {
+            const original = yield* SessionModelTransport.Service
+            const close: typeof original.close = (id) =>
+              original.close(id).pipe(
+                Effect.andThen(Deferred.succeed(closing, undefined)),
+                Effect.flatMap((first) => (first ? Effect.never : Effect.void)),
+              )
+            return { ...original, close }
+          }),
+        ).pipe(Layer.provide(layer)),
+      )
+      const h = yield* harness({ replacements: [SessionModelTransport.node.replace(transport)] })
+      const child = yield* blocked()
+      yield* h.llm.serve(script({ reviewer: [child.response] }))
+      const launched = yield* h.call("call-launch")
+      yield* child.started
+
+      const removing = yield* h.sessions.remove(launched.link.child_id).pipe(Effect.forkScoped)
+      yield* Deferred.await(closing)
+      expect(yield* h.store.get(launched.link.child_id)).toBeDefined()
+      expect(yield* retainedReports(h)).toMatchObject([{ id: launched.link.notification_id }])
+      yield* Fiber.interrupt(removing)
+      yield* waitForReports(h, h.parent.id, 1)
+      yield* h.sessions.remove(launched.link.child_id)
+
+      expect(yield* h.store.get(launched.link.child_id)).toBeUndefined()
+      expect(yield* deliveredReports(h, h.parent.id)).toEqual([
+        expect.objectContaining({
+          id: launched.link.notification_id,
+          metadata: expect.objectContaining({ state: "cancelled" }),
+        }),
+      ])
+    }),
+  )
+
+  e2e.live("an exact notice admitted during terminal settlement gets another execution", () =>
+    Effect.gen(function* () {
+      const settling = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const node = Bus.node.mapLayer((layer) =>
+        Layer.effect(
+          Bus.Service,
+          Effect.gen(function* () {
+            const bus = yield* Bus.Service
+            const publish: typeof bus.publish = (event, data, options) =>
+              bus
+                .publish(event, data, options)
+                .pipe(
+                  Effect.tap(() =>
+                    event.type === SessionEvent.Execution.Succeeded.type
+                      ? Deferred.succeed(settling, undefined).pipe(
+                          Effect.flatMap((first) => (first ? Deferred.await(release) : Effect.void)),
+                        )
+                      : Effect.void,
+                  ),
+                )
+            return { ...bus, publish }
+          }),
+        ).pipe(Layer.provide(layer)),
+      )
+      const h = yield* harness({ replacements: [Bus.node.replace(node)] })
+      yield* h.sessions.prompt({ sessionID: h.parent.id, text: "Run until the final inbox check" })
+      yield* Deferred.await(settling)
+      const result = yield* Effect.gen(function* () {
+        const queued = yield* h.sessions.prompt({
+          sessionID: h.parent.id,
+          text: "Stay queued",
+          delivery: "queue",
+          resume: false,
+        })
+        const notice = yield* h.sessions.synthetic({ sessionID: h.parent.id, text: "Exact late report", resume: false })
+        expect(yield* h.execution.isActive(h.parent.id)).toBe(true)
+        const notifying = yield* h.execution
+          .notify(h.parent.id, notice.id)
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        notifying.currentDispatcher.flush()
+        expect(notifying.pollUnsafe()).toBeUndefined()
+        return { queued, notice, notifying }
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+
+      expect(yield* Fiber.join(result.notifying)).toBe(true)
+      expect(yield* h.store.message(result.notice.id)).toMatchObject({
+        message: { type: "synthetic", text: "Exact late report" },
+      })
+      expect((yield* h.sessions.inbox(h.parent.id)).map((item) => item.id)).toEqual([result.queued.id])
+      expect(yield* h.llm.requests()).toHaveLength(2)
+    }),
+  )
+
+  e2e.live("a deleted child notice retries if the parent settles after rejecting admission", () =>
+    Effect.gen(function* () {
+      const admitting = yield* Deferred.make<void>()
+      const attempted = yield* Deferred.make<void>()
+      const parentStarted = yield* Deferred.make<void>()
+      const releaseParent = yield* Deferred.make<void>()
+      const parentIdle = yield* Deferred.make<void>()
+      const child = yield* blocked()
+      const h = yield* harness({
+        inbox: beforeLinkedAdmission(
+          Deferred.succeed(admitting, undefined).pipe(
+            Effect.flatMap((first) => (first ? Deferred.await(parentStarted) : Effect.void)),
+          ),
+          Deferred.succeed(attempted, undefined).pipe(
+            Effect.flatMap((first) => (first ? Deferred.await(parentIdle) : Effect.void)),
+          ),
+        ),
+      })
+      const response = Stream.unwrap(
+        Deferred.succeed(parentStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseParent)),
+          Effect.as(Stream.fromIterable(TestLLM.text("parent settled", "settled"))),
+        ),
+      )
+      yield* h.llm.serve(script({ reviewer: [child.response], build: [TestLLM.text("launched", "launch"), response] }))
+      const launched = yield* h.call("call-launch")
+      yield* child.started
+      yield* h.sessions.remove(launched.link.child_id)
+      yield* Deferred.await(admitting)
+
+      yield* Effect.gen(function* () {
+        yield* h.sessions.prompt({ sessionID: h.parent.id, text: "Beat the report to admission" })
+        yield* Deferred.await(attempted)
+        expect(yield* SessionInbox.find(h.database.db, launched.link.notification_id)).toBeUndefined()
+        yield* Deferred.succeed(releaseParent, undefined)
+        yield* h.execution.awaitIdle(h.parent.id)
+      }).pipe(
+        Effect.ensuring(
+          Deferred.succeed(parentStarted, undefined).pipe(Effect.andThen(Deferred.succeed(parentIdle, undefined))),
+        ),
+      )
+
+      yield* waitForReports(h, h.parent.id, 1)
+      expect(yield* deliveredReports(h, h.parent.id)).toEqual([
+        expect.objectContaining({
+          id: launched.link.notification_id,
+          metadata: expect.objectContaining({ state: "cancelled" }),
+        }),
+      ])
+    }),
+  )
+
+  for (const overlap of [true, false])
+    e2e.live(
+      overlap
+        ? "overlapping removals preserve the child stop after the original caller is cancelled"
+        : "retrying a removal cancelled after its committed stop preserves the child report",
+      () =>
+        Effect.gen(function* () {
+          const stopped = yield* Deferred.make<void>()
+          const releaseStop = yield* Deferred.make<void>()
+          const parentStarted = yield* Deferred.make<void>()
+          const releaseParent = yield* Deferred.make<void>()
+          const interrupts = SessionExecution.node.mapLayer((layer) =>
+            Layer.effect(
+              SessionExecution.Service,
+              Effect.gen(function* () {
+                const execution = yield* SessionExecution.Service
+                const interrupt: typeof execution.interrupt = (id, options) =>
+                  execution
+                    .interrupt(id, options)
+                    .pipe(
+                      Effect.tap((accepted) =>
+                        accepted
+                          ? Deferred.succeed(stopped, undefined).pipe(Effect.andThen(Deferred.await(releaseStop)))
+                          : Effect.void,
+                      ),
+                    )
+                return { ...execution, interrupt }
+              }),
+            ).pipe(Layer.provide(layer)),
+          )
+          const h = yield* harness({ replacements: [SessionExecution.node.replace(interrupts)] })
+          const child = yield* blocked()
+          const parent = Stream.unwrap(
+            Deferred.succeed(parentStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseParent)),
+              Effect.as(Stream.fromIterable(TestLLM.text("unrelated work finished", "finished"))),
+            ),
+          )
+          yield* h.llm.serve(
+            script({ reviewer: [child.response], build: [TestLLM.text("launched", "launch"), parent] }),
+          )
+          const launched = yield* h.call("call-launch")
+          yield* child.started
+          yield* h.sessions.prompt({ sessionID: h.parent.id, text: "Keep the parent busy" })
+          yield* Deferred.await(parentStarted)
+          const remove = h.sessions.remove(launched.link.child_id)
+          const first = yield* remove.pipe(Effect.forkScoped)
+          yield* Deferred.await(stopped)
+          yield* h.execution.awaitIdle(launched.link.child_id)
+          expect(yield* retainedReports(h)).toMatchObject([{ id: launched.link.notification_id }])
+          const job = (yield* h.jobs.pendingBackground).find((job) => job.id === launched.jobID)
+          expect(job).toMatchObject({ notificationID: launched.link.notification_id })
+          expect(job?.status).not.toBe("cancelled")
+
+          const second = overlap ? yield* remove.pipe(Effect.forkScoped({ startImmediately: true })) : undefined
+          yield* Fiber.interrupt(first)
+          yield* Deferred.succeed(releaseStop, undefined)
+          yield* second ? Fiber.join(second) : remove
+
+          expect(yield* h.store.get(launched.link.child_id)).toBeUndefined()
+          expect(yield* h.execution.isActive(h.parent.id)).toBe(true)
+          expect(yield* h.sessions.inbox(h.parent.id)).toEqual([])
+          expect(yield* retainedReports(h)).toMatchObject([
+            { id: launched.link.notification_id, payload: { metadata: { state: "cancelled" } } },
+          ])
+          const requests = (yield* h.llm.requests()).length
+          yield* Deferred.succeed(releaseParent, undefined)
+          yield* waitForReports(h, h.parent.id, 1)
+          expect(yield* deliveredReports(h, h.parent.id)).toEqual([
+            expect.objectContaining({
+              id: launched.link.notification_id,
+              metadata: expect.objectContaining({ state: "cancelled" }),
+            }),
+          ])
+          expect(yield* h.llm.requests()).toHaveLength(requests + 1)
+          expect(yield* h.jobs.pendingBackground).toEqual([])
+        }),
+    )
+
+  e2e.live("deleting an idle child that never ran does not invent a cancellation", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      const child = yield* h.sessions.create({ parentID: h.parent.id })
+      expect(yield* h.execution.isActive(child.id)).toBe(false)
+      yield* h.sessions.remove(child.id)
+      expect(yield* h.store.get(child.id)).toBeUndefined()
+      expect(yield* retainedReports(h)).toEqual([])
+      expect(yield* h.sessions.inbox(h.parent.id)).toEqual([])
+      expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
+      expect(yield* h.llm.requests()).toEqual([])
+    }),
+  )
+
+  for (const archiveParent of [false, true])
+    e2e.live(
+      archiveParent
+        ? "retrying a rolled back child receipt does not notify an archived parent"
+        : "retrying a rolled back child receipt cancels the still-owned child once",
+      () =>
+        Effect.gen(function* () {
+          const h = yield* harness()
+          const child = yield* blocked()
+          const parentStarted = yield* Deferred.make<void>()
+          const releaseParent = yield* Deferred.make<void>()
+          const parent = Stream.unwrap(
+            Deferred.succeed(parentStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseParent)),
+              Effect.as(Stream.fromIterable(TestLLM.text("unrelated work finished", "finished"))),
+            ),
+          )
+          yield* h.llm.serve(
+            script({ reviewer: [child.response], build: [TestLLM.text("launched", "launch"), parent] }),
+          )
+          const launched = yield* h.call("call-launch")
+          yield* child.started
+          yield* h.sessions.prompt({ sessionID: h.parent.id, text: "Keep the parent busy" })
+          yield* Deferred.await(parentStarted)
+
+          const db = h.database.db
+          yield* db.run(sql`CREATE TRIGGER reject_deleted_receipt BEFORE UPDATE OF cancelled ON session_child
+        WHEN NEW.cancelled = 1 AND OLD.cancelled = 0
+        BEGIN SELECT RAISE(ABORT, 'fixture rejects child receipt commit'); END`)
+          const remove = h.sessions.remove(launched.link.child_id)
+          const failed = yield* remove.pipe(Effect.exit)
+          if (Exit.isSuccess(failed)) return yield* Effect.die("Expected retention to roll back")
+          expect(Cause.pretty(failed.cause)).toContain("fixture rejects child receipt commit")
+          expect(yield* h.execution.isActive(launched.link.child_id)).toBe(true)
+          expect(yield* h.store.get(launched.link.child_id)).toBeDefined()
+          expect(yield* retainedReports(h)).toEqual([])
+          const link = yield* db
+            .select()
+            .from(SessionChildTable)
+            .where(eq(SessionChildTable.prompt_id, launched.link.prompt_id))
+            .get()
+          expect(link?.cancelled).toBe(false)
+          const job = (yield* h.jobs.pendingBackground).find((row) => row.id === launched.jobID)
+          expect(job).toMatchObject({ notificationID: launched.link.notification_id })
+          expect(job?.status).not.toBe("cancelled")
+
+          yield* db.run(sql`DROP TRIGGER reject_deleted_receipt`)
+          if (archiveParent) yield* h.sessions.archive(h.parent.id)
+          yield* remove
+          expect(yield* h.store.get(launched.link.child_id)).toBeUndefined()
+          expect(yield* h.sessions.inbox(h.parent.id)).toEqual([])
+          const calls = (yield* h.llm.requests()).length
+          if (archiveParent) {
+            expect(yield* retainedReports(h)).toEqual([])
+            yield* Deferred.succeed(releaseParent, undefined)
+            yield* h.sessions.wait(h.parent.id)
+            expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
+            expect(yield* h.llm.requests()).toHaveLength(calls)
+            expect(yield* h.jobs.pendingBackground).toEqual([])
+            return
+          }
+          expect(yield* retainedReports(h)).toMatchObject([
+            { id: launched.link.notification_id, payload: { metadata: { state: "cancelled" } } },
+          ])
+          yield* Deferred.succeed(releaseParent, undefined)
+          yield* waitForReports(h, h.parent.id, 1)
+          expect(yield* deliveredReports(h, h.parent.id)).toEqual([
+            expect.objectContaining({
+              id: launched.link.notification_id,
+              metadata: expect.objectContaining({ state: "cancelled" }),
+            }),
+          ])
+          expect(yield* h.llm.requests()).toHaveLength(calls + 1)
+          expect(yield* h.jobs.pendingBackground).toEqual([])
+        }),
+    )
+  e2e.live("deletion rolls back the successor stop and receipt together", () =>
+    Effect.gen(function* () {
+      const aboutToStop = yield* Deferred.make<void>()
+      const allowStop = yield* Deferred.make<void>()
+      const interrupts = SessionExecution.node.mapLayer((layer) =>
+        Layer.effect(
+          SessionExecution.Service,
+          Effect.gen(function* () {
+            const execution = yield* SessionExecution.Service
+            const interrupt: typeof execution.interrupt = (id, options) =>
+              Deferred.succeed(aboutToStop, undefined).pipe(
+                Effect.flatMap((first) => (first ? Deferred.await(allowStop) : Effect.void)),
+                Effect.andThen(execution.interrupt(id, options)),
+              )
+            return { ...execution, interrupt }
+          }),
+        ).pipe(Layer.provide(layer)),
+      )
+      const h = yield* harness({ replacements: [SessionExecution.node.replace(interrupts)] })
+      const first = yield* blocked()
+      const second = yield* blocked()
+      const parentStarted = yield* Deferred.make<void>()
+      const releaseParent = yield* Deferred.make<void>()
+      const parent = Stream.unwrap(
+        Deferred.succeed(parentStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseParent)),
+          Effect.as(Stream.fromIterable(TestLLM.text("unrelated work finished", "finished"))),
+        ),
+      )
+      yield* h.llm.serve(
+        script({ reviewer: [first.response, second.response], build: [TestLLM.text("launched", "launch"), parent] }),
+      )
+      const launched = yield* h.call("call-launch")
+      const childID = launched.link.child_id
+      yield* first.started
+      yield* h.sessions.prompt({ sessionID: h.parent.id, text: "Keep the parent busy" })
+      yield* Deferred.await(parentStarted)
+      const db = h.database.db
+      const generation = db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, childID))
+        .get()
+      const g1 = yield* generation
+      const deleting = yield* h.sessions.remove(childID).pipe(Effect.exit, Effect.forkScoped)
+      yield* Deferred.await(aboutToStop)
+      const g2 = yield* Effect.gen(function* () {
+        expect(yield* h.execution.interrupt(childID)).toBe(true)
+        yield* h.execution.awaitIdle(childID)
+        yield* h.execution.resume(childID).pipe(Effect.exit, Effect.forkScoped)
+        yield* second.started
+        const g2 = yield* generation
+        expect(g2?.fence).toBeGreaterThan(g1?.fence ?? 0)
+        yield* db.run(sql`CREATE TRIGGER reject_successor_receipt BEFORE UPDATE OF cancelled ON session_child
+          WHEN NEW.cancelled = 1 AND OLD.cancelled = 0
+          BEGIN SELECT RAISE(ABORT, 'fixture rejects successor receipt commit'); END`)
+        return g2
+      }).pipe(Effect.ensuring(Deferred.succeed(allowStop, undefined)))
+      const failed = yield* Fiber.join(deleting)
+      if (Exit.isSuccess(failed)) return yield* Effect.die("Expected retention to roll back")
+      expect(Cause.pretty(failed.cause)).toContain("fixture rejects successor receipt commit")
+      const afterFailure = yield* generation
+      expect(yield* retainedReports(h)).toEqual([])
+      yield* db.run(sql`DROP TRIGGER reject_successor_receipt`)
+      yield* h.sessions.remove(childID)
+      expect(yield* retainedReports(h)).toMatchObject([
+        { id: launched.link.notification_id, payload: { metadata: { state: "cancelled" } } },
+      ])
+      expect(afterFailure).toMatchObject({ id: g2?.id, fence: g2?.fence, desired_active: true })
+      expect(yield* h.store.get(childID)).toBeUndefined()
+      expect(yield* h.sessions.inbox(h.parent.id)).toEqual([])
+      yield* Deferred.succeed(releaseParent, undefined)
+      yield* waitForReports(h, h.parent.id, 1)
+      expect(yield* deliveredReports(h, h.parent.id)).toEqual([
+        expect.objectContaining({
+          id: launched.link.notification_id,
+          metadata: expect.objectContaining({ state: "cancelled" }),
+        }),
+      ])
+    }),
   )
 })

@@ -99,6 +99,7 @@ import m96 from "./migration/20261116213417_automation_active_index.js"
 import m97 from "./migration/20261119211416_machine.js"
 import m98 from "./migration/20261120004954_machine-key.js"
 import m99 from "./migration/20261123115523_space.js"
+import m100 from "./migration/20261211154827_deleted_child_report.js"
 
 export const migrations = [
   m00,
@@ -201,4 +202,5 @@ export const migrations = [
   m97,
   m98,
   m99,
+  m100,
 ] satisfies DatabaseMigration.Migration[]
