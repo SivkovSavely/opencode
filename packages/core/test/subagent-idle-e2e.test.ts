@@ -1206,6 +1206,82 @@ describe("subagent idle reports end to end", () => {
     }),
   )
 
+  e2e.live("Stop durably cancels a committed exact notice before start dispatch returns", () =>
+    Effect.gen(function* () {
+      const start = yield* noticeStart("after")
+      const h = yield* harness({ replacements: [start.replacement] })
+      const link = yield* launchBlockedChild(h)
+      const peer = yield* h.sessions.create({ location: h.location, model: h.parent.model })
+      const blockedPeer = yield* blocked()
+      yield* h.llm.serve(script({ build: [blockedPeer.response] }))
+      yield* h.sessions.prompt({ sessionID: peer.id, text: "Run independently" })
+      yield* blockedPeer.started
+      const count = (yield* h.llm.requests()).length
+      const owner = h.database.db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, h.parent.id))
+        .get()
+
+      start.arm()
+      yield* h.sessions.remove(link.child_id)
+      yield* start.reached
+      yield* Effect.gen(function* () {
+        const committed = yield* owner
+        expect(committed?.desired_active).toBe(true)
+        expect(yield* h.store.message(link.notification_id)).toBeDefined()
+        expect(yield* h.execution.interrupt(h.parent.id).pipe(Effect.timeout("3 seconds"))).toBe(true)
+        expect(yield* owner).toMatchObject({ id: committed?.id, fence: committed?.fence, desired_active: false })
+        expect(yield* h.execution.isActive(h.parent.id)).toBe(true)
+        expect(yield* h.execution.interrupt(peer.id).pipe(Effect.timeout("3 seconds"))).toBe(true)
+        yield* h.execution.awaitIdle(peer.id).pipe(Effect.timeout("3 seconds"))
+      }).pipe(Effect.ensuring(start.release))
+
+      yield* h.execution.awaitIdle(h.parent.id)
+      expect(yield* owner).toMatchObject({ state: "cancelled", desired_active: false })
+      expect((yield* claims(h))[h.parent.id]).toBe(false)
+      expect(yield* h.llm.requests()).toHaveLength(count)
+    }),
+  )
+
+  e2e.live("Resume joining an exact notice cannot authorize an advisory wake after Stop", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      const model = yield* blocked()
+      yield* h.llm.serve(script({ build: [model.response] }))
+      const notice = yield* h.sessions.synthetic({ sessionID: h.parent.id, text: "Exact notice", resume: false })
+      const notifying = yield* h.execution.notify(h.parent.id, notice.id).pipe(Effect.forkScoped)
+      yield* model.started
+      const resuming = yield* h.execution.resume(h.parent.id).pipe(Effect.forkScoped({ startImmediately: true }))
+      resuming.currentDispatcher.flush()
+      expect(resuming.pollUnsafe()).toBeUndefined()
+
+      expect(yield* h.execution.interrupt(h.parent.id)).toBe(true)
+      expect(Exit.isFailure(yield* Fiber.await(resuming))).toBe(true)
+      expect(Exit.isFailure(yield* Fiber.await(notifying))).toBe(true)
+      yield* h.execution.awaitIdle(h.parent.id)
+      const owner = h.database.db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, h.parent.id))
+        .get()
+      const stopped = yield* owner
+      expect(stopped).toMatchObject({ state: "cancelled", desired_active: false })
+
+      const count = (yield* h.llm.requests()).length
+      const advisory = yield* h.sessions.synthetic({ sessionID: h.parent.id, text: "Unrelated advisory input" })
+      yield* h.execution.awaitIdle(h.parent.id)
+      expect(yield* owner).toEqual(stopped)
+      expect(yield* h.store.message(advisory.id)).toBeUndefined()
+      expect(yield* h.llm.requests()).toHaveLength(count)
+
+      const user = yield* h.sessions.prompt({ sessionID: h.parent.id, text: "New user input after Stop" })
+      yield* h.execution.awaitIdle(h.parent.id)
+      expect(yield* h.store.message(user.id)).toBeDefined()
+      expect(yield* owner).toMatchObject({ state: "completed", desired_active: false })
+    }),
+  )
+
   e2e.live("a failed exact report promotion rolls back its execution claim", () =>
     Effect.gen(function* () {
       const admitted = yield* Deferred.make<void>()

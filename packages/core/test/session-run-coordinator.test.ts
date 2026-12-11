@@ -662,7 +662,9 @@ describe("SessionRunCoordinator", () => {
       const cleanupGate = yield* Deferred.make<void>()
       const secondStarted = yield* Deferred.make<void>()
       const forces: boolean[] = []
+      const starts: boolean[] = []
       const coordinator = yield* SessionRunCoordinator.make<string, never>({
+        started: (_key, claimUserIntent) => claimUserIntent().pipe(Effect.map((user) => void starts.push(user))),
         drain: (_key, force) => {
           forces.push(force)
           return forces.length === 1
@@ -680,14 +682,132 @@ describe("SessionRunCoordinator", () => {
       yield* Deferred.await(firstStarted)
       const interrupt = yield* coordinator.interrupt("session").pipe(Effect.forkChild)
       yield* Deferred.await(cleanupStarted)
-      const resumed = yield* coordinator.run("session").pipe(Effect.forkChild)
+      const resumed = yield* coordinator.run("session", true).pipe(Effect.forkChild({ startImmediately: true }))
       yield* Deferred.succeed(cleanupGate, undefined)
       yield* Effect.all([Fiber.join(interrupt), Fiber.join(resumed)])
       yield* Deferred.await(secondStarted)
 
       expect(forces).toEqual([false, true])
+      expect(starts).toEqual([false, true])
     }),
   )
+
+  for (const outcome of ["handoff", "caller cancellation", "later Stop"] as const)
+    it.effect(`scopes Resume authorization against a cleanup advisory wake (${outcome})`, () =>
+      Effect.gen(function* () {
+        const running = yield* Deferred.make<void>()
+        const cleaning = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const starts: boolean[] = []
+        const drains: { force: boolean; scope: SessionInbox.Promotable }[] = []
+        const coordinator = yield* SessionRunCoordinator.make<string, never, "user">({
+          started: (_key, claimUserIntent) => claimUserIntent().pipe(Effect.map((user) => void starts.push(user))),
+          drain: (_key, force, scope) =>
+            Effect.sync(() => drains.push({ force, scope })).pipe(
+              Effect.flatMap((count) =>
+                count === 1 ? Deferred.succeed(running, undefined).pipe(Effect.andThen(Effect.never)) : Effect.void,
+              ),
+            ),
+          settled: (_key, _exit, reason) =>
+            reason === "user"
+              ? Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release)))
+              : Effect.void,
+        })
+
+        const resume = yield* Effect.gen(function* () {
+          yield* coordinator.wake("session")
+          yield* Deferred.await(running)
+          expect(yield* coordinator.interrupt("session", "user")).toBe(true)
+          yield* Deferred.await(cleaning)
+          const resume = yield* coordinator.run("session", true).pipe(Effect.forkChild({ startImmediately: true }))
+          resume.currentDispatcher.flush()
+          expect(resume.pollUnsafe()).toBeUndefined()
+
+          yield* coordinator.wake("session", "steer", false)
+          if (outcome === "caller cancellation") yield* Fiber.interrupt(resume)
+          if (outcome === "later Stop") expect(yield* coordinator.interrupt("session", "user")).toBe(false)
+          return resume
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+
+        expect(Exit.isSuccess(yield* Fiber.await(resume))).toBe(outcome === "handoff")
+        yield* coordinator.awaitIdle("session")
+        expect(starts).toEqual(outcome === "later Stop" ? [false] : [false, outcome === "handoff"])
+        expect(drains.slice(1)).toEqual(
+          outcome === "later Stop"
+            ? []
+            : outcome === "handoff"
+              ? [{ force: true, scope: "input" }]
+              : [{ force: false, scope: "steer" }],
+        )
+
+        yield* coordinator.wake("session", "steer", false)
+        yield* coordinator.awaitIdle("session")
+        expect(starts.at(-1)).toBe(false)
+        expect(drains.at(-1)).toEqual({ force: false, scope: "steer" })
+      }),
+    )
+
+  for (const order of ["before claim", "after claim", "Stop before claim"] as const)
+    it.effect(`scopes Resume to the current advisory startup (${order})`, () =>
+      Effect.gen(function* () {
+        const beforeClaim = yield* Deferred.make<void>()
+        const releaseClaim = yield* Deferred.make<void>()
+        const claimed = yield* Deferred.make<void>()
+        const finishStart = yield* Deferred.make<void>()
+        const claims: boolean[] = []
+        let attempts = 0
+        let drains = 0
+        const coordinator = yield* SessionRunCoordinator.make<string, never, "user">({
+          started: (_key, claimUserIntent) =>
+            Effect.gen(function* () {
+              if (++attempts !== 1) {
+                claims.push(yield* claimUserIntent())
+                return
+              }
+              yield* Deferred.succeed(beforeClaim, undefined)
+              yield* Deferred.await(releaseClaim)
+              claims.push(yield* claimUserIntent())
+              yield* Deferred.succeed(claimed, undefined)
+              yield* Deferred.await(finishStart)
+            }),
+          drain: () => Effect.sync(() => void drains++),
+        })
+
+        const resume = yield* Effect.gen(function* () {
+          yield* coordinator.wake("session")
+          yield* Deferred.await(beforeClaim)
+          if (order === "after claim") {
+            yield* Deferred.succeed(releaseClaim, undefined)
+            yield* Deferred.await(claimed)
+          }
+          const resume = yield* coordinator.run("session", true).pipe(Effect.forkChild({ startImmediately: true }))
+          resume.currentDispatcher.flush()
+          expect(resume.pollUnsafe()).toBeUndefined()
+          if (order === "Stop before claim") expect(yield* coordinator.interrupt("session", "user")).toBe(true)
+          return resume
+        }).pipe(
+          Effect.ensuring(
+            Deferred.succeed(releaseClaim, undefined).pipe(Effect.andThen(Deferred.succeed(finishStart, undefined))),
+          ),
+        )
+
+        const exit = yield* Fiber.await(resume)
+        if (order === "Stop before claim") {
+          expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+          expect(claims).toEqual([])
+          expect(drains).toBe(0)
+        } else {
+          expect(Exit.isSuccess(exit)).toBe(true)
+          expect(claims).toEqual([order === "before claim"])
+          expect(drains).toBe(1)
+        }
+
+        yield* coordinator.wake("session")
+        yield* coordinator.awaitIdle("session")
+        expect(claims).toEqual(order === "Stop before claim" ? [false] : [order === "before claim", false])
+        expect(attempts).toBe(2)
+      }),
+    )
 
   it.effect("starts one follow-up when a wake races with failure", () =>
     Effect.gen(function* () {
@@ -839,7 +959,7 @@ describe("SessionRunCoordinator", () => {
       expect(settled).toHaveLength(0)
       expect(Array.from(yield* coordinator.active)).toEqual(["session"])
       expect(yield* coordinator.isActive("session")).toBe(true)
-      // Repeating the interrupt during cleanup stays an immediate no-op.
+      // Repeating the interrupt does not signal the same owner twice or wait for cleanup.
       yield* coordinator.interrupt("session", "user")
 
       yield* Deferred.await(cleanupStarted)

@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { Context, Effect, Layer, Scope, Exit } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer, Scope, Exit } from "effect"
 import path from "node:path"
 import { Global } from "@opencode/util/global"
 import { Session } from "@opencode/schema/session"
@@ -8,6 +8,7 @@ import { eq, sql } from "drizzle-orm"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
+import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { SessionExecutionTable, SessionRecoveryDecisionTable } from "@opencode/core/session/execution/sql"
 import { ExecutionRecovery } from "@opencode/core/session/execution/recovery"
 import { SessionTable } from "@opencode/core/session/sql"
@@ -18,6 +19,83 @@ import { AbsolutePath } from "@opencode/schema/schema"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(AppNodeBuilder.build(Database.node))
+
+for (const order of ["during ownership read", "after advisory refusal", "Stop after refusal"] as const)
+  it.effect(`a Resume survives cancelled ownership admission (${order})`, () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const id = yield* seed(db)
+      const paused = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const pause = Deferred.succeed(paused, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      let pauseRead = false
+      const owner = yield* SessionExecutionStore.make(
+        new Proxy(db, {
+          get(target, key, receiver) {
+            // oxlint-disable-next-line no-restricted-globals -- Preserve the real Drizzle handle for other operations.
+            if (key !== "get") return Reflect.get(target, key, receiver)
+            return <T>(query: Parameters<typeof db.get>[0]) => {
+              const read = target.get<T>(query)
+              if (!pauseRead) return read
+              pauseRead = false
+              // Pause on the first read inside ownership.begin, not before calling it.
+              return pause.pipe(Effect.andThen(read))
+            }
+          },
+        }),
+      )
+      const initial = yield* owner.begin(id)
+      if (!initial) return yield* Effect.die("Missing seed permit")
+      expect(yield* owner.cancel(initial)).toBe(true)
+      expect(yield* owner.settle(initial, "cancelled")).toBe(true)
+
+      const refused = new Error("Advisory claim refused")
+      let attempts = 0
+      let drains = 0
+      const coordinator = yield* SessionRunCoordinator.make<Session.ID, never, "user">({
+        started: (id, claimUserIntent) =>
+          Effect.gen(function* () {
+            attempts++
+            const permit = yield* db.transaction(() => owner.begin(id, false, claimUserIntent)).pipe(Effect.orDie)
+            if (!permit) return yield* Effect.die(refused)
+            // Keep the row cancelled so the next unrelated advisory must still be refused.
+            expect(yield* owner.settle(permit, "cancelled")).toBe(true)
+          }),
+        drain: () => Effect.sync(() => void drains++),
+        settled: () => (attempts === 1 && order !== "during ownership read" ? pause : Effect.void),
+      })
+
+      const resume = yield* Effect.gen(function* () {
+        pauseRead = order === "during ownership read"
+        yield* coordinator.wake(id)
+        yield* Effect.raceFirst(
+          Deferred.await(paused),
+          coordinator.awaitIdle(id).pipe(Effect.andThen(Effect.die("Advisory startup did not reach the gate"))),
+        )
+        const resume = yield* coordinator.run(id, true).pipe(Effect.forkChild({ startImmediately: true }))
+        resume.currentDispatcher.flush()
+        expect(resume.pollUnsafe()).toBeUndefined()
+        if (order === "Stop after refusal") expect(yield* coordinator.interrupt(id, "user")).toBe(false)
+        return resume
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+
+      const exit = yield* Fiber.await(resume)
+      const stopped = order === "Stop after refusal"
+      expect(Exit.isSuccess(exit)).toBe(!stopped)
+      yield* coordinator.awaitIdle(id)
+      const expectedAttempts = order === "after advisory refusal" ? 2 : 1
+      expect(attempts).toBe(expectedAttempts)
+      expect(drains).toBe(stopped ? 0 : 1)
+      const row = yield* owner.read(id)
+      expect(row).toMatchObject({ state: "cancelled", desired_active: false, fence: initial.fence + (stopped ? 0 : 1) })
+
+      yield* coordinator.wake(id)
+      yield* coordinator.awaitIdle(id)
+      expect(attempts).toBe(expectedAttempts + 1)
+      expect(drains).toBe(stopped ? 0 : 1)
+      expect(yield* owner.read(id)).toEqual(row)
+    }),
+  )
 
 it.effect("available legacy runtime rows are losslessly classified before execution ownership can be created", () =>
   Effect.gen(function* () {

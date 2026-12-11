@@ -103,8 +103,10 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
   const begin = Effect.fn("SessionExecutionStore.begin")(function* (
     sessionID: SessionSchema.ID,
     recovery = false,
-    user = false,
+    userIntent: boolean | ((required: boolean) => Effect.Effect<boolean>) = false,
   ) {
+    const authorize = (required: boolean) =>
+      typeof userIntent === "function" ? userIntent(required) : Effect.succeed(userIntent)
     if (yield* SessionRetirement.blockingRoot(db, sessionID)) return undefined
     const previous = yield* read(sessionID)
     if (
@@ -121,6 +123,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
     if (!previous) {
       // A timestamp cannot establish who owned an older native claim. Keep its evidence intact.
       if (session.time_suspended !== null || recovery) return undefined
+      yield* authorize(false)
       return yield* db
         .insert(SessionExecutionTable)
         .select(
@@ -138,12 +141,15 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
     if (previous.directory !== session.directory || previous.workspace_id !== session.workspace_id) return undefined
     if (recovery && (!previous.desired_active || previous.state === "recovery_needed")) return undefined
     if (previous.state === "recovery_needed") return undefined
-    if (!previous.desired_active && previous.state !== "completed" && !user) return undefined
-    if (previous.state === "parked" && !recovery && !user) return undefined
     const active = previous.state === "active" || previous.state === "retry_wait"
     const crash = active && (yield* liveness(previous.process)) === "dead"
     if (active && (!recovery || !crash)) return undefined
     const exhausted = crash && previous.crash_attempts >= 3
+    const requiresUser =
+      (!previous.desired_active && previous.state !== "completed") || (previous.state === "parked" && !recovery)
+    // Sample intent after the asynchronous reads. Only a refusal based on intent can hand off to a late Resume.
+    const user = yield* authorize(requiresUser)
+    if (requiresUser && !user) return undefined
     const row = yield* db
       .update(SessionExecutionTable)
       .set({
