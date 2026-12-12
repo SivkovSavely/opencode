@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { once } from "node:events"
 import { EOL } from "node:os"
 import { PassThrough } from "node:stream"
-import { rawRequest, resolveOperation, writeBody } from "./api"
+import { writeBody } from "../../api/transport"
+import { rawRequest, resolveOperation } from "./api"
 
 describe("api request resolution", () => {
   test("resolves an operation ID with path and query parameters", () => {

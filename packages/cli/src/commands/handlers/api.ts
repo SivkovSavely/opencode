@@ -1,18 +1,8 @@
-import { open, type FileHandle } from "node:fs/promises"
-import { EOL } from "node:os"
 import { Effect, Option, Redacted } from "effect"
 import { Commands, Server } from "../commands"
 import { Runtime } from "../../framework/runtime"
 import { catalog, type ApiInput } from "../../api/commands"
-import {
-  interpolate,
-  passwordValue,
-  prepare,
-  rawRequest,
-  safePath,
-  safeServer,
-  validateRequestOptions,
-} from "../../api/request"
+import { interpolate, passwordValue, prepare, rawRequest, safeServer, validateRequestOptions } from "../../api/request"
 import { operationEntries, unsupportedWebSocket } from "../../api/catalog"
 import type { ApiDocument } from "../../api/types"
 import { Env } from "../../env"
@@ -129,50 +119,15 @@ export default Runtime.handler(
       : prepared
     if (!request) return yield* Effect.fail(new Error("Expected METHOD /path or an operation ID"))
     yield* Effect.tryPromise({
-      try: async (signal) => {
-        const output = Option.getOrUndefined(input.output)
-        if (legacy && !input.raw && !input.compact) {
-          const { Service } = await import("@opencode/client/effect/service")
-          const base = safeServer(server.endpoint.url)
-          const url = new URL(safePath(request.path), base)
-          if (url.origin !== base.origin) throw new Error("Request cannot change server origin")
-          const headers = new Headers(Service.headers(server.endpoint))
-          request.headers.forEach((value, name) => headers.set(name, value))
-          const controller = new AbortController()
-          const abort = () => controller.abort(new Error("Request interrupted"))
-          const file = output ? await open(output, "w") : undefined
-          process.once("SIGINT", abort)
-          process.once("SIGTERM", abort)
-          try {
-            const response = await fetch(url, {
-              method: request.method,
-              headers,
-              body: request.body instanceof Uint8Array ? new Uint8Array(request.body) : request.body,
-              redirect: "manual",
-              signal: AbortSignal.any([signal, controller.signal, AbortSignal.timeout(input.timeout)]),
-            })
-            await writeBody(response.body, file ?? process.stdout)
-            if (!response.ok) {
-              process.stderr.write(`HTTP ${response.status} ${response.statusText}${EOL}`)
-              process.exitCode = 1
-            }
-          } finally {
-            controller.abort()
-            process.off("SIGINT", abort)
-            process.off("SIGTERM", abort)
-            await file?.close()
-          }
-          return
-        }
-        return execute(server.endpoint, request, {
+      try: (signal) =>
+        execute(server.endpoint, request, {
           compact: input.compact,
           raw: input.raw,
           legacy,
-          output,
+          output: Option.getOrUndefined(input.output),
           timeout: input.timeout,
           signal,
-        })
-      },
+        }),
       catch: (cause) =>
         new Error(
           cause instanceof Error ? cause.message.replaceAll(password || "\0", "[redacted]") : "API request failed",
@@ -180,33 +135,6 @@ export default Runtime.handler(
     })
   }),
 )
-
-// Write each chunk as it arrives so streaming responses such as `/api/event` show up before they end. A stream like that
-// never ends on its own, so stop reading once the output closes (`| head -1`).
-export async function writeBody(body: ReadableStream<Uint8Array> | null, output: NodeJS.WritableStream | FileHandle) {
-  if (!body) return
-  const reader = body.getReader()
-  const stop = () => void reader.cancel().catch(() => {})
-  const stream = "writeFile" in output ? undefined : output
-  stream?.once("error", stop).once("close", stop)
-  let last: number | undefined
-  try {
-    while (true) {
-      const result = await reader.read()
-      if (result.done) break
-      if (result.value.length === 0) continue
-      if ("writeFile" in output) await output.writeFile(result.value)
-      else output.write(result.value)
-      last = result.value[result.value.length - 1]
-    }
-    if (last === undefined || last === 0x0a) return
-    if ("writeFile" in output) await output.writeFile(EOL)
-    else if (output.writable) output.write(EOL)
-  } finally {
-    stream?.off("error", stop).off("close", stop)
-    reader.releaseLock()
-  }
-}
 
 async function writeDocument(value: unknown, input: ApiInput) {
   const text = JSON.stringify(value, null, input.compact ? undefined : 2) + "\n"

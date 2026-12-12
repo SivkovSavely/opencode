@@ -647,6 +647,19 @@ describe("HTTP, SSE and completion transports", () => {
     }
   })
 
+  test("bare API transport preserves response bytes before appending the native newline", async () => {
+    await using dir = await tmpdir()
+    const bytes = new Uint8Array([0xff, 0x00, 0x41])
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(bytes) })
+    const output = `${dir.path}/response`
+    await execute(
+      { url: server.url.origin },
+      { method: "GET", path: "/bytes", headers: new Headers(), transport: "http" },
+      { legacy: true, output, timeout: 2000 },
+    )
+    expect(await Bun.file(output).bytes()).toEqual(new Uint8Array([...bytes, ...new TextEncoder().encode(EOL)]))
+  })
+
   test("real endless SSE writes immediately and aborts cleanly; PTY fails honestly", async () => {
     await using dir = await tmpdir()
     const cancelled = Promise.withResolvers<void>()

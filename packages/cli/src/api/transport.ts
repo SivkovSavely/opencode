@@ -1,4 +1,4 @@
-import { open } from "node:fs/promises"
+import { open, type FileHandle } from "node:fs/promises"
 import { EOL } from "node:os"
 import type { Endpoint } from "@opencode/client/effect/service"
 import { Service } from "@opencode/client/effect/service"
@@ -61,14 +61,11 @@ export async function execute(endpoint: Endpoint, request: PreparedRequest, opti
       redirect: "manual",
       signal,
     })
-    // Bare native requests print the server's text, including HTTP error bodies.
-    const text = options.legacy && !options.raw && !options.compact
-    if (text) {
-      const body = await response.text()
-      if (body) await write(body + (body.endsWith(EOL) ? "" : EOL))
-    }
+    // Bare native requests stream the response unchanged, including HTTP error bodies.
+    const bare = options.legacy && !options.raw && !options.compact
+    if (bare) await writeBody(response.body, file ?? process.stdout)
     if (!response.ok) {
-      if (!text) await response.body?.cancel()
+      if (!bare) await response.body?.cancel()
       if (options.legacy) {
         process.stderr.write(`HTTP ${response.status} ${response.statusText}${EOL}`)
         process.exitCode = 1
@@ -78,7 +75,7 @@ export async function execute(endpoint: Endpoint, request: PreparedRequest, opti
         `HTTP ${response.status} ${response.statusText}${response.status === 401 ? "; server password required or rejected (Basic username opencode)" : ""}`,
       )
     }
-    if (text || !response.body) return
+    if (bare || !response.body) return
     if (options.raw || request.transport === "sse" || !response.headers.get("content-type")?.includes("json")) {
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
@@ -123,5 +120,31 @@ export async function execute(endpoint: Endpoint, request: PreparedRequest, opti
     process.off("SIGINT", abort)
     process.off("SIGTERM", abort)
     await file?.close()
+  }
+}
+
+// An idle event stream may never send another chunk after the output closes (`| head -1`).
+export async function writeBody(body: ReadableStream<Uint8Array> | null, output: NodeJS.WritableStream | FileHandle) {
+  if (!body) return
+  const reader = body.getReader()
+  const stop = () => void reader.cancel().catch(() => {})
+  const stream = "writeFile" in output ? undefined : output
+  stream?.once("error", stop).once("close", stop)
+  let last: number | undefined
+  try {
+    while (true) {
+      const result = await reader.read()
+      if (result.done) break
+      if (result.value.length === 0) continue
+      if ("writeFile" in output) await output.writeFile(result.value)
+      else output.write(result.value)
+      last = result.value[result.value.length - 1]
+    }
+    if (last === undefined || last === 0x0a) return
+    if ("writeFile" in output) await output.writeFile(EOL)
+    else if (output.writable) output.write(EOL)
+  } finally {
+    stream?.off("error", stop).off("close", stop)
+    reader.releaseLock()
   }
 }

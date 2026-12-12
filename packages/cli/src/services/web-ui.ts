@@ -16,19 +16,19 @@ export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest
       const url = URL.parse(request.url, "http://localhost")
+      const apiPath = url?.pathname === "/api" || url?.pathname.startsWith("/api/")
       // Serve the web shell before API authentication so a signed-out browser gets the app's sign-in screen.
       if (
         !url ||
         request.url.startsWith("//") ||
-        url.pathname === "/api" ||
-        url.pathname.startsWith("/api/") ||
+        apiPath ||
         url.pathname.startsWith("/auth/") ||
         url.pathname === "/openapi.json"
       )
         return yield* api.pipe(
           Effect.catchIf(isRouteNotFound, () =>
             Effect.succeed(
-              url.pathname === "/api" || url.pathname.startsWith("/api/")
+              apiPath
                 ? HttpServerResponse.jsonUnsafe(
                     { _tag: "NotFoundError", message: "API route not found" },
                     { status: 404 },
