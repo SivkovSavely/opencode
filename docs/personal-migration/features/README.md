@@ -5,7 +5,8 @@ Canonical entry point for requirements and current ownership. Read the [policy](
 ## Snapshot and interpretation
 
 - **Production remains `personal-v1.18.29`.** The published V2.2.5 source ends at `fc5533d9e7cf4927a60419a15992272c95890d3b`. Entries labeled V2.2.5 refer to the bounded runs recorded in that series, at the linked batch or feature revision, not a simultaneous run on its tip.
-- **Implementation snapshot:** `personal-v2.4.3`, code checkpoint `f205d01fd4ac7db06f3def660ca0769ad4bf93e3`. By default all entries below inherit **verification: unverified as a whole on this checkpoint** (retired: not applicable; undefined: blocked). There is positive evidence for subsets, including interim runs. See the [trial journal](../rebases/v2.2.5-to-v2.4.3.md) for precise limits. Development candidate only; the final Resume fix was tested, not independently re-reviewed. All three trial passes are spent. V2.5.1 is planned, not started here.
+- **Historical V2.4.3:** `personal-v2.4.3`, code checkpoint `f205d01fd4ac7db06f3def660ca0769ad4bf93e3`. By default all entries below inherit **verification: unverified as a whole on this checkpoint** (retired: not applicable; undefined: blocked). There is positive evidence for subsets, including interim runs. See the [trial journal](../rebases/v2.2.5-to-v2.4.3.md) for precise limits. Development candidate only; the final Resume fix was tested, not independently re-reviewed. All three trial passes are spent.
+- **V2.5.1 development candidate:** `trial-v251-rebase`, implementation `C` = `e5d65201a00eba03f8f054f7f4f1c063991c12f9`. Verification resets at this baseline: only the named checks below and in the [migration journal](../rebases/v2.4.3-to-v2.5.1.md) are evidenced, not blanket feature acceptance. The journal maps the older landmarks to current commits. Three new review passes used; the final nested-report fix was tested but not independently re-reviewed. No promotion or deployment.
 - **Implementation** is `complete` for the supported scope documented in the entry and its decision record, not proof of parity, absence of defects or certification. `partial` means only part exists; `missing` means absent; `blocked` identifies a prerequisite preventing progress; `superseded-by-native` retains the contract and tests without a custom implementation; `owner-retired` removes the obligation by explicit decision. Count: 33 bounded complete, one native (F019), one retired (F027), one partial (F036), three missing definitions (F037-F039). Unsupported scenarios and unresolved failures remain visible even for complete ports.
 - **Ownership** names the current behavior provider, not the test author. Mixed combines native and custom behavior or multiple delivery mechanisms; use the cited commit and journal for boundaries. Descriptions of current mechanisms (e.g. locks, drivers or process handoffs) locate enforcement, not a requirement to keep that design. Paths such as `core/test/...` are relative to [packages](../../../packages/). Listed tests are representative owners, **not** a claim that every case has a keeper or passed. Commit IDs in entry headers are replay-side landmarks, not necessarily every contributing patch.
 
@@ -54,14 +55,22 @@ Original C-01 to C-12, A-01 to A-44, D-01 to D-12. Preserve literal lookalikes, 
 - **Not in the replay:** unfinished V2.2.5 snapshot (37 modified, seven untracked) under `/home/savochek/.local/state/opencode-migration/`: `F036-recovery.d8pNc4.tar`, adjacent `F036-recovery.d8pNc4.tar.sha256` (SHA-256 `ecb18a266e70db698e5f82fd22c9133159a8d9ef476514979b1b7314c6f69779`), `F036-recovery.d8pNc4/HANDOFF.md`. See `history/authority/`, the archived `prompt-controls.md` crosswalk and `history/evidence/intent-final-{manifest,addendum}.json` there. Experimental admission, selection lifetime and prompt-intent work is unaccepted; command/WorkQueue precedence, races, Skill authorization, editors, persistence, client/schema failures and end-to-end proof remain open. Original B10 review transcript unavailable. Respect existing review limits in the handoff.
 - Complete directly on V2.5.1 when authorized, applying [plugin-first evaluation](../PLUGINS.md). Use the archive as reference, not a required patch series. Leave the V2.2.5 worktree untouched.
 
+**V2.5.1 verification ([C](../rebases/v2.4.3-to-v2.5.1.md)):** Partial. Only the committed `composer.spec.ts` literal regression (`2c81c32b97`) was in scope. Mock Chromium passed unselected model and Skill lookalikes as literal text (A-02/A-11/A-14). No archive recovery, new control port, selection persistence or execution acceptance. F007/F008 capture checks do not close this feature.
+
 ## F037
 
 Missing definition · blocked / not implemented. No authoritative name, V1 mapping, cases, tests or verification identified. See [ledger](../PORT-STATUS.md) line 1251: the recovered set ends at F036. Obtain authoritative specifications from the owner before assigning scope.
+
+**V2.5.1 verification ([C](../rebases/v2.4.3-to-v2.5.1.md)):** Blocked, outside the replay. No definition, implementation or cases to verify. Not retired.
 
 ## F038
 
 Missing definition · blocked / not implemented. Same source search and evidence gaps as [F037](#f037); requires its own authoritative definition.
 
+**V2.5.1 verification ([C](../rebases/v2.4.3-to-v2.5.1.md)):** Blocked, outside the replay. No definition, implementation or cases to verify. Not retired.
+
 ## F039
 
 Missing definition · blocked / not implemented. Same source search and evidence gaps as [F037](#f037); requires its own authoritative definition.
+
+**V2.5.1 verification ([C](../rebases/v2.4.3-to-v2.5.1.md)):** Blocked, outside the replay. No definition, implementation or cases to verify. Not retired.
