@@ -1,7 +1,41 @@
-import { expect, test } from "bun:test"
+import { expect, jest, test } from "bun:test"
 import { agent, model, renderLocal, session } from "../fixture/local"
 import { json } from "../fixture/tui-client"
 import path from "node:path"
+
+test.each([249, 250])("graceful exit fences a captured model and variant at %sms", async (elapsed) => {
+  const response = Promise.withResolvers<Response>()
+  const models = [model("first"), model("second", ["high"])]
+  await using setup = await renderLocal({
+    models,
+    fetch(url, request) {
+      if (url.pathname === "/api/session" && request.method === "POST") return response.promise
+    },
+  })
+  setup.local.model.set({ providerID: "provider", modelID: "second" })
+  setup.local.model.variant.set("high")
+  const created = setup.data.session.create({ agent: "build" })
+  setup.local.model.set({ providerID: "provider", modelID: "first" })
+  await setup.renderer.destroy()
+  jest.useFakeTimers()
+  const saving = setup.local.model.flush()
+  try {
+    jest.advanceTimersByTime(elapsed)
+  } finally {
+    jest.useRealTimers()
+  }
+  if (elapsed === 250) await expect(saving).rejects.toThrow("creation did not finish")
+  response.resolve(json({ data: session(created.id) }))
+  await expect(created.request).rejects.toThrow("closed")
+  if (elapsed === 249) await saving
+  await setup.local.model.flush()
+  const preferences = await Bun.file(path.join(setup.state, "model.json")).json()
+  if (elapsed === 250) return expect(JSON.stringify(preferences)).not.toContain(created.id)
+  await using restored = await renderLocal({ models, sessions: [session(created.id)], preferences })
+  await restored.data.session.sync(created.id)
+  restored.route.navigate({ type: "session", sessionID: created.id })
+  expect(restored.local.model.selection()).toEqual({ providerID: "provider", modelID: "second", variant: "high" })
+})
 
 test("an uncached session saves its latest pick when its project arrives after navigation", async () => {
   const models = [model("first"), model("second", ["high"])]

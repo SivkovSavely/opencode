@@ -108,6 +108,7 @@ import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "./context/k
 import { DialogVariant } from "./component/dialog-variant"
 import { DialogRuntimeLifecycle } from "./component/dialog-runtime-lifecycle"
 import { destroyRenderer, setTerminalTitle } from "./util/renderer"
+import { errorMessage } from "./util/error"
 import { cliErrorMessage, errorFormat } from "./util/error"
 import { AttentionProvider } from "./context/attention"
 import { StorageProvider, useStorage } from "./context/storage"
@@ -696,6 +697,7 @@ function App() {
   function arrive(id: string) {
     if (disposed || renderer.isDestroyed) return
     if (id) route.navigate({ type: "session", sessionID: id, prompt: startupPrompt })
+    else if (args.continue || args.fork) route.navigate({ type: "home", prompt: startupPrompt })
     setDestination(id)
   }
   createEffect(() => {
@@ -713,50 +715,44 @@ function App() {
   onMount(() => {
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
-      if (args.sessionID && !args.fork) arrive(args.sessionID)
-      if (!args.sessionID && !args.continue) arrive("")
+      if (args.sessionID && args.fork) return void fork(args.sessionID)
+      if (args.sessionID) return arrive(args.sessionID)
+      if (args.continue) return void resume()
+      arrive("")
     })
   })
 
-  let continued = false
-  createEffect(() => {
-    if (continued || !args.continue) return
-    continued = true
-    const location = data.location.default()
-    void client.api.session
-      .list({
+  async function resume() {
+    try {
+      const response = await client.api.session.list({
         limit: 1,
         order: "desc",
         parentID: null,
         archived: false,
-        directory: location.directory,
+        directory: data.location.default().directory,
       })
-      .then((response) => {
-        const match = response.data[0]?.id
-        if (disposed || renderer.isDestroyed) return
-        if (!match) return arrive("")
-        if (!args.fork) {
-          arrive(match)
-          return
-        }
-        void client.api.session
-          .fork({ sessionID: match })
-          .then((result) => arrive(result.id))
-          .catch(toast.error)
-      })
-      .catch(toast.error)
-  })
+      if (disposed || renderer.isDestroyed) return
+      if (response.data.length === 0) return arrive("")
+      const id = response.data[0]?.id
+      if (!id) throw new Error("Missing session ID")
+      if (args.fork) return fork(id)
+      arrive(id)
+    } catch (error) {
+      if (!disposed && !renderer.isDestroyed) toast.error(error)
+    }
+  }
 
-  // Handle --session with --fork once.
-  let forked = false
-  createEffect(() => {
-    if (forked || !args.sessionID || !args.fork) return
-    forked = true
-    void client.api.session
-      .fork({ sessionID: args.sessionID })
-      .then((result) => arrive(result.id))
-      .catch(toast.error)
-  })
+  async function fork(sessionID: string) {
+    try {
+      const result = await client.api.session.fork({ sessionID })
+      if (!result?.id) throw new Error("Missing fork ID")
+      arrive(result.id)
+    } catch (error) {
+      if (disposed || renderer.isDestroyed) return
+      toast.show({ variant: "error", title: "Failed to fork session", message: errorMessage(error) })
+      arrive("")
+    }
+  }
 
   // Opens the release highlights once after an update, but only into an idle home screen during startup.
   const storage = useStorage()
@@ -1501,7 +1497,7 @@ function App() {
                 <Match when={route.data.type === "home"}>
                   <Home />
                 </Match>
-                <Match when={route.data.type === "session"}>
+                <Match when={route.data.type === "session" && route.data.sessionID !== "dummy"}>
                   <Show when={route.data.type === "session" ? route.data.sessionID : undefined} keyed>
                     {(sessionID) => (
                       <SessionFrame

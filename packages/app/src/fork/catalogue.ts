@@ -287,7 +287,7 @@ export const copy = {
   "fork.F010.title": "Drain a server and reconnect in place",
   "fork.F010.upstream": "v2.5.1 has service controls and event reconnection, but no shared checkpoint confirmation in the two clients.",
   "fork.F010.change":
-    "Draining stops new execution while allowing inbox storage. Current work can park at safe checkpoints instead of being cancelled. On reconnect the Web tab refreshes history, status and models, and can retry a lost submission with the same item ID.",
+    "Draining stops new execution while allowing inbox storage. Current work can park at safe checkpoints instead of being cancelled. After restart the server staggers recovery so a backlog does not start all at once. On reconnect the Web tab refreshes history, status and models, and can retry a lost submission with the same item ID.",
   "fork.F010.usage":
     "Choose Restart server when safe or Shut down server when safe from the command palette. Confirm the named server, not just the session. Restart needs a supported supervisor. Acceptance is not completion: a held tool or question can delay shutdown indefinitely. Offline drafts remain editable but Send waits for reconnection.",
 

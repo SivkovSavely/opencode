@@ -20,7 +20,7 @@
 
 ## F010
 
-**Safe drain, responsive startup and terminal teardown**. **Disposition: retain native/fork lifecycle; partial startup and TUI delta.**
+**Safe drain, responsive startup and terminal teardown**. **Disposition: retain native/fork lifecycle with bounded startup and terminal teardown.**
 
 [Original F010](F009-F016.md#f010), L-01..18, A-01..48, D-01..08, B21 and [serving modes](../runtime-lifecycle.md). `report/features/F010.md`: V1 `O/server/{server,runtime-lifecycle,recovery}.ts`, `O/effect/instance-state.ts`, `tui/src/{app,context/local}.tsx`; `034efe896f`, `ecdca54b26`, `71d8abaa6a`, `73318662ac`.
 
@@ -28,7 +28,7 @@
 - **F010-R09-R16:** Proposed checks: abort first config read without poisoning reload (F050); persist sanitized terminal failure for pre-stream setup errors. Yield during large historical scans without project/plugin bootstrap; expand references only in claimed live setup. Gate global and target admission before dispatch; wait or explicitly refuse no-wait. V1 spaces successful active/waiting-child startup claims by 2 s, first immediate, two setup slots released at preparation or cleanup, separate two notification slots. Lost claims do not advance time. Not a global execution limit.
 - **F010-R17-R20:** Continue newest eligible root once, home only on definitive empty. Either fork path selects destination once or reports failure and goes home; no navigation or feedback after destruction. Preserve captured model/variant for pending creation, allow 250 ms on exit for IDs, reject late writes. SIGHUP clears title and disposes once; TUI exit is not server shutdown.
 
-**V2 and proof.** `app/src/shell/commands/runtime-lifecycle.tsx` and `tui/src/component/dialog-runtime-lifecycle.tsx` use the fork controls (`protocol/src/groups/runtime.ts`, `cli/src/server-process.ts`). `server/src/process.ts` forks the native restart sweep; `S/execution/restart.ts` still fans out final recoveries with unbounded concurrency. `S/execution.ts` permits alone do not prove V1 pacing. `core/src/location-services.ts` owns graph lifetime. `tui/src/app.tsx` uses a one-root server query, not partial snapshots; fork callbacks navigate on `result.id` and catch to toast. Check missing ID, teardown and `tui/src/component/prompt/index.tsx` creation races rather than porting a second cache.
+**T09 evidence.** The native restart sweep yields during backlog scans and spaces successful claims, with separate setup and notification limits. A 256-session scan, blocked preparation and lost claims were exercised. Core execution (118) and runner (292) tests passed, including a single persisted sanitized setup failure. Server, CLI and location checks plus an interrupted first configuration read passed (52). TUI continue/fork, disposal, SIGHUP and pending preference saves passed 120 cases across ten repetitions. Core and TUI package checks remain blocked by declaration diagnostics. These synthetic checks do not certify a production supervisor.
 
 `core/test/{session-execution,location-layer}.test.ts`, `{server,cli}/test/runtime-lifecycle.test.ts` and `tui/test/app-lifecycle.test.tsx` distinguish drain, replacement and title cleanup. Replay ACK/parking evidence is not supervised relaunch. Gate three candidates and blocked finalizers against a controlled clock. Decide pacing and preference parity with F009/F022/F050; exercise F006/F008/F011/F024/F035. Public commands could present controls; plugins cannot own pre-activation startup, listener exit, admission or renderer finalization.
 

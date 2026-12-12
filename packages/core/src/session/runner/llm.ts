@@ -97,6 +97,19 @@ const layer = Layer.effect(
         error: { type: "aborted", message: "Step interrupted" },
       })
 
+    // Execution persists the terminal error. Setup defects can contain private config or plugin data.
+    const setup = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.catchCause((cause): Effect.Effect<never, E | StepFailedError> => {
+          if (!Cause.hasDies(cause) || Cause.hasInterrupts(cause)) return Effect.failCause(cause)
+          return Effect.fail(
+            new StepFailedError({
+              error: { type: "session.setup", message: "Session setup failed before model execution" },
+            }),
+          )
+        }),
+      )
+
     // Each drain is one turn and starts its own trace, whatever fiber woke it.
     const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
       const sessionID = input.sessionID
@@ -117,7 +130,7 @@ const layer = Layer.effect(
         )
           return DrainResult.Complete()
       }
-      yield* plugins.awaitActivation
+      yield* setup(plugins.awaitActivation)
       const guard = input.execution?.guard.pipe(Effect.orDie) ?? Effect.void
       // Recheck after inbox/aggregate/SQL waits; interruption rolls control delivery back.
       const controlGuard = guard.pipe(Effect.andThen(input.execution?.checkpoint ?? Effect.void))
@@ -371,15 +384,15 @@ const layer = Layer.effect(
       saved?: SessionSchema.Info,
     ) {
       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
-      yield* plugins.awaitActivation
-      const selected = yield* context.select(sessionID, preview, saved)
+      yield* setup(plugins.awaitActivation)
+      const selected = yield* setup(context.select(sessionID, preview, saved))
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
       return selected
     })
 
     const loadContext = Effect.fn("SessionRunner.loadContext")(function* (selected: SessionContext.Selection) {
-      const loaded = yield* context.load(selected)
+      const loaded = yield* setup(context.load(selected))
       if (selected.replModeKey !== undefined && CodeModeRepl.needsEmptyNotice(loaded.messages)) {
         if (yield* repl.isEmpty(db, selected.session.id, selected.replModeKey)) {
           yield* bus.publish(SessionEvent.Synthetic, {
@@ -388,7 +401,7 @@ const layer = Layer.effect(
             description: "Code Mode REPL reset",
             metadata: { notice: CodeModeRepl.NOTICE_KIND },
           })
-          return yield* context.load(selected)
+          return yield* setup(context.load(selected))
         }
       }
       return loaded
@@ -422,7 +435,7 @@ const layer = Layer.effect(
         const loaded =
           initial ??
           (yield* prepareContext(sessionID, undefined, first.saved).pipe(
-            Effect.flatMap(retryAttempt === undefined ? loadContext : context.load),
+            Effect.flatMap(retryAttempt === undefined ? loadContext : (selected) => setup(context.load(selected))),
           ))
         initial = undefined
         const estimate = SessionCompaction.estimatePrompt(loaded)
@@ -468,6 +481,7 @@ const layer = Layer.effect(
             inputTokens: estimate,
           })
           .pipe(
+            setup,
             // The hook event holds every message from before images are bounded, screenshots included, and is a separate
             // copy once a plugin hook has rewritten it. The step and its tool callbacks live as long as the slowest tool,
             // so they keep only what they use.

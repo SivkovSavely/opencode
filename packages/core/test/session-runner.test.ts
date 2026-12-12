@@ -2506,6 +2506,23 @@ describe("SessionRunnerLLM", () => {
     expect((yield* s.messages)[0]).toMatchObject({ type: "assistant", agent: "reviewer" })
   })
 
+  for (const phase of ["activationHook", "modelResolveHook"] as const) {
+    scenario(`returns one sanitized execution failure for a pre-stream ${phase} defect`, function* (s) {
+      const prompt = yield* s.admit("Prepare model")
+      s[phase] = Effect.die(new Error("synthetic-secret /private/config"))
+      const result = yield* Effect.exit(s.resume)
+
+      expect(s.settlements.map(({ exit, reason }) => SessionExecution.terminal(exit, reason))).toEqual([
+        { type: "failed", error: { type: "session.setup", message: "Session setup failed before model execution" } },
+      ])
+      expect(Exit.isFailure(result)).toBe(true)
+      expect(s.requests).toHaveLength(0)
+      const pending = yield* SessionInbox.find(s.db, prompt.id)
+      expect(pending?.id).toBe(phase === "activationHook" ? prompt.id : undefined)
+      expect((yield* s.messages).map((message) => message.id)).toEqual(phase === "activationHook" ? [] : [prompt.id])
+    })
+  }
+
   scenario("fails before the model request when the selected agent is unavailable", function* (s) {
     yield* s.db
       .update(SessionTable)

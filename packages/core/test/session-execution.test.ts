@@ -6,6 +6,9 @@ import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
+import { EventTable } from "@opencode/core/event/sql"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
 import { HangDiagnostics } from "@opencode/core/hang-diagnostics"
 import { Agent } from "@opencode/core/agent"
@@ -120,6 +123,45 @@ const it = testEffect(fixture())
 const retirementIt = testEffect(fixture(retirementDatabase, Bus.configured({ persist: true })))
 
 describe("SessionExecution lifecycle", () => {
+  testEffect(
+    AppNodeBuilder.build(LayerNode.group([Database.node, SessionExecution.node, Session.node]), [
+      offlineModels,
+      Bus.node.replace(Bus.configured({ persist: true })),
+      Config.node.replace(Config.testLayer([])),
+      Watcher.node.replace(Watcher.configured({ enabled: false })),
+      PluginSupervisor.node.replace(Layer.empty),
+      Plugin.node.replace(
+        Layer.mock(Plugin.Service, { awaitActivation: Effect.die(new Error("synthetic-secret /private/config")) }),
+      ),
+    ]),
+  ).live("persists one redacted terminal failure for a pre-stream setup defect", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const execution = yield* SessionExecution.Service
+      const sessionID = Session.ID.create()
+      const directory = (yield* tmpdirScoped()).path
+      yield* seedSessions(database, [sessionID])
+      yield* database.db.update(SessionTable).set({ directory }).where(eq(SessionTable.id, sessionID)).run()
+      const result = yield* Effect.exit(execution.resume(sessionID))
+      yield* execution.awaitIdle(sessionID)
+
+      const events = yield* database.db
+        .select({ type: EventTable.type, data: EventTable.data })
+        .from(EventTable)
+        .where(eq(EventTable.aggregate_id, sessionID))
+        .all()
+      const terminals = events.filter((event) => /^session\.execution\.(failed|succeeded|interrupted)\b/.test(event.type))
+      expect(terminals).toHaveLength(1)
+      expect(terminals[0]?.type).toStartWith("session.execution.failed")
+      expect(terminals[0]?.data.error).toEqual({
+        type: "session.setup",
+        message: "Session setup failed before model execution",
+      })
+      expect(JSON.stringify(events)).not.toMatch(/synthetic-secret|\/private\/config/)
+      expect(Exit.isFailure(result)).toBe(true)
+    }),
+  )
+
   for (const mode of ["resume", "wake"] as const)
     it.effect(`native ${mode} starts after guarded SQL admission, with independent Session progress`, () =>
       Effect.gen(function* () {
@@ -1752,22 +1794,156 @@ describe("SessionExecution lifecycle", () => {
       const sessionIDs = Array.from({ length: 5 }, (_, index) => Session.ID.make(`ses_resume_concurrent_${index}`))
       yield* seedSessions(database, sessionIDs, { time_suspended: Date.now() })
 
-      const fourStarted = yield* Deferred.make<void>()
+      const entered = yield* Queue.unbounded<Session.ID>()
       const started: Session.ID[] = []
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
       const context = yield* buildExecution(scope, ({ sessionID }) =>
         Effect.sync(() => {
           started.push(sessionID)
-          if (started.length === 4) Deferred.doneUnsafe(fourStarted, Effect.void)
-        }).pipe(Effect.andThen(Effect.never)),
+        }).pipe(Effect.andThen(Queue.offer(entered, sessionID)), Effect.andThen(Effect.never)),
       )
       const execution = Context.get(context, SessionExecution.Service)
       const restart = Context.get(context, SessionRestart.Service)
-      yield* restart.resumeSuspendedSessions.pipe(Effect.forkIn(scope))
-      yield* Deferred.await(fourStarted)
+      yield* restart.resumeSuspendedSessions
+      yield* Queue.take(entered)
+      for (let count = 1; count < sessionIDs.length; count++) {
+        yield* TestClock.adjust(1999)
+        expect(started).toHaveLength(count)
+        yield* TestClock.adjust(1)
+        yield* Queue.take(entered)
+      }
 
       expect([...(yield* execution.active)].toSorted()).toEqual(sessionIDs.toSorted())
+    }),
+  )
+
+  it.live("startup services event-loop work during historical admission scans", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const ids = Array.from({ length: 256 }, (_, n) => Session.ID.make(`ses_history_${n}`))
+      yield* seedSessions(database, ids, { time_suspended: 1, resume_attempts: 2 })
+      const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), () => Effect.die("unexpected drain"))
+      const execution = Context.get(context, SessionExecution.Service)
+      let served = false
+      setImmediate(() => { served = true })
+      expect(yield* execution.prepareRecovery).toHaveLength(ids.length)
+      expect(served).toBe(true)
+      expect((yield* execution.active).size).toBe(0)
+    }),
+  )
+
+  it.effect("a second startup notice for one parent leaves capacity for another parent", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const parent = Session.ID.make("ses_notice_a")
+      const other = Session.ID.make("ses_notice_b")
+      yield* seedSessions(database, [parent, other])
+      const notices = [parent, parent, other].map((session_id, index) => ({
+        session_id,
+        id: SessionMessage.ID.create(),
+        type: "synthetic" as const,
+        payload: { text: `result ${index}` },
+        delivery: "steer" as const,
+        wake_on_restart: true,
+        enqueued_seq: index + 1,
+      }))
+      yield* database.db.insert(SessionInboxTable).values(notices).pipe(Effect.orDie)
+      const entered = yield* Queue.unbounded<Session.ID>()
+      const release = yield* Deferred.make<void>()
+      const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ sessionID }) =>
+        Queue.offer(entered, sessionID).pipe(Effect.andThen(Deferred.await(release))),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      const restart = Context.get(context, SessionRestart.Service)
+      // Both notices can observe an idle parent before the first reserves its drain.
+      yield* execution.withAdmission(parent, () => restart.resumeSuspendedSessions.pipe(Effect.andThen(TestClock.adjust(0))))
+      expect([yield* Queue.take(entered), yield* Queue.take(entered)].sort()).toEqual([parent, other])
+      expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)
+      yield* Deferred.succeed(release, undefined)
+      expect(yield* Queue.take(entered)).toBe(parent)
+      yield* execution.awaitIdle(parent)
+      yield* execution.awaitIdle(other)
+      const store = yield* SessionStore.Service
+      for (const notice of notices) expect((yield* store.message(notice.id))?.sessionID).toBe(notice.session_id)
+    }),
+  )
+
+  it.effect("startup keeps two blocked setups separate from ordinary work and two notification drains", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const roots = [1, 2, 3].map((n) => Session.ID.make(`ses_setup_${n}`))
+      const parents = [1, 2, 3].map((n) => Session.ID.make(`ses_notice_${n}`))
+      const live = Session.ID.make("ses_live")
+      yield* seedSessions(database, roots, { time_suspended: 1 })
+      yield* seedSessions(database, [...parents, live])
+      yield* database.db.insert(SessionInboxTable).values(parents.map((session_id) => ({
+        session_id,
+        id: SessionMessage.ID.create(),
+        type: "synthetic" as const,
+        payload: { text: "result" },
+        delivery: "steer" as const,
+        wake_on_restart: true,
+        enqueued_seq: 1,
+      }))).pipe(Effect.orDie)
+      const preparing = yield* Queue.unbounded<Session.ID>()
+      const notices = yield* Queue.unbounded<Session.ID>()
+      const release = yield* Deferred.make<void>()
+      const finish = yield* Deferred.make<void>()
+      const drained: Session.ID[] = []
+      const context = yield* buildExecution(
+        yield* Scope.fork(yield* Effect.scope),
+        ({ sessionID }) => Effect.gen(function* () {
+          drained.push(sessionID)
+          if (!parents.includes(sessionID)) return
+          yield* Queue.offer(notices, sessionID)
+          yield* Deferred.await(finish)
+        }),
+        undefined, undefined, undefined, undefined,
+        ({ sessionID }) => roots.includes(sessionID)
+          ? Queue.offer(preparing, sessionID).pipe(Effect.andThen(Deferred.await(release)))
+          : Effect.void,
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      const first = yield* Queue.take(preparing)
+      yield* Queue.take(notices)
+      yield* Queue.take(notices)
+      yield* TestClock.adjust(2000)
+      const second = yield* Queue.take(preparing)
+      yield* TestClock.adjust(2000)
+      yield* execution.resume(live)
+      expect(drained).toContain(live)
+      expect(yield* Queue.size(notices)).toBe(0)
+      expect([...(yield* execution.active)].filter((id) => roots.includes(id)).sort()).toEqual([first, second].sort())
+      yield* Deferred.succeed(finish, undefined)
+      yield* Queue.take(notices)
+      yield* Deferred.succeed(release, undefined)
+      yield* Queue.take(preparing)
+      yield* Effect.forEach([...roots, ...parents], execution.awaitIdle)
+      expect(drained.sort()).toEqual([...roots, ...parents, live].sort())
+    }),
+  )
+
+  it.effect("a lost startup claim costs no additional pacing interval", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const ids = [1, 2, 3].map((n) => Session.ID.make(`ses_claim_${n}`))
+      yield* seedSessions(database, ids, { time_suspended: 1 })
+      const entered = yield* Queue.unbounded<Session.ID>()
+      const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ sessionID }) =>
+        Queue.offer(entered, sessionID).pipe(Effect.asVoid),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      const [first, lost, last] = yield* execution.prepareRecovery
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      expect(yield* Queue.take(entered)).toBe(first)
+      yield* database.db.update(SessionExecutionTable).set({ state: "cancelled", desired_active: false })
+        .where(eq(SessionExecutionTable.session_id, lost)).pipe(Effect.orDie)
+      yield* TestClock.adjust(2000)
+      expect(yield* Queue.take(entered)).toBe(last)
+      yield* execution.awaitPrepared(lost)
+      expect(yield* Queue.size(entered)).toBe(0)
     }),
   )
 
@@ -1781,12 +1957,14 @@ describe("SessionExecution lifecycle", () => {
 
       const drained: string[] = []
       const bothDraining = yield* Deferred.make<void>()
+      const firstDrain = yield* Deferred.make<void>()
       const continued: SessionEvent.Synthetic[] = []
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
       const context = yield* buildExecution(scope, ({ sessionID }) =>
         Effect.sync(() => {
           drained.push(sessionID)
+          Deferred.doneUnsafe(firstDrain, Effect.void)
           if (drained.length === 2) Deferred.doneUnsafe(bothDraining, Effect.void)
         }),
       )
@@ -1796,6 +1974,8 @@ describe("SessionExecution lifecycle", () => {
 
       // The sweep forks resumed drains, so completion is observed through the executions.
       yield* restart.resumeSuspendedSessions
+      yield* Deferred.await(firstDrain)
+      yield* TestClock.adjust(2000)
       yield* Deferred.await(bothDraining)
       yield* Effect.forEach([first, second], execution.awaitIdle, { discard: true })
       expect(drained.toSorted()).toEqual([first, second])
@@ -4380,7 +4560,7 @@ it.effect("PASS1 idle Stop cannot cancel another runtime's live generation", () 
   }),
 )
 
-function seedPreparedChild(parent: Session.ID, child: Session.ID) {
+function seedPreparedChild(parent: Session.ID, child: Session.ID, mode: "foreground" | "background" = "background") {
   return Effect.gen(function* () {
     const database = yield* Database.Service
     yield* seedSessions(database, [child], { parent_id: parent, time_suspended: 1 })
@@ -4393,9 +4573,13 @@ function seedPreparedChild(parent: Session.ID, child: Session.ID) {
     const sessions = yield* Session.Service
     const bus = yield* Bus.Service
     const store = yield* SessionStore.Service
-    const marker = SessionMessage.ID.create()
-    yield* sessions.synthetic({ id: marker, sessionID: parent, text: "Prepared child command", resume: false })
-    yield* SessionInbox.promoteExact(database.db, bus, parent, marker, Effect.void)
+    const marker = mode === "foreground"
+      ? (yield* seedToolCall(bus, parent, "prepared-command", "subagent")).assistantMessageID
+      : SessionMessage.ID.create()
+    if (mode === "background") {
+      yield* sessions.synthetic({ id: marker, sessionID: parent, text: "Prepared child command", resume: false })
+      yield* SessionInbox.promoteExact(database.db, bus, parent, marker, Effect.void)
+    }
     const children = yield* SessionChild.make(database.db, store, bus)
     const link = yield* children.register({
       prompt_id: SessionMessage.ID.create(),
@@ -4407,15 +4591,98 @@ function seedPreparedChild(parent: Session.ID, child: Session.ID) {
       agent: Agent.defaultID,
       model,
       description: "Prepared command",
-      source: "queue",
+      source: mode === "foreground" ? "tool" : "queue",
       input: {},
-      mode: "background",
+      mode,
     })
     if (!link) return yield* Effect.die("Missing prepared child link")
     yield* children.prepare(link.prompt_id, { text: "prepared child" })
     return link
   })
 }
+
+it.effect("prepared foreground children leave startup capacity for an independent root", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const roots = [1, 2, 3].map((n) => Session.ID.make(`ses_tree_${n}`))
+    yield* seedSessions(database, roots, { time_suspended: 1 })
+    const children = [1, 2].map((n) => Session.ID.make(`ses_tree_child_${n}`))
+    for (const [index, child] of children.entries()) yield* seedPreparedChild(roots[index], child, "foreground")
+    const started: Session.ID[] = []
+    const entered = yield* Queue.unbounded<Session.ID>()
+    const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ sessionID }) =>
+      Effect.gen(function* () {
+        started.push(sessionID)
+        yield* Queue.offer(entered, sessionID)
+        yield* Effect.never
+      }),
+    )
+    const execution = Context.get(context, SessionExecution.Service)
+    yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+    expect(yield* Queue.take(entered)).toBe(children[0])
+    yield* TestClock.adjust(2000)
+    expect(yield* Queue.take(entered)).toBe(children[1])
+    yield* TestClock.adjust(2000)
+    expect(started).toEqual([...children, roots[2]])
+    expect((yield* execution.active).size).toBe(5)
+  }),
+)
+
+it.effect("linked reports awaiting busy parents leave notification capacity for a ready report", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const parents = [1, 2, 3].map((n) => Session.ID.make(`ses_busy_parent_${n}`))
+    yield* seedSessions(database, parents)
+    const links = yield* Effect.forEach(parents, (id, index) => seedPreparedChild(id, Session.ID.make(`ses_report_${index}`)))
+    const inbox = yield* SessionInbox.Service
+    for (const link of links) {
+      yield* inbox.admit({
+        id: link.prompt_id,
+        sessionID: link.child_id,
+        item: { type: "user", delivery: "steer", payload: { text: "prepared child" } },
+      })
+      const recovery = {
+        kind: "subagent" as const,
+        parentSessionID: link.parent_id,
+        childSessionID: link.child_id,
+        parentMessageID: link.parent_message_id,
+        parentCallID: link.parent_call_id,
+        promptID: link.prompt_id,
+        agent: link.agent,
+        description: link.description,
+      }
+      yield* database.db.insert(JobTable).values({
+        notification_id: link.notification_id,
+        id: SubagentJob.id(recovery),
+        session_id: link.parent_id,
+        child_session_id: link.child_id,
+        kind: "subagent",
+        title: link.description,
+        status: "cancelled",
+        recovery,
+      }).pipe(Effect.orDie)
+    }
+    const started: Session.ID[] = []
+    const entered = yield* Queue.unbounded<Session.ID>()
+    const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ sessionID }) =>
+      Effect.gen(function* () {
+        started.push(sessionID)
+        yield* Queue.offer(entered, sessionID)
+        yield* Effect.never
+      }),
+    )
+    const execution = Context.get(context, SessionExecution.Service)
+    for (const parent of parents.slice(0, 2)) {
+      yield* execution.wake(parent)
+      expect(yield* Queue.take(entered)).toBe(parent)
+    }
+    yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+    expect(yield* Queue.take(entered)).toBe(parents[2])
+    expect(started).toEqual(parents)
+    const store = yield* SessionStore.Service
+    expect((yield* store.message(links[2].notification_id))?.sessionID).toBe(parents[2])
+  }),
+)
 
 it.effect("PASS1 startup releases a skipped background child's gate without waking its reverted parent", () =>
   Effect.gen(function* () {

@@ -1,6 +1,7 @@
 export * as SessionRestart from "./restart.js"
 
-import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
+import { setImmediate } from "node:timers/promises"
+import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Semaphore } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -118,6 +119,48 @@ export const layer = (options?: Options) =>
             ),
           )
       const execution = yield* SessionExecution.Service
+      const scope = yield* Effect.scope
+      const setup = yield* Semaphore.make(2)
+      const notifications = yield* Semaphore.make(2)
+      const claims = yield* Semaphore.make(1)
+      let next = 0
+      // Serialize only through the durable claim. Keep a setup slot through Location
+      // creation and preparation (or failed-start cleanup), never through model work.
+      const launch = <A, E>(run: (startup: SessionExecution.Startup) => Effect.Effect<A, E>) =>
+        setup.withPermit(Effect.gen(function* () {
+          const claimed = yield* Deferred.make<boolean>()
+          const prepared = yield* Deferred.make<void>()
+          // The first preparation returns launch's permit. Each foreground unwind
+          // takes a fresh slot until its next preparation or terminal cleanup.
+          let resumed = false
+          const release = Effect.uninterruptible(Effect.gen(function* () {
+            if (!resumed) return
+            resumed = false
+            yield* setup.release(1)
+          }))
+          const startup: SessionExecution.Startup = {
+            claimed,
+            prepared: Deferred.succeed(prepared, undefined).pipe(Effect.andThen(release)),
+            resume: Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+              if (resumed || !(yield* Deferred.isDone(prepared))) return
+              yield* restore(setup.take(1))
+              resumed = true
+            })),
+          }
+          const fiber = yield* claims.withPermit(Effect.gen(function* () {
+            const delay = next - (yield* Clock.currentTimeMillis)
+            if (delay > 0) yield* Effect.sleep(delay)
+            const fiber = yield* run(startup).pipe(
+              Effect.ensuring(release),
+              Effect.ensuring(Deferred.succeed(claimed, false)),
+              Effect.forkIn(scope),
+            )
+            if (yield* Deferred.await(claimed)) next = (yield* Clock.currentTimeMillis) + 2000
+            return fiber
+          }))
+          yield* Effect.raceFirst(Deferred.await(prepared), Fiber.await(fiber))
+          return fiber
+        }))
       const trace = execution.startupTrace
       const unchanged = <A>(value: A) => value
       const jobs = yield* Job.Service
@@ -126,7 +169,6 @@ export const layer = (options?: Options) =>
       const snapshots = yield* CodeModeSnapshots.Service
       const repl = yield* CodeModeRepl.Service
       const db = (yield* Database.Service).db
-      const scope = yield* Effect.scope
       // The boot-only Code Mode cleanup depends on data and retained shells that only full_codemode writes.
       const fullCodemode = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         const session = yield* store.get(sessionID)
@@ -1031,6 +1073,7 @@ export const layer = (options?: Options) =>
             terminal,
             outstanding,
             admitted(link),
+            notifications,
           ).pipe(Effect.ignoreCause({ log: "Warn", message: "Failed to admit recovered linked subagent notification" }))
         })
 
@@ -1050,7 +1093,8 @@ export const layer = (options?: Options) =>
           cancel: Effect.gen(function* () {
             if (yield* children.isCurrentPrompt(link)) yield* execution.interrupt(link.child_id)
           }),
-          run: execution.recoverChild(link.prompt_id, repair).pipe(
+          run: launch((startup) => execution.recoverChild(link.prompt_id, repair, startup)).pipe(
+            Effect.flatMap(Fiber.join),
             Effect.flatMap((recovered) => (recovered ? children.result(link) : Effect.succeed(undefined))),
             Effect.flatMap((result) =>
               result?.status === "completed"
@@ -1067,6 +1111,8 @@ export const layer = (options?: Options) =>
 
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
+          let scanned = 0
+          const cooperate = Effect.suspend(() => ++scanned % 32 === 0 ? Effect.promise(() => setImmediate()) : Effect.void)
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground.pipe(trace?.scan("jobs") ?? unchanged)
           const roots = yield* execution.prepareRecovery.pipe(trace?.scan("roots") ?? unchanged)
@@ -1074,6 +1120,7 @@ export const layer = (options?: Options) =>
           const gated = new Set(roots)
           const outgoing = new Map<SessionSchema.ID, Effect.Effect<void>[]>()
           for (const link of recoverableChildren) {
+            yield* cooperate
             if (!(yield* children.result(link))) {
               // A direct follow-up can supersede this link's answer. A completed
               // execution won't run recoverChild's repair to deliver incoming notices.
@@ -1147,6 +1194,7 @@ export const layer = (options?: Options) =>
           const pending: Job.Background[] = []
           const deadPending: Job.Background[] = []
           for (const background of allPending) {
+            yield* cooperate
             const recovery = background.recovery
             const owner = recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID
             const notice =
@@ -1177,6 +1225,7 @@ export const layer = (options?: Options) =>
             ...recoverableChildren.map((link) => link.child_id),
           ])
           for (const sessionID of candidates) {
+            yield* cooperate
             if (active.has(sessionID) || !(yield* eligible(sessionID))) continue
             if (!(yield* isDeadWorkerTree(sessionID))) {
               suspended.add(sessionID)
@@ -1218,7 +1267,7 @@ export const layer = (options?: Options) =>
                 if (!session || session.revert || CodeModeAgents.isClosedWorker(sessionID, session.metadata)) return false
                 if (markedIDs.has(id)) return yield* markedAllowed(sessionID, id)
                 return !report || (yield* children.notificationAncestry(sessionID))
-              }))),
+              }), notifications)),
               Effect.ignoreCause,
               Effect.forkIn(scope),
               Effect.asVoid,
@@ -1235,6 +1284,7 @@ export const layer = (options?: Options) =>
             yield* notify(link.parent_id, link.notification_id, true)
           })
           for (const { sessionID, id } of marked) {
+            yield* cooperate
             if (!(yield* eligible(sessionID)) || (yield* isDeadWorkerTree(sessionID))) continue
             if (!gated.has(sessionID)) {
               deferred.push(notify(sessionID, id))
@@ -1351,7 +1401,8 @@ export const layer = (options?: Options) =>
             Effect.forEach(
               sessionIDs,
               (sessionID) =>
-                recoverCodeModeCalls(sessionID, notices, pendingIDs).pipe(
+                cooperate.pipe(
+                  Effect.andThen(recoverCodeModeCalls(sessionID, notices, pendingIDs)),
                   Effect.tap((scripts) => Effect.sync(() => scripts.forEach(collectScript))),
                   Effect.catch((error) =>
                     Effect.logWarning("failed to resume a Code Mode script", { sessionID, error }),
@@ -1511,7 +1562,10 @@ export const layer = (options?: Options) =>
             )
           }
           // A notice must not start a drain while the boot sweep still owns the worker's calls.
-          for (const wake of deferred) yield* wake
+          for (const wake of deferred) {
+            yield* cooperate
+            yield* wake
+          }
           deferred = undefined
           // Every script and child is classified and every shell is settled: a resumed script may now wait on its
           // agent() children. Start the deepest children first (recovery appends them after the parent that kept them),
@@ -1604,8 +1658,9 @@ export const layer = (options?: Options) =>
           yield* execution.deferRecovery(undefined, skipped)
 
           for (const report of yield* children.deletedReports()) {
+            yield* cooperate
             if (!(yield* bound(report.parent_id)) || (yield* isDeadWorkerTree(report.parent_id))) continue
-            yield* SubagentCompletion.deliverDeleted(children, execution, sessions, report).pipe(
+            yield* SubagentCompletion.deliverDeleted(children, execution, sessions, report, notifications).pipe(
               Effect.ignoreCause({ log: "Warn", message: "Deleted subagent notification remains pending" }),
               Effect.forkIn(scope),
             )
@@ -1615,13 +1670,14 @@ export const layer = (options?: Options) =>
           yield* Effect.forEach(
             roots.filter((sessionID) => !resumed.has(sessionID)),
             (sessionID) =>
-              bound(sessionID).pipe(
-                Effect.flatMap((allowed) => (allowed ? execution.recover(sessionID, repair) : Effect.void)),
-                Effect.ignoreCause,
-                Effect.forkIn(scope),
+              launch((startup) =>
+                bound(sessionID).pipe(
+                  Effect.flatMap((allowed) => allowed ? execution.recover(sessionID, repair, startup) : Effect.void),
+                  Effect.ignoreCause,
+                ),
               ),
-            { concurrency: "unbounded", discard: true },
-          )
+            { concurrency: 2, discard: true },
+          ).pipe(Effect.forkIn(scope))
         }).pipe(
           trace?.track("sweep") ?? unchanged,
           Effect.onExit((exit) =>

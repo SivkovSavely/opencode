@@ -14,6 +14,100 @@ import { tmpdir } from "./fixture/fixture"
 import { createAppFixture } from "./fixture/app"
 import { waitForHighlightedFrame } from "./fixture/frame"
 import type { PluginInfo } from "@opencode/client"
+import { session } from "./fixture/local"
+
+test.each(["continue", "continue-fork", "session-fork"])("startup destination: %s", async (mode) => {
+  const root = session("ses_root")
+  const target = mode === "continue" ? root : session("ses_copy")
+  const lists: URL[] = []
+  const forks: string[] = []
+  await using setup = await createAppFixture({
+    config: { animations: false, tabs: { enabled: false } },
+    args: mode === "session-fork" ? { sessionID: root.id, fork: true } : { continue: true, fork: mode !== "continue" },
+    fetch(url) {
+      if (url.pathname === "/api/session") {
+        if (url.searchParams.get("limit") === "1") lists.push(url)
+        return json({ data: [root], cursor: {} })
+      }
+      if (url.pathname.endsWith("/fork")) {
+        forks.push(url.pathname)
+        return json({ data: target })
+      }
+      if (url.pathname === `/api/session/${target.id}`) return json({ data: target })
+      if (url.pathname === `/api/session/${target.id}/message`)
+        return json({ data: [{ id: "msg_a", type: "user", text: `History ${target.id}`, time: { created: 1 } }], cursor: {} })
+      if (url.pathname.startsWith(`/api/session/${target.id}/`)) return json({ data: [], cursor: {} })
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes(`History ${target.id}`))
+  expect(forks).toEqual(mode === "continue" ? [] : ["/api/session/ses_root/fork"])
+  expect(lists.map((url) => Object.fromEntries(url.searchParams))).toEqual(
+    mode === "session-fork" ? [] : [{ limit: "1", directory, order: "desc", parentID: "null", archived: "false" }],
+  )
+})
+
+test("startup continue cannot fork after destruction", async () => {
+  const started = Promise.withResolvers<void>()
+  const response = Promise.withResolvers<Response>()
+  const forks: string[] = []
+  {
+    await using setup = await createAppFixture({
+      args: { continue: true, fork: true },
+      fetch(url) {
+        if (url.pathname === "/api/session" && url.searchParams.get("limit") === "1") {
+          started.resolve()
+          return response.promise
+        }
+        if (url.pathname.endsWith("/fork")) {
+          forks.push(url.pathname)
+          return json({ data: session("ses_copy") })
+        }
+      },
+    })
+    await setup.ready
+    await started.promise
+    setup.renderer.destroy()
+    response.resolve(json({ data: [session("ses_root")], cursor: {} }))
+  }
+  expect(forks).toEqual([])
+})
+
+test("startup continue does not treat an invalid root as empty", async () => {
+  await using setup = await createAppFixture({
+    args: { continue: true, prompt: "pending draft" },
+    fetch(url) {
+      if (url.pathname === "/api/session" && url.searchParams.get("limit") === "1")
+        return json({ data: [{}], cursor: {} })
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("Missing session ID"))
+  expect(setup.captureCharFrame()).not.toContain("pending draft")
+})
+
+test("startup continue returns the draft to home on definitive empty", async () => {
+  await using setup = await createAppFixture({ args: { continue: true, prompt: "empty draft" } })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("empty draft"))
+})
+
+test.each([true, false])("startup fork failure returns the draft home (continue=%s)", async (resume) => {
+  const forks: string[] = []
+  const root = session("ses_root")
+  await using setup = await createAppFixture({
+    args: { ...(resume ? { continue: true } : { sessionID: root.id }), fork: true, prompt: "fork draft" },
+    fetch(url) {
+      if (url.pathname === "/api/session") return json({ data: [root], cursor: {} })
+      if (!url.pathname.endsWith("/fork")) return
+      forks.push(url.pathname)
+      return resume ? json({ data: {} }) : json({ message: "denied" }, { status: 403 })
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("fork draft") && frame.includes("Failed to fork"))
+  expect(forks).toEqual(["/api/session/ses_root/fork"])
+})
 
 test.each([100])("Ctrl-O is immediate, dismissible, and prunes cached deletions at width %s", async (width) => {
   await using state = await tmpdir()
@@ -261,8 +355,12 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
   }
   const listeners = new Set(process.listeners("SIGHUP"))
   const events = createEventStream()
-  const calls = createFetch(undefined, events)
-  const server = Bun.serve({ port: 0, fetch: (request) => calls.fetch(request) })
+  const controls: string[] = []
+  const calls = createFetch((url) => {
+    if (url.pathname.includes("/runtime/")) controls.push(url.pathname)
+    return undefined
+  }, events)
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => calls.fetch(request) })
   try {
     const { run } = await import("../src/app")
     const task = Effect.runPromise(
@@ -277,9 +375,13 @@ test("SIGHUP clears title and disposes scoped resources once", async () => {
       }).pipe(Effect.provide(Global.layerWith({ state: state.path })), Effect.provide(FileSystem.layerNoop({}))),
     )
     await ready
+    const destroy = spyOn(setup.renderer, "destroy")
+    process.emit("SIGHUP")
     process.emit("SIGHUP")
     await task
 
+    expect(destroy).toHaveBeenCalledTimes(1)
+    expect(controls).toEqual([])
     expect(setup.renderer.isDestroyed).toBe(true)
     expect(output.join("")).toContain("\x1b]0;\x07")
     expect(process.listeners("SIGHUP").every((listener) => listeners.has(listener))).toBe(true)

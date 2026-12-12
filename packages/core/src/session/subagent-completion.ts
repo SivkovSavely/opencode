@@ -1,6 +1,6 @@
 export * as SubagentCompletion from "./subagent-completion.js"
 
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, type Semaphore } from "effect"
 import { BackgroundResult } from "./background-result.js"
 import type { Job } from "../job.js"
 import type { Session } from "../session.js"
@@ -115,10 +115,13 @@ export const deliverLinked = Effect.fnUntraced(function* (
   wake: Effect.Effect<unknown> = Effect.suspend(() =>
     execution.notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id)).pipe(Effect.orDie),
   ),
+  notifications?: Semaphore.Semaphore,
 ) {
   yield* execution.awaitPrepared(link.parent_id)
   yield* execution.awaitIdle(link.parent_id)
   yield* execution.awaitIdle(link.child_id)
+  if (notifications)
+    yield* Effect.acquireRelease(notifications.take(1), () => notifications.release(1), { interruptible: true })
   const readOutcome = Effect.gen(function* () {
     if (terminal?.status !== "cancelled") return yield* children.result(link)
     if (yield* children.isCurrentPrompt(link)) return { status: "cancelled" as const, error: "Subagent cancelled" }
@@ -185,7 +188,7 @@ export const deliverLinked = Effect.fnUntraced(function* (
     if (Exit.isFailure(delivered) && Cause.hasInterrupts(delivered.cause))
       return yield* Effect.failCause(delivered.cause)
   }
-})
+}, Effect.scoped)
 
 export function linkedPayload(
   link: SessionChild.Link,
@@ -217,6 +220,7 @@ export const deliverDeleted = Effect.fn("SubagentCompletion.deliverDeleted")(fun
   execution: SessionExecution.Interface,
   sessions: Pick<Session.Interface, "synthetic">,
   report: SessionChild.DeletedReport,
+  notifications?: Semaphore.Semaphore,
 ) {
   const parentID = report.parent_id
   const valid = children.deletedReportEligible(report)
@@ -234,7 +238,7 @@ export const deliverDeleted = Effect.fn("SubagentCompletion.deliverDeleted")(fun
       continue
     }
     const changed = Symbol("Deleted child notice is no longer eligible")
-    const admitted = yield* sessions
+    const admission = sessions
       .synthetic({
         sessionID: parentID,
         id: report.id,
@@ -247,8 +251,8 @@ export const deliverDeleted = Effect.fn("SubagentCompletion.deliverDeleted")(fun
         Effect.catchDefect((error) => (error === changed ? Effect.succeed(false) : Effect.die(error))),
       )
     // Recheck at idle even if a competing execution already settled after the failed commit.
-    if (!admitted) continue
-    yield* execution.notify(parentID, report.id, children.deletedReportEligible(report, false))
+    if (!(yield* notifications ? notifications.withPermit(admission) : admission)) continue
+    yield* execution.notify(parentID, report.id, children.deletedReportEligible(report, false), notifications)
     if (yield* children.deletedReportDelivered(report)) yield* children.finishDeletedReport(report)
     return
   }
