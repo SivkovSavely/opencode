@@ -2325,7 +2325,7 @@ test("projects background user shell metadata from durable shell data", () => {
 test("revert commit refetches authoritative pending input retained by the projector", async () => {
   const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
   let committed = false
-  let reads = 0
+  const reads: string[] = []
   const owned = {
     id: "msg_z_owned",
     sessionID: "ses_refresh",
@@ -2337,9 +2337,13 @@ test("revert commit refetches authoritative pending input retained by the projec
   const ordinary = { ...owned, id: "msg_y_native", payload: { text: "Reverted native input" } }
   const api = OpenCode.make({
     baseUrl: "http://opencode.local",
-    fetch: async () => {
-      reads++
-      return Response.json({ data: committed ? [owned] : [ordinary, owned] })
+    fetch: async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init)
+      const path = new URL(request.url).pathname
+      reads.push(`${request.method} ${path}`)
+      if (path === "/api/session/ses_refresh/message") return Response.json({ data: [], cursor: {} })
+      if (path === "/api/session/ses_refresh/inbox") return Response.json({ data: committed ? [owned] : [ordinary, owned] })
+      throw new Error(`Unexpected request: ${path}`)
     },
   })
   const setup = createRoot((dispose) => ({
@@ -2358,7 +2362,8 @@ test("revert commit refetches authoritative pending input retained by the projec
   }))
   try {
     await setup.data.session.pending.sync("ses_refresh")
-    expect(reads).toBe(1)
+    const inbox = "GET /api/session/ses_refresh/inbox"
+    expect(reads).toEqual([inbox])
     committed = true
     const event: OpenCodeEvent = {
       id: "evt_revert",
@@ -2367,10 +2372,12 @@ test("revert commit refetches authoritative pending input retained by the projec
       data: { sessionID: "ses_refresh", to: "msg_boundary" },
     }
     listeners.forEach((listener) => listener({ name: event.type, details: event }))
-    await setup.data.session.pending.sync("ses_refresh")
-    expect(reads).toBe(2)
+    const expected = [inbox, inbox, "GET /api/session/ses_refresh/message"]
+    expect(reads.toSorted()).toEqual(expected)
+    await Promise.all([setup.data.session.pending.sync("ses_refresh"), setup.data.session.message.sync("ses_refresh")])
+    expect(reads.toSorted()).toEqual(expected)
     expect(setup.data.session.pending.list("ses_refresh").map((item) => item.id)).toEqual([owned.id])
-    expect(setup.data.session.message.list("ses_refresh").map((item) => item.id)).toContain(owned.id)
+    expect(setup.data.session.message.list("ses_refresh").map((item) => item.id)).toEqual([owned.id])
   } finally {
     setup.dispose()
   }
