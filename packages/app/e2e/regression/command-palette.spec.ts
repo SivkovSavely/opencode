@@ -633,7 +633,7 @@ test("runtime shutdown slash command opens confirmation and cancellation sends n
   view.release()
   const editor = page.locator('[data-component="composer-editor"]')
   await editor.fill("/shutdown-server")
-  await expect(page.getByRole("button", { name: "/shutdown-server", exact: true })).toBeVisible()
+  await expect(page.getByRole("option", { name: "/shutdown-server", exact: true })).toBeVisible()
   await editor.press("Enter")
   const confirmation = page.getByRole("dialog", { name: "Shut down server when safe", exact: true })
   await expect(confirmation.getByRole("button", { name: "Shut down server when safe", exact: true })).toBeEnabled()

@@ -1182,6 +1182,7 @@ test.describe("F007 touch queue manager", () => {
     mock.durable.add("touch", "touch input")
     const view = await openQueue(page, mock)
     expect(await page.evaluate(() => matchMedia("(hover: none)").matches)).toBe(true)
+    await view.input.tap()
     await view.input.fill("/queues")
     await page.locator('[data-slot="composer-touch-bar"] [data-action="composer-submit"]').tap()
     const manager = page.getByRole("dialog", { name: "Manage queue" })
