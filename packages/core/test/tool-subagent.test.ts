@@ -3,7 +3,8 @@ import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Queue, Scheduler,
 import { AI, AIError, InvalidRequestError, LanguageModel, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { and, eq } from "drizzle-orm"
-import { TestAI, TestLLM } from "@opencode/ai/testing"
+import { compileRequest, TestAI, TestLLM } from "@opencode/ai/testing"
+import { withEnv } from "./fixture/env"
 import path from "path"
 import { Money } from "@opencode/schema/money"
 import { Workspace } from "@opencode/schema/workspace"
@@ -1502,7 +1503,10 @@ for (const mode of [
           editor.update(toolIdentity.agent, (agent) =>
             agent.permissions.push({ action: "wq_update_progress", resource: "TEST", effect: "deny" }),
           )
-        editor.update(Agent.ID.make("reviewer"), (agent) => {
+        // The default reviewer is read-only before WorkQueue's mutation permission is evaluated.
+        editor.update(Agent.ID.make("worker"), (agent) => {
+          agent.mode = "subagent"
+          agent.model = childModel
           agent.permissions = [...childRules]
         })
         editor.update(Agent.ID.make("fallback"), (agent) => {
@@ -1517,7 +1521,7 @@ for (const mode of [
       if (mode === "captured-child-deny") {
         const permission = yield* Permission.Service.pipe(Effect.provide(location))
         const temporary = yield* agents.transform((editor) =>
-          editor.update(Agent.ID.make("reviewer"), (agent) => {
+          editor.update(Agent.ID.make("worker"), (agent) => {
             agent.permissions = [
               { action: "*", resource: "*", effect: "allow" },
               { action: name, resource: "TEST", effect: "ask" },
@@ -1527,7 +1531,7 @@ for (const mode of [
         const approval = yield* permission
           .ask({
             sessionID: parent.id,
-            agent: Agent.ID.make("reviewer"),
+            agent: Agent.ID.make("worker"),
             action: name,
             resources: ["TEST"],
             save: ["TEST"],
@@ -1547,7 +1551,7 @@ for (const mode of [
           return Stream.unwrap(
             agents
               .transform((editor) =>
-                editor.update(Agent.ID.make("reviewer"), (agent) => {
+                editor.update(Agent.ID.make("worker"), (agent) => {
                   agent.permissions = [
                     { action: "*", resource: "*", effect: "allow" },
                     { action: name, resource: "TEST", effect: "deny" },
@@ -1570,7 +1574,7 @@ for (const mode of [
                     agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
                   })
                   if (capturedChild)
-                    editor.update(Agent.ID.make("reviewer"), (agent) => {
+                    editor.update(Agent.ID.make("worker"), (agent) => {
                       agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
                     })
                 })
@@ -1603,7 +1607,7 @@ for (const mode of [
         }),
       )
       yield* Effect.addFinalizer(() => unsubscribe)
-      const invocation = yield* managedInvocation(parent, { prompt: "exercise the exact native WorkQueue mutation" })
+      const invocation = yield* managedInvocation(parent, { agent: "worker", prompt: "exercise the exact native WorkQueue mutation" })
       const running = yield* invocation.run.pipe(Effect.forkChild)
       if (asking) {
         const request = yield* Deferred.await(asked).pipe(
@@ -1643,7 +1647,7 @@ for (const mode of [
       expect(members).toHaveLength(nested ? 2 : 1)
       if (capturedChild) {
         if (mode !== "captured-child-deny") expect(members[0]?.policy).toContainEqual(childRules)
-        expect((yield* agents.resolve(Agent.ID.make("reviewer")))?.permissions).toEqual([
+        expect((yield* agents.resolve(Agent.ID.make("worker")))?.permissions).toEqual([
           { action: "*", resource: "*", effect: "allow" },
           ...(mode === "captured-child-saved-deny"
             ? [{ action: name, resource: "TEST", effect: "deny" as const }]
@@ -1683,6 +1687,7 @@ for (const mode of [
             ? TestLLM.toolCall("native-wq-resumed-leaf", name, { issueId: "TEST-1" })
             : TestLLM.text(childText, "native-wq-resumed-final")
         const resumed = yield* managedInvocation(parent, {
+          agent: "worker",
           sessionID: members[0].session_id,
           prompt: "Original selected-child authority still applies",
         })
@@ -2667,6 +2672,11 @@ const withSubagent = (location: Location.Ref) =>
     yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(locations.get(location)))
     yield* Provider.Service.use((providers) =>
       providers.transform((editor) => {
+        editor.update(childModel.providerID, (provider) => {
+          provider.package = "@opencode/ai/providers/openai"
+        })
+        editor.models.update(childModel.providerID, childModel.id, () => {})
+        editor.models.update(parentModel.providerID, parentModel.id, () => {})
         editor.models.update(overrideModel.providerID, overrideModel.id, (model) => {
           model.variants = [{ id: Model.VariantID.make("fast") }]
         })
@@ -2776,8 +2786,10 @@ function recoveryGraph(depth: number, directory?: string) {
   })
 }
 
-function executePreparedBackground(registry: Tool.Interface, input: Parameters<Tool.Snapshot["execute"]>[0]) {
+function executePreparedBackground(registry: Tool.Interface, request: Parameters<Tool.Snapshot["execute"]>[0]) {
   return Effect.gen(function* () {
+    const args = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(request.call.input)
+    const input = { ...request, call: { ...request.call, input: { ...args, background: true } } }
     const bus = yield* Bus.Service
     const store = yield* SessionStore.Service
     const db = (yield* Database.Service).db
@@ -2801,7 +2813,7 @@ function executePreparedBackground(registry: Tool.Interface, input: Parameters<T
       sessionID: input.sessionID,
       assistantMessageID: input.messageID,
       id: input.call.id,
-      input: Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(input.call.input),
+      input: input.call.input,
       executed: false,
     })
     yield* bus.publish(SessionEvent.Tool.Success, {
@@ -2841,6 +2853,243 @@ function heldScheduler() {
     }),
   }
 }
+
+const selectionIt = testEffect(
+  AppNodeBuilder.build(LayerNode.group([nodes, requestNode, completionLLM]), [
+    Config.node.replace(Config.configured({
+      system: false, global: false, project: false, content: JSON.stringify({ experimental: { subagent_depth: 2 } }),
+    })),
+    Global.node.replace(tempGlobalLayer),
+    offlineModels,
+    PluginSupervisor.node.replace(subagentPluginSupervisor),
+    LayerNodePlatform.aiClient.replace(completionClient),
+  ]),
+)
+
+for (const source of ["persisted root", "nested #default"] as const)
+  selectionIt.live(`F044 inherits effective settings from ${source}`, () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const sessions = yield* Session.Service
+      const requests = yield* CompletionRequests
+      const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+      const root = yield* sessions.create({ location, agent: toolIdentity.agent, model: parentModel, title: "Parent" })
+      yield* withSubagent(location)
+      const locations = yield* LocationServiceMap.Service
+      const providers = yield* Provider.Service.pipe(Effect.provide(locations.get(location)))
+      yield* providers.transform((editor) => {
+        editor.models.update(parentModel.providerID, parentModel.id, (model) => {
+          model.settings = { reasoningEffort: "low" }
+          model.variants = [{ id: Model.VariantID.make("default"), settings: { reasoningEffort: "medium" } }]
+        })
+      })
+      const agents = yield* Agent.Service.pipe(Effect.provide(locations.get(location)))
+      yield* agents.transform((editor) => editor.update(Agent.ID.make("fallback"), (agent) => {
+        agent.permissions.push({ action: "subagent", resource: "*", effect: "allow" })
+      }))
+      const nested = source === "nested #default"
+      requests.respond = () => {
+        const step = requests.items.length
+        const input = { agent: "fallback", description: "Review", prompt: "Check" }
+        if (nested && step === 1) return TestLLM.toolCall("named", "subagent", { ...input, model: "test/parent#default" })
+        if (step === (nested ? 2 : 1)) return TestLLM.toolCall("inherit", "subagent", input)
+        return TestLLM.text("Done", `answer-${step}`)
+      }
+      expect((yield* sessions.get(root.id)).model?.variant).toBe("default")
+      yield* sessions.prompt({ sessionID: root.id, text: "Delegate" })
+      yield* sessions.wait(root.id)
+      const sent = yield* withEnv({ OPENAI_API_KEY: "fixture" }, () => Effect.forEach(requests.items, compileRequest))
+      expect(sent).toHaveLength(nested ? 5 : 3)
+      for (const [index, request] of sent.entries()) {
+        const effort = nested && index > 0 && index < 4 ? "medium" : "low"
+        expect(request.body).toMatchObject({ model: "parent", reasoning: { effort } })
+      }
+    }),
+  )
+
+selectionIt.live("F044 ordinary foreground returns the child answer once without a background notice", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    const sessions = yield* Session.Service
+    const jobs = yield* Job.Service
+    const requests = yield* CompletionRequests
+    const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+    const parent = yield* sessions.create({ location, agent: toolIdentity.agent, model: parentModel, title: "Parent" })
+    yield* withSubagent(location)
+    requests.respond = () => {
+      if (requests.items.length === 1)
+        return TestLLM.toolCall("delegate", "subagent", { agent: "reviewer", description: "Review", prompt: "Check" })
+      if (requests.items.length === 2) return TestLLM.text(childText, "answer")
+      return TestLLM.text("Parent done", "done")
+    }
+    yield* sessions.prompt({ sessionID: parent.id, text: "Delegate" })
+    yield* sessions.wait(parent.id)
+    const history = yield* sessions.context(parent.id)
+    expect(history.filter((message) => message.type === "synthetic")).toEqual([])
+    expect(yield* jobs.pendingBackground).toEqual([])
+    expect(requests.items).toHaveLength(3)
+    expect(JSON.stringify(requests.items[2]?.messages).match(/child final response/g)).toEqual([childText])
+  }),
+)
+
+for (const mode of ["fresh", "reuse"] as const)
+  selectionIt.live(`F044 catalog removal during approval leaves ${mode} child untouched`, () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const sessions = yield* Session.Service
+      const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+      const parent = yield* sessions.create({
+        location, model: parentModel,
+        permissions: [{ action: "subagent", resource: "reviewer", effect: "ask" }],
+      })
+      yield* withSubagent(location)
+      const child = mode === "reuse"
+        ? yield* sessions.create({ parentID: parent.id, agent: Agent.ID.make("fallback"), model: overrideModel })
+        : undefined
+      const locations = yield* LocationServiceMap.Service
+      const services = locations.get(location)
+      const agents = yield* Agent.Service.pipe(Effect.provide(services))
+      const providers = yield* Provider.Service.pipe(Effect.provide(services))
+      const permission = yield* Permission.Service.pipe(Effect.provide(services))
+      const registry = yield* Tool.Service.pipe(Effect.provide(services))
+      yield* agents.transform((editor) => editor.update(toolIdentity.agent, (agent) => {
+        agent.permissions.push({ action: "subagent", resource: "reviewer", effect: "ask" })
+      }))
+      const bus = yield* Bus.Service
+      const asked = yield* bus.subscribe(Permission.Event.Asked).pipe(
+        Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }),
+      )
+      const running = yield* executeTool(registry, {
+        sessionID: parent.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call", id: mode, name: SubagentTool.name,
+          input: { agent: "reviewer", description: "Review", prompt: "Check", ...(child ? { sessionID: child.id } : {}) },
+        },
+      }).pipe(Effect.forkChild)
+      const events = yield* Fiber.join(asked).pipe(
+        Effect.raceFirst(Fiber.join(running).pipe(Effect.flatMap((result) => Effect.die(JSON.stringify(result))))),
+      )
+      const request = Array.from(events)[0]?.data
+      if (!request) return yield* Effect.die("Expected approval request")
+      expect(request.action).toBe("subagent")
+      yield* providers.transform((editor) => editor.models.remove(childModel.providerID, childModel.id))
+      yield* permission.reply({ requestID: request.id, reply: "once" })
+      const result = yield* Fiber.join(running)
+      expect((yield* sessions.list({ parentID: parent.id })).data.map((item) => item.id)).toEqual(child ? [child.id] : [])
+      if (child) {
+        expect(yield* sessions.get(child.id)).toMatchObject({ agent: child.agent, model: child.model })
+        expect(yield* sessions.inbox(child.id)).toEqual([])
+        expect(yield* sessions.context(child.id)).toEqual([])
+      }
+      const children = yield* SessionChild.make((yield* Database.Service).db, yield* SessionStore.Service, bus)
+      expect(yield* children.links(parent.id)).toEqual([])
+      expect((yield* CompletionRequests).items).toEqual([])
+      expect(result).toMatchObject({ status: "error", error: { message: expect.stringContaining('"test/child" is not available') } })
+    }),
+  )
+
+selectionIt.live("F044 compiles each child request from this invocation, not saved preferences", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    const sessions = yield* Session.Service
+    const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+    const parent = yield* sessions.create({ location, model: parentModel, title: "Parent" })
+    yield* withSubagent(location)
+    const locations = yield* LocationServiceMap.Service
+    const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(location)))
+    const bus = yield* Bus.Service
+    const requests = yield* CompletionRequests
+    yield* Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const agents = yield* Agent.Service
+      yield* providers.transform((editor) => {
+        for (const ref of [overrideModel, childModel])
+          editor.models.update(ref.providerID, ref.id, (model) => {
+            model.settings = { reasoningEffort: "low" }
+            model.variants = [
+              { id: Model.VariantID.make("fast"), settings: { reasoningEffort: "high" } },
+              { id: Model.VariantID.make("default"), settings: { reasoningEffort: "medium" } },
+            ]
+          })
+      })
+      yield* agents.transform((editor) => {
+        editor.update(Agent.ID.make("reviewer"), (agent) => {
+          agent.model = { ...childModel, variant: overrideModel.variant }
+        })
+        editor.update(Agent.ID.make("invalid"), (agent) => {
+          agent.mode = "subagent"
+          agent.model = { ...childModel, variant: Model.VariantID.make("unsupported") }
+        })
+      })
+    }).pipe(Effect.provide(locations.get(location)))
+    yield* bus.publish(SessionEvent.Step.Started, {
+      sessionID: parent.id, assistantMessageID: toolIdentity.messageID, agent: toolIdentity.agent,
+      model: overrideModel, started: 0,
+    })
+    const call = (id: string, input: Record<string, unknown>, messageID = toolIdentity.messageID) =>
+      Effect.gen(function* () {
+        const delivered = yield* bus.subscribe(SessionEvent.InboxDelivered).pipe(
+          Stream.filter((event) => event.data.sessionID === parent.id),
+          Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }),
+        )
+        const result = yield* executePreparedBackground(registry, {
+          sessionID: parent.id, ...toolIdentity, messageID,
+          call: { type: "tool-call", id, name: SubagentTool.name,
+            input: { agent: "reviewer", description: "Review", prompt: id, ...input } },
+        })
+        expect(result).toMatchObject({ status: "completed" })
+        yield* Fiber.join(delivered)
+        yield* sessions.wait(parent.id)
+        return outputSessionID(result.metadata)
+      })
+    const sessionID = yield* call("explicit", { model: "test/child" })
+    for (const input of [{ agent: "invalid" }, { agent: "invalid", sessionID }, { agent: "reviewer", variant: "" }]) {
+      const result = yield* executeTool(registry, {
+        sessionID: parent.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: `reject-${input.agent}-${input.sessionID ?? "new"}`,
+          name: SubagentTool.name,
+          input: { ...input, description: "Refusal", prompt: "not admitted" },
+        },
+      })
+      expect(result).toMatchObject({ status: "error", error: { message: expect.stringContaining("Variant") } })
+    }
+    expect((yield* sessions.list({ parentID: parent.id })).data.map((child) => child.id)).toEqual([sessionID])
+    expect(yield* sessions.get(sessionID)).toMatchObject({ agent: "reviewer", model: { variant: "" } })
+    expect(yield* sessions.inbox(sessionID)).toEqual([])
+    expect(requests.items).toHaveLength(2)
+    yield* call("configured", { sessionID })
+    yield* call("named", { sessionID, model: "test/child#default" })
+    yield* call("inherit", { sessionID, model: "", agent: "fallback" })
+    yield* call("separate", { sessionID, model: "test/child#unsupported", variant: "fast" })
+    yield* call("variant-only", { sessionID, agent: "fallback", variant: "default" })
+    const base = SessionMessage.ID.create()
+    yield* bus.publish(SessionEvent.Step.Started, {
+      sessionID: parent.id, assistantMessageID: base, agent: toolIdentity.agent,
+      model: childModel, started: 0,
+    })
+    yield* call("inherit-base", { sessionID, agent: "fallback" }, base)
+    const sent = yield* withEnv({ OPENAI_API_KEY: "fixture" }, () => Effect.forEach(requests.items, compileRequest))
+    expect(sent.at(-2)?.body).toMatchObject({ model: "child", reasoning: { effort: "low" } })
+    expect(sent.map((request) => request.body)).toMatchObject([
+      { model: "child", reasoning: { effort: "low" } }, { model: "parent" },
+      { model: "child", reasoning: { effort: "high" } }, { model: "parent" },
+      { model: "child", reasoning: { effort: "medium" } }, { model: "parent" },
+      { model: "override", reasoning: { effort: "high" } }, { model: "parent" },
+      { model: "child", reasoning: { effort: "high" } }, { model: "parent" },
+      { model: "override", reasoning: { effort: "medium" } }, { model: "parent" },
+      { model: "child", reasoning: { effort: "low" } }, { model: "parent" },
+    ])
+    const history = yield* sessions.context(sessionID)
+    expect(history.filter((item) => item.type === "user").map((item) => item.selection?.model.variant)).toEqual([
+      "", "fast", "default", "fast", "fast", "default", "",
+    ])
+    expect((yield* sessions.get(parent.id)).model).toEqual(parent.model)
+  }),
+)
 
 describe("SubagentTool", () => {
   reopenIt.live("PASS3 Stop before the native started hook survives SQLite reopen without dispatch", () =>
@@ -3771,7 +4020,7 @@ describe("SubagentTool", () => {
             assistantMessageID: toolIdentity.messageID,
             id: "call-completion-replay",
             executed: false,
-            input: { agent: "reviewer", description: "background review", prompt: "review" },
+            input: { agent: "reviewer", description: "background review", prompt: "review", background: true },
           })
           yield* bus.publish(SessionEvent.Tool.Success, {
             sessionID: parent.id,
@@ -3801,7 +4050,7 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-completion-replay",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "background review", prompt: "review" },
+              input: { agent: "reviewer", description: "background review", prompt: "review", background: true },
             },
           })
           const marker = yield* Deferred.await(admitted)
@@ -3975,7 +4224,7 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-configured-nested-subagent",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "nested", prompt: "should run" },
+              input: { agent: "reviewer", description: "nested", prompt: "should run", background: true },
             },
           })
 
@@ -4015,7 +4264,7 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-subagent",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "review", prompt: "review this", model: "", sessionID: "" },
+              input: { agent: "reviewer", description: "review", prompt: "review this", model: "", sessionID: "", background: true },
             },
           })
 
@@ -4046,7 +4295,7 @@ describe("SubagentTool", () => {
             "You are a subagent spawned by another session.\nreview this",
           )
 
-          const fallback = yield* executeTool(registry, {
+          const fallback = yield* executePreparedBackground(registry, {
             sessionID: parent.id,
             ...toolIdentity,
             call: {
@@ -4081,7 +4330,7 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-subagent-first",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "review", prompt: "review this" },
+              input: { agent: "reviewer", description: "review", prompt: "review this", background: true },
             },
           })
           const childID = outputSessionID(first.metadata)
@@ -4096,6 +4345,7 @@ describe("SubagentTool", () => {
                 agent: "reviewer",
                 description: "follow up",
                 prompt: "continue this",
+                background: true,
                 sessionID: childID,
                 model: "",
               },
@@ -4149,6 +4399,7 @@ describe("SubagentTool", () => {
                 agent: "reviewer",
                 description: "follow up",
                 prompt: "continue while running",
+                background: true,
                 sessionID: child.id,
               },
             },
@@ -4250,7 +4501,7 @@ describe("SubagentTool", () => {
           const locations = yield* LocationServiceMap.Service
           const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
           const call = (sessionID: Session.ID, id: string, agent = "reviewer") =>
-            executeTool(registry, {
+            executePreparedBackground(registry, {
               sessionID: parent.id,
               ...toolIdentity,
               call: {
@@ -4340,7 +4591,7 @@ describe("SubagentTool", () => {
             agent: "reviewer",
             model: childModel,
           })
-          // Switching to an agent without a configured model keeps the child's current model.
+          // A modelless agent inherits the invoking assistant, not the previous child model.
           expect(yield* call(switched.id, "call-modelless-switch", "fallback")).toMatchObject({
             status: "completed",
             output: { status: "running" },
@@ -4348,7 +4599,7 @@ describe("SubagentTool", () => {
           })
           expect(yield* sessions.get(switched.id)).toMatchObject({
             agent: "fallback",
-            model: childModel,
+            model: parentModel,
           })
         }),
       ),
@@ -4373,7 +4624,7 @@ describe("SubagentTool", () => {
                 type: "tool-call" as const,
                 id,
                 name: SubagentTool.name,
-                input: { agent: "reviewer", description: "review", prompt: "review this", ...input },
+                input: { agent: "reviewer", description: "review", prompt: "review this", background: true, ...input },
               },
             })
 
@@ -4397,7 +4648,7 @@ describe("SubagentTool", () => {
           expect((yield* sessions.get(child.id)).model).toEqual({
             id: overrideModel.id,
             providerID: overrideModel.providerID,
-            variant: Model.VariantID.make("default"),
+            variant: Model.VariantID.make(""),
           })
 
           const failures = [

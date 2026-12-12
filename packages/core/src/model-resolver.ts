@@ -148,7 +148,7 @@ export interface Interface {
   readonly resolve: (requested?: Ref) => Effect.Effect<Resolved | undefined, Error>
   /** The model used when nothing is selected: the configured default, or the first available text model. */
   readonly fallback: () => Effect.Effect<Info | undefined>
-  readonly resolveModel: (model: Info, variant?: VariantID) => Effect.Effect<Resolved, Error>
+  readonly resolveModel: (model: Info, variant?: VariantID, child?: boolean) => Effect.Effect<Resolved, Error>
   /** An enabled image model by ref, or undefined when no image model has that ref. */
   readonly resolveImage: (ref: Ref) => Effect.Effect<ImageModel | undefined, MediaError>
   /** An enabled video model by ref, or undefined when no video model has that ref. */
@@ -163,10 +163,12 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Mo
 export const withVariant = (
   model: Info,
   variantID: VariantID | undefined,
+  child = false,
 ): Effect.Effect<Info, VariantUnavailableError> => {
-  const id = variantID === "default" ? undefined : variantID
+  // Child prompts distinguish model-only (empty) from a named default overlay.
+  const id = child ? variantID || undefined : variantID === "default" ? undefined : variantID
   const variant = model.variants?.find((item) => item.id === id)
-  if (!variant && id !== undefined)
+  if (!variant && id !== undefined && id !== "default")
     return Effect.fail(
       new VariantUnavailableError({
         providerID: model.providerID,
@@ -524,7 +526,7 @@ export const layer = Layer.effect(
       loadPackage: (specifier) => Provider.loadPackage(specifier, npm),
       loadAISDK: (model) => aisdk.model(model),
     }
-    const prepare = Effect.fn("ModelResolver.prepare")(function* (selected: Info, variant?: VariantID) {
+    const prepare = Effect.fn("ModelResolver.prepare")(function* (selected: Info, variant?: VariantID, child?: boolean) {
       const provider = yield* providers.get(selected.providerID)
       // Read on every resolve, not when config loads, so each request carries the identity's current token.
       const authorized = <A>(effect: Effect.Effect<A, Identity.Error>) =>
@@ -537,7 +539,7 @@ export const layer = Layer.effect(
           ? yield* integrations.connection.active(provider?.integrationID ?? Integration.ID.make(selected.providerID))
           : undefined
       const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
-      const selectedVariant = yield* withVariant(selected, variant)
+      const selectedVariant = yield* withVariant(selected, variant, child)
       const headers = yield* authorized(identities.headers(selectedVariant.headers))
       const settings = Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings))
       const runtimeInfo: RuntimeInfo =
@@ -559,8 +561,8 @@ export const layer = Layer.effect(
             }
       return { provider, credential, runtimeInfo }
     })
-    const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
-      const { provider, credential, runtimeInfo } = yield* prepare(selected, variant)
+    const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID, child?: boolean) {
+      const { provider, credential, runtimeInfo } = yield* prepare(selected, variant, child)
       // An enabled provider without a key is a keyless host: the package gets `apiKey: false` and builds no auth. AI SDK
       // packages read their own environment, so they keep their settings.
       const keyless =

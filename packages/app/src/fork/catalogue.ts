@@ -1,5 +1,12 @@
 export const catalogue = [
   {
+    ids: ["F044"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Backend"],
+    area: "models",
+  },
+  {
     ids: ["F045"],
     change: "altered",
     implementation: "mixed",
@@ -184,6 +191,13 @@ export const catalogue = [
 ] as const
 
 export const copy = {
+  "fork.F044.title": "Choose a model for one delegated task",
+  "fork.F044.upstream":
+    "In v2.5.1 subagents normally work in the background. A follow-up can keep the child’s previous model.",
+  "fork.F044.change":
+    "The parent waits for an answer by default. Each new call checks its model before launch, even when reusing a child. Without an override it uses the agent’s configuration or the invoking assistant’s selection. The parent’s preferences stay unchanged.",
+  "fork.F044.usage":
+    "Ask for a review using a configured provider/model#high, then ask the same reviewer to follow up without an override. The subagent tool also accepts a separate variant, which wins over the suffix. Request background work for an asynchronous result (background: true); managed tasks must stay in the foreground.",
   "fork.F045.title": "Find configured models and choose launch effort",
   "fork.F045.upstream":
     "v2.5.1 lists models in pages and accepts a variant suffix on a model reference. It has no separate run flag for changing just the variant.",

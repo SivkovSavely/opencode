@@ -343,10 +343,7 @@ export const layer = Layer.effect(
         linkedPeriods.add(sessionID)
         return
       }
-      const active = (yield* jobs.runningBackground).filter(
-        (job): job is Extract<Job.Recovery, { kind: "subagent" }> =>
-          job.kind === "subagent" && job.childSessionID === sessionID && job.promptID !== undefined,
-      )
+      const active = yield* jobs.linkedSubagents(sessionID)
       for (const recovery of active) {
         if (!recovery.promptID) continue
         const link = yield* children.read(recovery.promptID)

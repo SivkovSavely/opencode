@@ -10,6 +10,8 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { isExactRootFallback } from "@opencode/util/session-title-fallback"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import { aiClient } from "../effect/app-node-platform.js"
+import { Model } from "../model.js"
+import { ModelResolver } from "../model-resolver.js"
 import { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
@@ -55,6 +57,7 @@ export const layer = Layer.effect(
     const bus = yield* Bus.Service
     const llm = yield* AI.Service
     const context = yield* SessionContext.Service
+    const catalog = yield* Model.Service
     const store = yield* SessionStore.Service
     const db = (yield* Database.Service).db
     // Generations in flight per session; a rename committed meanwhile marks them stale, even when it keeps the same text.
@@ -176,6 +179,15 @@ export const layer = Layer.effect(
         : messagePrompt(firstUser.text)
       const selection = yield* context.selectTitle(session)
       if (!selection) return
+      // Automatic title choices may fall back to the primary, but invalid agent settings must not.
+      const configured = selection.agent.model
+      if (configured) {
+        const info = (yield* catalog.available()).find(
+          (model) => model.providerID === configured.providerID && model.id === configured.id,
+        )
+        if (!info || !(yield* Effect.isSuccess(ModelResolver.withVariant(info, configured.variant))))
+          return yield* Effect.logWarning("Unavailable title model or variant", configured)
+      }
       const title =
         (yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
         (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
@@ -205,5 +217,5 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, aiClient, SessionContext.node, SessionStore.node, Database.node],
+  deps: [Bus.node, aiClient, Model.node, SessionContext.node, SessionStore.node, Database.node],
 })

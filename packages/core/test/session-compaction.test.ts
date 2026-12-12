@@ -119,6 +119,7 @@ const fixture = (database = Database.node) => AppNodeBuilder.build(
     Database.node,
     Bus.node,
     Job.node,
+    Agent.node,
     SessionProjector.node,
     SessionStore.node,
     SessionCompaction.node,
@@ -1056,8 +1057,7 @@ it.effect("compaction hooks can supply the summary instead of the model", () =>
   }),
 )
 
-// The compaction agent's model never sees a window a hook supplies, so the window must replay on the session's model.
-testEffect(
+const routed = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([
       Database.node,
@@ -1074,6 +1074,11 @@ testEffect(
       Bus.node.replace(Bus.configured({ persist: true })),
       aiClient.replace(client),
       Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+      Model.node.replace(
+        Layer.mock(Model.Service, {
+          available: () => Effect.succeed([Model.Info.default(Provider.ID.make("test"), Model.ID.make("compaction-model"))]),
+        }),
+      ),
       SessionRunnerModel.node.replace(
         Layer.succeed(
           SessionRunnerModel.Service,
@@ -1099,7 +1104,25 @@ testEffect(
       ),
     ],
   ),
-).effect("a window supplied by a compaction hook replays on the session's model", () =>
+)
+
+routed.effect("does not dispatch compaction for an unavailable configured variant", () =>
+  Effect.gen(function* () {
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) => {
+      editor.update(Agent.ID.make("compaction"), (agent) => {
+        agent.model = Model.Ref.parse("test/compaction-model#missing")
+      })
+    })
+    const fixture = yield* summaryFixture([textUser("Earlier question"), oldReasoning()])
+    const outcome = yield* fixture.run()
+    expect(requests).toHaveLength(0)
+    expect(outcome).toMatchObject({ status: "failed", error: { message: expect.stringContaining("missing") } })
+  }),
+)
+
+// The compaction agent's model never sees a window a hook supplies, so the window must replay on the session's model.
+routed.effect("a window supplied by a compaction hook replays on the session's model", () =>
   Effect.gen(function* () {
     requests = []
     const db = (yield* Database.Service).db
@@ -1239,6 +1262,21 @@ const summaryFixture = Effect.fnUntraced(function* (messages: readonly SessionMe
       compaction.compact({ reason: "manual", context: input, inputID: SessionMessage.ID.create() }),
   }
 })
+
+it.effect("does not dispatch compaction for an unavailable configured model", () =>
+  Effect.gen(function* () {
+    const agents = yield* Agent.Service
+      yield* agents.transform((editor) => {
+      editor.update(Agent.ID.make("compaction"), (agent) => {
+        agent.model = Model.Ref.parse("test/missing#high")
+      })
+    })
+    const fixture = yield* summaryFixture([textUser("Earlier question"), oldReasoning()])
+    const outcome = yield* fixture.run()
+    expect(requests).toHaveLength(0)
+    expect(outcome).toMatchObject({ status: "failed", error: { message: expect.stringContaining("test/missing") } })
+  }),
+)
 
 for (const background of [false, true])
   retirementIt.live(

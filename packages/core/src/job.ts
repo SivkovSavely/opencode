@@ -200,7 +200,7 @@ export interface Interface {
   readonly completeBackground: (notificationID: SessionMessage.ID, wakeParent?: SessionSchema.ID) => Effect.Effect<void>
   /** Whether an explicit caller cancellation stopped this job (not shutdown teardown). */
   readonly isCancelled: (id: string) => Effect.Effect<boolean>
-  readonly hasLinkedSubagent: (childID: SessionSchema.ID) => Effect.Effect<boolean>
+  readonly linkedSubagents: (childID: SessionSchema.ID) => Effect.Effect<readonly Extract<Recovery, { kind: "subagent" }>[]>
   readonly currentGeneration: (
     id: string,
   ) => Effect.Effect<{ readonly generation: number; readonly running: boolean } | undefined>
@@ -777,13 +777,15 @@ export const make = Effect.gen(function* () {
     return (yield* SynchronizedRef.get(state.jobs)).get(id)?.cancelledByCaller === true
   })
 
-  const hasLinkedSubagent: Interface["hasLinkedSubagent"] = Effect.fn("Job.hasLinkedSubagent")(function* (childID) {
-    return [...(yield* SynchronizedRef.get(state.jobs)).values()].some(
+  const linkedSubagents: Interface["linkedSubagents"] = Effect.fn("Job.linkedSubagents")(function* (childID) {
+    return [...(yield* SynchronizedRef.get(state.jobs)).values()].flatMap(
       (job) =>
         job.recovery?.kind === "subagent" &&
         job.recovery.childSessionID === childID &&
         job.recovery.promptID !== undefined &&
-        (job.info.status === "running" || job.cancelledByCaller),
+        job.info.status === "running" && !job.settling && !job.consumed
+          ? [job.recovery]
+          : [],
     )
   })
 
@@ -876,7 +878,7 @@ export const make = Effect.gen(function* () {
     backgroundJobs: JobList.read(db, state.jobs),
     completeBackground,
     isCancelled,
-    hasLinkedSubagent,
+    linkedSubagents,
     currentGeneration,
     prepareSubagentReport,
     recordSubagentReport,

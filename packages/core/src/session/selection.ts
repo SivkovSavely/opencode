@@ -52,7 +52,8 @@ export const capture: (
       : undefined
   const saved = model ? (selected.variant ?? inherited) : undefined
   const variant = explicit === undefined ? (saved ?? preferred ?? selected.variant) : explicit
-  const valid = variant === "default" || selected.info.variants.some((item) => item.id === variant)
+  const cleared = session.parentID !== undefined && saved === "" && variant === ""
+  const valid = cleared || variant === "default" || selected.info.variants.some((item) => item.id === variant)
   if (variant != null && !valid && (explicit !== undefined || (saved === undefined && preferred !== undefined)))
     return yield* new SelectionError({ message: `Unknown model variant: ${variant}` })
   return {
@@ -60,7 +61,7 @@ export const capture: (
     model: Model.Ref.make({
       providerID: selected.info.providerID,
       id: selected.info.id,
-      ...(variant && (valid || selected.info.variants.length === 0) ? { variant } : {}),
+      ...(variant != null && (valid || selected.info.variants.length === 0) ? { variant } : {}),
     }),
   }
 })

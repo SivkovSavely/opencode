@@ -578,6 +578,64 @@ describe("SubagentReport settlement", () => {
 })
 
 describe("SubagentReport outbox", () => {
+  it.effect("retries a background notification with the parent selection, not the child selection", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const parent = sessionID("ses_retry_parent")
+      const child = sessionID("ses_retry_child")
+      const model = { providerID: "parent-provider", id: "parent-model", variant: "high" }
+      yield* seedSessions(database, [parent], { agent: "build", model })
+      yield* seedSessions(database, [child], {
+        parent_id: parent,
+        agent: "explore",
+        model: { providerID: "child-provider", id: "child-model", variant: "fast" },
+      })
+      const wakes: SessionID[] = []
+      let blocked = true
+      const report = SubagentReport.make({
+        store,
+        jobs,
+        inbox: {
+          admit: (request: { id: SessionMessage.ID; sessionID: SessionID; item: SessionInbox.Item }) =>
+            blocked ? Effect.fail(new SessionInbox.LifecycleConflict({ id: request.id })) : inbox.admit(request),
+        },
+        draining: Effect.succeed(new Set()),
+        wake: (id: SessionID) => Effect.sync(() => void wakes.push(id)),
+      })
+      const job = yield* jobs.start({
+        id: child,
+        type: "subagent",
+        recovery: {
+          kind: "subagent",
+          parentSessionID: parent,
+          childSessionID: child,
+          agent: "explore",
+          description: "Retry audit",
+        },
+        background: true,
+        run: Effect.never,
+      })
+      const settlement = yield* report.prepare(child, { type: "failed", error: { message: "Audit failed" } })
+      yield* settlement.commit()
+      yield* settlement.deliver
+      expect(wakes).toEqual([])
+      expect(yield* jobs.pendingBackground).toEqual([expect.objectContaining({ notificationID: job.notificationID })])
+
+      blocked = false
+      yield* settlement.deliver
+      expect(yield* store.get(wakes[0])).toMatchObject({ id: parent, agent: "build", model })
+      expect(wakes).toEqual([parent])
+      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+        { id: job.notificationID, type: "synthetic", payload: { text: expect.stringContaining("Audit failed") } },
+      ])
+      expect(yield* SessionInbox.list(database.db, child)).toEqual([])
+      expect(yield* jobs.pendingBackground).toEqual([])
+    }),
+  )
+
   it.effect("retains a committed report when its parent is retired before delivery", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -899,7 +957,7 @@ function buildExecution(scope: Scope.Scope, drain: Drain) {
 type SeedValues = Partial<
   Pick<
     typeof SessionTable.$inferInsert,
-    "time_suspended" | "resume_attempts" | "parent_id" | "title" | "revert" | "metadata"
+    "time_suspended" | "resume_attempts" | "parent_id" | "title" | "revert" | "metadata" | "model"
   >
 > & { readonly agent?: string }
 

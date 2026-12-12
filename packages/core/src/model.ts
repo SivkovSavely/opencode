@@ -100,14 +100,24 @@ export class ResolveRefError extends Schema.TaggedError<ResolveRefError>()("Mode
 }
 
 /** A model a caller named as "providerID/modelID" or "providerID/modelID#variant", checked to be an available chat model. */
-export const resolveRef = Effect.fn("Model.resolveRef")(function* (models: Interface, input: string) {
-  const ref = yield* Effect.try({
-    try: () => Ref.parse(input),
+export const resolveRef = Effect.fn("Model.resolveRef")(function* (
+  models: Interface,
+  input: string | Ref,
+  task?: { variant?: string; inherit?: boolean },
+) {
+  const parsed = yield* Effect.try({
+    try: () => (typeof input === "string" ? Ref.parse(input) : input),
     catch: () =>
       new ResolveRefError({
         reason: `Invalid model "${input}". Use "providerID/modelID" or "providerID/modelID#variant".`,
       }),
   })
+  if (task?.variant === "") return yield* new ResolveRefError({ reason: "Variant cannot be empty." })
+  const explicit = typeof input === "string"
+  const fallback = explicit || task?.inherit ? "" : "default"
+  const ref = task
+    ? Ref.make({ ...parsed, variant: VariantID.make(task.variant ?? parsed.variant ?? fallback) })
+    : parsed
   const model = (yield* models.available()).find((model) => model.providerID === ref.providerID && model.id === ref.id)
   if (model === undefined) {
     const other = (yield* models.available(["image", "video", "decision"])).find(
@@ -119,7 +129,13 @@ export const resolveRef = Effect.fn("Model.resolveRef")(function* (models: Inter
         : `Model "${ref.providerID}/${ref.id}" is not available. Use the models tool to see what is available.`,
     })
   }
-  if (ref.variant !== undefined && !model.variants.some((variant) => variant.id === ref.variant))
+  if (
+    task && explicit &&
+    (!model.capabilities.input.includes("text") || !model.capabilities.output.includes("text"))
+  )
+    return yield* new ResolveRefError({ reason: `Model "${ref.providerID}/${ref.id}" needs text input and output.` })
+  const builtin = task && (ref.variant === "default" || ref.variant === "")
+  if (ref.variant !== undefined && !builtin && !model.variants.some((variant) => variant.id === ref.variant))
     return yield* new ResolveRefError({
       reason:
         model.variants.length === 0

@@ -136,13 +136,14 @@ describe("strict experimental queue storage", () => {
       const { db } = yield* Database.Service
       const sessionID = scope.sessionID
       const ids = [SessionMessage.ID.create(), SessionMessage.ID.create()]
-      const latest = SessionInbox.latestSelection(db, sessionID, new Set(ids))
+      const sequences = [1, 2] as const
+      const latest = SessionInbox.latestSelection(db, sessionID, new Set(sequences))
       for (const [index, id] of ids.entries()) {
         const model = { ...payload.model, variant: Model.VariantID.make(index === 0 ? "low" : "high") }
         yield* SessionInbox.projectAdmitted(db, {
           id,
           sessionID,
-          enqueuedSeq: index + 1,
+          enqueuedSeq: sequences[index],
           timeCreated: index,
           item: {
             type: "user",
@@ -157,6 +158,8 @@ describe("strict experimental queue storage", () => {
         { concurrency: "unbounded" },
       )
       expect((yield* latest)?.model.variant).toBe(Model.VariantID.make("high"))
+      const older = yield* SessionInbox.latestSelection(db, sessionID, new Set([sequences[0]]))
+      expect(older?.model.variant).toBe(Model.VariantID.make("low"))
       yield* SessionInbox.projectDeliveryChanged(db, { sessionID, id: ids[1], delivery: "queue" })
       expect((yield* latest)?.model.variant).toBe(Model.VariantID.make("low"))
       yield* SessionInbox.projectDeliveryChanged(db, { sessionID, id: ids[1], delivery: "steer" })

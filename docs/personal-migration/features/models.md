@@ -6,7 +6,9 @@
 
 ## F044
 
-**Per-call Task selection and agent launch validation** · **Partial: keep native subagents and fork safeguards; validate before creation or dispatch. On each reuse resolve agent or invoking parent anew absent override; preserve the prior choice only for interrupted same-action continuation. Never mutate the parent (Q4).**
+**Per-call Task selection and agent launch validation** · **Implemented in the built-in subagent tool and Core (Q4).**
+
+- **T06:** Native Jobs now wait by default; `background: true` opts ordinary calls into notification delivery. Managed claims remain separate. `tool-subagent.test.ts` (117 passed, including post-approval catalog changes and persisted root versus named child Default) exercises compiled requests, reuse, invalid selections, managed cancellation and single foreground delivery. Parent notification retry passed 10 repetitions; title and compaction selection checks passed in 86 cases excluding four retirement cases. Model, runner, command and queue checks: 610 passed, one skipped after correcting the F036 test's enqueue sequence keys. Package declaration checks remain non-green. Same-action process recovery is not certified by these tests.
 
 - **V1:** `d8f879b244`, `e15cc82c79`, `cb45efb64e`, `a6ec4d13fb`, `3b5c793760`, `57d3c47785`; `opencode/src/{tool/task,agent/agent,session/prompt,session/compaction,tool/session-control}.ts`, `core/src/session/handoff-recovery.ts`. F044-R01 through F044-R16. [Port history](../PORT-STATUS.md) distinguishes this from the undefined IDs.
 - **Choice:** resolve each call anew, including resume. Missing/empty model takes configured agent model and matching variant, otherwise invoking assistant pair, not parent session defaults. Separate variant can override either or a valid suffix (F045). Explicit model alone suppresses inheritance even on the same model: stored `""` differs from named `default`; display as default only after evidence comparison. Only explicit model overrides require both text directions, not tools. No prompt policy, parent preference edit or descendant restriction.

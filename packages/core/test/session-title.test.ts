@@ -107,6 +107,7 @@ const models = Layer.mock(SessionRunnerModel.Service)({
   },
 })
 const smallModels = Layer.mock(Model.Service, {
+  available: () => Effect.succeed(selectedPrimary ? [selectedPrimary] : []),
   small: () => Effect.succeed(selectedSmall),
   get: (_providerID, modelID) => Effect.succeed(modelID === selectedPrimary?.id ? selectedPrimary : undefined),
 })
@@ -454,6 +455,28 @@ const primaryInfo = (variants: string[]) =>
     ...Model.Info.default(Provider.ID.make("test"), Model.ID.make("title-model")),
     variants: variants.map((id) => ({ id: Model.VariantID.make(id) })),
   })
+
+for (const missing of ["model", "variant"])
+  it.effect(`does not dispatch a title for an unavailable configured ${missing}`, () =>
+    Effect.gen(function* () {
+      yield* enableTitleAgent
+      if (missing === "variant") selectedPrimary = primaryInfo(["high"])
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) => {
+        editor.update(Agent.ID.make("title"), (agent) => {
+          agent.model = primaryRef("missing")
+        })
+      })
+      const id = Session.ID.create()
+      yield* insertSession(id, "Existing title", undefined, primaryRef("high"))
+      yield* prompt(id, "Keep the existing title")
+      const title = yield* SessionTitle.Service
+      yield* title.generate(id)
+      expect(requests).toHaveLength(0)
+      const store = yield* SessionStore.Service
+      expect((yield* store.get(id))?.title).toBe("Existing title")
+    }),
+  )
 
 const titleAttempts = (sessionID: Session.ID, text: string, variant?: string) =>
   Effect.gen(function* () {

@@ -104,6 +104,7 @@ const make = Effect.gen(function* () {
       const jobID = id(recovery)
       const childID = link.child_id
       const credential = yield* ManagedTask.captureRun(db, childID)
+      const background = !credential && link.mode === "background"
       const info = yield* ManagedTask.running(
         credential,
         jobs.start({
@@ -112,8 +113,8 @@ const make = Effect.gen(function* () {
           title: recovery.description,
           metadata: {},
           recovery,
-          ...(credential ? {} : { notificationID: link.notification_id }),
-          background: !credential,
+          ...(background ? { notificationID: link.notification_id } : {}),
+          background,
           cancel: Effect.gen(function* () {
             if (yield* children.isCurrentPrompt(link)) yield* execution.interrupt(childID)
           }),
@@ -129,7 +130,7 @@ const make = Effect.gen(function* () {
           }),
         }),
       ).pipe(Effect.setContext(context), (effect) => ManagedTask.running(credential, effect))
-      if (credential) return info
+      if (!background) return info
       if (observing.has(jobID)) return info
       observing.add(jobID)
       yield* Effect.gen(function* () {

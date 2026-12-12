@@ -25,6 +25,7 @@ import { aiClient } from "../effect/app-node-platform.js"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
 import { Model } from "../model.js"
+import { ModelResolver } from "../model-resolver.js"
 import { State } from "../state.js"
 import { Token } from "../util/token.js"
 import { SessionCompactionBackground } from "./compaction-background.js"
@@ -303,15 +304,19 @@ export const layer = Layer.effect(
       native: boolean,
     ) {
       const agent = native ? undefined : yield* agents.get(Agent.ID.make("compaction"))
-      const model =
-        (agent?.model &&
-          (yield* models
-            .resolve({ ...context.session, model: agent.model }, catalog.available, {
-              kind: "compaction",
-              agent: agent.id,
-            })
-            .pipe(Effect.orElseSucceed(() => undefined)))) ??
-        context.model
+      const model = yield* Effect.gen(function* () {
+        if (!agent?.model) return context.model
+        const ref = agent.model
+        const available = yield* catalog.available()
+        const info = available.find((model) => model.providerID === ref.providerID && model.id === ref.id)
+        if (!info)
+          return yield* new SessionRunnerModel.ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id })
+        yield* ModelResolver.withVariant(info, ref.variant)
+        return yield* models.resolve({ ...context.session, model: ref }, () => Effect.succeed(available), {
+          kind: "compaction",
+          agent: agent.id,
+        })
+      })
       const ceiling = calculateCeiling(model.limit, buffer)
       // An unknown window never triggers auto compaction, but the compaction request still needs a size to aim for.
       const cap = Number.isFinite(ceiling)
@@ -336,11 +341,21 @@ export const layer = Layer.effect(
       )
         return { status: "skipped" }
       const native = context.model.compaction?.type === "native"
-      const model = yield* selectModel(
+      const selection = yield* selectModel(
         context,
         settings.buffer,
         native || (trigger.reason === "manual" && trigger.captured === true),
-      )
+      ).pipe(Effect.result)
+      // The runner already opened manual compaction when it delivered the `/compact` item.
+      if (trigger.reason !== "manual")
+        yield* bus.publish(
+          SessionEvent.Compaction.Started,
+          { sessionID: context.session.id, reason: "auto" },
+          { commit: () => admit },
+        )
+      if (selection._tag === "Failure")
+        return yield* publish(trigger, { error: { type: "compaction.failed", message: selection.failure.message } })
+      const model = selection.success
       // The provider just rejected this context, so the estimate ran low; the first attempt already aims below it.
       const budget =
         trigger.reason === "overflow"
@@ -348,14 +363,6 @@ export const layer = Layer.effect(
           : model.cap
 
       const selected = model.context === context ? trigger : { ...trigger, context: model.context }
-      // The runner opened the manual compaction's message when it delivered the `/compact` item. An automatic one
-      // opens here, before any wait, so a background summary still being written shows as a running compaction.
-      if (trigger.reason !== "manual")
-        yield* bus.publish(
-          SessionEvent.Compaction.Started,
-          { sessionID: context.session.id, reason: "auto" },
-          { commit: () => admit },
-        )
       return yield* Effect.gen(function* () {
         const held = precomputed.get(context.session.id)
         precomputed.delete(context.session.id)
@@ -436,7 +443,8 @@ export const layer = Layer.effect(
       const age = (yield* Clock.currentTimeMillis) - DateTime.toEpochMillis(anchor.time.created)
       if (age > cacheLifetime(context.model.cache?.ttl) - CACHE_MARGIN) return
 
-      const model = yield* selectModel(context, settings.buffer, false)
+      const model = yield* selectModel(context, settings.buffer, false).pipe(Effect.orElseSucceed(() => undefined))
+      if (!model) return
       const usage: SessionUsage.Recorded[] = []
       const admission = yield* Effect.cached(admit)
       const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, settings.keep, {

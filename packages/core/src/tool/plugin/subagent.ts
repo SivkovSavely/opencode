@@ -49,6 +49,9 @@ export const Input = Schema.Struct({
     description:
       'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID: look the model up with the models tool, filtering to your own provider first.',
   }),
+  variant: Schema.optionalKey(Schema.String).annotate({
+    description: "Only on explicit user request. Overrides the model suffix, agent or invoking assistant variant.",
+  }),
   sessionID: Schema.optionalKey(SessionSchema.ID).annotate({
     description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
   }),
@@ -62,8 +65,8 @@ export const Output = Schema.Struct({
 })
 export const description = [
   "Spawns an agent in a child session to work on the specified task.",
-  'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message each time the child goes idle, including after later work.',
-  "Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.",
+  "By default the call waits for the child and returns its answer and sessionID. Managed tasks require this mode.",
+  'Set background: true to return immediately with a sessionID and receive a `<background-result kind="subagent">` message when the child goes idle. Do not sleep or poll for progress.',
   "New child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.",
   "Pass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.",
 ].join("\n")
@@ -83,8 +86,6 @@ export const Plugin = {
     const execution = yield* SessionExecution.Service
     const bus = yield* Bus.Service
     const readonlyNames = yield* ManagedAccess.Policy
-
-    const resolveModel = (input: string) => resolveModelRef(models, input)
 
     yield* ctx.tool
       .transform((editor) => {
@@ -134,6 +135,22 @@ export const Plugin = {
               if (agent === undefined) return yield* new ToolFailure({ message: `Unknown agent: ${input.agent}` })
               if (agent.mode === "primary" || (managed && agent.mode !== "subagent"))
                 return yield* new ToolFailure({ message: `Agent ${input.agent} cannot run as a subagent` })
+              const assistant = !input.model && !agent.model ? yield* store.message(context.messageID) : undefined
+              const source =
+                input.model ||
+                agent.model ||
+                (assistant?.sessionID === parent.id && assistant.message.type === "assistant"
+                  ? assistant.message.model
+                  : undefined)
+              if (!source) return yield* new ToolFailure({ message: "No invoking assistant model for the child prompt" })
+              // A root's persisted "default" runs without an overlay. A child can use a named #default.
+              const effective = assistant && !parent.parentID && typeof source !== "string" && source.variant === "default"
+                ? { ...source, variant: Model.VariantID.make("") }
+                : source
+              const validate = Model.resolveRef(models, effective, { variant: input.variant, inherit: !!assistant }).pipe(
+                Effect.mapError((error) => new ToolFailure({ message: error.reason })),
+              )
+              yield* validate
               const childID = input.sessionID ?? SessionSchema.ID.create()
               const promptID = SessionMessage.ID.create()
               const reservation = yield* Effect.gen(function* () {
@@ -219,15 +236,13 @@ export const Plugin = {
                 return yield* new ToolFailure({
                   message: `Session ${existing.id} does not share the current parent's location`,
                 })
-              const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
-              // Continuing with a different agent switches the child, mirroring create semantics
-              // where an explicit model wins over the agent's configured model, which wins over the inherited one.
+              // Approval can outlive the catalog snapshot used before reservation.
+              const model = yield* validate
               if (existing !== undefined) {
                 const switched = existing.agent !== agent.id
-                const model = override ?? (switched ? agent.model : undefined)
                 yield* Effect.all([
                   switched ? sessions.switchAgent({ sessionID: existing.id, agent: agent.id }) : Effect.void,
-                  model === undefined ? Effect.void : sessions.switchModel({ sessionID: existing.id, model }),
+                  sessions.switchModel({ sessionID: existing.id, model }),
                 ]).pipe(
                   Effect.mapError(
                     (error) => new ToolFailure({ message: `Failed to switch subagent session: ${existing.id}`, error }),
@@ -235,7 +250,6 @@ export const Plugin = {
                 )
               }
 
-              const model = override ?? agent.model ?? parent.model
               const child =
                 existing ??
                 (yield* Effect.gen(function* () {
@@ -253,16 +267,6 @@ export const Plugin = {
                   ),
                 ))
 
-              const saved = yield* sessions.get(child.id).pipe(Effect.orDie)
-              const fallback = saved.model || model ? undefined : yield* models.default()
-              const selectedModel =
-                saved.model ??
-                model ??
-                (fallback ? Model.Ref.make({ id: fallback.id, providerID: fallback.providerID }) : undefined)
-              if (!selectedModel)
-                return yield* new ToolFailure({ message: "No model is available for the child prompt" })
-              if (!saved.model)
-                yield* sessions.switchModel({ sessionID: child.id, model: selectedModel }).pipe(Effect.orDie)
               const recovery = {
                 kind: "subagent" as const,
                 parentSessionID: context.sessionID,
@@ -282,11 +286,11 @@ export const Plugin = {
                 directory: parent.location.directory,
                 workspace_id: parent.location.workspaceID,
                 agent: agent.id,
-                model: selectedModel,
+                model,
                 description: input.description,
                 source: "tool",
                 input: reservation ? { ...input, prompt: reservation.owner.text } : input,
-                mode: managed ? "foreground" : "background",
+                mode: input.background ? "background" : "foreground",
               })
               if (!prepared)
                 return yield* new ToolFailure({
@@ -321,14 +325,14 @@ export const Plugin = {
               const job = yield* reservation
                 ? ManagedTask.starting(reservation.owner, subagents.start(recovery))
                 : subagents.start(recovery)
-              if (!managed) return backgroundResult(child.id)
+              if (input.background) return backgroundResult(child.id)
               const result = yield* jobs
                 .block({ id: job.id, sessionID: context.sessionID })
                 .pipe(Effect.onInterrupt(() => jobs.cancel(job.id).pipe(Effect.ignore)))
               if (result?.type === "backgrounded") {
                 yield* jobs.cancel(job.id).pipe(Effect.ignore)
                 return yield* new ToolFailure({
-                  message: `Managed subagent cannot be backgrounded (sessionID: ${child.id})`,
+                  message: `Foreground subagent cannot be backgrounded (sessionID: ${child.id})`,
                 })
               }
               if (result?.info.status === "error")
@@ -361,7 +365,7 @@ export const Plugin = {
                         messageID: output.messageID,
                         parentMessageID: output.parentMessageID,
                         parentCallID: output.parentCallID,
-                        attemptID: output.attemptID,
+                        ...(output.attemptID ? { attemptID: output.attemptID } : {}),
                       }
                     : {}),
                 },
