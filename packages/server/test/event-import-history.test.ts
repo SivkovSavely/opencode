@@ -17,11 +17,12 @@ import { EventSource } from "@opencode/core/database/event-source"
 import { EventSourceProjection } from "@opencode/core/database/event-source-projection"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
+import { Flag } from "@opencode/core/flag"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { ProjectTable } from "@opencode/core/project/sql"
-import { BlobTable } from "@opencode/core/session/sql"
+import { BlobRefTable, BlobTable } from "@opencode/core/session/sql"
 import { MessageHandler } from "../src/handlers/message"
 import { ServerAuth } from "../src/auth"
 import { authorizationLayer } from "../src/middleware/authorization"
@@ -117,22 +118,22 @@ it.live(
       } finally {
         connection.close()
       }
-      const offlineConfig = Config.testLayer([
+      const entries = [
         new Document({
           type: "document",
           info: new Info({ experimental: new ConfigExperimental.Info({ media_blob: true }) }),
         }),
-      ])
+      ]
       const native = () =>
         Layer.merge(
           AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, Session.node, SessionProjector.node]), [
             Database.node.replace(Database.configured({ path: target })),
             Bus.node.replace(Bus.configured({ persist: true })),
-            Config.node.replace(offlineConfig),
+            Config.node.replace(Config.testLayer(entries)),
             SessionExecution.node.replace(SessionExecution.noopLayer),
             offlineModels,
           ]),
-          offlineConfig,
+          Flag.testLayer(entries),
         )
       yield* Effect.gen(function* () {
         const db = (yield* Database.Service).db
@@ -144,7 +145,14 @@ it.live(
           source: { path: source, maxBytes: 65536 },
           scope: { projectID: Project.ID.global, directory: AbsolutePath.make("/synthetic") },
         })
-        expect((yield* db.select().from(BlobTable)).length).toBeGreaterThan(0)
+        const blobs = yield* db.select().from(BlobTable)
+        expect(blobs).toHaveLength(1)
+        expect(blobs[0]?.data.toString("base64")).toBe("c3ludGhldGlj")
+        const refs = yield* db.select().from(BlobRefTable).orderBy(BlobRefTable.seq)
+        expect(refs.map((ref) => [ref.message_id, ref.hash])).toEqual([
+          ["msg_test", blobs[0]?.hash],
+          ["msg_assistant", blobs[0]?.hash],
+        ])
       }).pipe(Effect.provide(native()), Effect.scoped)
       yield* Effect.gen(function* () {
         const password = crypto.randomUUID()
