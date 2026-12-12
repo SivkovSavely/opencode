@@ -1620,20 +1620,22 @@ describe("Automation", () => {
         trigger: { type: "at", at: "in 10 seconds" },
         action: prompt("still scheduled"),
       })
-      const runner = yield* Effect.forkChild(automations.run)
-      yield* Effect.repeat(Effect.yieldNow, { times: 5 })
+      const timers = yield* observeTimers
+      const runner = yield* Effect.forkChild(automations.run.pipe(Effect.provideService(Clock.Clock, timers.clock)))
+      yield* timers.wait(30_000)
       expect(runner.pollUnsafe()).toBeUndefined()
 
       // The database recovers, but the loop waits out its MAX_SLEEP backoff instead of retrying at once.
       yield* db.run("DROP TRIGGER fail_lease").pipe(Effect.orDie)
       yield* TestClock.adjust("10 seconds")
-      yield* Effect.repeat(Effect.yieldNow, { times: 5 })
       expect(yield* automations.get(automation.id)).toMatchObject({ status: "active", runCount: 0 })
+      expect(yield* pendingIDs).toEqual([])
 
       yield* TestClock.adjust("20 seconds")
-      yield* Effect.repeat(Effect.yieldNow, { times: 5 })
+      yield* timers.wait(30_000)
+      expect(yield* automations.get(automation.id)).toMatchObject({ status: "done", runCount: 1, lastOutcome: "fired" })
+      expect(yield* pendingIDs).toEqual([messageID(automation, 1)])
       yield* Fiber.interrupt(runner)
-      expect(yield* automations.get(automation.id)).toMatchObject({ status: "done", runCount: 1 })
     }),
   )
 

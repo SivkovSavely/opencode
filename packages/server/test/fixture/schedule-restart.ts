@@ -2,7 +2,7 @@ import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { TestLLM } from "../../../ai/src/testing"
 import { LanguageModel } from "../../../ai/src/effect"
-import { OpenAIChat } from "../../../ai/src/protocols/openai-chat"
+import { ChatCompletions } from "../../../ai/src/apis"
 import { Provider } from "@opencode/schema/provider"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Agent } from "@opencode/core/agent"
@@ -58,7 +58,7 @@ await Effect.runPromise(
       LanguageModel.make({
         id: Model.ID.make("synthetic"),
         provider: Provider.ID.make("fixture"),
-        route: OpenAIChat.route,
+        api: ChatCompletions.with({ baseURL: "https://fixture.invalid", metadataKey: "fixture" }),
       }),
       {
         capabilities: { tools: true, input: ["text"], output: ["text"] },
@@ -80,7 +80,7 @@ await Effect.runPromise(
           Config.node.replace(Config.testLayer([{ type: "document", info: { experimental: { schedules: true } } }])),
           offlineModels,
           Watcher.node.replace(Watcher.configured({ enabled: false })),
-          LayerNodePlatform.llmClient.replace(
+          LayerNodePlatform.aiClient.replace(
             TestLLM.testLayer({ fallback: TestLLM.text("synthetic completion", "answer") }),
           ),
           Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),

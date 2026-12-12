@@ -168,14 +168,23 @@ it.live(
       expect(history.items).toHaveLength(1)
       expect(history.items[0]).toMatchObject({
         id: pending.items[0].id,
+        queueID: pending.items[0].id,
         scheduledAt: 0,
         status: "delivered",
         text: "deferred served input",
       })
       const messages = yield* Effect.promise(() => apiB.message.list({ sessionID: session.id }))
-      expect(
-        messages.data.filter((message) => message.type === "user" && message.text === "deferred served input"),
-      ).toHaveLength(1)
+      const users = messages.data.filter((message) => message.type === "user" && message.text === "deferred served input")
+      expect(users).toHaveLength(1)
+      expect(history.items[0].messageID).toBe(users[0].id)
+
+      yield* Effect.promise(() => apiB.experimental.automation.recurring.delete({ scheduleID: rows[0].id }))
+      const remaining = yield* Effect.promise(() => apiB.experimental.automation.recurring.list({ sessionID: session.id }))
+      expect(remaining).toEqual([])
+      const retained = yield* Effect.promise(() =>
+        apiB.experimental.automation.recurring.history({ ...binding, scheduleID: rows[0].id }),
+      )
+      expect(retained).toEqual(history)
     }).pipe(Effect.scoped),
   { timeout: 30_000 },
 )

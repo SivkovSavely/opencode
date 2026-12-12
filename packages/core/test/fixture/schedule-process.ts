@@ -31,7 +31,7 @@ import { Project } from "@opencode/schema/project"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Document } from "@opencode/schema/config"
 import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { Global } from "@opencode/util/global"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { offlineModels } from "./models"
@@ -65,7 +65,11 @@ const selected = (beforeResolve: Effect.Effect<void>) =>
         beforeResolve.pipe(
           Effect.as(
             SessionRunnerModel.resolved(
-              LanguageModel.make({ id: "captured", provider: "synthetic", route: OpenAIChat.route }),
+              LanguageModel.make({
+                id: "captured",
+                provider: "synthetic",
+                api: ChatCompletions.with({ baseURL: "https://synthetic.invalid", metadataKey: "synthetic" }),
+              }),
               {
                 capabilities: { tools: true, input: ["text"], output: ["text"] },
                 cost: [],

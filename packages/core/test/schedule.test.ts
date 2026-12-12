@@ -50,6 +50,7 @@ import { ShellSelect } from "@opencode/core/shell/select"
 import { Tool } from "@opencode/core/tool"
 import { McpTool } from "@opencode/core/tool/mcp"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { makeLocationServiceMap } from "./fixture/location-service-map"
 import type { LocationServices } from "@opencode/core/location-services"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -70,7 +71,7 @@ import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Model } from "@opencode/core/model"
 import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { KVTable } from "@opencode/core/kv/sql"
 import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
 import { Provider } from "@opencode/schema/provider"
@@ -117,7 +118,7 @@ const execution = Layer.effect(
         Effect.suspend(() => beforeAdmission(sessionID)).pipe(
           Effect.andThen(coordinator.withAdmission(sessionID, admit)),
         ),
-      resume: coordinator.run,
+      resume: (sessionID, options) => coordinator.run(sessionID, !options?.continued, options?.continued),
       interrupt: () => Effect.succeed(false),
       wake: (sessionID) =>
         Effect.suspend(() => {
@@ -281,7 +282,7 @@ const locations = makeGlobalNode({
       const bus = yield* Bus.Service
       const store = yield* SessionStore.Service
       const saved = yield* PermissionSaved.Service
-      return yield* LocationServiceMap.make(
+      return yield* makeLocationServiceMap(
         (ref: Location.Ref): Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError> => {
           if (ref.directory === missingDirectory && shellState.missingNow) {
             return Layer.effectDiscard(
@@ -337,7 +338,11 @@ const locations = makeGlobalNode({
                 Effect.suspend(() => beforeSelection).pipe(
                   Effect.as(
                     SessionRunnerModel.resolved(
-                      LanguageModel.make({ id: "synthetic", provider: "synthetic", route: OpenAIChat.route }),
+                      LanguageModel.make({
+                        id: "synthetic",
+                        provider: "synthetic",
+                        api: ChatCompletions.with({ baseURL: "https://synthetic.invalid", metadataKey: "synthetic" }),
+                      }),
                       {
                         capabilities: { tools: true, input: ["text"], output: ["text"] },
                         cost: [],

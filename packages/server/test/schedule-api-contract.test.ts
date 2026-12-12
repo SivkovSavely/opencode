@@ -19,6 +19,7 @@ test("the target automation operations keep their methods, paths, and IDs", () =
     [`get ${base}/{automationID}`]: "experimental.automation.get",
     [`post ${base}/{automationID}/pause`]: "experimental.automation.pause",
     [`post ${base}/{automationID}/resume`]: "experimental.automation.resume",
+    [`post ${base}/{automationID}/run`]: "experimental.automation.run",
     [`delete ${base}/{automationID}`]: "experimental.automation.delete",
   })
 })
