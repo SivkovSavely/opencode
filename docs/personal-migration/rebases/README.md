@@ -1,6 +1,6 @@
 # Direct rebase procedure and journals
 
-Use only for an authorized migration, alongside the [fork policy](../POLICY.md) and [registry](../features/README.md). Nothing here starts the planned V2.5.1 migration. [V2.2.5 to V2.4.3](v2.2.5-to-v2.4.3.md) is retrospective, not a precedent for omitting evidence.
+Use only for an authorized migration, alongside the [fork policy](../POLICY.md) and [registry](../features/README.md). [V2.2.5 to V2.4.3](v2.2.5-to-v2.4.3.md) is retrospective, not a precedent for omitting evidence. [V2.4.3 to V2.5.1](v2.4.3-to-v2.5.1.md) records the first policy-governed trial, its review limits and its development-only verdict.
 
 ## Establish the baseline
 
