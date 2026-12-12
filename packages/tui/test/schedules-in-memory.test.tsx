@@ -18,6 +18,8 @@ test("schedule dialog previews, creates, edits, shows history and deletes agains
   }
   const rows: ScheduleInfo[] = []
   const writes: string[] = []
+  const refreshing = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
   await using setup = await createAppFixture({
     width: 100,
     height: 36,
@@ -29,7 +31,13 @@ test("schedule dialog previews, creates, edits, shows history and deletes agains
       if (!url.pathname.startsWith("/api/experimental/automation/recurring")) return
       if (url.pathname.endsWith("/preview")) return json({ data: [60000] })
       if (url.pathname.endsWith("/history")) return json({ data: { items: [] } })
-      if (request.method === "GET") return json({ data: rows })
+      if (request.method === "GET") {
+        if (rows.length === 2) {
+          refreshing.resolve()
+          await release.promise
+        }
+        return json({ data: rows })
+      }
       writes.push(`${request.method} ${url.pathname}`)
       if (request.method === "POST") {
         const body = await request.json()
@@ -89,6 +97,14 @@ test("schedule dialog previews, creates, edits, shows history and deletes agains
   await setup.waitForFrame((frame) => frame.includes("n new"))
   rows.push({ ...rows[0], id: "sch_other", action: { type: "prompt", prompt: "other prompt" } })
   setup.mockInput.pressKey("r")
+  await refreshing.promise
+  try {
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain("Refreshing schedules")
+    expect(setup.captureCharFrame()).not.toContain("p pause/resume")
+  } finally {
+    release.resolve()
+  }
   await setup.waitForFrame((frame) => frame.includes("other prompt"))
   setup.mockInput.pressKey("d")
   await setup.waitForFrame((frame) => frame.includes("Press Enter to confirm"))

@@ -1682,18 +1682,27 @@ export function Prompt(props: PromptProps) {
     const context = captured && editor.labelState() === "pending" ? formatEditorContext(captured) : undefined
     const destination = structuredClone(unwrap(move.destination()))
     const location = structuredClone(unwrap(currentLocation.ref ?? data.location.default()))
+    const agentID = agent.id
+    const model = { providerID: selection.providerID, id: selection.modelID, variant: selection.variant ?? "default" }
     try {
       const expanded = expandPromptInputPastedText(draft, draft.pasted, renderer.widthMethod)
+      const localServer = terminalEnvironment.localServer === true
+      const server = richMedia() ? promptServer(client.url) : undefined
+      const kept = expanded.files?.some((file) => isKeptAttachment(file, localServer, server))
+        ? await readKeptAttachments(expanded.files, localServer, server)
+        : undefined
+      if (disposed || route.generation !== generation || client.queue.origin() !== queueOrigin) return false
+      if (kept?.unreadable.length) throw new Error(`Could not read ${kept.unreadable.join(", ")} again`)
       const payload = queuePayload({
         intent,
         original: text,
         draft: {
           ...draft,
           ...expanded,
-          files: promptFilesForServer(expanded.files, terminalEnvironment.localServer === true),
+          files: promptFilesForServer(kept?.files ?? expanded.files, localServer, promptMediaDirectory(paths.state)),
         },
-        agent: agent.id,
-        model: { providerID: selection.providerID, id: selection.modelID, variant: selection.variant ?? "default" },
+        agent: agentID,
+        model,
         context,
         widthMethod: renderer.widthMethod,
       })

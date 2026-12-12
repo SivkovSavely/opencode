@@ -431,7 +431,11 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
                 ? "up/down fields · left/right values · enter edit · ctrl+p server preview · ctrl+s save · esc back"
                 : state.mode === "history"
                   ? "up/down scroll · m older · esc back"
-                  : "n new · e edit · p pause/resume · d delete · h history · r refresh · esc close"}
+                  : !manager.state.ready
+                    ? manager.state.error
+                      ? "r refresh · esc close"
+                      : "Refreshing schedules · e edit · esc close"
+                    : "n new · e edit · p pause/resume · d delete · h history · r refresh · esc close"}
             </text>
           </>
         }

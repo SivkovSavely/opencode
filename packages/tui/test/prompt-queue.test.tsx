@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { createAppFixture } from "./fixture/app"
+import { tmpdir } from "./fixture/fixture"
 import { directory, json } from "./fixture/tui-client"
 import { appendToSessionPrompt, takeDraft } from "../src/component/prompt/draft-stash"
 import { emptyPrompt } from "../src/prompt/history"
@@ -455,6 +458,7 @@ test("real editor bridge acknowledges only its captured queued prompt selection"
   let selection: string | undefined
   const sockets = new Set<{ send(data: string): unknown }>()
   const bridge = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(request, server) {
       if (server.upgrade(request)) return
@@ -742,6 +746,33 @@ test("shell mode bypasses queue syntax and ordinary full-screen input retains na
   await setup.waitForFrame(() => setup.state.native.length === 2)
   expect(setup.state.native[1]).toMatchObject({ kind: "prompt", delivery: "steer" })
   expect(setup.state.mutations).toHaveLength(0)
+})
+
+test("queue keeps an unreadable restored video in the draft and retries with its bytes", async () => {
+  await using tmp = await tmpdir()
+  await using setup = await fixture()
+  const composer = appendToSessionPrompt(setup.state.snapshot.sessionID, emptyPrompt(), setup.renderer.widthMethod)
+  if (!composer) throw new Error("missing real registered composer")
+  const file = path.join(tmp.path, "clip.mp4")
+  composer.set({
+    ...emptyPrompt(),
+    text: "/queue watch",
+    files: [{ uri: pathToFileURL(file).href, path: file, name: "clip.mp4" }],
+  })
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame((frame) => frame.includes("Failed to queue"))
+  expect(setup.state.submissions).toHaveLength(0)
+  expect(composer.current.text).toBe("/queue watch")
+  expect(composer.current.files?.[0]?.path).toBe(file)
+  await Bun.write(file, "fixture")
+  setup.mockInput.pressEnter()
+  await setup.state.entered.promise
+  expect(setup.state.submissions[0].input.payload).toMatchObject({
+    kind: "prompt",
+    text: "watch",
+    files: [{ uri: "data:video/mp4;base64,Zml4dHVyZQ==", name: "clip.mp4" }],
+  })
+  await setup.waitForFrame(() => composer.current.text === "")
 })
 
 test("typed command retains files while late attachment edits survive prompt acknowledgement", async () => {

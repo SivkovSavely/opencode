@@ -12,15 +12,20 @@ import { Project } from "@opencode/schema/project"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Global } from "@opencode/util/global"
 
-const [url, sessionID, action, token] = process.argv.slice(2)
+const [url, sessionID, action, token, directory] = process.argv.slice(2)
+if (action === "manage" && (token !== `private-${process.pid}` || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url)))
+  throw new Error("Expected the in-process schedule fixture")
 setTimeout(() => process.exit(70), 20_000).unref()
 const headers = { authorization: `Basic ${btoa("opencode:schedule-fixture")}` }
 const api = OpenCode.make({ baseUrl: url, headers })
 const session = await api.session.get({ sessionID })
-if (action === "seed") {
+if (action === "manage" && (session.id !== sessionID || session.location.directory !== directory))
+  throw new Error("Unexpected private session")
+async function seed() {
   const rows = await api.experimental.automation.recurring.list({ sessionID })
   if (rows.length !== 1) throw new Error("Expected one private audit target")
   // Synthetic retained audit is a presentation fixture, not runtime delivery evidence.
+  const statuses = ["uncertain", "accepted", "delivered"] as const
   await Effect.runPromise(
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -31,7 +36,7 @@ if (action === "seed") {
           session_id: Session.ID.make(sessionID),
           scheduled_at: index * 1000,
           revision: rows[0].revision,
-          status: index === 20 ? ("uncertain" as const) : ("skipped" as const),
+          status: statuses[20 - index] ?? ("skipped" as const),
           text: `captured audit ${index}`,
           selection: { agent: "build", model: { providerID: "fixture", modelID: "captured" } },
           directory: AbsolutePath.make(session.location.directory),
@@ -46,6 +51,9 @@ if (action === "seed") {
       Effect.provideService(Global.Service, Global.make({ data: session.location.directory })),
     ),
   )
+}
+if (action === "seed") {
+  await seed()
   console.log(`F035_TUI_DONE ${token}`)
   process.exit(0)
 }
@@ -100,7 +108,7 @@ await app.waitForFrame(
       ? frame.includes("record A") && frame.includes("record B")
       : action === "advanced"
         ? frame.includes("web advanced")
-        : action !== "create" && action !== "weekday-invalid" && action !== "clock-input"
+        : !["create", "manage", "weekday-invalid", "clock-input"].includes(action)
           ? frame.includes("web input")
           : frame.includes("No schedules")),
 )
@@ -217,7 +225,7 @@ if (action === "clock-input") {
   app.mockInput.pressKey("s", { ctrl: true })
   await reloadArrived.promise
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => frame.includes("n new"))
+  await app.waitForFrame((frame) => frame.includes("Refreshing schedules") && frame.includes("e edit"))
   app.mockInput.pressArrow(b > a ? "down" : "up")
   app.mockInput.pressKey("e")
   await app.waitForFrame((frame) => frame.includes("Name: record B"))
@@ -339,6 +347,81 @@ if (action === "clock-input") {
   const saved = await api.experimental.automation.recurring.list({ sessionID })
   if (saved.length !== 1 || saved[0].action.prompt !== "tui input\nsecond line")
     throw new Error("The production prompt editor lost a line")
+  if (action === "manage") {
+    const recurring = api.experimental.automation.recurring
+    const row = saved[0]
+    const target = { scheduleID: row.id }
+    if (row.when.type !== "interval" || row.when.immediate || row.status !== "active" || !row.nextDueAt)
+      throw new Error("Expected a future active interval")
+    app.mockInput.pressKey("e")
+    await app.waitForFrame((frame) => frame.includes("Session state: always"))
+    app.mockInput.pressKey("p", { ctrl: true })
+    const next = new Date(row.nextDueAt).toISOString()
+    await app.waitForFrame((frame) => frame.includes(next))
+    for (let index = 0; index < 7; index++) app.mockInput.pressArrow("down")
+    app.mockInput.pressArrow("left")
+    app.mockInput.pressArrow("down")
+    app.mockInput.pressArrow("right")
+    await app.waitForFrame((frame) => frame.includes("Defer original slot until idle: true") && !frame.includes(next))
+    app.mockInput.pressArrow("down")
+    app.mockInput.pressArrow("right")
+    app.mockInput.pressArrow("down")
+    app.mockInput.pressEnter()
+    await app.waitForFrame(() => app.renderer.currentFocusedRenderable instanceof InputRenderable)
+    await app.mockInput.typeText("3")
+    app.mockInput.pressEnter()
+    app.mockInput.pressKey("s", { ctrl: true })
+    await app.waitForFrame((frame) => frame.includes(row.id) && frame.includes("n new"))
+    const edited = await recurring.get(target)
+    if (
+      edited.anchor !== row.anchor ||
+      edited.revision <= row.revision ||
+      edited.sessionState !== "idle" ||
+      !edited.deferUntilIdle ||
+      edited.missed !== "all" ||
+      edited.limit !== 3
+    )
+      throw new Error("Policy edit lost its interval grid or did not persist")
+    app.mockInput.pressKey("e")
+    await app.waitForFrame((frame) => frame.includes("Session state: idle"))
+    for (let index = 0; index < 7; index++) app.mockInput.pressArrow("down")
+    app.mockInput.pressArrow("left")
+    await app.waitForFrame((frame) => frame.includes("Session state: busy") && !frame.includes("Defer original slot"))
+    app.mockInput.pressKey("s", { ctrl: true })
+    await app.waitForFrame((frame) => frame.includes(row.id) && frame.includes("n new"))
+    const busy = await recurring.get(target)
+    if (busy.sessionState !== "busy" || busy.deferUntilIdle || busy.limit !== 3 || busy.anchor !== row.anchor)
+      throw new Error("Leaving idle retained hidden deferral or reset the grid or limit")
+    for (const status of ["paused", "active"]) {
+      // Wait for this client's edit to arrive via SSE, not a frame from the preceding local write.
+      const name = `before ${status}`
+      await recurring.update({ ...target, name, revision: (await recurring.get(target)).revision })
+      await app.waitForFrame((frame) => frame.includes(`> ${name}`) && frame.includes("p pause/resume"))
+      app.mockInput.pressKey("p")
+      await app.waitForFrame((frame) => frame.includes(row.id) && frame.includes(`· ${status} ·`))
+      const current = await recurring.get(target)
+      if (current.status !== status || current.anchor !== row.anchor || current.deliveredCount !== 0)
+        throw new Error(`Unexpected state after transition to ${status}`)
+    }
+    await seed()
+    app.mockInput.pressKey("h")
+    await app.waitForFrame((frame) => frame.includes("captured audit 20") && frame.includes("uncertain"))
+    if (!app.captureCharFrame().includes("accepted") || !app.captureCharFrame().includes("delivered"))
+      throw new Error("Missing distinct acceptance and delivery labels")
+    if (!app.captureCharFrame().includes('"modelID":"captured"')) throw new Error("Missing captured selection")
+    app.mockInput.pressKey("m")
+    for (let index = 0; index < 20; index++) app.mockInput.pressArrow("down")
+    await app.waitForFrame((frame) => frame.includes("captured audit 0") && frame.includes("skipped"))
+    app.mockInput.pressEscape()
+    await app.waitForFrame((frame) => frame.includes("n new"))
+    app.mockInput.pressKey("d")
+    await app.waitForFrame((frame) => frame.includes(row.id) && frame.includes("Press Enter to confirm"))
+    app.mockInput.pressEnter()
+    await app.waitForFrame((frame) => frame.includes("No schedules"))
+    if ((await recurring.list({ sessionID })).length) throw new Error("Delete did not persist")
+    app.mockInput.pressKey("h")
+    await app.waitForFrame((frame) => frame.includes(row.id) && frame.includes("captured audit 20"))
+  }
 }
 app.mockInput.pressEscape()
 console.log(`F035_TUI_DONE ${token}`)

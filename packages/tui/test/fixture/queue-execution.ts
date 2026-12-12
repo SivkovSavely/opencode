@@ -7,6 +7,7 @@ import { Config } from "@opencode/core/config"
 import { ConfigCommandPlugin } from "@opencode/core/config/plugin/command"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
+import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Instance } from "@opencode/core/instance/service"
 import { InstructionBuiltIns } from "@opencode/core/instructions/builtins"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
@@ -47,7 +48,8 @@ export const queueExecutionLayer = AppNodeBuilder.build(
   ]),
   [
     offlineModels,
-    LayerNodePlatform.llmClient.replace(llm),
+    LayerNodePlatform.aiClient.replace(llm),
+    Watcher.node.replace(Watcher.configured({ enabled: false })),
     Config.node.replace(
       Config.testLayer([
         Schema.decodeUnknownSync(Document)({

@@ -1,5 +1,6 @@
 import { ImageRenderable, InputRenderable, VideoRenderable } from "@opentui/core"
 import type { SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
+import { SessionMessage } from "@opencode/schema/session-message"
 import { expect, test } from "bun:test"
 import { collectSessionMedia, mediaName, viewerMedia } from "../src/component/media/model"
 import type { Config } from "../src/config"
@@ -281,6 +282,29 @@ test("an /undo that finishes after its session closed keeps the prompt in that s
   expect(draft?.text).toBe("What is in [Image 1]")
   expect(draft?.files?.map((file) => file.uri)).toEqual([pngURI])
 }, 20000)
+
+test("native Inbox undo still restores media when the strict queue is unavailable", async () => {
+  const id = SessionMessage.ID.create()
+  const cancel = `DELETE /api/session/${session.id}/inbox/${id}`
+  await using app = await openSession({
+    inbox: [{ ...queuedShot, id }],
+    respond: { "GET /api/experimental/queue": unavailable, [cancel]: () => new Response(null, { status: 204 }) },
+  })
+  await undoQueued(app)
+  await app.waitForFrame((frame) => app.calls.includes(`${cancel} 204`) || frame.includes("Unable to verify"))
+  expect(app.calls.filter((call) => call.startsWith(MEDIA) || call.startsWith("DELETE"))).toEqual([
+    `${MEDIA} 200`,
+    `${cancel} 204`,
+  ])
+  await app.waitForFrame(() => app.renderer.currentFocusedEditor?.plainText.includes("[Image 1]") === true)
+})
+
+test("an unavailable strict queue cannot authorize an unknown Inbox ID for undo", async () => {
+  await using app = await openSession({ inbox: [queuedShot], respond: { "GET /api/experimental/queue": unavailable } })
+  await undoQueued(app)
+  await app.waitForFrame((frame) => frame.includes("Unable to verify"))
+  expect(app.calls.some((call) => call.startsWith("DELETE"))).toBe(false)
+})
 
 test("undoing a queued prompt after its session closed cancels it in that session and keeps it as a draft", async () => {
   const { calls, draft } = await undoAfterLeaving({

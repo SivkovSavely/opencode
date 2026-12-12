@@ -267,7 +267,6 @@ export function Session(props: {
   )
   const openingTab = () => busyTab(busyCounts({ data, sessionID: route.sessionID, location: location() }))
   const mediaSources = useMediaSources()
-  const client = useClient()
   const visible = createMemo(() =>
     galleryMessages(messages(), richMedia(), session()?.revert?.messageID, queuedPrompts()),
   )
@@ -849,7 +848,9 @@ export function Session(props: {
   const runPendingAction = createSingleFlight<string>()
   // Uses the captured sessionID: after an await, route.sessionID may already name another tab, or none.
   const requestPending = async (action: PendingAction, inboxID: string, failureLabel?: string) => {
-    if (!(await client.queue.refresh(sessionID).catch(() => undefined))) {
+    // Generated Inbox IDs cannot be queue receipts. Custom IDs still need a fresh ownership check.
+    const native = /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/.test(inboxID) && !client.queue.owns(sessionID, inboxID)
+    if (!native && !(await client.queue.refresh(sessionID).catch(() => undefined))) {
       toast.show({ message: "Unable to verify pending queue ownership; refresh and try again", variant: "error" })
       return false
     }
