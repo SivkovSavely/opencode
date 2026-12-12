@@ -4,6 +4,10 @@ For remaining work use the [per-component assessment](features/README.md#remaini
 
 Preliminary, static assessment at `f205d01fd4`, **not** extraction approval or a V2.5.1 capability claim. Current ownership and behavioral tests live in the [registry](features/README.md). Apply the [decision order](POLICY.md#choose-the-least-costly-correct-implementation) again on every target, including unfinished ports.
 
+## Fork guide
+
+[F060](features/README.md#f060) targets standalone production Web. Reuse native navigation, About, palette and queue rendering. An external GUI cannot supply standalone Web; a built-in command alone does not provide direct routing, authentication and Back. Keep missing integration local to App rather than adding an SDK for one guide. Classify each documented feature by its actual enforcing owners, not by how the guide displays it.
+
 ## Check the actual host
 
 - Read [plugin guidance](../../packages/plugin/AGENTS.md), [built-in GUI guidance](../../packages/gui-plugins/AGENTS.md) and root loading rules. Inspect the package exports, [Promise](../../packages/plugin/src/promise/plugin.ts) and [Effect](../../packages/plugin/src/effect/plugin.ts) server contexts. They expose selected capabilities, not the entire client. For example Promise automation exposes create/list/delete, not ownership of the recurring dispatch loop. Server activation is asynchronous per Location. Handlers use loaded contributions now; clients track readiness and updates. A safety gate that must always run cannot depend on a late hook.

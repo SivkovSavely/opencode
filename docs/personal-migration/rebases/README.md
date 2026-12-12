@@ -17,6 +17,8 @@ Use only for an authorized migration, alongside the [fork policy](../POLICY.md) 
 8. Decide if the original customization remains necessary, is partially replaced or is fully native. Apply the [implementation order](../POLICY.md#choose-the-least-costly-correct-implementation). Preserve the specified observable behavior in the target architecture. Verify both fork cases and relevant native behavior. Never drop a patch based only on similar names or automatic resolution. Block unsupported intent changes.
 9. Inspect **clean replays too**: trace the new callers, default paths, filters, ownership, permissions, cancellation, persisted state, generated clients and UI loading. Record material semantic adaptations even without conflict markers. Check migrations against both lineages, reordered or already-applied IDs and actual history, not just generated schema equality.
 
+Reconcile the [production guide](../features/README.md#f060) against `T..C` including clean replays. Update the comparison version, defaults, access, surfaces, behavior, ownership and plugin badges. Remove retired or fully native entries, narrow partial replacements to surviving differences and retain historical IDs and evidence in the registry. Repeat the guide coverage checks.
+
 ## Account, validate and decide
 
 10. Pin end of replay `R` and final implementation `C`. Inspect `git range-diff B..S T..R` and the complete `T..C` series. Map every source SHA to destination SHA(s) or an evidenced removal. Explain unchanged, rewritten, split, combined, unmatched, empty, dropped and newly added commits including `R..C`; compare patches and final call paths manually where pairing is unreliable. For every replacement cite surviving owner and passing cases or flag a blocker.

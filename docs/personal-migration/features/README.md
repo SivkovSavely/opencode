@@ -37,7 +37,7 @@ Canonical entry point for requirements and current ownership. Read the [policy](
 
 ## Remaining parity
 
-Use the [backlog](../BACKLOG.md) for sequencing and pending decisions. The first 39 entries above preserve baseline scope. For remaining work also read the matching `## Fnnn` section below by file. These supplements control **delta** assessment, not original intent. Of 33 bounded ports, 20 carry forward, 12 have later deltas and F028 has an older F031 discrepancy. F036 adds the thirteenth later delta. Retain the following 20 post-kickoff identities for planning, not as evidence of owner approval. Static findings only; no new runtime verification.
+Apply the [approved Q1-Q13 decisions](../BACKLOG.md#owner-decisions) to the corresponding entries before interpreting comparison probes. [F060](#f060) is new V2 work, outside the V1 inventory and baseline counts. The first 39 entries above preserve baseline scope. For remaining work also read the matching `## Fnnn` section below by file. These supplements control **delta** assessment, not original intent. Of 33 bounded ports, 20 carry forward, 12 have later deltas and F028 has an older F031 discrepancy. F036 adds the thirteenth later delta. Retain the following 20 post-kickoff identities for planning, not as evidence of owner approval. Static findings only; no new runtime verification.
 
 | Supplement and earlier IDs | Additional IDs |
 | --- | --- |
@@ -62,6 +62,16 @@ Every defined entry incorporates **all** its original contracts, cases, diagnost
 A second verified copy of the kickoff archive with the same digest is at `/home/savochek/.local/state/opencode-migration/reboots/reboot-20261106T133342Z.ppj1ymsw/original-kickoff.tar.gz`.
 
 Update the relevant entry, not a parallel ledger: contract and case source, owner and implementation status, current code/commits, tests and uncovered risks, verification **revision, cases, result, limits and evidence**. On a new baseline reset verification before recording runs. Preserve older verdicts with their pins. Follow [change control](../POLICY.md#before-changing-anything).
+
+## F060
+
+**Production Web guide to fork features** · T00 in progress before T01. Owner-requested V2 addition, not a V1 port. App owns navigation and presentation; the registry remains the historical authority. Implementation and browser verification outstanding.
+
+- **A01 Navigation.** Lazy production `/fork/features` route from Settings > About, command palette and direct links to individual features. Respect the application base path and authentication on entry and refresh. Back returns to the previous context. Support narrow and wide layouts, keyboard operation and visible focus.
+- **A02 Content.** Compare this build with upstream `v2.5.1` (`d98c6c1`). Cover every real surviving fork difference across surfaces, not just Web. For mixed features describe only the implemented residual. Exclude retired, wholly native, undefined and unfinished work. Explain the difference, why it matters, defaults, where and how to use it, examples, prerequisites and limitations. Do not infer availability on a connected server or probe it.
+- **A03 Discovery.** Use stable typed feature IDs tied to this registry. Search compact entries and open details. Provide four independently filterable badge dimensions: change, implementation (including plugin classification), surface and area. Test combined filters, empty results, clearing and direct selection.
+- **A04 Queue example.** Lazy-load the actual production queue UI on demand with synthetic in-memory items and local actions. Reset restores the fixture. No real session, provider, queue request, persistent write or other external effect. No Lab dependency or imitation UI.
+- **A05 Proof.** Reconcile guide IDs and claims in both directions against actual upstream differences and production owners. Exercise A01-A04 in an isolated browser against built production assets. Check denial and authorized routing under a base path, refresh, Back, keyboard/mobile use, load boundaries, demo changes and reset. Observe requests and state before and after to prove isolation. See [coverage](../COVERAGE.md#fork-guide) and [placement](../PLUGINS.md#fork-guide).
 
 ## F036
 

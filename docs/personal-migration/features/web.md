@@ -14,7 +14,7 @@
 
 [Original](F009-F016.md#f015) W-01..18, A-01..50, D-01..08; [operating limits](../worktree-isolation.md). V1 `9b63a38e03`, `58329e52b9`, `f5a2cac321`: `components/prompt-input/submit.ts`, `pages/new-session/new-session-workspace-controller.ts`, `opencode/src/{worktree,git}/index.ts`. Share directory identity with F017 and intent with F053; validate F019, F023 and F031.
 
-- **F015-R01, F015-R02, F015-R03, F015-R04:** Refresh on open, deduplicate readable registered/external trees canonically. Empty success clears, failure is not fresh, obsolete replies lose. Discovery grants no deletion. Plus waits for lineage and inherits the active session's server/directory, not the first project. Keep implicit linked/subfolder placement and non-Git folder (never registry `/`); explicit Local uses Git project root. Retain [F019 defaults](../workspace-bar.md). Decide whether a vanished explicit choice must block until reconfirmed instead of falling back.
+- **F015-R01, F015-R02, F015-R03, F015-R04:** Refresh on open, deduplicate readable registered/external trees canonically. Empty success clears, failure is not fresh, obsolete replies lose. Discovery grants no deletion. Plus waits for lineage and inherits the active session's server/directory, not the first project. Keep implicit linked/subfolder placement and non-Git folder (never registry `/`); explicit Local uses Git project root. Retain [F019 defaults](../workspace-bar.md). Q9: require reconfirmation on loss or change, never silent fallback. Explicit Local remains valid.
 - **F015-R05, F015-R06, F015-R07, F015-R08:** Distinguish source, destination and actual returned path. Compare divergent checkouts after advancing source HEAD: New without explicit branch uses setup-time committed source, not dirty files or preview. Require trustworthy root and primary/link association, including relative registrations; reject substituted clone, symlink, nested repo or owner drift. Restoring ownership permits same-session retry despite HEAD advance; changed resolution alone must not create again.
 - **F015-R09, F015-R10, F015-R11, F015-R12:** Capture API, draft, placement and revision across awaits/remount; serialize per draft only. Await checkout, startup and Location before effects. Stop blocks stale dispatch, never guesses cleanup; remove only proven owned fresh preparation, not existing selections. Preserve retry identity. Interleave conflicting hints: persisted session controls relative tools and shell; reject wrong-parent/workspace child reuse.
 
@@ -35,7 +35,7 @@
 
 ## F018
 
-**Composer shortcuts, newline fidelity and Steer** | Keep fork swap; extend bindings, compare editing; selection blocked on F036 semantics.
+**Composer shortcuts, newline fidelity and Steer** | Keep fork swap; extend bindings, compare editing; selection follows F036 Q1.
 
 [Original](F017-F023.md#f018) E-01..09, A-01..20, D-01..06; [Enter guide](../enter-newline.md). V1 `22651d799a`, `152e330d90`, `c5f2fcade1`, `020ddf651c`: `context/command.tsx`, `components/prompt-input{,-v2}.tsx`, `context/model-selection-edit.ts`, `opencode/src/session/prompt.ts`. Share F054; validate F007/F053.
 
@@ -53,13 +53,13 @@
 [Original](F017-F023.md#f020) P-01..14, A-01..34, D-01..09; [reconnect guide](../web-reconnect.md). V1 `67a1a41a38`: `utils/server-protocol.ts`, `context/server-sdk.tsx`, `app.tsx`. Share F050/F053; validate F007/F052 with F006 admission identity.
 
 - **F020-R01, F020-R02, F020-R03:** On repeated outage show scoped retry, keep group, route, location and editable text, block offline Send. Manual retry wakes one run, not parallel subscriptions. Clear notice on recovery, refresh global state, models, history and status without POST or reload. Switching to healthy B isolates A's notice and draft; disposal suppresses late replies. V1 250 ms doubling to 10 s is evidence, not required timing or permission for V1 probes.
-- **F020-R04, F020-R05, F020-R06:** Same-account credential replacement must beat late rejection at the same address. Never reveal a draft to a different account; owner decision needed on identity proof and retention versus purge. Reconcile lost response by exact admitted ID before retrying same item, never auto-replay text. No persisted secret, crash recovery or exactly-once provider promise.
+- **F020-R04, F020-R05, F020-R06:** Same-account credential replacement must beat late rejection at the same address. Never reveal a draft to a different account; Q9 preserves drafts and attachments only for a verified same account across credential changes; isolate while uncertain. Reconcile lost response by exact admitted ID before retrying same item, never auto-replay text. No persisted secret, crash recovery or exactly-once provider promise.
 
 **Trace and gaps.** Fork `runtime/server/sync.tsx` coordinates bootstrap retry and `server-sync/{connection,recovery,recovery-machine}.ts`; native `runtime/server/current.tsx` rejection boundary risks unmount, not proven loss. Keep identity and offline gates in server context and `composer/model.ts`, not optional plugin lifetime. `server-sync/recovery.test.ts` covers two-wide scheduling/disposal; `multi-server.spec.ts`, `composer.spec.ts:21` cover restart/503 and lost admission; `cli/test/web-ui.test.ts` covers auth/JSON errors. Missing discriminator: hold old rejection through newer bootstrap with grouped drafts and count requests/subscriptions. Configured proxy remains distinct.
 
 ## F052
 
-**Session tab sizing, layout and persistent groups** | Provisional mixed delta; decide sizing, migration and interaction conflicts before changing native navigation.
+**Session tab sizing, layout and persistent groups** | Q10 requires V1 natural sizing and persistent groups. Show displacement, resizing and group membership live during drag before drop; check cancellation restores the prior layout.
 
 V1 `83242c571a`, `a75e58dc94`, `54fb2944cc`, `bc36cd6088`: `pages/layout-new.tsx`, `components/titlebar-tab-{width,group-drag}.ts`, `context/{tabs.tsx,tab-groups.ts}`. Share F053, use F017 presentation, preserve F018 shortcuts; validate F016/F020. Not file tabs, server projects or a pixel-for-pixel redesign.
 
@@ -97,11 +97,11 @@ V1 `c64f0255db`, `5fa28f7e5b`: `context/settings.tsx`, `components/prompt-input/
 
 ## F055
 
-**Copy local Markdown paths** | Provisional conflict with native file opening; decide surfaces, citations and remote base first.
+**Copy local Markdown paths** | Q10 replaces primary open only for ordinary local Markdown paths. Preserve native citations, external links and unrelated opens.
 
 V1 `0c52a3fb8f`: `session-ui/src/components/{markdown-link.ts,markdown-cache.tsx,markdown.tsx}`. Share F015 directory identity; validate F033 output. Not global interception of bare code, file previews, desktop or external navigation.
 
-- **F055-R01, F055-R02, F055-R03:** Primary click or focused Enter on a local anchor copies once against rendering session directory, not current tab. Strip real query/fragment before decoding once, preserve escaped delimiters. Normalize parents, POSIX/drive roots and local file URLs. Relative path needs absolute base. No request, navigation or nested code activation.
+- **F055-R01, F055-R02, F055-R03:** Primary click or focused Enter on an ordinary local path anchor copies once against rendering session directory, not current tab. Strip real query/fragment before decoding once, preserve escaped delimiters. Normalize parents, POSIX/drive roots and local file URLs. Relative path needs absolute base. No request, navigation or nested code activation.
 - **F055-R04, F055-R05:** Malformed escapes, controls, remote file authority, UNC and encoded double roots stay inert; reject forged markers/handlers. Leave HTTPS, mail, fragment/query and ordinary external links to safe sanitizer/navigation with opener protection.
 - **F055-R06, F055-R07, F055-R08:** Selection, auxiliary click and repeat must not overwrite clipboard. Report only settled success or failure, no fallback open or late feedback. Preserve explicit response copy. Check identical cached/streamed labels under two owning directories and narrow layout.
 

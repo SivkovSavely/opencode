@@ -10,6 +10,8 @@ Develop normally in `personal-v2.5.1` at the path in [policy](docs/personal-migr
 
 For fork work, first read and follow the [maintenance policy](docs/personal-migration/POLICY.md) and [feature registry](docs/personal-migration/features/README.md). Use the authorized fork pins, not the upstream branch default. Live access and restart/relaunch tests require explicit owner authorization; the examples below do not grant it.
 
+Update the [production fork guide](docs/personal-migration/features/README.md#f060) and registry in the same task as any change to fork behavior, defaults, surfaces, access, prerequisites, ownership or plugin classification. On every rebase reassess against the new upstream, including clean replays. Remove retired and fully superseded features from the guide, describe only surviving differences and preserve historical entries and evidence in the registry.
+
 ## Live TUI Testing
 
 - Run `bun run dev:live` from a development worktree to test its TUI against the currently elected `opencode` background server and live sessions.

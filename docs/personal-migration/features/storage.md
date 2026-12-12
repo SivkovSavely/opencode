@@ -16,13 +16,13 @@ Static comparison: personal `bd2e4d88` against upstream `d98c6c1`. Paths below s
 - **F002-R23, R24, R25, R26, R27, R28, R29, R30, R31.** V1 file-only workers never create/migrate; two readers (one facet), separate writer, 12 waiters, 1.5 s queue, 4.5/1.5 s read/write deadlines, 24 facet subscribers, last departure cancels, reap before reuse. Bound job I/O 1/8 MiB, omit queries/content from diagnostics, distinguish invalid/503/504. Stage 24 rows/393,216 bytes with first oversized row allowed, revalidate revisions under lock; service coalesces 25 s windows, independent 400 ms writer watchdog. Discriminate with real disconnect releasing pinned WAL within 2 s, concurrent health/SSE/write, stuck trigger (competing write under 1,200 ms), huge excluded attachments and retry. Compare 10k texts plus 128 outputs (100+28 hits), indexing and listener latency separately. Browser abort alone proves none of this.
 - **F002-R32, R33, R34.** Only for same-schema verification compare all shadows of the four known trigram layouts and linked rowids of `transcript_search`, `transcript_search_v2`, `message`; reject unknown layouts/missing shadows, compare ordinary lookalikes. Not index correctness. Native import instead rebuilds authorized destination identities; reject unauthorized access and stale generations.
 
-**V2 evidence and decision.** Fork-only `protocol/src/groups/transcript-search.ts` and `server/src/handlers/persistent-pty.ts` serve experimental search/status/backfill/facets via `TranscriptSearch.make` on the application DB. `core/src/database/migration/20261106021221_transcript_search.ts` and `core/src/session/transcript-search.ts` install source triggers, one FTS projection, transactional message/part batches of 200 and generation-bound cursors, not the V1 executor. `app/src/shell/titlebar/titlebar.tsx` opens `shell/commands/dialog-transcript-search.tsx`; selected connections fetch facets/status eagerly, poll at 25 ms and restart on readiness. `app/e2e/regression/global-transcript-search.spec.ts:1000` **expects replacement**, conflicting with R15. Obtain policy before changing that test. Preserve `app/src/session/transcript-target.ts`, `timeline/interaction.ts` and `session-ui/src/timeline-next/projection.ts` exact selection.
+**V2 evidence and decision.** Fork-only `protocol/src/groups/transcript-search.ts` and `server/src/handlers/persistent-pty.ts` serve experimental search/status/backfill/facets via `TranscriptSearch.make` on the application DB. `core/src/database/migration/20261106021221_transcript_search.ts` and `core/src/session/transcript-search.ts` install source triggers, one FTS projection, transactional message/part batches of 200 and generation-bound cursors, not the V1 executor. `app/src/shell/titlebar/titlebar.tsx` opens `shell/commands/dialog-transcript-search.tsx`; selected connections fetch facets/status eagerly, poll at 25 ms and restart on readiness. `app/e2e/regression/global-transcript-search.spec.ts:1000` **expects replacement**, conflicting with R15. Q11 supersedes automatic replacement. Update readiness automatically but retain incomplete results until explicit Search again. Protect reader position and newer input when adapting that test. Preserve `app/src/session/transcript-target.ts`, `timeline/interaction.ts` and `session-ui/src/timeline-next/projection.ts` exact selection.
 
 `core/test/transcript-search.test.ts`, `server/test/transcript-search.test.ts`, `app/src/shell/commands/transcript-search.test.ts` and that browser suite cover projection, cursors, auth, merging and imported navigation. C passed targeted auth/navigation and missing-part checks; `fixture/transcript-import.ts` uses `V1Migration.transformSession`, not F034 replay. No production benchmark or equivalent listener/disposal proof. Requires F026; share F003/F032/F034, validate F016/F023/F057. Keep Core/Server transaction and cancellation ownership; no second index. External then built-in controls only if authorized clients, exact reveal, focus and disposal work on standalone Web and desktop; otherwise keep host UI, not DOM hooks.
 
 ## F026
 
-**Read-only SQLite admission and legacy journal equality** · Verify existing fork admission; offline comparison missing, conditional on F034 maintenance scope.
+**Read-only SQLite admission and legacy journal equality** · Verify existing fork admission; offline comparator deferred with T03 (Q2). Retain T02 documented stock and fork upgrades.
 
 [C-01..08, A-01..24, D-01..08](../sqlite-readonly-preflight.md), [baseline](F024-F030.md#f026). V1 `95248f45eb`, `core/src/database/{compatibility,database,sqlite.bun,sqlite.node,migration}.ts`; `5b12261ff9` adds existing-file search opens. `3d56d7f379` changes `core/script/event-verify.ts`, **not** migration trust.
 
@@ -33,7 +33,7 @@ Static comparison: personal `bd2e4d88` against upstream `d98c6c1`. Paths below s
 
 ## F034
 
-**Durable events, mixed-source replay and offline maintenance** · Keep explicit fork import; later source compatibility unverified. Converter, independent verifier and timing tools absent; decide separately whether to retain V1 physical maintenance.
+**Durable events, mixed-source replay and offline maintenance** · Keep explicit fork import; later source compatibility unverified. Converter, independent verifier and timing tools absent; T03 physical tooling deferred (Q2). Independently compare committed logical records including tails on disposable copies for T02 and T29. Refuse lossy import.
 
 [C-01..08, A-01..26, D-01..08](../durable-event-codec.md), [baseline](F031-F035.md#f034). V1 `358adb01f1`, `core/src/event.ts`, `event/{sql,data}.ts`; `ee21d02b8c` changes V1 writer economics, `f927c60b98` transport. V1 `core/script/event-{compress,compress-timings,compress-benchmark,verify}.ts` and matching `core/test/event-*.test.ts`: `ba3f457efc`, `e032ae72af`, `95c8f4b887`, `bf90c968d3`, `3d56d7f379`.
 
@@ -49,7 +49,7 @@ Static comparison: personal `bd2e4d88` against upstream `d98c6c1`. Paths below s
 
 ## F058
 
-**Stop at retained model history** · Provisional; verify upstream bounded reads first. Resolve imported tail fidelity and structured completion with F006, not a second compactor.
+**Stop at retained model history** · Provisional; verify upstream bounded reads first. Require imported tail fidelity and structured completion with F006, not a second compactor.
 
 V1 `6176093c60`, `2d9d50abf1`, `opencode/src/session/{message-v2,prompt,compaction,session}.ts`, `opencode/test/session/{messages-pagination,prompt}.test.ts`; [ledger](../PORT-STATUS.md) lines 1140, 1193, 3056.
 
@@ -61,7 +61,7 @@ V1 `6176093c60`, `2d9d50abf1`, `opencode/src/session/{message-v2,prompt,compacti
 
 ## F059
 
-**Bound snapshot summaries, historical reads and omission display** · Provisional partial delta. Preserve F022 named guards; pre-statistics exclusion conflicts with exact counts. Decide count and wire semantics before changing either.
+**Bound snapshot summaries, historical reads and omission display** · Provisional partial delta. Preserve F022 named guards; pre-statistics exclusion conflicts with exact counts. Q12 permits clearly labeled unknown, incomplete or lower-bound totals for early omissions. Avoid expensive counts; preserve available details, status and restore behavior.
 
 V1 `f927c60b98`, `opencode/src/{snapshot/index,session/summary,session/message-v2,session/revert}.ts`, `core/src/{snapshot-diff,event/sql}.ts`, `schema/src/file-diff.ts`; `opencode/test/{snapshot/budget,session/summary-boundary}.test.ts`, `core/test/snapshot-diff.test.ts`, `app/e2e/regression/snapshot-summary.spec.ts`. Earlier [F022 A21..26](../hang-event-diagnostics.md#safe-diffs) governs unconditional patch safety, not approval of these extensions.
 

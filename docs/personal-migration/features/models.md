@@ -6,7 +6,7 @@
 
 ## F044
 
-**Per-call Task selection and agent launch validation** · **Partial: keep native subagents and fork safeguards; resolve continuation and preflight differences.**
+**Per-call Task selection and agent launch validation** · **Partial: keep native subagents and fork safeguards; validate before creation or dispatch. On each reuse resolve agent or invoking parent anew absent override; preserve the prior choice only for interrupted same-action continuation. Never mutate the parent (Q4).**
 
 - **V1:** `d8f879b244`, `e15cc82c79`, `cb45efb64e`, `a6ec4d13fb`, `3b5c793760`, `57d3c47785`; `opencode/src/{tool/task,agent/agent,session/prompt,session/compaction,tool/session-control}.ts`, `core/src/session/handoff-recovery.ts`. F044-R01 through F044-R16. [Port history](../PORT-STATUS.md) distinguishes this from the undefined IDs.
 - **Choice:** resolve each call anew, including resume. Missing/empty model takes configured agent model and matching variant, otherwise invoking assistant pair, not parent session defaults. Separate variant can override either or a valid suffix (F045). Explicit model alone suppresses inheritance even on the same model: stored `""` differs from named `default`; display as default only after evidence comparison. Only explicit model overrides require both text directions, not tools. No prompt policy, parent preference edit or descendant restriction.
@@ -36,7 +36,7 @@
 
 ## F047
 
-**Inspect Codex allowances and redeem a banked reset** · **Missing commands; consumption blocked on scope, identity and replay authority.**
+**Inspect Codex allowances and redeem a banked reset** · **Missing commands; Q13 requires usage, reset listing, dry run and explicit confirmation for account-bound banked redemption. Block uncertain repeats; synthetic tests only.**
 
 - **V1:** `9813952fa6` integrated via `baf3cfccf0`; `opencode/src/{cli/cmd/openai,plugin/openai/{usage,oauth,reset,codex},auth/index,util/{process-lock,private-file}}.ts`. F047-R01 through F047-R16.
 - **Read:** project-independent `provider`/`providers`/`auth` OpenAI commands `usage` and `reset list`, text or projected `--json`. Show supplied windows, plan, limits, valid percentages, absolute/relative reset, banked/applicable zero vs unknown. Less than 80% remaining is advice, not a gate. Skip malformed credits, sort dated first by expiry, retain full IDs and empty/expired/unknown states. Account-bound OAuth only, shared refresh with model traffic, respect logout/replacement. Fixed backend, no redirects, 10 s requests, bounded errors without secrets.
@@ -46,11 +46,11 @@
 
 ## F048
 
-**Preserve explicit GPT-6 priority on the provider wire** · **Native verification candidate; negative eligibility policy unresolved.**
+**Preserve explicit GPT-6 priority on the provider wire** · **Native verification candidate; no speculative restrictions (Q13).**
 
 - **V1:** `30773399bd`, `7d7ad4dadd` (application fix); `opencode/src/{provider/provider,session/llm/request,plugin/openai/codex}.ts`, repo `patches/@ai-sdk%2Fopenai@3.0.84.patch`. F048-R01 through F048-R08. Patch allowed priority for `^gpt-6(?:\.\d+)?(?:-|$)` without selecting it. Fast alias keeps base API ID. Base, model, agent then applicable variant merge; `default`/`auto` overrides survive, missing stays absent. Effort independent: Responses `reasoning.effort`, Chat `reasoning_effort`, both `service_tier`. No entitlement, speed, F047 account or paid retry inference.
 - **V2:** upstream `core/src/plugin/{models-dev,provider/openai-subscription-models}.ts` requests `model_speeds` views; `core/src/models-dev.ts` expands eligible non-AI-SDK tiers, subject to mode/ID collisions. Trace `model-resolver.ts` overlays and `plugin/provider/openai.ts` plan/Codex transport through `ai/src/protocols/{open-responses,openai-chat}.ts:811,808`. Both emit truthy tiers without that prefix gate. Fork managed request changes in `core/src/session/model-request.ts` are not a serializer fix. Prefer native; provider metadata cannot guarantee final bytes. Correct only a demonstrated loss at its translator, not a blanket SDK patch.
-- **Distinguish:** `core/test/{models,model-resolver,plugin/provider-openai}.test.ts` and `ai/test/provider/{openai-responses,openai-chat}.test.ts` cover pieces. Capture actual GPT-6 fast/base/fast with xhigh over HTTP and reused WebSocket, concurrent cancellation, overrides and F045/F036 selection. Decide whether R04 negatives (including `gpt-60`, `gpt-7` and nano) are policy or old gate artifacts. F023: verify packaged entry points, including import/require and patch applicability only where that dependency remains.
+- **Distinguish:** `core/test/{models,model-resolver,plugin/provider-openai}.test.ts` and `ai/test/provider/{openai-responses,openai-chat}.test.ts` cover pieces. Capture actual GPT-6 fast/base/fast with xhigh over HTTP and reused WebSocket, concurrent cancellation, overrides and F045/F036 selection. Characterize R04 negatives (including `gpt-60`, `gpt-7` and nano) without imposing old gates. F023: verify packaged entry points, including import/require and patch applicability only where that dependency remains.
 
 ## F049
 
@@ -62,7 +62,7 @@
 
 ## F050
 
-**Configuration reload, shared initialization and optional tool failures** · **Partial: preserve native hot updates; explicit reload contract needs a decision.**
+**Configuration reload, shared initialization and optional tool failures** · **Partial: preserve native hot updates; Q7 requires idle native reload. Validate before replacement and preserve previous valid state where possible. Report failures accurately, protect durable work and authorization, refresh clients and isolate optional tool failures without transactional infrastructure.**
 
 - **V1:** `b21d813cac`, `ae5dc5b5c1`, `6aafba5b63`, `397fe03cc5`, `67a1a41a38`; `opencode/src/{tool/registry,server/global-lifecycle,effect/{instance-state,scoped-initializer},config/config}.ts`, `app/src/{context/server-sync.tsx,utils/server-protocol.ts}`. F050-R01 through F050-R25.
 - **R01..06:** ordinary scan/import/registration loses only bad directory/module/definition. Even disabled imports can fail. Ignore file helpers lacking `args`; present nullish means empty, configured tools may omit it. Preserve valid siblings, schemas and prompt execution. Cache successful skips until invalidation, not guaranteed same-URL code replacement. Bounded redacted stage/source/ID log and directory warning (10 s), not session failure. Never swallow interruption, required startup or execution failures; managed discovery fails closed before forbidden imports.
@@ -73,7 +73,7 @@
 
 ## F051
 
-**Read-only saved DCP context on the selected session host** · **Missing trusted read and panel; placement and disclosure scope blocked.**
+**Read-only saved DCP context on the selected session host** · **Missing trusted read and panel; Q5 permits only authorized selected-session reads on the serving host, subject to managed restrictions.**
 
 - **V1:** `1b86bff75f`, `3aa3ab9962`, generated SDK `b2c9a3a3d6`; `app/DCP.md`, `schema/src/v1/session-dcp.ts`, `opencode/src/{session/dcp,server/routes/instance/httpapi/handlers/session}.ts`, `app/src/components/session/session-dcp{.ts,-section.tsx}`. F051-R01 through F051-R16. Not F030/A-20 compression, F058 history, install, pruning, prompt input, repair or export.
 - **R01..06:** authenticated no-store GET `/session/:sessionID/dcp`. Separate unauthorized, missing session and absent file. Verify serving directory and workspace; check every query/header hint before forwarding known sessions. Accept exact remote-only paths including commas or proven canonical aliases; reject malformed encoding, conflicts and repeated physical scope headers even identical. Preserve adapter prefix and target auth, strip origin hints, never substitute origin file. V1 managed allowlisting is not a V2 grant.

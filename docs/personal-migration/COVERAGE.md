@@ -28,6 +28,10 @@ Static inventory at `f205d01fd4`, not a test run. The [registry](features/README
 - F022/F032: fixture SQL surgery in `core/test/database-compatibility.test.ts` is setup for malformed history, not the oracle. Keep refusal and no-mutation assertions; do not promote private SQL formatting or exact scheduler yields to contracts. Exercise real contention and failed rollback, not only synthetic diagnostic counts.
 - F023/F033: require supported artifact smoke and daemon capability/fallback per deployment platform before deployment. CI packaging, portable linking and non-Linux process cleanup remain distinct from local compilation.
 
+## Fork guide
+
+[F060 A01-A05](features/README.md#f060) are required for T00, not covered by historical Web or Lab passes. Check unique typed IDs, valid links, complete badge and detail data, and exclusions against the shipped delta. Run isolated production browser cases when authorized. Compare ordinary startup, guide entry and demo activation to catch eager loading. Distinguish normal shell traffic from feature probes or demo requests. Seed unrelated session and queue state and verify it survives interaction, reset and navigation unchanged.
+
 ## Choose the actual harness
 
 Ordinary [App Playwright](../../.opencode/skills/app-e2e-tests/SKILL.md) uses `app/e2e/utils/mock-server.ts`; [component stories](../../.opencode/skills/component-tests/SKILL.md) isolate UI. Neither proves backend parity. Inspect individual cases: `app/e2e/regression/global-transcript-search.spec.ts` and `session-queue.spec.ts` explicitly start disposable native fixtures for selected scenarios, not every test. [Full-stack worktree runner](../../packages/app/e2e/fullstack/run.ts) owns a different environment. Check subprocesses and scope before selecting even a single file. Apply [unit](../../.opencode/skills/unit-tests/SKILL.md) and [TUI](../../.opencode/skills/tui-tests/SKILL.md) isolation and clock guidance. Record exact harness, built asset revision, selection, skipped variants and what the result cannot establish.
