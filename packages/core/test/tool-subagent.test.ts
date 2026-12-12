@@ -3468,7 +3468,13 @@ describe("SubagentTool", () => {
         recovery,
       })
       const admitted = yield* Deferred.make<void>()
+      const delivered = yield* Deferred.make<void>()
       const bus = yield* Bus.Service
+      yield* bus.project(SessionEvent.InboxDelivered, (event) =>
+        event.data.sessionID === link.parent_id && event.data.inboxID === link.notification_id
+          ? Deferred.succeed(delivered, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      )
       yield* bus.project(SessionEvent.InboxEnqueued, (event) =>
         event.data.inboxID === link.notification_id
           ? Deferred.succeed(admitted, undefined).pipe(Effect.asVoid)
@@ -3480,6 +3486,8 @@ describe("SubagentTool", () => {
       expect(yield* jobs.get(id)).toBeDefined()
       yield* Deferred.await(admitted)
       yield* jobs.pendingBackground.pipe(Effect.repeat({ until: (pending) => pending.length === 0 }))
+      // Outbox acknowledgement precedes the asynchronous parent wake. Join that exact drain.
+      yield* Deferred.await(delivered).pipe(Effect.timeout("3 seconds"), Effect.orDie)
       const sessions = yield* Session.Service
       yield* sessions.wait(link.parent_id)
       expect((yield* CompletionRequests).items).toHaveLength(2)
