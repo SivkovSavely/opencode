@@ -356,9 +356,15 @@ describe("Shell on the process daemon", () => {
       yield* env.withShell(env.directory, (shell) =>
         Effect.gen(function* () {
           const info = yield* shell.create({ shell: "/bin/sh", command: "trap '' TERM; sleep 60", timeout: 10 })
+          // Keep the pipe through the command timeout, TERM grace and final capture window.
+          expect(env.created()[0]).toMatchObject({ drain_for_ms: 3510 })
           yield* TestClock.adjust("10 millis")
           yield* until(() => env.signals(1).length > 0)
           expect(env.signals(1)).toEqual(["SIGTERM"])
+          expect(env.daemon.requests.find((request) => request.op === "set_metadata")).toMatchObject({
+            id: 1,
+            drain_for_ms: 3500,
+          })
           expect((yield* shell.get(info.id)).status).toBe("running")
           // The grace period starts once the daemon acknowledged SIGTERM, so keep the clock moving until it ends.
           yield* until(TestClock.adjust("1 second").pipe(Effect.map(() => env.signals(1).length > 1)))
@@ -516,6 +522,7 @@ describe("Shell on the process daemon", () => {
 
       // The call that started it, still in the closed Location, moves it to the background and clears its timeout.
       yield* closing.shell.timeout(backgrounded.id, 0)
+      expect(env.daemon.requests).toContainEqual(expect.objectContaining({ op: "set_metadata", id: 1, drain_for_ms: 0 }))
       yield* TestClock.adjust("100 millis")
       expect(env.signals(1)).toEqual([])
 

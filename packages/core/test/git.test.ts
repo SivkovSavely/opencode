@@ -420,7 +420,7 @@ describe("Git trees", () => {
       const git = yield* Git.Service
       const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
       if (!repository) throw new Error("Repository not found")
-      const before = yield* git.tree.write(repository)
+      const before = yield* indexTree(repository)
       yield* Effect.promise(async () => {
         // Index-only entries also exercise this combination on case-insensitive filesystems.
         const large = (
@@ -432,7 +432,7 @@ describe("Git trees", () => {
         await $`git update-index --add --cacheinfo 100644 ${large} README.txt`.cwd(root.path).quiet()
         await $`git update-index --add --cacheinfo 100644 ${small} readme.txt`.cwd(root.path).quiet()
       })
-      const after = yield* git.tree.write(repository)
+      const after = yield* indexTree(repository)
       const diffs = yield* withEnv({ GIT_ICASE_PATHSPECS: "1" }, () =>
         git.tree.diff({ repository, from: before, to: after }),
       )
@@ -465,7 +465,7 @@ describe("Git trees", () => {
         await $`git update-index --add --cacheinfo 100644 ${small} 'collapsed[link]/small.txt'`.cwd(root.path).quiet()
         return { large, small }
       })
-      const before = yield* git.tree.write(repository)
+      const before = yield* indexTree(repository)
       yield* Effect.promise(async () => {
         await $`git update-index --force-remove -- 'expanded[link]' 'collapsed[link]/large.txt' 'collapsed[link]/small.txt'`
           .cwd(root.path)
@@ -478,7 +478,7 @@ describe("Git trees", () => {
           .cwd(root.path)
           .quiet()
       })
-      const after = yield* git.tree.write(repository)
+      const after = yield* indexTree(repository)
       const trace = path.join(repository.gitDirectory, "patch-trace")
       const diffs = yield* withEnv({ GIT_TRACE: trace }, () => git.tree.diff({ repository, from: before, to: after }))
       expect(diffs.map((entry) => [entry.file, entry.status, entry.additions, entry.deletions])).toEqual([
@@ -513,13 +513,13 @@ describe("Git trees", () => {
       const git = yield* Git.Service
       const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
       if (!repository) throw new Error("Repository not found")
-      const before = yield* git.tree.write(repository)
+      const before = yield* indexTree(repository)
       yield* Effect.promise(async () => {
         const object = (await $`git hash-object -w --stdin < ${Buffer.from("target.txt")}`.cwd(root.path).text()).trim()
         await $`git update-index --add --cacheinfo 120000 ${object} symbolic-link`.cwd(root.path).quiet()
         await $`git update-index --add --cacheinfo 160000 ${"c".repeat(40)} submodule`.cwd(root.path).quiet()
       })
-      const after = yield* git.tree.write(repository)
+      const after = yield* indexTree(repository)
       const diffs = yield* git.tree.diff({ repository, from: before, to: after })
       expect(diffs.map((entry) => [entry.file, entry.status, entry.additions, entry.deletions])).toEqual([
         ["submodule", "added", 1, 0],
@@ -538,29 +538,27 @@ describe("Git trees", () => {
       const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
       if (!repository) throw new Error("Repository not found")
       const before = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
-      const patchLimit = 10 * 1024 * 1024
+      const patchLimit = 1024
+      const lines = Math.ceil(patchLimit / 80) + 10
       const largeFiles = Array.from({ length: 6 }, (_, index) => `b-large-${index}.txt`)
       yield* Effect.promise(async () => {
         await Bun.write(path.join(root.path, "a-small.txt"), "small\n")
         await Promise.all(
           largeFiles.map((file) => Bun.write(path.join(root.path, file), `${"x".repeat(2 * 1024 * 1024 - 1)}\n`)),
         )
+        await Bun.write(path.join(root.path, "b-lines.txt"), `${"x".repeat(79)}\n`.repeat(lines))
         await Bun.write(path.join(root.path, "c-binary.bin"), new Uint8Array([0, 1, 2, 3]))
         await Bun.write(path.join(root.path, "a-caf\u00e9.txt"), "caf\u00e9\n")
       })
       const after = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
 
-      const diffs = yield* git.tree.diff({
-        repository,
-        from: before,
-        to: after,
-        context: 0,
-        maxTotalPatchBytes: patchLimit,
-      })
+      const input = { repository, from: before, to: after, context: 0 }
+      const diffs = yield* git.tree.diff(input)
       expect(diffs.map((item) => [item.file, item.status, item.additions, item.deletions])).toEqual([
         ["a-caf\u00e9.txt", "added", 1, 0],
         ["a-small.txt", "added", 1, 0],
         ...largeFiles.map((file) => [file, "added", 1, 0]),
+        ["b-lines.txt", "added", lines, 0],
         ["c-binary.bin", "added", 0, 0],
       ])
       // Patch headers are not NUL-delimited; a quoted (octal-escaped) header would orphan this chunk.
@@ -569,8 +567,16 @@ describe("Git trees", () => {
       expect(diffs.slice(2, 6).every((entry) => entry.patch.startsWith("diff --git "))).toBe(true)
       expect(diffs[6]?.patch).toBe(VcsPatch.emptyPatch(largeFiles[4]!))
       expect(diffs[7]?.patch).toBe(VcsPatch.emptyPatch(largeFiles[5]!))
-      expect(diffs[8]?.patch).toBe("")
-      expect(yield* git.tree.diff({ repository, from: before, to: after, paths: [] })).toEqual([])
+      expect(diffs[8]?.patch).toBe(VcsPatch.emptyPatch("b-lines.txt"))
+      expect(diffs[9]?.patch).toBe("")
+      // Without the large files, only the caller's smaller budget can truncate b-lines.txt.
+      const capped = yield* git.tree.diff({
+        ...input,
+        paths: ["a-caf\u00e9.txt", "a-small.txt", "b-lines.txt", "c-binary.bin"].map((file) => RelativePath.make(file)),
+        maxTotalPatchBytes: patchLimit,
+      })
+      expect(capped).toEqual(diffs.filter((item) => !largeFiles.includes(item.file)))
+      expect(yield* git.tree.diff({ ...input, paths: [] })).toEqual([])
     }),
   )
 
