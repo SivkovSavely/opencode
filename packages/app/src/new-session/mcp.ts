@@ -82,6 +82,7 @@ export function createDraftMcpControls(input: {
     const settled = pool.peek(directory)?.settle()
 
     if (settled && !(await settled)) return false
+
     if (signal.aborted) return false
     const entries = Object.entries(states)
 
@@ -132,6 +133,7 @@ export function createDraftMcpControls(input: {
     },
     remember(directory: string, states: Readonly<Record<string, boolean>>) {
       const draft = tabs.store.find((tab) => tab.type === "draft" && tab.draftID === input.draftID)
+
       if (
         draft?.type !== "draft" ||
         draft.server !== server.key ||

@@ -28,9 +28,11 @@ export function discoverWorktrees(
   const contexts =
     clients.get(api) ??
     new Map<string, { items?: WorktreeDirectory[]; pending?: Promise<WorktreeDirectory[] | undefined> }>()
+
   clients.set(api, contexts)
   const state = contexts.get(key) ?? {}
   contexts.set(key, state)
+
   if (state.pending) return state.pending
   state.pending = api.worktree
     .refresh({ projectID })
@@ -42,5 +44,6 @@ export function discoverWorktrees(
     .finally(() => {
       state.pending = undefined
     })
+
   return state.pending
 }

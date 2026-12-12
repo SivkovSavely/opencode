@@ -7,14 +7,14 @@ export const PROJECT_LIST_MIGRATION = 1
 /** Scoped to one server controller. Pending user intent is replayed over snapshots until acknowledged. */
 export function createProjectListSync(input: {
   remote: {
-    list: () => Promise<unknown>
-    update: (operation: ProjectList.Operation) => Promise<unknown>
+    list: () => Promise<Schema.Json>
+    update: (operation: ProjectList.Operation) => Promise<Schema.Json>
   }
   cache: () => readonly string[]
   replace: (projects: readonly string[]) => void
   migrated: () => boolean
   markMigrated: () => void
-  onError: (error: unknown) => void
+  onError: (cause: unknown) => void
 }) {
   let active = true
   let available = true
@@ -25,13 +25,16 @@ export function createProjectListSync(input: {
   const merge: ProjectList.Operation = { type: "merge", projects: [...base] }
 
   if (!input.migrated()) pending.push(merge)
+
   const replace = (projects: readonly string[]) => {
     visible = [...projects]
     // Persistence reconcile owns its input and may mutate it on cross-tab replication.
     input.replace([...visible])
   }
+
   const render = () => replace(pending.reduce(applyProjectListOperation, base))
   const decode = Schema.decodeUnknownSync(ProjectList.Snapshot)
+
   const accept = (snapshot: ProjectList.Snapshot) => {
     // HTTP and SSE can arrive in either order, including across a server graph reopen.
     if (snapshot.revision <= revision) return
@@ -53,12 +56,12 @@ export function createProjectListSync(input: {
     })
     .catch(fail)
 
-  function fail(error: unknown) {
+  function fail(cause: unknown) {
     if (!active) return
     available = false
     pending.splice(0)
     // The optimistic cache survives unsupported endpoints, invalid responses, and network failures.
-    input.onError(error)
+    input.onError(cause)
   }
 
   return {
@@ -88,11 +91,13 @@ export function createProjectListSync(input: {
         .then(async () => {
           if (!active || !available) return
           const response = decode(await input.remote.list())
+
           if (!active) return
           accept(response)
           render()
         })
         .catch(fail)
+
       return queue
     },
     snapshot(snapshot: ProjectList.Snapshot) {

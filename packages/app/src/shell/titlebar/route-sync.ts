@@ -143,6 +143,7 @@ export function createRouteTabSync() {
     lookups.set(attempt, { controller, timer })
     const ctx = global.serverCtx(target.server)
     const owner = layout.route()
+
     const owns = () =>
       lookups.get(attempt)?.controller === controller &&
       layout.route() === owner &&

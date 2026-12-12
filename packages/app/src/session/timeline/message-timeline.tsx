@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js"
+import type { TranscriptTarget } from "../transcript-target"
 import { Predicate } from "effect"
 import { abort } from "@opencode/util/abort"
 import { createAnimatedPresence } from "@/runtime/animated-presence"
@@ -125,6 +126,7 @@ export function MessageTimeline(props: MessageTimelineProps) {
 
 function MountedTimeline(props: MessageTimelineProps & { next: boolean; flattenCodeMode: boolean }) {
   const data = useData()
+  const [transcriptTarget, setTranscriptTarget] = createSignal<TranscriptTarget>()
 
   const controller = createTimelineController({
     session: props.session,
@@ -132,6 +134,7 @@ function MountedTimeline(props: MessageTimelineProps & { next: boolean; flattenC
     next: props.next,
     scriptDiffs: () => data.flag("full_codemode"),
     flattenCodeMode: () => props.flattenCodeMode,
+    transcriptTarget,
   })
 
   const tail = props.follow.following() ? controller.data.projection.rows().at(-1) : undefined
@@ -151,7 +154,24 @@ function MountedTimeline(props: MessageTimelineProps & { next: boolean; flattenC
     }
   }
 
-  return <MessageTimelineView {...props} data={controller.data} action={controller.action} title={controller.title} />
+  const register = (reveal: RevealTranscript | undefined) => {
+    if (!reveal || !props.next) return props.setRevealTranscript?.(reveal)
+    props.setRevealTranscript?.((target) => {
+      setTranscriptTarget(target)
+
+      return reveal(target)
+    })
+  }
+
+  return (
+    <MessageTimelineView
+      {...props}
+      setRevealTranscript={register}
+      data={controller.data}
+      action={controller.action}
+      title={controller.title}
+    />
+  )
 }
 
 function MessageTimelineView(

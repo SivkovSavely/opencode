@@ -171,3 +171,20 @@ test("closing a project keeps it closed until it is used again", () => {
   projects.use(["b"])
   expect(projects.closed()).toEqual([])
 })
+
+test("shared membership does not close or reopen this client's linked worktrees", () => {
+  const [store, setStore] = createStore(Schema.decodeUnknownSync(serverSchema())({}))
+  const projects = createServerProjects({ store, setStore, scope: () => ServerScope.local })
+
+  projects.replace(["/repo", "/linked"])
+  projects.hide([], "/linked")
+  projects.replace(["/repo"])
+  projects.touch("repo")
+  projects.replace(["/linked"])
+  expect(projects.closedDirectories()).toEqual(["/linked"])
+  expect(projects.closed()).toEqual([])
+
+  projects.reopen("/linked")
+  expect(projects.closedDirectories()).toEqual([])
+  expect(projects.directories()).toEqual(["/linked"])
+})

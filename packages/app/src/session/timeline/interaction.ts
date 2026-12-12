@@ -72,6 +72,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
 
     return current.status === "pending" || hasFreshCursorOrSeek(current)
   }
+
   const follow = createTimelineFollow(session.identity.sessionKey, hasCursor)
   const detach = () => follow.dispatch({ type: "detach" })
 
@@ -84,6 +85,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
 
   // The active timeline's navigation, registered by its virtualizer.
   let revealMessage = (_id: string, _partID?: string) => {}
+
   const [revealTranscript, setRevealTranscript] = createSignal<RevealTranscript>()
 
   let scrollToEnd = (_behavior?: ScrollBehavior) => {}
@@ -234,12 +236,14 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
         const key = session.identity.sessionKey()
         const controller = new AbortController()
         const signal = controller.signal
+
         const current = () =>
           !signal.aborted &&
           session.identity.sessionKey() === key &&
           location.key === entry &&
           location.hash === hash &&
           location.state?.transcriptSearch === selection
+
         let frame: number | undefined
         let highlight: HTMLElement | undefined
         let highlightTimer: ReturnType<typeof setTimeout> | undefined
@@ -248,8 +252,10 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
         const finish = () => {
           if (transcriptSeek === controller) transcriptSeek = undefined
           clearTimeout(timer)
+
           if (frame !== undefined) cancelAnimationFrame(frame)
         }
+
         signal.addEventListener(
           "abort",
           () => {
@@ -263,6 +269,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
           },
           { once: true },
         )
+
         const fail = (key: "transcript.targetUnavailable" | "transcript.historyFailed") => {
           if (current()) showToast({ variant: "error", title: language.t(key) })
           controller.abort()
@@ -277,16 +284,19 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
         void resolveTranscriptTarget(session.shared.data.session.message, sessionID, target, current, signal).then(
           (result) => {
             if (!current() || !result) return finish()
+
             if (result.status === "unavailable") return fail("transcript.targetUnavailable")
 
             clearTimeout(timer)
             timer = setTimeout(() => fail("transcript.targetUnavailable"), TRANSCRIPT_REVEAL_TIMEOUT_MS)
+
             const seek = () => {
               if (!current()) return finish()
               const element = reveal(result)
 
               if (!element) {
                 frame = requestAnimationFrame(seek)
+
                 return
               }
 
@@ -296,6 +306,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
               highlightTimer = setTimeout(() => element.classList.remove("transcript-target-highlight"), 1800)
               finish()
             }
+
             frame = requestAnimationFrame(seek)
           },
           () => fail("transcript.historyFailed"),
@@ -365,6 +376,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     const nested = element?.closest("[data-scrollable]")
 
     if (nested && nested !== scroller) return
+
     if (paused && (!pointer || !element?.closest("button, a, input, textarea, [contenteditable]"))) detach()
     cancelPickerSelection()
     cancelTranscriptSeek()
@@ -605,6 +617,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
       revealMessage: (id: string, partID?: string) => {
         cancelPickerSelection()
         cancelTranscriptSeek()
+
         if (follow.peek().type === "picker") detach()
         cursor.dispatch(SCROLL_MOVED_EVENT)
         revealMessage(id, partID)

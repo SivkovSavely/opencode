@@ -262,9 +262,6 @@ export function SidebarCustomized(props: {
       if (!ctx) return []
       const recent = recentQueries[index]?.data?.() ?? []
 
-      // A closed project's recent sessions stay out of the list until it is used again.
-      const closed = new Set(ctx.projects.closed())
-
       // `apply` drops sessions being deleted or already deleted and projects live archive events onto cached indexes.
       const indexed = ctx.data.session
         .apply(mergeSidebarSessions(recent, ctx.data.session.known()))
@@ -280,7 +277,7 @@ export function SidebarCustomized(props: {
         if (openKeys.has(key)) return []
         const project = ctx.projects.forSession(session)
 
-        if (project && closed.has(project.id) && !isActive(server, session.id)) return []
+        if (ctx.projects.isClosed(session) && !isActive(server, session.id)) return []
 
         return [
           {
@@ -582,10 +579,7 @@ export function SidebarCustomized(props: {
       return value ? displayName(value) : language.t("sidebar.view.other")
     }
 
-    const copy = (conn: ServerConnection.Any) =>
-      ctxOf(ServerConnection.key(conn))
-        ?.projects.list()
-        .find((item) => item.id === group().id)
+    const copy = (conn: ServerConnection.Any) => actions.projectOf(ServerConnection.key(conn), group().id)
 
     const owners = () => connected().filter((conn) => copy(conn))
 

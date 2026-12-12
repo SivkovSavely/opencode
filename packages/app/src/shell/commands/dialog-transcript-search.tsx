@@ -41,7 +41,7 @@ export function DialogTranscriptSearch() {
   const [state, setState] = createStore({
     query: "",
     caseSensitive: false,
-    servers: initial
+    servers: initial && !registry.isHidden(initial)
       ? [String(initial)]
       : [...registry.visible.filter(registry.current), ...registry.visible]
           .slice(0, 1)
@@ -92,8 +92,9 @@ export function DialogTranscriptSearch() {
   let generation = 0
   let more: (() => Promise<void>) | undefined
   const key = (item: Qualified) => JSON.stringify([item.server, item.value])
+
   const selected = createMemo(() =>
-    registry.list.flatMap((conn) => {
+    registry.visible.flatMap((conn) => {
       const server = ServerConnection.key(conn)
 
       return state.servers.includes(server) ? [{ server, ctx: global.serverCtx(server) }] : []
@@ -106,7 +107,7 @@ export function DialogTranscriptSearch() {
     )
 
   const serverName = (key: string) => {
-    const conn = registry.list.find((conn) => ServerConnection.key(conn) === key)
+    const conn = registry.visible.find((conn) => ServerConnection.key(conn) === key)
 
     return conn ? registry.label(conn) : key
   }
@@ -290,6 +291,7 @@ export function DialogTranscriptSearch() {
 
         return
       }
+
       void ctx.sdk.api.experimental.transcript
         .facets({ signal: controller.signal })
         .then((facets) => {
@@ -376,6 +378,7 @@ export function DialogTranscriptSearch() {
       controller.signal,
       async (server, cursor) => {
         const item = requests.find((item) => item.server === server)!
+
         if (!item.api)
           throw new Error(
             language.t(global.serverSignedOut(item.server) ? "session.error.signedOut" : "common.requestFailed"),
@@ -521,7 +524,7 @@ export function DialogTranscriptSearch() {
             <div class="transcript-filter-grid">
               <fieldset>
                 <legend>{language.t("transcript.servers")}</legend>
-                <For each={registry.list}>
+                <For each={registry.visible}>
                   {(conn) => (
                     <label>
                       <input

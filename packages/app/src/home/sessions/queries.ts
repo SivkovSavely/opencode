@@ -118,7 +118,7 @@ export async function lookupHomeSession(ctx: ServerCtx, sessionID: string, signa
     if (!isSessionNotFoundError(cause, sessionID)) throw cause
   })
 
-  return session && session.time.archived === undefined ? session : undefined
+  return session && session.id === sessionID && session.time.archived === undefined ? session : undefined
 }
 
 /** Quiet projects can be missing entirely from the bounded server-wide index. Search each checkout directly. */

@@ -20,8 +20,10 @@ export function RuntimeLifecycleCommands() {
   const tabs = useTabs()
   const platform = usePlatform()
   const language = useLanguage()
+
   const target = createMemo(() => {
     const current = route()
+
     const server = (() => {
       if (current.type === "session" || current.type === "draft") {
         const key =
@@ -29,12 +31,15 @@ export function RuntimeLifecycleCommands() {
             ? current.server
             : tabs.store.find((tab) => tab.type === "draft" && tab.draftID === current.draftID)?.server
         // An unresolved tab must never redirect an operator action to the local server.
+
         return servers.list.find((server) => ServerConnection.key(server) === key)
       }
 
       return servers.list.find(servers.current) ?? (servers.list.length === 1 ? servers.list[0] : undefined)
     })()
+
     const http = server && ServerConnection.http(server)
+
     if (server && http) return { server, http }
   })
 
@@ -47,6 +52,7 @@ export function RuntimeLifecycleCommands() {
       disabled: !target(),
       onSelect: () => {
         const selected = target()
+
         if (!selected) return
         // Snapshot credentials and endpoint before the dialog's first await. Reconnects
         // or selecting another server must never move a consequential request.
@@ -59,5 +65,6 @@ export function RuntimeLifecycleCommands() {
       },
     })),
   )
+
   return null
 }

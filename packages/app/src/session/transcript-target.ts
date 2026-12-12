@@ -102,6 +102,7 @@ export async function resolveTranscriptTarget(
     if (!before.cursor || visited.has(before.cursor)) return { status: "unavailable" as const }
     visited.add(before.cursor)
     await history.loadMore(sessionID, { signal })
+
     if (!current()) return
     const after = history.progress(sessionID)
 

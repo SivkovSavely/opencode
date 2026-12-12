@@ -9,31 +9,39 @@ describe("worktree creation", () => {
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const project = { id: "proj_ready", directory: "/primary", canonical: "/primary" }
+
     const api = OpenCode.make({
       baseUrl: "http://fixture.invalid",
       fetch: Object.assign(
         async (input: RequestInfo | URL, init?: RequestInit) => {
           const request = new Request(input, init)
+
           if (request.method === "POST") return Response.json({ directory: "/ready" })
           entered.resolve()
           await release.promise
+
           return Response.json({ directory: "/ready", project })
         },
         { preconnect() {} },
       ),
     })
+
     await createRoot(async (dispose) => {
       const data = createData({
         api: () => api,
         directory: "/primary",
         event: { on: () => () => {}, listen: () => () => {} },
       })
+
       let completed = false
+
       try {
         const result = createWorktree({ api, data, directory: "/primary", project }).then((directory) => {
           completed = true
+
           return directory
         })
+
         await entered.promise
         expect(completed).toBe(false)
         expect(data.location.info({ directory: "/ready" })).toBeUndefined()
@@ -53,20 +61,25 @@ describe("worktree creation", () => {
       const controller = new AbortController()
       const requests: Request[] = []
       const project = { id: "proj_owned", directory: "/primary", canonical: "/primary" }
+
       const api = OpenCode.make({
         baseUrl: "http://fixture.invalid",
         fetch: Object.assign(
           async (input: RequestInfo | URL, init?: RequestInit) => {
             const request = new Request(input, init)
             requests.push(request)
+
             if (request.method === "POST") {
               if (failure === "cancel") controller.abort()
+
               return Response.json({ directory: "/owned-created" })
             }
+
             if (request.method === "DELETE")
               return failure === "cleanup"
                 ? Response.json({ message: "dirty checkout" }, { status: 500 })
                 : new Response(null, { status: 204 })
+
             return failure === "cancel"
               ? Response.json({ directory: "/owned-created", project })
               : Response.json({ message: "bootstrap failed" }, { status: 500 })
@@ -74,16 +87,21 @@ describe("worktree creation", () => {
           { preconnect() {} },
         ),
       })
+
       await createRoot(async (dispose) => {
         const data = createData({
           api: () => api,
           directory: "/primary",
           event: { on: () => () => {}, listen: () => () => {} },
         })
+
         try {
           const result = createWorktree({ api, data, directory: "/primary", project, signal: controller.signal })
+
           if (failure === "cancel") expect(await result).toBeUndefined()
+
           if (failure === "bootstrap") await expect(result).rejects.toBeDefined()
+
           if (failure === "cleanup")
             await expect(result).rejects.toMatchObject({
               directory: "/owned-created",
@@ -167,9 +185,9 @@ describe("worktree creation", () => {
         })
         expect(requests.find((request) => request.method === "POST")?.url).toBe("http://localhost:3000/api/worktree")
         expect(
-          requests
-            .filter((request) => request.method === "GET")
-            .map((request) => new URL(request.url).searchParams.get("location[directory]")),
+          requests.flatMap((request) =>
+            request.method === "GET" ? [new URL(request.url).searchParams.get("location[directory]")] : [],
+          ),
         ).toEqual(input.cached ? ["/created"] : [input.directory, "/created"])
         expect(data.location.info({ directory: "/created" })).toEqual({ directory: "/created", project })
         const count = requests.length
@@ -218,15 +236,19 @@ describe("worktree creation", () => {
   test("Stop during project lookup prevents checkout creation", async () => {
     const stop = new AbortController()
     const methods: string[] = []
+
     const api = OpenCode.make({
       baseUrl: "http://fixture.invalid",
       fetch: Object.assign(
         async (input: RequestInfo | URL, init?: RequestInit) => {
           const request = new Request(input, init)
           methods.push(request.method)
+
           if (request.method === "POST") return Response.json({ directory: "/unexpected" })
+
           if (request.method === "DELETE") return new Response(null, { status: 204 })
           stop.abort()
+
           return Response.json({
             directory: "/primary",
             project: { id: "proj_stop", directory: "/primary", canonical: "/primary" },
@@ -242,6 +264,7 @@ describe("worktree creation", () => {
         directory: "/primary",
         event: { on: () => () => {}, listen: () => () => {} },
       })
+
       try {
         expect(await createWorktree({ api, data, directory: "/primary", signal: stop.signal })).toBeUndefined()
         expect(methods).toEqual(["GET"])

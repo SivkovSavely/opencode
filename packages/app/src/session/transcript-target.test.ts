@@ -146,6 +146,7 @@ test("an obsolete exact target cannot commit a held refresh", async () => {
   const missing = { ...user, experimental: { textParts: [{ id: "prt_first", text: "first", timeCreated: 1 }] } }
   const held = Promise.withResolvers<Response>()
   const arrived = Promise.withResolvers<void>()
+
   const api = OpenCode.make({
     baseUrl: "http://fixture.local",
     fetch: Object.assign(
@@ -161,6 +162,7 @@ test("an obsolete exact target cannot commit a held refresh", async () => {
       { preconnect: fetch.preconnect },
     ),
   })
+
   const setup = createRoot((dispose) => ({
     data: createData({ api: () => api, directory: "/fixture", event: { on: () => () => {}, listen: () => () => {} } }),
     dispose,
@@ -171,6 +173,7 @@ test("an obsolete exact target cannot commit a held refresh", async () => {
     await history.sync("session")
     const controller = new AbortController()
     const target = { messageID: user.id, partID: "prt_second" }
+
     const pending = resolveTranscriptTarget(
       history,
       "session",
@@ -178,6 +181,7 @@ test("an obsolete exact target cannot commit a held refresh", async () => {
       () => !controller.signal.aborted,
       controller.signal,
     )
+
     await arrived.promise
     controller.abort()
     held.resolve(Response.json({ data: user }))

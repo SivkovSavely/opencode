@@ -110,9 +110,12 @@ function NewSessionLocationDialog(props: {
   const serverSDK = useServerSDK()
   const [step, setStep] = createSignal(createLocationDialogState(props.drilled, !props.project))
   const view = createMemo(() => locationDialogView(step()))
+
   const drilled = createMemo(() => {
     const selected = view().drilled
+
     if (!selected) return
+
     return props.project?.projects().find((item) => projectEntryID(item) === projectEntryID(selected)) ?? selected
   })
 
@@ -141,6 +144,7 @@ function NewSessionLocationDialog(props: {
     () => {
       const project = drilled()
       const sdk = project && context(project)?.sdk
+
       if (!project?.id || !sdk || project.vcs !== "git") return
       const selected = sdk.server === serverSDK.server && !!props.project?.isSelected(project)
       const directory = (selected && props.directory?.()) || project.worktree
@@ -156,9 +160,12 @@ function NewSessionLocationDialog(props: {
     undefined,
     { equals: (a, b) => a?.key === b?.key && a?.api === b?.api && a?.selected === b?.selected },
   )
+
   const [listed, listedActions] = createResource(discoverySource, async (source) => {
     const pending = discoverWorktrees(source.api, source.key, source.projectID)
+
     if (source.selected) props.workspace?.project.refresh()
+
     return { source, items: await pending }
   })
 
@@ -173,6 +180,7 @@ function NewSessionLocationDialog(props: {
 
   createEffect(() => {
     const source = discoverySource()
+
     if (!source) return
 
     onCleanup(

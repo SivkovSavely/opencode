@@ -74,6 +74,18 @@ describe("buildHomeSessionRecords", () => {
     expect(records[0]?.project.worktree).toBe("/repo/a/packages/app")
   })
 
+  test("an explicitly added worktree takes priority over its parent's sandbox inventory", () => {
+    const linked = { ...opened, worktree: "/linked" }
+
+    const records = buildHomeSessionRecords({
+      sessions: () => [session("w", linked.worktree, "project-a")],
+      projectDirectories: () => undefined,
+      projects: () => [{ ...opened, sandboxes: [linked.worktree] }, linked],
+    })
+
+    expect(records[0]?.project).toBe(linked)
+  })
+
   test("orders by update time and uses the id only to break equal timestamps", () => {
     const at = (id: string, updated: number) => ({
       ...session(id, "/repo/a", "project-a"),

@@ -17,9 +17,11 @@ export function RuntimeLifecycleDialog(props: {
   const dialog = useDialog()
   const controller = createRuntimeLifecycle(props.runtime, props.action)
   const ready = () => controller.state.phase === "ready"
+
   const status = () => {
     const phase = controller.state.phase
     const action = controller.state.status?.action
+
     return phase === "accepted"
       ? language.t(action ? `runtime.accepted.${action}` : "runtime.state.uncertain")
       : language.t(`runtime.state.${phase}`)

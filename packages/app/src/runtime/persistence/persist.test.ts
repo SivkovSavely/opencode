@@ -42,8 +42,10 @@ describe("persistStore", () => {
   test("PASS1 an older failed async write cannot invalidate a newer successful checkpoint", async () => {
     const first = Promise.withResolvers<void>()
     const writes: string[] = []
+
     const owner = createRoot((dispose) => {
       const [store, setStore] = createStore({ text: "" })
+
       const persist = persistStore({
         store,
         setStore,
@@ -54,11 +56,14 @@ describe("persistStore", () => {
         deserialize: JSON.parse,
         write: (_value, raw) => {
           writes.push(raw)
+
           return writes.length === 1 ? first.promise : Promise.resolve()
         },
       })
+
       return { dispose, persist }
     })
+
     try {
       owner.persist.setStore("text", "older")
       owner.persist.flush()

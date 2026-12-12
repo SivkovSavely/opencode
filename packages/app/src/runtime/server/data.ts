@@ -72,6 +72,7 @@ export function createDesktopData(input: {
   })
 
   const bookmarks = createSessionBookmarks(input.bookmark)
+
   function deleted(sessionID: string) {
     recency.forget(sessionID)
     events.delete(sessionID)
@@ -79,6 +80,7 @@ export function createDesktopData(input: {
     changed()
     mutation.deleted(sessionID)
   }
+
   onCleanup(input.data.on("session.deleted", (event) => deleted(event.data.sessionID)))
   onCleanup(
     input.data.on("session.bookmark.changed", (event) => {
@@ -150,10 +152,12 @@ export function createDesktopData(input: {
     const bookmark = filtered ? undefined : bookmarks.read()
     // Both events and authoritative reads share a clock. A late response cannot undo either.
     const started = ++order
+
     return (sessions: readonly SessionInfo[]) => {
       bookmark?.(sessions)
       sessions.forEach((session) => {
         const previous = archives[session.id]
+
         if (previous && previous.order > started) return
         events.delete(session.id)
         setArchives(session.id, {
@@ -164,6 +168,7 @@ export function createDesktopData(input: {
       })
     }
   }
+
   onCleanup(input.data.session.onRead(read))
 
   return {
@@ -183,15 +188,18 @@ export function createDesktopData(input: {
         const complete = read()
         const sessions = await load()
         complete(sessions)
+
         return sessions
       },
       async loadBookmarks(load: () => Promise<SessionInfo[]>) {
         const complete = read(true)
         const started = order
+
         const sessions = await bookmarks.load(load, {
           ids: input.data.session.list().map((session) => session.id),
           get: (id) => {
             if ((events.get(id) ?? 0) > started) return
+
             return get(id)
           },
           confirm: async (id) => {
@@ -199,13 +207,18 @@ export function createDesktopData(input: {
               if (!isSessionNotFoundError(error)) throw error
               deleted(id)
               input.data.session.forget(id)
+
               return undefined
             })
+
             if (session) complete([session])
+
             return session
           },
         })
+
         complete(sessions)
+
         return sessions
       },
       apply,
@@ -326,20 +339,24 @@ export function createSessionRecency() {
 }
 
 export function createSessionBookmarks(api: {
-  update: (sessionID: string, bookmarked: boolean) => Promise<unknown>
+  update: (sessionID: string, bookmarked: boolean) => Promise<void>
   get: (sessionID: string) => Promise<SessionInfo>
 }) {
   const [store, setStore] = createStore<
     Record<string, { value: boolean; revision: number; pending: boolean } | undefined>
   >({})
+
   let sequence = 0
   const reads = new Map<string, number>()
+
   const read = () => {
     const order = ++sequence
     const before = Object.fromEntries(Object.entries(store).map(([id, state]) => [id, { ...state }]))
+
     return (sessions: readonly SessionInfo[]) =>
       sessions.forEach((session) => {
         const state = store[session.id]
+
         if (
           before[session.id]?.pending ||
           state?.pending ||
@@ -347,6 +364,7 @@ export function createSessionBookmarks(api: {
         )
           return
         // Mutations fence all older reads; accepted reads only fence earlier-started reads.
+
         if ((reads.get(session.id) ?? 0) > order) return
         reads.set(session.id, order)
         setStore(session.id, {
@@ -356,6 +374,7 @@ export function createSessionBookmarks(api: {
         })
       })
   }
+
   return {
     value: (id: string) => store[id]?.value,
     pending: (id: string) => store[id]?.pending ?? false,
@@ -373,31 +392,40 @@ export function createSessionBookmarks(api: {
     ) {
       const complete = read()
       const ids = new Set([...Object.keys(store), ...known.ids])
+
       const eligible = new Set(
         [...ids].filter((id) => {
           const session = known.get(id)
+
           return session && !session.parentID && session.time.archived === undefined
         }),
       )
+
       const sessions = await load()
       const marked = new Set(sessions.map((session) => session.id))
       // A missing marked root may have been archived before its event reaches this client.
+
       const absent = await Promise.all(
         [...ids].map(async (id) => {
           if (marked.has(id) || !eligible.has(id)) return []
           const session = known.get(id)
+
           if (!session || session.parentID || session.time.archived !== undefined) return []
+
           if (!session.experimental?.bookmarked) return [session]
+
           return known
             .confirm(id)
             .then((session) => (session ? [session] : []))
             .catch(() => [])
         }),
       )
+
       complete([
         ...sessions.map((session) => ({ ...session, experimental: { ...session.experimental, bookmarked: true } })),
         ...absent.flat(),
       ])
+
       return sessions
     },
     async toggle(info: SessionInfo) {
@@ -405,6 +433,7 @@ export function createSessionBookmarks(api: {
       const previous = store[info.id]?.value ?? info.experimental?.bookmarked ?? false
       const revision = (store[info.id]?.revision ?? 0) + 1
       setStore(info.id, { value: !previous, revision, pending: true })
+
       try {
         await api.update(info.id, !previous)
       } catch (error) {
@@ -412,6 +441,7 @@ export function createSessionBookmarks(api: {
           .get(info.id)
           .then((info) => info.experimental?.bookmarked ?? false)
           .catch(() => previous)
+
         if (store[info.id]?.revision === revision) setStore(info.id, "value", persisted)
         throw error
       } finally {

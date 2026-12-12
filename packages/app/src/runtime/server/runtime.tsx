@@ -247,10 +247,12 @@ function createServerController(
 
   const queryClient = useQueryClient()
   const bookmarkQuery = { queryKey: ["home-bookmarks", conn], exact: true }
+
   const refreshBookmarks = () => {
     // Cancel first: invalidating an initial uncached fetch alone reuses its obsolete request.
     void queryClient.cancelQueries(bookmarkQuery).then(() => queryClient.invalidateQueries(bookmarkQuery))
   }
+
   onCleanup(data.on("session.bookmark.changed", refreshBookmarks))
   onCleanup(data.on("session.archived", refreshBookmarks))
   onCleanup(data.on("session.unarchived", refreshBookmarks))
@@ -357,15 +359,18 @@ function createServerController(
     directories: undefined,
     ready: false,
   })
+
   const directories = () => membership.directories ?? projects.directories() ?? legacyUsed().map((p) => p.worktree)
   const members = createMemo(() => new Set(directories().map(pathKey)))
   const closedDirectories = createMemo(() => new Set(projects.closedDirectories()))
   const closedIDs = createMemo(() => new Set(projects.closed()))
+
   const explicit = (directory: string) => {
     const key = pathKey(directory)
 
     return members().has(key) || closedDirectories().has(key)
   }
+
   const used = createMemo<LocalProject[]>(() =>
     directories().map((directory) => {
       const project = forDirectory(directory)
@@ -467,6 +472,7 @@ function createServerController(
       remember(directory: string) {
         projects.reopen(pathKey(directory))
         const id = forDirectory(directory)?.id
+
         if (id) projects.touch(id)
       },
       // Explicit opening admits shared membership and remembers this client's last project.
@@ -481,6 +487,7 @@ function createServerController(
         const key = pathKey(session.location.directory)
 
         if (closedDirectories().has(key)) return true
+
         if (members().has(key) || !session.projectID) return false
 
         return closedIDs().has(session.projectID)

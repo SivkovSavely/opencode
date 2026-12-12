@@ -80,7 +80,9 @@ async function loadDialog(kind: SessionDialogKind, context: SessionCommandContex
 
     return () => {
       const info = context.session.data.info()
+
       if (!info || info.id !== context.session.identity.params.id || info.parentID) return null
+
       return <DialogSchedules sessionID={info.id} projectID={info.projectID} directory={info.location.directory} />
     }
   }
@@ -359,6 +361,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     const info = actions.session.data.info()
 
     if (!info || info.parentID) return
+
     try {
       await data.session.bookmark.toggle(info)
     } catch (error) {

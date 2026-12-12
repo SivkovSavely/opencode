@@ -34,6 +34,7 @@ export default function NewSessionPage(props: { draftId: string }) {
   })
 
   const draft = tabs.draft(props.draftId)
+
   const start = tabs.state(
     draft,
     JSON.stringify(["new-session-start", draft.server, draft.directory]),

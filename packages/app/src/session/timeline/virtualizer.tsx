@@ -594,15 +594,20 @@ export function createTimelineVirtualizer(input: Input) {
     const source = input.projection.messageByID().get(target.messageID)
 
     if (!source) return
+
     const index = rows().findIndex((row) => {
       if (Predicate.isTagged(row, "UserMessage")) return row.userMessageID === target.messageID
+
       if (Predicate.isTagged(row, "Shell")) return row.messageID === target.messageID
+
       if (!target.partID) return Predicate.isTagged(row, "Error") && row.messageID === target.messageID
+
       if (!Predicate.isTagged(row, "AssistantPart")) return false
       const refs = row.group.type === "part" ? [row.group.ref] : row.group.refs
 
       return refs.some((ref) => ref.messageID === target.messageID && ref.partID === target.partID)
     })
+
     const row = rows()[index]
 
     if (!row) return
@@ -610,8 +615,10 @@ export function createTimelineVirtualizer(input: Input) {
     prepareNavigation()
     batch(() => {
       if (source.type === "user" && target.partID) setToolOpen(`user-expanded:${source.id}`, true)
+
       if (source.type === "shell") setToolOpen(source.id, true)
-      if (row._tag === "AssistantPart" && target.partID) {
+
+      if (Predicate.isTagged(row, "AssistantPart") && target.partID) {
         const group = row.group
 
         if (group.type === "context") {
@@ -623,6 +630,7 @@ export function createTimelineVirtualizer(input: Input) {
         }
       }
       // Keeping the keyed row in range mounts even an older result without exposing all intervening rows.
+
       input.follow.dispatch({ type: "anchor", anchor: { key, target } })
     })
     virtualizer.scrollToIndex(index, { align: "center" })
@@ -640,8 +648,10 @@ export function createTimelineVirtualizer(input: Input) {
 
     if (!rowByKey().has(anchor.key)) {
       input.follow.dispatch({ type: "release" })
+
       return
     }
+
     const row = virtualContent?.querySelector<HTMLElement>(`[data-timeline-key="${CSS.escape(anchor.key)}"]`)
 
     // A row that has not mounted yet pins once its first measurement lands.
@@ -663,6 +673,7 @@ export function createTimelineVirtualizer(input: Input) {
 
     // A tool inside a group of several names them all on the group; pin the group, or else the row.
     const partID = anchor.partID
+
     const element =
       row.querySelector<HTMLElement>(`[data-timeline-part-id="${CSS.escape(partID)}"]`) ??
       [...row.querySelectorAll<HTMLElement>("[data-timeline-part-ids]")].find((group) =>

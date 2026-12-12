@@ -11,6 +11,7 @@ import { Schema } from "effect"
 import { usePlatform, type Platform } from "@/runtime/platform/platform"
 
 type StoredState = typeof ServerState.Type
+
 const ProjectListAcknowledgment = Schema.Struct({ acknowledged: Schema.optional(Schema.Literal(true)) })
 
 export function normalizeServerUrl(input: string) {
@@ -51,12 +52,15 @@ export function createServerProjects(input: {
 }) {
   const owner = getOwner()
   const acknowledgments = new Map<string, ReturnType<typeof persisted<typeof ProjectListAcknowledgment>>>()
+
   function acknowledgment(version: number) {
     const target = Persist.serverGlobal(input.scope(), `project-list-migration.${version}`)
     const existing = acknowledgments.get(target.key)
+
     if (existing) return existing
     const legacy = (input.store.projectListVersion?.[input.scope()] ?? 0) >= version
     // Only a valid ACK (including an imported prior ACK) writes this independent key.
+
     const state = runWithOwner(owner, () =>
       persisted(
         { ...target, sync: true },
@@ -65,14 +69,19 @@ export function createServerProjects(input: {
         input.platform,
       ),
     )
+
     if (!state) throw new Error("Project-list acknowledgment initialization failed")
+
     if (legacy) state[1]({ acknowledged: true })
     acknowledgments.set(target.key, state)
+
     return state
   }
+
   const used = () => input.store.usedProjectIDs[input.scope()] ?? []
 
   const closed = () => input.store.closedProjectIDs[input.scope()] ?? []
+  const closedDirectories = () => input.store.closedDirectories?.[input.scope()] ?? []
 
   const use = (projectIDs: string[]) => {
     const current = used()
@@ -125,7 +134,15 @@ export function createServerProjects(input: {
     used,
     use,
     closed,
-    hide(projectIDs: string[]) {
+    closedDirectories,
+    reopen(directory: string) {
+      if (!closedDirectories().includes(directory)) return
+      input.setStore("closedDirectories", (current) => ({
+        ...current,
+        [input.scope()]: closedDirectories().filter((key) => key !== directory),
+      }))
+    },
+    hide(projectIDs: string[], directory?: string) {
       batch(() => {
         input.setStore(
           "usedProjectIDs",
@@ -133,6 +150,12 @@ export function createServerProjects(input: {
           used().filter((id) => !projectIDs.includes(id)),
         )
         input.setStore("closedProjectIDs", input.scope(), [...new Set([...closed(), ...projectIDs])])
+
+        if (directory)
+          input.setStore("closedDirectories", (current) => ({
+            ...current,
+            [input.scope()]: [...new Set([...closedDirectories(), directory])],
+          }))
       })
     },
     /** Directories an older build listed for this server, until `migrate` consumes them. */
@@ -283,6 +306,7 @@ export const { use: useServers, provider: ServersProvider } = createSimpleContex
   gate: true,
   init: (props: { canonicalLocalServer?: ServerConnection.Key; servers?: Array<ServerConnection.Any> }) => {
     const owner = getOwner()
+
     const [store, setStore, _, hydrated] = persisted(
       {
         ...Persist.global("server"),
@@ -358,9 +382,11 @@ export const { use: useServers, provider: ServersProvider } = createSimpleContex
 
       if (existing) return existing
       // Cached helpers and their lazy persistence resources outlive disposable server controllers.
+
       const next = runWithOwner(owner, () =>
         createServerProjects({ scope: () => scope(key), store, setStore, platform }),
       )
+
       if (!next) throw new Error("Server project cache initialization failed")
       projectStores.set(key, next)
 

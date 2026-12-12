@@ -113,6 +113,7 @@ export function createHomeSessionSearchController(
 
   const scope = () => {
     const selection = home.selection.value()
+
     return JSON.stringify([selection.server, selection.directory, !!selection.bookmarks])
   }
 
@@ -130,6 +131,7 @@ export function createHomeSessionSearchController(
     const exact = state.status !== "disposed" && state.scope === scope() ? selectSearchExact(state) : undefined
 
     if (!exact || !sessions.session.eligible(exact.session)) return records
+
     if (records.some((record) => record.session.id === exact.session.id)) return records
 
     return [exact, ...records]

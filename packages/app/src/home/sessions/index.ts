@@ -25,21 +25,24 @@ export async function loadHomeBookmarks(
 ) {
   const sessions = new Map<string, SessionInfo>()
   let cursor: string | undefined
+
   for (;;) {
-    const response = await list(
-      {
-        limit: HOME_SESSION_PAGE_LIMIT,
-        order: "desc",
-        parentID: null,
-        archived: false,
-        "experimental.bookmarked": true,
-        ...(cursor ? { cursor } : {}),
-      },
-      { signal },
-    )
+    const input: Parameters<typeof list>[0] = {
+      limit: HOME_SESSION_PAGE_LIMIT,
+      order: "desc",
+      parentID: null,
+      archived: false,
+      "experimental.bookmarked": true,
+    }
+
+    if (cursor) input.cursor = cursor
+
+    const response = await list(input, { signal })
+
     parseHomeSessionIndex(response.data)
       .filter((session) => session.experimental?.bookmarked)
       .forEach((session) => sessions.set(session.id, session))
+
     if (!response.cursor.next) return [...sessions.values()]
     cursor = response.cursor.next
   }

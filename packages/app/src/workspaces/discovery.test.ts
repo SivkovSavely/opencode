@@ -4,6 +4,7 @@ import { discoverWorktrees, worktreeDiscoveryKey } from "./discovery"
 test("coalesces only the same client/context and revalidates on every later open", async () => {
   const calls: string[] = []
   const releases: (() => void)[] = []
+
   const api = {
     worktree: {
       refresh: async ({ projectID }: { projectID: string }) => {
@@ -13,6 +14,7 @@ test("coalesces only the same client/context and revalidates on every later open
       list: async () => [],
     },
   }
+
   const first = discoverWorktrees(api, "a", "project-a")
   expect(discoverWorktrees(api, "a", "project-a")).toBe(first)
   const other = discoverWorktrees(api, "b", "project-b")
@@ -29,6 +31,7 @@ test("coalesces only the same client/context and revalidates on every later open
 test("empty is authoritative and a failed refresh retains only the same context's valid inventory", async () => {
   let failed = false
   let items = [{ directory: "/external" }]
+
   const api = {
     worktree: {
       refresh: async () => {
@@ -37,6 +40,7 @@ test("empty is authoritative and a failed refresh retains only the same context'
       list: async () => items,
     },
   }
+
   expect(await discoverWorktrees(api, "a", "project")).toEqual(items)
   failed = true
   expect(await discoverWorktrees(api, "a", "project")).toEqual(items)
@@ -54,6 +58,7 @@ test("discovery identity includes scope, current directory, project root and san
     directory: "/linked",
     project: { id: "p", worktree: "/root", sandboxes: ["/known"] },
   }
+
   const key = worktreeDiscoveryKey(source)
   expect(worktreeDiscoveryKey({ ...source, scope: "server-b" })).not.toBe(key)
   expect(worktreeDiscoveryKey({ ...source, directory: "/other" })).not.toBe(key)

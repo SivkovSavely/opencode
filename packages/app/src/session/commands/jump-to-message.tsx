@@ -52,6 +52,7 @@ export function JumpToMessage(props: {
   const changeQuery = (value: string) => {
     setState({ query: value, active: undefined, scrollTop: 0 })
     props.onQuery?.(value)
+
     if (list) list.scrollTop = 0
   }
 

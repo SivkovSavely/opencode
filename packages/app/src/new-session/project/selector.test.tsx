@@ -12,6 +12,7 @@ describe("new session project selection", () => {
     const parent = { ...metadata, worktree: "/repo", used: true }
     const worktree = { ...metadata, worktree: "/repo/worktree", used: true }
     const selected: string[] = []
+
     const controls: PromptProjectControls = {
       available: reversed ? [worktree, parent] : [parent, worktree],
       directory: "/repo/worktree/",
@@ -37,6 +38,7 @@ describe("new session project selection", () => {
   test.each(["sandbox", "project ID"])("retains the %s fallback without an exact directory", (fallback) => {
     const byID = { id: "shared", worktree: "/id" }
     const sandbox = { id: "other", worktree: "/sandbox", sandboxes: ["C:/Repo/worktree/"] }
+
     const controls: PromptProjectControls = {
       available: fallback === "sandbox" ? [byID, sandbox] : [byID],
       directory: "C:\\Repo\\worktree",
@@ -83,6 +85,7 @@ describe("new session project selection", () => {
       worktree: "/remote",
       server: { key: "remote", name: "Remote", kind: "remote" as const },
     }
+
     const local = {
       id: "shared",
       worktree: "/local",
@@ -108,6 +111,7 @@ describe("new session project selection", () => {
   test("lists added projects in explicit order before discoverable projects by recent activity", () => {
     const local = { key: "sidecar", name: "hailmary", kind: "current" as const }
     const apollo = { key: "http://apollo:4096", name: "apollo", kind: "remote" as const }
+
     const entry = (id: string, server: typeof local | typeof apollo, active: number, used: boolean) => ({
       id,
       worktree: `/${id}`,

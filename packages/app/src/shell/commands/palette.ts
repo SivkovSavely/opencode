@@ -263,6 +263,7 @@ export function createSessionSearchOpener() {
 
     void startTransition(() => {
       if (!owns()) return
+
       if (input.directory)
         ctx.projects.touch(ctx.projects.explicit(session.location.directory) ? session.location.directory : input.directory)
       tabs.selectSessionRoute(input.server, root.id, session, input.destination)
@@ -354,7 +355,7 @@ export function createServerSessionEntries(props: {
         ),
         exactID
           ? Promise.try(() => props.get(exactID, controller.signal)).then(
-              (result) => [result],
+              (result) => (result.id === exactID ? [result] : []),
               () => [],
             )
           : Promise.resolve([]),

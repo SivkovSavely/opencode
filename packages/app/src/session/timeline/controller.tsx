@@ -11,6 +11,7 @@ import { useSettings } from "@/settings/model"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { useTabs } from "@/shell/tabs/tabs"
 import type { SessionModel } from "@/session/model"
+import type { TranscriptTarget } from "../transcript-target"
 import { sessionTreeIDs } from "@/session/requests/session-request-tree"
 import { useServerSDK } from "@/runtime/server/client"
 import { sessionHref } from "@/shell/routes/session"
@@ -80,6 +81,7 @@ export function createTimelineController(input: {
   scriptDiffs: Accessor<boolean>
   /** Flatten Code Mode scripts into native rows in the New timeline even when `full_codemode` is on. */
   flattenCodeMode?: Accessor<boolean>
+  transcriptTarget?: Accessor<TranscriptTarget | undefined>
 }) {
   const navigate = useNavigate()
   const sdk = useWorkspaceLocation()
@@ -226,6 +228,7 @@ export function createTimelineController(input: {
     ? createNextTimelineProjection({
         ...projectionInput,
         flattenCodeMode: input.flattenCodeMode,
+        transcriptTarget: input.transcriptTarget,
       })
     : createTimelineProjection({
         ...projectionInput,

@@ -618,6 +618,7 @@ export function createDirectorySearch(args: {
 
     if (!input || lifetime.signal.aborted || signal?.aborted) return []
     // Only ordinary relative input can search outside the picker root. Explicit paths stay scoped as typed.
+
     const discover =
       !!args.extraRoots &&
       !!raw &&
@@ -627,8 +628,10 @@ export function createDirectorySearch(args: {
       raw !== "." &&
       raw !== ".." &&
       !/^\.\.?\//.test(raw)
+
     const seen = new Set([pickerPathIdentity(input.directory)])
     const roots = discover ? distinctPickerPaths(args.extraRoots?.() ?? [], seen).slice(0, 6) : []
+
     const results = await Promise.all([
       search(raw, input, discover, signal),
       ...roots.map((directory) => search(raw, { directory, path: raw }, true, signal)),

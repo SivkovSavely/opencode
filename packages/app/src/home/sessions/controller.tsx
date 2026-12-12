@@ -221,12 +221,14 @@ export function createHomeSessionsController(home: HomeController) {
       // The origin invalidates after cancelling an obsolete snapshot. A second cancel can revert to an
       // already-invalidated cache with no new invalidate notification. Only restart the live attempt.
       if (state.status !== "loading" && state.status !== "refreshing") return false
+
       if (state.attempt !== attempt || target?.conn !== conn || !target.marked) return false
       const next = homeSessionsTarget(target)
 
       if (next?.connection !== "connected") return false
       dispatchLoad({ type: "context.changed", target: undefined })
       dispatchLoad({ type: "context.changed", target: { ...next, stale: true } })
+
       return true
     }
   }
@@ -234,9 +236,11 @@ export function createHomeSessionsController(home: HomeController) {
   createEffect((previous: ReturnType<typeof focus>) => {
     const current = focus()
     // Reset the phase, not the cache or attempt counter, when switching lists on the same server.
+
     if (previous && (previous.conn !== current?.conn || previous.marked !== current?.marked))
       dispatchLoad({ type: "context.changed", target: undefined })
     untrack(() => dispatchLoad({ type: "context.changed", target: homeSessionsTarget(current) }))
+
     return current
   })
 
@@ -288,6 +292,7 @@ export function createHomeSessionsController(home: HomeController) {
     const fetched = bookmarks()
       ? fetchedSessions()
       : [...fetchedSessions(), ...(scoped.isPending ? [] : (scoped.data?.().sessions ?? []))]
+
     const sessions = ctx.data.session
       .apply(mergeRootSessionIndex(fetched, ctx.data.session.known()))
       .filter((session) => session.time.archived === undefined)
@@ -389,6 +394,7 @@ export function createHomeSessionsController(home: HomeController) {
       .then(() => {
         ctx.data.session.remember({ ...(ctx.data.session.get(session.id) ?? session), title: next })
         // Rename advances time.updated server-side; like the iOS app, the session moves when the list next reloads.
+
         for (const marked of [false, true]) {
           queryClient.setQueryData<SessionInfo[]>(homeSessionsQueryKey(conn, marked), (current) =>
             current?.map((item) => (item.id === session.id ? { ...item, title: next } : item)),
@@ -469,6 +475,7 @@ export function createHomeSessionsController(home: HomeController) {
             )
           }
         }
+
         notifySessionTabsRemoved({
           server: props.server,
           directory: props.session.location.directory,
@@ -598,6 +605,7 @@ export function createHomeSessionsController(home: HomeController) {
           currentRoute() === owner &&
           home.selection.value() === selection &&
           home.server.focusedContext() === ctx
+
         const open = (root: SessionInfo) => {
           if (!owns()) return
 

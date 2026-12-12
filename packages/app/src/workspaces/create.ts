@@ -20,6 +20,7 @@ export async function createWorktree(input: {
 }) {
   if (input.signal?.aborted) return
   const project = input.project ?? (await input.api.location.get({ location: { directory: input.directory } })).project
+
   if (input.signal?.aborted) return
 
   const created = await input.api.worktree.create({
@@ -44,6 +45,7 @@ export async function createWorktree(input: {
       .catch((cause) => {
         throw new WorktreeCleanupError(created.directory, cause)
       })
+
     return
   }
 

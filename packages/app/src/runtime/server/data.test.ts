@@ -1,7 +1,8 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test"
 import { createRoot } from "solid-js"
 import { createData, type CreateDataInput } from "@opencode/client/solid"
-import { OpenCode, type OpenCodeEvent, type SessionInfo } from "@opencode/client/promise"
+import { OpenCode, type OpenCodeEvent, type SessionInfo, type SessionNotFoundError } from "@opencode/client/promise"
+import { Data } from "effect"
 import { createGlobalEmitter } from "@solid-primitives/event-bus"
 import { loadHomeBookmarks } from "@/home/sessions/index"
 import { mergeRecentSessions } from "@/shell/titlebar/recent-sessions-model"
@@ -108,23 +109,29 @@ function desktopData(
 ) {
   return createRoot((dispose) => {
     const event = createGlobalEmitter<{ [Type in OpenCodeEvent["type"]]: Extract<OpenCodeEvent, { type: Type }> }>()
+
     const api = OpenCode.make({
       baseUrl: "http://synthetic.local",
       fetch: Object.assign(
         async (input: RequestInfo | URL) => {
           const url = new URL(input instanceof Request ? input.url : input.toString())
+
           if (url.pathname === "/api/session") return Response.json({ data: [], cursor: {} })
+
           return Response.json({ data: await get() })
         },
         { preconnect: fetch.preconnect },
       ),
     })
+
     const native = createData({ api: () => api, directory: "/project", event })
+
     const data = createDesktopData({
       data: native,
       remove: async () => {},
       bookmark: { update, get: confirm },
     })
+
     return { dispose, event, native, data }
   })
 }
@@ -140,48 +147,62 @@ test.each(
 )("overlapping $older/$newer reads retain later-started state (reverse=$reverse)", async (input) => {
   const older = Promise.withResolvers<SessionInfo>()
   const newer = Promise.withResolvers<SessionInfo>()
+
   const requests = [input.older, input.newer].flatMap((source, index) =>
     source === "native" || source === "family" ? [index === 0 ? older : newer] : [],
   )
+
   const setup = desktopData(undefined, () => requests.shift()!.promise)
+
   const load = (source: string, response: typeof older) => {
     if (source === "native") {
       setup.native.session.invalidate(session.id)
+
       return setup.native.session.sync(session.id)
     }
+
     if (source === "family") return setup.native.session.sync(session.id, { children: true })
+
     return setup.data.session.loadBookmarks(async () => {
       const info = await response.promise
+
       return source === "absent" ? [] : [info]
     })
   }
+
   try {
     setup.native.session.remember(structuredClone(session))
+
     if (input.newer !== "family") setup.data.session.bookmark.changed(session.id, !input.marked)
     const first = load(input.older, older)
     const second = load(input.newer, newer)
+
     const oldInfo = {
       ...structuredClone(session),
       experimental: { bookmarked: !input.marked },
       time: { ...session.time, archived: input.marked && input.older === "native" ? 10 : undefined },
     }
+
     const newInfo = {
       ...structuredClone(session),
       experimental: { bookmarked: input.marked },
       time: { ...session.time, archived: input.archived },
     }
+
     if (input.reverse) {
       newer.resolve(newInfo)
       await second
       older.resolve(oldInfo)
       await first
     }
+
     if (!input.reverse) {
       older.resolve(oldInfo)
       await first
       newer.resolve(newInfo)
       await second
     }
+
     expect(setup.data.session.get(session.id)?.experimental?.bookmarked).toBe(input.marked)
     expect(setup.data.session.get(session.id)?.time.archived).toBe(input.archived)
   } finally {
@@ -199,6 +220,7 @@ test.each(
     const response = Promise.withResolvers<SessionInfo>()
     const write = Promise.withResolvers<void>()
     const setup = desktopData(() => write.promise, () => response.promise)
+
     try {
       setup.native.session.remember(structuredClone(session))
       setup.data.session.bookmark.changed(session.id, false)
@@ -214,10 +236,12 @@ test.each(
       expect(setup.data.session.get(session.id)?.experimental?.bookmarked).toBe(false)
       const pending = kind === "pending write" ? setup.data.session.bookmark.toggle(session) : undefined
       setup.native.session.invalidate(session.id)
+
       const loading =
         source === "native"
           ? setup.native.session.sync(session.id)
           : setup.data.session.load(async () => [await response.promise])
+
       if (kind === "newer event") {
         setup.data.session.bookmark.changed(session.id, false)
         setup.event.emit("session.archived", {
@@ -228,10 +252,12 @@ test.each(
           data: { sessionID: session.id },
         })
       }
+
       if (kind === "pending write") {
         write.resolve()
         await pending
       }
+
       response.resolve({ ...structuredClone(session), experimental: { bookmarked: kind !== "pending write" } })
       await loading
       expect(setup.data.session.get(session.id)?.experimental?.bookmarked).toBe(kind !== "newer event")
@@ -247,18 +273,23 @@ test.each(
 test.each(["success", "recovery"])("loads starting during a write cannot overwrite its settled %s", async (kind) => {
   const write = Promise.withResolvers<void>()
   const response = Promise.withResolvers<SessionInfo[]>()
+
   const state = createSessionBookmarks({
     update: () => write.promise,
     get: async () => ({ ...session, experimental: { bookmarked: true } }),
   })
+
   const pending = state.toggle(session)
-  const settled = pending.catch((error: unknown) => error)
+  const settled = pending.catch((cause: unknown) => cause)
+
   const loading = state.load(() => response.promise, {
     ids: [session.id],
     get: () => session,
     confirm: async () => session,
   })
+
   if (kind === "success") write.resolve()
+
   if (kind === "recovery") write.reject(new Error("committed but disconnected"))
   await settled
   expect(state.pending(session.id)).toBe(false)
@@ -272,12 +303,13 @@ test.each(["archived", "child", "unknown", "eligible"])(
   "filtered bookmark absence reconciles only known eligible roots (%s)",
   async (kind) => {
     const setup = desktopData()
-    const info: SessionInfo = {
-      ...session,
-      experimental: { bookmarked: true },
-      ...(kind === "archived" ? { time: { ...session.time, archived: 10 } } : {}),
-      ...(kind === "child" ? { parentID: "ses_parent" } : {}),
-    }
+
+    const info: SessionInfo = { ...session, experimental: { bookmarked: true } }
+
+    if (kind === "archived") info.time = { ...session.time, archived: 10 }
+
+    if (kind === "child") info.parentID = "ses_parent"
+
     try {
       if (kind !== "unknown") setup.native.session.remember(structuredClone(info))
       setup.data.session.bookmark.changed(info.id, true)
@@ -293,27 +325,38 @@ test.each(["archived", "unmarked", "failed", "deleted"])(
   "filtered absence confirms a marked root before changing its Info (%s)",
   async (kind) => {
     const info = { ...structuredClone(session), experimental: { bookmarked: true } }
+
     const setup = desktopData(undefined, undefined, async () => {
       if (kind === "failed") throw new Error("Confirmation unavailable")
-      if (kind === "deleted")
-        throw { _tag: "SessionNotFoundError", sessionID: session.id, message: "Session not found" }
+
+      if (kind === "deleted") {
+        const errors = Data.taggedEnum<SessionNotFoundError>()
+
+        throw errors.SessionNotFoundError({ sessionID: session.id, message: "Session not found" })
+      }
+
       return {
         ...structuredClone(info),
         experimental: { bookmarked: kind !== "unmarked" },
         time: { ...info.time, archived: kind === "archived" ? 10 : undefined },
       }
     })
+
     try {
       setup.native.session.remember(structuredClone(info))
       setup.data.session.bookmark.changed(info.id, true)
       await setup.data.session.loadBookmarks(async () => [])
+
       if (kind === "deleted") {
         expect(setup.data.session.get(info.id)).toBeUndefined()
         expect(setup.data.session.apply([info])).toEqual([])
+
         return
       }
+
       expect(setup.data.session.get(info.id)?.experimental?.bookmarked).toBe(kind !== "unmarked")
       expect(setup.data.session.get(info.id)?.time.archived).toBe(kind === "archived" ? 10 : undefined)
+
       if (kind !== "archived") return
       setup.event.emit("session.archived", {
         id: "evt_delayed_archive",
@@ -331,22 +374,32 @@ test.each(["archived", "unmarked", "failed", "deleted"])(
   },
 )
 
-test.each(["bookmark event", "archive event", "settled write", "newer read"])(
+test.each([
+  ["bookmark event", 10],
+  ["archive event", 20],
+  ["settled write", 10],
+  ["newer read", undefined],
+])(
   "absence confirmation cannot overwrite a %s",
-  async (kind) => {
+  async (kind, archived) => {
     const arrived = Promise.withResolvers<void>()
     const response = Promise.withResolvers<SessionInfo>()
     const info = { ...structuredClone(session), experimental: { bookmarked: true } }
+
     const setup = desktopData(undefined, undefined, () => {
       arrived.resolve()
+
       return response.promise
     })
+
     try {
       setup.native.session.remember(structuredClone(info))
       setup.data.session.bookmark.changed(info.id, true)
       const loading = setup.data.session.loadBookmarks(async () => [])
       await arrived.promise
+
       if (kind === "bookmark event") setup.data.session.bookmark.changed(info.id, false)
+
       if (kind === "archive event")
         setup.event.emit("session.archived", {
           id: "evt_newer_archive",
@@ -355,15 +408,15 @@ test.each(["bookmark event", "archive event", "settled write", "newer read"])(
           durable: { aggregateID: info.id, seq: 1, version: 1 },
           data: { sessionID: info.id },
         })
+
       if (kind === "settled write") await setup.data.session.bookmark.toggle(info)
+
       if (kind === "newer read")
         await setup.data.session.load(async () => [{ ...info, experimental: { bookmarked: false } }])
       response.resolve({ ...info, time: { ...info.time, archived: 10 } })
       await loading
       expect(setup.data.session.get(info.id)?.experimental?.bookmarked).toBe(kind === "archive event")
-      expect(setup.data.session.get(info.id)?.time.archived).toBe(
-        kind === "newer read" ? undefined : kind === "archive event" ? 20 : 10,
-      )
+      expect(setup.data.session.get(info.id)?.time.archived).toBe(archived)
     } finally {
       setup.dispose()
     }
@@ -372,10 +425,13 @@ test.each(["bookmark event", "archive event", "settled write", "newer read"])(
 
 test("filtered absence does not GET ordinary unmarked records", async () => {
   let confirmations = 0
+
   const setup = desktopData(undefined, undefined, async () => {
     confirmations++
+
     return session
   })
+
   try {
     setup.native.session.remember(structuredClone(session))
     await setup.data.session.loadBookmarks(async () => [])
@@ -393,6 +449,7 @@ test.each(["before", "during", "restored", "unknown archive", "deleted", "bookma
     const setup = desktopData(() => write.promise)
     const info = { ...session, experimental: { bookmarked: kind !== "pending" } }
     const response = Promise.withResolvers<SessionInfo[]>()
+
     const archive = () =>
       setup.event.emit("session.archived", {
         id: "evt_archive",
@@ -401,12 +458,17 @@ test.each(["before", "during", "restored", "unknown archive", "deleted", "bookma
         durable: { aggregateID: info.id, seq: 1, version: 1 },
         data: { sessionID: info.id },
       })
+
     try {
       if (kind !== "unknown archive") setup.native.session.remember(structuredClone(info))
+
       if (kind !== "pending") setup.data.session.bookmark.changed(info.id, true)
+
       if (kind === "before" || kind === "restored" || kind === "unknown archive") archive()
       const loading = setup.data.session.loadBookmarks(() => response.promise)
+
       if (kind === "during") archive()
+
       if (kind === "restored")
         setup.event.emit("session.unarchived", {
           id: "evt_restore",
@@ -415,6 +477,7 @@ test.each(["before", "during", "restored", "unknown archive", "deleted", "bookma
           durable: { aggregateID: info.id, seq: 2, version: 1 },
           data: { sessionID: info.id },
         })
+
       if (kind === "deleted")
         setup.event.emit("session.deleted", {
           id: "evt_delete",
@@ -423,10 +486,12 @@ test.each(["before", "during", "restored", "unknown archive", "deleted", "bookma
           durable: { aggregateID: info.id, seq: 2, version: 2 },
           data: { sessionID: info.id },
         })
+
       if (kind === "bookmark") setup.data.session.bookmark.changed(info.id, true)
       const pending = kind === "pending" ? setup.data.session.bookmark.toggle(info) : undefined
       response.resolve([])
       await loading
+
       if (kind === "pending") {
         expect(setup.data.session.get(session.id)?.experimental?.bookmarked).toBe(true)
         expect(setup.data.session.bookmark.pending(session.id)).toBe(true)
@@ -438,6 +503,7 @@ test.each(["before", "during", "restored", "unknown archive", "deleted", "bookma
           kind === "before" || kind === "during" || kind === "unknown archive" ? 10 : undefined,
         )
       }
+
       write.resolve()
       await pending
     } finally {
@@ -448,16 +514,20 @@ test.each(["before", "during", "restored", "unknown archive", "deleted", "bookma
 
 test("origin data replays bookmark and archive events over stale Home responses without inventing unknown sessions", async () => {
   const setup = desktopData()
+
   try {
     const stale = { ...session, title: "original", experimental: { bookmarked: true } }
     const snapshot = structuredClone(stale)
     const response = Promise.withResolvers<void>()
+
     const loading = setup.data.session.loadBookmarks(() =>
       loadHomeBookmarks(async () => {
         await response.promise
+
         return { data: [snapshot], cursor: {} }
       }),
     )
+
     setup.native.session.remember(structuredClone(stale))
     setup.event.emit("session.bookmark.changed", {
       id: "evt_bookmark",
@@ -547,9 +617,11 @@ test.each([true, false])(
       },
       get: async () => {
         if (!getSucceeds) throw new Error("offline")
+
         return { ...session, experimental: { bookmarked: true } }
       },
     })
+
     await expect(state.toggle(session)).rejects.toThrow("offline")
     expect(state.value(session.id)).toBe(getSucceeds)
     expect(state.pending(session.id)).toBe(false)
@@ -559,6 +631,7 @@ test.each([true, false])(
 test("bookmark pending suppresses duplicate requests and child commands", async () => {
   const release = Promise.withResolvers<void>()
   const writes: boolean[] = []
+
   const state = createSessionBookmarks({
     update: async (_, value) => {
       writes.push(value)
@@ -566,6 +639,7 @@ test("bookmark pending suppresses duplicate requests and child commands", async 
     },
     get: async () => session,
   })
+
   await state.toggle({ ...session, parentID: "ses_parent" })
   const request = state.toggle(session)
   await state.toggle(session)
@@ -578,10 +652,12 @@ test("bookmark pending suppresses duplicate requests and child commands", async 
 test("different sessions in one origin can remain pending independently", async () => {
   const a = Promise.withResolvers<void>()
   const b = Promise.withResolvers<void>()
+
   const state = createSessionBookmarks({
     update: (id) => (id === session.id ? a.promise : b.promise),
     get: async () => session,
   })
+
   const first = state.toggle(session)
   const second = state.toggle({ ...session, id: "ses_other" })
   expect(state.pending("ses_other")).toBe(true)

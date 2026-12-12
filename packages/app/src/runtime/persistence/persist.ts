@@ -86,17 +86,20 @@ export function persistStore<T extends object>(input: {
 
     input.sync?.[1](input.name, effect.serialized)
     retryCheckpoint = false
+
     const failed = () => {
       const previous = untrack(persistState)
       dispatch({ type: "write.failed", attempted: effect.serialized, fallback: effect.fallback })
       retryCheckpoint = previous !== untrack(persistState)
     }
     // A sync localStorage view returns `false` when the value could not be stored.
+
     const result: unknown = input.write
       ? input.write(input.store, effect.serialized)
       : input.storage.setItem(input.name, effect.serialized)
 
     writing = result instanceof Promise ? result : undefined
+
     if (result === false) {
       failed()
       writing = Promise.reject(new Error(`Could not save ${input.name}`))
@@ -106,6 +109,7 @@ export function persistStore<T extends object>(input: {
     if (result instanceof Promise)
       void result.catch((error) => {
         console.error(`[persistence] write failed for ${input.name}`, error)
+
         if (writing === result) failed()
       })
   }

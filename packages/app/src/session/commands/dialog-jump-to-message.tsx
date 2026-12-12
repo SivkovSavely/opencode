@@ -152,8 +152,10 @@ export function DialogJumpToMessage(props: {
 
   const reveal = async (messageID: string, signal: AbortSignal) => {
     const visited = new Set<string>()
+
     while (!messages.get(id, messageID)) {
       const { cursor } = messages.progress(id)
+
       if (cursor === undefined || visited.has(cursor)) break
       visited.add(cursor)
       await messages.loadMore(id, { signal })

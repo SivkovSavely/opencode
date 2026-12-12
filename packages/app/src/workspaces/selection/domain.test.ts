@@ -57,16 +57,16 @@ test("ordinary sibling queries use native find before soft listing fallback and 
 
       if (input.path === "/broken") throw new Error("unavailable root")
 
-      const paths: Record<string, string[]> = {
-        "/base": ["space"],
-        "/siblings": ["space"],
-        "/base/space": ["src"],
-        "/siblings/space": ["src"],
-      }
+      const paths = new Map([
+        ["/base", ["space"]],
+        ["/siblings", ["space"]],
+        ["/base/space", ["src"]],
+        ["/siblings/space", ["src"]],
+      ])
 
       return {
         location: { directory: input.path },
-        data: (paths[input.path] ?? []).map((path) => ({ path, type: "directory" })),
+        data: (paths.get(input.path) ?? []).map((path) => ({ path, type: "directory" })),
       }
     },
   })
@@ -78,6 +78,7 @@ test("ordinary sibling queries use native find before soft listing fallback and 
     home: () => "/home",
     extraRoots: () => ["/siblings", "/broken", "/base", "/base/nested"],
   })
+
   const controller = new AbortController()
   const suggest = (query: string) => search(query, { signal: controller.signal })
 

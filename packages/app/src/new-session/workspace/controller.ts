@@ -112,6 +112,7 @@ export function createNewSessionWorkspaceController(input: {
   // behaves like a plain read, which holds the transition that opens the New Session tab until
   // the worktree list returns.
   const worktreesLoaded = () => worktrees.state === "ready" || worktrees.state === "refreshing"
+
   const worktreeInventory = createMemo(() => {
     const loaded = worktreesLoaded() ? worktrees.latest : undefined
 

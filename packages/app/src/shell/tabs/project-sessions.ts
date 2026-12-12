@@ -3,6 +3,7 @@ import type { SessionInfo } from "@opencode/client/promise"
 import { useGlobal, type ServerCtx } from "@/runtime/server/runtime"
 import { ServerConnection } from "@/runtime/server/registry"
 import type { Project } from "@/runtime/server/types"
+import { useLayout } from "@/shell/state/layout"
 import { pathKey } from "@/workspaces/path-key"
 import { tabKey, useTabs, type Tab } from "./tabs"
 
@@ -15,6 +16,8 @@ export function tabProjectDirectory(ctx: ServerCtx | undefined, tab: Tab, cached
 
   if (!directory) return
 
+  if (ctx?.projects.explicit(directory)) return directory
+
   return (
     (session && ctx?.projects.forSession(session)?.worktree) ||
     ctx?.data.location.info({ directory })?.project.canonical ||
@@ -25,10 +28,24 @@ export function tabProjectDirectory(ctx: ServerCtx | undefined, tab: Tab, cached
 
 export function createProjectSessionActions() {
   const global = useGlobal()
-
+  const layout = useLayout()
   const tabs = useTabs()
 
   return {
+    // Both sidebars group by ID, but Close and New session act on one directory.
+    projectOf(server: ServerConnection.Key, projectID: string) {
+      const ctx = global.serverCtx(server)
+
+      if (!ctx) return
+      const route = layout.route()
+      const session = route.type === "session" && route.server === server && ctx.data.session.get(route.sessionId)
+      const last = tabs.lastTarget()
+      const directory = session ? session.location.directory : last?.server === server ? last.directory : undefined
+      const used = ctx.projects.used().filter((project) => project.id === projectID)
+      const selected = directory && used.find((project) => pathKey(project.worktree) === pathKey(directory))
+
+      return selected || (used.length === 1 ? used[0] : ctx.projects.list().find((project) => project.id === projectID))
+    },
     openProjectNewSession(conn: ServerConnection.Any, directory: string) {
       global.serverCtx(ServerConnection.key(conn))?.projects.touch(directory)
       void tabs.newDraft({ server: ServerConnection.key(conn), directory })
@@ -45,7 +62,7 @@ export function createProjectSessionActions() {
       void ctx.data.session.message.sync(session.id).catch(() => undefined)
       void startTransition(() => {
         ctx.data.session.remember(ctx.data.session.get(session.id) ?? session)
-        ctx.projects.touch(directory)
+        ctx.projects.touch(ctx.projects.explicit(session.location.directory) ? session.location.directory : directory)
 
         if (options?.preview) {
           tabs.previewSession({ server: ServerConnection.key(conn), sessionId: session.id })

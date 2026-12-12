@@ -1,15 +1,18 @@
 import { expect, test } from "bun:test"
+import type { ProjectListSnapshot } from "@opencode/client/promise"
 import { createProjectListSync } from "./project-list"
 import type { ProjectList } from "@opencode/schema/project-list"
+import type { Schema } from "effect"
 import { createStore, reconcile } from "solid-js/store"
 
 function client(input: {
   projects?: string[]
   migrated?: boolean
-  list?: () => Promise<unknown>
-  update: (operation: ProjectList.Operation) => Promise<unknown>
+  list?: () => Promise<Schema.Json>
+  update: (operation: ProjectList.Operation) => Promise<Schema.Json>
 }) {
-  const state = { projects: input.projects ?? [], migrated: input.migrated ?? false, errors: [] as unknown[] }
+  const errors: unknown[] = []
+  const state = { projects: input.projects ?? [], migrated: input.migrated ?? false, errors }
 
   const sync = createProjectListSync({
     remote: { list: input.list ?? (() => Promise.resolve({ projects: [], revision: 0 })), update: input.update },
@@ -28,7 +31,7 @@ function client(input: {
 }
 
 test("renders cache immediately, serializes intent behind server-first migration, and acknowledges migration only after success", async () => {
-  const ack = Promise.withResolvers<unknown>()
+  const ack = Promise.withResolvers<ProjectListSnapshot>()
   const requests: ProjectList.Operation[] = []
 
   const a = client({
@@ -56,18 +59,20 @@ test("renders cache immediately, serializes intent behind server-first migration
 })
 
 test("newer snapshots beat stale bootstrap and mutation responses while later user intent survives", async () => {
-  const ack = Promise.withResolvers<unknown>()
+  const ack = Promise.withResolvers<ProjectListSnapshot>()
   const a = client({ projects: ["/local"], migrated: true, list: () => ack.promise, update: () => ack.promise })
   a.sync.snapshot({ projects: ["/remote", "/X"], revision: 2 })
   ack.resolve({ projects: ["/old", "/X"], revision: 1 })
   await a.sync.settled()
   expect(a.state.projects).toEqual(["/remote", "/X"])
-  const mutation = Promise.withResolvers<unknown>()
+  const mutation = Promise.withResolvers<ProjectListSnapshot>()
+
   const b = client({
     migrated: true,
     list: async () => ({ projects: ["/A", "/B"], revision: 1 }),
     update: () => mutation.promise,
   })
+
   await b.sync.settled()
   const moved = b.sync.send({ type: "move", directory: "/B", toIndex: 0 })
   await Promise.resolve()
@@ -79,13 +84,16 @@ test("newer snapshots beat stale bootstrap and mutation responses while later us
 
 test("a successful merge acknowledgment retains legacy directories after an earlier snapshot", async () => {
   const requests: ProjectList.Operation[] = []
+
   const a = client({
     projects: ["/legacy"],
     update: async (operation) => {
       requests.push(operation)
+
       return { projects: ["/server", "/legacy"], revision: 2 }
     },
   })
+
   a.sync.snapshot({ projects: ["/server"], revision: 1 })
   await a.sync.settled()
   expect(requests).toEqual([{ type: "merge", projects: ["/legacy"] }])
@@ -99,11 +107,13 @@ for (const response of ["404", "network", "invalid", "unversioned", "negative re
 
     const a = client({
       projects: ["/unresolved"],
-      update: async () => {
+      update: async (): Promise<Schema.Json> => {
         calls++
 
         if (response === "invalid") return { projects: [42] }
+
         if (response === "unversioned") return { projects: ["/server"] }
+
         if (response === "negative revision") return { projects: ["/server"], revision: -1 }
         throw new Error(response)
       },
@@ -127,7 +137,7 @@ for (const response of ["404", "network", "invalid", "unversioned", "negative re
 }
 
 test("migration reload lists rather than merges, and disposal and remote updates are isolated from other servers", async () => {
-  const ack = Promise.withResolvers<unknown>()
+  const ack = Promise.withResolvers<ProjectListSnapshot>()
   const a = client({ projects: ["/A"], update: () => ack.promise })
 
   const b = client({
@@ -157,12 +167,14 @@ for (const entry of [
   { operation: { type: "move", directory: "/B", toIndex: 0 }, projects: ["/B", "/C", "/A"] },
 ] satisfies { operation: ProjectList.Operation; projects: string[] }[]) {
   test(`${entry.operation.type} acknowledgment outranks earlier snapshots even when SSE is delivered later`, async () => {
-    const ack = Promise.withResolvers<unknown>()
+    const ack = Promise.withResolvers<ProjectListSnapshot>()
+
     const a = client({
       migrated: true,
       list: async () => ({ projects: ["/A", "/B"], revision: 1 }),
       update: () => ack.promise,
     })
+
     await a.sync.settled()
     const sent = a.sync.send(entry.operation)
     a.sync.snapshot({ projects: ["/C", "/A", "/B"], revision: 2 })
@@ -178,13 +190,15 @@ for (const entry of [
 }
 
 test("queued later intent survives a newer snapshot and an older acknowledgment of the preceding mutation", async () => {
-  const ack = Promise.withResolvers<unknown>()
+  const ack = Promise.withResolvers<ProjectListSnapshot>()
+
   const a = client({
     migrated: true,
     list: async () => ({ projects: ["/A", "/B"], revision: 1 }),
     update: (operation) =>
       operation.type === "move" ? ack.promise : Promise.resolve({ projects: ["/D", "/C", "/B", "/A"], revision: 4 }),
   })
+
   await a.sync.settled()
   const moved = a.sync.send({ type: "move", directory: "/B", toIndex: 0 })
   await Promise.resolve()
@@ -201,6 +215,7 @@ test("queued later intent survives a newer snapshot and an older acknowledgment 
 
 test("persisted reconcile cannot mutate accepted snapshots or supply another tab's optimistic intent", async () => {
   const [store, setStore] = createStore<{ projects: readonly string[] }>({ projects: ["/A", "/B"] })
+
   const a = createProjectListSync({
     remote: {
       list: async () => ({ projects: ["/A", "/B"], revision: 1 }),
@@ -212,6 +227,7 @@ test("persisted reconcile cannot mutate accepted snapshots or supply another tab
     markMigrated: () => {},
     onError: () => {},
   })
+
   await a.settled()
   setStore("projects", reconcile(["/B"]))
   a.snapshot({ projects: ["/A", "/B"], revision: 1 })
@@ -223,20 +239,24 @@ test("persisted reconcile cannot mutate accepted snapshots or supply another tab
 })
 
 test("refresh queues behind bootstrap, preserves pending intent, and ignores a response older than an event", async () => {
-  const bootstrap = Promise.withResolvers<unknown>()
-  const refreshed = Promise.withResolvers<unknown>()
+  const bootstrap = Promise.withResolvers<ProjectListSnapshot>()
+  const refreshed = Promise.withResolvers<ProjectListSnapshot>()
   const requests: string[] = []
+
   const a = client({
     projects: ["/legacy"],
     list: () => {
       requests.push("list")
+
       return refreshed.promise
     },
     update: (operation) => {
       requests.push(operation.type)
+
       return operation.type === "merge" ? bootstrap.promise : Promise.resolve({ projects: ["/X", "/new"], revision: 4 })
     },
   })
+
   const refresh = a.sync.refresh()
   const added = a.sync.send({ type: "add", directory: "/X" })
   await Promise.resolve()

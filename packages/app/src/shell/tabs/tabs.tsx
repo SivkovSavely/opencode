@@ -399,7 +399,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       else navigate("/")
     })
 
-    const navigateTab = (tab: Tab, destination?: { href: string; state: Record<string, unknown> }) => {
+    const navigateTab = (tab: Tab, destination?: { href: string; state: { transcriptSearch: string } }) => {
       const href = destination?.href ?? tabHref(tab)
       const options = destination && { state: destination.state }
 

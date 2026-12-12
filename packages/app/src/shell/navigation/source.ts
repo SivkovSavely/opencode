@@ -96,8 +96,6 @@ export function createNavigationSource() {
     return contexts().flatMap((item) => {
       const data = item.ctx.data
 
-      const closed = new Set(item.ctx.projects.closed())
-
       const route = layout.route()
 
       const current =
@@ -105,9 +103,7 @@ export function createNavigationSource() {
 
       // A closed project's sessions stay out of the list until it is used again, except the one on screen.
       const indexed = (roots.get(item.server) ?? []).flatMap((entry) =>
-        entry.session.projectID && closed.has(entry.session.projectID) && entry.session.id !== current
-          ? []
-          : [entry.session],
+        item.ctx.projects.isClosed(entry.session) && entry.session.id !== current ? [] : [entry.session],
       )
 
       const ids = new Set(indexed.map((session) => session.id))

@@ -48,16 +48,20 @@ describe("Home session index", () => {
       experimental: { bookmarked: true },
       time: { created: 1, updated: 1 },
     }))
+
     const calls: string[] = []
+
     const result = await loadHomeBookmarks(async (input) => {
       expect(input["experimental.bookmarked"]).toBe(true)
       expect(input.parentID).toBeNull()
       expect(input.archived).toBe(false)
       calls.push(input.cursor ?? "first")
+
       return input.cursor
         ? { data: all.slice(HOME_SESSION_PAGE_LIMIT), cursor: {} }
         : { data: all.slice(0, HOME_SESSION_PAGE_LIMIT), cursor: { next: "second" } }
     })
+
     expect(calls).toEqual(["first", "second"])
     expect(ids(result)).toEqual(ids(all))
   })
