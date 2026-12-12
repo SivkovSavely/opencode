@@ -318,7 +318,17 @@ export const layer = Layer.effect(
       store,
       jobs,
       inbox,
-      wake,
+      wake: (sessionID, exact) => {
+        if (!exact) return wake(sessionID)
+        // A recovered child's answer is not permission to run the parent's backlog.
+        // Never join the parent from its child's settlement hook.
+        return awaitPrepared(sessionID).pipe(
+          Effect.andThen(service.notify(sessionID, exact, children.notificationAncestry(sessionID))),
+          Effect.ignoreCause({ log: "Warn", message: "Failed to wake parent for isolated subagent report" }),
+          Effect.forkIn(scope),
+          Effect.asVoid,
+        )
+      },
       draining: Effect.suspend<ReadonlySet<SessionSchema.ID>, never, never>(() =>
         holder.coordinator ? holder.coordinator.draining : Effect.succeed(new Set<SessionSchema.ID>()),
       ),
@@ -720,6 +730,7 @@ export const layer = Layer.effect(
           subagentReport.started(sessionID, {
             startedSeq: event.durable.seq,
             boundGeneration: bound?.running ? bound.generation : undefined,
+            isolated: !!notice || recovering.has(sessionID),
           })
           evidence("execution.started", permit)
         }),

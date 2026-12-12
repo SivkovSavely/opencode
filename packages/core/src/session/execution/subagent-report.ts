@@ -20,13 +20,14 @@ export type Outcome =
 export type Period = {
   readonly startedSeq: number
   readonly boundGeneration?: number
+  readonly isolated?: boolean
 }
 
 export type Deps = {
   readonly store: Pick<SessionStore.Interface, "get" | "lastAssistantAfter" | "release">
   readonly jobs: Job.Interface
   readonly inbox: Inbox
-  readonly wake: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly wake: (sessionID: SessionSchema.ID, exact?: SessionMessage.ID) => Effect.Effect<void>
   readonly draining: Effect.Effect<ReadonlySet<SessionSchema.ID>>
 }
 
@@ -88,7 +89,7 @@ export const make = (deps: Deps) => {
     return false
   })
 
-  const deliverReport = Effect.fnUntraced(function* (report: Job.SubagentOutboxReport) {
+  const deliverReport = Effect.fnUntraced(function* (report: Job.SubagentOutboxReport, isolated?: boolean) {
     const parentID = report.recovery.parentSessionID
     if (
       !(yield* deps.store.get(parentID)) ||
@@ -145,7 +146,8 @@ export const make = (deps: Deps) => {
     )
     if (!delivered) return
     const parent = yield* deps.store.get(parentID)
-    if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID))) yield* deps.wake(parentID)
+    if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID)))
+      yield* deps.wake(parentID, isolated ? report.notificationID : undefined)
   })
 
   const prepare = Effect.fnUntraced(function* (
@@ -224,7 +226,7 @@ export const make = (deps: Deps) => {
         const current = box.postCommit
         if (current.type === "none") return Effect.void
         if (current.type === "cleanup") return deps.jobs.completeBackground(current.notificationID)
-        return deliverReport(current.report)
+        return deliverReport(current.report, period?.isolated)
       }),
     )
 

@@ -32,6 +32,7 @@ import { VideoGeneration } from "../../video-generation.js"
 import { SessionBackground } from "../background.js"
 import { SessionEvent } from "../event.js"
 import { SessionExecution } from "../execution.js"
+import { SessionExecutionTable } from "./sql.js"
 import { SessionHistory } from "../history.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
@@ -1072,7 +1073,15 @@ export const layer = (options?: Options) =>
           const outgoing = new Map<SessionSchema.ID, Effect.Effect<void>[]>()
           for (const link of recoverableChildren) {
             if (!(yield* children.result(link))) {
-              gated.add(link.child_id)
+              // A direct follow-up can supersede this link's answer. A completed
+              // execution won't run recoverChild's repair to deliver incoming notices.
+              const child = yield* db
+                .select({ state: SessionExecutionTable.state })
+                .from(SessionExecutionTable)
+                .where(eq(SessionExecutionTable.session_id, link.child_id))
+                .get()
+                .pipe(Effect.orDie)
+              if (child?.state !== "completed") gated.add(link.child_id)
               continue
             }
             // A completed child needs no repair. Freeze its outgoing result in the parent

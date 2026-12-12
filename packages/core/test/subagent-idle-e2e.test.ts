@@ -175,7 +175,7 @@ const holdInbox = (reached: Deferred.Deferred<void>, release: Deferred.Deferred<
     deps: [Database.node, Bus.node],
   })
 
-type Snapshot = { readonly file: string; readonly ready: Deferred.Deferred<void> }
+type Snapshot = { readonly file: string; readonly ready: Deferred.Deferred<void>; parentID?: Session.ID }
 
 // Keep the SQLite image at acknowledgement, before the caller can ring the parent's doorbell.
 const snapshotOnAck = (snapshot: Snapshot) =>
@@ -192,7 +192,7 @@ const snapshotOnAck = (snapshot: Snapshot) =>
           completeBackground: (id, parent) =>
             Effect.gen(function* () {
               yield* jobs.completeBackground(id, parent)
-              if (!parent) return
+              if (!parent || (snapshot.parentID && parent !== snapshot.parentID)) return
               yield* database.db.run(sql`VACUUM INTO ${snapshot.file}`).pipe(Effect.orDie)
               yield* Deferred.succeed(snapshot.ready, undefined)
             }),
@@ -1014,11 +1014,14 @@ describe("subagent idle reports end to end", () => {
     }),
   )
 
-  e2e.live("a completed child with a pending outgoing report receives its acknowledged grandchild notice on restart", () =>
+  const nestedRestart = (scenario: "original" | "follow-up" | "backlog") =>
     Effect.gen(function* () {
       const base = yield* setup()
       const outgoing = yield* Deferred.make<void>()
-      const snapshot = { file: path.join(base.dir.path, "grandchild.sqlite"), ready: yield* Deferred.make<void>() }
+      const snapshot: Snapshot = {
+        file: path.join(base.dir.path, "grandchild.sqlite"),
+        ready: yield* Deferred.make<void>(),
+      }
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
       const input = { database: base.database, global: base.global, llm: base.llmContext }
@@ -1036,6 +1039,28 @@ describe("subagent idle reports end to end", () => {
       const launched = yield* callSubagent(first, base.llm, parent.id, "child")
       const childID = launched.link.child_id
       yield* Deferred.await(outgoing)
+      // Capture only the grandchild ACK, not the direct follow-up's own report to the parent.
+      snapshot.parentID = childID
+      if (scenario === "follow-up") {
+        yield* base.llm.push(TestLLM.text("direct answer", "direct"))
+        const prompt = yield* first.sessions.prompt({ sessionID: childID, text: "Follow up" })
+        yield* first.sessions.wait(childID)
+        yield* waitForReports(first, parent.id, 1)
+        const users = (yield* first.sessions.context(childID)).filter((message) => message.type === "user")
+        expect(users.map((message) => message.id)).toEqual([launched.link.prompt_id, prompt.id])
+        expect(yield* deliveredReports(first, parent.id)).toMatchObject([
+          { text: expect.stringContaining("direct answer") },
+        ])
+      }
+      const backlog =
+        scenario === "backlog"
+          ? yield* first.sessions.prompt({
+              sessionID: parent.id,
+              text: "Old queued question",
+              delivery: "queue",
+              resume: false,
+            })
+          : undefined
 
       // A directly prompted grandchild reports through the native outbox. After ACK
       // there is no grandchild link that could independently redeliver the notice.
@@ -1057,7 +1082,7 @@ describe("subagent idle reports end to end", () => {
       })
       yield* prepareLocation(next, base.location)
       expect(yield* next.store.listSuspended()).toEqual([])
-      expect(yield* next.sessions.inbox(parent.id)).toEqual([])
+      expect((yield* next.sessions.inbox(parent.id)).map((item) => item.id)).toEqual(backlog ? [backlog.id] : [])
       expect(yield* next.jobs.pendingBackground).toMatchObject([
         { id: launched.jobID, status: "completed", notificationID: launched.link.notification_id },
       ])
@@ -1075,29 +1100,112 @@ describe("subagent idle reports end to end", () => {
         .all()
       expect(yield* pending).toEqual([{ id, wake: true }])
       const count = (yield* base.llm.requests()).length
-      yield* next.restart.resumeSuspendedSessions
-      yield* waitForReports(next, parent.id, 1)
-      yield* attempt.settled
-      yield* next.sessions.wait(childID)
-      const parentReports = yield* deliveredReports(next, parent.id)
-      expect(parentReports.filter((item) => item.id === launched.link.notification_id)).toMatchObject([
-        { text: expect.stringContaining("child result"), metadata: { childID } },
-      ])
-      const requests = (yield* base.llm.requests()).slice(count)
-      expect(requests.some((request) => request.model.id === "build")).toBe(true)
+      return { next, base, parent, childID, launched, id, pending, attempt, count, backlog }
+    })
+
+  const checkGrandchildNotice = (h: Effect.Success<ReturnType<typeof nestedRestart>>) =>
+    Effect.gen(function* () {
+      yield* h.attempt.settled
+      yield* h.next.sessions.wait(h.childID)
+      const requests = (yield* h.base.llm.requests()).slice(h.count)
       const childCalls = requests.filter((request) => request.model.id === "reviewer")
       expect({
-        delivered: (yield* deliveredReports(next, childID)).map((item) => item.id),
-        pending: yield* pending,
+        delivered: (yield* deliveredReports(h.next, h.childID)).map((item) => item.id),
+        pending: yield* h.pending,
         childCalls: childCalls.length,
-      }).toEqual({ delivered: [id], pending: [], childCalls: 1 })
+      }).toEqual({ delivered: [h.id], pending: [], childCalls: 1 })
       expect(childCalls[0]?.messages).toContainEqual(
         expect.objectContaining({
           content: expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("grandchild result") })]),
         }),
       )
       expect(requests.some((request) => request.model.id === "fallback")).toBe(false)
-      expect(yield* next.jobs.pendingBackground).toEqual([])
+    })
+
+  e2e.live("a completed child with a pending outgoing report receives its acknowledged grandchild notice on restart", () =>
+    Effect.gen(function* () {
+      const h = yield* nestedRestart("original")
+      yield* h.next.restart.resumeSuspendedSessions
+      yield* waitForReports(h.next, h.parent.id, 1)
+      yield* checkGrandchildNotice(h)
+      const parentReports = yield* deliveredReports(h.next, h.parent.id)
+      expect(parentReports.filter((item) => item.id === h.launched.link.notification_id)).toMatchObject([
+        { text: expect.stringContaining("child result"), metadata: { childID: h.childID } },
+      ])
+      const requests = (yield* h.base.llm.requests()).slice(h.count)
+      expect(requests.some((request) => request.model.id === "build")).toBe(true)
+      expect(yield* h.next.jobs.pendingBackground).toEqual([])
+    }),
+  )
+
+  e2e.live("a direct follow-up does not strand an acknowledged grandchild notice behind a stale linked prompt", () =>
+    Effect.gen(function* () {
+      const h = yield* nestedRestart("follow-up")
+      yield* h.base.llm.serve(script({ reviewer: [TestLLM.text("processed grandchild", "processed")] }))
+      yield* h.next.restart.resumeSuspendedSessions
+      yield* checkGrandchildNotice(h)
+      yield* waitForReports(h.next, h.parent.id, 2)
+      const reports = yield* deliveredReports(h.next, h.parent.id)
+      expect(reports.map((report) => report.id)).not.toContain(h.launched.link.notification_id)
+      expect(reports).toMatchObject([
+        { text: expect.stringContaining("direct answer") },
+        { text: expect.stringContaining("processed grandchild") },
+      ])
+    }),
+  )
+
+  e2e.live("a restarted child's native report reaches its idle parent without draining older queued input", () =>
+    Effect.gen(function* () {
+      const h = yield* nestedRestart("backlog")
+      const queued = h.backlog!.id
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const response = Stream.unwrap(
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.as(Stream.fromIterable(TestLLM.text("processed grandchild", "processed"))),
+        ),
+      )
+      yield* h.base.llm.serve(
+        script({
+          reviewer: [response],
+          build: [TestLLM.text("linked report received", "linked"), TestLLM.text("native report received", "native")],
+        }),
+      )
+      const sessionID = h.parent.id
+      yield* Effect.gen(function* () {
+        yield* h.next.restart.resumeSuspendedSessions
+        yield* Deferred.await(started)
+        // Separate the two parent executions: the linked notice must already have settled.
+        yield* waitForReports(h.next, sessionID, 1)
+        expect(yield* deliveredReports(h.next, sessionID)).toMatchObject([
+          { id: h.launched.link.notification_id, text: expect.stringContaining("child result") },
+        ])
+        expect((yield* h.next.sessions.inbox(sessionID)).map((item) => item.id)).toEqual([queued])
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      yield* checkGrandchildNotice(h)
+      yield* waitForReports(h.next, sessionID, 2)
+      const reports = yield* deliveredReports(h.next, sessionID)
+      expect(reports[1]).toMatchObject({
+        text: expect.stringContaining("processed grandchild"),
+        metadata: { childID: h.childID },
+      })
+      const inputs = (yield* h.base.llm.requests())
+        .slice(h.count)
+        .filter((request) => request.model.id === "build")
+        .map((request) =>
+          request.messages.flatMap((message) =>
+            message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+          ),
+        )
+      expect(inputs[0]).toContainEqual(expect.stringContaining("child result"))
+      expect(inputs[1]).toContainEqual(expect.stringContaining("processed grandchild"))
+      expect({
+        questions: inputs.map((step) => step.filter((text) => text.includes("Old queued question"))),
+        pending: (yield* h.next.sessions.inbox(sessionID)).map((item) => item.id),
+      }).toEqual({ questions: [[], []], pending: [queued] })
+      expect(yield* h.next.store.message(queued)).toBeUndefined()
+      expect(yield* h.next.jobs.pendingBackground).toEqual([])
     }),
   )
 
