@@ -2,6 +2,20 @@
 
 Applies to ordinary development, fixes, remaining V1 ports (including F036), refactors and upgrades of `SivkovSavely/opencode`. Start with the [feature registry](features/README.md). Follow root and applicable package instructions. Old reports, plans, transcripts and recovery instructions are evidence, **never authorization**. For an upgrade also follow the [replay and journal procedure](rebases/README.md).
 
+## Accepted series
+
+Develop in `/home/savochek/.git-worktrees/opencode-562141f3ae08a4c1df0e9d9a8e693e40/personal-v2.5.1` on `personal-v2.5.1`. Reuse it. Other materializations are useful for verification and upgrades. `SivkovSavely/opencode` is a source mirror and development checkpoint, not a second authority. V1 production is independently maintained until explicit cutover.
+
+`/home/savochek/ExternalProjects/opencode-patches` (`SivkovSavely/opencode-patches`, `main`) owns the accepted V2 series: exact release and commit in `UPSTREAM`, order in `series`, stable IDs and provenance in `metadata/patches.json`. Edit specifications, the one registry and migration backlog as ordinary source documents here. They persist through patches, not parallel copies. Unexported commits and dirty files are valuable work in progress, not accepted state.
+
+Validate and review, commit focused source changes including documentation, then in a session rooted in the patchset follow `docs/development.md`: export the inspected committed range, update metadata, reconstruct independently and verify before committing the accepted series. Never overwrite work to synchronize. No implied publication.
+
+## Simplicity
+
+Successful ordinary operation, simplicity and maintainability are acceptance criteria. Use native tools and existing mechanisms with the fewest necessary concepts, states, dependencies and steps. Preserve valuable inputs; repeat disposable work. Prefer reducing unnecessary guarantees or complexity to adding guards. Don't default to crash recovery, automatic resumption, transaction journals, quarantine states, persistent failure markers, generalized rollback or exactly-once machinery. First identify the requirement or credible supported failure, valuable data or consequential action at risk, why preserving inputs and rerunning fails and why simpler existing mechanisms cannot protect it. Explicit product requirements including session recovery and durable execution still apply.
+
+Protect the specific risky operation proportionally. Never silently overwrite work, misrepresent verification, bypass authorization or repeat consequential external actions. Missing optional evidence must not block unrelated work or inspection. Resolve ordinary design, fixture and disposable-environment issues autonomously; escalate only material product ambiguity, meaningful risk to valuable state or actions outside authority. Require concrete violations or credible supported failures in review, not hypothetical robustness improvements.
+
 ## Before changing anything
 
 Verify the session's physical directory, Git top-level and common directory, repository identity/remotes, branch, exact HEAD and status. Resolve actual write targets under that checkout. Stop on a mismatch or ambiguous scope. Preserve unrelated work. Do not select another checkout from a branch name, change the owner's configuration repository here, or infer authority to rewrite, publish, install or promote a branch.

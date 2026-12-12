@@ -6,6 +6,8 @@
 
 ## Personal fork
 
+Develop normally in `personal-v2.5.1` at the path in [policy](docs/personal-migration/POLICY.md). Maintain one feature registry and backlog here. Finish by exporting reviewed source commits, updating patch metadata, verifying reconstruction and committing in `opencode-patches`, the canonical accepted series. Respect checkout and authorization boundaries at each step.
+
 For fork work, first read and follow the [maintenance policy](docs/personal-migration/POLICY.md) and [feature registry](docs/personal-migration/features/README.md). Use the authorized fork pins, not the upstream branch default. Live access and restart/relaunch tests require explicit owner authorization; the examples below do not grant it.
 
 ## Live TUI Testing
