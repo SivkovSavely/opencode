@@ -188,11 +188,22 @@ const lifecycleFixture = () =>
     const info = (yield* integration.list()).find((value) => value.metadata?.source === "mcp")
     if (!info) throw new Error("Missing MCP fixture")
     const credentials = Context.get(context, Credential.Service)
-    const old = yield* credentials.create({ integrationID: info.id, value: { type: "key", key: "synthetic-old" } })
-    const attempt = yield* integration.oauth.connect({
-      integrationID: info.id,
-      methodID: Integration.MethodID.make(info.id),
-    })
+    const methodID = Integration.MethodID.make(info.id)
+    const createAccount = (label: string) =>
+      credentials.create({
+        integrationID: info.id,
+        label,
+        value: {
+          type: "oauth",
+          methodID,
+          access: `synthetic-${label}`,
+          refresh: `refresh-${label}`,
+          expires: 0,
+          metadata: { serverUrl: authority.url.href },
+        },
+      })
+    const old = yield* createAccount("default")
+    const attempt = yield* integration.oauth.connect({ integrationID: info.id, methodID })
     const callback = callbackURL(attempt)
     return {
       entered,
@@ -206,6 +217,7 @@ const lifecycleFixture = () =>
       integration,
       info,
       credentials,
+      createAccount,
       old,
       attempt,
       callback,
@@ -217,11 +229,8 @@ it.live("HTTP removal of an inactive account preserves reauthorization using ano
   Effect.gen(function* () {
     const f = yield* lifecycleFixture()
     yield* f.integration.oauth.cancel({ integrationID: f.info.id, attemptID: f.attempt.attemptID })
-    const selected = yield* f.credentials.create({
-      integrationID: f.info.id,
-      label: "selected",
-      value: { type: "key", key: "synthetic-selected" },
-    })
+    const selected = yield* f.createAccount("selected")
+    expect(yield* f.integration.connection.active(f.info.id)).toMatchObject({ type: "credential", id: selected.id })
     const attempt = yield* f.integration.oauth.connect({
       integrationID: f.info.id,
       methodID: Integration.MethodID.make(f.info.id),

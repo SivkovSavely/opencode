@@ -61,6 +61,7 @@ import { mkdir, rm } from "node:fs/promises"
 import path from "node:path"
 import { promptLocationNode } from "./fixture/prompt-location"
 import { testEffect } from "./lib/effect"
+import { eventually } from "./lib/eventually"
 import { globalProjectNode } from "./lib/project"
 import { hostEnvironmentLayer } from "./fixture/environment"
 import { location } from "./fixture/location"
@@ -235,6 +236,12 @@ const fakeServer = (beforeList?: () => Promise<void>) =>
       }
     }),
     (server) => Effect.promise(server.close),
+  )
+
+// Connecting announces the catalog even if the prompt list is still loading.
+const waitForPrompts = (mcp: Mcp.Interface, ...servers: string[]) =>
+  eventually(mcp.prompts(), (prompts) =>
+    servers.every((server) => prompts.some((prompt) => prompt.server === server && prompt.name === "known")),
   )
 
 const setup = Effect.gen(function* () {
@@ -1066,12 +1073,9 @@ for (const codemode of [false, true]) {
           : { type: "tool-call" as const, id: "moved-direct", name: "docs_echo", input: {} }
         yield* Effect.gen(function* () {
           const b = yield* setup
-          const promptsReady = yield* bus
-            .subscribe(Mcp.PromptsChanged)
-            .pipe(Stream.take(1), Stream.runDrain, Effect.forkScoped({ startImmediately: true }))
           yield* b.mcp.add("docs", config)
           yield* b.execute("mcp_enable", { name: "docs" })
-          yield* Fiber.join(promptsReady)
+          yield* waitForPrompts(b.mcp, "docs")
           expect(server.counts.lists).toBe(2)
           expect(yield* b.mcp.tools(b.session.id)).toHaveLength(1)
           // Exercise native Move's unavailable-source recovery without booting a model or replacing the destination client.
@@ -1389,14 +1393,10 @@ connectedIt.live(
   () =>
     Effect.gen(function* () {
       const fixture = yield* setup
-      const bus = yield* Bus.Service
       const commands = yield* Command.Service
       const server = yield* fakeServer()
       const hidden = yield* fakeServer()
       const b = yield* fixture.sessions.create({ location: ref, agent: toolIdentity.agent })
-      const promptsReady = yield* bus
-        .subscribe(Mcp.PromptsChanged)
-        .pipe(Stream.take(1), Stream.runDrain, Effect.forkScoped({ startImmediately: true }))
       yield* fixture.mcp.add("docs", {
         type: "remote",
         url: server.url,
@@ -1405,10 +1405,6 @@ connectedIt.live(
         protocol: "2026-07-28",
       })
       yield* fixture.execute("mcp_enable", { name: "docs" })
-      yield* Fiber.join(promptsReady)
-      const hiddenPromptsReady = yield* bus
-        .subscribe(Mcp.PromptsChanged)
-        .pipe(Stream.take(1), Stream.runDrain, Effect.forkScoped({ startImmediately: true }))
       yield* fixture.mcp.add("hidden", {
         type: "remote",
         url: hidden.url,
@@ -1417,7 +1413,7 @@ connectedIt.live(
         protocol: "2026-07-28",
       })
       yield* fixture.mcp.connect("hidden")
-      yield* Fiber.join(hiddenPromptsReady)
+      yield* waitForPrompts(fixture.mcp, "docs", "hidden")
       expect((yield* fixture.mcp.prompts(fixture.session.id)).map((prompt) => String(prompt.server))).toEqual(["docs"])
       expect(yield* fixture.mcp.prompts(b.id)).toEqual([])
       expect(yield* fixture.mcp.instructions(b.id)).toEqual([])
