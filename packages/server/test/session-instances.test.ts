@@ -1,4 +1,3 @@
-import { TestAI } from "../../ai/src/testing"
 import { expect } from "bun:test"
 import { App } from "@opencode/core/app"
 import { Agent } from "@opencode/core/agent"
@@ -27,7 +26,7 @@ import { Context, Duration, Effect, Layer, LayerMap, Schema } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { LanguageModel } from "../../ai/src/effect"
 import { OpenAIChat } from "../../ai/src/protocols/openai-chat"
-import { TestLLM } from "../../ai/src/testing"
+import { TestAI, TestLLM } from "../../ai/src/testing"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -79,7 +78,11 @@ it.live(
           : TestLLM.text(`finished-${tree.id}`, tree.id)
       })
       const model = SessionRunnerModel.resolved(
-        LanguageModel.make({ id: "f015", provider: "test", route: OpenAIChat.route }),
+        LanguageModel.make({
+          id: "f015",
+          provider: "test",
+          api: OpenAIChat.api.with({ baseURL: "https://fixture.invalid", metadataKey: "openai" }),
+        }),
         {
           capabilities: { tools: true, input: ["text"], output: ["text"] },
           cost: [],
@@ -91,7 +94,7 @@ it.live(
           Global.node.replace(tempGlobalLayer),
           ModelsDev.node.replace(ModelsDev.configured({ fetch: false })),
           Watcher.node.replace(Watcher.configured({ enabled: false })),
-          llmClient.replace(Layer.succeed(LLMClient.Service, llm)),
+          aiClient.replace(TestAI.layer(llm)),
           SessionRunnerModel.node.replace(
             Layer.succeed(SessionRunnerModel.Service, {
               select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),

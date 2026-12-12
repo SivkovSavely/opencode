@@ -70,14 +70,14 @@ await Effect.runPromise(
             Config.node.replace(Config.configured({ ...config, system: false })),
             ...(options.modelName
               ? [
-                  LayerNodePlatform.llmClient.replace(
+                  LayerNodePlatform.aiClient.replace(
                     TestLLM.testLayer({
                       fallback: options.prepare?.running
                         ? Stream.unwrap(
                             Deferred.succeed(running, undefined).pipe(
                               Effect.as(
                                 TestLLM.hangAfter(
-                                  ...TestLLM.text("F020 native work is running", "f020-running").slice(0, -2),
+                                  ...TestLLM.text("F020 native work is running", "f020-running").slice(0, -1),
                                 ),
                               ),
                             ),

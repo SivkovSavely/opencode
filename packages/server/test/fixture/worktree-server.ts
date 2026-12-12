@@ -1,7 +1,6 @@
 import { appendFile } from "node:fs/promises"
-import { Effect, Layer, Stream } from "effect"
-import { TestLLM } from "../../../ai/src/testing"
-import { LLMClient } from "../../../ai/src/effect"
+import { Effect, Stream } from "effect"
+import { TestAI, TestLLM } from "../../../ai/src/testing"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { ServerFetch } from "@opencode/server/fetch"
 
@@ -89,7 +88,7 @@ await Effect.runPromise(
           fs: { filewatcher: false },
         },
         {
-          overrides: [LayerNodePlatform.llmClient.replace(Layer.succeed(LLMClient.Service, llm))],
+          overrides: [LayerNodePlatform.aiClient.replace(TestAI.layer(llm))],
         },
       )
       const server = yield* Effect.acquireRelease(

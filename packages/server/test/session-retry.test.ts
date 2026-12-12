@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test"
 import { Effect, Layer, Queue, Stream } from "effect"
-import { TestLLM } from "../../ai/src/testing"
-import { LanguageModel, LLMClient } from "../../ai/src/effect"
+import { TestAI, TestLLM } from "../../ai/src/testing"
+import { LanguageModel } from "../../ai/src/effect"
 import { OpenAIChat } from "../../ai/src/protocols/openai-chat"
-import { RequestExecutor } from "../../ai/src/route"
+import { RequestExecutor } from "../../ai/src/internal"
 import { Bus } from "@opencode/core/bus"
 import { Agent } from "@opencode/core/agent"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -119,9 +119,13 @@ const llm = TestLLM.testLayer()
 testEffect(llm).effect("manual retry advances the native provider through authenticated generated HTTP clients", () =>
   Effect.gen(function* () {
     const temporary = yield* tmpdirScoped()
-    const modelClient = yield* LLMClient.Service
+    const client = yield* TestLLM.Test
     const model = SessionRunnerModel.resolved(
-      LanguageModel.make({ provider: "manual-http-fixture", id: "fixture", route: OpenAIChat.route }),
+      LanguageModel.make({
+        provider: "manual-http-fixture",
+        id: "fixture",
+        api: OpenAIChat.api.with({ baseURL: "https://fixture.invalid", metadataKey: "openai" }),
+      }),
       {
         capabilities: { tools: true, input: ["text"], output: ["text"] },
         cost: [],
@@ -156,7 +160,7 @@ testEffect(llm).effect("manual retry advances the native provider through authen
       {
         overrides: [
           Bus.node.replace(observedBus),
-          LayerNodePlatform.llmClient.replace(Layer.succeed(LLMClient.Service, modelClient)),
+          LayerNodePlatform.aiClient.replace(TestAI.layer(client)),
           Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
           PluginSupervisor.node.replace(Layer.empty),
           Snapshot.node.replace(Snapshot.noopLayer),
@@ -189,7 +193,6 @@ testEffect(llm).effect("manual retry advances the native provider through authen
         preconnect: fetch.preconnect,
       }),
     })
-    const client = yield* TestLLM.Test
     const quota = Stream.fail(
       RequestExecutor.httpFailure({
         message: "Quota exhausted",
