@@ -32,7 +32,9 @@ import { useTheme } from "../../context/theme"
 import { SplitBorder } from "../../ui/border"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { Locale } from "../../util/locale"
-import type { ChipData, PromptInfo, PromptPartRef } from "../../prompt/history"
+import type { ChipData, Control, PromptInfo, PromptPartRef } from "../../prompt/history"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { useFrecency } from "../../prompt/frecency"
 import { deleteCells } from "../../prompt/content"
 import { Keymap, type KeymapCommand } from "../../context/keymap"
@@ -48,7 +50,7 @@ import { QueueCommand } from "@opencode/schema/queue-command"
 
 export type AutocompleteRef = {
   onInput: (value: string) => void
-  visible: false | "reference" | "command" | "directory"
+  visible: false | "reference" | "command" | "directory" | "skill"
   completeQueueableCommand: () => boolean
 }
 
@@ -89,6 +91,7 @@ export function Autocomplete(props: {
   agentStyleId: number
   skillStyleId: number
   hasSkill: (id: string) => boolean
+  targetModel?: { providerID: string; id: string }
   promptPartTypeId: () => number
 }) {
   const editor = useEditorContext()
@@ -176,6 +179,7 @@ export function Autocomplete(props: {
     part:
       | { type: "file"; value: NonNullable<PromptInfo["files"]>[number]; path?: string }
       | { type: "agent"; value: NonNullable<PromptInfo["agents"]>[number] }
+      | { type: "control"; value: Control }
       | { type: "skill"; value: NonNullable<PromptInfo["skills"]>[number] },
   ) {
     if (part.type === "skill" && props.hasSkill(part.value.id)) return
@@ -183,7 +187,7 @@ export function Autocomplete(props: {
     const currentCursorOffset = input.cursorOffset
 
     const needsSpace = input.getTextRange(currentCursorOffset, currentCursorOffset + 1) !== " "
-    const prefix = "@"
+    const prefix = part.type === "skill" ? "$" : "@"
     const append = prefix + text + (needsSpace ? " " : "")
 
     deleteCells(input, store.index, currentCursorOffset)
@@ -206,6 +210,12 @@ export function Autocomplete(props: {
     })
 
     props.setPrompt((draft) => {
+      if (part.type === "control") {
+        const controls = (draft.controls ??= [])
+        part.value.mention = { start: extmarkStart, end: extmarkEnd, text: virtualText }
+        props.setExtmark({ type: "control", index: controls.push(part.value) - 1 }, extmarkId)
+        return
+      }
       if (part.type === "file") {
         const files = (draft.files ??= [])
         const existingIndex = files.findIndex((file) => file.uri === part.value.uri)
@@ -334,7 +344,12 @@ export function Autocomplete(props: {
   const [files] = createResource(
     () => ({ query: search(), location: location.current, visible: store.visible }),
     async (input, info): Promise<AutocompleteResults> => {
-      if (!input.visible || input.visible === "command")
+      if (
+        !input.visible ||
+        input.visible === "command" ||
+        input.visible === "skill" ||
+        (input.visible === "reference" && /^(model|variant):/.test(input.query))
+      )
         return { options: [], failed: false, mode: input.visible, query: input.query, resolved: true }
       if (referenceMatch())
         return { options: [], failed: false, mode: input.visible, query: input.query, resolved: true }
@@ -438,7 +453,7 @@ export function Autocomplete(props: {
   const skillOptions = createMemo(() =>
     (data.location.skill.list(location.current) ?? []).map(
       (skill): AutocompleteOption => ({
-        display: "@" + skill.id,
+        display: "$" + skill.id,
         description: skill.description,
         kind: "skill",
         onSelect: () => {
@@ -450,6 +465,35 @@ export function Autocomplete(props: {
       }),
     ),
   )
+
+  const controls = createMemo(() => {
+    if (store.visible !== "reference") return []
+    const models = data.location.model.list(location.current) ?? []
+    const target = models.find(
+      (item) => item.providerID === props.targetModel?.providerID && item.id === props.targetModel.id,
+    )
+    const option = (text: string, selection: Control["selection"], description?: string): AutocompleteOption => ({
+      display: "@" + text,
+      description,
+      onSelect: () =>
+        insertPart(text, { type: "control", value: { selection, mention: { start: 0, end: 0, text: "" } } }),
+    })
+    return [
+      ...models.map((item) =>
+        option(
+          `model:${item.providerID}/${item.id}`,
+          {
+            model: { providerID: Provider.ID.make(item.providerID), id: Model.ID.make(item.id) },
+          },
+          item.name,
+        ),
+      ),
+      option("variant:default", { variant: null }),
+      ...(target?.variants ?? [])
+        .filter((item) => item.id !== "default")
+        .map((item) => option(`variant:${item.id}`, { variant: Model.VariantID.make(item.id) })),
+    ]
+  })
 
   const referenceAliases = createMemo(() =>
     references()
@@ -557,11 +601,13 @@ export function Autocomplete(props: {
     // it shouldn't be additionally sorted by fuzzysort as it will loose the results
     const fileOptions: AutocompleteOption[] = store.visible === "reference" ? fileSearch.options : []
     const nonFileOptions: AutocompleteOption[] =
-      store.visible === "reference"
-        ? [...skillOptions(), ...referenceAliasesValue, ...agentsValue]
-        : store.index === 0
-          ? [...commandsValue]
-          : []
+      store.visible === "skill"
+        ? skillOptions()
+        : store.visible === "reference"
+          ? [...referenceAliasesValue, ...agentsValue, ...controls()]
+          : store.index === 0
+            ? [...commandsValue]
+            : []
 
     if (!searchValue) {
       return [...nonFileOptions, ...fileOptions]
@@ -580,7 +626,7 @@ export function Autocomplete(props: {
         scoreFn: (objResults) => {
           const displayResult = objResults[0]
           let score = objResults.score
-          const prefix = store.visible === "reference" ? "@" : store.visible === "command" ? "/" : ""
+          const prefix = store.visible === "reference" ? "@" : store.visible === "command" ? "/" : "$"
           if (
             (displayResult && displayResult.target.startsWith(prefix + searchValue)) ||
             matchedAlias(objResults.obj, searchValue)
@@ -637,6 +683,12 @@ export function Autocomplete(props: {
   }
 
   function select() {
+    const input = props.input()
+    if (store.visible && store.visible !== "directory") {
+      const prefix = store.visible === "skill" ? "$" : store.visible === "reference" ? "@" : "/"
+      if (input.getTextRange(store.index, input.cursorOffset) !== prefix + search() || overlapsChip(store.index))
+        return hide()
+    }
     const selected = options()[store.selected]
     if (!selected) return
     if (store.visible !== "directory") {
@@ -753,6 +805,13 @@ export function Autocomplete(props: {
     ],
   }))
 
+  function overlapsChip(index: number) {
+    const input = props.input()
+    return input.extmarks
+      .getAllForTypeId(props.promptPartTypeId())
+      .some((mark) => mark.start < input.cursorOffset && mark.end > index)
+  }
+
   function show(mode: Exclude<AutocompleteRef["visible"], false>, index = props.input().cursorOffset) {
     setStore({
       visible: mode,
@@ -826,15 +885,20 @@ export function Autocomplete(props: {
         if (offset === 0) return
 
         const slash = slashTriggerIndex(beforeCursor, renderer.widthMethod)
-        if (slash === 0 && !queueIntent) {
+        if (slash === 0 && !queueIntent && !overlapsChip(0)) {
           show("command")
           setStore("index", slash)
           return
         }
 
-        // Check for "@" trigger - find the nearest "@" before cursor with no whitespace between
+        const skill = beforeCursor.match(/(?:^|\s)(\$[^\s@$]*)$/)
+        if (skill) {
+          const start = measureEditText(beforeCursor.slice(0, -skill[1].length), { widthMethod: renderer.widthMethod })
+          if (!overlapsChip(start)) show("skill", start)
+          return
+        }
         const idx = mentionTriggerIndex(beforeCursor, renderer.widthMethod)
-        if (idx !== undefined) {
+        if (idx !== undefined && !overlapsChip(idx)) {
           show("reference")
           setStore("index", idx)
         }
@@ -855,6 +919,7 @@ export function Autocomplete(props: {
   const emptyMessage = createMemo(() => {
     const fileSearch = visibleFiles()
     if (store.visible === "command") return "No matching commands"
+    if (store.visible === "skill") return "No matching skills"
     if (store.visible === "directory") {
       if (files.loading) return "Searching…"
       if (fileSearch.failed) return "Could not search directories. Keep typing to try again."

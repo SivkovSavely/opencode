@@ -1,5 +1,6 @@
 import { createSimpleContext } from "@opencode/ui/context"
 import { base64Encode } from "@opencode/util/encode"
+import { uuid } from "@opencode/util/uuid"
 import { useParams } from "@solidjs/router"
 import { batch, createEffect, createMemo, createRoot, createSignal, onCleanup, untrack } from "solid-js"
 import { Predicate, Schema, SchemaGetter } from "effect"
@@ -83,6 +84,17 @@ const SessionSchema = Schema.Struct({
 type StoredSession = typeof SessionSchema.Type
 
 const Current = Persistence.struct({
+  edits: Persistence.optional(
+    Persistence.record(
+      Schema.UndefinedOr(
+        Schema.Struct({
+          revision: Schema.String,
+          agent: Schema.String,
+          choice: ModelChoiceSchema,
+        }),
+      ),
+    ),
+  ),
   session: Schema.Record(
     Schema.String,
     Persistence.entry(Persistence.fallback(Schema.UndefinedOr(SessionSchema), () => undefined)),
@@ -118,6 +130,7 @@ export const ModelSelectionSchema = Persistence.migrate(
   Persistence.legacy({ session: LegacySessionsSchema, pick: LegacySessionsSchema }).pipe(
     Schema.decode({
       decode: SchemaGetter.transform((value) => ({
+        edits: value.edits,
         session: Object.fromEntries(
           Object.entries(
             value.session ??
@@ -253,6 +266,16 @@ function openWorkspace(key: string, scope: ServerScope, directory: string, platf
     const workspace = {
       state,
       dispatch,
+      loaded: savedReady.promise,
+      edit(session: string, agent: string, choice: ModelChoice) {
+        setSaved("edits", { [session]: { revision: uuid(), agent, choice } })
+      },
+      pending(session: string) {
+        return saved.edits?.[session]
+      },
+      clear(session: string) {
+        setSaved("edits", { [session]: undefined })
+      },
       ready: () => state().status === "ready",
       /** Whether any provider shows the Session now. */
       visible: (sessionID: string) => viewers.has(sessionID),
@@ -467,6 +490,9 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       if (session) {
         workspace().dispatch({ type: "edited", sessionID: session, edit: change })
 
+        if (change.type === "model" && change.agent && change.choice && !child())
+          workspace().edit(session, change.agent, change.choice)
+
         return
       }
 
@@ -671,6 +697,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       serverSDK.event.on("session.deleted", (event) => {
         clearSwitchedModel(event.data.sessionID)
         workspace().dispatch({ type: "session.deleted", sessionID: event.data.sessionID })
+        workspace().clear(event.data.sessionID)
       }),
     )
 
@@ -681,6 +708,45 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     }
 
     const model = {
+      pendingEdit() {
+        const session = id()
+
+        if (!session) return
+        const target = workspace()
+        const pending = target.pending(session)
+        const selected = currentKey()
+
+        if (
+          !pending ||
+          pending.agent !== agent.current()?.name ||
+          !selected ||
+          selected.providerID !== pending.choice.providerID ||
+          selected.modelID !== pending.choice.modelID
+        )
+          return
+        const variant = pending.choice.variant
+
+        if (model.variant.current() !== (variant.type === "named" ? variant.value : undefined)) return
+        const revision = pending.revision
+        const scope = serverSDK.scope
+        const folder = directory()
+
+        return {
+          revision,
+          confirm() {
+            // Navigation can dispose and reopen the workspace before the receipt arrives.
+            const opened = acquireWorkspace(scope, folder, platform)
+
+            const clear = () => {
+              if (opened.workspace.pending(session)?.revision === revision) opened.workspace.clear(session)
+              opened.release()
+            }
+
+            if (opened.workspace.ready() || !opened.workspace.loaded) return clear()
+            void opened.workspace.loaded.then(clear, opened.release)
+          },
+        }
+      },
       ready: Object.assign(() => models.ready() && (child() ? ready() : configuredModel.ready()), {
         promise: models.ready.promise,
       }),
@@ -956,7 +1022,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   },
 })
 
-type OptionalSelection = "trackSessionCommit" | "preview" | "standard" | "speed" | "child" | "submissionVariant"
+type OptionalSelection =
+  | "pendingEdit"
+  | "trackSessionCommit"
+  | "preview"
+  | "standard"
+  | "speed"
+  | "child"
+  | "submissionVariant"
 
 export type ModelSelection = Omit<ReturnType<typeof useLocal>["model"], OptionalSelection> &
   Partial<Pick<ReturnType<typeof useLocal>["model"], OptionalSelection>>

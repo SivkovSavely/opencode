@@ -8,6 +8,7 @@ import type { Transform } from "./registration.js"
 export interface CommandInvocation {
   readonly sessionID: Session.ID
   readonly prompt: PromptInput.Prompt
+  readonly selection?: PromptInput.Selection
   readonly delivery: SessionInbox.Delivery
 }
 

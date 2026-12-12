@@ -395,6 +395,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
               "Sending the same ID again returns the original item instead of adding a second one, so retries are safe. Reusing it in another session or for another kind of item fails with 409.",
           }),
           ...PromptInput.Prompt.fields,
+          selection: PromptInput.Selection.pipe(optional),
           metadata: Schema.Record(Schema.String, Schema.Unknown)
             .annotate({
               description: "Stored on the message. The model doesn't see it.",
@@ -425,6 +426,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         payload: Schema.Struct({
           name: Schema.String,
           ...PromptInput.Prompt.fields,
+          selection: PromptInput.Selection.pipe(optional),
           text: PromptInput.Prompt.fields.text.annotate({
             description: "The command's arguments.",
           }),

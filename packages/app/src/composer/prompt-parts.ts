@@ -5,6 +5,12 @@ import { unwrap } from "solid-js/store"
 
 export type InlinePart = Exclude<ContentPart, ImageAttachmentPart | PathAttachmentPart>
 
+export function withoutControls(prompt: Prompt): Prompt {
+  const parts = prompt.filter((part) => part.type !== "model" && part.type !== "variant")
+
+  return parts.length === prompt.length ? prompt : withOffsets(parts)
+}
+
 export function serializePrompt(prompt: Prompt): Prompt {
   // Editor offsets measure titles; wire offsets measure stable session tokens.
   let offset = 0

@@ -10,6 +10,13 @@ import { catalogue, copy } from "./catalogue"
 
 const QueuePreview = lazy(() => import("./queue-preview"))
 
+const ControlsPreview = lazy(() => import("./controls-preview"))
+
+const controlsCopy = {
+  "fork.controls.show": "Try inline controls",
+  "fork.controls.hide": "Hide inline controls example",
+}
+
 const dimensions = ["change", "implementation", "surface", "area"] as const
 
 const initial = { search: "", change: "", implementation: "", surface: "", area: "" }
@@ -162,13 +169,15 @@ export default function ForkFeatures() {
                           </div>
                         )}
                       </For>
-                      <Show when={entry.id === "F006"}>
+                      <Show when={entry.id === "F006" || entry.id === "F036"}>
                         <Button variant="outline" aria-expanded={preview()} onClick={() => setPreview(!preview())}>
-                          {language.t(preview() ? "fork.hideDemo" : "fork.demo")}
+                          {entry.id === "F036"
+                            ? controlsCopy[preview() ? "fork.controls.hide" : "fork.controls.show"]
+                            : language.t(preview() ? "fork.hideDemo" : "fork.demo")}
                         </Button>
                         <Show when={preview()}>
                           <Suspense fallback={<p role="status">{language.t("common.loading")}</p>}>
-                            <QueuePreview />
+                            {entry.id === "F036" ? <ControlsPreview /> : <QueuePreview />}
                           </Suspense>
                         </Show>
                       </Show>

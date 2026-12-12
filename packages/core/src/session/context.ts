@@ -51,8 +51,41 @@ import { SessionQueueMigration } from "./queue-migration.js"
 import { SessionQueueEntryTable, SessionQueueMessageTable } from "./queue.sql.js"
 import { SessionMessageTable } from "./sql.js"
 import { SessionQueueFormat } from "./queue-format.js"
+import { SessionSelection } from "./selection.js"
+
+export const latestUser = (
+  db: Database.Interface["db"],
+  sessionID: SessionSchema.ID,
+): Effect.Effect<{ id: SessionMessage.ID; selection?: SessionMessage.Selection } | undefined> =>
+  db
+    .select({ id: SessionMessageTable.id, data: SessionMessageTable.data })
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "user"),
+        SessionQueueMigration.visible,
+      ),
+    )
+    .orderBy(desc(SessionMessageTable.seq))
+    .limit(1)
+    .get()
+    .pipe(
+      Effect.orDie,
+      Effect.map(
+        (row) =>
+          row && {
+            id: row.id,
+            selection:
+              "selection" in row.data && row.data.selection
+                ? Schema.decodeUnknownSync(SessionMessage.Selection)(row.data.selection)
+                : undefined,
+          },
+      ),
+    )
 
 export interface Selection {
+  readonly saved?: SessionSchema.Info
   readonly intent?: SessionQueue.Selection
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
@@ -62,6 +95,7 @@ export interface Selection {
 }
 
 export interface Loaded {
+  readonly saved?: SessionSchema.Info
   readonly intent?: SessionQueue.Selection
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
@@ -82,6 +116,7 @@ export interface Interface {
   readonly select: (
     sessionID: SessionSchema.ID,
     intent?: SessionQueue.Selection,
+    continuing?: SessionSchema.Info,
   ) => Effect.Effect<Selection, AgentNotFoundError>
   /** Resolves the model and active history for that selection. */
   readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
@@ -180,26 +215,14 @@ const layer = Layer.effect(
     const select = Effect.fn("SessionContext.select")(function* (
       sessionID: SessionSchema.ID,
       override?: SessionQueue.Selection,
+      continuing?: SessionSchema.Info,
     ) {
       const original = yield* store.get(sessionID)
       if (!original) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
       if (original.location.directory !== location.directory || original.location.workspaceID !== location.workspaceID)
         return yield* Effect.interrupt
       yield* SessionQueueMigration.ensure(db, sessionID)
-      const latest = yield* db
-        .select({ id: SessionMessageTable.id })
-        .from(SessionMessageTable)
-        .where(
-          and(
-            eq(SessionMessageTable.session_id, sessionID),
-            eq(SessionMessageTable.type, "user"),
-            SessionQueueMigration.visible,
-          ),
-        )
-        .orderBy(desc(SessionMessageTable.seq))
-        .limit(1)
-        .get()
-        .pipe(Effect.orDie)
+      const latest = yield* latestUser(db, sessionID)
       const queued =
         latest &&
         (yield* db
@@ -211,9 +234,12 @@ const layer = Layer.effect(
           )
           .get()
           .pipe(Effect.orDie))
-      const intent =
+      const intent: SessionQueue.Selection | undefined =
         override ??
-        (queued?.prepared ? Schema.decodeUnknownSync(SessionQueuePrepared.Info)(queued.prepared).selection : undefined)
+        (queued?.prepared
+          ? Schema.decodeUnknownSync(SessionQueuePrepared.Info)(queued.prepared).selection
+          : undefined) ??
+        (!continuing || SessionSelection.same(continuing, original) ? latest?.selection : undefined)
       if (
         intent?.format?.type === "json_schema" &&
         (yield* registry.list()).some((tool) => tool.name === "StructuredOutput" && !tool.options?.namespace)
@@ -289,6 +315,7 @@ const layer = Layer.effect(
         { concurrency: "unbounded" },
       )
       return {
+        saved: continuing ?? original,
         intent,
         session,
         agent: { ...agent, info: agent.info },
@@ -346,6 +373,7 @@ const layer = Layer.effect(
         model.ref,
       )
       return {
+        saved: selection.saved,
         intent: selection.intent,
         session: selection.session,
         agent: selection.agent,

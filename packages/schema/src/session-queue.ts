@@ -79,6 +79,7 @@ export type State = typeof State.Type
 
 export const Submit = Schema.Struct({
   id: Identity,
+  selection: PromptInput.Selection.pipe(optional),
   payload: Payload,
   delivery: Delivery.pipe(optional),
   front: Schema.Boolean.pipe(optional),

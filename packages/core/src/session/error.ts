@@ -55,6 +55,10 @@ export class AgentNotFoundError extends Schema.TaggedError<AgentNotFoundError>()
   }
 }
 
+export class SelectionError extends Schema.TaggedError<SelectionError>()("Session.SelectionError", {
+  message: Schema.String,
+}) {}
+
 export class StepFailedError extends Schema.TaggedError<StepFailedError>()("Session.StepFailedError", {
   error: SessionError.Error,
 }) {

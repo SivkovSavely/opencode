@@ -26,6 +26,7 @@ export async function renderLocal(
     agents?: AgentInfo[]
     sessions?: SessionInfo[]
     preferences?: Partial<ModelPreference>
+    url?: string
     args?: Args
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     fetch?: FetchHandler
@@ -60,14 +61,14 @@ export async function renderLocal(
 
   const setup = await testRender(
     () => (
-      <TestTuiContexts paths={{ state: temporary.path }}>
+      <TestTuiContexts paths={{ state: temporary.path, home: temporary.path }}>
         <ArgsProvider {...input.args}>
           <ConfigProvider config={createTuiResolvedConfig(input.config)}>
             <Keymap.Provider>
               <ThemeProvider mode="dark" source={{ discover: async () => ({}) }}>
                 <ToastProvider>
                   <RouteProvider initialRoute={{ type: "home" }}>
-                    <ClientProvider api={createApi(calls.fetch)}>
+                    <ClientProvider api={createApi(calls.fetch)} url={input.url}>
                       <DataProvider directory={directory}>
                         <LocationProvider>
                           <PermissionProvider>
@@ -103,6 +104,7 @@ export async function renderLocal(
     state: temporary.path,
     async [Symbol.asyncDispose]() {
       setup.renderer.destroy()
+      await local.model.flush()
       await temporary[Symbol.asyncDispose]()
     },
   }

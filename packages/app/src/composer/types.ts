@@ -16,6 +16,8 @@ export type ComposerAgentPart = AgentPart
 
 export type ComposerSkillPart = SkillPart
 
+export type ComposerControl = Extract<Prompt[number], { type: "model" | "variant" }>
+
 export type ComposerSessionPart = SessionPart
 
 export type ComposerAttachmentMentionPart = AttachmentMentionPart
@@ -50,7 +52,18 @@ export type ComposerOption = {
 
 export type ComposerSuggestion = {
   id: string
-  kind: "agent" | "attachment" | "command" | "file" | "reference" | "resource" | "skill" | "session" | "history"
+  kind:
+    | "agent"
+    | "attachment"
+    | "command"
+    | "file"
+    | "reference"
+    | "resource"
+    | "skill"
+    | "session"
+    | "history"
+    | "model"
+    | "variant"
   label: string
   title?: string
   trigger?: string
@@ -64,6 +77,7 @@ export type ComposerSuggestion = {
     | ComposerFilePart
     | ComposerAgentPart
     | ComposerSkillPart
+    | ComposerControl
     | ComposerSessionPart
     | ComposerAttachmentMentionPart
 }

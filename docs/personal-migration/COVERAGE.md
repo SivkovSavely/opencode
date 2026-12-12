@@ -28,6 +28,29 @@ Static inventory at `f205d01fd4`, not a test run. The [registry](features/README
 - F022/F032: fixture SQL surgery in `core/test/database-compatibility.test.ts` is setup for malformed history, not the oracle. Keep refusal and no-mutation assertions; do not promote private SQL formatting or exact scheduler yields to contracts. Exercise real contention and failed rollback, not only synthetic diagnostic counts.
 - F023/F033: require supported artifact smoke and daemon capability/fallback per deployment platform before deployment. CI packaging, portable linking and non-Linux process cleanup remain distinct from local compilation.
 
+## T01 F036
+
+[Implementation](features/README.md#f036) over `2d4d93995c`, focused acceptance complete. Use the [F036 requirement IDs and frozen handoff](features/operations.md#f036) under [Q1](BACKLOG.md#owner-decisions). The table maps requirements to implementation and representative tests, not passes. Keep the original 68 rows (C01-12, A01-44, D01-12) and their historical Partial/Remaining split in that crosswalk. Neither suite totals nor the earlier literal checks accept those rows.
+
+| F036 IDs | Candidate paths under `packages/` and checks |
+| --- | --- |
+| R01-R06 | `app/src/composer/` editor, suggestions, history and submission; `tui/src/component/prompt/` and `prompt/history.tsx` under `tui/src/`. Check selected ranges vs literals, rebased spans, preserved content and completion vs send in `suggestions/machine.test.ts`, `submit.test.ts` and `tui/test/prompt-queue.test.tsx`. |
+| R07-R10 | `schema/test/prompt-selection.test.ts`, `core/src/session/selection.ts`, `core/src/config/plugin/command.ts` and `core/test/{config,plugin}/command*.test.ts`: omission vs Default, invalid effort before effects, command/agent precedence and child isolation. |
+| R11-R16 | `core/src/session/runner/{llm,step}.ts`, `core/test/session-queue-runtime.test.ts`, Web `providers/models/selection.tsx` and Composer `submit.test.ts`: compare live A, saved B and admitted C through a tool, promotion before stream and idle; match edit revisions to receipts. |
+| R17-R20 | `core/src/session/{queue-selection,queue-materializer,queue-runtime,inbox}.ts`, `core/test/session-queue*.test.ts` and both clients' queue submissions: saved vs authored capture, admit-only, conversion, withdrawal and surviving placement. |
+| R21-R23 | `core/src/session/{session,inbox,execution,projector}.ts` and `core/test/session-{prompt,queue-runtime}.test.ts`: first admission through retry and promotion, stale selection recheck without repeating hooks, owner and settlement boundaries. |
+| R24 | 105 passed including coordinator. The sweep exposed a leaked mutex reference at padding 27; native acquire-use-release fixed it (ten repetitions). `core/test/effect/keyed-mutex.test.ts` sweeps interrupted acquisition including padding 21/budget 32; `core/test/bus.test.ts` checks SQL rollback, throwing committed transition and subsequent bookkeeping. |
+| R25-R28 | `core/src/session/{prompt-skill,prompt,managed-input}.ts` and `core/test/session-prompt.test.ts`: permission before read, deduplicated Skill outcomes on retry and replay, managed rejection. |
+| R29-R33 | `tui/src/{context/local.tsx,model-preference.ts,app.tsx}` and `tui/test/{context/local-selection.test.tsx,startup-prompt.test.tsx,model-preference.test.ts}`: startup vs hydration, server/project/session scope, stale writes, merge and graceful save. |
+
+**Reported runs.** Generated contract checks and `api:check` passed. Passing selections: 669 Core runner tests, 26 queue (including in-process reopen), 55 command, 33 TUI, 216 Composer and 37 model. Built Chromium with synthetic fixtures passed F036 selectors, guide, queue and literal controls across ten repetitions (`app/e2e/regression/{session-queue,composer}.spec.ts`).
+
+**R34 boundary.** `server/test/session-selection.test.ts` passed 10/10 with Promise and Effect clients, the native handler, a compiled synthetic provider and a held tool. This tests live inheritance through the tool and its expiry at idle, with a separate transient handoff using actual Web Composer submission, rendered TUI Enter and API on one native backend. All four IDs matched durable users; compiled requests gave live high, live high, saved Default and saved low. Saved low remained unchanged. Combined scheduled delivery, withdrawal and reconnect in standalone clients remain T36 checks. No exhaustive scenario, hardware IME or forced-crash proof; reopen is not process death.
+
+**Non-green checks.** With matched physical dependencies, pre-T00 (`1d478210aa`), accepted T00 (`2d4d93995c`) and candidate shared 72 App TS2883 diagnostics and 226 E2E diagnostics (inherited). Core package declarations remain non-green, separate from that comparison.
+
+**Review and compatibility.** Database compatibility passed 123 cases. After B10, the first remaining review found seven issues in converted and reused admissions, promotion, command fallback, partial Web edits, unsupported client commands and early TUI saves. Regression tests reproduced each before correction. The last review confirmed those fixes and found configured command inheritance during a tool and saved Default on the TUI queue shortcut. Both reproduced and were corrected (43 command and seven TUI tests passed), without further independent review. Budget exhausted.
+
 ## Fork guide
 
 [F060 A01-A05](features/README.md#f060) are required for T00, not covered by historical Web or Lab passes. Check unique typed IDs, valid links, complete badge and detail data, and exclusions against the shipped delta. Run isolated production browser cases when authorized. Compare ordinary startup, guide entry and demo activation to catch eager loading. Distinguish normal shell traffic from feature probes or demo requests. Seed unrelated session and queue state and verify it survives interaction, reset and navigation unchanged.

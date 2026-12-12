@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Deferred, Effect, Fiber } from "effect"
+import { Deferred, Effect, Fiber, References } from "effect"
 import { KeyedMutex } from "@opencode/core/effect/keyed-mutex"
 import { it } from "../lib/effect"
 
@@ -45,6 +45,25 @@ describe("KeyedMutex", () => {
       yield* Deferred.succeed(releaseFirst, undefined)
       yield* Fiber.join(first)
       expect(yield* mutex.size).toBe(0)
+    }),
+  )
+
+  it.effect("releases the key when interrupted during acquisition", () =>
+    Effect.gen(function* () {
+      const leaks: number[] = []
+      // Include padding 21 and sweep adjacent yield points as operation counts can shift.
+      for (let padding = 0; padding < 32; padding++) {
+        const mutex = yield* KeyedMutex.make<string>()
+        yield* Effect.yieldNow
+        const owner = yield* Effect.gen(function* () {
+          for (let i = 0; i < padding; i++) yield* Effect.sync(() => undefined)
+          yield* mutex.withLock("shared")(Effect.never)
+        }).pipe(Effect.provideService(References.MaxOpsBeforeYield, 32), Effect.forkChild({ startImmediately: true }))
+        yield* Fiber.interrupt(owner)
+        expect(yield* mutex.withLock("shared")(Effect.succeed("next"))).toBe("next")
+        if (yield* mutex.size) leaks.push(padding)
+      }
+      expect(leaks).toEqual([])
     }),
   )
 

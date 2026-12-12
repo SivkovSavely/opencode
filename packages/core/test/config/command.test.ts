@@ -4,7 +4,7 @@ import { describe, expect } from "bun:test"
 import { DateTime, Deferred, Effect, Fiber, Layer, Option, PubSub, Schema, Stream } from "effect"
 import { advance, drain } from "../lib/clock"
 import { Directory, Document, Event, Info } from "@opencode/schema/config"
-import { Model } from "@opencode/schema/model"
+import { Model } from "@opencode/core/model"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRetirement } from "@opencode/core/session/retirement"
@@ -63,6 +63,7 @@ const it = testEffect(
       SessionExecution.node,
       SessionRetirement.node,
       Agent.node,
+      Model.node,
     ]),
     [
       Mcp.node.replace(emptyMcpLayer),
@@ -590,6 +591,8 @@ function runMarkdownCommand(frontmatter: string) {
     yield* fs.writeFileString(path.join(tmp.path, "commands", "probe.md"), `---\n${frontmatter}\n---\nProbe.`)
     const command = yield* Command.Service
     const models: Model.Ref[] = []
+    const catalog = yield* Model.Service
+    const ref = Model.Ref.parse("example/chat")
     yield* ConfigCommandPlugin.Plugin.effect(
       host({
         command: {
@@ -612,7 +615,19 @@ function runMarkdownCommand(frontmatter: string) {
             ),
         },
       }),
-    ).pipe(Effect.provide(Config.testLayer([directoryEntry(tmp.path)])))
+    ).pipe(
+      Effect.provide(Config.testLayer([directoryEntry(tmp.path)])),
+      Effect.provideService(Model.Service, {
+        ...catalog,
+        available: () =>
+          Effect.succeed([
+            {
+              ...Model.Info.default(ref.providerID, ref.id),
+              variants: ["high", "low"].map((id) => ({ id: Model.VariantID.make(id) })),
+            },
+          ]),
+      }),
+    )
     const invocation = {
       name: "probe",
       invocation: { sessionID: Session.ID.make("ses_test"), prompt: { text: "" }, delivery: "steer" as const },

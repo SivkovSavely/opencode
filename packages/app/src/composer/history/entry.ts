@@ -97,6 +97,14 @@ function isPromptEqual(entryA: PromptHistoryStoredEntry, entryB: PromptHistorySt
 
     if (partA.type !== partB.type) return false
 
+    if (
+      partA.type === "model" &&
+      (partB.type !== "model" || partA.providerID !== partB.providerID || partA.modelID !== partB.modelID)
+    )
+      return false
+
+    if (partA.type === "variant" && (partB.type !== "variant" || partA.variant !== partB.variant)) return false
+
     if (partA.type === "text" && partA.content !== (partB.type === "text" ? partB.content : "")) return false
 
     if (partA.type === "session" && (partB.type !== "session" || partA.id !== partB.id)) return false

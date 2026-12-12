@@ -291,7 +291,9 @@ const layer = Layer.effect(
         yield* collision(nativeID)
         const prepared =
           before.prepared ??
-          (yield* materializer(scope.sessionID, (service) => service.prepare({ entry: claimed, messageID: nativeID })))
+          (yield* materializer(scope.sessionID, (service) =>
+            service.prepare({ entry: claimed, messageID: nativeID, selection: before.selection }),
+          ))
         yield* guard
         const staged = yield* admission(scope, prepared.kind)
         const prefix: Bus.PublishInput[] = staged?.to
@@ -407,7 +409,9 @@ const layer = Layer.effect(
       if (!row.message_id) yield* collision(nativeID)
       const prepared =
         row.prepared ??
-        (yield* materializer(sessionID, (service) => service.prepare({ entry: claimed, messageID: nativeID })))
+        (yield* materializer(sessionID, (service) =>
+          service.prepare({ entry: claimed, messageID: nativeID, selection: row.selection }),
+        ))
       const effect = prepared.kind === "shell" || prepared.kind === "compact" || Boolean(prepared.tasks?.length)
       let rejected = false
       const admit = checkpoint.pipe(
@@ -554,7 +558,9 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 yield* store.snapshot(scope)
                 yield* SessionQueueMigration.ensure(db, scope.sessionID)
-                const receipt = yield* store.submit(scope, input)
+                const receipt = yield* store.submit(scope, input, undefined, (request) =>
+                  materializer(scope.sessionID, (service) => service.check(scope.sessionID, request)),
+                )
                 if (receipt.state === "pending" && receipt.delivery === "steer" && !receipt.messageID)
                   yield* prepareVisible(scope, receipt.id, (yield* store.snapshot(scope)).revision)
                 const row = yield* store.read(scope, receipt.id)

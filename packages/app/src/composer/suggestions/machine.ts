@@ -212,13 +212,23 @@ function inputChanged(
   }
 
   // An open mention keeps single spaces so multi-word session titles stay searchable.
-  const context = value.includes("@")
-    ? value
-        .slice(0, persisted.cursor ?? value.length)
-        .match(state.popover.type === "context" ? /(?:^|\s)@((?:[^\s@]+(?: [^\s@]+)* ?)?)$/ : /(?:^|\s)@([^\s@]*)$/)
-    : null
+  const end = persisted.cursor ?? value.length
+  const prefix = value.slice(0, end)
 
-  if (context) {
+  const context =
+    prefix.match(/(?:^|\s)(\$[^\s@$]*)$/) ??
+    prefix.match(state.popover.type === "context" ? /(?:^|\s)@((?:[^\s@]+(?: [^\s@]+)* ?)?)$/ : /(?:^|\s)@([^\s@]*)$/)
+
+  if (
+    context &&
+    !persisted.prompt.some(
+      (part) =>
+        part.type !== "text" &&
+        "start" in part &&
+        part.start < end &&
+        part.end > end - context[1].length - Number(!context[1].startsWith("$")),
+    )
+  ) {
     const query = context[1] ?? ""
 
     return changed({ ...state, popover: { type: "context", query }, focus: "editor" }, [
@@ -424,13 +434,31 @@ function suggestionSelected(
           : replaceTrigger(current, "/", `${item.label} `),
     })
   } else {
+    const query = state.popover.type === "context" ? state.popover.query : undefined
+    const end = persisted.cursor ?? current.length
+    const token = query?.startsWith("$") ? query : `@${query}`
+    const start = end - token.length
+
+    if (
+      query !== undefined &&
+      !persisted.prompt.some(
+        (part) =>
+          part.type === "text" &&
+          part.start <= start &&
+          end <= part.end &&
+          part.content.slice(start - part.start, end - part.start) === token,
+      )
+    )
+      return changed({ ...state, popover: CLOSED })
     commands.push({
       type: "mention.add",
       item,
       range:
         item.kind === "skill" && item.label.startsWith("/")
           ? { start: 0, end: state.popover.type === "command-menu" ? 0 : current.length }
-          : undefined,
+          : query?.startsWith("$")
+            ? { start, end }
+            : undefined,
     })
   }
 

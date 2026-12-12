@@ -282,6 +282,114 @@ function userRow(page: Page, messageID: string) {
   )
 }
 
+test("F036 selector survives guide navigation, reload and queue until admitted", async ({ page }) => {
+  const queue = queueFixture(sessionID)
+  const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0]["body"][] = []
+  const model = { id: "saved", providerID: "opencode" }
+
+  const { editor } = await openSession(page, {
+    name: "F036Selector",
+    sessions: [{ id: sessionID, agent: "build", model: { ...model, variant: "low" } }],
+    provider: provider({ id: "saved", name: "Saved B", variants: { low: {}, high: {} } }),
+    sessionStatus: () => ({ [sessionID]: { type: "running" } }),
+    onPrompt: ({ body }) => void prompts.push(body),
+    queue: queue.handle,
+  })
+
+  const variant = page.getByRole("button", { name: "Choose model variant", exact: true })
+  await expect(variant).toHaveText("low")
+  await variant.click()
+  await page.getByText("high", { exact: true }).click()
+  await expect(variant).toHaveText("high")
+  await page.keyboard.press("Control+Shift+P")
+  const palette = page.getByRole("dialog")
+  await palette.getByRole("combobox").fill("Fork features")
+  await palette.getByRole("option", { name: "Fork features" }).click()
+  const guide = page.getByRole("region", { name: "Fork features" })
+  await guide.getByRole("button", { name: /F036/ }).click()
+  await guide.getByRole("button", { name: "Try inline controls" }).click()
+  const output = guide.locator("output")
+  await expect(output).toContainText("@model:demo/fast @variant:default $audit Check the permissions.")
+
+  for (const name of ["@model:demo/fast", "@variant:default", "$audit"])
+    await guide.getByRole("checkbox", { name }).check()
+  await expect(output.locator("code")).toHaveText(["$audit Check the permissions.", "audit [2, 8)"])
+  await guide.getByRole("button", { name: "Reset example" }).click()
+  await expect(output).toContainText("None")
+  await page.goBack()
+  await expect(variant).toHaveText("high")
+  await page.reload()
+  await expect(variant).toHaveText("high")
+  await editor.fill("queued")
+  await editor.press("ControlOrMeta+Enter")
+  await expect(editor).toBeEmpty()
+  expect(queue.submits).toMatchObject([{ payload: { text: "queued", model: { ...model, variant: "high" } } }])
+  expect(queue.submits[0]).not.toHaveProperty("selection")
+  await editor.fill("first")
+
+  const receipt = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === `/api/session/${sessionID}/prompt` && response.request().method() === "POST",
+  )
+
+  await editor.press("Enter")
+  await expect.poll(() => prompts).toMatchObject([{ text: "first", selection: { model, variant: "high" } }])
+  expect(await (await receipt).json()).toMatchObject({
+    data: { id: prompts[0].id, sessionID, type: "user", delivery: "steer" },
+  })
+  await editor.fill("second")
+  await editor.press("Enter")
+  await expect.poll(() => prompts.length).toBe(2)
+  expect(prompts[1]).not.toHaveProperty("selection")
+})
+
+test("F036 selected controls steer once and queue separately from the saved model", async ({ page }) => {
+  const queue = queueFixture(sessionID)
+  const prompts: Parameters<NonNullable<MockServerConfig["onPrompt"]>>[0]["body"][] = []
+  const switches: string[] = []
+  const saved = { id: "saved", providerID: "opencode" }
+  const selection = { model: { id: "once", providerID: "opencode" }, variant: null }
+
+  const { editor } = await openSession(page, {
+    name: "F036Controls",
+    sessions: [{ id: sessionID, agent: "build" }],
+    provider: provider({ id: "saved", name: "Saved B" }, { id: "once", name: "Once C" }),
+    sessionStatus: () => ({ [sessionID]: { type: "running" } }),
+    onPrompt: ({ body }) => void prompts.push(body),
+    queue: queue.handle,
+  })
+
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === `/api/session/${sessionID}/model`) switches.push(request.method())
+  })
+  const model = page.locator('[data-action="composer-model"]')
+  await expect(model).toContainText("Saved B")
+  const suggestions = page.locator('[data-component="composer-suggestions"]')
+
+  for (const action of ["queue", "steer"]) {
+    await editor.pressSequentially(`${action} @model:once`)
+    await suggestions.getByRole("option", { name: /@model:opencode\/once/ }).click()
+    await expect(editor.locator('[data-mention="model"]')).toHaveText("@model:opencode/once")
+    await editor.pressSequentially("@variant:default")
+    await suggestions.getByRole("option", { name: /@variant:default/ }).click()
+    await expect(editor.locator('[data-mention="variant"]')).toHaveText("@variant:default")
+    await editor.pressSequentially("now")
+    await editor.press(action === "queue" ? "ControlOrMeta+Enter" : "Enter")
+    await expect(editor).toBeEmpty()
+    await expect(model).toContainText("Saved B")
+  }
+
+  expect(queue.submits).toMatchObject([
+    { delivery: "queue", payload: { agent: "build", model: saved, text: "queue   now" }, selection },
+  ])
+  await expect.poll(() => prompts).toMatchObject([{ delivery: "steer", text: "steer   now", selection }])
+  await editor.fill("plain")
+  await editor.press("Enter")
+  await expect.poll(() => prompts.length).toBe(2)
+  expect(prompts[1]).not.toHaveProperty("selection")
+  expect(switches).toEqual([])
+})
+
 test("F007 ignores obsolete follow-up preference: Enter steers and Mod+Enter explicitly queues with swapped newline mapping", async ({
   page,
 }) => {

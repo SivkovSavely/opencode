@@ -3,7 +3,7 @@ import type { FileSystem } from "@opencode/core/filesystem"
 import { DateTime, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import path from "path"
 import { pathToFileURL } from "url"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { Database } from "@opencode/core/database/database"
 import { Agent } from "@opencode/core/agent"
 import { App } from "@opencode/core/app"
@@ -23,6 +23,7 @@ import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import {
   BlobRefTable,
@@ -37,6 +38,7 @@ import { makeLocationServiceMap } from "./fixture/location-service-map"
 import type { LocationServices } from "@opencode/core/location-services"
 import { Image } from "@opencode/core/image"
 import { Plugin } from "@opencode/core/plugin"
+import { Permission } from "@opencode/core/permission"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Skill } from "@opencode/core/skill"
@@ -94,48 +96,64 @@ const mediaBlob = Flag.testLayer([
     info: new Info({ experimental: new ConfigExperimental.Info({ media_blob: true }) }),
   }),
 ])
-const locations = makeGlobalNode({
-  service: LocationServiceMap.Service,
-  layer: Layer.effect(
-    LocationServiceMap.Service,
-    Effect.gen(function* () {
-      const app = yield* App.Service
-      const bus = yield* Bus.Service
-      return yield* makeLocationServiceMap(
-        (ref: Location.Ref) =>
-          // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
-          Layer.mergeAll(
-            ref.directory === brokenDirectory ? Layer.effectDiscard(Effect.die("instance boot failed")) : Layer.empty,
-            // Every real instance has its own config and flags, so the caller's never show through.
-            LayerNode.compile(LayerNode.group([App.node, Config.node, Flag.node, PluginHooks.node, Skill.node]), {
-              replacements: [
-                App.node.replace(Layer.succeed(App.Service, app)),
-                Bus.node.replace(Layer.succeed(Bus.Service, bus)),
-                Config.node.replace(ref.directory === mediaDirectory ? mediaBlob : Config.testLayer([])),
-                offlineModels,
-                Watcher.node.replace(Watcher.configured({ enabled: false })),
-              ],
-            }),
-            Layer.mock(Image.Service, {
-              normalize: (resource, content) =>
-                content.mime === "image/heic"
-                  ? Effect.fail(new Image.DecodeError({ resource }))
-                  : Effect.succeed(
-                      content.content.length > 5 * 1024 * 1024 ? { ...content, content: "AA==" } : content,
-                    ),
-            }),
-            Layer.mock(Snapshot.Service, {
-              capture: () => Effect.undefined,
-              restore: () => Effect.void,
-            }),
-            Layer.mock(Plugin.Service, { awaitActivation: Effect.void }),
-          ).pipe(Layer.fresh) as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>,
-      )
-    }),
-  ),
-  deps: [App.node, Bus.node],
-})
-const harness = (channel?: string) =>
+const locations = (assert: Permission.Interface["assert"]) =>
+  makeGlobalNode({
+    service: LocationServiceMap.Service,
+    layer: Layer.effect(
+      LocationServiceMap.Service,
+      Effect.gen(function* () {
+        const app = yield* App.Service
+        const bus = yield* Bus.Service
+        return yield* makeLocationServiceMap(
+          (ref: Location.Ref) =>
+            // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+            Layer.mergeAll(
+              ref.directory === brokenDirectory ? Layer.effectDiscard(Effect.die("instance boot failed")) : Layer.empty,
+              // Every real instance has its own config and flags, so the caller's never show through.
+              LayerNode.compile(LayerNode.group([App.node, Config.node, Flag.node, PluginHooks.node, Skill.node]), {
+                replacements: [
+                  App.node.replace(Layer.succeed(App.Service, app)),
+                  Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+                  Config.node.replace(ref.directory === mediaDirectory ? mediaBlob : Config.testLayer([])),
+                  offlineModels,
+                  Watcher.node.replace(Watcher.configured({ enabled: false })),
+                ],
+              }),
+              Layer.mock(Image.Service, {
+                normalize: (resource, content) =>
+                  content.mime === "image/heic"
+                    ? Effect.fail(new Image.DecodeError({ resource }))
+                    : Effect.succeed(
+                        content.content.length > 5 * 1024 * 1024 ? { ...content, content: "AA==" } : content,
+                      ),
+              }),
+              Layer.mock(Snapshot.Service, {
+                capture: () => Effect.undefined,
+                restore: () => Effect.void,
+              }),
+              Layer.mock(Plugin.Service, { awaitActivation: Effect.void }),
+              Layer.mock(Permission.Service, { assert }),
+              Layer.mock(Agent.Service, {
+                select: (id = Agent.ID.make("build")) => Effect.succeed({ id, info: Agent.Info.default(id) }),
+              }),
+              Layer.mock(Model.Service, { available: () => Effect.succeed([]) }),
+              Layer.mock(SessionRunnerModel.Service, {
+                select: () =>
+                  Effect.succeed({
+                    info: Model.Info.default(Provider.ID.make("fixture"), Model.ID.make("fixture")),
+                    variant: undefined,
+                  }),
+              }),
+            ).pipe(Layer.fresh) as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>,
+        )
+      }),
+    ),
+    deps: [App.node, Bus.node],
+  })
+const harness = (
+  channel?: string,
+  assert: Permission.Interface["assert"] = () => Effect.die("unexpected permission"),
+) =>
   testEffect(
     AppNodeBuilder.build(
       LayerNode.group([
@@ -155,7 +173,7 @@ const harness = (channel?: string) =>
         Watcher.node.replace(Watcher.configured({ enabled: false })),
         Bus.node.replace(Bus.configured({ persist: true })),
         SessionExecution.node.replace(execution),
-        LocationServiceMap.node.replace(locations),
+        LocationServiceMap.node.replace(locations(assert)),
         App.node.replace(App.configured(channel ? { channel } : {})),
       ],
     ),
@@ -210,6 +228,9 @@ it.live(
           { text: "legacy", parts: [{ type: "subtask", prompt: "child" }] },
           { text: "child", subtasks: [{ prompt: "child" }] },
           { text: "skill", skills: [{ id: Skill.ID.make("operator") }] },
+          { text: "control", controls: [{ type: "model" }] },
+          { text: "default", selection: { variant: null } },
+          { text: "agent", agents: [{ name: "build" }] },
         ]) {
           const result = yield* sessions.prompt({ sessionID, ...input, delivery, resume: false }).pipe(
             Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
@@ -265,6 +286,26 @@ it.live("managed prompt validates hook-produced input before materialization", (
       expect(original).toMatchObject({ _tag: "Failure", failure: { _tag: "Session.AttachmentError" } })
       expect(calls).toBe(1)
       yield* registration.dispose
+      for (const addition of [
+        { skills: [{ id: "operator" }] },
+        { controls: [{ type: "variant" }] },
+        { model: "unsupported" },
+        { selection: { variant: null } },
+        { subtask: { prompt: "child" } },
+        { agents: [{ name: "build" }] },
+      ]) {
+        const hook = yield* hooks.register("session", "prompt", (event) =>
+          Effect.sync(() => {
+            Object.assign(event.prompt, addition)
+          }),
+        )
+        const rejected = yield* SessionPrompt.prepare({ session, messageID, input: { text: "safe" } }).pipe(
+          Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)),
+          Effect.result,
+        )
+        expect(rejected).toMatchObject({ _tag: "Failure", failure: { _tag: "Session.AttachmentError" } })
+        yield* hook.dispose
+      }
       const inline = yield* SessionPrompt.prepare({
         session,
         messageID: SessionMessage.ID.create(),
@@ -282,6 +323,157 @@ it.live("managed prompt validates hook-produced input before materialization", (
 )
 
 const admitted = (id: SessionMessage.ID) => Database.Service.use(({ db }) => SessionInbox.find(db, id))
+
+describe("selected Skill outcomes", () => {
+  const attempts: string[] = []
+  const refusal = harness(undefined, () => {
+    attempts.push("ask")
+    return attempts.length === 1 ? Effect.void : Effect.die(new Permission.DeclinedError())
+  })
+
+  refusal.effect("a refused inbox write cannot grant a retry; only the committed decline replays", () =>
+    Effect.gen(function* () {
+      attempts.length = 0
+      yield* setup
+      const { db } = yield* Database.Service
+      const sessions = yield* Session.Service
+      const instances = yield* Instance.Service
+      const store = yield* SessionStore.Service
+      const session = yield* store.get(sessionID)
+      if (!session) return yield* Effect.die("missing session")
+      const id = Skill.ID.make("once")
+      const input = { sessionID, id: messageID, resume: false, text: "$once $once", skills: [{ id }, { id }] }
+      yield* Effect.gen(function* () {
+        const skills = yield* Skill.Service
+        yield* skills.transform((editor) => {
+          editor.add({
+            id,
+            name: Skill.Name.make("once"),
+            path: AbsolutePath.make("skill://once"),
+            content: Effect.sync(() => {
+              attempts.push("read")
+              return "uncommitted instructions"
+            }),
+          })
+        })
+        yield* db.run(sql`CREATE TRIGGER refuse_skill BEFORE INSERT ON session_inbox
+          BEGIN SELECT RAISE(ABORT, 'fixture refuses Skill admission'); END`)
+        const failed = yield* Effect.exit(sessions.prompt(input))
+        yield* db.run(sql`DROP TRIGGER refuse_skill`)
+        expect(failed._tag).toBe("Failure")
+        expect(attempts).toEqual(["ask", "read"])
+        expect(yield* admitted(messageID)).toBeUndefined()
+        expect(yield* eventCount("session.inbox.enqueued")).toBe(0)
+        const retry = yield* sessions.prompt(input)
+        const parts = retry.payload.skills
+        expect(parts?.[0].text).toMatch(/declined/i)
+        expect(parts?.[1].text).toBeUndefined()
+        expect(JSON.stringify(retry)).not.toContain("uncommitted instructions")
+        expect((yield* sessions.prompt(input)).payload.skills).toEqual(parts)
+        const bus = yield* Bus.Service
+        yield* SessionInbox.promote(db, bus, sessionID, "steer")
+        yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, sessionID)).run().pipe(Effect.orDie)
+        expect((yield* sessions.prompt(input)).payload.skills).toEqual(parts)
+        expect(attempts).toEqual(["ask", "read", "ask"])
+      }).pipe(instances.provide(session))
+    }),
+  )
+
+  const calls: Permission.AssertInput[] = []
+  const prompts = harness(undefined, (input) => {
+    calls.push(input)
+    if (input.resources[0] === "private") return Effect.die(new Permission.DeclinedError())
+    if (input.resources[0] === "edit") return Effect.fail(new Permission.CorrectedError({ feedback: "use public" }))
+    if (input.resources[0] === "stop") return Effect.interrupt
+    if (input.resources[0] === "blocked")
+      return Effect.fail(new Permission.BlockedError({ rules: [], permission: "skill", resources: ["blocked"] }))
+    return Effect.void
+  })
+
+  prompts.effect("authorizes before reading, keeps mentions and replays one result per Skill after promotion", () =>
+    Effect.gen(function* () {
+      calls.length = 0
+      yield* setup
+      const sessions = yield* Session.Service
+      const instances = yield* Instance.Service
+      const store = yield* SessionStore.Service
+      const session = yield* store.get(sessionID)
+      if (!session) return yield* Effect.die("missing session")
+      const reads: string[] = []
+      yield* Effect.gen(function* () {
+        const skills = yield* Skill.Service
+        yield* skills.transform((editor) => {
+          editor.add({
+            id: Skill.ID.make("empty"),
+            name: Skill.Name.make("empty"),
+            path: AbsolutePath.make("skill://empty"),
+            content: " ",
+          })
+          for (const name of ["public", "private", "edit", "stop", "blocked"]) {
+            editor.add(
+              {
+                id: Skill.ID.make(name),
+                name: Skill.Name.make(name),
+                path: AbsolutePath.make(`skill://${name}`),
+                content: Effect.sync(() => {
+                  reads.push(`${name}:${calls.length}`)
+                  return `${name} instructions`
+                }),
+              },
+              {},
+              { type: "mcp", server: "fixture", version: "v1" },
+            )
+          }
+        })
+        const mentions = [0, 8].map((start) => ({ start, end: start + 7, text: "$public" }))
+        const input = {
+          sessionID,
+          id: messageID,
+          resume: false,
+          text: "$public $public",
+          skills: [
+            ...mentions.map((mention) => ({ id: Skill.ID.make("public"), mention })),
+            ...["private", "edit", "stop", "missing", "blocked", "empty"].map((name) => ({ id: Skill.ID.make(name) })),
+          ],
+        }
+        const first = yield* sessions.prompt(input)
+        expect(reads).toEqual(["public:1"])
+        expect(calls[0]).toMatchObject({
+          sessionID,
+          agent: "build",
+          action: "skill",
+          resources: ["public", "public@v1"],
+          save: ["public@v1"],
+          source: { messageID },
+        })
+        const results = first.payload.skills
+        expect(results?.slice(0, 2).map((part) => part.mention)).toEqual(mentions)
+        expect(results?.[0].text).toContain("public instructions")
+        expect(
+          results
+            ?.map((part) => part.text)
+            .join("\n")
+            .match(/public instructions/g),
+        ).toHaveLength(1)
+        expect(results?.[1].text).toBeUndefined()
+        expect(results?.[2].text).toMatch(/declined/i)
+        expect(results?.[3].text).toContain("use public")
+        expect(results?.[4].text).toMatch(/interrupted/i)
+        expect(results?.[5].text).toMatch(/not found/i)
+        expect(results?.[6].text).toMatch(/denied/i)
+        expect(results?.[7].text).toMatch(/malformed/i)
+        expect((yield* sessions.prompt(input)).payload.skills).toEqual(results)
+        const bus = yield* Bus.Service
+        const { db } = yield* Database.Service
+        yield* SessionInbox.promote(db, bus, sessionID, "steer")
+        expect(yield* sessions.messages({ sessionID })).toMatchObject([{ type: "user", skills: results }])
+        expect((yield* sessions.prompt(input)).payload.skills).toEqual(results)
+        expect(calls).toHaveLength(6)
+        expect(reads).toEqual(["public:1"])
+      }).pipe(instances.provide(session))
+    }),
+  )
+})
 const admittedCount = Database.Service.use(({ db }) =>
   db
     .select()

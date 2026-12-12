@@ -717,6 +717,8 @@ function renderComposerEditor(editor: HTMLDivElement, prompt: ComposerPrompt) {
 
       if (part.type === "session") mention.title = part.id
 
+      if (part.type === "model" || part.type === "variant") mention.className = "text-syntax-type"
+
       if (part.type === "agent") mention.dataset.name = part.name
 
       if (part.type === "skill") {
@@ -770,7 +772,7 @@ function parseComposerEditor(editor: HTMLDivElement) {
     const content = element.textContent ?? ""
     const original = mentionParts.get(element)
 
-    if (original?.type === "session") {
+    if (original?.type === "session" || original?.type === "model" || original?.type === "variant") {
       parts.push({ ...original, content, start: position, end: position + content.length })
       position += content.length
 

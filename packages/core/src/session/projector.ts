@@ -1273,6 +1273,7 @@ function projectSession(
             id: input.id,
             type: "user",
             metadata: input.payload.metadata,
+            selection: input.payload.selection,
             text: input.payload.text,
             files: input.payload.files,
             agents: input.payload.agents,

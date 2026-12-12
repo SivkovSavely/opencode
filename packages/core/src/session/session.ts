@@ -24,6 +24,7 @@ import {
   InboxConflictError,
   NotFoundError,
   PromptConflictError,
+  SelectionError,
   ShellStartError,
   SyntheticConflictError,
 } from "./error.js"
@@ -32,6 +33,7 @@ import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
+import { SessionSelection } from "./selection.js"
 import { CodeModeRepl } from "../codemode/repl.js"
 import { ManagedInput } from "./managed-input.js"
 import { SessionRevert } from "./revert.js"
@@ -184,7 +186,13 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     inboxID: SessionMessage.ID,
   ) {
-    yield* mutatePending(sessionID, inboxID, admission.steer)
+    let enqueued: number | undefined
+    yield* mutatePending(sessionID, inboxID, (input) =>
+      admission.steer(input, (seq) => {
+        enqueued = seq
+      }),
+    )
+    if (enqueued !== undefined) execution.steer?.(sessionID, enqueued)
     yield* execution.wake(sessionID, true)
   }, Effect.uninterruptible)
   const queueInbox = Effect.fn("Session.queueInbox")(
@@ -202,6 +210,7 @@ export const make = Effect.fn("Session.make")(function* () {
           yield* restore(execution.awaitPrepared(sessionID))
           const session = yield* get(sessionID)
           yield* requireOpen(session)
+          let enqueued: number | undefined
           const admitted = yield* Effect.gen(function* () {
             const existing = yield* admission.reconcile({
               id: messageID,
@@ -213,33 +222,77 @@ export const make = Effect.fn("Session.make")(function* () {
             // Preparation, the staged revert commit and admission share one acquisition of the session's location
             // services, so projections see its config whoever called prompt.
             return yield* Effect.gen(function* () {
-              const item = managed
+              const live = (delivery?: SessionInbox.Delivery) =>
+                input.resume !== false && delivery !== "queue" && execution.live
+                  ? execution.live(sessionID)
+                  : Effect.undefined
+              const initial = managed ? undefined : yield* live(input.delivery)
+              const first = managed
+                ? undefined
+                : yield* restore(SessionSelection.capture(session, input.selection, initial))
+              const prepared = managed
                 ? {
                     type: "user" as const,
                     payload: SessionInbox.UserPayload.make({ text: input.text }),
                     delivery: "steer" as const,
                   }
-                : yield* restore(SessionPrompt.prepare({ session, messageID, input }))
+                : yield* restore(SessionPrompt.prepare({ session, agent: first?.agent, messageID, input }))
               // Commit a staged revert only after preparation succeeds, before admitting new work.
               if (session.revert) yield* SessionRevert.commit(bus, session)
-              return yield* admission.admit({
-                id: messageID,
-                sessionID: session.id,
-                item,
-                // Keep the first hook-prepared child input with the exact receipt.
-                commit: () =>
-                  database.db
-                    .update(SessionChildTable)
-                    .set({ prepared: item.payload })
-                    .where(
-                      and(
-                        eq(SessionChildTable.prompt_id, messageID),
-                        eq(SessionChildTable.child_id, session.id),
-                        isNull(SessionChildTable.prepared),
-                      ),
-                    )
-                    .pipe(Effect.orDie, Effect.asVoid),
-              })
+              const stale = new Error("Prompt selection changed")
+              for (let attempt = 0; attempt < 32; attempt++) {
+                const current = attempt === 0 ? session : yield* get(sessionID)
+                if (
+                  current.location.directory !== session.location.directory ||
+                  current.location.workspaceID !== session.location.workspaceID
+                )
+                  return yield* new SelectionError({ message: "Session moved during prompt preparation" })
+                const source = attempt === 0 ? initial : yield* live(prepared.delivery)
+                const selection =
+                  managed || attempt === 0
+                    ? first
+                    : yield* restore(SessionSelection.capture(current, input.selection, source))
+                if (selection?.agent !== first?.agent && prepared.payload.skills?.length)
+                  return yield* new SelectionError({ message: "Skill agent changed during prompt preparation" })
+                const item = selection ? { ...prepared, payload: { ...prepared.payload, selection } } : prepared
+                const admitted = yield* admission
+                  .admit({
+                    id: messageID,
+                    sessionID: session.id,
+                    item,
+                    validate: managed
+                      ? undefined
+                      : (seq) =>
+                          Effect.gen(function* () {
+                            const stored = yield* store.get(sessionID)
+                            if (
+                              !stored ||
+                              stored.location.directory !== session.location.directory ||
+                              stored.location.workspaceID !== session.location.workspaceID ||
+                              !SessionSelection.same(stored, current) ||
+                              !SessionSelection.same(yield* live(prepared.delivery), source)
+                            )
+                              return yield* Effect.die(stale)
+                            enqueued = seq
+                          }),
+                    // Keep the first hook-prepared child input with the exact receipt.
+                    commit: () =>
+                      database.db
+                        .update(SessionChildTable)
+                        .set({ prepared: item.payload })
+                        .where(
+                          and(
+                            eq(SessionChildTable.prompt_id, messageID),
+                            eq(SessionChildTable.child_id, session.id),
+                            isNull(SessionChildTable.prepared),
+                          ),
+                        )
+                        .pipe(Effect.orDie, Effect.asVoid),
+                  })
+                  .pipe(Effect.catchDefect((error) => (error === stale ? Effect.undefined : Effect.die(error))))
+                if (admitted) return admitted
+              }
+              return yield* new SelectionError({ message: "Prompt selection kept changing during admission" })
             }).pipe(
               instances.provide(session),
               Effect.provideService(Database.Service, database),
@@ -249,7 +302,10 @@ export const make = Effect.fn("Session.make")(function* () {
             Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
           )
           yield* SessionRetirement.assertOpen(database.db, sessionID)
-          if (input.resume !== false) yield* execution.wake(sessionID, true)
+          if (input.resume !== false) {
+            if (admitted.delivery === "steer" && enqueued !== undefined) execution.steer?.(sessionID, enqueued)
+            yield* execution.wake(sessionID, true)
+          }
           // Checkpoint an accepted handoff before observing cancellation. Prompt preparation above stays interruptible.
           if (onAccepted) yield* onAccepted
           return admitted

@@ -1,9 +1,19 @@
 export * as PromptInput from "./prompt-input.js"
 
 import { Schema } from "effect"
+import { Model } from "./model.js"
 import { AgentAttachment, FileSource, PromptMention } from "./prompt.js"
 import { optional } from "./schema.js"
 import { Skill } from "./skill.js"
+
+export interface Selection extends Schema.Schema.Type<typeof Selection> {}
+export const Selection = Schema.Struct({
+  model: Model.Ref.pipe(optional),
+  variant: Schema.NullOr(Model.VariantID).pipe(optional),
+}).annotate({
+  identifier: "PromptInput.Selection",
+  description: "One-shot choice. Omitted fields inherit; null variant requests the provider default.",
+})
 
 export interface FileAttachment extends Schema.Schema.Type<typeof FileAttachment> {}
 export const FileAttachment = Schema.Struct({

@@ -1,11 +1,19 @@
 import { expect, test } from "bun:test"
 import { catalogue, copy } from "./catalogue"
 
-test("each surviving baseline feature has one guide entry with complete English copy", () => {
-  const baseline = Array.from({ length: 35 }, (_, i) => `F${String(i + 1).padStart(3, "0")}`)
+test("guide IDs are unique, cover surviving features and have complete English copy", () => {
   const ids = catalogue.flatMap<string>((entry) => entry.ids)
 
-  expect(ids.sort()).toEqual(baseline.filter((id) => id !== "F019" && id !== "F027"))
+  expect(new Set(ids).size).toBe(ids.length)
+
+  for (const id of ids) expect(id).toMatch(/^F\d{3}$/)
+
+  for (const id of ["F019", "F027", "F037", "F038", "F039"]) expect(ids).not.toContain(id)
+
+  for (let i = 1; i <= 36; i++) {
+    if (i !== 19 && i !== 27) expect(ids).toContain(`F${String(i).padStart(3, "0")}`)
+  }
+
   expect(catalogue.find((entry) => entry.ids.some((id) => id === "F007"))?.ids[0]).toBe("F006")
 
   const keys = catalogue.flatMap((entry) =>

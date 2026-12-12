@@ -4,20 +4,32 @@ import { Command } from "@opencode/schema/command"
 import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { Session } from "@opencode/schema/session"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
-import type { Agent } from "@opencode/schema/agent"
-import type { Model } from "@opencode/schema/model"
+import type { Agent } from "./agent.js"
+import type { Model } from "./model.js"
 import type { PromptMention } from "@opencode/schema/prompt"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Bus } from "./bus.js"
 import { State } from "./state.js"
 import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
+import { SessionSelection } from "./session/selection.js"
+import type { SessionRunnerModel } from "./session/runner/model.js"
 
 export const Info = Command.Info
 export type Info = Command.Info
 export { Event } from "@opencode/schema/command"
 
+export const capture = Effect.gen(function* () {
+  const services = yield* Effect.context<Agent.Service | Model.Service | SessionRunnerModel.Service>()
+  return (session: Session.Info, selection?: PromptInput.Selection) =>
+    SessionSelection.capture(session, selection).pipe(Effect.provide(services))
+})
+
 export interface Invocation {
+  readonly capture?: Effect.Success<typeof capture>
+  /** Queue fallback, not an authored override of command or command-agent defaults. */
+  readonly capturedParent?: Session.Info
+  readonly selection?: PromptInput.Selection
   readonly sessionID: Session.ID
   readonly prompt: PromptInput.Prompt
   readonly delivery: SessionInbox.Delivery

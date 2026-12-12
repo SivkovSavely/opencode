@@ -15,6 +15,9 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionMessage } from "@opencode/core/session/message"
+import { SessionQueueSelection } from "@opencode/core/session/queue-selection"
 import { SessionQueueProcess } from "@opencode/core/session/queue-process"
 import { SessionQueueDecisionTable, SessionQueueEntryTable } from "@opencode/core/session/queue.sql"
 import { testEffect } from "./lib/effect"
@@ -51,6 +54,194 @@ const setup = Effect.gen(function* () {
 })
 
 describe("strict experimental queue storage", () => {
+  for (const action of ["requeue", "delete"] as const)
+    it.effect(`concurrent conversions require refetch and ${action} reveals only surviving steers`, () =>
+      Effect.gen(function* () {
+        const queue = yield* setup
+        const { db } = yield* Database.Service
+        const ids = ["low", "high"]
+        for (const id of ids)
+          yield* queue.submit(scope, { id, payload, selection: { variant: Model.VariantID.make(id) } })
+        const revision = (yield* queue.snapshot(scope)).revision
+        const claim = (id: string, revision: number) =>
+          queue.claim(scope, { id, owner: "fixture", intent: id, delivery: "queue", revision })
+        const claims = yield* Effect.all(
+          ids.map((id) => claim(id, revision)),
+          { concurrency: "unbounded" },
+        )
+        const winners = claims.filter((entry) => entry !== undefined)
+        expect(winners).toHaveLength(1)
+        const first = winners[0]
+        const other = first.id === "low" ? "high" : "low"
+        const stage = Effect.fnUntraced(function* (entry: SessionQueue.Entry, seq: number) {
+          const messageID = SessionMessage.ID.create()
+          const selection = { agent: entry.payload.agent, model: entry.payload.model }
+          const item = { type: "user", delivery: "steer", payload: { text: payload.text, selection } } as const
+          yield* SessionInbox.projectAdmitted(db, {
+            id: messageID,
+            sessionID: scope.sessionID,
+            item,
+            enqueuedSeq: seq,
+            timeCreated: seq,
+          })
+          yield* queue.stage(scope, {
+            id: entry.id,
+            owner: "fixture",
+            intent: entry.id,
+            messageID,
+            prepared: { kind: "prompt", selection, item },
+          })
+          return messageID
+        })
+        const older = yield* stage(first, 1)
+        expect(yield* claim(other, revision).pipe(Effect.flip)).toMatchObject({ code: "conflict" })
+        const second = yield* claim(other, (yield* queue.snapshot(scope)).revision)
+        if (!second) return yield* Effect.die("Refetched conversion did not acquire the queue")
+        const newer = yield* stage(second, 2)
+        expect((yield* queue.read(scope, other)).prepared?.selection.model.variant).toBe(Model.VariantID.make(other))
+        const withdraw = Effect.fnUntraced(function* (id: string, messageID: SessionMessage.ID) {
+          const revision = (yield* queue.snapshot(scope)).revision
+          yield* queue.update(scope, {
+            revision,
+            mutation: action === "delete" ? { action, id } : { action: "convert", id, delivery: "queue" },
+          })
+          yield* SessionInbox.projectCancelled(db, { sessionID: scope.sessionID, id: messageID })
+          expect(yield* claim(id, revision).pipe(Effect.flip)).toMatchObject({ code: "conflict" })
+        })
+        yield* withdraw(other, newer)
+        expect(yield* SessionInbox.find(db, newer)).toBeUndefined()
+        const survivor = yield* queue.claim(scope, { owner: "fixture", intent: "consume", delivery: "steer" })
+        expect(survivor).toMatchObject({ id: first.id, messageID: older, payload: { model: { variant: first.id } } })
+        if (!survivor) return yield* Effect.die("Missing surviving steer")
+        expect(
+          yield* queue
+            .update(scope, {
+              revision: (yield* queue.snapshot(scope)).revision,
+              mutation: { action: "delete", id: survivor.id },
+            })
+            .pipe(Effect.flip),
+        ).toMatchObject({ code: "conflict" })
+        yield* queue.deliver(scope, { id: survivor.id, owner: "fixture", intent: "consume", messageID: older })
+        expect(yield* queue.claim(scope, { owner: "fixture", intent: "next", delivery: "steer" })).toBeUndefined()
+        const remaining = (yield* queue.snapshot(scope)).items
+        expect(remaining.map((row) => [row.delivery, row.payload.model.variant])).toEqual(
+          action === "delete" ? [] : [["queue", Model.VariantID.make(other)]],
+        )
+      }),
+    )
+
+  it.effect("native conversion, requeue and deletion expose only the newest eligible selection", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const { db } = yield* Database.Service
+      const sessionID = scope.sessionID
+      const ids = [SessionMessage.ID.create(), SessionMessage.ID.create()]
+      const latest = SessionInbox.latestSelection(db, sessionID, new Set(ids))
+      for (const [index, id] of ids.entries()) {
+        const model = { ...payload.model, variant: Model.VariantID.make(index === 0 ? "low" : "high") }
+        yield* SessionInbox.projectAdmitted(db, {
+          id,
+          sessionID,
+          enqueuedSeq: index + 1,
+          timeCreated: index,
+          item: {
+            type: "user",
+            delivery: "queue",
+            payload: { text: payload.text, selection: { agent: payload.agent, model } },
+          },
+        })
+      }
+      expect(yield* latest).toBeUndefined()
+      yield* Effect.all(
+        ids.map((id) => SessionInbox.projectDeliveryChanged(db, { sessionID, id, delivery: "steer" })),
+        { concurrency: "unbounded" },
+      )
+      expect((yield* latest)?.model.variant).toBe(Model.VariantID.make("high"))
+      yield* SessionInbox.projectDeliveryChanged(db, { sessionID, id: ids[1], delivery: "queue" })
+      expect((yield* latest)?.model.variant).toBe(Model.VariantID.make("low"))
+      yield* SessionInbox.projectDeliveryChanged(db, { sessionID, id: ids[1], delivery: "steer" })
+      expect((yield* latest)?.model.variant).toBe(Model.VariantID.make("high"))
+      yield* SessionInbox.projectCancelled(db, { sessionID, id: ids[1] })
+      expect((yield* latest)?.model.variant).toBe(Model.VariantID.make("low"))
+      yield* SessionInbox.projectCancelled(db, { sessionID, id: ids[0] })
+      expect(yield* latest).toBeUndefined()
+    }),
+  )
+
+  it.effect("strict selection freezes prompt model and Default through conversion", () =>
+    Effect.gen(function* () {
+      const queue = yield* setup
+      const high = Model.VariantID.make("high")
+      const model = { ...payload.model, id: Model.ID.make("explicit") }
+      const first = yield* queue.submit(scope, {
+        id: "explicit",
+        payload: { ...payload, model: { ...payload.model, variant: high } },
+        selection: { model: { ...model, variant: high }, variant: null },
+      })
+      expect(first.payload.model).toEqual(model)
+      const fence = { id: first.id, owner: "fixture", intent: "convert" }
+      yield* queue.claim(scope, { ...fence, revision: 1, delivery: "queue" })
+      yield* queue.stage(scope, {
+        ...fence,
+        messageID: SessionMessage.ID.create(),
+        prepared: {
+          kind: "prompt",
+          selection: { agent: payload.agent, model: first.payload.model },
+          item: { type: "user", delivery: "steer", payload: { text: payload.text } },
+        },
+      })
+      expect((yield* queue.snapshot(scope)).items[0]?.payload.model).toEqual(model)
+      expect((yield* queue.read(scope, first.id)).selection?.variant).toBeNull()
+    }),
+  )
+
+  it.effect("strict selection gives command and agent defaults priority only for the matching model", () =>
+    Effect.sync(() => {
+      const low = Model.VariantID.make("low")
+      const high = Model.VariantID.make("high")
+      const agent = { ...payload.model, variant: high }
+      const command = { ...payload.model, variant: low }
+      const saved = { ...payload.model, id: Model.ID.make("saved") }
+      expect(SessionQueueSelection.resolve(saved, {}, command, agent)).toEqual(command)
+      expect(SessionQueueSelection.resolve(saved, {}, payload.model, agent)).toEqual(agent)
+      expect(SessionQueueSelection.resolve(saved, { variant: null }, command, agent)).toEqual(payload.model)
+      expect(SessionQueueSelection.resolve(saved, { model: saved }, command, agent)).toEqual(saved)
+      expect(SessionQueueSelection.resolve(saved, { variant: high }, command, agent)).toEqual(agent)
+    }),
+  )
+
+  it.effect("strict selection survives a changed retry without replacing the saved parent", () =>
+    Effect.gen(function* () {
+      const queue = yield* setup
+      const selection = { model: { ...payload.model, id: Model.ID.make("child") }, variant: null }
+      const command = { ...payload, kind: "command" as const, command: "task", arguments: "inspect" }
+      const first = yield* queue.submit(scope, { id: "task", payload: command, selection })
+      expect(first.payload.model).toEqual(payload.model)
+      expect(yield* queue.read(scope, first.id)).toMatchObject({ selection })
+      const retry = yield* queue.submit(scope, {
+        id: first.id,
+        payload: { ...command, arguments: "different" },
+        selection: { variant: Model.VariantID.make("missing") },
+      })
+      expect(retry).toEqual(first)
+      expect(yield* queue.submit(scope, { id: first.id, payload }).pipe(Effect.flip)).toMatchObject({
+        code: "conflict",
+      })
+      expect((yield* queue.snapshot(scope)).revision).toBe(1)
+    }),
+  )
+
+  it.effect("strict selection is refused before managed admission", () =>
+    Effect.gen(function* () {
+      const queue = yield* setup
+      const result = yield* queue
+        .submit(scope, { id: "managed", payload, selection: { variant: null } })
+        .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.result)
+      expect(result).toMatchObject({ _tag: "Failure", failure: { code: "forbidden" } })
+      expect((yield* queue.snapshot(scope)).items).toEqual([])
+    }),
+  )
+
   it.effect("queue receipt and occurrence association commit or roll back together before invalidation", () =>
     Effect.gen(function* () {
       yield* setup
@@ -513,6 +704,8 @@ describe("strict experimental queue storage", () => {
     "a real SQLite file preserves controls, receipts and reservations after close and reopen",
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()
+      const model = { ...payload.model, id: Model.ID.make("retained-model") }
+      const selection = { model, variant: null }
       const layer = () =>
         AppNodeBuilder.build(
           LayerNode.group([Database.configured({ path: path.join(directory.path, "queue.sqlite") })]),
@@ -520,7 +713,7 @@ describe("strict experimental queue storage", () => {
       const before = yield* setup.pipe(
         Effect.flatMap((queue) =>
           Effect.gen(function* () {
-            yield* queue.submit(scope, { id: "retained", payload })
+            yield* queue.submit(scope, { id: "retained", payload, selection })
             yield* queue.submit(scope, { id: "deleted", payload })
             yield* queue.update(scope, { revision: 2, mutation: { action: "delete", id: "deleted" } })
             yield* queue.claim(scope, {
@@ -540,6 +733,9 @@ describe("strict experimental queue storage", () => {
         const database = yield* Database.Service
         const queue = SessionQueueStore.make(database.db)
         expect(yield* queue.snapshot(scope)).toEqual(before)
+        const retained = yield* queue.read(scope, "retained")
+        expect(retained.selection).toEqual(selection)
+        expect(retained.payload.model).toEqual(model)
         expect((yield* queue.submit(scope, { id: "deleted", payload })).state).toBe("deleted")
         expect((yield* queue.snapshot(scope)).revision).toBe(before.revision)
         expect(

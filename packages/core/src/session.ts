@@ -251,6 +251,7 @@ export interface Interface {
   readonly command: (input: {
     sessionID: SessionSchema.ID
     command: string
+    selection?: PromptInput.Selection
     text: string
     files?: PromptInput.Prompt["files"]
     agents?: PromptInput.Prompt["agents"]

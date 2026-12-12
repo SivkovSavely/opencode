@@ -38,7 +38,7 @@ import { SessionSchema } from "./schema.js"
 import { SessionStored } from "./stored.js"
 import { SessionInboxTable, SessionMessageTable } from "./sql.js"
 import { SessionHistory } from "./history.js"
-import { SessionQueueEntryTable } from "./queue.sql.js"
+import { SessionQueueControlTable, SessionQueueEntryTable } from "./queue.sql.js"
 import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
 
 // Compatibility steers remain visible through the native inbox, but only the
@@ -147,6 +147,7 @@ const promotedFromMessage = Effect.fn("SessionInbox.promotedFromMessage")(functi
       type: "user",
       payload: UserPayload.make({
         text: message.text,
+        selection: message.selection,
         files: message.files,
         agents: message.agents,
         skills: message.skills,
@@ -207,6 +208,8 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly item: Item & { readonly type: Type }
+    /** Only new admissions need to validate the snapshot used during preparation. */
+    readonly validate?: (seq: number) => Effect.Effect<void>
     /** SQL-only receipt/guard, committed with admission (including an idempotent retry). */
     readonly commit?: () => Effect.Effect<void>
   }) {
@@ -246,6 +249,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
             .pipe(Effect.catchTag("SqlError", Effect.die))
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
     if (existing !== undefined) return yield* reuse(existing)
+    const validate = request.validate
     const admitted = yield* bus
       .publish(
         SessionEvent.InboxEnqueued,
@@ -254,7 +258,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
           sessionID: request.sessionID,
           item: request.item,
         },
-        { commit },
+        { commit: validate ? (seq) => validate(seq).pipe(Effect.andThen(commit ?? (() => Effect.void))) : commit },
       )
       .pipe(
         Effect.map((event) =>
@@ -270,7 +274,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
             defect instanceof RuntimeDrainingError
               ? Effect.fail(defect)
               : defect instanceof LifecycleConflict
-                ? find(db, request.id).pipe(
+                ? reconcile({ ...request, type: request.item.type, delivery: request.item.delivery }).pipe(
                     Effect.flatMap((stored) =>
                       stored === undefined || !matches(stored, { ...request, type: request.item.type })
                         ? Effect.fail(defect)
@@ -352,7 +356,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     ),
   )
 
-  const steer = Effect.fn("SessionInbox.steer")((input: PendingRef) =>
+  const steer = Effect.fn("SessionInbox.steer")((input: PendingRef, record?: (seq: number) => void) =>
     publishMutation(
       input,
       bus.publish(
@@ -362,7 +366,19 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
           inboxID: input.id,
           delivery: "steer",
         },
-        { commit: () => unowned(input) },
+        {
+          commit: () => Effect.gen(function* () {
+            yield* unowned(input)
+            if (!record) return
+            const row = yield* db
+              .select({ seq: SessionInboxTable.enqueued_seq })
+              .from(SessionInboxTable)
+              .where(eq(SessionInboxTable.id, input.id))
+              .get()
+              .pipe(Effect.orDie)
+            if (row) record(row.seq)
+          }),
+        },
       ),
     ),
   )
@@ -632,6 +648,43 @@ const listRows = (db: DatabaseService, sessionID: SessionSchema.ID) =>
     .all()
     .pipe(Effect.orDie)
 
+export const latestSelection: (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  eligible?: ReadonlySet<number>,
+) => Effect.Effect<SessionMessage.Selection | undefined> = Effect.fn("SessionInbox.latestSelection")(function* (
+  db,
+  sessionID,
+  eligible,
+) {
+  const rows = yield* db
+    .select({
+      seq: SessionInboxTable.enqueued_seq,
+      payload: SessionInboxTable.payload,
+      // Converted steers participate in inheritance, never in native promotion.
+      converted: sql<number>`exists (select 1 from ${SessionQueueEntryTable}
+        inner join ${SessionQueueControlTable} on ${SessionQueueControlTable.session_id} = ${SessionQueueEntryTable.session_id}
+        where ${SessionQueueEntryTable.message_id} = ${SessionInboxTable.id}
+        and ${SessionQueueEntryTable.session_id} = ${SessionInboxTable.session_id}
+        and ${SessionQueueEntryTable.delivery} = 'steer' and ${SessionQueueEntryTable.state} = 'pending'
+        and ${SessionQueueControlTable.blocked} = 0)`,
+    })
+    .from(SessionInboxTable)
+    .where(
+      and(
+        eq(SessionInboxTable.session_id, sessionID),
+        eq(SessionInboxTable.type, "user"),
+        eq(SessionInboxTable.delivery, "steer"),
+      ),
+    )
+    .orderBy(asc(SessionInboxTable.enqueued_seq))
+    .all()
+    .pipe(Effect.orDie)
+  const row = rows.findLast((row) => row.converted || eligible?.has(row.seq))
+  if (row && "selection" in row.payload && row.payload.selection)
+    return Schema.decodeUnknownSync(SessionMessage.Selection)(row.payload.selection)
+})
+
 export const list = Effect.fn("SessionInbox.list")(function* (db: DatabaseService, sessionID: SessionSchema.ID) {
   return (yield* SessionBlob.hydrateInbox(db, yield* listRows(db, sessionID))).map(fromRow)
 })
@@ -668,6 +721,7 @@ export const moveIDs = Effect.fn("SessionInbox.moveIDs")(function* (db: Database
 
 /** A pending prompt, promoted by id. */
 export type Prompt = {
+  readonly selection?: SessionMessage.Selection
   readonly id: SessionMessage.ID
   readonly type: "user" | "synthetic"
   readonly delivery: Delivery
@@ -896,5 +950,7 @@ const promotion = (
 ): Promotion => {
   if (row.type === "move") return { id: row.id, type: "move", delivery: row.delivery, payload: decodeMove(row.payload) }
   if (row.type === "compaction") return { id: row.id, type: "compaction", delivery: row.delivery }
+  if (row.type === "user" && "selection" in row.payload && row.payload.selection)
+    return { id: row.id, type: row.type, delivery: row.delivery, selection: Schema.decodeUnknownSync(SessionMessage.Selection)(row.payload.selection) }
   return { id: row.id, type: row.type, delivery: row.delivery }
 }

@@ -42,7 +42,12 @@ export const Plugin = define({
           prepare: (input) => Effect.succeed({ prompt: expand(input) }),
           execute: (input) =>
             ctx.session
-              .prompt({ ...expand(input), sessionID: input.sessionID, delivery: input.delivery })
+              .prompt({
+                ...expand(input),
+                sessionID: input.sessionID,
+                delivery: input.delivery,
+                selection: input.selection,
+              })
               .pipe(Effect.asVoid),
         })
       }
@@ -74,7 +79,9 @@ export const Plugin = define({
               ),
             })
             .pipe(
-              Effect.mapError((error) => new Error(`MCP prompt ${prompt.server}:${prompt.name} failed: ${error.message}`)),
+              Effect.mapError(
+                (error) => new Error(`MCP prompt ${prompt.server}:${prompt.name} failed: ${error.message}`),
+              ),
             )
           if (!result) return yield* Effect.fail(new Error(`MCP prompt not found: ${prompt.server}:${prompt.name}`))
           return {
@@ -94,7 +101,12 @@ export const Plugin = define({
           execute: (input) =>
             prepare(input).pipe(
               Effect.flatMap(({ prompt }) =>
-                ctx.session.prompt({ ...prompt, sessionID: input.sessionID, delivery: input.delivery }),
+                ctx.session.prompt({
+                  ...prompt,
+                  sessionID: input.sessionID,
+                  delivery: input.delivery,
+                  selection: input.selection,
+                }),
               ),
               Effect.asVoid,
             ),

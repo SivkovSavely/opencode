@@ -11,7 +11,7 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { showToast } from "@/shell/notifications/toast"
 import { DialogQueue } from "@/session/dialog-queue"
 import { pendingQueue, queuePreview, queueSnapshot } from "@/session/queue-state"
-import type { ComposerAdapter, ComposerSession } from "./adapter"
+import type { ComposerAdapter, ComposerSelection, ComposerSession } from "./adapter"
 import { queueWirePayload } from "./queue-payload"
 import { useLocation } from "@solidjs/router"
 import { sessionHref } from "@/shell/routes/session"
@@ -51,9 +51,14 @@ export function createComposerQueue(adapter: ComposerAdapter) {
   }
 
   return {
-    async admit(session: ComposerSession, payload: SessionQueue.Payload, front: boolean) {
+    async admit(
+      session: ComposerSession,
+      payload: SessionQueue.Payload,
+      front: boolean,
+      selection?: ComposerSelection["inline"],
+    ) {
       const target = scope(session)
-      const key = JSON.stringify([server.scope, target, payload, front])
+      const key = JSON.stringify([server.scope, target, payload, front, ...(selection ? [selection] : [])])
       const fingerprint = `${key.length}:${checksum(key)}`
       const previous = adapter.state.queueRetry.current()
       const receipt = previous?.fingerprint === fingerprint ? previous.id : SessionMessage.ID.create()
@@ -65,7 +70,7 @@ export function createComposerQueue(adapter: ComposerAdapter) {
       const entry = Schema.decodeUnknownSync(SessionQueue.Entry)(
         await server.api.experimental.queue.submit({
           scope: target,
-          input: { id, payload: queueWirePayload(payload), front, delivery: "queue" },
+          input: { id, payload: queueWirePayload(payload), front, delivery: "queue", ...(selection && { selection }) },
         }),
       )
 

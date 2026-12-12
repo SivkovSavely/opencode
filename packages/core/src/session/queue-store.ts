@@ -19,6 +19,7 @@ import {
 import { SessionInboxTable, SessionTable } from "./sql.js"
 import { SessionQueueProcess } from "./queue-process.js"
 import { SessionQueuePrepared } from "./queue-prepared.js"
+import { SessionQueueSelection } from "./queue-selection.js"
 import type { SessionMessage } from "./message.js"
 import { AfterCommit } from "../database/after-commit.js"
 import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
@@ -40,6 +41,11 @@ export type Failure = Error | RuntimeDrainingError
 
 type Row = typeof SessionQueueEntryTable.$inferSelect
 type Fence = { readonly owner: string; readonly intent: string }
+type Check = (request: SessionQueue.Submit) => Effect.Effect<void, Failure>
+
+const admission = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ selection: SessionQueue.Submit.fields.selection })),
+)
 
 const entry = (row: Row): SessionQueue.Entry => ({
   id: row.id,
@@ -53,7 +59,7 @@ const entry = (row: Row): SessionQueue.Entry => ({
   ...(row.effect === null ? {} : { effect: row.effect }),
 })
 
-/** Strict receipts are separate from the native pending-only inbox and its first-admission-wins policy. */
+/** Strict receipts survive promotion and conversion independently of the pending-only inbox. */
 export function make(
   db: Database.Interface["db"],
   changed?: (sessionID: SessionSchema.ID, revision: number) => Effect.Effect<void>,
@@ -179,15 +185,27 @@ export function make(
       input: SessionQueue.Submit,
       /** SQL-only ownership/cursor callback; notifications and wake belong after the admission gate. */
       commit?: (receipt: SessionQueue.Entry, existing: boolean) => Effect.Effect<void, E, R>,
+      check?: Check,
     ) =>
       Effect.gen(function* () {
         const { ManagedTask } = yield* Effect.promise(() => import("./managed-task.js"))
-        yield* ManagedInput.assert(input.payload).pipe(
+        yield* ManagedInput.assert(input).pipe(
+          Effect.andThen(ManagedInput.assert(input.payload)),
           Effect.mapError(
             () => new Error({ code: "forbidden", message: "Managed queue refuses unsafe prompt authority" }),
           ),
         )
         const request = yield* validate(input)
+        // Catalog access stays outside the write transaction. The transaction still arbitrates competing IDs.
+        if (check && (request.selection || (request.payload.kind === "command" && request.payload.selection))) {
+          const previous = yield* db
+            .select({ id: SessionQueueEntryTable.id })
+            .from(SessionQueueEntryTable)
+            .where(eq(SessionQueueEntryTable.id, request.id))
+            .get()
+            .pipe(Effect.orDie)
+          if (!previous) yield* check(request)
+        }
         return transact(
           Effect.gen(function* () {
             yield* ManagedTask.reject(db, scope.sessionID)
@@ -205,7 +223,13 @@ export function make(
               .get()
               .pipe(Effect.orDie)
             if (existing) {
-              if (existing.session_id !== scope.sessionID || existing.identity !== identity)
+              const sameInput =
+                (request.payload.kind === "prompt" || request.payload.kind === "command") &&
+                existing.payload.kind === request.payload.kind &&
+                admission(existing.identity).selection !== undefined &&
+                existing.state !== "deleted" &&
+                !commit
+              if (existing.session_id !== scope.sessionID || (!sameInput && existing.identity !== identity))
                 return yield* new Error({
                   code: "conflict",
                   message: "Queue ID already belongs to another immutable admission",
@@ -222,7 +246,13 @@ export function make(
               id: request.id,
               session_id: scope.sessionID,
               identity,
-              payload: request.payload,
+              payload:
+                request.payload.kind === "prompt" && request.selection
+                  ? {
+                      ...request.payload,
+                      model: SessionQueueSelection.resolve(request.payload.model, request.selection),
+                    }
+                  : request.payload,
               delivery,
               state: "pending",
               position: request.front
@@ -250,7 +280,8 @@ export function make(
       scope: Scope,
       input: SessionQueue.Submit,
       commit?: (receipt: SessionQueue.Entry, existing: boolean) => Effect.Effect<void, E, R>,
-    ) => Effect.flatten(prepareSubmit(scope, input, commit)),
+      check?: Check,
+    ) => Effect.flatten(prepareSubmit(scope, input, commit, check)),
   )
 
   const update = Effect.fn("SessionQueue.update")((scope: Scope, input: SessionQueue.Update) =>
@@ -556,6 +587,7 @@ export function make(
     const row = yield* lookup(scope, id)
     return {
       ...row,
+      selection: admission(row.identity).selection,
       prepared: row.prepared === null ? undefined : Schema.decodeUnknownSync(SessionQueuePrepared.Info)(row.prepared),
     }
   })
@@ -755,6 +787,8 @@ export function validate(input: SessionQueue.Submit) {
       Schema.decodeUnknownSync(Schema.Json)(encoded)
       const request = Schema.decodeUnknownSync(SessionQueue.Submit)(encoded)
       const payload = request.payload
+      if (request.selection && (payload.kind === "shell" || payload.kind === "compact"))
+        throw new Error({ code: "bad-request", message: "Selection requires a queued prompt or command" })
       if (!request.id.trim() || !payload.agent.trim() || !payload.model.id.trim() || !payload.model.providerID.trim())
         throw new Error({ code: "bad-request", message: "Queue IDs, agent and model identity must be nonblank" })
       if (

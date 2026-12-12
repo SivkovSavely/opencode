@@ -10,8 +10,10 @@ import type { Bus } from "../bus.js"
 import type { SessionRunner } from "./runner/index.js"
 
 export interface Interface {
+  readonly check: (sessionID: SessionSchema.ID, request: SessionQueue.Submit) => Effect.Effect<void, unknown>
   readonly prepare: (input: {
     readonly entry: SessionQueue.Entry
+    readonly selection?: SessionQueue.Submit["selection"]
     readonly messageID: SessionMessage.ID
   }) => Effect.Effect<SessionQueuePrepared.Info, unknown>
   readonly execute: (input: {

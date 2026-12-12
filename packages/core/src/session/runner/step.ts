@@ -31,6 +31,7 @@ import { SessionRunnerRetry } from "./retry.js"
 import type { SessionRunner } from "./index.js"
 
 export type Outcome = Data.TaggedEnum<{
+  Replan: {}
   Completed: { readonly needsContinuation: boolean }
   Retry: {
     readonly error: SessionError.Error
@@ -46,6 +47,7 @@ export type Outcome = Data.TaggedEnum<{
 export const Outcome = Data.taggedEnum<Outcome>()
 
 interface Input {
+  readonly current?: Effect.Effect<boolean>
   readonly execution?: SessionRunner.Execution
   readonly isLocationClosed: () => boolean
   /** Why the execution is being interrupted, once it is: `"user"` when someone stopped it. */
@@ -165,6 +167,7 @@ export const make = Effect.gen(function* () {
     // Read to the end, not just the finish event, so the next request can reuse this response.
     // The span covers only the provider stream, so model time separates from tools, which run in this consumer.
     let parkedBeforeSubscription = false
+    let replan = false
     const providerStream = Stream.unwrap(
       (input.execution?.guard ?? Effect.void).pipe(
         Effect.orDie,
@@ -178,7 +181,12 @@ export const make = Effect.gen(function* () {
             ),
           ) ?? Effect.void,
         ),
-        Effect.map(() => llm.stream(input.prepared.request, input.prepared.options)),
+        Effect.andThen(input.current ?? Effect.succeed(true)),
+        Effect.map((current) => {
+          if (current) return llm.stream(input.prepared.request, input.prepared.options)
+          replan = true
+          return Stream.empty
+        }),
       ),
     ).pipe(
       Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
@@ -217,6 +225,7 @@ export const make = Effect.gen(function* () {
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const stream = yield* restore(providerStream).pipe(Effect.exit)
+        if (replan && Exit.isSuccess(stream)) return Outcome.Replan()
         // Drain declined a new attempt; there is no provider work to settle as aborted.
         if (Exit.isFailure(stream) && parkedBeforeSubscription) return yield* Effect.failCause(stream.cause)
         const streamFailure = Option.getOrUndefined(Exit.findErrorOption(stream))

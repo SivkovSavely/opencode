@@ -9901,6 +9901,26 @@
         ],
         "additionalProperties": false
       },
+      "PromptInput.Selection": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "$ref": "#/components/schemas/Model.Ref"
+          },
+          "variant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "description": "One-shot choice. Omitted fields inherit; null variant requests the provider default."
+      },
       "PromptInput.SkillAttachment": {
         "type": "object",
         "properties": {
@@ -12586,6 +12606,9 @@
               "$ref": "#/components/schemas/Prompt.SkillAttachment"
             }
           },
+          "selection": {
+            "$ref": "#/components/schemas/Session.Message.Selection"
+          },
           "metadata": {
             "type": "object"
           }
@@ -13573,6 +13596,22 @@
       "Session.Message.Native": {
         "type": "object"
       },
+      "Session.Message.Selection": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/Agent.ID"
+          },
+          "model": {
+            "$ref": "#/components/schemas/Model.Ref"
+          }
+        },
+        "required": [
+          "agent",
+          "model"
+        ],
+        "additionalProperties": false
+      },
       "Session.Message.Shell": {
         "type": "object",
         "properties": {
@@ -14040,6 +14079,9 @@
               "created"
             ],
             "additionalProperties": false
+          },
+          "selection": {
+            "$ref": "#/components/schemas/Session.Message.Selection"
           },
           "text": {
             "type": "string"
@@ -15592,6 +15634,9 @@
           "id": {
             "type": "string",
             "minLength": 1
+          },
+          "selection": {
+            "$ref": "#/components/schemas/PromptInput.Selection"
           },
           "payload": {
             "$ref": "#/components/schemas/SessionQueue.Payload"
@@ -33101,6 +33146,9 @@
                     "$ref": "#/components/schemas/PromptInput.SkillAttachment"
                   }
                 },
+                "selection": {
+                  "$ref": "#/components/schemas/PromptInput.Selection"
+                },
                 "delivery": {
                   "anyOf": [
                     {
@@ -34387,6 +34435,9 @@
                   "items": {
                     "$ref": "#/components/schemas/PromptInput.SkillAttachment"
                   }
+                },
+                "selection": {
+                  "$ref": "#/components/schemas/PromptInput.Selection"
                 },
                 "metadata": {
                   "type": "object",

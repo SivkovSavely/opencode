@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test"
+import path from "node:path"
+import { tmpdir } from "./fixture/fixture"
 import { createAppFixture } from "./fixture/app"
 import { json } from "./fixture/tui-client"
 import type { TuiInput } from "../src/app"
 import { takeDraft } from "../src/component/prompt/draft-stash"
 
-type SessionInput = { id?: string; location?: { directory: string } }
+type SessionInput = { id: string; location?: { directory: string } }
 
 const location = {
   directory: "/tmp/opencode/packages/tui",
@@ -22,23 +24,34 @@ function sessionInfo(record: SessionInput) {
   }
 }
 
-async function launch(args: TuiInput["args"]) {
+async function launch(args: TuiInput["args"], state?: string, creation?: Promise<void>) {
   // Other app tests can leave a home draft in the process-wide stash, which a later home view would restore.
   takeDraft(undefined)
   const sessions: SessionInput[] = [{ id: "ses_resume" }]
   const prompts: { sessionID: string; text: string }[] = []
+  const created = Promise.withResolvers<SessionInput>()
+  const models: unknown[] = []
   const setup = await createAppFixture({
     args,
+    state,
     config: { animations: false, keybinds: { "session.new": "f6" } },
     fetch: async (url, request) => {
       if (url.pathname === "/api/agent")
         return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
       if (url.pathname === "/api/provider") return json({ location, data: [{ id: "demo", name: "Demo" }] })
       if (url.pathname === "/api/model")
-        return json({ location, data: [{ id: "model", providerID: "demo", name: "Demo Model", variants: [] }] })
+        return json({
+          location,
+          data: [
+            { id: "model", providerID: "demo", name: "Demo Model", variants: [] },
+            { id: "other", providerID: "demo", name: "Other Model", variants: [] },
+          ],
+        })
       if (url.pathname === "/api/session" && request.method === "POST") {
         const record: SessionInput = await request.json()
         sessions.push(record)
+        created.resolve(record)
+        await creation
         return json({ data: sessionInfo(record) })
       }
       if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
@@ -48,6 +61,7 @@ async function launch(args: TuiInput["args"]) {
       }
       if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
         return json({ data: [], cursor: {} })
+      if (/^\/api\/session\/[^/]+\/model$/.test(url.pathname)) models.push(await request.json())
       if (/^\/api\/session\/[^/]+\/(agent|model)$/.test(url.pathname)) return new Response(null, { status: 204 })
       if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
         const record = sessions.find((item) => item.id === url.pathname.split("/")[3])
@@ -57,8 +71,35 @@ async function launch(args: TuiInput["args"]) {
       return undefined
     },
   })
-  return { setup, prompts }
+  return { setup, prompts, models, created: created.promise }
 }
+
+test.each([undefined, "ses_resume"])("startup --model for %s survives disposal", async (sessionID) => {
+  await using state = await tmpdir()
+  const gate = Promise.withResolvers<void>()
+  const run = await launch({ sessionID, model: "demo/other", prompt: "START" }, state.path, gate.promise)
+  const model = { providerID: "demo", id: "other" }
+  {
+    await using setup = run.setup
+    await setup.ready
+    try {
+      if (!sessionID) {
+        expect(await run.created).toMatchObject({ model })
+        expect(run.prompts).toEqual([])
+      }
+    } finally {
+      gate.resolve()
+    }
+    await setup.waitForFrame(() => run.prompts.length === 1)
+    expect(run.models).toEqual([{ model }])
+    expect(run.prompts).toEqual([{ sessionID: sessionID ?? (await run.created).id, text: "START" }])
+  }
+  const preferences = await Bun.file(path.join(state.path, "model.json")).json()
+  const keys = Object.keys(preferences.sessionChoices)
+  expect(keys).toHaveLength(1)
+  expect(JSON.parse(keys[0]).slice(1)).toEqual(["project", run.prompts[0].sessionID])
+  expect(preferences.sessionChoices[keys[0]]).toMatchObject({ agent: "build", providerID: "demo", modelID: "other" })
+})
 
 test("a startup prompt sent to --session is not resubmitted by a later home view", async () => {
   const run = await launch({ sessionID: "ses_resume", prompt: "STARTUP_ONCE" })

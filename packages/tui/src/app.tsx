@@ -429,7 +429,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                         >
                                                           <ThemeErrorToast />
                                                           <ClientMcp />
-                                                          <LocalProvider>
+                                                          <LocalProvider onFlush={(flush) => finalizers.add(flush)}>
                                                             <PromptStashProvider>
                                                               <DialogProvider>
                                                                 <FrecencyProvider>
@@ -692,26 +692,29 @@ function App() {
   const args = useArgs()
   const startupText = args.sessionID || args.continue ? args.takePrompt() : undefined
   const startupPrompt = startupText ? { text: startupText, files: [], agents: [], pasted: [] } : undefined
+  const [destination, setDestination] = createSignal<string>()
+  function arrive(id: string) {
+    if (disposed || renderer.isDestroyed) return
+    if (id) route.navigate({ type: "session", sessionID: id, prompt: startupPrompt })
+    setDestination(id)
+  }
+  createEffect(() => {
+    const id = destination()
+    if (id === undefined || !args.model || local.model.picked()) return
+    if (id && (route.data.type !== "session" || route.data.sessionID !== id || !data.session.get(id)?.projectID)) return
+    if (!id && route.data.type !== "home") return
+    if (!local.model.ready || !local.model.catalogReady || !local.agent.current()) return
+    setDestination(undefined)
+    const model = Model.parse(args.model)
+    if (!local.model.available(model))
+      return toast.show({ variant: "warning", message: `Model not found: ${args.model}` })
+    local.model.set(model, { recent: true })
+  })
   onMount(() => {
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
-      if (args.model) {
-        const { providerID, modelID } = Model.parse(args.model)
-        if (!providerID || !modelID)
-          return toast.show({
-            variant: "warning",
-            message: `Invalid model format: ${args.model}`,
-            duration: 3000,
-          })
-        local.model.set({ providerID, modelID }, { recent: true })
-      }
-      if (args.sessionID && !args.fork) {
-        route.navigate({
-          type: "session",
-          sessionID: args.sessionID,
-          prompt: startupPrompt,
-        })
-      }
+      if (args.sessionID && !args.fork) arrive(args.sessionID)
+      if (!args.sessionID && !args.continue) arrive("")
     })
   })
 
@@ -730,14 +733,15 @@ function App() {
       })
       .then((response) => {
         const match = response.data[0]?.id
-        if (!match) return
+        if (disposed || renderer.isDestroyed) return
+        if (!match) return arrive("")
         if (!args.fork) {
-          route.navigate({ type: "session", sessionID: match, prompt: startupPrompt })
+          arrive(match)
           return
         }
         void client.api.session
           .fork({ sessionID: match })
-          .then((result) => route.navigate({ type: "session", sessionID: result.id, prompt: startupPrompt }))
+          .then((result) => arrive(result.id))
           .catch(toast.error)
       })
       .catch(toast.error)
@@ -750,7 +754,7 @@ function App() {
     forked = true
     void client.api.session
       .fork({ sessionID: args.sessionID })
-      .then((result) => route.navigate({ type: "session", sessionID: result.id, prompt: startupPrompt }))
+      .then((result) => arrive(result.id))
       .catch(toast.error)
   })
 
@@ -823,7 +827,7 @@ function App() {
             ),
           })
           if (agent) local.agent.set(agent.id)
-          if (model) local.model.set(model)
+          if (model) local.model.set(model, { inherited: true })
           dialog.clear()
         },
       },
@@ -850,7 +854,7 @@ function App() {
             ),
           })
           if (agent) local.agent.set(agent.id)
-          if (model) local.model.set(model)
+          if (model) local.model.set(model, { inherited: true })
           dialog.clear()
         },
       },

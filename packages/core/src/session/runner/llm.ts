@@ -27,6 +27,7 @@ import { SessionModelRequest } from "../model-request.js"
 import { SessionModelTransport } from "../model-transport.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
+import { SessionSelection } from "../selection.js"
 import { SessionStore } from "../store.js"
 import { SessionMessageTable } from "../sql.js"
 import { SessionTitle } from "../title.js"
@@ -107,6 +108,7 @@ const layer = Layer.effect(
       // that step, which records the next position, before the next handoff can happen.
       let step = at._tag === "Continue" ? at.step : 1
       let entering = true
+      let saved: SessionSchema.Info | undefined
       if (!isolated && at._tag === "Fresh" && !at.forced) {
         const pending = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
         if (
@@ -292,7 +294,10 @@ const layer = Layer.effect(
               }
               const ready = yield* restore(
                 Effect.gen(function* () {
-                  const selected = yield* prepareContext(sessionID)
+                  const user =
+                    pending._tag === "Promote" ? pending.items.findLast((item) => item.type === "user") : undefined
+                  const preview = user?.selection
+                  const selected = yield* prepareContext(sessionID, preview, user || delivered.prompt ? undefined : saved)
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   const promoted = isolated
                     ? 0
@@ -312,11 +317,18 @@ const layer = Layer.effect(
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
+                  // The last user can change even if the preview survives and the batch size stays the same.
+                  const actual = user && (yield* SessionContext.latestUser(db, sessionID))
+                  const changed =
+                    pending._tag === "Promote" &&
+                    (promoted !== pending.items.length ||
+                      (user && (actual?.id !== user.id || !SessionSelection.same(actual.selection, preview))))
+                  const current =
+                    changed || (promoted > 0 && !preview) ? yield* prepareContext(sessionID) : selected
+                  if (promoted > 0 || delivered.prompt) input.execution?.select?.(current.intent)
                   return {
                     _tag: "Ready" as const,
-                    context: yield* loadContext(
-                      promoted > 0 && selected.intent ? yield* prepareContext(sessionID) : selected,
-                    ),
+                    context: yield* loadContext(current),
                   }
                 }),
               )
@@ -331,7 +343,21 @@ const layer = Layer.effect(
         if (next._tag !== "Ready") return next
         yield* input.execution?.checkpoint ?? Effect.void
         yield* input.execution?.guard ?? Effect.void
-        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason, input.execution)
+        input.execution?.select?.({ agent: next.context.agent.id, model: next.context.model.ref })
+        const continuing = yield* runStep(
+          next.context,
+          step,
+          input.interruption,
+          input.stopReason,
+          input.execution,
+        ).pipe(Effect.tapCause(() => Effect.sync(() => input.execution?.select?.())))
+        if (continuing === "replan") {
+          at = { _tag: "Continue", step }
+          entering = false
+          continue
+        }
+        if (!continuing) input.execution?.select?.()
+        saved = continuing ? next.context.saved : undefined
         if (isolated && !continuing) return DrainResult.Complete()
         step++
         at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
@@ -339,10 +365,14 @@ const layer = Layer.effect(
       }
     })
 
-    const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (sessionID: SessionSchema.ID) {
+    const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (
+      sessionID: SessionSchema.ID,
+      preview?: SessionMessage.Selection,
+      saved?: SessionSchema.Info,
+    ) {
       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
       yield* plugins.awaitActivation
-      const selected = yield* context.select(sessionID)
+      const selected = yield* context.select(sessionID, preview, saved)
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
       return selected
@@ -385,12 +415,13 @@ const layer = Layer.effect(
       let recoverSignature = true
       let recoverContinuation = true
       let retryAttempt: number | undefined
+      let started = false
       while (true) {
         yield* execution?.guard ?? Effect.void
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const loaded =
           initial ??
-          (yield* prepareContext(sessionID).pipe(
+          (yield* prepareContext(sessionID, undefined, first.saved).pipe(
             Effect.flatMap(retryAttempt === undefined ? loadContext : context.load),
           ))
         initial = undefined
@@ -455,6 +486,22 @@ const layer = Layer.effect(
             : undefined
         const outcome = yield* steps
           .attempt({
+            current: Effect.gen(function* () {
+              const stored = yield* store.get(sessionID)
+              if (
+                !stored ||
+                stored.location.directory !== loaded.session.location.directory ||
+                stored.location.workspaceID !== loaded.session.location.workspaceID
+              ) return yield* Effect.interrupt
+              if (lifecycle.isClosed()) return false
+              if (!execution?.recovery && !started) {
+                if ((yield* SessionInbox.boundary(db, sessionID, "steer"))._tag === "Promote") return false
+                if (yield* queue.eligible(sessionID, "steer").pipe(Effect.orDie)) return false
+              }
+              yield* (execution?.guard ?? Effect.void).pipe(Effect.orDie)
+              execution?.select?.({ agent: loaded.agent.id, model: loaded.model.ref })
+              return true
+            }),
             execution,
             isLocationClosed: lifecycle.isClosed,
             interruption,
@@ -513,7 +560,9 @@ const layer = Layer.effect(
           })
           .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd))
         retryAttempt = undefined
+        started = true
         const completed = yield* SessionStep.Outcome.$match(outcome, {
+          Replan: () => Effect.succeed("replan" as const),
           Completed: Effect.fnUntraced(function* (outcome) {
             if (loaded.intent?.format?.type === "json_schema") {
               const response = (yield* store.message(assistantMessageID))?.message
@@ -552,12 +601,14 @@ const layer = Layer.effect(
                 })
             }
             // The Session is about to go idle, which leaves the background summary time to finish.
-            if (!outcome.needsContinuation)
+            if (!outcome.needsContinuation) {
+              execution?.select?.()
               yield* compaction.precompute(
                 store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
                 undefined,
                 execution?.checkpoint,
               )
+            }
             return outcome.needsContinuation
           }),
           Retry: Effect.fnUntraced(function* (outcome) {

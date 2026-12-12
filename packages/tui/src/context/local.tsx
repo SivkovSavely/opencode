@@ -1,7 +1,8 @@
 import { createStore } from "solid-js/store"
 import { dedupeWith } from "effect/Array"
 import { createSimpleContext } from "./helper"
-import { batch, createMemo, onCleanup } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { useClient } from "./client"
 import { useEvent } from "./event"
 import path from "path"
 import { useTuiPaths } from "./runtime"
@@ -13,6 +14,8 @@ import {
   cycleModelVariant,
   favoriteModels,
   modelPreferenceKey,
+  preferenceServer,
+  type SessionChoice,
   normalizeModelVariant,
   recentModels,
   type ModelPreference,
@@ -29,7 +32,7 @@ import { parse } from "../util/model"
 
 export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   name: "Local",
-  init: () => {
+  init: (props: { onFlush?: (flush: () => Promise<void>) => void }) => {
     const data = useData()
     const toast = useToast()
     const theme = useTheme()
@@ -125,7 +128,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             if (route.data.type === "session") setAgentStore("draftBySession", route.data.sessionID, { agent: id })
             // Retain both selections while agent and model commits arrive separately.
             const selected = changed && route.data.type === "session" ? model.current() : undefined
-            if (selected) model.set(selected)
+            if (selected) model.remember()
           })
         },
         move(direction: 1 | -1) {
@@ -169,12 +172,85 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       })
 
       const repository = createModelPreferenceRepository(path.join(paths.state, "model.json"))
+      const server = preferenceServer(useClient().url)
+      const [version, bump] = createSignal(0)
+      const creating = new Map<string, { request: Promise<void>; choice?: SessionChoice; explicit?: boolean }>()
+      const [waiting, setWaiting] = createStore<Record<string, SessionChoice | undefined>>({})
+      const home = new Set<string>()
+      let picked = false
+      let disposed = false
+      onCleanup(() => (disposed = true))
+      const key = (project: string, id: string) => JSON.stringify([server, project, id])
+
+      function persist(id: string, value: SessionChoice) {
+        const pending = creating.get(id)
+        if (pending) {
+          pending.choice = value
+          pending.explicit = true
+          return
+        }
+        const project = data.session.get(id)?.projectID
+        if (!project) return setWaiting(id, value)
+        setWaiting(id, undefined)
+        void repository.saveSession(key(project, id), value).catch((error) => {
+          if (!disposed) toast.error(error)
+        })
+        bump((n) => n + 1)
+      }
+
+      createEffect(() => {
+        for (const [id, value] of Object.entries(waiting)) {
+          if (value && data.session.get(id)?.projectID) persist(id, value)
+        }
+      })
+
+      onCleanup(
+        data.session.onCreate(({ id, request }) => {
+          const current = agent.current()
+          const selection = currentSelection()
+          const initial =
+            route.data.type === "home" && current && selection && home.has(locationAgentKey(current.id))
+              ? { ...selection, agent: current.id }
+              : undefined
+          const settled = request
+            .then(
+              (info) => {
+                const entry = creating.get(id)
+                if (!entry || entry.request !== settled) return
+                creating.delete(id)
+                if (!entry.choice || !info.projectID) return
+                if (!entry.explicit && repository.session(key(info.projectID, id))) return
+                persist(id, entry.choice)
+              },
+              () => creating.delete(id),
+            )
+            .then(() => {})
+          creating.set(id, { request: settled, choice: initial })
+        }),
+      )
+
+      async function flush() {
+        if (creating.size) {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          await Promise.race([
+            Promise.all([...creating.values()].map((item) => item.request)),
+            new Promise<void>((resolve) => (timer = setTimeout(resolve, 250))),
+          ])
+          clearTimeout(timer)
+        }
+        const lost = [...creating.values()].some((item) => item.choice)
+        creating.clear()
+        await repository.flush()
+        if (lost) throw new Error("Session creation did not finish; model preference not saved")
+        if (Object.keys(waiting).length) throw new Error("Session project unavailable; model preference not saved")
+      }
+      props.onFlush?.(flush)
       const pendingSelectionCommits = new Map<string, { agentID: string; selection: string }>()
-      const selectionKey = (value: ModelSelection) =>
-        `${modelPreferenceKey(value)}:${normalizeModelVariant(value.variant) ?? "default"}`
+      const selectionKey = (value: ModelSelection) => JSON.stringify([value.providerID, value.modelID, value.variant])
 
       function applyPreferences(value: ModelPreference) {
         batch(() => {
+          bump((n) => n + 1)
           setPreferences("recent", value.recent)
           setPreferences("favorite", value.favorite)
           setPreferences("variant", value.variant)
@@ -254,17 +330,19 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         const configured = agent.current()?.model
         const fallback = configuredModel()
         const preferred = preferences.variant[modelPreferenceKey(model)]
-        const variant = normalizeModelVariant(
+        const variant =
           preferred ??
-            (configured?.providerID === model.providerID && configured.id === model.modelID
-              ? configured.variant
-              : undefined) ??
-            (fallback?.providerID === model.providerID && fallback.modelID === model.modelID
-              ? fallback.variant
-              : undefined),
-        )
+          (configured?.providerID === model.providerID && configured.id === model.modelID
+            ? configured.variant
+            : undefined) ??
+          (fallback?.providerID === model.providerID && fallback.modelID === model.modelID
+            ? fallback.variant
+            : undefined)
         const info = findModel(model)
-        return { ...model, variant: info?.variants.some((item) => item.id === variant) ? variant : undefined }
+        return {
+          ...model,
+          variant: variant === "default" || info?.variants.some((item) => item.id === variant) ? variant : undefined,
+        }
       }
 
       function durableSelection(sessionID: string): ModelSelection | undefined {
@@ -273,7 +351,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         return {
           providerID: model.providerID,
           modelID: model.id,
-          variant: normalizeModelVariant(model.variant),
+          variant: model.variant,
         }
       }
 
@@ -281,15 +359,26 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         const current = agent.current()
         if (!current) return
         const session = data.session.get(sessionID)
+        version()
+        const saved = session?.projectID && repository.session(key(session.projectID, sessionID))
+        const preferred =
+          saved && saved.agent === current.id
+            ? { providerID: saved.providerID, modelID: saved.modelID, variant: saved.variant }
+            : undefined
         const selected =
           selectionState.selectionBySessionAgent[sessionID]?.[current.id] ??
+          preferred ??
           (!session?.agent || session.agent === current.id ? durableSelection(sessionID) : undefined)
         if (selected) {
           const info = models()?.find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
           return {
             ...selected,
             variant:
-              !info || info.variants.some((variant) => variant.id === selected.variant) ? selected.variant : undefined,
+              selected.variant === "default" ||
+              !info ||
+              info.variants.some((variant) => variant.id === selected.variant)
+                ? selected.variant
+                : undefined,
           }
         }
         const model = newSessionModel()
@@ -306,6 +395,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       function setSessionDraft(sessionID: string, selection: ModelSelection) {
         const current = agent.current()
         if (!current) return
+        persist(sessionID, { ...selection, agent: current.id })
         const durable = durableSelection(sessionID)
         const session = data.session.get(sessionID)
         setSessionSelection(
@@ -319,7 +409,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         )
       }
 
-      function selectModel(model: ModelPreferenceModel) {
+      function selectModel(model: ModelPreferenceModel, explicit = true) {
+        if (explicit) picked = true
         if (route.data.type === "session") {
           const sessionID = route.data.sessionID
           const current = sessionSelection(sessionID)
@@ -333,6 +424,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         }
         const current = agent.current()
         if (!current) return false
+        if (explicit) home.add(locationAgentKey(current.id))
+        else home.delete(locationAgentKey(current.id))
         setSelectionState("newSessionModelByLocationAgent", locationAgentKey(current.id), model)
         return true
       }
@@ -361,12 +454,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       onCleanup(
         event.on("session.deleted", (evt) => {
           pendingSelectionCommits.delete(evt.data.sessionID)
+          setWaiting(evt.data.sessionID, undefined)
           setSelectionState("selectionBySessionAgent", evt.data.sessionID, undefined)
         }),
       )
 
       return {
         current: currentModel,
+        flush,
+        picked() {
+          return picked
+        },
         selection: currentSelection,
         remember() {
           const current = agent.current()
@@ -466,10 +564,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           setPreferences("recent", recentModels(next, preferences.recent))
           void repository.addRecent(next).catch(() => undefined)
         },
-        set(model: { providerID: string; modelID: string }, options?: { recent?: boolean }) {
+        set(model: { providerID: string; modelID: string }, options?: { recent?: boolean; inherited?: boolean }) {
           batch(() => {
             if (!isModelValid(model)) return
-            if (!selectModel(model)) return
+            if (!selectModel(model, !options?.inherited)) return
             if (options?.recent) {
               setPreferences("recent", recentModels(model, preferences.recent))
               void repository.addRecent(model).catch(() => undefined)
@@ -491,7 +589,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             return currentSelection()?.variant
           },
           current() {
-            return this.selected()
+            return normalizeModelVariant(this.selected())
           },
           list() {
             const m = currentSelection()
@@ -501,9 +599,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           set(value: string | undefined) {
             const m = currentSelection()
             if (!m) return
+            picked = true
             if (route.data.type === "session") {
-              setSessionDraft(route.data.sessionID, { ...m, variant: normalizeModelVariant(value) })
+              setSessionDraft(route.data.sessionID, { ...m, variant: value ?? "default" })
+              return
             }
+            const current = agent.current()
+            if (current) home.add(locationAgentKey(current.id))
             setPreferences("variant", modelPreferenceKey(m), value ?? "default")
             void repository.saveVariant(m, value).catch(() => undefined)
           },

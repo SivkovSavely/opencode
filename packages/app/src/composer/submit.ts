@@ -14,6 +14,7 @@ import {
   pathAttachmentReferences,
   promptLength,
   serializePrompt,
+  withoutControls,
 } from "./prompt-parts"
 import type {
   ComposerAdapter,
@@ -108,7 +109,12 @@ const waiting = new Map<string, Set<Gate>>()
 type ComposerSubmitInput = {
   queue?: {
     manage: (intent: Exclude<QueueCommand.Result, { type: "enqueue" }>, session?: ComposerSession) => Promise<boolean>
-    admit: (session: ComposerSession, payload: SessionQueue.Payload, front: boolean) => Promise<void>
+    admit: (
+      session: ComposerSession,
+      payload: SessionQueue.Payload,
+      front: boolean,
+      selection?: ComposerSelection["inline"],
+    ) => Promise<void>
     success: (session: ComposerSession) => void
   }
   adapter: ComposerAdapter
@@ -279,6 +285,13 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     }
 
     if (effect.type === "command.run") {
+      // Client commands accept text only. Refuse before switching or clearing the draft.
+      if (effect.selection.inline) {
+        input.notify.failed("command", undefined)
+
+        return dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
+      }
+
       input.adapter.beforeSubmit?.()
       void runClientCommand(input, effect).then(
         () => dispatch({ type: "run.settled", attempt: effect.attempt, sent: true }),
@@ -429,7 +442,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
         dispatch({
           type: "hold.loaded",
           attempt: current.attempt,
-          selection: currentSelection(input),
+          selection: currentSelection(input, current.snapshot.draft.prompt),
           commands: input.commands(),
         }),
       )
@@ -500,15 +513,16 @@ function snapshot(
 ): SubmitSnapshot {
   const target = input.adapter.state
   const prompt = clonePrompt(target.current())
-  const text = submissionText(prompt)
   const mode = input.mode()
+  const body = mode === "normal" ? withoutControls(prompt) : prompt
+  const text = submissionText(body)
 
   const queueFirst = first && mode === "normal" && input.adapter.kind === "active-session" && input.adapter.working()
 
   const context = target.context.items().map(cloneContextItem)
   const key = input.secretScope?.()
   const delivery = queueFirst ? "queue" : (input.delivery?.(alternate) ?? "steer")
-  const attachments = prompt.some((part) => part.type !== "text") || context.length > 0
+  const attachments = body.some((part) => part.type !== "text") || context.length > 0
   const intent = input.queue && mode === "normal" ? QueueCommand.parse(text, attachments) : undefined
   const clientCommand = !intent && mode === "normal" ? input.clientCommand?.(text) : undefined
 
@@ -541,7 +555,7 @@ function snapshot(
     alternate,
     delivery,
     first: queueFirst,
-    selection: currentSelection(input),
+    selection: currentSelection(input, mode === "normal" ? prompt : []),
     loading: input.adapter.controls().model.loading && !input.adapter.controls().model.selection.child?.(),
     retry: target.retry.current(),
     id: SessionMessage.ID.create(),
@@ -621,7 +635,7 @@ async function runQueue(
 
   const payload = await buildQueuePayload({
     intent: effect.intent,
-    prompt: draft.prompt,
+    prompt: withoutControls(draft.prompt),
     context: draft.context,
     // The strict payload distinguishes an explicit Default from inheritance; native model selection omits it.
     selection: { ...selection, variant: selection.variant ?? "default" },
@@ -633,7 +647,7 @@ async function runQueue(
 
   if (signal.aborted) return false
   admitting()
-  await queue.admit(started.session, payload, effect.intent.front)
+  await queue.admit(started.session, payload, effect.intent.front, selection.inline)
 
   if (started.complete) await started.complete()
   else clear(draft.initial)
@@ -718,6 +732,7 @@ function clearSubmission(
       effect.session,
       effect.value,
       effect.kind.command,
+      input.adapter.working(),
       input.adapter.controls().model.selection.trackSessionCommit,
       gate,
     ).catch((error) => failSubmission(input, effect.session, "command", error, restore, effect.value.id))
@@ -810,9 +825,11 @@ function submissionText(prompt: Prompt) {
 
 // A held prompt has no agent or model until its Location's catalog loads.
 function handoffMessage(
-  value: Pick<ComposerSubmission, "id" | "prompt" | "context" | "images" | "secrets"> & { selection?: ComposerSelection },
+  value: Pick<ComposerSubmission, "id" | "prompt" | "context" | "images" | "secrets"> & {
+    selection?: ComposerSelection
+  },
 ): SessionMessageUser {
-  const serialized = serializePrompt(value.prompt)
+  const serialized = serializePrompt(withoutControls(value.prompt))
   const text = submissionText(serialized)
   const attachmentMentions = collectAttachmentMentions(serialized)
   const attached = value.secrets
@@ -869,7 +886,7 @@ function handoffMessage(
   }
 }
 
-function currentSelection(input: ComposerSubmitInput): ComposerSelection | undefined {
+function currentSelection(input: ComposerSubmitInput, prompt: Prompt = []): ComposerSelection | undefined {
   const controls = input.adapter.controls()
   const child = controls.model.selection.child?.()
 
@@ -880,11 +897,48 @@ function currentSelection(input: ComposerSubmitInput): ComposerSelection | undef
 
   if (!model || !agent) return
 
+  const picked = prompt.findLast((part) => part.type === "model")
+  const effort = prompt.findLast((part) => part.type === "variant")
+
+  const target = picked
+    ? controls.model.selection
+        .list()
+        .find((item) => item?.id === picked.modelID && item.provider.id === picked.providerID)
+    : model
+
+  if (!target || (effort?.variant != null && !Object.hasOwn(target.variants ?? {}, effort.variant))) return
+
+  const inline =
+    picked || effort
+      ? {
+          ...(picked && { model: { providerID: picked.providerID, id: picked.modelID } }),
+          ...(effort && { variant: effort.variant }),
+        }
+      : undefined
+
   return {
     agent,
+    inline,
+    edit: picked ? undefined : controls.model.selection.pendingEdit?.(),
     model: { modelID: model.id, providerID: model.provider.id },
     variant:
       child?.variant ?? controls.model.selection.submissionVariant?.() ?? controls.model.selection.variant.current(),
+  }
+}
+
+function intent(value: ComposerSubmission) {
+  const { model, variant, edit, inline } = value.selection
+
+  if (inline && (!edit || value.delivery === "queue")) return { selection: inline }
+
+  if (!edit && value.delivery !== "queue") return {}
+
+  return {
+    selection: {
+      model: { id: model.modelID, providerID: model.providerID },
+      variant: normalizeVariant(variant) ?? null,
+      ...inline,
+    },
   }
 }
 
@@ -913,7 +967,13 @@ function dispatchPrompt(
 
   updateStatus(session, { type: "dispatched", id: value.id, working })
 
-  const sending = sendPrompt(session, value, input.adapter.controls().model.selection.trackSessionCommit, gate).then(
+  const sending = sendPrompt(
+    session,
+    value,
+    working,
+    input.adapter.controls().model.selection.trackSessionCommit,
+    gate,
+  ).then(
     () => ({ ok: true as const }),
     (error) => ({ ok: false as const, error }),
   )
@@ -988,7 +1048,12 @@ function restoreSubmission(
 // Puts a cleared draft back, unless the composer changed since it cleared: then the edit is the user's.
 function restoreDraft(
   input: ComposerSubmitInput,
-  submission: { draft: CapturedDraft; mode: "normal" | "shell"; comments: PromptHistoryComment[]; session?: ComposerSession },
+  submission: {
+    draft: CapturedDraft
+    mode: "normal" | "shell"
+    comments: PromptHistoryComment[]
+    session?: ComposerSession
+  },
   back: ClearedComposer,
 ) {
   const target = submission.draft.target
@@ -1097,11 +1162,12 @@ function sendCommand(
   session: ComposerSession,
   value: ComposerSubmission,
   command: { command: string; arguments: string },
+  working: boolean,
   track: ModelSelection["trackSessionCommit"] | undefined,
   gate: Gate | undefined,
 ) {
   return inTurn(session.id, async (turn) => {
-    const request = await buildSubmissionRequest(session, value)
+    const request = await buildSubmissionRequest(session, value, command.command)
 
     if (turn.before) await turn.before
 
@@ -1111,7 +1177,9 @@ function sendCommand(
         session.api.command({
           sessionID: session.id,
           name: command.command,
-          text: command.arguments,
+          text: request.text,
+          // Commands return no admission identity. Only authored controls may override command defaults.
+          ...(value.selection.inline && { selection: value.selection.inline }),
           files: request.files.map((file) => ({
             uri: file.uri,
             name: file.name,
@@ -1127,8 +1195,7 @@ function sendCommand(
       async () => {
         await gate?.open
 
-        // Like queued prompts, queued commands must not apply the composer's selection to active work.
-        if (value.delivery === "steer") await applySelection(session, value.selection, track)
+        if (commitsSelection(value, working)) await applySelection(session, value.selection, track)
       },
     )
 
@@ -1136,6 +1203,12 @@ function sendCommand(
     await sending
     session.data.session.acceptSend(session.id)
   })
+}
+
+// Only an ordinary idle send commits the selector. A live steer inherits at admission,
+// and authored controls and deliberate edits travel with the request instead.
+function commitsSelection(value: ComposerSubmission, working: boolean) {
+  return value.delivery === "steer" && !working && !value.selection.inline && !value.selection.edit
 }
 
 async function applySelection(
@@ -1186,33 +1259,32 @@ async function applySelection(
 function sendPrompt(
   session: ComposerSession,
   value: ComposerSubmission,
+  working: boolean,
   track: ModelSelection["trackSessionCommit"] | undefined,
   gate: Gate | undefined,
 ) {
-  return inTurn(session.id, (turn) => admitPrompt(session, value, track, gate, turn))
+  return inTurn(session.id, (turn) => admitPrompt(session, value, working, track, gate, turn))
 }
 
 async function admitPrompt(
   session: ComposerSession,
   value: ComposerSubmission,
+  working: boolean,
   track: ModelSelection["trackSessionCommit"] | undefined,
   gate: Gate | undefined,
   turn: Turn,
 ) {
   const request = await buildSubmissionRequest(session, value)
 
-  // Switching agent or model reconfigures the session immediately, and with it
-  // the remainder of a running turn. A steer targets that turn, so its
-  // selection applies now; a queued follow-up must not reconfigure the turn it
-  // waits behind, so it runs with the session selection at delivery time (the
-  // intended selection stays recorded in its metadata).
   // Like the TUI, a staged revert settles after the agent switch and before the model switch and admission. The
   // server would otherwise commit it on admission and delete every row from its boundary on, the model switch too.
   const settle = async () => {
     if (session.current()?.revert) await session.api.revert.commit({ sessionID: session.id })
   }
 
-  const commit = () => (value.delivery === "steer" ? applySelection(session, value.selection, track, settle) : settle())
+  const commit = () =>
+    commitsSelection(value, working) ? applySelection(session, value.selection, track, settle) : settle()
+
   // The data layer admits the prompt locally before it commits the selection, so a steer shows as pending while the
   // selection commits. A staged revert settles before admission instead: its committed echo removes every local row
   // from its boundary on. Only an idle session stages one, and a prompt into it starts work rather than showing as
@@ -1249,6 +1321,7 @@ async function admitPrompt(
     sessionID: session.id,
     delivery: value.delivery,
     text: request.text,
+    ...intent(value),
     files: request.files.map((file) => ({
       uri: file.uri,
       name: file.name,
@@ -1267,12 +1340,24 @@ async function admitPrompt(
   const sending = session.data.session.prompt(admission)
 
   turn.joined()
+
   // An admission that fails is tried once more. A cancelled one is not: the person stopped it.
-  await sending.catch((error) => (error === CANCELLED ? Promise.reject(error) : session.data.session.prompt(admission)))
+  const receipt = await sending.catch((error) =>
+    error === CANCELLED ? Promise.reject(error) : session.data.session.prompt(admission),
+  )
+
+  if (
+    value.delivery === "steer" &&
+    receipt?.type === "user" &&
+    receipt.delivery === "steer" &&
+    receipt.sessionID === session.id &&
+    receipt.id === value.id
+  )
+    value.selection.edit?.confirm()
   session.data.session.acceptSend(session.id)
 }
 
-async function buildSubmissionRequest(session: ComposerSession, value: ComposerSubmission) {
+async function buildSubmissionRequest(session: ComposerSession, value: ComposerSubmission, command?: string) {
   const images = await Promise.all(
     value.images.map(async (attachment) => ({
       ...attachment,
@@ -1282,11 +1367,29 @@ async function buildSubmissionRequest(session: ComposerSession, value: ComposerS
 
   const mentions = commentMentions(value.context)
 
+  const prefix = command ? (value.text.match(/^\/\S+(?:\r?\n|\s)?/)?.[0].length ?? 0) : 0
+  const prompt = withoutControls(value.prompt)
+
   return buildPromptRequest({
-    prompt: value.prompt,
+    prompt: prefix
+      ? prompt.flatMap((part): Prompt => {
+          if (!("content" in part)) return [part]
+
+          if (part.end <= prefix) return []
+
+          return [
+            {
+              ...part,
+              content: part.content.slice(Math.max(0, prefix - part.start)),
+              start: Math.max(0, part.start - prefix),
+              end: part.end - prefix,
+            },
+          ]
+        })
+      : prompt,
     context: value.context,
     images,
-    text: value.text,
+    text: value.text.slice(prefix),
     sessionDirectory: session.directory,
     existingMentions: mentions.length > 0 ? await existingMentions(session, mentions) : undefined,
   })

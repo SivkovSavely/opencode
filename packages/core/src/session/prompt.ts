@@ -14,9 +14,9 @@ import { Image } from "../image.js"
 import { Mime } from "../mime.js"
 import { Plugin } from "../plugin/service.js"
 import { PluginHooks } from "../plugin/hooks.js"
-import { Skill } from "../skill.js"
+import { PromptSkill } from "./prompt-skill.js"
 import { SessionBlob } from "./blob.js"
-import { AttachmentError, SkillNotFoundError } from "./error.js"
+import { AttachmentError } from "./error.js"
 import { SessionStored } from "./stored.js"
 import { ManagedInput } from "./managed-input.js"
 
@@ -25,6 +25,7 @@ const RESIZABLE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "
 
 export type Input = {
   text: string
+  selection?: PromptInput.Selection
   files?: PromptInput.Prompt["files"]
   agents?: PromptInput.Prompt["agents"]
   skills?: PromptInput.Prompt["skills"]
@@ -34,11 +35,11 @@ export type Input = {
 
 export const prepare = Effect.fn("SessionPrompt.prepare")(function* (request: {
   session: Session.Info
+  agent?: Session.Info["agent"]
   messageID: SessionMessage.ID
   input: Input
 }) {
   yield* ManagedInput.assert(request.input)
-  const fs = yield* FSUtil.Service
   yield* Plugin.awaitActivation
   const hooks = yield* PluginHooks.Service
   const event = yield* hooks.trigger("session", "prompt", {
@@ -53,33 +54,10 @@ export const prepare = Effect.fn("SessionPrompt.prepare")(function* (request: {
     metadata: structuredClone(request.input.metadata),
     delivery: request.input.delivery ?? "steer",
   })
-  const input = event.prompt
+  const input = structuredClone(event.prompt)
   yield* ManagedInput.assert(input)
   const files = input.files ? yield* Effect.forEach(input.files, materializeAttachment, { concurrency: 8 }) : undefined
-  const requested = input.skills
-  const selected = yield* Effect.gen(function* () {
-    if (!requested?.length) return undefined
-    const skillService = yield* Skill.Service
-    const prepared = new Map<Skill.ID, Skill.Name>()
-    return yield* Effect.forEach(requested, (attachment) =>
-      Effect.gen(function* () {
-        const name = prepared.get(attachment.id)
-        if (name !== undefined) return { id: attachment.id, name, mention: attachment.mention }
-        // Resolves an MCP skill named by its `<server>:<SKILL.md URI>` too, failing with why it couldn't load.
-        const skill = yield* skillService.resolve(attachment.id)
-        if (!skill) return yield* new SkillNotFoundError({ skill: attachment.id })
-        prepared.set(skill.id, skill.name)
-        const content = yield* skillService.instructions(skill.id)
-        const files = yield* skillService.files(skill.id)
-        return {
-          id: skill.id,
-          name: skill.name,
-          text: (yield* Skill.prepare(fs, { ...skill, content }, files).pipe(Effect.orDie)).output,
-          mention: attachment.mention,
-        }
-      }),
-    )
-  })
+  const selected = input.skills?.length ? yield* PromptSkill.prepare(request, input.skills) : undefined
   return {
     type: "user",
     payload: SessionInbox.UserPayload.make({

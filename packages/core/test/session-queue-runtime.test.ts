@@ -273,6 +273,7 @@ const layer = (client: Layer.Layer<AI.Service> = llm) =>
             info: {
               experimental: { schedules: true },
               commands: {
+                plain: { template: "Plain $ARGUMENTS" },
                 review: { agent: "reviewer", template: "Review $ARGUMENTS" },
                 override: { agent: "reviewer", model: "queue-fixture/command-model", template: "Override $ARGUMENTS" },
                 task: { agent: "worker", subagent: true, template: "Task $ARGUMENTS", description: "Queued task" },
@@ -325,9 +326,14 @@ const layer = (client: Layer.Layer<AI.Service> = llm) =>
               const probe = yield* QueueBusFixture
               return {
                 select: (session) =>
-                  probe.beforeSelect.pipe(
+                  !session.model && session.title === "No catalog"
+                    ? Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id }))
+                    : probe.beforeSelect.pipe(
                     Effect.as({
-                      info: Model.Info.default(session.model?.providerID ?? providerID, session.model?.id ?? ref.id),
+                      info: {
+                        ...Model.Info.default(session.model?.providerID ?? providerID, session.model?.id ?? ref.id),
+                        variants: ["high", "low"].map((id) => ({ id: Model.VariantID.make(id) })),
+                      },
                       variant: session.model?.variant,
                     }),
                   ),
@@ -431,6 +437,244 @@ const setup = Effect.gen(function* () {
     scope: { sessionID: session.id, projectID: session.projectID, ...session.location },
   }
 })
+
+it.live("F036 admits an unconfigured prompt without a model catalog or wake", () =>
+  Effect.gen(function* () {
+    const { sessions, session } = yield* setup
+    const { id } = yield* sessions.create({ location: session.location, title: "No catalog" })
+    const receipt = yield* sessions.prompt({ sessionID: id, text: "record", resume: false })
+    expect(receipt.payload.selection).toBeUndefined()
+    expect(yield* sessions.inbox(id)).toHaveLength(1)
+  }),
+)
+
+const heldTool = Effect.gen(function* () {
+  const fixture = yield* setup
+  const { session, sessions } = fixture
+  const sessionID = session.id
+  const client = yield* TestLLM.Test
+  const instances = yield* Instance.Service
+  const started = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+  const calls: string[] = []
+  yield* Tool.Service.use((tools) =>
+    tools.transform((editor) => {
+      editor.add({
+        name: "held",
+        description: "held",
+        options: { codemode: false, permission: "fixture-tool-permission" },
+        input: Schema.Struct({}),
+        execute: () =>
+          Effect.gen(function* () {
+            calls.push("held")
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(release)
+            return { content: [{ type: "text" as const, text: "result" }] }
+          }),
+      })
+    }),
+  ).pipe(instances.provide(session))
+  yield* client.push(TestLLM.toolCall("held-call", "held", {}))
+  const live = { ...ref, id: Model.ID.make("live"), variant: Model.VariantID.make("high") }
+  yield* sessions.prompt({ sessionID, text: "start", selection: { model: live } })
+  yield* Deferred.await(started)
+  return { ...fixture, sessionID, client, calls, release, live }
+})
+
+it.live("F036 inherits a strict conversion during a held tool without taking delivery ownership", () =>
+  Effect.gen(function* () {
+    const { sessions, sessionID, queue, scope, release, client } = yield* heldTool
+    const model = { ...ref, id: Model.ID.make("strict") }
+    yield* queue.submit(
+      scope,
+      {
+        id: "strict",
+        payload: { kind: "prompt", agent: Agent.ID.make("build"), model, text: "strict" },
+      },
+      { wake: false },
+    )
+    yield* queue.update(scope, { revision: 1, mutation: { action: "convert", id: "strict", delivery: "steer" } })
+    const follower = yield* sessions.prompt({ sessionID, text: "follow" })
+    yield* Deferred.succeed(release, undefined)
+    yield* sessions.wait(sessionID)
+    expect(follower.payload.selection?.model).toEqual(model)
+    expect((yield* client.requests()).map((request) => request.model.id)).toEqual(["live", "strict"])
+    expect((yield* queue.snapshot(scope)).items).toHaveLength(0)
+  }),
+)
+
+it.live("F036 does not transfer steer eligibility to an admit-only reuse of a cancelled ID", () =>
+  Effect.gen(function* () {
+    const { sessions, sessionID, live, release } = yield* heldTool
+    const { id } = yield* sessions.prompt({ sessionID, text: "cancel" })
+    yield* sessions.cancelInbox({ sessionID, inboxID: id })
+    yield* sessions.prompt({ sessionID, id, text: "parked", resume: false, selection: { model: ref } })
+    const follower = yield* sessions.prompt({ sessionID, text: "follow" })
+    yield* Deferred.succeed(release, undefined)
+    yield* sessions.wait(sessionID)
+    expect(follower.payload.selection?.model).toEqual(live)
+  }),
+)
+
+it.live("F036 holds the live model through a tool, but captures saved and explicit Default separately", () =>
+  Effect.gen(function* () {
+    const { sessions, sessionID, client, calls, release, live } = yield* heldTool
+    const queued = yield* sessions.prompt({ sessionID, text: "queued", delivery: "queue" })
+    const parked = yield* sessions.prompt({ sessionID, text: "parked", resume: false })
+    const converted = yield* sessions.prompt({
+      sessionID,
+      text: "convert",
+      delivery: "queue",
+      selection: { variant: null },
+    })
+    yield* sessions.steerInbox({ sessionID, inboxID: converted.id })
+    const follower = yield* sessions.prompt({ sessionID, text: "follow conversion" })
+    yield* sessions.cancelInbox({ sessionID, inboxID: follower.id })
+    yield* sessions.queueInbox({ sessionID, inboxID: converted.id })
+    yield* sessions.cancelInbox({ sessionID, inboxID: converted.id })
+    const plain = yield* sessions.prompt({ sessionID, text: "plain" })
+    const chosen = yield* sessions.prompt({ sessionID, text: "default", selection: { variant: null } })
+    yield* Deferred.succeed(release, undefined)
+    yield* sessions.wait(sessionID)
+    expect(calls).toEqual(["held"])
+    expect(follower.payload.selection?.model).toEqual({ providerID, id: ref.id })
+    expect(plain.payload.selection?.model).toEqual(live)
+    expect(parked.payload.selection?.model).toEqual(ref)
+    expect(queued.payload.selection?.model).toEqual(ref)
+    const retry = yield* sessions.prompt({
+      sessionID,
+      id: chosen.id,
+      text: "changed",
+      resume: false,
+      selection: { variant: Model.VariantID.make("missing") },
+    })
+    expect(retry.payload).toEqual(chosen.payload)
+    const requests = yield* client.requests()
+    expect(requests.map((request) => String(request.model.id))).toEqual(["live", "live", "captured"])
+    const compiled = yield* Effect.forEach(requests, (request) => compileRequest(request))
+    expect(compiled.map((request) => request.body)).toMatchObject([
+      { temperature: 0.9 },
+      { temperature: 0.5 },
+      { temperature: 0.1 },
+    ])
+    expect((yield* sessions.get(sessionID)).model).toEqual(ref)
+  }),
+)
+
+it.live("F036 inherits a promoted selection before the first stream", () =>
+  Effect.gen(function* () {
+    const { sessions, session } = yield* setup
+    const sessionID = session.id
+    const probe = yield* QueueBusFixture
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+    probe.beforeResolve = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+    const model = { ...ref, id: Model.ID.make("promoted") }
+    yield* sessions.prompt({ sessionID, text: "starting", selection: { model } })
+    yield* Deferred.await(entered)
+    const next = yield* sessions.prompt({ sessionID, text: "follow" })
+    const winner = { ...ref, id: Model.ID.make("winner") }
+    yield* sessions.prompt({ sessionID, text: "replace", selection: { model: winner } })
+    yield* Deferred.succeed(release, undefined)
+    yield* sessions.wait(sessionID)
+    const client = yield* TestLLM.Test
+    expect((yield* client.requests()).map((request) => request.model.id)).toEqual([winner.id])
+    expect(next.payload.selection?.model).toEqual(model)
+    expect((yield* sessions.get(sessionID)).model).toEqual(ref)
+  }),
+)
+
+it.live("F036 uses Z when preview X Y becomes Y Z without changing batch size", () =>
+  Effect.gen(function* () {
+    const { sessions, session } = yield* setup
+    const sessionID = session.id
+    const probe = yield* QueueBusFixture
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+    probe.beforeContext = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+    const { id } = yield* sessions.prompt({ sessionID, text: "X", resume: false })
+    yield* sessions.prompt({ sessionID, text: "Y", selection: { model: { ...ref, id: Model.ID.make("Y") } } })
+    yield* Deferred.await(entered)
+    yield* sessions.cancelInbox({ sessionID, inboxID: id })
+    yield* sessions.prompt({ sessionID, text: "Z", selection: { model: { ...ref, id: Model.ID.make("Z") } } })
+    yield* Deferred.succeed(release, undefined)
+    yield* sessions.wait(sessionID)
+    const client = yield* TestLLM.Test
+    expect((yield* client.requests()).map((request) => request.model.id)).toEqual(["Z"])
+  }),
+)
+
+it.live("F036 does not resurrect a cancelled preview when its ID is admitted again", () =>
+  Effect.gen(function* () {
+    const { sessions, session } = yield* setup
+    const sessionID = session.id
+    const probe = yield* QueueBusFixture
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+    probe.beforeContext = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+    const { id } = yield* sessions.prompt({ sessionID, text: "cancel me" })
+    yield* Deferred.await(entered)
+    yield* sessions.cancelInbox({ sessionID, inboxID: id })
+    const model = { ...ref, id: Model.ID.make("replacement") }
+    yield* sessions.prompt({ sessionID, id, text: "replacement", selection: { model } })
+    yield* Deferred.succeed(release, undefined)
+    yield* sessions.wait(sessionID)
+    const client = yield* TestLLM.Test
+    expect((yield* client.requests()).map((request) => request.model.id)).toEqual([model.id])
+  }),
+)
+
+it.live("F036 rechecks saved selection after preparation without repeating hooks", () =>
+  Effect.gen(function* () {
+    const { sessions, session } = yield* setup
+    const sessionID = session.id
+    const instances = yield* Instance.Service
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+    const calls: string[] = []
+    yield* Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "prompt", (event) =>
+        Effect.gen(function* () {
+          calls.push(event.prompt.text)
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+        }),
+      )
+    }).pipe(instances.provide(session))
+    const changed = { ...ref, id: Model.ID.make("changed") }
+    const work = yield* Effect.gen(function* () {
+      yield* Deferred.await(entered)
+      yield* sessions.switchModel({ sessionID, model: changed })
+    }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)), Effect.forkChild)
+    const admitted = yield* sessions.prompt({ sessionID, text: "racing", resume: false })
+    yield* Fiber.join(work)
+    expect(admitted.payload.selection?.model).toEqual(changed)
+    expect(calls).toEqual(["racing"])
+    expect(yield* sessions.inbox(sessionID)).toEqual([admitted])
+  }),
+)
+
+it.live("F036 rejects invalid explicit effort before admission", () =>
+  Effect.gen(function* () {
+    const { sessions, session } = yield* setup
+    const result = yield* Effect.exit(
+      sessions.prompt({
+        sessionID: session.id,
+        text: "invalid",
+        resume: false,
+        selection: { variant: Model.VariantID.make("missing") },
+      }),
+    )
+    expect(Exit.isFailure(result)).toBe(true)
+    expect(yield* sessions.inbox(session.id)).toEqual([])
+  }),
+)
 
 for (const timing of [
   "during the ownership read after Stop",
@@ -3720,6 +3964,33 @@ describe("native durable queue runtime", () => {
       ).toMatchObject([{ text: "", files: [{ name: "note.txt" }] }])
       expect(yield* fixture.sessions.get(fixture.session.id)).toMatchObject({ agent: "build", model: ref })
       expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+    }),
+  )
+
+  it.live("queued commands use the captured parent before later preference edits, including Default", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const client = yield* TestLLM.Test
+      for (const command of ["plain", "review"]) {
+        yield* fixture.queue.submit(
+          fixture.scope,
+          {
+            id: command,
+            selection: command === "review" ? { variant: null } : undefined,
+            payload: { kind: "command", agent: Agent.ID.make("build"), model: ref, command, arguments: "changes" },
+          },
+          { wake: false },
+        )
+      }
+      const saved = { ...ref, id: Model.ID.make("later"), variant: Model.VariantID.make("high") }
+      yield* fixture.sessions.switchModel({ sessionID: fixture.session.id, model: saved })
+      yield* fixture.queue.resume(fixture.scope)
+      yield* fixture.sessions.wait(fixture.session.id)
+      expect(yield* Effect.forEach(yield* client.requests(), compileRequest)).toMatchObject([
+        { body: { model: "captured", temperature: 0.1 } },
+        { body: { model: "agent-model", temperature: 0.5 } },
+      ])
+      expect(yield* fixture.sessions.get(fixture.session.id)).toMatchObject({ agent: "build", model: saved })
     }),
   )
 

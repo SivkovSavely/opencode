@@ -102,6 +102,7 @@ export function createComposerEditor(input: {
   history?: ComposerHistory
   commands: Accessor<ComposerSuggestion[]>
   context: Accessor<ComposerSuggestion[]>
+  inline?: Accessor<ComposerSuggestion[]>
   searchContextFiles: (query: string, signal?: AbortSignal) => ComposerSuggestion[] | Promise<ComposerSuggestion[]>
   /** Reads reactively, so newly found sessions refresh the list without waiting on file search. */
   searchSessions?: (query: string) => ComposerSuggestion[]
@@ -309,6 +310,8 @@ export function createComposerEditor(input: {
   createEffect(() => {
     if (state.popover.type !== "context") return untrack(() => dispatchMentionSearch(MENTION_CONTEXT_CLOSED))
     const query = state.popover.query
+
+    if (/^(?:\$|model:|variant:)/.test(query)) return untrack(() => dispatchMentionSearch(MENTION_CONTEXT_CLOSED))
     untrack(() => dispatchMentionSearch({ type: "context.changed", query, hasSessions: !!input.requestSessionSearch }))
   })
   onCleanup(() => dispatchMentionSearch({ type: "disposed" }))
@@ -319,6 +322,17 @@ export function createComposerEditor(input: {
   const contextList = useFilteredList<ComposerSuggestion>({
     items: (query) => {
       if (!contextOpen()) return []
+
+      if (query.startsWith("$"))
+        return input.context().flatMap((item) => {
+          if (item.mention?.type !== "skill") return []
+          const label = `$${item.mention.id}`
+
+          return [{ ...item, label, mention: { ...item.mention, content: label } }]
+        })
+      const inline = input.inline?.() ?? []
+
+      if (/^(model|variant):/.test(query)) return inline.filter((item) => query.startsWith(`${item.kind}:`))
 
       const sessions = input.searchSessions?.(query) ?? []
 
@@ -334,7 +348,7 @@ export function createComposerEditor(input: {
 
       const seen = new Set(recent.map((item) => item.id))
 
-      return [...fixed, ...sessions, ...recent, ...fileRows().filter((item) => !seen.has(item.id))]
+      return [...fixed, ...sessions, ...recent, ...fileRows().filter((item) => !seen.has(item.id)), ...inline]
     },
     key: (item) => item.id,
     filterKeys: ["label"],
@@ -348,6 +362,8 @@ export function createComposerEditor(input: {
 
       if (item.kind === "skill") return "skill"
 
+      if (item.kind === "model" || item.kind === "variant") return item.kind
+
       if (item.kind === "agent") return "agent"
 
       if (item.kind === "resource") return "resource"
@@ -357,7 +373,18 @@ export function createComposerEditor(input: {
       return "file"
     },
     sortGroupsBy: (a, b) => {
-      const order = ["attachment", "skill", "agent", "session", "reference", "resource", "recent", "file"]
+      const order = [
+        "attachment",
+        "skill",
+        "agent",
+        "session",
+        "reference",
+        "resource",
+        "recent",
+        "file",
+        "model",
+        "variant",
+      ]
 
       return order.indexOf(a.category) - order.indexOf(b.category)
     },

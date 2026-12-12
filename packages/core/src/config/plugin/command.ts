@@ -12,6 +12,7 @@ import { Command } from "../../command.js"
 import { Config } from "../../config.js"
 import { Location } from "../../location.js"
 import { Session } from "../../session.js"
+import { Model } from "../../model.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionExecution } from "../../session/execution.js"
@@ -41,6 +42,7 @@ export const Plugin = define({
     const shell = yield* ShellSelect.Service
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
+    const models = yield* Model.Service
     const commands = yield* Command.Service
     const subagents = yield* SubagentJob.Service
     const execution = yield* SessionExecution.Service
@@ -59,23 +61,59 @@ export const Plugin = define({
       for (const document of loaded.documents) {
         for (const [name, command] of Object.entries(document.commands ?? {})) {
           const subagent = command.subagent ?? command.subtask
+          const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
+          const resolve = Effect.fnUntraced(function* (input: Command.Invocation) {
+            const selected = agent === undefined ? undefined : yield* agents.get(agent)
+            if (agent !== undefined && !selected)
+              return yield* Effect.fail(new Error(`Command agent not found: ${agent}`))
+            const child = subagent ?? selected?.mode === "subagent"
+            const preferred = selected?.model
+            const configured = command.model
+            const model =
+              configured === undefined
+                ? preferred
+                : {
+                    id: configured.model,
+                    providerID: configured.providerID,
+                    variant:
+                      configured.variant ??
+                      (preferred?.id === configured.model && preferred.providerID === configured.providerID
+                        ? preferred.variant
+                        : undefined),
+                  }
+            if (!input.selection && !input.capturedParent) {
+              if (!model) return { child, model }
+              const info = (yield* models.available()).find(
+                (item) => item.providerID === model.providerID && item.id === model.id,
+              )
+              if (!info) return yield* Effect.fail(new Error(`Model unavailable: ${model.providerID}/${model.id}`))
+              if (model.variant && !info.variants.some((item) => item.id === model.variant))
+                return { child, model: Model.Ref.make({ id: model.id, providerID: model.providerID }) }
+              return { child, model }
+            }
+            const parent = input.capturedParent ?? (yield* sessions.get(input.sessionID))
+            const live =
+              !input.capturedParent && !child && input.delivery === "steer" && execution.live
+                ? yield* execution.live(parent.id)
+                : undefined
+            if (!input.capture) return yield* Effect.fail(new Error("Command selection resolver unavailable"))
+            const choice = yield* input.capture(
+              {
+                ...parent,
+                agent: agent ?? live?.agent ?? parent.agent,
+                model: model ?? live?.model ?? parent.model,
+              },
+              input.selection,
+            )
+            if (!choice) return yield* Effect.fail(new Error("Command model unavailable"))
+            return { child, model: choice.model }
+          })
           editor.add({
             name,
             description: command.description,
             prepare: (input) =>
               Effect.gen(function* () {
-                const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
-                const selected = agent === undefined ? undefined : yield* agents.get(agent)
-                if (agent !== undefined && !selected)
-                  return yield* Effect.fail(new Error(`Command agent not found: ${agent}`))
-                const model =
-                  command.model === undefined
-                    ? selected?.model
-                    : {
-                        id: command.model.model,
-                        providerID: command.model.providerID,
-                        ...(command.model.variant === undefined ? {} : { variant: command.model.variant }),
-                      }
+                const choice = yield* resolve(input)
                 return {
                   prompt: {
                     ...input.prompt,
@@ -88,25 +126,15 @@ export const Plugin = define({
                     }),
                   },
                   agent,
-                  model,
-                  ...((subagent ?? selected?.mode === "subagent")
-                    ? { task: { description: command.description ?? name } }
-                    : {}),
+                  model: choice.model,
+                  ...(choice.child ? { task: { description: command.description ?? name } } : {}),
                 }
               }),
             execute: (input) =>
               Effect.gen(function* () {
                 yield* execution.awaitPrepared(input.sessionID)
-                const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
-                const commandAgent = agent === undefined ? undefined : (yield* ctx.agent.get({ agentID: agent })).data
-                const model =
-                  command.model === undefined
-                    ? commandAgent?.model
-                    : {
-                        id: command.model.model,
-                        providerID: command.model.providerID,
-                        ...(command.model.variant === undefined ? {} : { variant: command.model.variant }),
-                      }
+                const choice = yield* resolve(input)
+                const model = choice.model
                 const text = yield* evaluateTemplate(command.template, input.prompt.text, {
                   location,
                   processes,
@@ -114,7 +142,7 @@ export const Plugin = define({
                   retirement,
                   sessionID: input.sessionID,
                 })
-                if (subagent ?? commandAgent?.mode === "subagent") {
+                if (choice.child) {
                   const parent = yield* sessions.get(input.sessionID)
                   const selected = yield* agents.select(agent ?? parent.agent)
                   const child = yield* sessions.create({
@@ -173,11 +201,13 @@ export const Plugin = define({
                   const session = yield* ctx.session.get({ sessionID: input.sessionID })
                   if (session.agent !== agent) yield* ctx.session.switchAgent({ sessionID: input.sessionID, agent })
                 }
-                if (model !== undefined) yield* ctx.session.switchModel({ sessionID: input.sessionID, model })
+                if (model !== undefined && !input.selection)
+                  yield* ctx.session.switchModel({ sessionID: input.sessionID, model })
                 yield* ctx.session.prompt({
                   ...input.prompt,
                   sessionID: input.sessionID,
                   text,
+                  selection: model ? { model, variant: model.variant ?? null } : undefined,
                   delivery: input.delivery,
                 })
               }).pipe(Effect.asVoid),

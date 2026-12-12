@@ -51,6 +51,8 @@ export function retryFingerprint(payload: ComposerRetryPayload) {
     payload.selection.model.providerID,
     payload.selection.model.modelID,
     payload.selection.variant ?? null,
+    ...(payload.selection.inline ? [payload.selection.inline] : []),
+    ...(payload.selection.edit ? [payload.selection.edit.revision] : []),
     request,
     ...(payload.secrets ?? []).map((item) => [item.name, item.scope]),
   ])

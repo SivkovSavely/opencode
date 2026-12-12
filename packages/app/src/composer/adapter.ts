@@ -40,6 +40,8 @@ export type ComposerSelection = {
   agent: string
   model: { providerID: string; modelID: string }
   variant?: string
+  inline?: { model?: { providerID: string; id: string }; variant?: string | null }
+  edit?: { revision: string; confirm: () => void }
 }
 
 export type ComposerDelivery = "steer" | "queue"

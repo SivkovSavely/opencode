@@ -352,6 +352,48 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
     })),
   ])
 
+  const inline = createMemo<ComposerSuggestion[]>(() => {
+    const selection = adapter.controls().model.selection
+    const models = selection.list().filter((item) => !!item)
+    const picked = prompt.current().findLast((part) => part.type === "model")
+
+    const variants = picked
+      ? Object.keys(
+          models.find((item) => item.provider.id === picked.providerID && item.id === picked.modelID)?.variants ?? {},
+        )
+      : selection.variant.list()
+
+    return [
+      ...models.map((item): ComposerSuggestion => {
+        const label = `@model:${item.provider.id}/${item.id}`
+
+        return {
+          id: label,
+          label,
+          kind: "model",
+          description: item.name,
+          mention: { type: "model", providerID: item.provider.id, modelID: item.id, content: label, start: 0, end: 0 },
+        }
+      }),
+      ...["default", ...variants].map((variant): ComposerSuggestion => {
+        const label = `@variant:${variant}`
+
+        return {
+          id: label,
+          label,
+          kind: "variant",
+          mention: {
+            type: "variant",
+            variant: variant === "default" ? null : variant,
+            content: label,
+            start: 0,
+            end: 0,
+          },
+        }
+      }),
+    ]
+  })
+
   const slashCommands = createMemo(() => [
     ...(data.location.command.list({ directory: sdk().directory }) ?? []).map((item) => ({
       id: `custom.${item.name}`,
@@ -462,6 +504,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
     },
     commands,
     context,
+    inline,
     // The server narrows by the first word; the title match then needs the whole query.
     requestSessionSearch: (word, signal) => sessions.search(word, signal).then(() => undefined),
     searchSessions: (query) => {

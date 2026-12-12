@@ -1675,6 +1675,8 @@ export type ReferenceSource = ReferenceLocalSource | ReferenceGitSource
 
 export type WorktreeList = Array<WorktreeDirectory>
 
+export type SessionMessageSelection = { agent: AgentID; model: ModelRef }
+
 export type SessionMessageModelSelected = {
   id: SessionMessageID
   metadata?: { [x: string]: JsonValue }
@@ -1806,54 +1808,6 @@ export type SessionQueueSubtask = {
   files?: Array<PromptInputFileAttachment>
   agents?: Array<PromptAgentAttachment>
   skills?: Array<PromptInputSkillAttachment>
-}
-
-export type SessionInboxUserPayload = {
-  text: string
-  files?: Array<PromptFileAttachment>
-  agents?: Array<PromptAgentAttachment>
-  skills?: Array<PromptSkillAttachment>
-  metadata?: { [x: string]: JsonValue }
-}
-
-export type SessionMessageUser = {
-  id: SessionMessageID
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number }
-  text: string
-  files?: Array<PromptFileAttachment>
-  agents?: Array<PromptAgentAttachment>
-  skills?: Array<PromptSkillAttachment>
-  experimental?: {
-    textParts?: Array<{ id: string; text: string; timeCreated: number }>
-    filePartIDs?: Array<string>
-    fileParts?: Array<{ id: string; name?: string; unavailable?: string; timeCreated?: number }>
-  }
-  type: "user"
-}
-
-export type SessionMessageUser1 = {
-  id: SessionMessageID
-  metadata?: { [x: string]: any }
-  time: { created: number }
-  text: string
-  files?: Array<PromptFileAttachment>
-  agents?: Array<PromptAgentAttachment>
-  skills?: Array<PromptSkillAttachment>
-  experimental?: {
-    textParts?: Array<{ id: string; text: string; timeCreated: number }>
-    filePartIDs?: Array<string>
-    fileParts?: Array<{ id: string; name?: string; unavailable?: string; timeCreated?: number }>
-  }
-  type: "user"
-}
-
-export type SessionInboxUserPayload1 = {
-  text: string
-  files?: Array<PromptFileAttachment>
-  agents?: Array<PromptAgentAttachment>
-  skills?: Array<PromptSkillAttachment>
-  metadata?: { [x: string]: any }
 }
 
 export type SessionMessageToolStateCompleted = {
@@ -3227,6 +3181,58 @@ export type ReferenceInfo = {
   source: ReferenceSource
 }
 
+export type SessionInboxUserPayload = {
+  text: string
+  files?: Array<PromptFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  skills?: Array<PromptSkillAttachment>
+  selection?: SessionMessageSelection
+  metadata?: { [x: string]: JsonValue }
+}
+
+export type SessionMessageUser = {
+  id: SessionMessageID
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  selection?: SessionMessageSelection
+  text: string
+  files?: Array<PromptFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  skills?: Array<PromptSkillAttachment>
+  experimental?: {
+    textParts?: Array<{ id: string; text: string; timeCreated: number }>
+    filePartIDs?: Array<string>
+    fileParts?: Array<{ id: string; name?: string; unavailable?: string; timeCreated?: number }>
+  }
+  type: "user"
+}
+
+export type SessionMessageUser1 = {
+  id: SessionMessageID
+  metadata?: { [x: string]: any }
+  time: { created: number }
+  selection?: SessionMessageSelection
+  text: string
+  files?: Array<PromptFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  skills?: Array<PromptSkillAttachment>
+  experimental?: {
+    textParts?: Array<{ id: string; text: string; timeCreated: number }>
+    filePartIDs?: Array<string>
+    fileParts?: Array<{ id: string; name?: string; unavailable?: string; timeCreated?: number }>
+  }
+  type: "user"
+}
+
+export type SessionInboxUserPayload1 = {
+  text: string
+  files?: Array<PromptFileAttachment>
+  agents?: Array<PromptAgentAttachment>
+  skills?: Array<PromptSkillAttachment>
+  selection?: SessionMessageSelection
+  metadata?: { [x: string]: any }
+}
+
 export type SessionMessageCompaction =
   | SessionMessageCompactionRunning
   | SessionMessageCompactionCompleted
@@ -3651,15 +3657,6 @@ export type SessionQueuePayload =
   | { kind: "shell"; agent: AgentID; model: ModelRef; command: string }
   | { kind: "compact"; agent: AgentID; model: ModelRef }
 
-export type SessionInboxUser = {
-  id: SessionMessageID
-  sessionID: SessionID
-  time: { created: number }
-  type: "user"
-  payload: SessionInboxUserPayload
-  delivery: SessionInboxDelivery
-}
-
 export type SessionMessageAssistantTool = {
   experimental?: { sourcePartID: string; rawInput?: string; searchable?: boolean }
   type: "tool"
@@ -3694,12 +3691,6 @@ export type SessionContextUsageRawInfo = {
   measuredPrompt: number
   parts: Array<SessionContextUsageRawPart>
 }
-
-export type SessionInboxItem =
-  | { type: "user"; payload: SessionInboxUserPayload1; delivery: SessionInboxDelivery }
-  | { type: "synthetic"; payload: SessionInboxSyntheticPayload1; delivery: SessionInboxDelivery }
-  | { type: "compaction"; payload: SessionInboxCompactionPayload; delivery: SessionInboxDelivery }
-  | { type: "move"; payload: SessionInboxMovePayload1; delivery: SessionInboxDelivery }
 
 export type SessionMessageAssistantTool1 = {
   experimental?: { sourcePartID: string; rawInput?: string; searchable?: boolean }
@@ -3780,6 +3771,21 @@ export type ScheduleInfo = {
 
 export type PushInfo = { settings: PushSettings; devices: Array<PushDevice>; sessions: { [x: string]: PushBell } }
 
+export type SessionInboxUser = {
+  id: SessionMessageID
+  sessionID: SessionID
+  time: { created: number }
+  type: "user"
+  payload: SessionInboxUserPayload
+  delivery: SessionInboxDelivery
+}
+
+export type SessionInboxItem =
+  | { type: "user"; payload: SessionInboxUserPayload1; delivery: SessionInboxDelivery }
+  | { type: "synthetic"; payload: SessionInboxSyntheticPayload1; delivery: SessionInboxDelivery }
+  | { type: "compaction"; payload: SessionInboxCompactionPayload; delivery: SessionInboxDelivery }
+  | { type: "move"; payload: SessionInboxMovePayload1; delivery: SessionInboxDelivery }
+
 export type AgentInfo = {
   id: AgentID
   name: string
@@ -3833,8 +3839,6 @@ export type SessionQueueEntry = {
   effect?: "unconfirmed" | "completed" | "uncertain"
 }
 
-export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
-
 export type SessionMessageAssistant = {
   id: SessionMessageID
   metadata?: { [x: string]: JsonValue }
@@ -3885,16 +3889,6 @@ export type SessionContextUsageInfo = {
   steps: Array<SessionContextUsageStep>
 }
 
-export type SessionInboxEnqueued = {
-  id: EventID
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.inbox.enqueued"
-  durable: { aggregateID: string; seq: EventSeq; version: 1 }
-  location?: LocationRef
-  data: { sessionID: SessionID; inboxID: SessionMessageID; item: SessionInboxItem }
-}
-
 export type SessionMessageAssistant1 = {
   id: SessionMessageID
   metadata?: { [x: string]: any }
@@ -3924,6 +3918,18 @@ export type GenerateVideoJob = GenerateVideoRunning | GenerateVideoCompleted | G
 export type GenerateDecisionsResponse = { data: GenerateDecisionResult }
 
 export type FormInfo1 = { id: FormID; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields1 }
+
+export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
+
+export type SessionInboxEnqueued = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.inbox.enqueued"
+  durable: { aggregateID: string; seq: EventSeq; version: 1 }
+  location?: LocationRef
+  data: { sessionID: SessionID; inboxID: SessionMessageID; item: SessionInboxItem }
+}
 
 export type SessionQueueSnapshot = {
   sessionID: SessionID
@@ -4717,6 +4723,12 @@ export type SessionPromptInput = {
         readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
       }>
     | undefined
+  readonly selection?:
+    | {
+        readonly model?: { readonly id: string; readonly providerID: string; readonly variant?: string }
+        readonly variant?: string | null
+      }
+    | undefined
   readonly metadata?: { readonly [x: string]: JsonValue } | undefined
   readonly delivery?: ("steer" | "queue") | null | undefined
   readonly resume?: boolean | null | undefined
@@ -4748,6 +4760,12 @@ export type SessionCommandInput = {
         readonly id: string
         readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
       }>
+    | undefined
+  readonly selection?:
+    | {
+        readonly model?: { readonly id: string; readonly providerID: string; readonly variant?: string }
+        readonly variant?: string | null
+      }
     | undefined
   readonly delivery?: ("steer" | "queue") | null | undefined
 }
@@ -6540,6 +6558,10 @@ export type ExperimentalQueueSubmitInput = {
   }
   readonly input: {
     readonly id: string
+    readonly selection?: {
+      readonly model?: { readonly id: string; readonly providerID: string; readonly variant?: string }
+      readonly variant?: string | null
+    }
     readonly payload:
       | {
           readonly kind: "prompt"

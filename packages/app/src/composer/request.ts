@@ -1,6 +1,6 @@
 import { encodeFilePath, getFilename } from "@opencode/util/path"
 import { parseSessionMention } from "@opencode/util/session-mention"
-import { collectAttachmentMentions, pathAttachmentReferences, serializePrompt } from "./prompt-parts"
+import { collectAttachmentMentions, pathAttachmentReferences, serializePrompt, withoutControls } from "./prompt-parts"
 import type { FileSelection } from "@/workspaces/files/model"
 import type {
   AgentPart,
@@ -121,11 +121,13 @@ export function quoteComment(item: QuoteContextItem) {
 }
 
 export function buildPromptRequest(input: BuildPromptRequestInput): PromptRequest {
-  const prompt = serializePrompt(input.prompt)
+  const parts = withoutControls(input.prompt)
+  const prompt = serializePrompt(parts)
 
-  const text = input.prompt.some((part) => part.type === "session")
-    ? prompt.map((part) => ("content" in part ? part.content : "")).join("")
-    : input.text
+  const text =
+    parts !== input.prompt || parts.some((part) => part.type === "session")
+      ? prompt.map((part) => ("content" in part ? part.content : "")).join("")
+      : input.text
 
   const skills = prompt.filter(isSkillAttachment).map((attachment) => ({
     id: attachment.id,

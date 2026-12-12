@@ -48,6 +48,146 @@ const selection = {
   },
 } satisfies ModelSelection
 
+test("F036 sends only selected controls and rebases selected skill spans", async () => {
+  const state = createMemoryComposerState({ prompt: "😀 $a " }).capture()
+  state.set(
+    [
+      ...state.current(),
+      { type: "variant", variant: "old", content: "@variant:old", start: 6, end: 18 },
+      { type: "model", providerID: "provider-1", modelID: "model-1", content: "@m", start: 18, end: 20 },
+      { type: "variant", variant: null, content: "@d", start: 20, end: 22 },
+      { type: "text", content: "\n ", start: 22, end: 24 },
+      { type: "skill", id: Skill.ID.make("a"), name: Skill.Name.make("a"), content: "$a", start: 24, end: 26 },
+    ],
+    26,
+  )
+  const sent = Promise.withResolvers<Parameters<ComposerSession["data"]["session"]["prompt"]>[0]>()
+  const target = session({ calls: [], prompt: async (value) => sent.resolve(value) })
+  await submitInput(active(state, target)).submit(new Event("submit"))
+  expect(await sent.promise).toMatchObject({
+    text: "😀 $a \n $a",
+    selection: { model: { id: "model-1", providerID: "provider-1" }, variant: null },
+    skills: [{ id: "a", name: "a", mention: { start: 8, end: 10, text: "$a" } }],
+  })
+})
+
+test.each(["steer", "queue", "mismatch", "rejected"] as const)("F036 selector edit receipt: %s", async (kind) => {
+  const state = createMemoryComposerState({ prompt: "hello" }).capture()
+  const done = Promise.withResolvers<void>()
+  const confirmed: string[] = []
+  const requests: object[] = []
+  const ctl = controls()
+  ctl.model.selection = {
+    ...selection,
+    variant: { ...selection.variant, current: () => undefined },
+    pendingEdit: () => ({ revision: "one", confirm: () => confirmed.push("one") }),
+  }
+
+  const target = session({
+    calls: [],
+    accept: done.resolve,
+    prompt: async (value) => {
+      requests.push(value)
+
+      if (kind === "rejected") throw new Error("lost")
+    },
+  })
+
+  const prompt = target.data.session.prompt
+
+  if (kind === "mismatch")
+    target.data.session.prompt = async (input) => ({ ...(await prompt(input)), sessionID: "elsewhere" })
+
+  const submit = submitInput(
+    active(state, target, () => ctl),
+    { missingSelection() {}, unqueueable() {}, failed: () => done.resolve() },
+    "normal",
+    () => [],
+    [],
+    undefined,
+    () => (kind === "queue" ? "queue" : "steer"),
+  )
+
+  await submit.submit(new Event("submit"))
+  await done.promise
+  expect(requests[0]).toMatchObject({
+    selection: { model: { id: "model-1", providerID: "provider-1" }, variant: null },
+  })
+  expect(confirmed).toEqual(kind === "steer" ? ["one"] : [])
+})
+
+test("F036 variant-only steer keeps the pending model until confirmed", async () => {
+  const state = createMemoryComposerState({ prompt: "hello " }).capture()
+  state.set([...state.current(), { type: "variant", variant: null, content: "@variant:default", start: 6, end: 22 }])
+  const ctl = controls()
+  const calls: string[] = []
+  ctl.model.selection = { ...selection, pendingEdit: () => ({ revision: "B", confirm: () => calls.push("B") }) }
+  const sent = Promise.withResolvers<Parameters<ComposerSession["data"]["session"]["prompt"]>[0]>()
+  const release = Promise.withResolvers<void>()
+  const done = Promise.withResolvers<void>()
+
+  const target = session({
+    calls,
+    accept: done.resolve,
+    prompt: async (value) => {
+      sent.resolve(value)
+      await release.promise
+    },
+  })
+
+  const adapter = active(state, target, () => ctl)
+  adapter.working = () => true
+  await submitInput(adapter).submit(new Event("submit"))
+  const request = await sent.promise
+  expect(calls).toEqual(["admit", "send"])
+  release.resolve()
+  await done.promise
+  expect(request.selection).toEqual({ model: { id: "model-1", providerID: "provider-1" }, variant: null })
+  expect(calls).toEqual(["admit", "send", "B", "accept-send"])
+})
+
+test("F036 refuses client commands with controls before switching or clearing the draft", async () => {
+  const state = createMemoryComposerState({ prompt: "/btw question " }).capture()
+  state.set([...state.current(), { type: "variant", variant: null, content: "@variant:default", start: 14, end: 30 }])
+  const draft = state.current().map((part) => ({ ...part }))
+  const calls: string[] = []
+
+  const submit = submitInput(
+    active(state, session({ calls })),
+    {
+      missingSelection() {},
+      unqueueable() {},
+      failed: (kind) => calls.push(`failed:${kind}`),
+    },
+    "normal",
+    () => [],
+    [],
+    () => () => void calls.push("btw"),
+  )
+
+  await submit.submit(new Event("submit"))
+  expect(calls).toEqual(["failed:command"])
+  expect(state.current()).toEqual(draft)
+})
+
+test("F036 commands cannot borrow a pending edit without a matching admission receipt", async () => {
+  const state = createMemoryComposerState({ prompt: "/review changes" }).capture()
+  const ctl = controls()
+  const calls: string[] = []
+  ctl.model.selection = { ...selection, pendingEdit: () => ({ revision: "one", confirm: () => calls.push("spent") }) }
+  const sent = Promise.withResolvers<Parameters<ComposerSession["api"]["command"]>[0]>()
+  const target = session({ calls, command: async (request) => sent.resolve(request) })
+  await submitInput(
+    active(state, target, () => ctl),
+    undefined,
+    "normal",
+    () => [{ name: "review" }],
+  ).submit(new Event("submit"))
+  expect(await sent.promise).not.toHaveProperty("selection")
+  expect(calls).not.toContain("spent")
+  expect(calls).not.toContain("switch-model")
+})
+
 function controls(): ComposerControls {
   return {
     agents: {
@@ -484,6 +624,36 @@ describe("Composer submission", () => {
     } finally {
       composerSecrets.clearAttached(key)
     }
+  })
+
+  test("F036 strict queue captures authored Default separately from the saved model", async () => {
+    const state = createMemoryComposerState({ prompt: "/queue follow" }).capture()
+    state.set([...state.current(), { type: "variant", variant: null, content: "@d", start: 13, end: 15 }])
+    const captured: object[] = []
+
+    const submit = submitInput(
+      active(state, session({ calls: [] })),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        manage: async () => false,
+        admit: async (_session, payload, _front, selection) => {
+          captured.push({ payload, selection })
+        },
+        success() {},
+      },
+    )
+
+    await submit.submit(new Event("submit"))
+    expect(captured).toMatchObject([
+      { payload: { text: "follow", model: { variant: "balanced" } }, selection: { variant: null } },
+    ])
   })
 
   test("strict queue admission captures the default variant and leaves edits made before acknowledgment", async () => {
@@ -1987,7 +2157,7 @@ describe("Composer submission", () => {
       const run = running()
 
       await run.submit()
-      expect(run.calls).toEqual(["admit", "switch-agent", "switch-model", "send", "accept-send", "background"])
+      expect(run.calls).toEqual(["admit", "send", "accept-send", "background"])
 
       await run.submit()
       expect(run.calls.filter((call) => call === "background")).toHaveLength(1)
@@ -2184,7 +2354,7 @@ describe("Composer submission", () => {
     )
     const request = await sent.promise
 
-    expect(request.files).toMatchObject([{ name: "app.ts", mention: { text: "@src/app.ts" } }])
+    expect(request.files).toMatchObject([{ name: "app.ts", mention: { start: 0, end: 11, text: "@src/app.ts" } }])
     expect(request.agents).toMatchObject([{ name: "review", mention: { text: "@review" } }])
     expect(request.skills).toMatchObject([{ id: "effect", name: "Effect", mention: { text: "@effect" } }])
     expect(request.delivery).toBe("steer")

@@ -8,6 +8,7 @@ import { Mcp } from "@opencode/core/mcp/index"
 import { CommandPlugin } from "@opencode/core/plugin/command"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/schema/session"
+import type { PromptInput } from "@opencode/schema/prompt-input"
 import { SessionInbox } from "@opencode/schema/session-inbox"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -37,6 +38,7 @@ describe("CommandPlugin.Plugin", () => {
     Effect.gen(function* () {
       const command = yield* Command.Service
       const prompts: {
+        selection?: PromptInput.Selection
         text: string
         files?: readonly { readonly uri: string }[]
         delivery?: "steer" | "queue"
@@ -51,7 +53,12 @@ describe("CommandPlugin.Plugin", () => {
           session: {
             prompt: (input) =>
               Effect.sync(() => {
-                prompts.push({ text: input.text, files: input.files, delivery: input.delivery })
+                prompts.push({
+                  text: input.text,
+                  files: input.files,
+                  delivery: input.delivery,
+                  selection: input.selection,
+                })
                 return SessionInbox.User.make({
                   id: SessionMessage.ID.make("msg_test"),
                   sessionID: input.sessionID,
@@ -83,6 +90,7 @@ describe("CommandPlugin.Plugin", () => {
         invocation: {
           sessionID: Session.ID.make("ses_test"),
           prompt: { text: "extra context", files: [{ uri: "file:///tmp/context.md" }] },
+          selection: { variant: null },
           delivery: "queue",
         },
       })
@@ -114,6 +122,7 @@ describe("CommandPlugin.Plugin", () => {
         {
           text: PROMPT_INITIALIZE.replace("${path}", project).replaceAll("$ARGUMENTS", "extra context"),
           files: [{ uri: "file:///tmp/context.md" }],
+          selection: { variant: null },
           delivery: "queue",
         },
         {

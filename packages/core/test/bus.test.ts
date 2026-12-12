@@ -606,8 +606,11 @@ describe("Bus", () => {
   it.effect("isolates observer defects after durable events commit", () =>
     Effect.gen(function* () {
       const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const id = Event.ID.create()
       const received = new Array<string>()
       yield* bus.listen(() => {
+        received.push("throw")
         throw new Error("listener defect")
       })
       yield* bus.listen((event) =>
@@ -616,10 +619,30 @@ describe("Bus", () => {
         }),
       )
 
-      const event = yield* bus.publish(SyncMessage, { id: "one", text: "hello" })
+      const failed = yield* bus
+        .publish(
+          SyncMessage,
+          { id, text: "rollback" },
+          { commit: () => db.run("INSERT INTO missing_commit_table DEFAULT VALUES").pipe(Effect.orDie, Effect.asVoid) },
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(failed)).toBe(true)
+      expect(String(failed)).toContain("missing_commit_table")
+      expect(received).toEqual([])
+      const event = yield* bus.publish(SyncMessage, { id, text: "hello" })
+      const next = yield* bus.publish(SyncMessage, { id, text: "next" })
 
-      expect(received).toEqual([SyncMessage.type])
-      expect(event.durable?.seq).toBeNumber()
+      expect(received).toEqual(["throw", SyncMessage.type, "throw", SyncMessage.type])
+      expect(event.durable?.seq).toBe(0)
+      expect(next.durable?.seq).toBe(1)
+      expect(
+        yield* db
+          .select({ id: EventTable.id })
+          .from(EventTable)
+          .where(eq(EventTable.aggregate_id, id))
+          .orderBy(EventTable.seq)
+          .all(),
+      ).toEqual([{ id: event.id }, { id: next.id }])
     }),
   )
 

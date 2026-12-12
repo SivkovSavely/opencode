@@ -366,6 +366,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 sessionID: ctx.params.sessionID,
                 id: ctx.payload.id,
                 text: ctx.payload.text,
+                selection: ctx.payload.selection,
                 files: ctx.payload.files,
                 agents: ctx.payload.agents,
                 skills: ctx.payload.skills,
@@ -384,13 +385,12 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                     }),
                   ),
                 ),
+                Effect.catchTag("Session.SelectionError", (error) =>
+                  Effect.fail(new InvalidRequestError({ message: error.message, field: "selection" })),
+                ),
                 Effect.catchTag("Session.AttachmentError", (error) =>
                   Effect.fail(new InvalidRequestError({ message: error.message, field: "files" })),
                 ),
-                Effect.catchTag("Session.SkillNotFoundError", (error) =>
-                  Effect.fail(new InvalidRequestError({ message: `Skill not found: ${error.skill}`, field: "skills" })),
-                ),
-                Effect.catchTag("Skill.LoadError", skillLoadFailed),
                 locationErrors,
               ),
           }
@@ -403,6 +403,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
             .command({
               sessionID: ctx.params.sessionID,
               command: ctx.payload.name,
+              selection: ctx.payload.selection,
               text: ctx.payload.text,
               files: ctx.payload.files,
               agents: ctx.payload.agents,

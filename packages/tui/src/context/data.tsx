@@ -1,7 +1,7 @@
 import { createData } from "@opencode/client/solid"
 import { withMediaRefs, type LocationRef } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin/tui"
-import { createEffect, on } from "solid-js"
+import { createEffect, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createSimpleContext } from "./helper"
 import { useClient } from "./client"
@@ -36,6 +36,10 @@ export const { use: useData, provider: DataProvider, context: DataContext } = cr
       ),
     )
     data satisfies Plugin.Context["data"]
+    type Creation = ReturnType<typeof data.session.create>
+    const listeners = new Set<(creation: Creation) => void>()
+    let disposed = false
+    onCleanup(() => (disposed = true))
     const [generatingTitles, setGeneratingTitles] = createStore<Record<string, boolean | undefined>>({})
     return {
       ...data,
@@ -48,6 +52,21 @@ export const { use: useData, provider: DataProvider, context: DataContext } = cr
       },
       session: {
         ...data.session,
+        onCreate(listener: (creation: Creation) => void) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        create(input: Parameters<typeof data.session.create>[0]) {
+          const creation = data.session.create(input)
+          listeners.forEach((listener) => listener(creation))
+          return {
+            id: creation.id,
+            request: creation.request.then((info) => {
+              if (disposed) throw new Error("TUI closed during session creation")
+              return info
+            }),
+          }
+        },
         title: {
           pending: (sessionID: string) => generatingTitles[sessionID] === true,
           async generate(sessionID: string) {

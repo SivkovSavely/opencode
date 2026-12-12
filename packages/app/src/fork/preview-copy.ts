@@ -1,4 +1,10 @@
 export const previewCopy = {
+  "fork.controls.instructions":
+    "Check a label to select it as a suggestion. Unchecked labels are plain text. This sample builds a request locally without sending it or loading a Skill.",
+  "fork.controls.prompt": "Check the permissions.",
+  "fork.controls.text": "Request text",
+  "fork.controls.skill": "Skill reference and text range",
+  "fork.controls.none": "None",
   "fork.preview.instructions":
     "Drag to reorder or select a prompt to edit it. Steer takes it out of this sample queue without sending anything.",
   "fork.preview.plan": "Plan the search filter",

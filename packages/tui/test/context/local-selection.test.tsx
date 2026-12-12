@@ -1,6 +1,103 @@
 import { expect, test } from "bun:test"
 import { agent, model, renderLocal, session } from "../fixture/local"
 import { json } from "../fixture/tui-client"
+import path from "node:path"
+
+test("an uncached session saves its latest pick when its project arrives after navigation", async () => {
+  const models = [model("first"), model("second", ["high"])]
+  const sessions = [session("ses_late", { providerID: "provider", id: "first" })]
+  await using setup = await renderLocal({ models, sessions })
+  setup.route.navigate({ type: "session", sessionID: "ses_late" })
+  expect(setup.data.session.get("ses_late")).toBeUndefined()
+  setup.local.model.set({ providerID: "provider", modelID: "second" })
+  setup.local.model.variant.set("high")
+  setup.local.model.variant.set(undefined)
+  setup.route.navigate({ type: "home" })
+  await setup.data.session.sync("ses_late")
+  await setup.local.model.flush()
+
+  const preferences = await Bun.file(path.join(setup.state, "model.json")).json()
+  await using restored = await renderLocal({ models, sessions, preferences })
+  await restored.data.session.sync("ses_late")
+  restored.route.navigate({ type: "session", sessionID: "ses_late" })
+  expect(restored.local.model.selection()).toEqual({ providerID: "provider", modelID: "second", variant: "default" })
+})
+
+test("graceful disposal joins a pending creation without releasing its send gate or losing a later pick", async () => {
+  const response = Promise.withResolvers<Response>()
+  const started = Promise.withResolvers<void>()
+  await using setup = await renderLocal({
+    models: [model("first"), model("second")],
+    fetch(url, request) {
+      if (url.pathname !== "/api/session" || request.method !== "POST") return
+      started.resolve()
+      return response.promise
+    },
+  })
+  setup.local.model.set({ providerID: "provider", modelID: "first" })
+  const created = setup.data.session.create({ agent: "build" })
+  await started.promise
+  setup.route.navigate({ type: "session", sessionID: created.id })
+  setup.local.model.set({ providerID: "provider", modelID: "second" })
+  setup.renderer.destroy()
+  const saving = setup.local.model.flush()
+  response.resolve(json({ data: session(created.id) }))
+  await expect(created.request).rejects.toThrow("closed")
+  await saving
+  const preferences = await Bun.file(path.join(setup.state, "model.json")).json()
+  await using restored = await renderLocal({
+    models: [model("first"), model("second")],
+    sessions: [session(created.id)],
+    preferences,
+  })
+  await restored.data.session.sync(created.id)
+  restored.route.navigate({ type: "session", sessionID: created.id })
+  expect(restored.local.model.current()?.modelID).toBe("second")
+})
+
+test("restores explicit Default and named picks only for the matching server, project and session", async () => {
+  const models = [model("first", ["high"]), model("second", ["high"])]
+  const sessions = [session("ses_one"), session("ses_two")]
+  await using setup = await renderLocal({
+    models,
+    sessions,
+    url: "https://user:secret@example.invalid/base/?key=private",
+  })
+  for (const item of sessions) {
+    await setup.data.session.sync(item.id)
+    setup.route.navigate({ type: "session", sessionID: item.id })
+    setup.local.model.set({ providerID: "provider", modelID: item.id === "ses_one" ? "second" : "first" })
+    setup.local.model.variant.set(item.id === "ses_one" ? undefined : "high")
+  }
+  await setup.local.model.flush()
+  const file = Bun.file(path.join(setup.state, "model.json"))
+  expect(await file.text()).not.toMatch(/secret|private|user:/)
+  const preferences = await file.json()
+  await using restored = await renderLocal({ models, sessions, preferences, url: "https://example.invalid/base" })
+  for (const item of sessions) {
+    await restored.data.session.sync(item.id)
+    restored.route.navigate({ type: "session", sessionID: item.id })
+    expect(restored.local.model.selection()).toEqual({
+      providerID: "provider",
+      modelID: item.id === "ses_one" ? "second" : "first",
+      variant: item.id === "ses_one" ? "default" : "high",
+    })
+  }
+  for (const [url, projectID] of [
+    ["https://example.invalid/other", "project"],
+    ["https://example.invalid/base", "other"],
+  ]) {
+    await using other = await renderLocal({
+      models,
+      sessions: [{ ...session("ses_one"), projectID }],
+      preferences,
+      url,
+    })
+    await other.data.session.sync("ses_one")
+    other.route.navigate({ type: "session", sessionID: "ses_one" })
+    expect(other.local.model.current()?.modelID).toBe("first")
+  }
+})
 
 test("cycles all recent models in a stable order in both directions", async () => {
   await using setup = await renderLocal({

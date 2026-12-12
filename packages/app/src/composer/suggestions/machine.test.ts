@@ -35,6 +35,17 @@ function key(key: string, input: { ctrl?: boolean; ids?: string[]; empty?: boole
 
 const menu = { popover: { type: "command-menu", query: "" }, focus: "command-search" } as const
 
+test("F036 only opens dollar completion in eligible text", () => {
+  const open = (draft: ComposerPersistedState, value: string) =>
+    transitionComposer(createComposerInteractionState(), { type: "input.changed", value }, draft).state.popover
+
+  expect(open(persisted("hi $re tail", 6), "hi $re tail")).toMatchObject({ type: "context", query: "$re" })
+  expect(open(persisted("hi$re"), "hi$re").type).toBe("closed")
+  expect(
+    open({ ...persisted("@m"), prompt: [{ type: "agent", name: "m", content: "@m", start: 0, end: 2 }] }, "@m").type,
+  ).toBe("closed")
+})
+
 test.each<{
   name: string
   from?: Partial<ComposerInteractionState>

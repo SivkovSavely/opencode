@@ -522,6 +522,37 @@ test("remembers distinct variants for agents using the same model, scoped to the
   expect(selection(local)).toEqual({ agent: "plan", model: "a", variant: "low" })
 })
 
+test("F036 deliberate Default survives remount and only its own admission spends it", () => {
+  const f = fixture({ session: durable("a", "high") })
+  const first = f.mount()
+  expect(first.local.model.pendingEdit?.()).toBeUndefined()
+  first.local.model.variant.set(undefined)
+  const edit = first.local.model.pendingEdit?.()
+  expect(edit).toBeDefined()
+  first.dispose()
+  const { local } = f.mount()
+  expect(local.model.pendingEdit()?.revision).toBe(edit?.revision)
+  const previous = local.model.pendingEdit()
+  local.model.variant.set(undefined)
+  previous?.confirm()
+  expect(local.model.pendingEdit()).toBeDefined()
+  local.model.pendingEdit()?.confirm()
+  expect(local.model.pendingEdit()).toBeUndefined()
+})
+
+test("F036 admission after navigation resolves only the matching remounted edit", () => {
+  const f = fixture({ session: durable("a", "high") })
+  const first = f.mount()
+  first.local.model.variant.set("low")
+  const edit = first.local.model.pendingEdit()
+  expect(edit).toBeDefined()
+  first.dispose()
+  const next = f.mount()
+  expect(next.local.model.pendingEdit()?.revision).toBe(edit?.revision)
+  edit?.confirm()
+  expect(next.local.model.pendingEdit()).toBeUndefined()
+})
+
 test("restores each agent's model and variant after provider remount", () => {
   const f = fixture({ agents: [agent("build", key("a")), agent("plan", key("b"))] })
   const first = f.mount()
@@ -745,7 +776,10 @@ test("external session model change updates the composer immediately when visibl
   // Simulate selecting & sending a default-variant model, then receiving an external switch while viewing ses_a.
   local.model.set(modelOne)
   local.model.trackSessionCommit("ses_a", { agent: "build", model: modelOne, variant: undefined })
-  f.set("sessions", "ses_a", { agent: "build", model: { providerID: "provider-b", id: "model-two", variant: "default" } })
+  f.set("sessions", "ses_a", {
+    agent: "build",
+    model: { providerID: "provider-b", id: "model-two", variant: "default" },
+  })
   f.emit("session.model.selected", "ses_a")
   expect({
     provider: local.model.current()?.provider.id,

@@ -16,6 +16,7 @@ import { Flag } from "../flag.js"
 import { Image } from "../image.js"
 import { Location } from "../location.js"
 import { Model } from "../model.js"
+import { Permission } from "../permission.js"
 import { PersistentPty } from "../persistent-pty/index.js"
 import { Plugin } from "../plugin.js"
 import { PluginHooks } from "../plugin/hooks.js"
@@ -32,6 +33,7 @@ import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
 import { ManagedInput } from "./managed-input.js"
 import { SessionQueueStore } from "./queue-store.js"
+import { SessionQueueSelection } from "./queue-selection.js"
 import { SessionQueueFormat } from "./queue-format.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
@@ -48,6 +50,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const agents = yield* Agent.Service
     const commands = yield* Command.Service
+    const capture = yield* Command.capture
     const plugins = yield* Plugin.Service
     const models = yield* Model.Service
     const resolver = yield* SessionRunnerModel.Service
@@ -61,6 +64,8 @@ const layer = Layer.effect(
     const compaction = yield* SessionCompaction.Service
     const dependencies = yield* Effect.context<
       | FSUtil.Service
+      | Agent.Service
+      | Permission.Service
       | Image.Service
       | PluginHooks.Service
       | Plugin.Service
@@ -75,6 +80,8 @@ const layer = Layer.effect(
     const selection = Effect.fn("SessionQueue.selection")(function* (
       session: SessionSchema.Info,
       input: SessionQueue.Selection,
+      choice: NonNullable<SessionQueue.Submit["selection"]> = {},
+      command?: Command.Prepared,
     ) {
       const format = input.format
       if (format?.type === "json_schema")
@@ -92,26 +99,39 @@ const layer = Layer.effect(
           code: "bad-request",
           message: `Queued agent not found: ${input.agent}`,
         })
-      const preferred = agent.model
-      const selected = {
-        ...input,
-        model: {
-          ...input.model,
-          ...(input.model.variant === undefined &&
-          preferred?.providerID === input.model.providerID &&
-          preferred.id === input.model.id &&
-          preferred.variant !== undefined
-            ? { variant: preferred.variant }
-            : {}),
-        },
+      const preferred = command?.agent ? agent.model : undefined
+      const model = SessionQueueSelection.resolve(input.model, choice, command?.model ?? preferred, preferred)
+      const resolved =
+        choice.variant === null || model.variant !== undefined
+          ? model
+          : SessionQueueSelection.resolve(model, {}, undefined, agent.model)
+      const { info } = yield* resolver.select({ ...session, agent: input.agent, model: resolved }, models.available)
+      if (
+        resolved.variant !== undefined &&
+        resolved.variant !== "default" &&
+        !info.variants.some((v) => v.id === resolved.variant)
+      ) {
+        if (choice.variant !== undefined)
+          return yield* new SessionQueueStore.Error({
+            code: "bad-request",
+            message: `Invalid queued variant: ${resolved.variant}`,
+          })
+        return { ...input, model: { id: resolved.id, providerID: resolved.providerID } }
       }
-      yield* resolver.select({ ...session, agent: selected.agent, model: selected.model }, models.available)
-      return selected
+      return { ...input, model: resolved }
     })
 
     return Service.of({
-      prepare: Effect.fn("SessionQueue.prepare")(function* ({ entry, messageID }) {
-        yield* ManagedInput.assert(entry.payload).pipe(
+      check: Effect.fn("SessionQueue.check")(function* (sessionID, request) {
+        const choice = SessionQueueSelection.authored(request.payload, request.selection)
+        if (request.payload.kind === "command" && !choice.model) return
+        const session = yield* store.get(sessionID)
+        if (!session) return yield* new SessionQueueStore.Error({ code: "not-found", message: "Session not found" })
+        yield* selection(session, request.payload, choice)
+      }),
+      prepare: Effect.fn("SessionQueue.prepare")(function* ({ entry, messageID, selection: authored }) {
+        yield* ManagedInput.assert({ selection: authored }).pipe(
+          Effect.andThen(ManagedInput.assert(entry.payload)),
           Effect.mapError(
             () =>
               new SessionQueueStore.Error({
@@ -146,12 +166,17 @@ const layer = Layer.effect(
                   },
             ...(payload.kind === "shell" ? { command: payload.command } : {}),
           }
+        const choice = SessionQueueSelection.authored(payload, authored)
+        if (payload.kind === "command" && choice.model) yield* selection(session, payload, choice)
         const command =
           payload.kind === "command"
             ? yield* commands.prepare({
                 name: payload.command,
                 invocation: {
                   sessionID: session.id,
+                  capturedParent: { ...session, agent: payload.agent, model: payload.model },
+                  capture,
+                  selection: choice.variant === "default" ? { ...choice, variant: null } : choice,
                   prompt: {
                     text: payload.arguments,
                     files: payload.files,
@@ -162,37 +187,16 @@ const layer = Layer.effect(
                 },
               })
             : undefined
-        const override =
-          payload.kind === "command" && (payload.selection?.model || payload.selection?.variant !== undefined)
-            ? payload.selection
-            : undefined
-        const base = override?.model ?? command?.model ?? payload.model
-        const model = override
-          ? {
-              ...base,
-              variant:
-                override.variant ??
-                base.variant ??
-                (base.id === command?.model?.id && base.providerID === command.model.providerID
-                  ? command.model.variant
-                  : undefined) ??
-                (base.id === payload.model.id && base.providerID === payload.model.providerID
-                  ? payload.model.variant
-                  : undefined),
-            }
-          : base
-        const parent = yield* selection(
+        const target = yield* selection(
           session,
-          command?.task
-            ? payload
-            : {
-                ...payload,
-                agent: command?.agent ?? payload.agent,
-                model,
-              },
+          { ...payload, agent: command?.agent ?? payload.agent },
+          choice,
+          command,
         )
+        const parent = command?.task ? yield* selection(session, payload) : target
         const item = yield* SessionPrompt.prepare({
           session,
+          agent: target.agent,
           messageID,
           input: {
             ...(command?.prompt ??
@@ -204,7 +208,7 @@ const layer = Layer.effect(
           ? [
               {
                 agent: command.agent ?? payload.agent,
-                model: override ? model : command.model,
+                model: target.model,
                 prompt: item.payload.text,
                 description: command.task.description,
                 files: item.payload.files?.map((file) => ({ ...file, uri: `data:${file.mime};base64,${file.data}` })),
@@ -216,22 +220,23 @@ const layer = Layer.effect(
             ? payload.subtasks
             : undefined
         const resolvedTasks =
-          tasks &&
-          (yield* Effect.forEach(tasks, (task) =>
-            Effect.gen(function* () {
-              const agent = yield* agents.get(task.agent)
-              if (!agent)
-                return yield* new SessionQueueStore.Error({
-                  code: "bad-request",
-                  message: `Queued task agent not found: ${task.agent}`,
-                })
-              const selected = yield* selection(session, {
-                agent: task.agent,
-                model: task.model ?? agent.model ?? parent.model,
-              })
-              return { ...task, model: selected.model }
-            }),
-          ))
+          !command?.task && tasks
+            ? yield* Effect.forEach(tasks, (task) =>
+                Effect.gen(function* () {
+                  const agent = yield* agents.get(task.agent)
+                  if (!agent)
+                    return yield* new SessionQueueStore.Error({
+                      code: "bad-request",
+                      message: `Queued task agent not found: ${task.agent}`,
+                    })
+                  const selected = yield* selection(session, {
+                    agent: task.agent,
+                    model: task.model ?? agent.model ?? parent.model,
+                  })
+                  return { ...task, model: selected.model }
+                }),
+              )
+            : tasks
         return {
           kind: payload.kind,
           selection: parent,
@@ -245,7 +250,7 @@ const layer = Layer.effect(
                 },
                 delivery: entry.delivery,
               }
-            : item,
+            : { ...item, payload: { ...item.payload, selection: { agent: parent.agent, model: parent.model } } },
         }
       }),
       execute: Effect.fn("SessionQueue.execute")(function* (input) {
@@ -422,6 +427,7 @@ export const node: LayerNode.Provider<Service, PersistentPty.UnavailableError, t
     layer,
     deps: [
       Agent.node,
+      Permission.node,
       Command.node,
       Plugin.node,
       Model.node,

@@ -10,10 +10,12 @@ import { Plugin } from "../plugin/service.js"
 import { Database } from "../database/database.js"
 import { SessionRetirement } from "./retirement.js"
 import { ManagedTask } from "./managed-task.js"
+import { ManagedInput } from "./managed-input.js"
 
 export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
   session: Session.Info
   command: string
+  selection?: PromptInput.Selection
   text: string
   files?: PromptInput.Prompt["files"]
   agents?: PromptInput.Prompt["agents"]
@@ -22,6 +24,9 @@ export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
 }) {
   const database = yield* Database.Service
   yield* ManagedTask.reject(database.db, input.session.id)
+  yield* ManagedInput.assert(input).pipe(
+    Effect.mapError((error) => new Command.ExecutionError({ command: input.command, message: error.message })),
+  )
   const instances = yield* Instance.Service
   yield* SessionRetirement.assertOpen(database.db, input.session.id)
   yield* Effect.gen(function* () {
@@ -32,6 +37,8 @@ export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
       name: input.command,
       invocation: {
         sessionID: input.session.id,
+        capture: yield* Command.capture,
+        selection: input.selection,
         prompt: {
           text: input.text,
           files: input.files,

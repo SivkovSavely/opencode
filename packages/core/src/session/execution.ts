@@ -78,6 +78,8 @@ export interface Interface {
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  readonly live?: (sessionID: SessionSchema.ID) => Effect.Effect<SessionMessage.Selection | undefined>
+  readonly steer?: (sessionID: SessionSchema.ID, seq: number) => void
   readonly withAdmission: SessionRunCoordinator.Coordinator<SessionSchema.ID, SessionRunner.RunError>["withAdmission"]
   /**
    * Starts execution while idle or joins the active execution. `continued` picks up a turn a
@@ -216,6 +218,8 @@ export const layer = Layer.effect(
           if (link.mode === "foreground") yield* checkCycles(link.child_id, next)
       })
     const permits = new Map<SessionSchema.ID, SessionExecutionStore.Permit>()
+    const selections = new WeakMap<SessionExecutionStore.Permit, SessionMessage.Selection>()
+    const steers = new WeakMap<SessionExecutionStore.Permit, Set<number>>()
     const openingClaims = new Map<SessionSchema.ID, OpeningClaim>()
     const retries = new Map<
       SessionSchema.ID,
@@ -537,6 +541,10 @@ export const layer = Layer.effect(
           interruption: () => coordinator.interruption(sessionID),
           stopReason: () => service.interrupt(sessionID).pipe(Effect.asVoid),
           execution: {
+            select: (selection) => {
+              if (selection) selections.set(permit, selection)
+              else selections.delete(permit)
+            },
             managed: Object.freeze({
               session_id: permit.session_id,
               id: permit.id,
@@ -609,6 +617,7 @@ export const layer = Layer.effect(
         Effect.provideServiceEffect(CodeModeJob.Current, background),
         instances.provide(session),
         (effect) => ManagedTask.running(managedRuns.get(sessionID), effect),
+        Effect.tapCause(() => Effect.sync(() => { selections.delete(permit) })),
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.void
@@ -1406,6 +1415,20 @@ export const layer = Layer.effect(
         }),
       active: coordinator.active,
       isActive: coordinator.isActive,
+      steer: (sessionID, seq) => {
+        const permit = permits.get(sessionID)
+        if (!permit) return
+        const pending = steers.get(permit) ?? new Set<number>()
+        steers.set(permit, pending.add(seq))
+      },
+      live: Effect.fnUntraced(function* (sessionID) {
+        const permit = permits.get(sessionID)
+        if (!permit) return
+        const latest = yield* SessionInbox.latestSelection(db, sessionID, steers.get(permit))
+        if (!(yield* ownership.valid(permit))) return
+        if (permits.get(sessionID) === permit && !coordinator.interruption(sessionID))
+          return latest ?? selections.get(permit)
+      }),
       withAdmission: coordinator.withAdmission,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {

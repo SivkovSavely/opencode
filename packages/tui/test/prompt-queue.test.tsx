@@ -6,6 +6,7 @@ import { tmpdir } from "./fixture/fixture"
 import { directory, json } from "./fixture/tui-client"
 import { appendToSessionPrompt, takeDraft } from "../src/component/prompt/draft-stash"
 import { emptyPrompt } from "../src/prompt/history"
+import { Model } from "@opencode/schema/model"
 import type { SessionQueueSnapshot } from "@opencode/client"
 import { TextareaRenderable } from "@opentui/core"
 import { Effect } from "effect"
@@ -58,6 +59,7 @@ async function fixture(width = 100, home = false) {
       input: { payload: { kind: string; text?: string; command?: string; model: { variant?: string } }; id: string }
     }[],
     native: [] as { kind?: string; delivery?: string; command?: string }[],
+    models: [] as unknown[],
     fail: false,
     failRead: false,
     receipt: undefined as "session" | "item" | "malformed" | undefined,
@@ -96,6 +98,7 @@ async function fixture(width = 100, home = false) {
     fetch: async (url, request) => {
       const targetLocation = { ...location, directory: url.searchParams.get("location[directory]") ?? directory }
       if (url.pathname === "/api/location") return json(targetLocation)
+      if (url.pathname === "/api/fs/find") return json({ location: targetLocation, data: [] })
       if (url.pathname === "/api/worktree" && request.method === "GET")
         return json([{ directory }, { directory: "/fixture/other-destination" }])
       if (url.pathname === "/api/worktree" && request.method === "POST") {
@@ -135,6 +138,10 @@ async function fixture(width = 100, home = false) {
         })
       if (url.pathname === "/api/provider")
         return json({ location: targetLocation, data: [{ id: "demo", name: "Demo" }] })
+      if (url.pathname === "/api/skill")
+        return json({ location: targetLocation, data: [{ id: "sample", description: "Sample skill" }] })
+      if (url.pathname === "/api/command")
+        return json({ location: targetLocation, data: [{ name: "inspect", model: "demo/configured" }] })
       if (url.pathname === "/api/model")
         return json({
           location: targetLocation,
@@ -151,7 +158,11 @@ async function fixture(width = 100, home = false) {
       if (/^\/api\/session\/[^/]+$/.test(url.pathname)) return json({ data: info(url.pathname.split("/")[3]) })
       if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
         return json({ data: [], cursor: {} })
-      if (/^\/api\/session\/[^/]+\/(prompt|shell)$/.test(url.pathname) && request.method === "POST") {
+      if (url.pathname === `/api/session/${sessionID}/model`) {
+        state.models.push(await request.json())
+        return new Response(null, { status: 204 })
+      }
+      if (/^\/api\/session\/[^/]+\/(prompt|shell|command)$/.test(url.pathname) && request.method === "POST") {
         state.native.push({ kind: url.pathname.split("/").at(-1), ...(await request.json()) })
         if (url.pathname.endsWith("/shell")) return new Response(null, { status: 204 })
         return json({ data: {} })
@@ -217,6 +228,95 @@ async function fixture(width = 100, home = false) {
       ),
   }
 }
+
+test("a restored invalid inline variant blocks admission without consuming the draft", async () => {
+  await using setup = await fixture()
+  const composer = appendToSessionPrompt(setup.state.snapshot.sessionID, emptyPrompt(), setup.renderer.widthMethod)
+  if (!composer) throw new Error("missing real registered composer")
+  const text = "@variant:gone"
+  composer.set({
+    ...emptyPrompt(),
+    text: `${text} keep`,
+    controls: [{ selection: { variant: Model.VariantID.make("gone") }, mention: { start: 0, end: text.length, text } }],
+  })
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame((frame) => frame.includes("Inline model or variant unavailable"))
+  expect(composer.current.text).toBe(`${text} keep`)
+  expect(setup.state.native).toHaveLength(0)
+  composer.set({ text: `${text} keep $sample`, pasted: [] })
+  await setup.waitForFrame((frame) => frame.includes("Sample skill"))
+  setup.mockInput.pressEscape()
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame(() => setup.state.native.length === 1)
+  expect(setup.state.native[0]).toMatchObject({ text: `${text} keep $sample` })
+  expect(setup.state.native[0]).not.toHaveProperty("skills")
+  expect(setup.state.native[0]).not.toHaveProperty("selection")
+})
+
+test.each(["high", "default"])("queue shortcut encodes the saved prompt variant %s", async (variant) => {
+  await using setup = await fixture()
+  setup.mockInput.pressKey("F7")
+  await setup.waitForFrame((frame) => frame.includes("Demo · high"))
+  if (variant === "default") {
+    setup.mockInput.pressKey("F7")
+    await setup.waitForFrame((frame) => !frame.includes("Demo · high"))
+  }
+  await setup.mockInput.typeText("check")
+  setup.mockInput.pressKey("x", { ctrl: true })
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame(() => setup.state.native.length === 1)
+  const model = { providerID: "demo", id: "model" }
+  expect(setup.state.models).toEqual([{ model: { ...model, variant } }])
+  expect(setup.state.native[0]).toMatchObject({
+    kind: "prompt",
+    delivery: "queue",
+    selection: { model, variant: variant === "default" ? null : "high" },
+  })
+})
+
+test.each([false, true])("queue shortcut keeps command fallback separate from inline Default=%s", async (explicit) => {
+  await using setup = await fixture()
+  setup.mockInput.pressKey("F7")
+  await setup.waitForFrame((frame) => frame.includes("Demo · high"))
+  await setup.mockInput.typeText("/inspect check")
+  if (explicit) {
+    await setup.mockInput.typeText(" @variant:def")
+    await setup.waitForFrame((frame) => frame.includes("@variant:default"))
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame(() => !!setup.renderer.currentFocusedEditor?.plainText.endsWith("@variant:default "))
+  }
+  setup.mockInput.pressKey("x", { ctrl: true })
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame(() => setup.state.native.length === 1)
+  expect(setup.state.models).toEqual([{ model: { providerID: "demo", id: "model", variant: "high" } }])
+  expect(setup.state.native[0]).toMatchObject({ kind: "command", name: "inspect", delivery: "queue" })
+  if (explicit) expect(setup.state.native[0]).toHaveProperty("selection", { variant: null })
+  else expect(setup.state.native[0]).not.toHaveProperty("selection")
+})
+
+test.each(["", "/inspect ", "/queue /inspect "])("inline choices and selected Skill in '%s'", async (prefix) => {
+  await using setup = await fixture()
+  await setup.mockInput.typeText(prefix + "$sample @variant:high ")
+  for (const token of ["@model:demo/model", "@variant:high", "@variant:default", "$sample"]) {
+    await setup.mockInput.typeText(token.slice(0, -1))
+    await setup.waitForFrame((frame) => frame.includes(token))
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame(() => !!setup.renderer.currentFocusedEditor?.plainText.endsWith(token + " "))
+  }
+  expect(setup.state.native).toHaveLength(0)
+  setup.mockInput.pressEnter()
+  const selection = { model: { providerID: "demo", id: "model" }, variant: null }
+  const text = "$sample @variant:high    $sample "
+  const skills = [{ id: "sample", mention: { text: "$sample", start: text.lastIndexOf("$"), end: text.length - 1 } }]
+  if (prefix.startsWith("/queue")) {
+    await setup.state.entered.promise
+    expect(setup.state.submissions[0].input).toMatchObject({ selection, payload: { arguments: text, skills } })
+    expect(setup.state.submissions[0].input.payload).not.toHaveProperty("selection")
+    return
+  }
+  await setup.waitForFrame(() => setup.state.native.length === 1)
+  expect(setup.state.native[0]).toMatchObject({ kind: prefix ? "command" : "prompt", selection, text, skills })
+})
 
 test.each([
   [false, "session"],

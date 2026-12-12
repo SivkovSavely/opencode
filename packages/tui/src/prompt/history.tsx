@@ -28,25 +28,39 @@ export type PastedText = {
 // an entry written before that. Both stay in the TUI.
 export type PromptFile = Types.DeepMutable<PromptInput.FileAttachment> & { path?: string; server?: string }
 
+export type Control = {
+  selection: PromptInput.Selection
+  mention: PastedText["source"]
+}
+
+export function inlineSelection(controls?: Control[]): PromptInput.Selection | undefined {
+  if (!controls?.length) return
+  return controls
+    .toSorted((a, b) => a.mention.start - b.mention.start)
+    .reduce<PromptInput.Selection>((selection, part) => ({ ...selection, ...part.selection }), {})
+}
+
 export type PromptInfo = Types.DeepMutable<Pick<PromptInput.Prompt, "text" | "agents" | "skills">> & {
+  controls?: Control[]
   files?: PromptFile[]
   pasted: PastedText[]
   mode?: "normal" | "shell"
 }
 
 export type PromptPartRef = {
-  type: "file" | "agent" | "skill" | "pasted"
+  type: "file" | "agent" | "skill" | "pasted" | "control"
   index: number
 }
 
 // A chip's extmark data. Undo restores it with the mark, so a restored chip keeps its part.
 export type ChipData = {
+  control?: Control
   file?: PromptFile
   agent?: NonNullable<PromptInfo["agents"]>[number]
   skill?: NonNullable<PromptInfo["skills"]>[number]
 }
 
-export const emptyPrompt = (): PromptInfo => ({ text: "", files: [], agents: [], skills: [], pasted: [] })
+export const emptyPrompt = (): PromptInfo => ({ text: "", files: [], agents: [], skills: [], controls: [], pasted: [] })
 
 // Part ranges are textarea offsets, so shift by the measured offset rather than string length.
 export function appendPrompt(prompt: PromptInfo, following: PromptInfo, widthMethod: WidthMethod): PromptInfo {
@@ -69,6 +83,10 @@ export function appendPrompt(prompt: PromptInfo, following: PromptInfo, widthMet
     files: mentions(prompt.files, following.files),
     agents: mentions(prompt.agents, following.agents),
     skills: mentions(prompt.skills, following.skills),
+    controls: [
+      ...(prompt.controls ?? []).map((part) => ({ ...part, mention: shift(part.mention, 0) })),
+      ...(following.controls ?? []).map((part) => ({ ...part, mention: shift(part.mention, offset) })),
+    ],
     pasted: [
       ...prompt.pasted.map((part) => ({ ...part, source: shift(part.source, 0) })),
       ...following.pasted.map((part) => ({ ...part, source: shift(part.source, offset) })),
@@ -124,6 +142,10 @@ export function removePrompt(
     }),
     skills: prompt.skills?.flatMap((part) => {
       if (!part.mention) return [part]
+      const mention = shift(part.mention)
+      return mention ? [{ ...part, mention }] : []
+    }),
+    controls: prompt.controls?.flatMap((part) => {
       const mention = shift(part.mention)
       return mention ? [{ ...part, mention }] : []
     }),

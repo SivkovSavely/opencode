@@ -17,6 +17,23 @@ export type ModelPreference = {
 
 export type ModelPreferenceDocument = Record<string, unknown> & ModelPreference
 
+export type SessionChoice = ModelPreferenceModel & { agent: string; variant?: string }
+
+export function preferenceServer(endpoint?: string) {
+  if (!endpoint) return "local"
+  const url = new URL(endpoint)
+  return url.origin + url.pathname.replace(/\/+$/, "")
+}
+
+function choice(value: unknown): SessionChoice | undefined {
+  if (!isRecord(value) || typeof value.agent !== "string" || !value.agent) return
+  const model = models([value])[0]
+  if (!model) return
+  const variant = value.variant
+  if (variant !== undefined && (typeof variant !== "string" || !variant)) return
+  return { ...model, agent: value.agent, variant }
+}
+
 function models(value: unknown) {
   if (!Array.isArray(value)) return []
   return value.flatMap((item): ModelPreferenceModel[] => {
@@ -106,21 +123,21 @@ export function createModelPreferenceRepository(filePath: string) {
   let watcher: ReturnType<typeof safeWatch>
   let reload: ReturnType<typeof setTimeout> | undefined
   const listeners = new Set<(value: ModelPreference) => void>()
-  const read = () =>
-    readJson<unknown>(filePath)
-      .then(decodeModelPreference)
-      .catch(() => decodeModelPreference(undefined))
+  const dirty = new Map<string, { base: unknown; value: SessionChoice; conflict?: boolean }>()
+  let observed: Record<string, unknown> | undefined
+  async function read() {
+    const root = await readJson<unknown>(filePath).catch((error) => {
+      if (error.code === "ENOENT") return {}
+      throw error
+    })
+    if (!isRecord(root) || (root.sessionChoices !== undefined && !isRecord(root.sessionChoices)))
+      throw new Error("Invalid model.json")
+    return { ...decodeModelPreference(root), sessionChoices: root.sessionChoices }
+  }
 
-  function update(change: (current: ModelPreference) => Partial<ModelPreference>) {
+  function update(change: (current: Awaited<ReturnType<typeof read>>) => Promise<void>) {
     const result = pending.then(() =>
-      Flock.withLock(
-        filePath,
-        async () => {
-          const current = await read()
-          await writeJsonAtomic(filePath, { ...current, ...patch(change(preference(current))) })
-        },
-        { dir: path.join(path.dirname(filePath), "locks") },
-      ),
+      Flock.withLock(filePath, async () => change(await read()), { dir: path.join(path.dirname(filePath), "locks") }),
     )
     pending = result.then(
       () => undefined,
@@ -129,24 +146,78 @@ export function createModelPreferenceRepository(filePath: string) {
     return result
   }
 
+  function edit(change: (current: ModelPreference) => Partial<ModelPreference>) {
+    return update((current) => writeJsonAtomic(filePath, { ...current, ...patch(change(preference(current))) }))
+  }
+
+  function save(key: string) {
+    const entry = dirty.get(key)
+    return update(async (current) => {
+      if (!entry || dirty.get(key) !== entry) return
+      const disk = current.sessionChoices ?? {}
+      if (!observed) observe(disk)
+      if (JSON.stringify(disk[key]) !== JSON.stringify(entry.base)) {
+        entry.conflict = true
+        observe(disk)
+        throw new Error("Session model preference conflict. Select again to replace the other window's choice.")
+      }
+      const value = { ...entry.value, revision: crypto.randomUUID() }
+      const next = { ...disk, [key]: value }
+      await writeJsonAtomic(filePath, { ...current, sessionChoices: next })
+      const latest = dirty.get(key)
+      if (latest === entry) dirty.delete(key)
+      else if (latest) latest.base = value
+      observe(next)
+    })
+  }
+
+  function observe(snapshot: Record<string, unknown>) {
+    // Only the first hydration may bind an early edit. Watcher reloads never rebase a retry.
+    if (!observed) for (const [key, entry] of dirty) entry.base = snapshot[key]
+    observed = snapshot
+  }
+
   function load() {
-    return pending.then(read).then(preference)
+    const result = pending.then(read).then((value) => {
+      observe(value.sessionChoices ?? {})
+      return preference(value)
+    })
+    pending = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
   }
 
   async function refresh() {
     const current = ++revision
-    const value = await load()
+    const value = await load().catch(() => decodeModelPreference(undefined))
     if (current !== revision) return
     listeners.forEach((listener) => listener(value))
   }
 
   return {
     load,
+    session(key: string) {
+      return dirty.get(key)?.value ?? choice(observed?.[key])
+    },
+    saveSession(key: string, value: SessionChoice) {
+      const previous = dirty.get(key)
+      const base = previous && !previous.conflict ? previous.base : observed?.[key]
+      const { providerID, modelID, agent, variant } = value
+      dirty.set(key, { base, value: { providerID, modelID, agent, variant } })
+      return save(key)
+    },
+    async flush() {
+      await pending
+      const results = await Promise.allSettled([...dirty.keys()].map(save))
+      for (const result of results) if (result.status === "rejected") throw result.reason
+    },
     addRecent(model: ModelPreferenceModel) {
-      return update((current) => ({ recent: recentModels(model, current.recent) }))
+      return edit((current) => ({ recent: recentModels(model, current.recent) }))
     },
     setFavorite(model: ModelPreferenceModel, enabled: boolean) {
-      return update((current) => ({ favorite: favoriteModels(model, current.favorite, enabled) }))
+      return edit((current) => ({ favorite: favoriteModels(model, current.favorite, enabled) }))
     },
     subscribe(listener: (value: ModelPreference) => void) {
       listeners.add(listener)
@@ -177,7 +248,7 @@ export function createModelPreferenceRepository(filePath: string) {
     saveVariant(model: ModelPreferenceModel, value: string | undefined) {
       const key = modelPreferenceKey(model)
       const next = normalizeModelVariant(value) ?? "default"
-      return update((current) => ({ variant: { ...current.variant, [key]: next } }))
+      return edit((current) => ({ variant: { ...current.variant, [key]: next } }))
     },
   }
 }

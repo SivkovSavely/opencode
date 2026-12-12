@@ -1,6 +1,8 @@
 import { describe, expect } from "bun:test"
 import path from "path"
-import { Context, Effect, Fiber, Layer, Queue } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer, Queue, Schema } from "effect"
+import { Instance } from "@opencode/core/instance/service"
+import { Tool } from "@opencode/core/tool"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { LanguageModel } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -38,7 +40,14 @@ const it = testEffect(
   Layer.merge(
     llmLayer,
     AppNodeBuilder.build(
-      LayerNode.group([Session.node, LocationServiceMap.node, SessionExecution.node, Database.node, preparationNode]),
+      LayerNode.group([
+        Session.node,
+        Instance.node,
+        LocationServiceMap.node,
+        SessionExecution.node,
+        Database.node,
+        preparationNode,
+      ]),
       [
         SessionExecution.node.replace(
           SessionExecution.node.mapLayer((layer) =>
@@ -58,27 +67,55 @@ const it = testEffect(
         ),
         Global.node.replace(tempGlobalLayer),
         offlineModels,
+        Model.node.replace(
+          Model.node.mapLayer((layer) =>
+            Layer.effect(
+              Model.Service,
+              Effect.gen(function* () {
+                const models = yield* Model.Service
+                return Model.Service.of({
+                  ...models,
+                  available: () =>
+                    Effect.succeed(
+                      ["parent", "override", "child"].map((id) => ({
+                        ...Model.Info.default(Provider.ID.make("test"), Model.ID.make(id)),
+                        variants: [{ id: Model.VariantID.make("high") }, { id: Model.VariantID.make("low") }],
+                      })),
+                    ),
+                })
+              }),
+            ).pipe(Layer.provide(layer)),
+          ),
+        ),
         Watcher.node.replace(Watcher.configured({ enabled: false })),
         LayerNodePlatform.aiClient.replace(llmLayer),
         SessionRunnerModel.node.replace(
-          Layer.succeed(SessionRunnerModel.Service, {
-            select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
-            resolve: (session) =>
-              Effect.succeed(
-                SessionRunnerModel.resolved(
-                  LanguageModel.make({
-                    id: session.model?.id ?? "parent",
-                    provider: "test",
-                    api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
-                  }),
-                  {
-                    capabilities: { tools: true, input: ["text"], output: ["text"] },
-                    cost: [],
-                    limit: { context: 200_000, output: 32_000 },
-                  },
-                ),
-              ),
-          }),
+          SessionRunnerModel.node.mapLayer((layer) =>
+            Layer.effect(
+              SessionRunnerModel.Service,
+              Effect.gen(function* () {
+                const runner = yield* SessionRunnerModel.Service
+                return SessionRunnerModel.Service.of({
+                  select: runner.select,
+                  resolve: (session) =>
+                    Effect.succeed(
+                      SessionRunnerModel.resolved(
+                        LanguageModel.make({
+                          id: session.model?.id ?? "parent",
+                          provider: "test",
+                          api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+                        }),
+                        {
+                          capabilities: { tools: true, input: ["text"], output: ["text"] },
+                          cost: [],
+                          limit: { context: 200_000, output: 32_000 },
+                        },
+                      ),
+                    ),
+                })
+              }),
+            ).pipe(Layer.provide(layer)),
+          ),
         ),
       ],
     ),
@@ -88,6 +125,117 @@ const it = testEffect(
 const parentModel = Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") })
 
 describe("command subagents", () => {
+  for (const sample of [
+    { name: "configured", model: "test/override", expected: "override" },
+    { name: "unconfigured", expected: "child" },
+    { name: "explicit", model: "test/override", selection: { model: parentModel }, expected: "parent" },
+  ]) {
+    it.live(`runs the ${sample.name} non-child command on the first step after a held tool`, () =>
+      Effect.gen(function* () {
+        const session = yield* project({ model: sample.model }, "json", "ready")
+        const sessionID = session.id
+        const sessions = yield* Session.Service
+        const instances = yield* Instance.Service
+        const llm = yield* TestLLM.Test
+        const started = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+        yield* Tool.Service.use((tools) =>
+          tools.transform((editor) => {
+            editor.add({
+              name: "held",
+              description: "held",
+              options: { codemode: false, permission: "fixture-tool-permission" },
+              input: Schema.Struct({}),
+              execute: () =>
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(started, undefined)
+                  yield* Deferred.await(release)
+                  return { content: [{ type: "text" as const, text: "result" }] }
+                }),
+            })
+          }),
+        ).pipe(instances.provide(session))
+        yield* llm.push(TestLLM.toolCall("held-call", "held", {}))
+        yield* sessions.prompt({ sessionID, text: "start", selection: { model: Model.Ref.parse("test/child") } })
+        yield* Deferred.await(started)
+        yield* sessions.command({ sessionID, command: "review", text: "", selection: sample.selection })
+        yield* Deferred.succeed(release, undefined)
+        yield* sessions.wait(sessionID)
+        expect((yield* llm.requests()).map((request) => request.model.id)).toEqual(["child", sample.expected])
+      }),
+    )
+  }
+  it.live("uses explicit model and Default only on the child and expands once", () =>
+    Effect.gen(function* () {
+      const parent = yield* project(
+        { agent: "reviewer", model: "test/override#high" },
+        "json",
+        "!`printf x >> marker; printf ready`",
+      )
+      const sessions = yield* Session.Service
+      yield* sessions.command({
+        sessionID: parent.id,
+        command: "review",
+        text: "",
+        selection: { model: Model.Ref.parse("test/child#high"), variant: null },
+      })
+      const children = (yield* sessions.list({ parentID: parent.id })).data
+      expect(children.map((child) => child.model)).toEqual([Model.Ref.parse("test/child#default")])
+      expect((yield* sessions.get(parent.id)).model).toEqual(parent.model)
+      expect(yield* Effect.promise(() => Bun.file(path.join(parent.location.directory, "marker")).text())).toBe("x")
+    }),
+  )
+
+  it.live("applies named effort to the non-child command model without saving it", () =>
+    Effect.gen(function* () {
+      const parent = yield* project(
+        { agent: "reviewer", subagent: false, model: "test/override#high" },
+        "json",
+        "ready",
+      )
+      const sessions = yield* Session.Service
+      yield* sessions.command({
+        sessionID: parent.id,
+        command: "review",
+        text: "",
+        selection: { variant: Model.VariantID.make("low") },
+      })
+      yield* sessions.wait(parent.id)
+      expect((yield* sessions.context(parent.id)).find((item) => item.type === "user")?.selection?.model).toEqual(
+        Model.Ref.parse("test/override#low"),
+      )
+      expect((yield* sessions.get(parent.id)).model).toEqual(parent.model)
+    }),
+  )
+
+  it.live("rejects invalid command selection before template, switches or child creation", () =>
+    Effect.gen(function* () {
+      const parent = yield* project({ agent: "reviewer" }, "json", "!`printf x >> marker`")
+      const sessions = yield* Session.Service
+      for (const selection of [
+        { model: Model.Ref.parse("test/missing") },
+        { variant: Model.VariantID.make("missing") },
+      ]) {
+        const error = yield* sessions
+          .command({ sessionID: parent.id, command: "review", text: "", selection })
+          .pipe(Effect.flip)
+        expect(error.message).toContain("missing")
+      }
+      expect(yield* Effect.promise(() => Bun.file(path.join(parent.location.directory, "marker")).exists())).toBe(false)
+      expect((yield* sessions.list({ parentID: parent.id })).data).toEqual([])
+      expect(yield* sessions.context(parent.id)).toEqual([])
+    }),
+  )
+  it.live("rejects an unavailable command model before template expansion", () =>
+    Effect.gen(function* () {
+      const parent = yield* project({ model: "test/missing" }, "json", "!`printf x >> marker`")
+      const sessions = yield* Session.Service
+      yield* sessions.command({ sessionID: parent.id, command: "review", text: "" }).pipe(Effect.flip)
+      expect(yield* Effect.promise(() => Bun.file(path.join(parent.location.directory, "marker")).exists())).toBe(false)
+      expect((yield* sessions.get(parent.id)).model).toEqual(parent.model)
+    }),
+  )
   it.live("PASS1 direct command waits for parent recovery before template or child effects", () =>
     Effect.gen(function* () {
       const parent = yield* project(

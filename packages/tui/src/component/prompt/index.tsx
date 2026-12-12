@@ -12,6 +12,7 @@ import {
 import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match, For } from "solid-js"
 import path from "path"
 import { useLocal } from "../../context/local"
+import { normalizeModelVariant } from "../../model-preference"
 import { useTheme, useThemes } from "../../context/theme"
 import { tint } from "../../theme/color"
 import { createAnimatable, tween } from "../../ui/animation"
@@ -32,6 +33,7 @@ import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
 import {
   emptyPrompt,
+  inlineSelection,
   keepPromptMedia,
   promptMediaDirectory,
   promptServer,
@@ -669,6 +671,7 @@ export function Prompt(props: PromptProps) {
 
           setStore("prompt", {
             ...realignPromptInputMentions(normalized, editorPrompt, renderer.widthMethod),
+            controls: [],
             pasted: [],
           })
           restoreExtmarksFromPrompt(store.prompt)
@@ -686,7 +689,7 @@ export function Prompt(props: PromptProps) {
               location={currentLocation.ref}
               onSelect={(skill) => {
                 if (store.prompt.skills?.some((item) => item.id === skill)) return
-                const text = `@${skill}`
+                const text = `$${skill}`
                 const start = input.cursorOffset
                 const end = start + measure(text)
                 input.insertText(text + " ")
@@ -787,7 +790,7 @@ export function Prompt(props: PromptProps) {
     set(prompt) {
       history.reset()
       input.setText(prompt.text)
-      setStore("prompt", prompt)
+      setStore("prompt", { ...emptyPrompt(), ...prompt })
       restoreExtmarksFromPrompt(prompt)
       input.gotoBufferEnd()
     },
@@ -820,7 +823,7 @@ export function Prompt(props: PromptProps) {
     if (store.prompt.text) return
     if (saved && saved.prompt.text) {
       input.setText(saved.prompt.text)
-      setStore("prompt", saved.prompt)
+      setStore("prompt", { ...emptyPrompt(), ...saved.prompt })
       restoreExtmarksFromPrompt(saved.prompt)
       input.cursorOffset = Math.min(saved.cursor, measure(saved.prompt.text))
     }
@@ -882,6 +885,12 @@ export function Prompt(props: PromptProps) {
         ref: { type: "skill" as const, index },
         styleId: skillStyleId,
         data: { skill: unwrap(part) },
+      })),
+      ...(prompt.controls ?? []).map((part, index) => ({
+        mention: part.mention,
+        ref: { type: "control" as const, index },
+        styleId: agentStyleId,
+        data: { control: unwrap(part) },
       })),
       ...prompt.pasted.map((part, index) => ({
         mention: part.source,
@@ -970,6 +979,7 @@ export function Prompt(props: PromptProps) {
         const files: NonNullable<PromptInfo["files"]> = []
         const agents: NonNullable<PromptInfo["agents"]> = []
         const skills: NonNullable<PromptInfo["skills"]> = []
+        const controls: NonNullable<PromptInfo["controls"]> = []
         const pasted: PromptInfo["pasted"] = []
 
         for (const extmark of allExtmarks) {
@@ -984,6 +994,17 @@ export function Prompt(props: PromptProps) {
               text: extmark.data.pasted,
               source: { start: extmark.start, end: extmark.end, text: extmark.data.label },
             })
+            continue
+          }
+          const control: ChipData["control"] = extmark.data?.control
+          if (control) {
+            const text = input.getTextRange(extmark.start, extmark.end)
+            if (text !== control.mention.text) {
+              input.extmarks.delete(extmark.id)
+              continue
+            }
+            newMap.set(extmark.id, { type: "control", index: controls.length })
+            controls.push({ selection: control.selection, mention: { start: extmark.start, end: extmark.end, text } })
             continue
           }
           const ref = draft.extmarkToPart.get(extmark.id) ?? rebindChip(draft.prompt, extmark.data)
@@ -1032,6 +1053,7 @@ export function Prompt(props: PromptProps) {
         if (!same(nextFiles, draft.prompt.files)) draft.prompt.files = nextFiles
         if (!same(agents, draft.prompt.agents)) draft.prompt.agents = agents
         if (!same(skills, draft.prompt.skills)) draft.prompt.skills = skills
+        if (!same(controls, draft.prompt.controls)) draft.prompt.controls = controls
         if (!same(pasted, draft.prompt.pasted)) draft.prompt.pasted = pasted
       }),
     )
@@ -1295,17 +1317,15 @@ export function Prompt(props: PromptProps) {
     if (!trimmed && (!props.sessionID || store.mode === "shell" || delivery === "queue"))
       return delivery === "steer" ? (await props.onEmptySubmit?.()) === true : false
     const exitWord = trimmed === "exit" || trimmed === "quit" || trimmed === ":q"
-    const inputText = expandTrackedPastedText(
-      store.prompt.text,
-      input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
-        const ref = store.extmarkToPart.get(extmark.id)
-        if (ref?.type !== "pasted") return []
-        const part = store.prompt.pasted[ref.index]
-        if (!part) return []
-        return [{ start: extmark.start, end: extmark.end, text: part.text }]
-      }),
+    if (store.prompt.controls?.length) syncExtmarksWithPromptParts()
+    const controls = store.mode === "normal" ? (store.prompt.controls ?? []) : []
+    const inline = inlineSelection(controls)
+    const expanded = expandPromptInputPastedText(
+      store.prompt,
+      [...store.prompt.pasted, ...controls.map((part) => ({ source: part.mention, text: "" }))],
       renderer.widthMethod,
     )
+    const inputText = expanded.text
     const queueIntent =
       store.mode === "normal"
         ? QueueCommand.parse(
@@ -1313,8 +1333,27 @@ export function Prompt(props: PromptProps) {
             Boolean(store.prompt.files?.length || store.prompt.agents?.length || store.prompt.skills?.length),
           )
         : undefined
-    if (queueIntent) return submitQueue(queueIntent, inputText)
     const slash = argumentSlash(inputText, keymapCommands())
+    if (inline) {
+      const target = targetModel()
+      const model = data.location.model
+        .list(currentLocation.ref)
+        ?.find((item) => item.providerID === target?.providerID && item.id === target.id)
+      if (!model || (inline.variant != null && !model.variants?.some((variant) => variant.id === inline.variant))) {
+        toast.show({ message: "Inline model or variant unavailable", variant: "warning" })
+        return false
+      }
+      if (
+        slash ||
+        (queueIntent &&
+          (queueIntent.type !== "enqueue" || queueIntent.kind === "shell" || queueIntent.kind === "compact")) ||
+        (!inputText.trim() && !expanded.files?.length)
+      ) {
+        toast.show({ message: "Inline choices require a prompt or server command", variant: "warning" })
+        return false
+      }
+    }
+    if (queueIntent) return submitQueue(queueIntent, expanded, inline)
     if (delivery === "queue" && (store.mode === "shell" || exitWord || slash)) {
       toast.show({ message: "This prompt cannot be queued", variant: "warning" })
       return false
@@ -1390,6 +1429,16 @@ export function Prompt(props: PromptProps) {
     }
 
     const variant = selection.variant
+    const intent = inline
+      ? { selection: inline }
+      : delivery === "queue" && !isCommand
+        ? {
+            selection: {
+              model: { providerID: selection.providerID, id: selection.modelID },
+              variant: normalizeModelVariant(variant) || null,
+            },
+          }
+        : {}
     let sessionID = props.sessionID
     let session = sessionID ? data.session.get(sessionID) : undefined
     let finishMoveProgress = false
@@ -1489,8 +1538,21 @@ export function Prompt(props: PromptProps) {
     // Files history or the stash kept as local paths are sent as the bytes read now, never as this machine's paths.
     const localServer = terminalEnvironment.localServer === true
     const server = richMedia() ? promptServer(client.url) : undefined
-    const kept = entry.files?.some((file) => isKeptAttachment(file, localServer, server))
-      ? await readKeptAttachments(entry.files, localServer, server)
+    const body =
+      slashHead && isCommand
+        ? expandPromptInputPastedText(
+            expanded,
+            [
+              {
+                source: { start: 0, end: measure(inputText.slice(0, inputText.length - slashHead.arguments.length)) },
+                text: "",
+              },
+            ],
+            renderer.widthMethod,
+          )
+        : expanded
+    const kept = body.files?.some((file) => isKeptAttachment(file, localServer, server))
+      ? await readKeptAttachments(body.files, localServer, server)
       : undefined
     if (kept?.unreadable.length)
       toast.show({
@@ -1513,9 +1575,10 @@ export function Prompt(props: PromptProps) {
           sessionID: target,
           name: slashHead.name,
           text: slashHead.arguments,
-          files: promptFilesForServer(kept?.files ?? entry.files, localServer, promptMediaDirectory(paths.state)),
-          agents: entry.agents,
-          skills: entry.skills?.length ? entry.skills : undefined,
+          ...intent,
+          files: promptFilesForServer(kept?.files ?? body.files, localServer, promptMediaDirectory(paths.state)),
+          agents: body.agents,
+          skills: body.skills?.length ? body.skills : undefined,
           delivery,
         })
       }
@@ -1554,9 +1617,10 @@ export function Prompt(props: PromptProps) {
         .prompt({
           sessionID: target,
           text: inputText,
-          files: promptFilesForServer(kept?.files ?? entry.files, localServer, promptMediaDirectory(paths.state)),
-          agents: entry.agents,
-          skills: entry.skills?.length ? entry.skills : undefined,
+          ...intent,
+          files: promptFilesForServer(kept?.files ?? body.files, localServer, promptMediaDirectory(paths.state)),
+          agents: body.agents,
+          skills: body.skills?.length ? body.skills : undefined,
           delivery,
           gate: newSession?.gate,
           // Commit the captured selection after earlier admissions, including
@@ -1591,7 +1655,18 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
-  async function submitQueue(intent: QueueCommand.Result, text: string) {
+  function targetModel() {
+    const saved = local.model.selection()
+    return (
+      inlineSelection(store.prompt.controls)?.model ?? (saved && { providerID: saved.providerID, id: saved.modelID })
+    )
+  }
+
+  async function submitQueue(
+    intent: QueueCommand.Result,
+    expanded: ReturnType<typeof expandPromptInputPastedText>,
+    inline: ReturnType<typeof inlineSelection>,
+  ) {
     if (intent.type === "error") {
       toast.show({ message: `Invalid queue syntax: ${intent.message}`, variant: "error" })
       return false
@@ -1685,7 +1760,6 @@ export function Prompt(props: PromptProps) {
     const agentID = agent.id
     const model = { providerID: selection.providerID, id: selection.modelID, variant: selection.variant ?? "default" }
     try {
-      const expanded = expandPromptInputPastedText(draft, draft.pasted, renderer.widthMethod)
       const localServer = terminalEnvironment.localServer === true
       const server = richMedia() ? promptServer(client.url) : undefined
       const kept = expanded.files?.some((file) => isKeptAttachment(file, localServer, server))
@@ -1695,7 +1769,7 @@ export function Prompt(props: PromptProps) {
       if (kept?.unreadable.length) throw new Error(`Could not read ${kept.unreadable.join(", ")} again`)
       const payload = queuePayload({
         intent,
-        original: text,
+        original: expanded.text,
         draft: {
           ...draft,
           ...expanded,
@@ -1706,7 +1780,15 @@ export function Prompt(props: PromptProps) {
         context,
         widthMethod: renderer.widthMethod,
       })
-      const key = JSON.stringify({ payload, front: intent.front, sessionID, destination, location, queueOrigin })
+      const key = JSON.stringify({
+        payload,
+        inline,
+        front: intent.front,
+        sessionID,
+        destination,
+        location,
+        queueOrigin,
+      })
       if (queueRetry?.key !== key) queueRetry = { key, id: crypto.randomUUID() }
       const retry = queueRetry
       if (sessionID) {
@@ -1743,7 +1825,15 @@ export function Prompt(props: PromptProps) {
       if (!sessionID && terminalEnvironment.variables !== undefined)
         await client.api.session.environment({ sessionID: target, variables: terminalEnvironment.variables })
       if (disposed || route.generation !== generation || client.queue.origin() !== queueOrigin) return false
-      if (!(await client.queue.submit(target, { id: retry.id, payload, front: intent.front, delivery: "queue" })))
+      if (
+        !(await client.queue.submit(target, {
+          id: retry.id,
+          payload,
+          selection: inline,
+          front: intent.front,
+          delivery: "queue",
+        }))
+      )
         throw new Error(client.queue.data.errors[target] ?? "Queue admission failed")
       history.append({ ...draft, mode })
       if (payload.kind === "prompt" && context && captured) editor.markSelectionSent(editorSelectionKey(captured))
@@ -2423,6 +2513,7 @@ export function Prompt(props: PromptProps) {
         fileStyleId={fileStyleId}
         agentStyleId={agentStyleId}
         skillStyleId={skillStyleId}
+        targetModel={targetModel()}
         hasSkill={(id) => store.prompt.skills?.some((skill) => skill.id === id) ?? false}
         promptPartTypeId={() => promptPartTypeId}
       />
