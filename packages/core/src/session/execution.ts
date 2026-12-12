@@ -19,6 +19,7 @@ import { SessionStore } from "./store.js"
 import { SessionSynthetic } from "./synthetic.js"
 import { toSessionError } from "./to-session-error.js"
 import { SessionExecutionStore } from "./execution/store.js"
+import { RecoveryTrace } from "./execution/recovery-trace.js"
 import { StepFailedError } from "./error.js"
 import { SessionChild } from "./child.js"
 import { SessionMessage } from "./message.js"
@@ -33,6 +34,7 @@ import { ManagedTask } from "./managed-task.js"
 type RecoveryRepair = (sessionID: SessionSchema.ID, guard: Effect.Effect<void>) => Effect.Effect<void>
 
 export interface Interface {
+  readonly startupTrace?: Effect.Success<ReturnType<typeof RecoveryTrace.make>>
   /** Capture local ownership under SQL; the returned cleanup joins only after commit. */
   readonly captureCleanup: (
     sessionIDs: readonly SessionSchema.ID[],
@@ -135,7 +137,8 @@ export const layer = Layer.effect(
     const scope = yield* Effect.scope
     const queue = yield* SessionQueueRuntime.Service
     const db = (yield* Database.Service).db
-    const ownership = yield* SessionExecutionStore.make(db)
+    const startupTrace = yield* RecoveryTrace.make()
+    const ownership = yield* SessionExecutionStore.make(db).pipe(startupTrace.track("bootstrap"))
     const managedRuns = new Map<SessionSchema.ID, object>()
     const evidence = (
       kind: string,
@@ -234,7 +237,8 @@ export const layer = Layer.effect(
     const adopted = new Map<SessionSchema.ID, RecoveryRepair>()
     const wakeThrough = new Map<SessionSchema.ID, number>()
     const gates = new Map<SessionSchema.ID, Deferred.Deferred<void>>()
-    for (const id of yield* ownership.roots(true)) gates.set(id, Deferred.makeUnsafe<void>())
+    for (const id of yield* ownership.roots(true).pipe(startupTrace.track("gates")))
+      gates.set(id, Deferred.makeUnsafe<void>())
     const workers = yield* Semaphore.make(2)
     const openGate = (sessionID: SessionSchema.ID) =>
       Effect.gen(function* () {
@@ -390,6 +394,7 @@ export const layer = Layer.effect(
         yield* checkpoint
         if (previous && !pendingStarts.has(sessionID)) pendingStarts.set(sessionID, previous)
         if (repair) repairs.set(sessionID, repair)
+        startupTrace.current(sessionID)?.stage("claim", { previousFence: previous?.fence })
         recovering.add(sessionID)
         HangDiagnostics.diagnostics.mark("recovery.requested", {
           sessionID,
@@ -397,7 +402,7 @@ export const layer = Layer.effect(
           lineage: ownership.lineage,
         })
         yield* coordinator.run(sessionID, false, true)
-      })
+      }).pipe(startupTrace.track("candidate", sessionID))
     const drain = Effect.fnUntraced(function* (
       sessionID: SessionSchema.ID,
       at: SessionRunner.Position,
@@ -411,6 +416,7 @@ export const layer = Layer.effect(
       yield* requireOwned(permit)
       const recovery = recovering.has(sessionID) && !completedRecovery.has(sessionID)
       const isolated = recovery || notices.has(sessionID)
+      const trace = recovery ? startupTrace.current(sessionID) : undefined
       const repair = repairs.get(sessionID)
       if (recovery && repair) {
         yield* repair(sessionID, checkpoint.pipe(Effect.andThen(requireOwned(permit)), Effect.orDie))
@@ -428,6 +434,7 @@ export const layer = Layer.effect(
             requireOwned(permit).pipe(Effect.orDie, Effect.andThen(checkpoint)),
           ).pipe(Effect.provideService(SessionInbox.Service, inbox)),
         )
+      trace?.stage("dependencies")
       const waiting = yield* children.waiting(sessionID)
       if (recovery || waiting.length > 0) {
         yield* checkCycles(sessionID)
@@ -507,25 +514,39 @@ export const layer = Layer.effect(
           ).pipe(Effect.ensuring(openGate(link.child_id)))
         }
       }
+      trace?.stage("runner")
       const prepare: SessionRunner.Execution["prepare"] = (effect) =>
         Effect.gen(function* () {
           while (true) {
             yield* requireOwned(permit)
             const previous = yield* ownership.read(sessionID)
-            if (previous?.preparation_retry_at !== null && previous?.preparation_retry_at !== undefined)
+            if (previous?.preparation_retry_at !== null && previous?.preparation_retry_at !== undefined) {
+              trace?.stage("backoff")
               yield* wait(Math.max(0, previous.preparation_retry_at - (yield* Clock.currentTimeMillis)))
+            }
             yield* checkpoint
+            trace?.stage("permit", { attempt: (previous?.preparation_attempts ?? 0) + 1 })
             const result = yield* workers
-              .withPermit(requireOwned(permit).pipe(Effect.andThen(checkpoint), Effect.andThen(effect)))
+              .withPermit(
+                requireOwned(permit).pipe(
+                  Effect.andThen(checkpoint),
+                  Effect.andThen(() => {
+                    trace?.stage("prepare")
+                    return effect
+                  }),
+                ),
+              )
               .pipe(Effect.exit)
             if (Exit.isSuccess(result)) {
               yield* requireOwned(permit)
               if (!(yield* ownership.prepared(permit))) return yield* lost()
               evidence("execution.prepared", permit)
+              trace?.end("completed")
               yield* openGate(sessionID)
               return result.value
             }
             if (!recovery || Cause.hasInterrupts(result.cause)) return yield* Effect.failCause(result.cause)
+            trace?.stage("runner", {}, "failed")
             const attempts = yield* ownership.preparationFailed(permit)
             if (attempts === undefined || attempts >= 3) return yield* Effect.failCause(result.cause)
           }
@@ -718,6 +739,7 @@ export const layer = Layer.effect(
                     )
                     .pipe(Effect.orDie)
                   if (permit) permits.set(sessionID, permit)
+                  if (permit) startupTrace.current(sessionID)?.stage("repair", { fence: permit.fence })
                   return permit
                 }).pipe(Effect.ensuring(Effect.sync(() => void openingClaims.delete(sessionID))))
                 if (!permit) return yield* lost().pipe(Effect.orDie)
@@ -1115,6 +1137,7 @@ export const layer = Layer.effect(
         })
       })
     const service: Interface = Service.of({
+      startupTrace,
       ...workerRecovery,
       captureCleanup,
       retire: (rootID) =>

@@ -118,6 +118,8 @@ export const layer = (options?: Options) =>
             ),
           )
       const execution = yield* SessionExecution.Service
+      const trace = execution.startupTrace
+      const unchanged = <A>(value: A) => value
       const jobs = yield* Job.Service
       const sessions = yield* Session.Service
       const instances = yield* Instance.Service
@@ -140,7 +142,7 @@ export const layer = (options?: Options) =>
       if (options?.maxAttempts !== undefined && options.maxAttempts !== 3)
         yield* Effect.logWarning("SessionRestart.maxAttempts is deprecated; the durable crash budget is fixed at three")
       // Install per-Session gates before this startup service is published to callers.
-      yield* execution.prepareRecovery
+      yield* execution.prepareRecovery.pipe(trace?.track("gates") ?? unchanged)
 
       const restartMessage = (background: Job.Background, recovery: Exclude<Job.Recovery, { kind: "subagent" }>) => {
         if (recovery.kind === "codemode") return CodeModeJob.notice(background)
@@ -1066,9 +1068,9 @@ export const layer = (options?: Options) =>
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
           const active = yield* execution.active
-          const allPending = yield* jobs.pendingBackground
-          const roots = yield* execution.prepareRecovery
-          const recoverableChildren = yield* children.pending()
+          const allPending = yield* jobs.pendingBackground.pipe(trace?.scan("jobs") ?? unchanged)
+          const roots = yield* execution.prepareRecovery.pipe(trace?.scan("roots") ?? unchanged)
+          const recoverableChildren = yield* children.pending().pipe(trace?.scan("children") ?? unchanged)
           const gated = new Set(roots)
           const outgoing = new Map<SessionSchema.ID, Effect.Effect<void>[]>()
           for (const link of recoverableChildren) {
@@ -1621,6 +1623,7 @@ export const layer = (options?: Options) =>
             { concurrency: "unbounded", discard: true },
           )
         }).pipe(
+          trace?.track("sweep") ?? unchanged,
           Effect.onExit((exit) =>
             Exit.isFailure(exit)
               ? execution.deferRecovery(

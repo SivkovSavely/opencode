@@ -1,3 +1,4 @@
+import { countEvent } from "@/diagnostics/browser"
 import type { OpenCodeEvent } from "@opencode/client/promise"
 import { createClientConnection, type ClientConnectionStatus } from "@opencode/client/solid"
 import { createGlobalEmitter } from "@solid-primitives/event-bus"
@@ -55,6 +56,7 @@ export function createOpenCodeEventSource() {
   return {
     event,
     publish(event: OpenCodeEvent) {
+      countEvent(event.type)
       emitter.emit(event.type, event)
     },
   }

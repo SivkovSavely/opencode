@@ -65,6 +65,7 @@ export function make(enabled: boolean, now: () => number = () => performance.now
     if (state) clients.set(id, state)
     let closed = false
     return {
+      id,
       tracked: state !== undefined,
       wait(fiber: number, mode: Mode) {
         if (!state) return undefined

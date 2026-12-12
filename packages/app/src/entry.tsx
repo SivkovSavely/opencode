@@ -1,6 +1,7 @@
 // @refresh reload
 
 import "@/runtime/polyfills"
+import { startDiagnostics } from "@/diagnostics/browser"
 import { init } from "@sentry/solid"
 import { render } from "solid-js/web"
 import { AppBaseProviders, AppInterface } from "@/app"
@@ -36,6 +37,8 @@ const getRootNotFoundError = () => {
 }
 
 const root = document.getElementById("root")
+
+startDiagnostics()
 
 if (!(root instanceof HTMLElement) && import.meta.env.DEV) {
   throw new Error(getRootNotFoundError())

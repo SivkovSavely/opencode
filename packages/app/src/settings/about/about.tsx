@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createResource, createSignal, onCleanup, untrack } from "solid-js"
+import { Diagnostics } from "@/diagnostics/viewer"
 import { useNavigate } from "@solidjs/router"
 import { writeClipboard } from "@opencode/session-ui/copy"
 import { useDialog } from "@opencode/ui/context/dialog"
@@ -189,6 +190,7 @@ export function SettingsAbout(props: { active: boolean }) {
         </p>
       </div>
 
+      {platform.platform === "web" && <Diagnostics />}
       <p>{language.t("settings.about.tagline")}</p>
       <img class="settings-about-legal" src={legal} alt="" />
       <div class="settings-about-copyright">

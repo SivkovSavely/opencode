@@ -2,6 +2,7 @@ import { Context, Effect, Exit, Layer } from "effect"
 import { SqlClient } from "effect/sql"
 import type { Borrower, Connection } from "effect/sql/SqlConnection"
 import { DatabaseDiagnostics } from "./diagnostics.js"
+import { captureSqlite } from "./sqlite-execution.js"
 
 type Registration = NonNullable<ReturnType<typeof DatabaseDiagnostics.diagnostics.register>>
 type Waiter = ReturnType<Registration["wait"]>
@@ -10,17 +11,25 @@ export function observeSqlite<I, Client extends SqlClient.SqlClient, E>(
   native: Layer.Layer<I | SqlClient.SqlClient, E>,
   service: Context.Service<I, Client>,
   readonly: boolean | undefined,
-) {
+): Layer.Layer<I | SqlClient.SqlClient, E> {
   const diagnostics = DatabaseDiagnostics.diagnostics
-  // The read-only compatibility probe uses the native layer without observation.
-  if (readonly || !diagnostics.enabled) return native
+  if (!captureSqlite && (readonly || !diagnostics.enabled)) return native
   return Layer.effectContext(
     Effect.gen(function* () {
       const client = yield* service
       const registration = yield* Effect.acquireRelease(
-        Effect.sync(() => diagnostics.register(client.driver)),
+        Effect.sync(() => (readonly ? undefined : diagnostics.register(client.driver))),
         (registration) => Effect.sync(() => registration?.close()),
       )
+      if (captureSqlite) {
+        // Both drivers share one connection for statements and internal transaction SQL.
+        // Decorate it once before publishing the client, releasing the lease immediately.
+        yield* client.reserve.pipe(
+          Effect.map((connection) => captureSqlite?.(connection, registration?.id)),
+          Effect.scoped,
+          Effect.ignore,
+        )
+      }
       const observed = registration?.tracked ? observeClient(client, registration) : client
       return Context.make(service, observed).pipe(Context.add(SqlClient.SqlClient, observed))
     }),

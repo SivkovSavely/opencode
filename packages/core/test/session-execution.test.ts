@@ -51,6 +51,7 @@ import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
 import path from "node:path"
+import { readFileSync } from "node:fs"
 import { BlobStore } from "@opencode/core/blob-store"
 import { Environments } from "@opencode/core/environments"
 import { Environment } from "@opencode/core/environment/index"
@@ -1688,6 +1689,46 @@ describe("SessionExecution lifecycle", () => {
       expect((yield* claims(database))[child]).toBe(true)
       expect(yield* attempts(database, child)).toBe(1)
       expect(yield* restarted.pendingBackground).toHaveLength(1)
+    }),
+  )
+
+  it.effect("writes fenced startup breadcrumbs before preparation and stops watching before drain", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const id = Session.ID.make("ses_private_breadcrumb")
+      yield* seedSessions(database, [id], { time_suspended: Date.now() })
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const draining = yield* Deferred.make<void>()
+      const context = yield* buildExecution(
+        scope,
+        () => Deferred.succeed(draining, undefined).pipe(Effect.andThen(Effect.never)),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      )
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      yield* Deferred.await(entered)
+      const rows = () =>
+        readFileSync(path.join(Global.Path.log, "startup-recovery.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+      const last = rows().at(-1)
+      expect(last).toMatchObject({ phase: "prepare", outcome: "entered", fence: expect.any(Number) })
+      const boot = () => rows().filter((row) => row.bootstrapID === last.bootstrapID)
+      expect(boot().some((row) => row.phase === "sweep")).toBe(true)
+      expect(JSON.stringify(boot())).not.toContain(id)
+      yield* TestClock.adjust(30_000)
+      expect(boot().at(-1)).toMatchObject({ traceID: last.traceID, outcome: "waiting", elapsedMs: 30_000 })
+      yield* Deferred.succeed(release, undefined)
+      yield* Deferred.await(draining)
+      yield* TestClock.adjust(120_000)
+      expect(boot().filter((row) => row.outcome === "waiting")).toHaveLength(1)
+      expect(boot().at(-1)).toMatchObject({ phase: "prepare", outcome: "completed" })
     }),
   )
 

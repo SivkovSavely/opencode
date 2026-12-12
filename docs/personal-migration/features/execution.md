@@ -43,6 +43,10 @@
 
 **V2 and proof.** Fork `server/src/{process,fetch}.ts` scopes `core/src/hang-diagnostics.ts`; `core/src/bus.ts`, `server/src/event-feed.ts`, `core/src/{git,database/sqlite-diagnostics,session/execution}.ts` supply evidence. Upstream `client/src/solid/connection.ts` activity is not persistent renderer evidence. `core/test/{hang-diagnostics,database-diagnostics,git}.test.ts`, `server/test/process.test.ts`, `app/e2e/regression/review.spec.ts`: replay selected real Git and mock omission checks, not SQL entry, recovery watchdog or Web storage. Keep timing at native owners and recorder in standalone App; external readers can summarize exports, not observe blocked native calls or guarantee Web activation. Coordinate F010/F032; exercise F002/F009/F020/F034.
 
+**T07 evidence.** R01–06: 45 focused sampler, permit, Git, SSE and settlement checks passed. R07–10: 11 SQLite checks including Bun and Node with all four flag combinations, rotation, redaction and sink failure. R11–14: six startup and execution checks including watchdog and blocked preparation. R15–23: two heartbeat tests and six production Chromium cases for Settings → About, opt-out, storage failures, cross-tab Clear, lifecycle ACK and batched expiry. No upload or export. Package declaration checks remain non-green.
+
+One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85 s off, 6.83 s on; peak timer delay 53/63 ms). With two in-process SSE subscribers, all 3,840 frames arrived in order across four flag combinations with normal and delayed sinks. Injecting 5 ms per synchronous write increased p95 gaps from about 5 to 16 ms only with SQL capture enabled. These bounded probes do not establish performance neutrality.
+
 ## F040
 
 **Independent session control and watches**. **Disposition: provisional, missing orchestration contract; reuse native admission.**

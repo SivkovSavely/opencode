@@ -329,9 +329,9 @@ export const copy = {
   "fork.F022.title": "Diagnose hangs and oversized diffs",
   "fork.F022.upstream": "v2.5.1 handles SQLite transactions and snapshot diffs without the fork's process-wide contention sampler.",
   "fork.F022.change":
-    "Optional samples correlate event backlog, memory, lag and diff work with SQLite keywords and approximate queue depth, not SQL text or parameters. Even with sampling off, patches over 2 MiB on either side or 20,000 changed lines are omitted to limit stalls. Counts and skip reasons remain visible.",
+    "Web records local timing summaries by default. A silent visible tab suggests a stall, not necessarily a crash. Startup breadcrumbs help distinguish slow recovery from a frozen interface. Optional server samples track event backlog, memory and SQLite waits. Patches over 2 MiB on either side or 20,000 changed lines are omitted even with sampling off.",
   "fork.F022.usage":
-    "For a diagnostic run, set OPENCODE_HANG_DIAGNOSTICS=1 at process startup. Inspect the JSONL file under hang-diagnostics in the log directory. For an omitted patch, use Git to inspect the file directly.",
+    "In Web, open Settings → About to refresh, disable or clear diagnostics. Disabling keeps history. For local server logs, set OPENCODE_HANG_DIAGNOSTICS=1 for sampling, OPENCODE_STARTUP_RECOVERY_DIAGNOSTICS=1 for scan details or OPENCODE_SQLITE_EXECUTION_DIAGNOSTICS=1 for redacted statement timings (not Windows). SQL tracing can slow queries. Use Git to inspect omitted patches.",
 
   "fork.F026.title": "Check SQLite compatibility and import older events",
   "fork.F026.upstream": "v2.5.1 uses JSON text for native events and applies migrations during database initialization.",

@@ -13,6 +13,8 @@ import {
 } from "../utils/workspace"
 import { recordNotifications } from "../utils/notifications"
 import { installSseTransport } from "../utils/sse-transport"
+import { diagnosticRows } from "../utils/diagnostics"
+import { event } from "../utils/timeline"
 import { APP_READY_TIMEOUT } from "../utils/waits"
 import { dict as ar } from "../../src/runtime/i18n/ar"
 import { dict as en } from "../../src/runtime/i18n/en"
@@ -1538,6 +1540,120 @@ test.describe("pages open before slow data", () => {
       await expect(website).toBeFocused()
     })
   }
+})
+
+async function openDiagnostics(page: Page) {
+  await page.route("https://**", (route) => route.abort())
+  const { settings } = await open(page)
+  await settings.getByRole("tab", { name: "About", exact: true }).click()
+  await expect(settings.getByText(/Recording started/)).not.toHaveCount(0)
+
+  return settings
+}
+
+test("F022 Clear in another tab fences pending activity even on a lifecycle write", async ({ page, context }) => {
+  const transport = await installSseTransport(page, { server: SERVER })
+  await openDiagnostics(page)
+  await transport.waitForConnection()
+  const [start] = await diagnosticRows(page)
+  const other = await context.newPage()
+  const settings = await openDiagnostics(other)
+  await transport.send(event("session.status", { sessionID: "ses_settings_1", status: { type: "busy" } }))
+  other.once("dialog", (dialog) => dialog.accept())
+  await settings.getByRole("button", { name: "Clear diagnostics" }).click()
+  await expect(settings.getByText("No recent diagnostics")).toBeVisible()
+  await page.evaluate(() => document.dispatchEvent(new Event("freeze")))
+  const summary = async () => (await diagnosticRows(page)).find((row) => row.run === start!.run && row.metrics)
+  await expect.poll(summary, { timeout: 18_000 }).toBeDefined()
+  expect(await summary()).toMatchObject({ visibility: "frozen", dropped: 0, metrics: { statuses: 0 } })
+})
+
+test("F022 ACK forwards the latest lifecycle state without another timer tick", async ({ page }) => {
+  const now = Date.now()
+  await page.clock.install({ time: now })
+  await openDiagnostics(page)
+  await page.clock.pauseAt(now + 5000)
+  await page.evaluate(() => {
+    for (const name of ["resume", "freeze", "resume", "freeze"]) document.dispatchEvent(new Event(name))
+  })
+  await expect.poll(async () => (await diagnosticRows(page)).map((row) => row.visibility)).toEqual(["visible", "frozen"])
+})
+
+test("F022 one refresh expires multiple batches while recording is disabled", async ({ page }) => {
+  const settings = await openDiagnostics(page)
+  await settings.getByRole("checkbox", { name: "Record Web diagnostics" }).uncheck()
+  await expect(settings.getByText(/Recording started/)).toBeVisible()
+  const original = await diagnosticRows(page)
+  expect(await diagnosticRows(page, 600)).toHaveLength(original.length + 600)
+  await settings.getByRole("button", { name: "Refresh diagnostics" }).click()
+  await expect.poll(async () => (await diagnosticRows(page)).length).toBe(original.length)
+  expect(await diagnosticRows(page)).toEqual(original)
+})
+
+test("F022 failed history read recovers on refresh", async ({ page }) => {
+  await page.route("https://**", (route) => route.abort())
+  const { settings } = await open(page)
+  await settings.getByRole("tab", { name: "About", exact: true }).click()
+  const start = settings.getByText(/Recording started/)
+  await expect(start).toBeVisible()
+  await settings.getByRole("checkbox", { name: "Record Web diagnostics" }).uncheck()
+  await expect(start).toBeVisible()
+  await page.evaluate(() => {
+    Object.defineProperty(indexedDB, "open", {
+      configurable: true,
+      value() {
+        Object.defineProperty(indexedDB, "open", { value: IDBFactory.prototype.open })
+        throw new DOMException("Denied", "SecurityError")
+      },
+    })
+  })
+  const refresh = settings.getByRole("button", { name: "Refresh diagnostics" })
+  await refresh.click()
+  await expect(settings.getByText(/Diagnostics unavailable or incomplete/)).toBeVisible()
+  await refresh.click()
+  await expect(start).toBeVisible()
+})
+
+test("F022 failed preference write keeps the local opt-out and warns", async ({ page }) => {
+  await page.route("https://**", (route) => route.abort())
+  const { settings } = await open(page)
+  await settings.getByRole("tab", { name: "About", exact: true }).click()
+  await page.evaluate(() => {
+    const set = Storage.prototype.setItem
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "opencode-frontend-diagnostics-enabled") throw new DOMException("Denied", "QuotaExceededError")
+      set.call(this, key, value)
+    }
+  })
+  const toggle = settings.getByRole("checkbox", { name: "Record Web diagnostics" })
+  await toggle.uncheck()
+  await expect(settings.getByText(/Recording preference not saved/)).toBeVisible()
+  await expect(toggle).not.toBeChecked()
+})
+
+test("F022 Web diagnostics survive opt-out and require confirmation to clear", async ({ page }) => {
+  await page.route("https://**", (route) => route.abort())
+  const { settings } = await open(page)
+  const about = settings.getByRole("tab", { name: "About", exact: true })
+  await about.click()
+  const toggle = settings.getByRole("checkbox", { name: "Record Web diagnostics" })
+  await expect(toggle).toBeChecked()
+  const start = settings.getByText(/Recording started/)
+  await expect(start).toBeVisible()
+  await toggle.uncheck()
+  await page.reload()
+  await about.click()
+  await expect(toggle).not.toBeChecked()
+  await settings.getByRole("button", { name: "Refresh diagnostics" }).click()
+  await expect(start).toBeVisible()
+  const clear = settings.getByRole("button", { name: "Clear diagnostics" })
+  page.once("dialog", (dialog) => dialog.dismiss())
+  await clear.click()
+  await expect(start).toBeVisible()
+  page.once("dialog", (dialog) => dialog.accept())
+  await clear.click()
+  await expect(settings.getByText("No recent diagnostics")).toBeVisible()
+  await expect(start).toHaveCount(0)
 })
 
 test("F060 About opens the searchable fork guide and Back restores settings", async ({ page }) => {
