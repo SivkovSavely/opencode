@@ -37,7 +37,11 @@ import { SessionChild } from "@opencode/core/session/child"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
-import { SessionExecutionLineageTable, SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import {
+  SessionDeletedChildReportTable,
+  SessionExecutionLineageTable,
+  SessionExecutionTable,
+} from "@opencode/core/session/execution/sql"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -1176,11 +1180,13 @@ describe("SessionExecution lifecycle", () => {
       )
       const restart = Context.get(replacement, SessionRestart.Service)
       const next = Context.get(replacement, SessionExecution.Service)
-      const recovery = yield* restart.resumeSuspendedSessions.pipe(Effect.forkScoped)
-      yield* Effect.yieldNow
+      // The boot sweep schedules recovery; its return does not mean the recovered drain has settled.
+      yield* restart.resumeSuspendedSessions
+      yield* next.awaitPrepared(id)
+      yield* TestClock.adjust(86_399_999)
       expect(probes).toBe(0)
-      yield* TestClock.adjust(86400000)
-      yield* Fiber.join(recovery)
+      yield* TestClock.adjust(1)
+      yield* next.awaitIdle(id)
       expect(probes).toBe(1)
       expect(yield* next.recoveryStatus(inputScope)).toMatchObject({ state: "completed", desiredActive: false })
     }),
@@ -3200,6 +3206,40 @@ describe("SessionRestart background recovery", () => {
     }),
   )
 
+  it.effect("boot promotes only the retained deleted child notice, leaving adjacent input parked", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const parent = Session.ID.make("ses_deleted_notice_parent")
+      const id = SessionMessage.ID.create()
+      yield* seedSessions(database, [parent])
+      yield* seedInbox(database, parent, ["steer"])
+      const pending = yield* SessionInbox.list(database.db, parent)
+      yield* database.db.insert(SessionDeletedChildReportTable).values({
+        id,
+        parent_id: parent,
+        directory: "/project",
+        project_id: Project.ID.global,
+        source: "queue",
+        payload: {
+          text: "Subagent cancelled",
+          metadata: { source: "subagent", childID: Session.ID.make("ses_removed"), state: "cancelled" },
+        },
+      })
+      const started = yield* Deferred.make<Session.ID>()
+      const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ sessionID }) =>
+        Deferred.succeed(started, sessionID).pipe(Effect.asVoid, Effect.andThen(Effect.never)),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      expect(yield* Deferred.await(started)).toBe(parent)
+      expect((yield* store.message(id))?.message).toMatchObject({ type: "synthetic", text: "Subagent cancelled" })
+      expect(yield* execution.interrupt(parent)).toBe(true)
+      yield* execution.awaitIdle(parent)
+      expect(yield* SessionInbox.list(database.db, parent)).toEqual(pending)
+    }),
+  )
+
   it.effect("a user stop retires a report wake received during the parent execution", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -3216,8 +3256,15 @@ describe("SessionRestart background recovery", () => {
       const restart = Context.get(context, SessionRestart.Service)
       yield* execution.wake(parent)
       yield* Deferred.await(started)
+      const notificationID = SessionMessage.ID.create()
+      const wake = database.db
+        .select({ restart: SessionInboxTable.wake_on_restart })
+        .from(SessionInboxTable)
+        .where(eq(SessionInboxTable.id, notificationID))
+        .get()
+        .pipe(Effect.orDie)
       yield* jobs.recordSubagentReport({
-        notificationID: SessionMessage.ID.create(),
+        notificationID,
         status: "completed",
         output: "done",
         recovery: {
@@ -3226,11 +3273,15 @@ describe("SessionRestart background recovery", () => {
           childSessionID: child,
           agent: "review",
           description: "review",
+          outstanding: [],
         },
       })
       yield* restart.resumeSuspendedSessions
+      expect(yield* jobs.pendingBackground).toEqual([])
+      expect(yield* wake).toEqual({ restart: true })
       expect(yield* execution.interrupt(parent)).toBe(true)
       yield* execution.awaitIdle(parent)
+      expect(yield* wake).toEqual({ restart: false })
       yield* restart.resumeSuspendedSessions
       expect(yield* execution.isActive(parent)).toBe(false)
       expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)

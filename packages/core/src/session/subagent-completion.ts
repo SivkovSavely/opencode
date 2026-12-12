@@ -124,7 +124,7 @@ export const deliverLinked = Effect.fnUntraced(function* (
     if (attempt > 0) yield* Effect.sleep(attempt === 1 ? "1 second" : "5 seconds")
     const current = yield* children.read(link.prompt_id)
     if (current?.notification_state === "delivered") {
-      yield* jobs.completeBackground(link.notification_id)
+      yield* jobs.completeBackground(link.notification_id, link.parent_id)
       yield* execution
         .notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id))
         .pipe(Effect.orDie)
@@ -176,7 +176,7 @@ export const deliverLinked = Effect.fnUntraced(function* (
         callID: link.parent_call_id,
         state: outcome.status,
       })
-      yield* jobs.completeBackground(link.notification_id)
+      yield* jobs.completeBackground(link.notification_id, link.parent_id)
       yield* execution
         .notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id))
         .pipe(Effect.orDie)

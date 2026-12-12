@@ -4,11 +4,10 @@ import { Clock, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Queue, 
 import { HttpClient, HttpClientResponse } from "effect/http"
 import { TestClock, TestConsole } from "effect/testing"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
-import { AIError, InvalidRequestError, LanguageModel, LLMClient, LLMEvent } from "@opencode/ai/effect"
-import type { LLMClientService } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
-import { OpenAI } from "@opencode/ai/providers"
-import { RequestExecutor } from "@opencode/ai/route"
+import { AI, AIError, InvalidRequestError, LanguageModel, StreamEvent } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { azure } from "@opencode/ai/providers"
+import { RequestExecutor } from "@opencode/ai/internal"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -156,9 +155,8 @@ const fakeShellNode = Node.makeLocationNode({ service: Shell.Service, layer: fak
 const providerID = Provider.ID.make("queue-fixture")
 const ref = { providerID, id: Model.ID.make("captured"), variant: Model.VariantID.make("low") }
 const llm = TestLLM.testLayer({ fallback: TestLLM.text("complete", "answer") })
-const nativeCompaction = OpenAI.configure({ apiKey: "fixture", baseURL: "https://compaction.fixture" }).responses(
-  "fixture",
-)
+// Exercise the compact endpoint, not the in-band Responses trigger.
+const nativeCompaction = azure({ apiKey: "fixture", baseURL: "https://compaction.fixture" }).model("fixture")
 class CompactionHTTP extends Context.Service<
   CompactionHTTP,
   {
@@ -174,10 +172,8 @@ const compactionHTTP = Layer.sync(CompactionHTTP, () => ({
   inputTokens: 100,
   beforeRequest: Effect.void,
 }))
-const compactionClient = LLMClient.layer.pipe(
+const compactionClient = AI.layer.pipe(
   Layer.provide(
-    RequestExecutor.layer.pipe(
-      Layer.provide(
         Layer.effect(
           HttpClient.HttpClient,
           Effect.gen(function* () {
@@ -219,12 +215,10 @@ const compactionClient = LLMClient.layer.pipe(
             )
           }),
         ),
-      ),
-    ),
   ),
   Layer.provide(compactionHTTP),
 )
-const layer = (client: Layer.Layer<LLMClientService> = llm) =>
+const layer = (client: Layer.Layer<AI.Service> = llm) =>
   AppNodeBuilder.build(
     LayerNode.group([
       Session.node,
@@ -271,7 +265,7 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
           ).pipe(Layer.provide(layer), Layer.provide(queueBusLayer)),
         ),
       ),
-      LayerNodePlatform.llmClient.replace(client),
+      LayerNodePlatform.aiClient.replace(client),
       Config.node.replace(
         Config.testLayer([
           Schema.decodeUnknownSync(Document)({
@@ -344,21 +338,22 @@ const layer = (client: Layer.Layer<LLMClientService> = llm) =>
                         probe.nativeCompaction
                           ? LanguageModel.update(nativeCompaction, {
                               id: session.model?.id ?? ref.id,
-                              route: nativeCompaction.route.with({
-                                compact: { endpoint: nativeCompaction.route.compact.endpoint },
-                              }),
                             })
                           : LanguageModel.make({
                               id: session.model?.id ?? ref.id,
                               provider: session.model?.providerID ?? providerID,
-                              route: OpenAIChat.route.with({
+                              api: ChatCompletions.with({
+                                baseURL: "https://api.openai.com/v1",
+                                metadataKey: "openai",
+                              }),
+                              options: {
                                 temperature:
                                   session.model?.variant === "low"
                                     ? 0.1
                                     : session.model?.variant === "high"
                                       ? 0.9
                                       : 0.5,
-                              }),
+                              },
                             }),
                         {
                           capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
@@ -1460,10 +1455,10 @@ for (const boundary of ["stream", "preparation", "initial-preparation"] as const
       const release = yield* Deferred.make<void>()
       yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
       const response = TestLLM.complete(
-        { reason: { normalized: "length" } },
-        LLMEvent.textStart({ id: "truncated" }),
-        LLMEvent.textDelta({ id: "truncated", text: "Current response" }),
-        LLMEvent.textEnd({ id: "truncated" }),
+        { reason: "length" },
+        StreamEvent.textStart({ id: "truncated" }),
+        StreamEvent.textDelta({ id: "truncated", text: "Current response" }),
+        StreamEvent.textEnd({ id: "truncated" }),
       )
       yield* client.push(
         boundary === "stream"
@@ -3495,7 +3490,7 @@ describe("native durable queue runtime", () => {
             }),
           )
         }).pipe(instances.provide(fixture.session))
-        yield* client.push(TestLLM.complete({ reason: { normalized: reason } }))
+        yield* client.push(TestLLM.complete({ reason }))
         const gate = yield* client.gate()
         yield* fixture.queue.submit(fixture.scope, {
           id: "failing",

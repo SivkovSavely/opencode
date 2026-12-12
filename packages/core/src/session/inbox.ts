@@ -9,7 +9,7 @@ import type { SessionStore } from "./store.js"
 import type { Permission } from "../permission.js"
 import type { Agent } from "@opencode/schema/agent"
 
-import { and, asc, eq, lte, or, sql } from "drizzle-orm"
+import { and, asc, eq, or, sql } from "drizzle-orm"
 import { absurd, Array, Context, DateTime, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import {
@@ -54,20 +54,6 @@ const runnerPending = and(
 )
 
 type DatabaseService = Database.Interface["db"]
-
-export const retireWakes = (db: DatabaseService, sessionID: SessionSchema.ID, throughSeq?: number) =>
-  db
-    .update(SessionInboxTable)
-    .set({ wake_on_restart: false })
-    .where(
-      and(
-        eq(SessionInboxTable.session_id, sessionID),
-        eq(SessionInboxTable.wake_on_restart, true),
-        throughSeq === undefined ? undefined : lte(SessionInboxTable.enqueued_seq, throughSeq),
-      ),
-    )
-    .run()
-    .pipe(Effect.orDie, Effect.asVoid)
 
 export {
   Compaction,

@@ -1,6 +1,6 @@
 export * as SessionStore from "./store.js"
 
-import { and, asc, desc, eq, gt, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, isNotNull, isNull, lt, lte, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { Model } from "@opencode/schema/model"
 import { Project } from "@opencode/schema/project"
@@ -13,11 +13,24 @@ import { SessionQueueMigration } from "./queue-migration.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { Session } from "@opencode/schema/session"
-import { SessionMessageTable, SessionTable } from "./sql.js"
-import { SessionInbox } from "./inbox.js"
+import { SessionInboxTable, SessionMessageTable, SessionTable } from "./sql.js"
 import { fromRow } from "./info.js"
 import { LiveText } from "./runner/live-text.js"
 import { LiveToolMetadata } from "./runner/live-tool-metadata.js"
+
+export const retireWakes = (db: Database.Interface["db"], sessionID: Session.ID, throughSeq?: number) =>
+  db
+    .update(SessionInboxTable)
+    .set({ wake_on_restart: false })
+    .where(
+      and(
+        eq(SessionInboxTable.session_id, sessionID),
+        eq(SessionInboxTable.wake_on_restart, true),
+        throughSeq === undefined ? undefined : lte(SessionInboxTable.enqueued_seq, throughSeq),
+      ),
+    )
+    .run()
+    .pipe(Effect.orDie, Effect.asVoid)
 
 const ListInputBase = {
   workspaceID: Workspace.ID.pipe(Schema.optional),
@@ -292,7 +305,7 @@ const layer = Layer.effect(
       release: Effect.fn("SessionStore.release")(function* (sessionID, wakeThroughSeq) {
         // A terminal retires wakes this execution started with. A later admission may
         // have rung the doorbell during settlement and still need a successor.
-        if (wakeThroughSeq !== undefined) yield* SessionInbox.retireWakes(db, sessionID, wakeThroughSeq)
+        if (wakeThroughSeq !== undefined) yield* retireWakes(db, sessionID, wakeThroughSeq)
         yield* db
           .update(SessionTable)
           .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })

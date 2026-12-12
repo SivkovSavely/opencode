@@ -32,6 +32,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionStore } from "@opencode/core/session/store"
+import { SessionExecutionStore } from "@opencode/core/session/execution/store"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Skill } from "@opencode/core/skill"
 import { Tool } from "@opencode/core/tool"
@@ -199,9 +200,16 @@ const harness = Effect.fnUntraced(function* () {
       return part.state.content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n")
     })
   const store = Context.get(context, SessionStore.Service)
+  const park = Effect.fnUntraced(function* (id: Session.ID) {
+    const owner = yield* SessionExecutionStore.make(Context.get(context, Database.Service).db)
+    const permit = yield* owner.begin(id)
+    if (!permit) return yield* Effect.die(new Error(`Worker ${id} could not claim execution`))
+    yield* store.claim(id)
+    expect(yield* owner.settle(permit, "parked")).toBe(true)
+  })
   const restart = Context.get(context, SessionRestart.Service)
   const implementation = yield* Ref.get(captured)
-  return { sessions, parent, llm, run, store, restart, implementation, jobs, execution, locations, location }
+  return { sessions, parent, llm, run, store, park, restart, implementation, jobs, execution, locations, location }
 })
 
 const toolNames = (request: LLMRequest) => request.tools.map((tool) => tool.name)
@@ -287,13 +295,24 @@ describe("agent()", () => {
         agent: Agent.ID.make("reviewer"),
         metadata: { [CodeModeAgents.METADATA_KEY]: { childID: legacyID, structured: false } },
       })
-      yield* h.store.claim(durableID)
-      yield* h.store.claim(legacyID)
+      yield* h.park(durableID)
+      yield* h.park(legacyID)
+      const unverified = Session.ID.create()
+      yield* h.sessions.create({
+        id: unverified,
+        parentID: h.parent.id,
+        title: "timestamp only",
+        agent: Agent.ID.make("reviewer"),
+        metadata: { [CodeModeAgents.METADATA_KEY]: { childID: unverified, structured: false, kind: "agent" } },
+      })
+      yield* h.store.claim(unverified)
       expect(yield* h.store.listSuspended()).toEqual(expect.arrayContaining([durableID, legacyID]))
 
       yield* h.restart.resumeSuspendedSessions
       expect(yield* h.store.listSuspended()).not.toContain(durableID)
       expect(yield* h.store.listSuspended()).not.toContain(legacyID)
+      expect(yield* h.store.listSuspended()).toContain(unverified)
+      expect(CodeModeAgents.isClosedWorker(unverified, (yield* h.sessions.get(unverified)).metadata)).toBe(false)
       for (const id of [durableID, legacyID]) {
         const session = yield* h.sessions.get(id)
         expect(CodeModeAgents.isClosedWorker(id, session.metadata)).toBe(true)
@@ -793,8 +812,8 @@ describe("agent.start() worker handles", () => {
         title: "orphan grandchild",
         agent: Agent.ID.make("reviewer"),
       })
-      yield* h.store.claim(deadWorkerID)
-      yield* h.store.claim(grandchildID)
+      yield* h.park(deadWorkerID)
+      yield* h.park(grandchildID)
       yield* h.jobs.start({
         id: "sh_orphan",
         type: "shell",

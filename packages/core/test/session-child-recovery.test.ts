@@ -4,6 +4,7 @@ import { TestClock } from "effect/testing"
 import { eq } from "drizzle-orm"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Database } from "@opencode/core/database/database"
+import { Job } from "@opencode/core/job"
 import { Bus } from "@opencode/core/bus"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionProjector } from "@opencode/core/session/projector"
@@ -15,7 +16,7 @@ import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
-import { SessionTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { Project } from "@opencode/schema/project"
 import { Session } from "@opencode/core/session"
@@ -24,7 +25,7 @@ import { Agent } from "@opencode/core/agent"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { Money } from "@opencode/schema/money"
-import { createLLMEventPublisher } from "@opencode/core/session/runner/publish-llm-event"
+import { createStreamEventPublisher } from "@opencode/core/session/runner/publish-stream-event"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { testEffect } from "./lib/effect"
 
@@ -319,12 +320,12 @@ it.live(
       yield* f.answer("old answer")
       yield* f.children.promote(f.link.prompt_id)
       yield* f.publisher.close
-      const publisher = createLLMEventPublisher(f.bus, {
+      const publisher = createStreamEventPublisher(f.bus, {
         sessionID: f.parent,
         assistantMessageID: f.link.parent_message_id,
         agent: Agent.defaultID,
         model,
-        providerMetadataKey: "fake",
+        metadataKey: "fake",
         started: 300,
         valid: f.owner.valid(f.permit),
         retain: (assistantID, attemptID, callID, evidence) =>
@@ -525,6 +526,7 @@ it.effect("notification retries three admissions on the caller clock at one and 
     yield* f.owner.settle(f.permit, "completed")
     const inbox = yield* SessionInbox.Service
     const reached = yield* Queue.unbounded<number>()
+    const jobs = yield* Job.make
     let calls = 0
     let acknowledgments = 0
     let notifications = 0
@@ -560,9 +562,10 @@ it.effect("notification retries three admissions on the caller clock at one and 
           }),
       },
       {
-        completeBackground: () =>
-          Effect.sync(() => {
+        completeBackground: (id, parent) =>
+          Effect.gen(function* () {
             acknowledgments++
+            yield* jobs.completeBackground(id, parent)
           }),
       },
       f.link,
@@ -579,6 +582,9 @@ it.effect("notification retries three admissions on the caller clock at one and 
     yield* Fiber.join(delivery)
     expect(acknowledgments).toBe(1)
     expect(notifications).toBe(1)
+    expect(yield* f.db.select().from(SessionInboxTable).where(eq(SessionInboxTable.id, f.link.notification_id)).get()).toMatchObject({
+      wake_on_restart: true,
+    })
     expect((yield* f.children.read(f.link.prompt_id))?.notification_state).toBe("delivered")
     expect(yield* SessionInbox.list(f.db, f.parent)).toMatchObject([{ id: f.link.notification_id }])
   }),
@@ -591,6 +597,7 @@ it.live("lost acknowledgment after committed admission reconciles the stable not
     yield* f.children.promote(f.link.prompt_id)
     yield* f.owner.settle(f.permit, "completed")
     const inbox = yield* SessionInbox.Service
+    const jobs = yield* Job.make
     let admissions = 0
     let acknowledgments = 0
     let notifications = 0
@@ -621,8 +628,10 @@ it.live("lost acknowledgment after committed admission reconciles the stable not
             }),
         },
         {
-          completeBackground: () =>
-            Effect.suspend(() => (++acknowledgments === 1 ? Effect.die("Lost acknowledgment") : Effect.void)),
+          completeBackground: (id, parent) =>
+            Effect.suspend(() =>
+              ++acknowledgments === 1 ? Effect.die("Lost acknowledgment") : jobs.completeBackground(id, parent),
+            ),
         },
         f.link,
       )
@@ -632,6 +641,9 @@ it.live("lost acknowledgment after committed admission reconciles the stable not
     yield* delivery()
     expect(admissions).toBe(1)
     expect(acknowledgments).toBe(2)
+    expect(yield* f.db.select().from(SessionInboxTable).where(eq(SessionInboxTable.id, f.link.notification_id)).get()).toMatchObject({
+      wake_on_restart: true,
+    })
     expect(notifications).toBe(1)
     expect(yield* SessionInbox.list(f.db, f.parent)).toHaveLength(1)
   }),
@@ -740,12 +752,12 @@ const setup = Effect.gen(function* () {
   const children = yield* SessionChild.make(db, store, bus)
   const messageID = SessionMessage.ID.create()
   const promptID = SessionMessage.ID.create()
-  const publisher = createLLMEventPublisher(bus, {
+  const publisher = createStreamEventPublisher(bus, {
     sessionID: parent,
     assistantMessageID: messageID,
     agent: Agent.defaultID,
     model,
-    providerMetadataKey: "fake",
+    metadataKey: "fake",
     started: 100,
     valid: owner.valid(permit),
     retain: (assistantID, attemptID, callID, evidence) =>
@@ -784,12 +796,12 @@ const setup = Effect.gen(function* () {
   const answer = (text: string, reason: "stop" | "length" = "stop") =>
     Effect.gen(function* () {
       const assistantMessageID = SessionMessage.ID.create()
-      const output = createLLMEventPublisher(bus, {
+      const output = createStreamEventPublisher(bus, {
         sessionID: child,
         assistantMessageID,
         agent: Agent.defaultID,
         model,
-        providerMetadataKey: "fake",
+        metadataKey: "fake",
         started: 200,
       })
       yield* output.publish({ type: "text-start", id: "text" })

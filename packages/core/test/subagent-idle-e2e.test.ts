@@ -154,7 +154,7 @@ const beforeLinkedAdmission = (before: Effect.Effect<unknown>, after: Effect.Eff
     deps: [Database.node, Bus.node],
   })
 
-/** Holds the first subagent report admission until released, keeping its child in the settlement window. */
+/** Linked delivery waits for idle. Hold the direct report inside the child's settlement instead. */
 const holdInbox = (reached: Deferred.Deferred<void>, release: Deferred.Deferred<void>) =>
   makeGlobalNode({
     service: SessionInbox.Service,
@@ -163,8 +163,11 @@ const holdInbox = (reached: Deferred.Deferred<void>, release: Deferred.Deferred<
       Effect.gen(function* () {
         const inner = yield* SessionInbox.Service
         const admit: typeof inner.admit = (request) =>
-          request.item.type === "synthetic"
-            ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.andThen(inner.admit(request)))
+          !request.commit && request.item.type === "synthetic"
+            ? Deferred.succeed(reached, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(inner.admit(request)),
+              )
             : inner.admit(request)
         return { ...inner, admit }
       }).pipe(Effect.provide(SessionInbox.layer)),
@@ -172,9 +175,10 @@ const holdInbox = (reached: Deferred.Deferred<void>, release: Deferred.Deferred<
     deps: [Database.node, Bus.node],
   })
 
+type Snapshot = { readonly file: string; readonly ready: Deferred.Deferred<void> }
 
 // Keep the SQLite image at acknowledgement, before the caller can ring the parent's doorbell.
-const snapshotOnAck = (file: string) =>
+const snapshotOnAck = (snapshot: Snapshot) =>
   makeGlobalNode({
     service: Job.Service,
     deps: [Database.node],
@@ -185,10 +189,13 @@ const snapshotOnAck = (file: string) =>
         const database = yield* Database.Service
         return Job.Service.of({
           ...jobs,
-          completeBackground: (...args) =>
-            jobs
-              .completeBackground(...args)
-              .pipe(Effect.andThen(database.db.run(sql`VACUUM INTO ${file}`).pipe(Effect.orDie)), Effect.asVoid),
+          completeBackground: (id, parent) =>
+            Effect.gen(function* () {
+              yield* jobs.completeBackground(id, parent)
+              if (!parent) return
+              yield* database.db.run(sql`VACUUM INTO ${snapshot.file}`).pipe(Effect.orDie)
+              yield* Deferred.succeed(snapshot.ready, undefined)
+            }),
         })
       }),
     ),
@@ -229,7 +236,7 @@ const boot = (
     readonly global: Context.Context<Global.Service>
     readonly llm: Context.Context<AI.Service>
     readonly inbox?: InboxNode
-    readonly snapshotOnAck?: string
+    readonly snapshotOnAck?: Snapshot
     readonly replacements?: ReadonlyArray<LayerNode.Replacement>
   },
 ) =>
@@ -261,7 +268,6 @@ const boot = (
   })
 
 type HarnessInput = {
-  readonly snapshotOnAck?: string
   readonly config?: Record<string, unknown>
   readonly inbox?: InboxNode
   readonly replacements?: ReadonlyArray<LayerNode.Replacement>
@@ -316,7 +322,6 @@ const harness = Effect.fnUntraced(function* (input?: HarnessInput) {
     global: base.global,
     llm: base.llmContext,
     inbox: input?.inbox,
-    snapshotOnAck: input?.snapshotOnAck,
     replacements: input?.replacements,
   })
   yield* prepareLocation(app, base.location)
@@ -704,12 +709,18 @@ describe("subagent idle reports end to end", () => {
         const h = yield* harness({ inbox: holdInbox(reached, release) })
         yield* h.llm.serve(
           script({
-            reviewer: [TestLLM.text("first answer", "turn-1"), TestLLM.text("second answer", "turn-2")],
+            reviewer: [
+              TestLLM.text("initial answer", "initial"),
+              TestLLM.text("first answer", "turn-1"),
+              TestLLM.text("second answer", "turn-2"),
+            ],
             build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")],
           }),
         )
         const launched = yield* h.call("call-launch")
-        const childID = outputSessionID(launched.metadata)
+        const childID = launched.metadata.sessionID
+        yield* waitForReports(h, h.parent.id, 1)
+        yield* h.sessions.prompt({ sessionID: childID, text: "Direct follow-up" })
         // The child's turn ended and its report is being delivered: it still owns its execution.
         yield* Deferred.await(reached)
         expect(yield* h.execution.isActive(childID)).toBe(true)
@@ -718,18 +729,20 @@ describe("subagent idle reports end to end", () => {
         expect(followUp).toMatchObject({ metadata: { sessionID: childID, status: "running" } })
         yield* Deferred.succeed(release, undefined)
 
-        yield* waitForReports(h, h.parent.id, 2)
+        yield* waitForReports(h, h.parent.id, 3)
         yield* h.sessions.wait(childID)
-        yield* h.jobs.wait({ id: childID })
+        yield* h.jobs.wait({ id: followUp.jobID })
         yield* h.sessions.wait(h.parent.id)
         const reports = yield* deliveredReports(h, h.parent.id)
-        expect(reports.map((report) => report.text.includes("second answer"))).toEqual([false, true])
+        expect(reports.map((report) => report.text.includes("second answer"))).toEqual([false, false, true])
+        expect(reports[1]!.text).toContain("first answer")
+        expect(new Set(reports.map((report) => report.id)).size).toBe(3)
         expect(yield* h.jobs.pendingBackground).toEqual([])
 
         // Nothing is left for a restart to replay as another report.
         yield* h.restart.resumeSuspendedSessions
         yield* h.sessions.wait(h.parent.id)
-        expect(yield* deliveredReports(h, h.parent.id)).toHaveLength(2)
+        expect(yield* deliveredReports(h, h.parent.id)).toHaveLength(3)
       }),
     30_000,
   )
@@ -823,24 +836,42 @@ describe("subagent idle reports end to end", () => {
   for (const replay of [false, true]) {
     e2e.live(`recovers the parent wake after ${replay ? "replayed" : "live"} report acknowledgement`, () =>
       Effect.gen(function* () {
-        const dir = yield* tmpdirScoped()
-        const database = path.join(dir.path, "ack.sqlite")
+        const base = yield* setup()
+        const snapshot = { file: path.join(base.dir.path, "ack.sqlite"), ready: yield* Deferred.make<void>() }
         const crashed = yield* Deferred.make<void>()
-        const h = yield* harness({ snapshotOnAck: database, inbox: replay ? crashInbox(crashed) : undefined })
-        const launched = yield* h.call("launch")
-        const child = outputSessionID(launched.metadata)
-        yield* h.execution.awaitIdle(child)
-        yield* h.jobs.wait({ id: child })
-        if (replay) yield* h.restart.resumeSuspendedSessions
-        yield* h.execution.awaitIdle(h.parent.id)
-
-        const next = yield* boot(yield* Effect.scope, { database, global: h.global, llm: h.llmContext })
-        yield* prepareLocation(next, h.location)
-        const pending = yield* next.sessions.inbox(h.parent.id)
+        const firstScope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(firstScope, Exit.void))
+        const input = { database: base.database, global: base.global, llm: base.llmContext }
+        const first = yield* boot(firstScope, {
+          ...input,
+          inbox: replay ? crashInbox(crashed) : undefined,
+          snapshotOnAck: replay ? undefined : snapshot,
+        })
+        yield* prepareLocation(first, base.location)
+        const parent = yield* first.sessions.create({
+          location: base.location,
+          model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
+        })
+        const launched = yield* callSubagent(first, base.llm, parent.id, "launch")
+        const child = launched.metadata.sessionID
+        yield* first.execution.awaitIdle(child)
+        yield* first.jobs.wait({ id: launched.jobID })
+        if (replay) {
+          yield* Deferred.await(crashed)
+          yield* Scope.close(firstScope, Exit.void)
+          const restarted = yield* boot(yield* Effect.scope, { ...input, snapshotOnAck: snapshot })
+          yield* prepareLocation(restarted, base.location)
+          yield* restarted.restart.resumeSuspendedSessions
+        }
+        yield* Deferred.await(snapshot.ready)
+        const next = yield* boot(yield* Effect.scope, { ...input, database: snapshot.file })
+        yield* prepareLocation(next, base.location)
+        const pending = yield* next.sessions.inbox(parent.id)
         expect(pending).toMatchObject([{ type: "synthetic", payload: { metadata: { childID: child } } }])
+        expect(pending[0]?.id).toBe(launched.link.notification_id)
         expect(yield* next.jobs.pendingBackground).toEqual([])
         expect(yield* next.store.listSuspended()).toEqual([])
-        const parked = yield* next.sessions.create({ location: h.location })
+        const parked = yield* next.sessions.create({ location: base.location })
         yield* next.sessions.synthetic({
           sessionID: parked.id,
           text: "admit only",
@@ -848,9 +879,9 @@ describe("subagent idle reports end to end", () => {
           resume: false,
         })
         yield* next.restart.resumeSuspendedSessions
-        yield* next.execution.awaitIdle(h.parent.id)
-        expect((yield* deliveredReports(next, h.parent.id)).map((notice) => notice.id)).toEqual([pending[0]!.id])
-        expect(yield* next.sessions.inbox(h.parent.id)).toEqual([])
+        yield* waitForReports(next, parent.id, 1)
+        expect((yield* deliveredReports(next, parent.id)).map((notice) => notice.id)).toEqual([pending[0]!.id])
+        expect(yield* next.sessions.inbox(parent.id)).toEqual([])
         expect(yield* next.sessions.inbox(parked.id)).toHaveLength(1)
       }),
     )

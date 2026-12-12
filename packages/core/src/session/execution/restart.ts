@@ -636,6 +636,7 @@ export const layer = (options?: Options) =>
             // Another item owns the ID. This boot cannot tell the session, so the part is settled to stop it
             // repeating on the next one.
             Effect.catchTag("Session.SyntheticConflictError", () => Effect.succeed(true)),
+            Effect.catchTag("RuntimeDrainingError", () => Effect.succeed(false)),
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.failCause(cause)
@@ -1060,11 +1061,12 @@ export const layer = (options?: Options) =>
           const recoverableChildren = yield* children.pending()
           const gated = new Set([...roots, ...recoverableChildren.map((link) => link.child_id)])
           const suspended = new Set<SessionSchema.ID>()
-          const eligible = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+          const eligible = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, notice?: "shell" | "report") {
             const seen = new Set<SessionSchema.ID>()
             let current: SessionSchema.ID | undefined = sessionID
             while (current !== undefined) {
-              if (seen.has(current) || !(yield* bound(current)) || !(yield* execution.canRepair(current))) return false
+              if (seen.has(current) || !(yield* bound(current))) return false
+              if (!(yield* execution.canRepair(current, current === sessionID ? notice : undefined))) return false
               seen.add(current)
               current = (yield* store.get(current))?.parentID
             }
@@ -1117,7 +1119,13 @@ export const layer = (options?: Options) =>
           for (const background of allPending) {
             const recovery = background.recovery
             const owner = recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID
-            if (!(yield* eligible(owner))) continue
+            const notice =
+              recovery.kind === "shell"
+                ? "shell"
+                : recovery.kind === "subagent" && background.status !== "running"
+                  ? "report"
+                  : undefined
+            if (!(yield* eligible(owner, notice))) continue
             // Terminal outbox replay does not resume a child. In particular its execution
             // can already be cancelled, which correctly fails ordinary recovery admission.
             if (recovery.kind === "subagent") {

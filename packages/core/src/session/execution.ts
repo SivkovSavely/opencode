@@ -53,7 +53,7 @@ export interface Interface {
   ) => Effect.Effect<SessionRecovery.Status, ExecutionRecovery.Error | RuntimeDrainingError>
   readonly awaitPrepared: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly prepareRecovery: Effect.Effect<ReadonlyArray<SessionSchema.ID>>
-  readonly canRepair: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  readonly canRepair: (sessionID: SessionSchema.ID, notice?: "shell" | "report") => Effect.Effect<boolean>
   readonly discardWorker: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly adoptWorker: (sessionID: SessionSchema.ID, repair: RecoveryRepair) => Effect.Effect<void>
   readonly deferRecovery: (reason?: string) => Effect.Effect<void>
@@ -888,22 +888,34 @@ export const layer = Layer.effect(
       awaitPrepared,
     )
     const workerRecovery: Pick<Interface, "canRepair" | "discardWorker" | "adoptWorker"> = {
-      canRepair: (sessionID) =>
+      canRepair: (sessionID, notice) =>
         Effect.gen(function* () {
-          if (phase !== "running" || (yield* coordinator.isActive(sessionID))) return false
+          if (phase !== "running") return false
+          const active = yield* coordinator.isActive(sessionID)
+          if (active && notice !== "report") return false
           if ((yield* ManagedTask.read(db, sessionID)) || (yield* SessionRetirement.blockingRoot(db, sessionID)))
             return false
           const session = yield* store.get(sessionID)
           if (!session) return true // Deleted owner: only the orphaned outbox remains.
           if (session.revert) return false
           const row = yield* ownership.read(sessionID)
-          if (!row) return yield* ownership.unclaimed(sessionID)
+          if (!row) return !active && (yield* ownership.unclaimed(sessionID))
           if (
             row.lineage !== ownership.lineage ||
             row.directory !== session.location.directory ||
             row.workspace_id !== (session.location.workspaceID ?? null)
-          ) return false
+          )
+            return false
+          // A terminal report can join the local inbox while its parent is running. It
+          // does not acquire the execution, and Stop retires its wake with the permit.
+          if (active) {
+            const permit = permits.get(sessionID)
+            return (
+              !!permit && row.id === permit.id && row.owner === permit.owner && row.fence === permit.fence && row.desired_active
+            )
+          }
           if (!row.desired_active) return row.state === "completed"
+          if (row.state === "recovery_needed") return notice === "shell"
           if (row.state === "parked") return true
           return (
             (row.state === "active" || row.state === "retry_wait") &&
@@ -1377,7 +1389,7 @@ export const layer = Layer.effect(
                             return yield* lost().pipe(Effect.orDie)
                           return false
                         }
-                        yield* SessionInbox.retireWakes(db, sessionID)
+                        yield* SessionStore.retireWakes(db, sessionID)
                         // Linked prompts never settle through the legacy child-wide reporter too.
                         if (yield* retainDelete(childPrompts.get(sessionID) ?? linkedStarts.get(sessionID)))
                           linkedPeriods.add(sessionID)
@@ -1408,7 +1420,7 @@ export const layer = Layer.effect(
                 const cancelled = yield* db.transaction(() =>
                   Effect.gen(function* () {
                     if (permit && !(yield* ownership.cancel(permit))) return false
-                    if (active) yield* SessionInbox.retireWakes(db, sessionID)
+                    if (active) yield* SessionStore.retireWakes(db, sessionID)
                     return true
                   }),
                 ).pipe(Effect.orDie)
