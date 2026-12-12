@@ -525,7 +525,7 @@ test.describe("jump to message", () => {
 
   for (const intent of ["return", "next", "find", "thumb", "scroll", "reopen", "reopen-scroll"] as const) {
     test(`pending picker settlement preserves ${intent} intent`, async ({ page }) => {
-      if (intent === "reopen-scroll") await page.clock.install()
+      if (intent === "scroll" || intent === "reopen-scroll") await page.clock.install()
       const held = Promise.withResolvers<void>()
       const id = `ses_jump_intent_${intent}`
       const other = `ses_jump_intent_other_${intent}`
@@ -580,7 +580,29 @@ test.describe("jump to message", () => {
         if (intent === "next" || intent === "find" || intent === "thumb" || intent === "scroll") {
           await page.getByRole("combobox").fill("/^Intent prompt 20 /")
           await expect(page.getByRole("option")).toHaveCount(1)
+
+          // Let the reader wheel as soon as the prompt appears, before the jump's next alignment frame.
+          if (intent === "scroll") await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1000))
+
           await page.getByRole("combobox").press("Enter")
+
+          if (intent === "scroll") {
+            await expect
+              .poll(async () => {
+                const visible = await timelineScroller(page).evaluate((element) => {
+                  const prompt = element.querySelector("#message-msg_intent_0020")?.getBoundingClientRect()
+                  const view = element.getBoundingClientRect()
+
+                  return !!prompt && prompt.bottom > view.top && prompt.top < view.bottom
+                })
+
+                if (!visible) await page.clock.runFor(16)
+
+                return visible
+              })
+              .toBe(true)
+          }
+
           await expect(page.locator("#message-msg_intent_0020")).toBeInViewport()
 
           if (intent === "next") {
@@ -658,7 +680,8 @@ test.describe("jump to message", () => {
             element.scrollTop = 600
           })
 
-          if (intent === "reopen-scroll") await page.clock.resume()
+          if (intent === "scroll") await page.clock.runFor(16)
+          await page.clock.resume()
           await expect.poll(() => timelineScroller(page).evaluate((element) => element.scrollTop)).toBeGreaterThan(400)
           await expect.poll(() => timelineScroller(page).evaluate((element) => element.scrollTop)).toBeLessThan(1000)
         }
@@ -684,6 +707,7 @@ test.describe("jump to message", () => {
               .poll(() => timelineScroller(page).evaluate((element) => element.scrollTop))
               .toBeGreaterThan(400)
             await expect.poll(() => timelineScroller(page).evaluate((element) => element.scrollTop)).toBeLessThan(1000)
+            await expect(page.locator("#message-msg_intent_0020")).not.toBeInViewport()
           }
 
           if (intent === "thumb") {

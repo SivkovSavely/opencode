@@ -128,7 +128,7 @@ type Input = {
     row: TimelineRow.TimelineRow,
     disclosure: Readonly<Record<string, boolean | undefined>>,
   ) => boolean
-  setRevealMessage?: (fn: (id: string, partID?: string) => void) => void
+  setRevealMessage?: (fn: RevealMessage) => void
   setRevealTranscript?: (fn: RevealTranscript | undefined) => void
   setScrollToEnd?: (fn: (behavior?: ScrollBehavior) => void) => void
   /** Pages the timeline for keys pressed outside it, such as PageUp in the composer. */
@@ -141,6 +141,8 @@ export type TimelineRouteReveal = {
   pending: () => { readonly entryKey: string; readonly target: string } | undefined
   consume: (entryKey: string) => void
 }
+
+export type RevealMessage = (id: string, partID?: string) => (() => void) | undefined
 
 export type RevealTranscript = (target: TranscriptTarget) => HTMLElement | undefined
 
@@ -801,6 +803,12 @@ export function createTimelineVirtualizer(input: Input) {
       if (index === undefined) return
       prepareNavigation()
       virtualizer.scrollToIndex(index, { align: partIndex >= 0 ? "center" : "start" })
+
+      // The index keeps tracking row measurements after the cursor lands. On reader input,
+      // supersede it with the live offset so the next alignment frame cannot undo the gesture.
+      return () => {
+        if (active() && root?.isConnected) virtualizer.scrollToOffset(root.scrollTop)
+      }
     })
     input.setScrollToEnd?.((behavior) => {
       const root = listRoot()
@@ -1399,7 +1407,7 @@ export function createTimelineVirtualizer(input: Input) {
 
     if (active()) {
       input.setScrollRef(undefined)
-      input.setRevealMessage?.(() => {})
+      input.setRevealMessage?.(() => undefined)
       input.setRevealTranscript?.(undefined)
       input.setScrollToEnd?.(() => {})
       input.setPage?.(() => {})

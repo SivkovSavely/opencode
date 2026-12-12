@@ -30,7 +30,7 @@ import {
 } from "./history-machine"
 import { createRouteRevealState, routeRevealTarget, transitionRouteReveal } from "./machine"
 import { createTimelineModel } from "./model"
-import type { RevealTranscript } from "./virtualizer"
+import type { RevealMessage, RevealTranscript } from "./virtualizer"
 import "./transcript-target.css"
 
 const TRANSCRIPT_REVEAL_TIMEOUT_MS = 1_500
@@ -84,7 +84,8 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
   })
 
   // The active timeline's navigation, registered by its virtualizer.
-  let revealMessage = (_id: string, _partID?: string) => {}
+  let revealMessage: RevealMessage = () => undefined
+  let interruptJump: (() => void) | undefined
 
   const [revealTranscript, setRevealTranscript] = createSignal<RevealTranscript>()
 
@@ -194,7 +195,9 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     historyStatus: createMemo(() => historySeekStatus(historyState())),
     scroller: () => scroller,
     anchor,
-    revealMessage: (id) => revealMessage(id),
+    revealMessage: (id) => {
+      interruptJump = revealMessage(id)
+    },
     detach,
     toEnd: () => {
       follow.dispatch({ type: "follow" })
@@ -376,6 +379,9 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     const nested = element?.closest("[data-scrollable]")
 
     if (nested && nested !== scroller) return
+
+    if (hasFreshCursorOrSeek(untrack(cursor.state))) interruptJump?.()
+    interruptJump = undefined
 
     if (paused && (!pointer || !element?.closest("button, a, input, textarea, [contenteditable]"))) detach()
     cancelPickerSelection()
@@ -649,7 +655,8 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
       setVisibleRef: (element: HTMLDivElement | undefined) => {
         setState("refs", "visible", element)
       },
-      setRevealMessage: (reveal: (id: string, partID?: string) => void) => {
+      setRevealMessage: (reveal: RevealMessage) => {
+        interruptJump = undefined
         revealMessage = reveal
       },
       setRevealTranscript: (reveal: RevealTranscript | undefined) => setRevealTranscript(() => reveal),
