@@ -112,6 +112,9 @@ export const deliverLinked = Effect.fnUntraced(function* (
   link: SessionChild.Link,
   terminal?: Pick<Job.Info, "status">,
   outstanding?: ReadonlyArray<RunningBackgroundItem>,
+  wake: Effect.Effect<unknown> = Effect.suspend(() =>
+    execution.notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id)).pipe(Effect.orDie),
+  ),
 ) {
   yield* execution.awaitPrepared(link.parent_id)
   yield* execution.awaitIdle(link.parent_id)
@@ -125,9 +128,7 @@ export const deliverLinked = Effect.fnUntraced(function* (
     const current = yield* children.read(link.prompt_id)
     if (current?.notification_state === "delivered") {
       yield* jobs.completeBackground(link.notification_id, link.parent_id)
-      yield* execution
-        .notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id))
-        .pipe(Effect.orDie)
+      yield* wake
       return true
     }
     const outcome = yield* readOutcome
@@ -177,9 +178,7 @@ export const deliverLinked = Effect.fnUntraced(function* (
         state: outcome.status,
       })
       yield* jobs.completeBackground(link.notification_id, link.parent_id)
-      yield* execution
-        .notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id))
-        .pipe(Effect.orDie)
+      yield* wake
       return true
     }
     yield* children.release(link)

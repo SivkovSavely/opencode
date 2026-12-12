@@ -980,6 +980,7 @@ export const layer = (options?: Options) =>
         recovery: Extract<Job.Recovery, { kind: "subagent" }>,
         notices: Notices,
         repair: NonNullable<Parameters<SessionExecution.Interface["recoverChild"]>[1]>,
+        admitted: (link: SessionChild.Link) => Effect.Effect<void>,
       ) {
         if (yield* ManagedTask.read(db, recovery.childSessionID)) return
         // Native terminal outbox rows carry the settlement snapshot. This is report replay,
@@ -1026,6 +1027,7 @@ export const layer = (options?: Options) =>
             link,
             terminal,
             outstanding,
+            admitted(link),
           ).pipe(Effect.ignoreCause({ log: "Warn", message: "Failed to admit recovered linked subagent notification" }))
         })
 
@@ -1066,7 +1068,17 @@ export const layer = (options?: Options) =>
           const allPending = yield* jobs.pendingBackground
           const roots = yield* execution.prepareRecovery
           const recoverableChildren = yield* children.pending()
-          const gated = new Set([...roots, ...recoverableChildren.map((link) => link.child_id)])
+          const gated = new Set(roots)
+          const outgoing = new Map<SessionSchema.ID, Effect.Effect<void>[]>()
+          for (const link of recoverableChildren) {
+            if (!(yield* children.result(link))) {
+              gated.add(link.child_id)
+              continue
+            }
+            // A completed child needs no repair. Freeze its outgoing result in the parent
+            // inbox before an incoming notice can change its latest assistant response.
+            if (link.notification_state !== "delivered") outgoing.set(link.child_id, [])
+          }
           const suspended = new Set<SessionSchema.ID>()
           const eligible = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, notice?: "shell" | "report") {
             const seen = new Set<SessionSchema.ID>()
@@ -1148,7 +1160,12 @@ export const layer = (options?: Options) =>
           // Suspended sessions a dead worker owns: none of their calls can resume, so Code Mode recovery skips them
           // and the sweep below cleans them.
           const deadSessions = new Map<SessionSchema.ID, SessionSchema.Info>()
-          for (const sessionID of new Set([...(yield* store.listSuspended()), ...gated])) {
+          const candidates = new Set([
+            ...(yield* store.listSuspended()),
+            ...roots,
+            ...recoverableChildren.map((link) => link.child_id),
+          ])
+          for (const sessionID of candidates) {
             if (active.has(sessionID) || !(yield* eligible(sessionID))) continue
             if (!(yield* isDeadWorkerTree(sessionID))) {
               suspended.add(sessionID)
@@ -1182,18 +1199,30 @@ export const layer = (options?: Options) =>
               .pipe(Effect.orDie)
             return pending?.wake === true
           })
-          const notify = (sessionID: SessionSchema.ID, id: SessionMessage.ID) =>
-            execution.awaitPrepared(sessionID).pipe(
+          const notify = (sessionID: SessionSchema.ID, id: SessionMessage.ID, report = false) => {
+            const wake = execution.awaitPrepared(sessionID).pipe(
               Effect.andThen(execution.awaitIdle(sessionID)),
               Effect.andThen(execution.notify(sessionID, id, Effect.gen(function* () {
                 const session = yield* store.get(sessionID)
                 if (!session || session.revert || CodeModeAgents.isClosedWorker(sessionID, session.metadata)) return false
-                return !markedIDs.has(id) || (yield* markedAllowed(sessionID, id))
+                if (markedIDs.has(id)) return yield* markedAllowed(sessionID, id)
+                return !report || (yield* children.notificationAncestry(sessionID))
               }))),
               Effect.ignoreCause,
               Effect.forkIn(scope),
               Effect.asVoid,
             )
+            const waiting = outgoing.get(sessionID)
+            if (!waiting) return wake
+            waiting.push(wake)
+            return Effect.void
+          }
+          const admitted = Effect.fnUntraced(function* (link: SessionChild.Link) {
+            const waiting = outgoing.get(link.child_id)
+            outgoing.delete(link.child_id)
+            for (const wake of waiting ?? []) yield* wake
+            yield* notify(link.parent_id, link.notification_id, true)
+          })
           for (const { sessionID, id } of marked) {
             if (!(yield* eligible(sessionID)) || (yield* isDeadWorkerTree(sessionID))) continue
             if (!gated.has(sessionID)) {
@@ -1209,7 +1238,7 @@ export const layer = (options?: Options) =>
                 .pipe(
                   Effect.tap((receipt) => {
                     if (input.resume === false) return Effect.void
-                    const wake = notify(input.sessionID, receipt.id)
+                    const wake = notify(input.sessionID, receipt.id, input.metadata?.source === "subagent")
                     if (!deferred) return wake
                     deferred.push(wake)
                     return Effect.void
@@ -1505,7 +1534,7 @@ export const layer = (options?: Options) =>
                 !(yield* recoverable(background))
               )
                 return
-              yield* recoverSubagent(background, recovery, notices, repair)
+              yield* recoverSubagent(background, recovery, notices, repair, admitted)
             }),
             { discard: true },
           )
@@ -1555,6 +1584,7 @@ export const layer = (options?: Options) =>
               },
               notices,
               repair,
+              admitted,
             )
           }
 
