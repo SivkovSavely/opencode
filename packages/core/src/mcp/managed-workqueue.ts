@@ -12,6 +12,7 @@ import {
 import { Ajv, AjvJsonSchemaValidator, addFormats } from "@modelcontextprotocol/client/validators/ajv"
 import { Option, Schema } from "effect"
 import { ManagedProfile } from "../managed-profile.js"
+import { ManagedWorkspace } from "../managed-workspace.js"
 
 export const TOOL_NAMES = Object.freeze([
   "wq_ping",
@@ -53,23 +54,31 @@ const policySchema = Schema.fromJsonString(
   Schema.Struct({
     directory: Schema.String,
     project: Schema.String,
+    issueId: Schema.optional(Schema.String),
     tools: Schema.Array(Schema.String),
     url: Schema.String,
   }),
 )
 
-export type Policy = Readonly<{ directory: string; project: string; tools: readonly string[]; url: string }>
+export type Policy = typeof policySchema.Type
+
+function projectIssue(project: string, id: unknown) {
+  return typeof id === "string" && new RegExp(`^${project}-[1-9][0-9]*$`).test(id)
+}
 
 /** Raw launch policy is captured alongside ManagedProfile, before workspace configuration is loaded. */
 export async function loadPolicy(
   raw = ManagedProfile.workQueueEnvironment,
-  managed = ManagedProfile.startup.enabled,
+  enabled = ManagedProfile.startup.enabled,
+  workspace: { directory: string } | undefined = ManagedWorkspace.startup,
 ): Promise<Policy | undefined> {
-  if (!managed || raw === undefined) return
+  if (!enabled || raw === undefined) return
   const decoded = Schema.decodeUnknownOption(policySchema, { onExcessProperty: "error" })(raw)
   if (Option.isNone(decoded)) throw new Error("Invalid managed WorkQueue operator policy")
   const value = decoded.value
   if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(value.project)) throw new Error("Invalid managed WorkQueue project")
+  if ((workspace || value.issueId !== undefined) && !projectIssue(value.project, value.issueId))
+    throw new Error("Invalid managed WorkQueue issue binding")
   if (!URL.canParse(value.url)) throw new Error("Invalid managed WorkQueue endpoint")
   const url = new URL(value.url)
   if (
@@ -93,7 +102,9 @@ export async function loadPolicy(
     new Set(value.tools).size !== value.tools.length
   )
     throw new Error("WorkQueue requires an explicit subset of the fixed catalog")
-  return Object.freeze({ ...value, directory: await realpath(value.directory), tools: Object.freeze([...value.tools]) })
+  const directory = await realpath(value.directory)
+  if (workspace && directory !== workspace.directory) throw new Error("WorkQueue must match the managed workspace")
+  return Object.freeze({ ...value, directory, tools: Object.freeze([...value.tools]) })
 }
 
 export const isReadOnly = (name: string) => READ_ONLY.has(name)
@@ -182,6 +193,8 @@ export function prepare(
       try {
         if (state.closed) return { cleanup: "confirmed", dispatched: false }
         await boundDirectory(policy, directory)
+        if (policy.issueId && !isReadOnly(name) && input.issueId !== policy.issueId)
+          throw new Error("WorkQueue mutation requires the bound issue")
         await scopeArguments(policy, input)
         await connection.client.connect(connection.transport, { timeout: SDK_TIMEOUT, signal: controller.signal })
         const tools = await catalog(connection.client, policy, controller.signal)
@@ -362,7 +375,12 @@ function compile(value: unknown) {
   return new AjvJsonSchemaValidator(ajv).getValidator(value)
 }
 
-async function scopeArguments(policy: Policy, args: Record<string, unknown>) {
+async function scopeArguments(policy: Policy, args: unknown) {
+  if (Array.isArray(args)) {
+    for (const child of args) await scopeArguments(policy, child)
+    return
+  }
+  if (!object(args)) return
   if (Object.hasOwn(args, "projectKey")) throw new Error("WorkQueue projectKey is connection-bound")
   if (Object.hasOwn(args, "checkoutPath")) {
     if (typeof args.checkoutPath !== "string") throw new Error("Invalid WorkQueue checkoutPath")
@@ -372,13 +390,11 @@ async function scopeArguments(policy: Policy, args: Record<string, unknown>) {
   for (const [key, value] of Object.entries(args)) {
     if (key === "issueId" || key.endsWith("IssueId") || key === "dependencies") {
       const ids = key === "dependencies" && Array.isArray(value) ? value : [value]
-      if (ids.some((id) => typeof id !== "string" || !new RegExp(`^${policy.project}-[1-9][0-9]*$`).test(id)))
-        throw new Error("WorkQueue issue IDs must belong to the bound project")
+      if (ids.some((id) => (policy.issueId ? id !== policy.issueId : !projectIssue(policy.project, id))))
+        throw new Error("WorkQueue issue IDs must match the operator binding")
+      continue
     }
-    if (object(value)) await scopeArguments(policy, value)
-    if (Array.isArray(value)) {
-      for (const child of value) if (object(child)) await scopeArguments(policy, child)
-    }
+    if (typeof value === "object") await scopeArguments(policy, value)
   }
 }
 

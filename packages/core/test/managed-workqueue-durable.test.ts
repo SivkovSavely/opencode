@@ -45,9 +45,12 @@ for (const mode of [
       const release = Promise.withResolvers<void>()
       const metadata = Promise.withResolvers<void>()
       let lists = 0
+      const retirement = mode === "retire-before" || mode === "retire-after"
+      const name = retirement ? "wq_claim_work" : "wq_get_work"
       const fixture = yield* Effect.acquireRelease(
         Effect.promise(() =>
           workQueueFixture({
+            name,
             list: async () => {
               if (mode === "metadata-revoke" && ++lists === 1) {
                 metadata.resolve()
@@ -75,7 +78,13 @@ for (const mode of [
       const filename = path.join(fixture.directory, "native.sqlite")
       const first = yield* connection(filename, fixture.directory)
       const second = yield* connection(filename, fixture.directory)
-      const policy = yield* Effect.promise(() => ManagedWorkQueue.loadPolicy(fixture.raw, true))
+      const policy = yield* Effect.promise(() =>
+        retirement
+          ? ManagedWorkQueue.loadPolicy(JSON.stringify({ ...JSON.parse(fixture.raw), issueId: "TEST-1" }), true, {
+              directory: fixture.directory,
+            })
+          : ManagedWorkQueue.loadPolicy(fixture.raw, true),
+      )
       if (!policy) return yield* Effect.die("Missing synthetic policy")
       const parent = mode === "parent-revoked" ? yield* seed(first.db, fixture.directory) : undefined
       const id = yield* seed(first.db, fixture.directory, parent)
@@ -83,7 +92,7 @@ for (const mode of [
       if (parent) yield* ownership.begin(parent)
       const permit = yield* ownership.begin(id)
       if (!permit) return yield* Effect.die("Missing original permit")
-      const handle = ManagedWorkQueue.prepare(policy, fixture.directory, "wq_get_work", { issueId: "TEST-1" })
+      const handle = ManagedWorkQueue.prepare(policy, fixture.directory, name, { issueId: "TEST-1" })
       if (mode === "metadata-revoke") {
         const running = yield* first.commands.runPrepared(permit, Effect.succeed(handle)).pipe(Effect.forkScoped)
         yield* Effect.promise(() => metadata.promise)

@@ -15,6 +15,9 @@ import { Agent } from "../src/agent.js"
 import { Bus } from "../src/bus.js"
 import { Database } from "../src/database/database.js"
 import { Location } from "../src/location.js"
+import { LocationServiceMap } from "../src/location-service-map.js"
+import { ManagedAccess } from "../src/managed-access.js"
+import { ManagedWorkspace } from "../src/managed-workspace.js"
 import { ManagedCommand } from "../src/managed-command.js"
 import { ManagedCommandTable } from "../src/managed-command.sql.js"
 import { ManagedProfile } from "../src/managed-profile.js"
@@ -62,6 +65,7 @@ const scenarios = [
       "invalid",
       "nonmanaged",
       "foreign",
+      "unbound",
       "deny",
       "edit-deny",
       "parent-deny",
@@ -84,6 +88,9 @@ const scenarios = [
       "ask-reject",
     ] as const
   ).map((mode) => ({ mode, name: "wq_get_work" })),
+  { mode: "reopened-read" as const, name: "wq_get_work" },
+  { mode: "reopened-write" as const, name: "wq_claim_work" },
+  { mode: "changed-policy" as const, name: "wq_claim_work" },
   ...ManagedWorkQueue.TOOL_NAMES.flatMap((name) => [
     { mode: "named-allow" as const, name },
     { mode: "named-deny" as const, name },
@@ -94,6 +101,8 @@ for (const scenario of scenarios) {
   it.live(`native WorkQueue execution and exact leaf permission: ${mode} ${scenario.name}`, () =>
     Effect.gen(function* () {
       const reply = Promise.withResolvers<void>()
+      const reopened = mode === "reopened-read" || mode === "reopened-write" || mode === "changed-policy"
+      let readonlyNames: readonly string[] = []
       const held = mode === "stop" || mode === "retire" || mode === "commit-failure"
       const fixture = yield* Effect.acquireRelease(
         Effect.promise(() =>
@@ -171,7 +180,25 @@ for (const scenario of scenarios) {
           Layer.provide(
             Layer.succeed(
               ManagedWorkQueueTool.OperatorPolicy,
-              mode === "absent" ? undefined : mode === "invalid" ? "invalid" : fixture.raw,
+              mode === "absent"
+                ? undefined
+                : mode === "invalid"
+                  ? "invalid"
+                  : reopened
+                    ? JSON.stringify({ ...JSON.parse(fixture.raw), issueId: "TEST-1" })
+                    : fixture.raw,
+            ),
+          ),
+          Layer.provide(
+            Layer.effect(
+              ManagedAccess.Policy,
+              Effect.sync(() => readonlyNames),
+            ),
+          ),
+          Layer.provide(
+            Layer.succeed(
+              ManagedWorkspace.Policy,
+              reopened || mode === "unbound" ? { directory: fixture.directory } : undefined,
             ),
           ),
           Layer.provide(
@@ -216,20 +243,36 @@ for (const scenario of scenarios) {
                   captured = input.execution?.managed
                   if (captured) permits.push(captured)
                   const session = yield* store.get(input.sessionID)
-                  const delegated = [
-                    "parent-deny",
-                    "child-deny",
-                    "child-allow",
-                    "parent-selected-other",
-                    "parent-revoked",
-                    "child-revoked",
-                  ].includes(mode)
+                  const delegated =
+                    reopened ||
+                    [
+                      "parent-deny",
+                      "child-deny",
+                      "child-allow",
+                      "parent-selected-other",
+                      "parent-revoked",
+                      "child-revoked",
+                    ].includes(mode)
                   if (session?.parentID)
                     yield* SessionInbox.promote(db, bus, input.sessionID, "input").pipe(
                       Effect.provideService(SessionInbox.Service, inbox),
                     )
                   const tools = yield* registry.snapshot()
                   available = tools.definitions.map((tool) => tool.name)
+                  if (session && ((reopened && session.parentID) || mode === "named-allow")) {
+                    expect(available).toContain(scenario.name)
+                    const advertised = yield* registry
+                      .snapshot(Permission.Policy.fromRules(session.permissions ?? []), {
+                        authority: {
+                          sessionID: session.id,
+                          agent: session.agent,
+                        },
+                      })
+                      .pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames))
+                    available = advertised.definitions.map((tool) => tool.name)
+                    if (mode === "changed-policy" && readonlyNames.length === 0)
+                      return SessionRunner.DrainResult.Complete()
+                  }
                   yield* steps.attempt({
                     execution: input.execution,
                     sessionID: input.sessionID,
@@ -344,6 +387,7 @@ for (const scenario of scenarios) {
         AppNodeBuilder.build(
           LayerNode.group([
             Global.node,
+            LocationServiceMap.node,
             Database.node,
             Bus.node,
             Job.node,
@@ -356,6 +400,13 @@ for (const scenario of scenarios) {
             Global.node.replace(tempGlobalLayer),
             Database.node.replace(Database.configured({ path: path.join(fixture.directory, "execution.sqlite") })),
             offlineModels,
+            SessionRunnerModel.node.replace(
+              Layer.succeed(SessionRunnerModel.Service, {
+                select: () =>
+                  Effect.succeed({ info: Model.Info.default(model.ref.providerID, model.ref.id), variant: undefined }),
+                resolve: () => Effect.succeed(model),
+              }),
+            ),
             PluginSupervisor.node.replace(plugins),
             SessionRunnerLLM.node.replace(runner),
             Snapshot.node.replace(Snapshot.noopLayer),
@@ -363,6 +414,45 @@ for (const scenario of scenarios) {
           ],
         ),
       )
+      const parent = reopened
+        ? yield* Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const db = (yield* Database.Service).db
+            const session = yield* sessions.create({
+              location: Location.Ref.make({ directory: AbsolutePath.make(fixture.directory) }),
+              model: model.ref,
+              permissions: [{ action: "*", resource: "*", effect: "allow" }],
+            })
+            if (mode !== "changed-policy") {
+              yield* ManagedAccess.classify(db, session.id, { agent: "reviewer", policies: [] })
+              return session
+            }
+            const synthetic = yield* TestLLM.Test
+            yield* synthetic.serve(() =>
+              TestLLM.toolCall("delegate-call", "subagent", {
+                agent: "reviewer",
+                description: "Controlled child",
+                prompt: "Call the synthetic queue",
+              }),
+            )
+            const execution = yield* SessionExecution.Service
+            yield* execution.resume(session.id)
+            const store = yield* SessionStore.Service
+            const bus = yield* Bus.Service
+            const children = yield* SessionChild.make(db, store, bus)
+            const [link] = yield* children.links(session.id)
+            if (!link) return yield* Effect.die("Missing original delegation")
+            const jobs = yield* Job.Service
+            yield* jobs.wait({ id: `child:${link.child_id}:${link.prompt_id}` })
+            expect(available).toContain(scenario.name)
+            yield* db
+              .update(SessionTable)
+              .set({ agent: Agent.ID.make("reviewer") })
+              .where(sql`id = ${session.id}`)
+            return session
+          }).pipe(Effect.provide(layer), Effect.scoped)
+        : undefined
+      if (mode === "changed-policy") readonlyNames = [Agent.defaultID]
       yield* Effect.gen(function* () {
         const synthetic = yield* TestLLM.Test
         yield* synthetic.serve((request) =>
@@ -379,29 +469,32 @@ for (const scenario of scenarios) {
         const db = (yield* Database.Service).db
         const store = yield* SessionStore.Service
         if (mode === "foreign") yield* Effect.promise(() => mkdir(path.join(fixture.directory, "foreign")))
-        const session = yield* sessions.create({
-          location: Location.Ref.make({
-            directory: AbsolutePath.make(
-              mode === "foreign" ? path.join(fixture.directory, "foreign") : fixture.directory,
-            ),
-          }),
-          model: model.ref,
-          permissions: [
-            { action: "*", resource: "*", effect: "allow" },
-            ...(mode === "ask-allow" || mode === "ask-reject"
-              ? [{ action: scenario.name, resource: "*", effect: "ask" as const }]
-              : []),
-            ...(["deny", "edit-deny", "named-allow", "named-deny"].includes(mode)
-              ? [
-                  {
-                    action: mode === "deny" ? "wq_*" : mode === "named-deny" ? scenario.name : "edit",
-                    resource: "*",
-                    effect: "deny" as const,
-                  },
-                ]
-              : []),
-          ],
-        })
+        const session =
+          parent ??
+          (yield* sessions.create({
+            location: Location.Ref.make({
+              directory: AbsolutePath.make(
+                mode === "foreign" ? path.join(fixture.directory, "foreign") : fixture.directory,
+              ),
+            }),
+            model: model.ref,
+            permissions: [
+              { action: "*", resource: "*", effect: "allow" },
+              ...(mode === "ask-allow" || mode === "ask-reject"
+                ? [{ action: scenario.name, resource: "*", effect: "ask" as const }]
+                : []),
+              ...(["deny", "edit-deny", "named-deny"].includes(mode) ||
+              (mode === "named-allow" && ManagedWorkQueue.isReadOnly(scenario.name))
+                ? [
+                    {
+                      action: mode === "deny" ? "wq_*" : mode === "named-deny" ? scenario.name : "edit",
+                      resource: "*",
+                      effect: "deny" as const,
+                    },
+                  ]
+                : []),
+            ],
+          }))
         if (mode === "presentation-failure") {
           const global = yield* Global.Service
           yield* Effect.promise(async () => {
@@ -415,6 +508,32 @@ for (const scenario of scenarios) {
           yield* db.run(
             sql`CREATE TRIGGER wq_commit_failure AFTER UPDATE OF state ON managed_command WHEN NEW.state = 'running' BEGIN INSERT INTO _wq_commit VALUES ('missing'); END`,
           )
+        }
+        if (mode === "changed-policy") {
+          const bus = yield* Bus.Service
+          const children = yield* SessionChild.make(db, store, bus)
+          const [link] = yield* children.links(session.id)
+          if (!link) return yield* Effect.die("Missing reopened delegation")
+          expect(yield* children.validate(link)).toBe(true)
+          expect(yield* ManagedAccess.recorded(db, session.id)).toBe(false)
+          expect(yield* ManagedAccess.recorded(db, link.child_id)).toBe(false)
+          const child = yield* store.get(link.child_id)
+          if (!child) return yield* Effect.die("Missing reopened child")
+          const locations = yield* LocationServiceMap.Service
+          const tools = yield* Effect.gen(function* () {
+            const registry = yield* Tool.Service
+            const catalog = yield* registry.snapshot()
+            expect(catalog.definitions.map((tool) => tool.name)).toContain(scenario.name)
+            return yield* registry.snapshot(undefined, {
+              authority: { sessionID: child.id, agent: child.agent },
+            })
+          }).pipe(
+            Effect.provide(locations.get(child.location)),
+            Effect.provideService(ManagedAccess.Policy, readonlyNames),
+          )
+          expect(tools.definitions.map((tool) => tool.name)).not.toContain(scenario.name)
+          expect(fixture.messages).not.toContain("tools/call")
+          return
         }
         const running = yield* execution.resume(session.id).pipe(Effect.forkScoped)
         if (held) {
@@ -461,6 +580,7 @@ for (const scenario of scenarios) {
           "success",
           "edit-deny",
           "child-allow",
+          "reopened-read",
           "stop",
           "retire",
           "commit-failure",
@@ -481,6 +601,7 @@ for (const scenario of scenarios) {
           expect((yield* store.message(SessionMessage.ID.make(approval.source.messageID)))?.sessionID).toBe(session.id)
         }
         if (
+          reopened ||
           [
             "parent-deny",
             "child-deny",
@@ -503,13 +624,14 @@ for (const scenario of scenarios) {
           expect(childMessages).toHaveLength(1)
           expect(childMessages[0]).toMatchObject({
             agent: "reviewer",
-            content: [{ type: "tool", name: "wq_get_work", state: { status: allowed ? "completed" : "error" } }],
+            content: [{ type: "tool", name: scenario.name, state: { status: allowed ? "completed" : "error" } }],
           })
         }
         const rows = yield* db.select().from(ManagedCommandTable)
         expect(rows).toHaveLength(allowed ? 1 : 0)
         expect(fixture.messages.filter((method) => method === "tools/call")).toHaveLength(allowed ? 1 : 0)
-        if (["absent", "invalid", "nonmanaged", "foreign"].includes(mode)) {
+        if (mode === "reopened-write") expect(available).not.toContain(scenario.name)
+        else if (["absent", "invalid", "nonmanaged", "foreign", "unbound"].includes(mode)) {
           expect(available).not.toContain("wq_get_work")
           expect(fixture.messages).toEqual([])
         } else expect(available).toContain(scenario.name)

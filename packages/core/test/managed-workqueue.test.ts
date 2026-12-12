@@ -209,6 +209,73 @@ describe("managed WorkQueue operator boundary", () => {
   })
 })
 
+describe("managed WorkQueue issue scope", () => {
+  test("dedicated startup rejects missing, malformed or foreign bindings before discovery", async () => {
+    await using f = await fixture()
+    await using other = await tmpdir()
+    for (const issueId of [undefined, null, "", "TEST-0", "TEST-01", "TEST-1x", "OTHER-1"]) {
+      await expect(ManagedWorkQueue.loadPolicy(JSON.stringify({ ...f.raw, issueId }), true, f)).rejects.toThrow()
+    }
+    const raw = JSON.stringify({ ...f.raw, issueId: "TEST-12" })
+    await expect(ManagedWorkQueue.loadPolicy(raw, true, { directory: other.path })).rejects.toThrow()
+    expect(f.requests).toEqual([])
+  })
+
+  const read = "wq_search_issues"
+  const write = "wq_update_progress"
+  const tools = [read, write]
+  const catalog = () => ({
+    tools: tools.map((name) => ({
+      name,
+      inputSchema: {
+        ...definition.inputSchema,
+        required: [],
+        properties: { ...definition.inputSchema.properties, options: { type: "object" } },
+      },
+    })),
+  })
+
+  async function invoke(policy: ManagedWorkQueue.Policy, name: string, args: Record<string, unknown>) {
+    const handle = ManagedWorkQueue.prepare(policy, policy.directory, name, args)
+    if (await handle.startPaused()) expect(handle.authorize()).toBe(true)
+    return handle.completion
+  }
+
+  test("dedicated mutations require the exact top-level issue and reads reject conflicting references", async () => {
+    await using f = await fixture({ catalog })
+    const issueId = "TEST-12"
+    const policy = await ManagedWorkQueue.loadPolicy(JSON.stringify({ ...f.raw, tools, issueId }), true, f)
+    if (!policy) throw new Error("Missing dedicated policy")
+    for (const args of [{}, { options: { issueId } }, { issueId: "TEST-2" }, { issueId, parentIssueId: "TEST-2" }]) {
+      expect(await invoke(policy, write, args)).toMatchObject({ dispatched: false })
+    }
+    for (const conflict of [{ issueId: "TEST-2" }, { parentIssueId: "TEST-2" }, { dependencies: [issueId, "TEST-2"] }]) {
+      expect(await invoke(policy, read, conflict)).toMatchObject({ dispatched: false })
+      expect(await invoke(policy, read, { options: { items: [[conflict]] } })).toMatchObject({ dispatched: false })
+    }
+    expect(f.requests).toEqual([])
+    const exact = { issueId, options: { dependencies: [issueId] } }
+    expect(await invoke(policy, write, exact)).toMatchObject({ cleanup: "confirmed", dispatched: true })
+    expect(await invoke(policy, read, {})).toMatchObject({ cleanup: "confirmed", dispatched: true })
+    expect(await invoke(policy, read, { issueId })).toMatchObject({ cleanup: "confirmed", dispatched: true })
+    expect(f.messages.filter((m) => m.method === "tools/call").map((m) => m.params)).toMatchObject([
+      { name: write, arguments: exact },
+      { name: read, arguments: {} },
+      { name: read, arguments: { issueId } },
+    ])
+  })
+
+  test("project-only mutations need no issue but reject deeply nested foreign dependencies", async () => {
+    await using f = await fixture({ catalog })
+    const policy = await ManagedWorkQueue.loadPolicy(JSON.stringify({ ...f.raw, tools }), true)
+    if (!policy) throw new Error("Missing project policy")
+    const options = { items: [[{ dependencies: ["TEST-1", "OTHER-2"] }]] }
+    expect(await invoke(policy, write, { options })).toMatchObject({ dispatched: false })
+    expect(await invoke(policy, write, { dependencies: ["TEST-1", "TEST-2"] })).toMatchObject({ dispatched: true })
+    expect(f.messages.filter((m) => m.method === "tools/call")).toHaveLength(1)
+  })
+})
+
 describe("managed WorkQueue original-request handle", () => {
   test("cancellation before use performs no metadata or operation I/O", async () => {
     await using f = await fixture()

@@ -8,12 +8,13 @@ import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { Database } from "../../database/database.js"
 import { Location } from "../../location.js"
+import { ManagedAccess } from "../../managed-access.js"
 import { ManagedCommand } from "../../managed-command.js"
 import { ManagedProfile } from "../../managed-profile.js"
+import { ManagedWorkspace } from "../../managed-workspace.js"
 import { Permission } from "../../permission.js"
 import { SessionChild } from "../../session/child.js"
 import { SessionStore } from "../../session/store.js"
-import type { Tool } from "../../tool.js"
 import { ManagedTool } from "../managed.js"
 
 export const OperatorPolicy = Context.Reference<string | undefined>("@opencode/ManagedWorkQueue/OperatorPolicy", {
@@ -37,7 +38,8 @@ export const Plugin = {
     const raw = yield* OperatorPolicy
     if (!profile.enabled || raw === undefined) return
     const { ManagedWorkQueue } = yield* Effect.promise(() => import("../../mcp/managed-workqueue.js"))
-    const policy = yield* Effect.tryPromise(() => ManagedWorkQueue.loadPolicy(raw, profile.enabled)).pipe(
+    const workspace = yield* ManagedWorkspace.Policy
+    const policy = yield* Effect.tryPromise(() => ManagedWorkQueue.loadPolicy(raw, profile.enabled, workspace)).pipe(
       Effect.catch(() =>
         Effect.logWarning("Invalid managed WorkQueue launch policy; tools disabled").pipe(Effect.as(undefined)),
       ),
@@ -51,6 +53,7 @@ export const Plugin = {
     )
     if (!discovered.length) return
     const permission = yield* Permission.Service
+    const readonlyNames = yield* ManagedAccess.Policy
     const agents = yield* Agent.Service
     const store = yield* SessionStore.Service
     const commands = yield* ManagedCommand.Service
@@ -58,7 +61,7 @@ export const Plugin = {
     const bus = yield* Bus.Service
     const children = yield* SessionChild.make(db, store, bus)
 
-    const ceiling = (name: string, context: Tool.Context) =>
+    const ceiling = (name: string | undefined, context: ManagedTool.Authority) =>
       Effect.gen(function* () {
         let session = yield* store.get(context.sessionID)
         let agentID = context.agent
@@ -66,14 +69,18 @@ export const Plugin = {
         while (session) {
           if (seen.has(session.id)) return yield* Effect.fail(new Error("Cyclic WorkQueue delegation"))
           seen.add(session.id)
-          const agent = yield* agents.resolve(agentID)
-          if (
-            !agent ||
-            [agent.permissions, session.permissions ?? []].some(
-              (rules) => Permission.evaluate(name, policy.project, rules).effect === "deny",
-            )
-          )
+          const agent = yield* agents.resolve(agentID ?? session.agent)
+          if (!agent) return yield* Effect.fail(new Error("WorkQueue delegation permission denied"))
+          const policies = [agent.permissions, session.permissions ?? []]
+          if (name && policies.some((rules) => Permission.evaluate(name, policy.project, rules).effect === "deny"))
             return yield* Effect.fail(new Error("WorkQueue delegation permission denied"))
+          if (
+            (!name || !ManagedWorkQueue.isReadOnly(name)) &&
+            (yield* ManagedAccess.evaluate(db, session.id, { agent: agent.id, policies }).pipe(
+              Effect.provideService(ManagedAccess.Policy, readonlyNames),
+            ))
+          )
+            return yield* Effect.fail(new Error("WorkQueue mutation denied by read-only authority"))
           if (!session.parentID) return
           const links = (yield* children.links(session.parentID)).filter(
             (link) => link.child_id === session?.id && link.current && !link.cancelled,
@@ -89,6 +96,10 @@ export const Plugin = {
         }
         return yield* Effect.fail(new Error("WorkQueue session is unavailable"))
       })
+
+    // Share one ancestry walk across mutations in a snapshot, never across invocations.
+    const visible = (authority: ManagedTool.Authority) =>
+      ceiling(undefined, authority).pipe(Effect.as(true), Effect.orElseSucceed(() => false))
 
     yield* ctx.tool
       .transform((editor) => {
@@ -149,7 +160,7 @@ export const Plugin = {
                 }
               }).pipe(Effect.mapError((error) => new ToolFailure({ message: error.message, error }))),
           })
-          ManagedTool.register(editor.get(tool.name))
+          ManagedTool.register(editor.get(tool.name), ManagedWorkQueue.isReadOnly(tool.name) ? undefined : visible)
         }
       })
       .pipe(Effect.orDie)

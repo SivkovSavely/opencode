@@ -278,6 +278,7 @@ const layer = Layer.effect(
         ...(full && replFlag ? { repl: true, ...(session.parentID !== undefined ? { subagent: true } : {}) } : {}),
       }
       const tools = yield* registry.snapshot(policy, {
+        authority: { sessionID, agent: agent.id },
         mode,
         services,
         // `opencode://` reaches this server's own API, which a confined workspace environment must not.

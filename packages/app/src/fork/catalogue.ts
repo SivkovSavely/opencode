@@ -352,5 +352,5 @@ export const copy = {
   "fork.F028.change":
     "A built-in provider exposes only approved tools. The server checks the catalog, arguments, inherited permissions and command permit before dispatch. A lost reply leaves the outcome unknown rather than repeating an external action.",
   "fork.F028.usage":
-    "Off by default. In managed mode, set OPENCODE_MANAGED_WORK_QUEUE at startup for one canonical checkout, project, exact HTTP endpoint on 127.0.0.1 and approved tool subset. Grant the exact wq_* actions separately. Check WorkQueue itself before retrying an unknown outcome.",
+    "Off by default. Set OPENCODE_MANAGED_WORK_QUEUE at managed startup for one checkout, project, exact HTTP endpoint on 127.0.0.1 and approved tools. Dedicated workspaces also require a matching issueId such as APP-42. Writes must name that issue. Reads may omit it but cannot name a sibling. Grant wq_* actions separately. Inherited read-only access still blocks writes. Check WorkQueue before retrying an unknown outcome.",
 } as const

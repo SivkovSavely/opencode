@@ -100,6 +100,7 @@ export interface Policy {
 }
 
 export interface SnapshotOptions {
+  readonly authority?: ManagedTool.Authority
   /** How this request runs Code Mode; plain Code Mode by default. */
   readonly mode?: CodeModeTool.Mode
   /** The session's Location and file services, which full Code Mode's `path` and `Bun` globals act through. */
@@ -640,11 +641,17 @@ const layer = Layer.effect(
           const keepDirect = options?.tools?.direct
           const direct = new Map<string, Tool.Info>()
           const codemodeEntries: Array<[string, Tool.Info]> = []
+          const visibility = new Map<ManagedTool.Visibility, boolean>()
           for (const [name, tool] of data.tools) {
             if (profile.enabled && !ManagedTool.permitted(tool)) continue
             if (!profile.enabled && tool.name === "compress" && ManagedTool.permitted(tool)) continue
             if (hidden?.has(name)) continue
             if (PermissionPolicy.isActionDenied(policy, tool.options?.permission ?? name)) continue
+            const visible = options?.authority && ManagedTool.visible(tool)
+            if (visible && options?.authority) {
+              if (!visibility.has(visible)) visibility.set(visible, yield* visible(options.authority))
+              if (!visibility.get(visible)) continue
+            }
             if (codeModeEnabled && defaultCodeMode(tool) && !keepDirect?.has(name)) {
               codemodeEntries.push([name, tool])
               continue
