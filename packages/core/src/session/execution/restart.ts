@@ -556,17 +556,22 @@ export const layer = (options?: Options) =>
         call: CodeModeCall | undefined,
         settled: Set<string>,
         notices: Notices,
+        retain?: (id: SessionMessage.ID) => void,
       ) {
         yield* discardCodeModeRun(session, recovery.sessionID, background.id, call)
         // A running job this boot cannot resume has no execution left to report it, so its interruption notice wakes
         // an idle non-worker like the job's own delivery would. A worker is never revived, and with the flag off the
         // notice stays admit-only for every background tool.
         const resume =
+          !retain &&
           background.status === "running" &&
           session !== undefined &&
           !CodeModeAgents.isWorkerSession(session) &&
           (yield* fullCodemode(session.id))
-        const delivered = yield* recoverToolJob(background, recovery, false, { notices, resume })
+        // A suspended owner already has an isolated drain. Keep the outbox until that
+        // drain promotes this exact receipt, including terminal caller cancellations.
+        const delivered = yield* recoverToolJob(background, recovery, !!retain, { notices, resume })
+        if (delivered) retain?.(delivered)
         if (call === undefined) return
         settled.add(call.callID)
         if (delivered && call.running) yield* failCodeModeCall(recovery.sessionID, call)
@@ -577,6 +582,7 @@ export const layer = (options?: Options) =>
         recovery: Extract<Job.Recovery, { kind: "codemode" }>,
         settled: Set<string>,
         notices: Notices,
+        retain?: (id: SessionMessage.ID) => void,
       ): Effect.fn.Return<ResumableCodeModeScript | undefined> {
         // This process already resumed the job; its watcher owns the notice. A settled in-memory entry whose notice
         // failed on an earlier sweep is still replayed.
@@ -602,12 +608,12 @@ export const layer = (options?: Options) =>
           ))
         // Settle the part with the notice, so a second crash before the turn resumes cannot report it again.
         if (background.status !== "running" || found === undefined) {
-          yield* failJob(background, recovery, session, found, settled, notices)
+          yield* failJob(background, recovery, session, found, settled, notices, retain)
           return
         }
         const resumed = yield* resumeCodeModeCall(session, found)
         if (resumed._tag !== "Resumed") {
-          yield* failJob(background, recovery, session, found, settled, notices)
+          yield* failJob(background, recovery, session, found, settled, notices, retain)
           return
         }
         return makeResumable({ session, sessionID: recovery.sessionID, background, call: found, resumed })
@@ -839,11 +845,12 @@ export const layer = (options?: Options) =>
       // command still running in the daemon. Settle the call as moved to the background and watch the command.
       const settleBackgroundedCalls = Effect.fnUntraced(function* (
         sessionID: SessionSchema.ID,
+        messages: ReadonlyArray<SessionMessage.Info>,
         notices: Notices,
         reattached: ReadonlySet<string>,
         guard: Effect.Effect<void>,
       ) {
-        const calls = (yield* SessionHistory.incompleteAssistants(db, sessionID)).flatMap((message) =>
+        const calls = messages.flatMap((message) =>
           message.type === "assistant"
             ? message.content.flatMap((part) =>
                 part.type === "tool" && part.name === ShellTool.name && part.state.status === "running"
@@ -1157,6 +1164,11 @@ export const layer = (options?: Options) =>
             .all()
             .pipe(Effect.orDie)
           const recovered = new Map<SessionSchema.ID, Job.Background["notificationID"][]>()
+          const retain = (sessionID: SessionSchema.ID, id: SessionMessage.ID) => {
+            const ids = recovered.get(sessionID) ?? []
+            ids.push(id)
+            recovered.set(sessionID, ids)
+          }
           const reattached = new Set<string>()
           let deferred: Array<Effect.Effect<void>> | undefined = []
           const notify = (sessionID: SessionSchema.ID, id: SessionMessage.ID, marked = false) =>
@@ -1184,9 +1196,7 @@ export const layer = (options?: Options) =>
               deferred.push(notify(sessionID, id, true))
               continue
             }
-            const ids = recovered.get(sessionID) ?? []
-            ids.push(id)
-            recovered.set(sessionID, ids)
+            retain(sessionID, id)
           }
           const notices: Notices = {
             synthetic: (input) =>
@@ -1202,6 +1212,13 @@ export const layer = (options?: Options) =>
                   }),
                 ),
           }
+          const kept = new Set<SessionSchema.ID>()
+          const unfinished = (sessionID: SessionSchema.ID) =>
+            SessionHistory.incompleteAssistants(db, sessionID).pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("Failed to read interrupted assistants", { sessionID, error }).pipe(Effect.as([])),
+              ),
+            )
           const repair = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, guard: Effect.Effect<void>) {
             // Only admit exact tool receipts recorded by this sweep; never deliver neighboring inputs.
             for (const id of recovered.get(sessionID) ?? []) {
@@ -1212,10 +1229,20 @@ export const layer = (options?: Options) =>
               )
               yield* jobs.completeBackground(id)
             }
-            yield* settleBackgroundedCalls(sessionID, notices, reattached, guard).pipe(
-              Effect.catch((error) =>
-                Effect.logWarning("Failed to settle backgrounded shell calls", { sessionID, error }),
-              ),
+            // A claim alone isn't a cut-off turn. Only the fenced recovery of an unfinished
+            // assistant adds continuation context, without waking or promoting ordinary input.
+            const messages = yield* unfinished(sessionID)
+            if (messages.length === 0) return
+            if (!kept.has(sessionID)) yield* settleBackgroundedCalls(sessionID, messages, notices, reattached, guard)
+            yield* bus.publish(
+              SessionEvent.Synthetic,
+              {
+                sessionID,
+                text: "The server restarted while you were working. Continue from where you left off without repeating completed work.",
+                description: "Continuing after restart",
+                metadata: { notice: "restart" },
+              },
+              { commit: () => guard },
             )
           })
           const recoverable = Effect.fnUntraced(function* (background: Job.Background) {
@@ -1257,7 +1284,13 @@ export const layer = (options?: Options) =>
                 }
                 const settled = settledCodeModeCalls.get(recovery.sessionID) ?? new Set<string>()
                 settledCodeModeCalls.set(recovery.sessionID, settled)
-                const script = yield* recoverCodeModeJob(background, recovery, settled, notices)
+                const script = yield* recoverCodeModeJob(
+                  background,
+                  recovery,
+                  settled,
+                  notices,
+                  gated.has(recovery.sessionID) ? (id) => retain(recovery.sessionID, id) : undefined,
+                )
                 if (script !== undefined) collectScript(script)
               }),
               { discard: true },
@@ -1314,7 +1347,7 @@ export const layer = (options?: Options) =>
               suspended.add(session.id)
               gated.add(session.id)
               deadWorkerCache.delete(session.id)
-              yield* execution.adoptWorker(session.id, repair)
+              kept.add(session.id)
             }
             yield* recoverCodeModeSession(adoptedIDs)
             const moved: Job.Background[] = []
@@ -1380,16 +1413,13 @@ export const layer = (options?: Options) =>
                 !(yield* recoverable(background))
               )
                 return
-              const retain = gated.has(recovery.sessionID)
+              const gatedOwner = gated.has(recovery.sessionID)
               const id = yield* recovery.kind === "shell"
-                ? recoverShellJob(background, recovery, notices, reattached, retain)
+                ? recoverShellJob(background, recovery, notices, reattached, gatedOwner)
                 : recovery.kind === "video"
-                  ? recoverVideoJob(background, recovery, notices, retain)
-                  : recoverToolJob(background, recovery, retain)
-              if (!id) return
-              const ids = recovered.get(recovery.sessionID) ?? []
-              ids.push(id)
-              recovered.set(recovery.sessionID, ids)
+                  ? recoverVideoJob(background, recovery, notices, gatedOwner)
+                  : recoverToolJob(background, recovery, gatedOwner)
+              if (id) retain(recovery.sessionID, id)
             }),
             { discard: true },
           )
@@ -1419,6 +1449,15 @@ export const layer = (options?: Options) =>
               ),
             { discard: true },
           )
+          // A kept child has no independent drain. Finish its shell transfer before the
+          // parent reconnects, but leave receipt delivery and continuation to that wait.
+          for (const id of kept) {
+            yield* execution.adoptWorker(id, repair, (sessionID, guard) =>
+              unfinished(sessionID).pipe(
+                Effect.flatMap((messages) => settleBackgroundedCalls(sessionID, messages, notices, reattached, guard)),
+              ),
+            )
+          }
           // A notice must not start a drain while the boot sweep still owns the worker's calls.
           for (const wake of deferred) yield* wake
           deferred = undefined

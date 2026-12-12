@@ -55,7 +55,11 @@ export interface Interface {
   readonly prepareRecovery: Effect.Effect<ReadonlyArray<SessionSchema.ID>>
   readonly canRepair: (sessionID: SessionSchema.ID, notice?: "shell" | "report") => Effect.Effect<boolean>
   readonly discardWorker: (sessionID: SessionSchema.ID) => Effect.Effect<void>
-  readonly adoptWorker: (sessionID: SessionSchema.ID, repair: RecoveryRepair) => Effect.Effect<void>
+  readonly adoptWorker: (
+    sessionID: SessionSchema.ID,
+    repair: RecoveryRepair,
+    prepare: RecoveryRepair,
+  ) => Effect.Effect<void>
   readonly deferRecovery: (reason?: string) => Effect.Effect<void>
   readonly recover: (
     sessionID: SessionSchema.ID,
@@ -172,6 +176,7 @@ export const layer = Layer.effect(
     const failedSettlements = new Set<SessionSchema.ID>()
     const forkRuntime = yield* FiberSet.makeRuntime<never, void, never>()
     const lifecycleLock = yield* Semaphore.make(1)
+    const workerTransfer = yield* Semaphore.make(1)
     const checkpoint = Effect.suspend(() => (phase === "running" ? Effect.void : Effect.interrupt))
     const wait = (milliseconds: number) =>
       Effect.raceFirst(Effect.sleep(milliseconds), Deferred.await(draining)).pipe(Effect.andThen(checkpoint))
@@ -929,10 +934,32 @@ export const layer = Layer.effect(
           if (row && (yield* ownership.cancelBeforeStart(row))) yield* openGate(sessionID)
           adopted.delete(sessionID)
         }),
-      adoptWorker: (sessionID, repair) =>
-        Effect.gen(function* () {
-          if ((yield* ownership.read(sessionID))?.desired_active) adopted.set(sessionID, repair)
-        }),
+      adoptWorker: (sessionID, repair, prepare) =>
+        workerTransfer.withPermit(
+          coordinator.withAdmission(sessionID, (active) =>
+            Effect.gen(function* () {
+              if (active || !(yield* ownership.read(sessionID))?.desired_active) return
+              yield* checkpoint
+              // Transfer the child's in-flight work under a recovery fence, without
+              // starting a turn. Only the script's wait may resume the parked child.
+              yield* Effect.acquireUseRelease(
+                ownership.begin(sessionID, true),
+                (permit) => {
+                  if (!permit) return Effect.die(lost())
+                  const guard = checkpoint.pipe(Effect.andThen(requireOwned(permit)), Effect.orDie)
+                  return guard.pipe(Effect.andThen(prepare(sessionID, guard)))
+                },
+                (permit) =>
+                  permit
+                    ? settleOnCommit(permit, "parked").commit().pipe(
+                        Effect.tapCause(() => Effect.sync(() => failedSettlements.add(sessionID))),
+                      )
+                    : Effect.void,
+              )
+              adopted.set(sessionID, repair)
+            }),
+          ),
+        ),
     }
     const taskStopRequested = (link: SessionChild.Link) =>
       HangDiagnostics.diagnostics.mark("task.stop.requested", {
@@ -1149,6 +1176,8 @@ export const layer = Layer.effect(
                 Effect.gen(function* () {
                   const active = yield* coordinator.active
                   yield* Effect.forEach(active, coordinator.awaitIdle, { concurrency: "unbounded", discard: true })
+                  // Boot-time worker transfers hold a fence but have no coordinator drain to join.
+                  yield* workerTransfer.withPermit(Effect.void)
                   if (failedSettlements.size > 0 || (yield* ManagedCommand.unresolved(db))) {
                     HangDiagnostics.diagnostics.mark("runtime.drain.blocked", {
                       phase,
