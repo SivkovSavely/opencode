@@ -1,5 +1,5 @@
 import { Effect, Option } from "effect"
-import { Commands } from "../commands"
+import { Commands, Server } from "../commands"
 import { Runtime } from "../../framework/runtime"
 import { ServerConnection } from "../../services/server-connection"
 
@@ -7,7 +7,13 @@ export default Runtime.handler(Commands.commands.run, (input) =>
   Effect.gen(function* () {
     const { reportRunError, runNonInteractive } = yield* Effect.promise(() => import("../../run/run"))
     // A one-off run uses the background service when it is already up, but never leaves a new one running.
-    const server = yield* ServerConnection.resolve({ autostart: false }).pipe(
+    const remote = yield* Effect.serviceOption(Server).pipe(Effect.map(Option.flatten))
+    if (Option.isSome(input.attach) && Option.isSome(remote))
+      return reportRunError(input, "Use only one of --attach and --server")
+    const server = yield* ServerConnection.resolve({
+      autostart: false,
+      server: Option.getOrUndefined(input.attach),
+    }).pipe(
       Effect.tapError((error) => Effect.logError("run could not resolve its server", { cause: error })),
       Effect.catch((error) => Effect.sync(() => reportRunError(input, error.message))),
     )
@@ -25,6 +31,8 @@ export default Runtime.handler(Commands.commands.run, (input) =>
           fork: input.fork,
           worktree: Option.getOrUndefined(input.worktree),
           model: Option.getOrUndefined(input.model),
+          variant: Option.getOrUndefined(input.variant),
+          command: Option.getOrUndefined(input.command),
           agent: Option.getOrUndefined(input.agent),
           format: input.format,
           file: [...input.file],

@@ -255,6 +255,7 @@ function successfulGrep(inboxID: string): V2Event[] {
 // Runs one non-interactive prompt against a mocked SDK. `turn` produces the
 // live events the prompt admission triggers, keyed by the generated message ID.
 async function run(input: {
+  command?: string
   turn: (inboxID: string) => V2Event[]
   pendingForms?: FormInfo[]
   auto?: boolean
@@ -332,8 +333,23 @@ async function run(input: {
     wake = undefined
     return ok({ id: messageID, sessionID: "ses_1", time: { created: 1 } }) as never
   })
+  spyOn(sdk.experimental.session, "commandPrompt").mockImplementation((request) => {
+    promptID = request.id
+    values.push(...input.turn(request.id))
+    wake?.()
+    wake = undefined
+    return ok({
+      id: request.id,
+      sessionID: "ses_1",
+      type: "user",
+      delivery: "steer",
+      time: { created: 1 },
+      payload: { text: "hello" },
+    })
+  })
   await runNonInteractivePrompt({
     client: sdk,
+    command: input.command ? { name: input.command } : undefined,
     sessionID: "ses_1",
     location,
     message: "hello",
@@ -864,6 +880,45 @@ describe("runNonInteractivePrompt", () => {
     })
     expect(output.exitCode).toBe(0)
     expect(output.stderr).not.toContain("waiting for")
+  })
+
+  test("cancelling a pending command ignores another caller's enqueue and delivery", async () => {
+    const controller = new AbortController()
+    const started = Promise.withResolvers<string>()
+    const pending = Promise.withResolvers<void>()
+    const result = run({
+      signal: controller.signal,
+      command: "probe",
+      turn: (id) => {
+        started.resolve(id)
+        return [
+          {
+            id: "evt_foreign",
+            created: 1,
+            type: "session.inbox.enqueued",
+            durable: { aggregateID: "ses_1", seq: 1, version: 1 },
+            data: {
+              sessionID: "ses_1",
+              inboxID: "msg_foreign",
+              item: { type: "user", payload: { text: "foreign" }, delivery: "steer" },
+            },
+          },
+          prompted("msg_foreign"),
+        ]
+      },
+      wait: () => {
+        pending.resolve()
+        return Promise.resolve()
+      },
+    })
+    const id = await started.promise
+    await pending.promise
+    controller.abort()
+    const sdk = await result
+    expect(id).not.toBe("msg_foreign")
+    expect(sdk.session.inbox.cancel).toHaveBeenCalledTimes(1)
+    expect(sdk.session.inbox.cancel).toHaveBeenCalledWith({ sessionID: "ses_1", inboxID: id })
+    expect(sdk.session.interrupt).not.toHaveBeenCalled()
   })
 
   test("cancelling while waiting on background work stops the Session and this prompt's jobs", async () => {

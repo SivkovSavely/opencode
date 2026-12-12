@@ -26,6 +26,7 @@ export const capture = Effect.gen(function* () {
 })
 
 export interface Invocation {
+  readonly foreground?: { readonly fallback?: Model.Ref; readonly agent?: Agent.ID }
   readonly capture?: Effect.Success<typeof capture>
   /** Queue fallback, not an authored override of command or command-agent defaults. */
   readonly capturedParent?: Session.Info

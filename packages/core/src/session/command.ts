@@ -11,6 +11,40 @@ import { Database } from "../database/database.js"
 import { SessionRetirement } from "./retirement.js"
 import { ManagedTask } from "./managed-task.js"
 import { ManagedInput } from "./managed-input.js"
+import type { SessionMessage } from "./message.js"
+import type { Agent } from "../agent.js"
+
+export type Foreground = PromptInput.Prompt & {
+  sessionID: Session.ID
+  id: SessionMessage.ID
+  name: string
+  agent?: Agent.ID
+  selection?: PromptInput.Selection
+}
+
+export const foreground = Effect.fn("SessionCommand.foreground")(function* (input: Foreground) {
+  yield* ManagedInput.assert(input).pipe(
+    Effect.mapError((error) => new Command.ExecutionError({ command: input.name, message: error.message })),
+  )
+  const commands = yield* Command.Service
+  const prepared = yield* commands.prepare({
+    name: input.name,
+    invocation: {
+      sessionID: input.sessionID,
+      foreground: { fallback: input.selection?.model, agent: input.agent },
+      selection: { variant: input.selection?.variant },
+      capture: yield* Command.capture,
+      delivery: "steer",
+      prompt: { text: input.text, files: input.files, agents: input.agents, skills: input.skills },
+    },
+  })
+  if (prepared.task)
+    return yield* new Command.ExecutionError({
+      command: input.name,
+      message: "Run requires a foreground prompt command",
+    })
+  return prepared
+})
 
 export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
   session: Session.Info

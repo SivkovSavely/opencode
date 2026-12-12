@@ -583,6 +583,22 @@ export type ExperimentalSessionExportOperation<E = never> = (
   input: ExperimentalSessionExportInput,
 ) => Effect.Effect<ExperimentalSessionExportOutput, E>
 
+export type ExperimentalSessionCommandPromptInput = {
+  readonly sessionID: Session.ID
+  readonly id: SessionMessage.ID
+  readonly name: string
+  readonly text: string
+  readonly files?: ReadonlyArray<PromptInput.FileAttachment> | undefined
+  readonly agents?: ReadonlyArray<AgentAttachment> | undefined
+  readonly skills?: ReadonlyArray<PromptInput.SkillAttachment> | undefined
+  readonly agent?: Agent.ID | undefined
+  readonly selection?: PromptInput.Selection | undefined
+}
+export type ExperimentalSessionCommandPromptOutput = SessionInbox.User
+export type ExperimentalSessionCommandPromptOperation<E = never> = (
+  input: ExperimentalSessionCommandPromptInput,
+) => Effect.Effect<ExperimentalSessionCommandPromptOutput, E>
+
 export type ExperimentalSessionSkillInput = {
   readonly sessionID: Session.ID
   readonly id: Skill.ID
@@ -1637,6 +1653,7 @@ export interface ExperimentalSessionApi<E = never> {
   readonly stats: ExperimentalSessionStatsOperation<E>
   readonly import: ExperimentalSessionImportOperation<E>
   readonly export: ExperimentalSessionExportOperation<E>
+  readonly commandPrompt: ExperimentalSessionCommandPromptOperation<E>
   readonly skill: ExperimentalSessionSkillOperation<E>
   readonly retry: ExperimentalSessionRetryOperation<E>
   readonly wait: ExperimentalSessionWaitOperation<E>

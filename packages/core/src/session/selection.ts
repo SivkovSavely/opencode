@@ -45,9 +45,16 @@ export const capture: (
   const explicit = input?.variant === undefined ? input?.model?.variant : input.variant
   const inherited =
     base?.providerID === selected.info.providerID && base.id === selected.info.id ? base.variant : undefined
-  const variant = explicit === undefined ? (selected.variant ?? inherited) : explicit
-  const valid = selected.info.variants.some((item) => item.id === variant)
-  if (explicit != null && !valid) return yield* new SelectionError({ message: `Unknown model variant: ${explicit}` })
+  const configured = agent.info?.model
+  const preferred =
+    !live && configured?.providerID === selected.info.providerID && configured.id === selected.info.id
+      ? configured.variant
+      : undefined
+  const saved = model ? (selected.variant ?? inherited) : undefined
+  const variant = explicit === undefined ? (saved ?? preferred ?? selected.variant) : explicit
+  const valid = variant === "default" || selected.info.variants.some((item) => item.id === variant)
+  if (variant != null && !valid && (explicit !== undefined || (saved === undefined && preferred !== undefined)))
+    return yield* new SelectionError({ message: `Unknown model variant: ${variant}` })
   return {
     agent: agent.id,
     model: Model.Ref.make({

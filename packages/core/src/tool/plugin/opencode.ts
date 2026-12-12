@@ -14,6 +14,7 @@ import { FileAccess } from "../../file-access.js"
 import { Git } from "../../git.js"
 import { Permission } from "../../permission.js"
 import { Worktree } from "../../worktree.js"
+import { ModelCatalog } from "./opencode-models.js"
 
 export const RenameInput = Schema.Struct({
   sessionID: Schema.optionalKey(Session.ID).annotate({ description: "Omit to rename the current session." }),
@@ -47,6 +48,9 @@ export const WorktreeRemoveInput = Schema.Struct({
 const WorktreeRemoveOutput = Schema.Struct({ directory: AbsolutePath, removed: Schema.Boolean })
 
 export const ModelsInput = Schema.Struct({
+  catalog: Schema.optionalKey(ModelCatalog.Input).annotate({
+    description: "Use instead of the paging fields for ranked configured chat models. Pass {} for provider counts.",
+  }),
   query: Schema.optionalKey(Schema.String).annotate({
     description: "Text to search for in model names and IDs.",
   }),
@@ -247,17 +251,25 @@ export const Plugin = {
           description:
             "Search the models available to use. Use this to turn a model name the user mentions into an exact reference for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.",
           input: ModelsInput,
-          output: ModelsOutput,
-          options: { namespace: "opencode", codemode: { idempotent: true } },
+          output: Schema.Union([ModelsOutput, ModelCatalog.Output]),
+          options: { namespace: "opencode", codemode: { idempotent: true }, permission: "model_catalog" },
           execute: (input, context) =>
             Effect.gen(function* () {
+              yield* permission.assert({
+                action: "model_catalog",
+                resources: ["*"],
+                save: ["*"],
+                ...Permission.invocation(context),
+              })
+              const names = new Map((yield* ctx.provider.list()).data.map((provider) => [provider.id, provider.name]))
+              const models = (yield* ctx.model.list({ types: [input.catalog ? "chat" : input.type ?? "chat"] })).data
+              if (input.catalog) return { output: ModelCatalog.project(input.catalog, names, models) }
               const offset = input.offset ?? 0
               const limit = input.limit ?? 20
               const own = (yield* ctx.session.get({ sessionID: context.sessionID })).model?.providerID
               const terms = input.query?.toLowerCase().split(/\s+/).filter(Boolean) ?? []
-              const names = new Map((yield* ctx.provider.list()).data.map((provider) => [provider.id, provider.name]))
               const provider = input.provider?.toLowerCase()
-              const matching = (yield* ctx.model.list({ types: [input.type ?? "chat"] })).data
+              const matching = models
                 .filter(
                   (model) =>
                     provider === undefined ||

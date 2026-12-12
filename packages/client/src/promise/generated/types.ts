@@ -5186,6 +5186,43 @@ export type ExperimentalSessionExportInput = { readonly sessionID: string; reado
 
 export type ExperimentalSessionExportOutput = { data: SessionTransferData }["data"]
 
+export type ExperimentalSessionCommandPromptInput = {
+  readonly sessionID: string
+  readonly id: string
+  readonly name: string
+  readonly text: string
+  readonly files?:
+    | ReadonlyArray<{
+        readonly uri: string
+        readonly source?: { readonly type: "inline" } | { readonly type: "uri"; readonly uri: string }
+        readonly name?: string
+        readonly description?: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly agents?:
+    | ReadonlyArray<{
+        readonly name: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly skills?:
+    | ReadonlyArray<{
+        readonly id: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly agent?: string | undefined
+  readonly selection?:
+    | {
+        readonly model?: { readonly id: string; readonly providerID: string; readonly variant?: string }
+        readonly variant?: string | null
+      }
+    | undefined
+}
+
+export type ExperimentalSessionCommandPromptOutput = { data: SessionInboxUser }["data"]
+
 export type ExperimentalSessionSkillInput = {
   readonly sessionID: string
   readonly id: string

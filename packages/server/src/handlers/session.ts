@@ -397,6 +397,22 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.commandPrompt",
+        Effect.fnUntraced(function* (ctx) {
+          const data = yield* session.commandPrompt({ ...ctx.payload, sessionID: ctx.params.sessionID }).pipe(
+            Effect.catchTag("Session.NotFoundError", missingSession),
+            Effect.catchTag("Command.NotFoundError", (error) =>
+              Effect.fail(new CommandNotFoundError({ command: error.command, message: error.message })),
+            ),
+            Effect.catchTag("Command.ExecutionError", (error) =>
+              Effect.fail(new CommandExecutionError({ command: error.command, message: error.message })),
+            ),
+            locationErrors,
+          )
+          return { data }
+        }),
+      )
+      .handle(
         "session.command",
         Effect.fnUntraced(function* (ctx) {
           yield* session

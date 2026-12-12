@@ -78,7 +78,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import type { EventLog } from "@opencode/schema/event-log"
 import type { FileDiff } from "@opencode/schema/file-diff"
 import { Job } from "./job.js"
-import type { Command } from "./command.js"
+import { Command } from "./command.js"
 import type { Environment } from "./environment/index.js"
 import { SessionCwd } from "./session/cwd.js"
 import { SessionEnvironment } from "./session/environment.js"
@@ -248,6 +248,16 @@ export interface Interface {
   readonly generate: (
     input: Omit<SessionGenerate.Input, "session"> & { sessionID: SessionSchema.ID },
   ) => Effect.Effect<SessionGenerate.Result, NotFoundError | SessionGenerate.Error>
+  readonly commandPrompt: (
+    input: SessionCommand.Foreground,
+  ) => Effect.Effect<
+    SessionInbox.User,
+    | NotFoundError
+    | Command.NotFoundError
+    | Command.ExecutionError
+    | FileSystem.DirectoryNotFoundError
+    | RuntimeDrainingError
+  >
   readonly command: (input: {
     sessionID: SessionSchema.ID
     command: string
@@ -273,7 +283,10 @@ export interface Interface {
   ) => ReturnType<Session.Handle["skill"]>
   readonly compact: (
     input: CompactInput,
-  ) => Effect.Effect<SessionInbox.Compaction, NotFoundError | ClosedError | CompactionConflictError | RuntimeDrainingError>
+  ) => Effect.Effect<
+    SessionInbox.Compaction,
+    NotFoundError | ClosedError | CompactionConflictError | RuntimeDrainingError
+  >
   readonly wait: (id: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   readonly background: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError | RuntimeDrainingError>
@@ -381,10 +394,15 @@ const layer = Layer.effect(
                 SessionRetirement.assertOpen(db, input.parentID ?? sessionID).pipe(
                   Effect.orDie,
                   Effect.andThen(input.parentID ? Effect.void : RetirementCoverage.created(db, sessionID)),
-                  Effect.andThen(profile.enabled ? ManagedAccess.classify(db, sessionID, {
-                    agent: input.agent, parentID: input.parentID,
-                    policies: [creationPolicies, input.permissions ?? parent?.permissions ?? []],
-                  }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames), Effect.asVoid) : Effect.void),
+                  Effect.andThen(
+                    profile.enabled
+                      ? ManagedAccess.classify(db, sessionID, {
+                          agent: input.agent,
+                          parentID: input.parentID,
+                          policies: [creationPolicies, input.permissions ?? parent?.permissions ?? []],
+                        }).pipe(Effect.provideService(ManagedAccess.Policy, readonlyNames), Effect.asVoid)
+                      : Effect.void,
+                  ),
                 ),
             },
           )
@@ -486,7 +504,9 @@ const layer = Layer.effect(
             parentID
               ? {
                   retainDelete: (promptID) =>
-                    childLinks.retainDeleted(parentID, sessionID, true, promptID).pipe(Effect.map((result) => result.linked)),
+                    childLinks
+                      .retainDeleted(parentID, sessionID, true, promptID)
+                      .pipe(Effect.map((result) => result.linked)),
                 }
               : undefined,
           )
@@ -645,6 +665,25 @@ const layer = Layer.effect(
           Effect.provideService(AI.Service, llm),
           Effect.provideService(Bus.Service, bus),
         )
+      }),
+      commandPrompt: Effect.fn("Session.commandPrompt")(function* (input) {
+        const sessionID = input.sessionID
+        yield* ManagedTask.reject(db, sessionID)
+        yield* SessionRetirement.assertOpen(db, sessionID)
+        yield* execution.awaitPrepared(sessionID)
+        const session = yield* result.get(sessionID)
+        const prepared = yield* SessionCommand.foreground(input).pipe(instances.provide(session))
+        const agent = prepared.agent ?? input.agent
+        if (agent && agent !== session.agent) yield* result.switchAgent({ sessionID, agent })
+        const model = prepared.model
+        return yield* result
+          .prompt({
+            ...prepared.prompt,
+            sessionID,
+            id: input.id,
+            selection: model ? { model, variant: model.variant ?? null } : input.selection,
+          })
+          .pipe(Effect.mapError((error) => new Command.ExecutionError({ command: input.name, message: error.message })))
       }),
       command: Effect.fn("Session.command")(function* (input) {
         yield* ManagedTask.reject(db, input.sessionID)

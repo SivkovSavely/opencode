@@ -1,5 +1,7 @@
 import { Service, type Endpoint } from "@opencode/client/effect/service"
-import { OpenCode, type SessionMessageAssistantTool } from "@opencode/client/promise"
+import { OpenCode, type ModelRef, type SessionMessageAssistantTool } from "@opencode/client/promise"
+import { Effect } from "effect"
+import { waitForPlugins } from "../services/plugin-startup"
 import { FSUtil } from "@opencode/util/fs-util"
 import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
 import { constants } from "node:fs"
@@ -22,6 +24,8 @@ export type RunCommandInput = {
   fork?: boolean
   worktree?: string | true
   model?: string
+  variant?: string
+  command?: string
   agent?: string
   format: "default" | "json"
   file: string[]
@@ -61,17 +65,18 @@ async function run(input: RunCommandInput, signal: AbortSignal) {
   if (input.worktree !== undefined && (input.continue || input.session))
     fail("--worktree starts a new session and cannot be combined with --continue or --session")
   const directory = process.cwd()
+  if (input.command !== undefined && !input.command.trim()) fail("Expected a command name")
   const argument = input.message.join(" ") || undefined
   // With a message argument, stdin is extra context: a shell pipe is read in full, but the open, silent
   // stdin that spawn's default stdio gives a child must not hold the run.
   const piped = process.stdin.isTTY
     ? undefined
-    : argument
+    : argument || input.command
       ? await readStdinIfReady(PIPED_INPUT_GRACE_MS, signal)
       : await readStdin(signal)
   if (signal.aborted) return
-  const message = mergeInput(argument, piped)
-  if (!message?.trim()) fail("You must provide a message")
+  const message = mergeInput(argument, piped) ?? ""
+  if (!message.trim() && !input.command) fail("You must provide a message")
   const files = await Promise.all(input.file.map((file) => prepareFile(file, directory)))
   if (signal.aborted) return
   return execute(input, { directory, message, files }, input.server.endpoint, signal)
@@ -84,7 +89,7 @@ async function execute(input: RunCommandInput, prepared: Prepared, endpoint: End
     // Bun's default five-minute deadline terminates the event stream used by long-running sessions.
     fetch: noTimeoutFetch,
   })
-  const explicit = parseRunModel(input.model)
+  const explicit = parseRunModel(input.model, input.variant)
   const location = { directory: prepared.directory }
   const worktree =
     input.worktree === undefined
@@ -101,15 +106,32 @@ async function execute(input: RunCommandInput, prepared: Prepared, endpoint: End
     continue: input.continue,
     session: input.session,
     fork: input.fork,
-    model: explicit
-      ? { providerID: explicit.model.providerID, id: explicit.model.modelID, variant: explicit.variant }
-      : undefined,
+    model: explicit.model,
     agent: input.agent,
     environment: input.server.service ? Env.session() : undefined,
     prepare: async (next) => {
-      if (explicit?.variant && !next.model)
-        throw new RunTargetError("Cannot select a variant before selecting a model", next.session?.id)
-      return { model: next.model, agent: next.agent }
+      if (!input.command && !explicit.model && !explicit.variant && !input.agent)
+        return { model: undefined, agent: undefined }
+      const location = { directory: next.location.directory }
+      await Effect.runPromise(waitForPlugins(client, location.directory), { signal })
+      if (input.command || (!explicit.model && explicit.variant && !input.agent))
+        return { model: undefined, agent: undefined }
+      const [models, agents] = await Promise.all([client.model.list({ location }), client.agent.list({ location })])
+      const agent = next.agent ? agents.data.find((item) => item.id === next.agent) : agents.data[0]
+      const ref = next.model ?? agent?.model ?? (await client.model.default({ location })).data
+      const info = models.data.find((item) => item.providerID === ref?.providerID && item.id === ref.id)
+      if (!info || !info.enabled)
+        throw new RunTargetError(
+          ref ? `Model unavailable: ${ref.providerID}/${ref.id}` : "No model available",
+          next.session?.id,
+        )
+      const variant = explicit.variant ?? next.model?.variant ?? matchingVariant(info, agent?.model)
+      if (variant && variant !== "default" && !info.variants.some((item) => item.id === variant))
+        throw new RunTargetError(`Unknown model variant: ${variant}`, next.session?.id)
+      return {
+        model: { providerID: info.providerID, id: info.id, variant: variant === "default" ? undefined : variant },
+        agent: next.agent,
+      }
     },
   }).catch((error) => {
     if (!(error instanceof RunTargetError)) throw error
@@ -133,8 +155,18 @@ async function execute(input: RunCommandInput, prepared: Prepared, endpoint: End
     location: target.location,
     message: [prepared.message, ...prepared.files.flatMap((file) => ("text" in file ? [file.text] : []))].join("\n\n"),
     files: prepared.files.flatMap((file) => ("attachment" in file ? [file.attachment] : [])),
-    agent: target.agent,
+    agent: input.agent,
     model: target.model,
+    variant: explicit.variant === "default" ? null : explicit.variant,
+    command: input.command
+      ? {
+          name: input.command,
+          selection:
+            explicit.model || explicit.variant
+              ? { model: explicit.model, variant: explicit.variant === "default" ? null : explicit.variant }
+              : undefined,
+        }
+      : undefined,
     thinking: input.thinking ?? false,
     format: input.format,
     auto: input.auto ?? false,
@@ -145,18 +177,24 @@ async function execute(input: RunCommandInput, prepared: Prepared, endpoint: End
   }).catch((error) => reportRunError(input, errorMessage(error), target.session.id))
 }
 
+function matchingVariant(model: ModelRef, preferred?: ModelRef) {
+  if (preferred?.providerID === model.providerID && preferred.id === model.id) return preferred.variant
+}
+
 export function mergeInput(message: string | undefined, piped: string | undefined) {
   if (!message) return piped || undefined
   if (!piped) return message
   return message + "\n" + piped
 }
 
-export function parseRunModel(value?: string) {
+export function parseRunModel(value?: string, variant?: string) {
+  if (value !== undefined && !value.trim()) throw new Error("Invalid model reference")
+  if (variant !== undefined && !variant.trim()) throw new Error("Invalid model variant")
   const ref = parseSessionTargetModel(value)
-  if (!ref) return
+  if (ref?.variant !== undefined && !ref.variant.trim()) throw new Error("Invalid model variant")
   return {
-    model: { providerID: ref.providerID, modelID: ref.id },
-    variant: ref.variant,
+    model: ref && { providerID: ref.providerID, id: ref.id },
+    variant: variant ?? ref?.variant,
   }
 }
 

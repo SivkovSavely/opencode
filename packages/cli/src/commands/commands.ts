@@ -433,6 +433,19 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
           Flag.withDescription("Model to use in the format provider/model#variant"),
           Flag.optional,
         ),
+        variant: Flag.String("variant").pipe(
+          Flag.withDescription("Override the model variant, or use default"),
+          Flag.optional,
+        ),
+        command: Flag.String("command").pipe(
+          Flag.withDescription("Run a named command with the message as arguments"),
+          Flag.optional,
+        ),
+        attach: Flag.String("attach").pipe(
+          Flag.withDescription("Connect to a server instead of starting locally"),
+          Flag.mapTryCatch(inferServerURL, () => "Expected a server URL"),
+          Flag.optional,
+        ),
         agent: Flag.String("agent").pipe(Flag.withDescription("Agent to use"), Flag.optional),
         format: Flag.Literals("format", ["default", "json"]).pipe(
           Flag.withDescription("Output format"),

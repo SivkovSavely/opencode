@@ -421,6 +421,29 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         ),
     )
     .add(
+      HttpApiEndpoint.post("session.commandPrompt", "/api/experimental/session/:sessionID/command-prompt", {
+        params: { sessionID: Session.ID },
+        payload: Schema.Struct({
+          id: SessionMessage.ID,
+          name: Schema.String,
+          ...PromptInput.Prompt.fields,
+          agent: Agent.ID.pipe(optional),
+          selection: PromptInput.Selection.pipe(optional),
+        }),
+        success: Schema.Struct({ data: SessionInbox.User }),
+        error: [SessionNotFoundError, CommandNotFoundError, CommandExecutionError, RuntimeDrainingError],
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.commandPrompt",
+            summary: "Admit a foreground command prompt",
+            description:
+              "Experimental: may change without compatibility guarantees. Expand a foreground command and return its admitted prompt. Command defaults precede selection.model; selection.variant overrides them and null requests Default. Template evaluation is not retry-safe.",
+          }),
+        ),
+    )
+    .add(
       HttpApiEndpoint.post("session.command", "/api/session/:sessionID/command", {
         params: { sessionID: Session.ID },
         payload: Schema.Struct({
@@ -506,7 +529,13 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           command: Schema.String,
         }),
         success: HttpApiSchema.NoContent,
-        error: [ConflictError, SessionNotFoundError, ServiceUnavailableError, RuntimeDrainingError, InvalidRequestError],
+        error: [
+          ConflictError,
+          SessionNotFoundError,
+          ServiceUnavailableError,
+          RuntimeDrainingError,
+          InvalidRequestError,
+        ],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(

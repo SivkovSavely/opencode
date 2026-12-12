@@ -67,6 +67,8 @@ export const Plugin = define({
             if (agent !== undefined && !selected)
               return yield* Effect.fail(new Error(`Command agent not found: ${agent}`))
             const child = subagent ?? selected?.mode === "subagent"
+            if (input.foreground && child)
+              return yield* Effect.fail(new Error("Run requires a foreground prompt command"))
             const preferred = selected?.model
             const configured = command.model
             const model =
@@ -97,13 +99,16 @@ export const Plugin = define({
                 ? yield* execution.live(parent.id)
                 : undefined
             if (!input.capture) return yield* Effect.fail(new Error("Command selection resolver unavailable"))
+            const requested = model ?? input.foreground?.fallback
             const choice = yield* input.capture(
               {
                 ...parent,
-                agent: agent ?? live?.agent ?? parent.agent,
-                model: model ?? live?.model ?? parent.model,
+                agent: agent ?? input.foreground?.agent ?? live?.agent ?? parent.agent,
+                model: requested ?? live?.model ?? parent.model,
               },
-              input.selection,
+              input.foreground && input.selection?.variant === undefined && requested?.variant !== undefined
+                ? { variant: requested.variant }
+                : input.selection,
             )
             if (!choice) return yield* Effect.fail(new Error("Command model unavailable"))
             return { child, model: choice.model }

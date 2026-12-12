@@ -97,6 +97,8 @@ import type {
   ExperimentalSessionImportOutput,
   ExperimentalSessionExportInput,
   ExperimentalSessionExportOutput,
+  ExperimentalSessionCommandPromptInput,
+  ExperimentalSessionCommandPromptOutput,
   ExperimentalSessionSkillInput,
   ExperimentalSessionSkillOutput,
   ExperimentalSessionRetryInput,
@@ -964,6 +966,27 @@ const EndpointExperimentalSessionExport =
       ),
     )
 
+const EndpointExperimentalSessionCommandPrompt =
+  (raw: RawClient["server.session"]) => (input: ExperimentalSessionCommandPromptInput) =>
+    preserveEffect<ExperimentalSessionCommandPromptOutput>()(
+      raw["session.commandPrompt"]({
+        params: { sessionID: input["sessionID"] },
+        payload: {
+          id: input["id"],
+          name: input["name"],
+          text: input["text"],
+          files: input["files"],
+          agents: input["agents"],
+          skills: input["skills"],
+          agent: input["agent"],
+          selection: input["selection"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const EndpointExperimentalSessionSkill = (raw: RawClient["server.session"]) => (input: ExperimentalSessionSkillInput) =>
   preserveEffect<ExperimentalSessionSkillOutput>()(
     raw["session.skill"]({
@@ -1062,6 +1085,7 @@ const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
   stats: EndpointExperimentalSessionStats(raw),
   import: EndpointExperimentalSessionImport(raw),
   export: EndpointExperimentalSessionExport(raw),
+  commandPrompt: EndpointExperimentalSessionCommandPrompt(raw),
   skill: EndpointExperimentalSessionSkill(raw),
   retry: EndpointExperimentalSessionRetry(raw),
   wait: EndpointExperimentalSessionWait(raw),

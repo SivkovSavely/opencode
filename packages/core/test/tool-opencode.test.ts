@@ -56,11 +56,12 @@ it.effect("groups available models by provider with paging", () =>
       editor.models.update(Provider.ID.make("test"), Model.ID.make("alpha"), (model) => {
         model.name = "Alpha"
         model.time.released = 300
-        model.variants = [{ id: Model.VariantID.make("fast") }]
+        model.variants = [{ id: Model.VariantID.make("fast"), headers: { "x-tier": "fast" } }]
         model.status = "beta"
       })
       editor.models.update(Provider.ID.make("other"), Model.ID.make("beta"), (model) => {
         model.name = "Beta"
+        model.capabilities.output = ["text", "reasoning"]
         model.time.released = 200
       })
       editor.models.update(Provider.ID.make("other"), Model.ID.make("gamma"), (model) => {
@@ -155,6 +156,180 @@ it.effect("groups available models by provider with paging", () =>
     })
     expect(yield* run({ query: "old" })).toMatchObject({ total: 1, providers: [{ models: [gammaOld] }] })
     expect(yield* run({ provider: "other", query: "alpha" })).toEqual({ providers: [], total: 0, next: null })
+
+    expect(yield* run({ catalog: { query: "  " } })).toMatchObject({
+      providers: [
+        { id: "other", name: "Other Provider", models: 4 },
+        { id: "test", name: "test", models: 1 },
+      ],
+      total: 2,
+      returned: 2,
+      limited: false,
+    })
+    expect(yield* run({ catalog: { provider: "OTHER", limit: 1 } })).toMatchObject({
+      error: "Unknown provider",
+      suggestions: [{ id: "other", models: 4 }],
+    })
+    expect(yield* run({ catalog: { variant: "fast" } })).toMatchObject({
+      models: [{ id: alpha.id, capabilities: { reasoning: null } }],
+    })
+    expect(yield* run({ catalog: { query: "other/beta" } })).toMatchObject({
+      models: [{ id: beta.id, variants: [], capabilities: { reasoning: true } }],
+    })
+    const search = { catalog: { query: "  GAMMA  " } }
+    expect(yield* run(search)).toMatchObject({ total: 3 })
+    yield* catalog.transform((editor) => {
+      editor.models.update(Provider.ID.make("other"), Model.ID.make("gamma-old"), (model) => {
+        model.enabled = false
+      })
+    })
+    yield* pluginHost.model.reload()
+    expect(yield* run(search)).toMatchObject({ total: 2, models: [{ id: gamma.id }, { id: gammaFree.id }] })
+  }),
+)
+
+const reads: string[] = []
+const denied = testEffect(
+  makePluginTestLayer(
+    permissionLayer({
+      assert: (input) => {
+        reads.push(`${input.action}:${input.resources.join()}:${input.save?.join()}`)
+        return Effect.fail(new Permission.CorrectedError({ feedback: "Private catalog" }))
+      },
+    }),
+  ),
+)
+
+denied.effect("guards native and catalog listing before either domain is read", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const host = yield* PluginHost.make(plugins, "test")
+    const registry = yield* Tool.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    reads.length = 0
+    yield* OpenCodeTools.Plugin.effect({
+      ...host,
+      provider: {
+        ...host.provider,
+        list: () => {
+          reads.push("provider")
+          return host.provider.list()
+        },
+      },
+      model: {
+        ...host.model,
+        list: () => {
+          reads.push("model")
+          return host.model.list()
+        },
+      },
+    })
+    for (const input of ["{}", "{catalog:{}}", "{type:'image'}"]) {
+      const result = yield* executeTool(registry, {
+        sessionID: session.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: input,
+          name: "execute",
+          input: { code: `return await tools.opencode.models(${input})` },
+        },
+      })
+      expect(result.metadata?.error).toBe(true)
+      expect(result.content?.[0]).toMatchObject({ text: expect.stringContaining("Private catalog") })
+    }
+    expect(reads).toEqual(Array(3).fill("model_catalog:*:*"))
+  }),
+)
+
+it.effect("ranks the full configured catalog and bounds only the returned projection", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const host = yield* PluginHost.make(plugins, "test")
+    const registry = yield* Tool.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    const provider = Provider.ID.make("test")
+    const catalog = yield* Provider.Service
+    yield* catalog.transform((editor) => editor.update(provider, () => {}))
+    const model = (id: string, name = id) => ({ ...Model.Info.default(provider, Model.ID.make(id)), name })
+    const long = "x".repeat(257)
+    const variants = Array.from({ length: 21 }, (_, i) => `v${String(i).padStart(2, "0")}`)
+    const models = [
+      ...Array.from({ length: 9994 }, (_, i) => model(`base/${i}`)),
+      model("a", "r-e-d b-l-u-e"),
+      model("b", "blue red"),
+      model("c", "red blue extra"),
+      model("d", "red blue"),
+      model(long, "red blue"),
+      {
+        ...model("red blue", long),
+        variants: [long, ...variants.toReversed()].map((id) => ({ id: Model.VariantID.make(id) })),
+        headers: { authorization: "private" },
+        capabilities: { tools: false, input: ["text"], output: ["image"] },
+      },
+    ]
+    yield* OpenCodeTools.Plugin.effect({
+      ...host,
+      model: {
+        ...host.model,
+        list: () => host.model.list().pipe(Effect.map((response) => ({ ...response, data: models }))),
+      },
+    })
+    const run = (catalog: object) =>
+      executeTool(registry, {
+        sessionID: session.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: "catalog",
+          name: "execute",
+          input: { code: `return await tools.opencode.models({catalog:${JSON.stringify(catalog)}})` },
+        },
+      })
+    const search = (input: object) =>
+      run(input).pipe(
+        Effect.map((result) => JSON.parse(result.content?.[0]?.type === "text" ? result.content[0].text : "")),
+      )
+    expect(yield* search({ provider })).toMatchObject({
+      total: 10000,
+      returned: 10,
+      limited: true,
+      omittedIdentifiers: 1,
+    })
+    expect(yield* search({ query: " RED blue " })).toMatchObject({
+      total: 6,
+      returned: 5,
+      limited: true,
+      omittedIdentifiers: 1,
+      models: ["red blue", "d", "c", "b", "a"].map((id) => ({ id: `test/${id}` })),
+    })
+    expect((yield* search({ variant: "v20" })).models).toEqual([
+      {
+        id: "test/red blue",
+        name: long.slice(1),
+        variants: variants.slice(0, 20),
+        variantsLimited: true,
+        capabilities: { reasoning: null, tool: false, textInput: true, textOutput: false },
+      },
+    ])
+    expect(yield* search({ variant: "V20" })).toMatchObject({ total: 0, models: [] })
+    expect(yield* search({ query: "TEST/base/9993", limit: 20 })).toMatchObject({
+      models: [{ id: "test/base/9993", capabilities: { reasoning: null } }],
+    })
+    for (const input of [
+      { query: long },
+      { provider: long },
+      { variant: long },
+      { limit: 0 },
+      { limit: 21 },
+      { limit: 1.5 },
+    ]) {
+      expect((yield* run(input)).metadata?.error).toBe(true)
+    }
   }),
 )
 

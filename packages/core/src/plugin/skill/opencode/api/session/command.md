@@ -10,14 +10,17 @@ Body:
 - `files?: PromptInput.FileAttachment[]`
 - `agents?: Prompt.AgentAttachment[]`
 - `skills?: PromptInput.SkillAttachment[]`
+- `selection?: PromptInput.Selection`
 - `delivery?: "steer" | "queue"` steer delivers before the agent's next model call, even mid-work. queue waits until the agent finishes its current work, then delivers one queued item at a time. Sending defaults to steer.
 
 Returns: nothing
 
 ## Types
 
+- `Model.Ref`: `{ id: string; providerID: string; variant?: string }`
 - `Prompt.AgentAttachment`: `{ name: string; mention?: Prompt.Mention }` An agent @-mentioned in the prompt, such as @explore, to suggest the model use it. Only the @name in text reaches the model; this records which agent it names and doesn't change the session's own agent.
 - `Prompt.FileSource`: `{ type: "inline" } | { type: "uri"; uri: string }`
 - `Prompt.Mention`: `{ start: number; end: number; text: string }`
 - `PromptInput.FileAttachment`: `{ uri: string; source?: Prompt.FileSource; name?: string; description?: string; mention?: Prompt.Mention }`
+- `PromptInput.Selection`: `{ model?: Model.Ref; variant?: string }` One-shot choice. Omitted fields inherit; null variant requests the provider default.
 - `PromptInput.SkillAttachment`: `{ id: string; mention?: Prompt.Mention }`

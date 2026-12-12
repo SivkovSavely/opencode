@@ -25,6 +25,8 @@ type Input = {
   files: { uri: string; name: string }[]
   agent?: string
   model?: ModelRef
+  variant?: string | null
+  command?: { name: string; selection?: { model?: ModelRef; variant?: string | null } }
   thinking: boolean
   format: "default" | "json"
   auto: boolean
@@ -163,7 +165,7 @@ export async function runNonInteractivePrompt(input: Input) {
       const sessionID = event.data.sessionID
       const terminal = terminalOutcome(event)
       if (state.jobSessions.has(sessionID)) {
-        if (event.type === "session.execution.started" && state.phase === "cancelling")
+        if (event.type === "session.execution.started" && state.phase === "cancelling" && state.promoted)
           void input.client.session.interrupt({ sessionID }).catch(() => {})
         if (terminal) {
           state.ended.resolve()
@@ -210,19 +212,33 @@ export async function runNonInteractivePrompt(input: Input) {
 
   const lifecycle = async () => {
     // admitting
-    if (input.agent) await input.client.session.switchAgent({ sessionID: input.sessionID, agent: input.agent })
-    if (input.model) await input.client.session.switchModel({ sessionID: input.sessionID, model: input.model })
+    if (!input.command && input.agent)
+      await input.client.session.switchAgent({ sessionID: input.sessionID, agent: input.agent })
     if (input.signal.aborted) return
     // A failed stream rejects whatever wait is pending, since no further end could be seen.
     consume().catch((error) => state.ended.reject(error))
-    state.admission = input.client.session.prompt({
-      sessionID: input.sessionID,
+    const payload = {
       id: messageID,
+      sessionID: input.sessionID,
       text: input.message,
       files: input.files,
-      delivery: "steer",
-    })
-    await state.admission
+    }
+    const admission = input.command
+      ? input.client.experimental.session.commandPrompt({ ...payload, ...input.command, agent: input.agent })
+      : input.client.session.prompt({
+          ...payload,
+          delivery: "steer",
+          selection: input.model
+            ? { model: input.model, variant: input.model.variant ?? null }
+            : input.variant !== undefined
+              ? { variant: input.variant }
+              : undefined,
+        })
+    state.admission = admission
+    const receipt = await admission
+    const model =
+      input.command || input.model || input.variant !== undefined ? receipt.payload.selection?.model : undefined
+    if (model) await input.client.session.switchModel({ sessionID: input.sessionID, model })
     const [permissions, forms, globals] = await Promise.all([
       input.client.permission.list({ sessionID: input.sessionID }).catch(() => []),
       input.client.session.form.list({ sessionID: input.sessionID }).catch(() => []),
@@ -260,8 +276,10 @@ export async function runNonInteractivePrompt(input: Input) {
   const cancel = async () => {
     state.phase = "cancelling"
     if (!(await state.admission?.catch(() => undefined))) return
-    if (!state.promoted)
+    if (!state.promoted) {
       await input.client.session.inbox.cancel({ sessionID: input.sessionID, inboxID: messageID }).catch(() => {})
+      if (input.command && !state.promoted) return
+    }
     const running = (await background().catch(() => undefined)) ?? []
     await Promise.all([
       input.client.session.interrupt({ sessionID: input.sessionID }).catch(() => {}),

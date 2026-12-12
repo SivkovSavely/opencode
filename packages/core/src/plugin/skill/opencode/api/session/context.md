@@ -24,6 +24,6 @@ Returns: `{ data: Session.Message.Info[] }`
 - `Session.Message.Skill`: `{ id: string; metadata?: Record<string, unknown>; time: { created }; type: "skill"; skill: string; name: string; text: string }`
 - `Session.Message.Synthetic`: `{ id: string; metadata?: Record<string, unknown>; time: { created }; text: string; description?: string; type: "synthetic" }`
 - `Session.Message.System`: `{ id: string; metadata?: Record<string, unknown>; time: { created }; type: "system"; text: string; description?: string }`
-- `Session.Message.User`: `{ id, metadata, time, text, files, agents, skills, experimental, type }`
+- `Session.Message.User`: `{ id, metadata, time, selection, text, files, agents, skills, experimental, type }`
 - `Session.StructuredError`: `{ type: string; message: string; status?: number; response?: { body }; retryAfterMs?: number }`
 - `TokenUsage.Info`: `{ input: number; output: number; reasoning: number; cache: { read, write } }`

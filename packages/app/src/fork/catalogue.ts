@@ -1,5 +1,12 @@
 export const catalogue = [
   {
+    ids: ["F045"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["CLI", "Backend"],
+    area: "models",
+  },
+  {
     ids: ["F006", "F007", "F008"],
     change: "altered",
     implementation: "mixed",
@@ -177,13 +184,20 @@ export const catalogue = [
 ] as const
 
 export const copy = {
-  "fork.F036.title": "Inline prompt controls and session choices (candidate, pending validation)",
+  "fork.F045.title": "Find configured models and choose launch effort",
+  "fork.F045.upstream":
+    "v2.5.1 lists models in pages and accepts a variant suffix on a model reference. It has no separate run flag for changing just the variant.",
+  "fork.F045.change":
+    "The built-in models tool checks model_catalog permission before listing. Its catalog search ranks configured models without calling them. The CLI can override a suffix or clear a named variant. An unavailable agent model now fails at launch rather than silently using another model.",
+  "fork.F045.usage":
+    'Ask the agent to call tools.opencode.models({ catalog: {} }) for provider counts, or use { catalog: { query: "fast", variant: "high" } } for ranked matches. Provider and variant filters are case-sensitive. Try opencode run --model provider/model --variant high "Explain this project" with a supported model. Use --variant default to clear effort.',
+  "fork.F036.title": "Inline prompt controls and session choices",
   "fork.F036.upstream":
     "v2.5.1 has model pickers and Skill mentions. Typing a model or variant label in a prompt does not change the selection.",
   "fork.F036.change":
     "Choose a model or variant for one prompt without replacing the saved session choice. The last selected model and last selected variant win independently. These controls leave the prompt text; a selected Skill stays visible and carries a separate reference. Typing or pasting the same labels alone leaves them literal.",
   "fork.F036.usage":
-    "In Web or TUI, type @model: and pick an available @model:provider/model, then use @variant: to pick a supported effort such as @variant:high. Omit the variant to allow inheritance or select @variant:default to clear named effort. Type $ and select a Skill such as $audit. Skill access requires permission.\nUse the regular pickers for session preferences. A plain steer can inherit the running selection unless you deliberately changed it in Web. Queued work captures saved or explicit choices instead. This candidate needs a compatible server and is not accepted yet.",
+    "In Web or TUI, type @model: and pick an available @model:provider/model, then use @variant: to pick a supported effort such as @variant:high. Omit the variant to allow inheritance or select @variant:default to clear named effort. Type $ and select a Skill such as $audit. Skill access requires permission.\nUse the regular pickers for session preferences. A plain steer can inherit the running selection unless you deliberately changed it in Web. Queued work captures saved or explicit choices instead. Requires a compatible server.",
 
   "fork.F006.title": "Manage queued prompts and steering",
   "fork.F006.upstream":

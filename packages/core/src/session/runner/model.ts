@@ -95,14 +95,12 @@ const layer = Layer.effect(
         available().pipe(
           Effect.map((models) => models.find((model) => model.providerID === ref.providerID && model.id === ref.id)),
         )
-      if (session.model) {
-        const info = yield* find(session.model)
-        if (info) return { info, variant: session.model.variant }
-        return yield* new ModelUnavailableError({ providerID: session.model.providerID, modelID: session.model.id })
+      const requested = session.model ?? (yield* agents.select(session.agent)).info?.model
+      if (requested) {
+        const info = yield* find(requested)
+        if (info) return { info, variant: requested.variant }
+        return yield* new ModelUnavailableError({ providerID: requested.providerID, modelID: requested.id })
       }
-      const agent = (yield* agents.select(session.agent)).info?.model
-      const preferred = agent && (yield* find(agent))
-      if (preferred) return { info: preferred, variant: agent.variant }
       // The server default follows the latest Session used anywhere, so a Session without a model stays on the model
       // its last step ran on instead of moving to a newer default mid-conversation.
       const ran = yield* store.lastModel(session.id)

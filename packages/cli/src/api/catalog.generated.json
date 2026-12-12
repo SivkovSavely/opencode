@@ -29809,6 +29809,80 @@
       "transport": "http"
     },
     {
+      "operationId": "experimental.session.commandPrompt",
+      "command": [
+        "experimental",
+        "session",
+        "command-prompt"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/session/{sessionID}/command-prompt",
+      "summary": "Admit a foreground command prompt",
+      "description": "Experimental: may change without compatibility guarantees. Expand a foreground command and return its admitted prompt. Command defaults precede selection.model; selection.variant overrides them and null requests Default. Template evaluation is not retry-safe.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        }
+      ],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/Session.Message.ID"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PromptInput.FileAttachment"
+                  }
+                },
+                "agents": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Prompt.AgentAttachment"
+                  }
+                },
+                "skills": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PromptInput.SkillAttachment"
+                  }
+                },
+                "agent": {
+                  "$ref": "#/components/schemas/Agent.ID"
+                },
+                "selection": {
+                  "$ref": "#/components/schemas/PromptInput.Selection"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "text"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": true
+      },
+      "transport": "http"
+    },
+    {
       "operationId": "experimental.session.contextRaw",
       "command": [
         "experimental",
