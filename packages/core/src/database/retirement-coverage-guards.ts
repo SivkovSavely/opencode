@@ -4,7 +4,7 @@ import { sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { DatabaseMigration } from "./migration.js"
 
-export const install: DatabaseMigration.Migration["up"] = (tx) =>
+export const install: DatabaseMigration.Imperative["up"] = (tx) =>
   Effect.gen(function* () {
     for (const [table, column] of [
       ["session_message", "session_id"],

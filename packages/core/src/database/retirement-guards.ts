@@ -5,7 +5,7 @@ import { Effect } from "effect"
 import type { DatabaseMigration } from "./migration.js"
 
 /** Shared by fresh bootstrap and the incremental trigger migration. */
-export const install: DatabaseMigration.Migration["up"] = (tx) =>
+export const install: DatabaseMigration.Imperative["up"] = (tx) =>
   Effect.gen(function* () {
     for (const event of ["INSERT", "UPDATE OF id, parent_id"])
       yield* tx.run(

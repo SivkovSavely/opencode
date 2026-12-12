@@ -16,7 +16,11 @@ const sharedTip = "20261030054400_job"
 const foundation = "20261114144445_recurring_schedule_foundation"
 const automation = "20261116043204_automation"
 const automationEventPosition = "20261116181958_automation_event_position"
-const targetTip = "20261123115523_space"
+const space = "20261123115523_space"
+const artifact = "20261125001949_artifact"
+const artifactProvider = "20261125002931_artifact-provider"
+const repl = "20261206024613_codemode_repl"
+const childReport = "20261211154827_deleted_child_report"
 // 0fbe489e35 removed these migrations, but supported native V2 journals retain their IDs.
 const retiredV2 = new Set([
   "20260702134641_add_session_context_entry",
@@ -104,7 +108,12 @@ const stages: { id: string; add?: string[]; remove?: string[] }[] = [
   { id: foundation, add: ["schedule_occurrence"] },
   { id: automation, add: ["automation"] },
   { id: "20261119211416_machine", add: ["machine"] },
-  { id: "20261123115523_space", add: ["space"] },
+  { id: space, add: ["space"] },
+  { id: artifact, add: ["artifact"] },
+  { id: "20261130201611_blob_catalog", add: ["blob_v2"] },
+  { id: repl, add: ["codemode_repl_blob_ref", "codemode_repl_blob", "codemode_repl_session"] },
+  { id: "20261209143635_add_env_secret", add: ["env_secret"] },
+  { id: childReport, add: ["session_deleted_child_report"] },
 ]
 
 // Build and close the probe in its own scope. A failed close must not replace the
@@ -178,6 +187,28 @@ function inspect(sql: SqlClient.SqlClient) {
     if (completed.size === 0)
       return yield* Effect.die(new Error("Existing database has no supported migration journal"))
     yield* Effect.sync(() => requireTables(tables, completed))
+    if (completed.has(space)) {
+      const columns = yield* sql<{ name: string }>`
+        SELECT m.name || '.' || c.name AS name FROM sqlite_master m, pragma_table_xinfo(m.name) c
+        WHERE m.type = 'table' AND m.name IN ('artifact', 'blob_v2', 'session_inbox', 'codemode_repl_session')
+      `
+      const names = new Set(columns.map((column) => column.name))
+      const metadata = "20261206082423_codemode_repl_metadata"
+      for (const [id, fields, present = completed.has(id)] of [
+        [artifactProvider, ["artifact.visibility", "artifact.destination", "artifact.manifest", "artifact.receipt"]],
+        ["20261201211559_inbox_wake_on_restart", ["session_inbox.wake_on_restart"]],
+        ["20261202041631_blob_hash", ["blob_v2.hash"]],
+        [metadata, ["codemode_repl_session.metadata"]],
+        [
+          metadata,
+          ["codemode_repl_session.mode_key", "codemode_repl_session.binding_names"],
+          completed.has(repl) && !completed.has(metadata),
+        ],
+      ] as const) {
+        const mismatch = fields.find((name) => names.has(name) !== present)
+        if (mismatch) return yield* Effect.die(new Error(`Incompatible ${mismatch} column for migration ${id}`))
+      }
+    }
     if (usesDroppedScheduleBase(completed)) {
       const columns = yield* sql.unsafe<AutomationColumn>(automationColumnsSql)
       yield* Effect.sync(() => requireAutomationColumns(columns, completed))
@@ -208,16 +239,21 @@ function requireJournal(completed: Set<string>) {
   const last = ids.findLast((id) => completed.has(id))
   const through = completed.has(previousV2) && (!last || last < splitV2) ? ids[ids.indexOf(splitV2) - 1] : last
   if (!through) return
-  // The target shipped independently of the fork. An interrupted backfill may have a
-  // prefix on each lane, but neither lane can have holes or skip a common prerequisite.
+  // Stock and fork upgrades can each be interrupted. The fork shipped childReport
+  // after both prefixes through space, but before any newer stock migrations.
   const fork = (id: string) => id > sharedTip && id < automation
   const forkTip = ids.findLast((id) => fork(id) && completed.has(id))
-  const missing = ids.find(
-    (id) =>
-      id <= through &&
-      !completed.has(id) &&
-      (!fork(id) || through > targetTip || (forkTip !== undefined && id <= forkTip)),
-  )
+  const stockTip = ids.findLast((id) => id !== childReport && completed.has(id))
+  const missing = ids.find((id) => {
+    if (id > through || completed.has(id)) return false
+    if (fork(id)) return through >= childReport || (forkTip !== undefined && id <= forkTip)
+    if (id <= space) return true
+    if (!stockTip || id > stockTip) return false
+    // 2.4.6 inserted the artifact pair before 2.4.4's blob catalog. A 2.4.4/5
+    // journal may lack either suffix of the pair until REPL is installed.
+    if (id === artifact || id === artifactProvider) return completed.has(artifactProvider) || stockTip >= repl
+    return true
+  })
   if (missing) throw new Error(`Inconsistent migration journal: missing required earlier migration ${missing}`)
 }
 
@@ -444,7 +480,15 @@ function inspectForeignKeys(sql: SqlClient.SqlClient, tables: Set<string>, compl
           ),
         )
     }
-    const projectChildren = ["session", "session_v2", "permission", "workspace", "project_directory", "worktree"]
+    const projectChildren = [
+      "session",
+      "session_v2",
+      "permission",
+      "workspace",
+      "project_directory",
+      "worktree",
+      "env_secret",
+    ]
     const unsupported = keys.find(
       (key) =>
         identifier(key.table) === "workspace" ||

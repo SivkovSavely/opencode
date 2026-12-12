@@ -14,7 +14,12 @@ import { SqlClient } from "effect/sql"
 import { Global } from "@opencode/util/global"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { encodedEventPayloads } from "./fixture/encoded-events"
-import { databaseHistory, previousDatabaseHistory, previousV2Migrations } from "./fixture/database-history"
+import {
+  databaseHistory,
+  historicalMigrationIDs,
+  previousDatabaseHistory,
+  previousV2Migrations,
+} from "./fixture/database-history"
 import { failedCleanupProbe, identifierProbe, resultNamesProbe, snapshotProbe } from "./fixture/database-probe"
 import { it } from "./lib/effect"
 
@@ -22,23 +27,31 @@ const sharedTip = "20261030054400_job"
 const automation = "20261116043204_automation"
 const foundation = "20261114144445_recurring_schedule_foundation"
 const delivery = "20261114180048_schedule_delivery_lookup"
+const space = "20261123115523_space"
+const parentIndex = "20261203211648_session_parent_time_updated"
+const childReport = "20261211154827_deleted_child_report"
 
-for (const state of ["native", "queue", "retirement", "managed", "historical", "task", "access", "foundation"] as const)
+for (const [state, tip, through, backfill] of [
+  ["2.4.3", sharedTip, space],
+  ["2.4.4", sharedTip, "20261202051500_blob_hash_cleanup"],
+  ["2.4.5", sharedTip, parentIndex],
+  ["2.4.5 interrupted artifact backfill", sharedTip, parentIndex, "20261125001949_artifact"],
+  ["2.4.6/2.5.0", sharedTip, "20261206082423_codemode_repl_metadata"],
+  ["2.5.1", sharedTip],
+  ["queue", "20261108133446_queue_legacy"],
+  ["retirement", "20261112040400_retirement_coverage_guards"],
+  ["managed", "20261112120000_managed_command_guards"],
+  ["historical", "20261112174600_prune_guards"],
+  ["task", "20261113003400_managed_task_claim_guards"],
+  ["access", "20261113133300_managed_read_only_guards"],
+  ["foundation", foundation],
+] as const)
   it.live(`upgrades native automation from ${state} lineage`, () =>
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()
       const filename = path.join(directory.path, "native.sqlite")
-      const tip = {
-        native: sharedTip,
-        queue: "20261108133446_queue_legacy",
-        retirement: "20261112040400_retirement_coverage_guards",
-        managed: "20261112120000_managed_command_guards",
-        historical: "20261112174600_prune_guards",
-        task: "20261113003400_managed_task_claim_guards",
-        access: "20261113133300_managed_read_only_guards",
-        foundation,
-      }[state]
-      yield* nativeAutomationHistory(filename, tip)
+      yield* nativeAutomationHistory(filename, tip, through)
+      if (backfill) yield* databaseHistory(filename, backfill)
       const before = yield* Effect.promise(() => Bun.file(filename).bytes())
       yield* DatabaseCompatibility.preflight(
         filename,
@@ -95,7 +108,7 @@ for (const state of ["native", "queue", "retirement", "managed", "historical", "
     }),
   )
 
-function nativeAutomationHistory(filename: string, forkTip = sharedTip) {
+function nativeAutomationHistory(filename: string, forkTip = sharedTip, through = "20261209143635_add_env_secret") {
   return Effect.gen(function* () {
     const db = yield* EffectDrizzleSqlite.makeWithDefaults()
     yield* db.run("PRAGMA synchronous = OFF")
@@ -105,7 +118,11 @@ function nativeAutomationHistory(filename: string, forkTip = sharedTip) {
     )
     yield* DatabaseMigration.applyOnly(
       db,
-      migrations.filter(({ id }) => id >= automation),
+      // The November artifact pair first shipped in 2.4.6, after the December parent index.
+      migrations.filter(
+        ({ id }) =>
+          id >= automation && id <= through && (through > parentIndex || id <= space || id >= "20261130201611_blob_catalog"),
+      ),
     )
     // The target shipped without the schedule table after applying automation. An interrupted
     // upgrade has it again only once F035's foundation was committed.
@@ -120,6 +137,50 @@ function nativeAutomationHistory(filename: string, forkTip = sharedTip) {
     Effect.scoped,
   )
 }
+
+it.live("backfills stock migrations before the fork's child report without rewriting schedules or journal times", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const filename = path.join(directory.path, "fork.sqlite")
+    const global = Global.make({ data: directory.path })
+    const prior = [...historicalMigrationIDs, childReport]
+    yield* Effect.gen(function* () {
+      const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+      yield* DatabaseMigration.applyOnly(db, migrations.filter(({ id }) => prior.includes(id)))
+      yield* db.run("UPDATE migration SET time_completed = 17")
+      yield* db.run(`
+        INSERT INTO schedule (id, action, "when", tz, missed, delivery_limit, time_created, time_updated)
+        VALUES ('sch_fork', '{}', '{"type":"manual"}', 'UTC', 'all', 3, 1, 21)
+      `)
+      yield* db.run(`
+        INSERT INTO schedule_occurrence
+          (id, schedule_id, session_id, scheduled_at, revision, status, directory, project_id, time_created, time_updated)
+        VALUES ('occ_fork', 'sch_fork', 'ses_fork', 10, 2, 'uncertain', '/synthetic', 'prj_fork', 1, 2)
+      `)
+    }).pipe(
+      Effect.provide(SqliteClient.layer({ filename, disableWAL: true })),
+      Effect.provideService(Global.Service, global),
+      Effect.scoped,
+    )
+    const read = Effect.gen(function* () {
+      const database = yield* Service
+      const db = database.db
+      expect(yield* db.all("SELECT id FROM migration WHERE time_completed = 17 ORDER BY id")).toEqual(
+        prior.map((id) => ({ id })),
+      )
+      expect(yield* db.all("SELECT id, missed, delivery_limit FROM schedule")).toEqual([
+        { id: "sch_fork", missed: "all", delivery_limit: 3 },
+      ])
+      expect(yield* db.all("SELECT id, status FROM schedule_occurrence")).toEqual([{ id: "occ_fork", status: "uncertain" }])
+      expect(yield* db.all("SELECT id FROM automation")).toEqual([])
+      expect(yield* db.all("SELECT id FROM env_secret")).toEqual([])
+      return yield* db.all<{ id: string; time_completed: number }>("SELECT * FROM migration ORDER BY id")
+    }).pipe(Effect.provide(layer({ path: filename })), Effect.provideService(Global.Service, global), Effect.scoped)
+    const first = yield* read
+    expect(first.map((row) => row.id)).toEqual(migrations.map((migration) => migration.id))
+    expect(yield* read).toEqual(first)
+  }),
+)
 
 it.live("refuses stock automation loss of journaled fork schedules on first open", () =>
   Effect.gen(function* () {
@@ -190,6 +251,21 @@ it.live("rolls back the target-native schedule rebuild when its journal write fa
 
 for (const [label, change, reason] of [
   ["unknown ID", "INSERT INTO migration VALUES ('future_f035', 1)", "future_f035"],
+  ["artifact provider without base", "DELETE FROM migration WHERE id = '20261125001949_artifact'", "20261125001949_artifact"],
+  ["REPL without providers", "DELETE FROM migration WHERE id = '20261125002931_artifact-provider'", "artifact-provider"],
+  ["blob cleanup without hash", "DELETE FROM migration WHERE id = '20261202041631_blob_hash'", "blob_hash"],
+  ["child report without fork", `INSERT INTO migration VALUES ('${childReport}', 1)`, "missing required earlier migration"],
+  ["missing REPL store", "DROP TABLE codemode_repl_blob", "Missing codemode_repl_blob"],
+  ["missing hash column", "ALTER TABLE blob_v2 RENAME COLUMN hash TO old_hash", "blob_v2.hash"],
+  ["missing wake flag", "ALTER TABLE session_inbox DROP COLUMN wake_on_restart", "session_inbox.wake_on_restart"],
+  ["obsolete REPL shape", "ALTER TABLE codemode_repl_session ADD mode_key TEXT", "codemode_repl_session.mode_key"],
+  ["missing provider fields", "ALTER TABLE artifact DROP COLUMN receipt", "artifact.receipt"],
+  ["missing secret store", "DROP TABLE env_secret", "Missing env_secret"],
+  [
+    "secret store without project cascade",
+    "DROP TABLE env_secret; CREATE TABLE env_secret (id TEXT PRIMARY KEY, project_id TEXT)",
+    "Incompatible env_secret project foreign key",
+  ],
   ["fork hole", `INSERT INTO migration VALUES ('${delivery}', 1)`, foundation],
   [
     "target hole",

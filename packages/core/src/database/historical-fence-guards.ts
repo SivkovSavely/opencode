@@ -4,7 +4,7 @@ import { sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { DatabaseMigration } from "./migration.js"
 
-export const install: DatabaseMigration.Migration["up"] = (tx) =>
+export const install: DatabaseMigration.Imperative["up"] = (tx) =>
   Effect.gen(function* () {
     yield* tx.run(sql`INSERT INTO historical_fence_identity(singleton, database_id)
       SELECT 1, lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM historical_fence_identity)`)

@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import { DatabaseCompatibility } from "../compatibility.js"
-import type { DatabaseMigration } from "../migration.js"
+import { DatabaseMigration } from "../migration.js"
 import schedule from "./20261026223005_schedule.js"
 import scheduleChecks from "./20261029165540_schedule_checks.js"
 
@@ -10,8 +10,8 @@ const migration: DatabaseMigration.Migration = {
     return Effect.gen(function* () {
       if (!(yield* tx.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schedule'"))) {
         yield* DatabaseCompatibility.requireDroppedScheduleBase(tx)
-        yield* schedule.up(tx)
-        yield* scheduleChecks.up(tx)
+        yield* DatabaseMigration.execute(schedule, tx)
+        yield* DatabaseMigration.execute(scheduleChecks, tx)
       }
       yield* tx.run(`
         CREATE TABLE \`schedule_occurrence\` (

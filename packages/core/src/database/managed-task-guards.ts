@@ -50,7 +50,7 @@ export const valid = (row: string, member = row) => `EXISTS (
     )
 )`
 
-export const install: DatabaseMigration.Migration["up"] = (tx) =>
+export const install: DatabaseMigration.Imperative["up"] = (tx) =>
   Effect.gen(function* () {
     yield* tx.run(
       sql.raw(`CREATE TRIGGER IF NOT EXISTS managed_task_reserve BEFORE INSERT ON managed_task
@@ -88,7 +88,7 @@ export const install: DatabaseMigration.Migration["up"] = (tx) =>
     BEGIN SELECT RAISE(ABORT, 'Managed Task placement is immutable'); END`)
   })
 
-export const claims: DatabaseMigration.Migration["up"] = (tx) =>
+export const claims: DatabaseMigration.Imperative["up"] = (tx) =>
   Effect.gen(function* () {
     // Replace the foundation predicates so existing databases get the ancestor fence too.
     yield* tx.run(sql`DROP TRIGGER IF EXISTS managed_task_reserve`)

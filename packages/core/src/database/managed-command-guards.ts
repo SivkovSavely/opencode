@@ -4,7 +4,7 @@ import { sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { DatabaseMigration } from "./migration.js"
 
-export const install: DatabaseMigration.Migration["up"] = (tx) =>
+export const install: DatabaseMigration.Imperative["up"] = (tx) =>
   Effect.gen(function* () {
     yield* tx.run(sql`CREATE TRIGGER IF NOT EXISTS managed_command_identity
     BEFORE UPDATE OF id, session_id, root_id, execution_id, owner, lineage, fence, generation, ancestry ON managed_command
