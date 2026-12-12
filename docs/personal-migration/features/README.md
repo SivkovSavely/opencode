@@ -4,6 +4,8 @@ Canonical entry point for requirements and current ownership. Read the [policy](
 
 ## Snapshot and interpretation
 
+**Accepted development baseline, not production certification:** `personal-v2.5.1` at `bd2e4d88f098f61ff7e95d7fd938af274ed0225a`, tree `fa9be60109da11e693e7aebc6b0d81ef872be15f`, over `v2.5.1` `d98c6c183c72d0f9aa66108721b2a27c04936df2`. The trial below is historical. All three migration passes consumed; **both** final corrections tested but not independently re-reviewed. [Accepted series](../POLICY.md#accepted-series) initially P0001-P0091 at `7f84276feda6cc11bd4eb1e54dca5813e06bf2b7`, queue `2d02457503714fdf5dcd63489c2f735918b29f942d81250adab4de471418b913`. Tooling review is separate and closed with final-pass limitations; private evidence `~/.local/state/opencode-migration/patchpilot.X13MvdwY/correction.NoJo1f8r/` including SHA256SUMS, pass logs and source/replay comparisons.
+
 - **Production remains `personal-v1.18.29`.** The published V2.2.5 source ends at `fc5533d9e7cf4927a60419a15992272c95890d3b`. Entries labeled V2.2.5 refer to the bounded runs recorded in that series, at the linked batch or feature revision, not a simultaneous run on its tip.
 - **Historical V2.4.3:** `personal-v2.4.3`, code checkpoint `f205d01fd4ac7db06f3def660ca0769ad4bf93e3`. By default all entries below inherit **verification: unverified as a whole on this checkpoint** (retired: not applicable; undefined: blocked). There is positive evidence for subsets, including interim runs. See the [trial journal](../rebases/v2.2.5-to-v2.4.3.md) for precise limits. Development candidate only; the final Resume fix was tested, not independently re-reviewed. All three trial passes are spent.
 - **V2.5.1 development candidate:** `trial-v251-rebase`, implementation `C` = `e5d65201a00eba03f8f054f7f4f1c063991c12f9`. Verification resets at this baseline: only the named checks below and in the [migration journal](../rebases/v2.4.3-to-v2.5.1.md) are evidenced, not blanket feature acceptance. The journal maps the older landmarks to current commits. Three new review passes used; the final nested-report fix was tested but not independently re-reviewed. No promotion or deployment.
@@ -32,6 +34,22 @@ Canonical entry point for requirements and current ownership. Read the [policy](
 | [F028 WorkQueue gateway](F024-F030.md#f028) | [F035 Recurring schedules](F031-F035.md#f035) | |
 | [F029 Historical fences](F024-F030.md#f029) | | |
 | [F030 Managed Tasks](F024-F030.md#f030) | | |
+
+## Remaining parity
+
+Use the [backlog](../BACKLOG.md) for sequencing and pending decisions. The first 39 entries above preserve baseline scope. For remaining work also read the matching `## Fnnn` section below by file. These supplements control **delta** assessment, not original intent. Of 33 bounded ports, 20 carry forward, 12 have later deltas and F028 has an older F031 discrepancy. F036 adds the thirteenth later delta. Retain the following 20 post-kickoff identities for planning, not as evidence of owner approval. Static findings only; no new runtime verification.
+
+| Supplement and earlier IDs | Additional IDs |
+| --- | --- |
+| [Operations](operations.md) F028 (joint F031), F033, F035, F036 | None |
+| [Execution](execution.md) F009, F010, F022 | [F040 Independent control](execution.md#f040), [F041 Handoff](execution.md#f041), [F042 Pause](execution.md#f042), [F043 Wait evidence](execution.md#f043) |
+| [Models and extensions](models.md) | [F044 Task selection](models.md#f044), [F045 Discovery](models.md#f045), [F046 Favorites](models.md#f046), [F047 Allowances](models.md#f047), [F048 Priority](models.md#f048), [F049 Skill reason](models.md#f049), [F050 Reload](models.md#f050), [F051 Saved context](models.md#f051) |
+| [Web](web.md) F015, F017, F018, F020 | [F052 Tabs](web.md#f052), [F053 Draft placement](web.md#f053), [F054 Heights](web.md#f054), [F055 Path copy](web.md#f055), [F056 Attachment identity](web.md#f056), [F057 Reading intent](web.md#f057) |
+| [Storage](storage.md) F002, F026, F034 | [F058 Bounded history](storage.md#f058), [F059 Snapshot cost](storage.md#f059) |
+
+**Evidence boundary.** `/home/savochek/.local/state/opencode-migration/inventory-0c0c85823b.LzCClUWT/inventory-0c0c85823b.tar.gz` SHA-256 `8571266bf075e8d35250a69389018f8af502eecae95b5eb7a19375dca10127b2`. Adjacent `report/MANIFEST.sha256` matched archive and unpacked contents. At adoption `personal-v1.18.29` HEAD = cutoff `0c0c85823baa1785f7469513187a6cae1cc1f248` (165 custom commits, **zero** subsequent). Unlike the archive snapshot, worktree had 20 modified files across database/schema, queue, execution, HTTP, SDK, generated CLI and tests plus three untracked worker control/version/prompt ID migrations. Exclude all WIP. Next time check ancestry and audit committed changes since this pin only.
+
+In `report/`, use `INVENTORY.md`, `authority/README.md`, `coverage/{feature-commits,feature-tests,references,test-locator}.csv` and `evidence/v1/` with each cited dossier. `coverage/acceptance.csv` maps 587 proposed probes to exact lines, not replacements for originals or automatic mandates. `features/F037.md`, `F038.md`, `F039.md` and `coverage/RECOVERY.md`: F037 was once next free, later allocation unknown. Reserve all three without blocking known work. F027 permanently retired; F024 A47-A49 stay retired.
 
 ## Authority and updates
 

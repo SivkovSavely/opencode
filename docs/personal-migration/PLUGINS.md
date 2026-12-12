@@ -1,5 +1,7 @@
 # Native and plugin opportunities
 
+For remaining work use the [per-component assessment](features/README.md#remaining-parity) with the V2.5.1 host findings below. Public discovery or TUI commands can call already authorized operations; built-in panels can present saved context or schedule views. Consider a scoped typed reveal or picker contribution only if multiple real consumers cannot reuse native actions and the host can own focus, cancellation and disposal. Otherwise patch the shared editor or timeline locally. No new privileged SDK or extraction prerequisite.
+
 Preliminary, static assessment at `f205d01fd4`, **not** extraction approval or a V2.5.1 capability claim. Current ownership and behavioral tests live in the [registry](features/README.md). Apply the [decision order](POLICY.md#choose-the-least-costly-correct-implementation) again on every target, including unfinished ports.
 
 ## Check the actual host
