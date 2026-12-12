@@ -95,7 +95,7 @@ const node = new Map()
 if (!published && process.env.FIXTURE_MODE !== 'fail') {
   const { collectNodeAssets } = await import('./script/node-assets.ts')
   const { nodeTarget } = await import('./src/node/target.ts')
-  for (const asset of await collectNodeAssets(nodeTarget('linux', 'x64'), mode)) node.set(asset.key, asset.source)
+  for (const asset of await collectNodeAssets(nodeTarget('linux', 'x64'), mode, process.execPath)) node.set(asset.key, asset.source)
 }
 console.log(JSON.stringify({ assets, nodeSource: node.get('opencode-pty/opencode-pty') }))`,
     ],

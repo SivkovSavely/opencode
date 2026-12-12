@@ -14,6 +14,7 @@ import { appArchiveAsset, mainConfig } from "../vite.node.config"
 import { nodeExecArgv, nodeTarget, type NodeTarget } from "../src/node/target"
 import { buildAppArchive } from "./app-assets"
 import { opencodePtyMode } from "./opencode-pty"
+import { resolveRipgrep } from "./ripgrep"
 import { verifyArtifact } from "./verify-artifact"
 import { NativeArch } from "../../../script/native-arch"
 import { bundledModelsSnapshot, compiledModelsSnapshotModule } from "../../core/script/models-snapshot"
@@ -66,7 +67,10 @@ if (!bundleOnly && targets.some((target) => target.platform === "darwin" && targ
 }
 const ptyMode = opencodePtyMode(process.argv)
 const inputs = await Promise.all(
-  targets.map(async (target) => ({ target, assets: await collectNodeAssets(target, ptyMode) })),
+  targets.map(async (target) => {
+    const ripgrep = await resolveRipgrep({ os: target.platform, arch: target.arch })
+    return { target, assets: await collectNodeAssets(target, ptyMode, ripgrep?.path) }
+  }),
 )
 const modelsSnapshot = compiledModelsSnapshotModule(await bundledModelsSnapshot())
 const appArchive = archivePath

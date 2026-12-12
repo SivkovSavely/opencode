@@ -6,7 +6,6 @@ import { getNodeAssets } from "@opentui/core/node-assets"
 import { attentionSoundAssets, type NodeTarget, photonWasmAsset } from "../src/node/target"
 import { collectFiles } from "./files"
 import { resolveOpencodePty, type OpencodePtyMode } from "./opencode-pty"
-import { resolveRipgrep } from "./ripgrep"
 
 const dir = path.resolve(import.meta.dirname, "..")
 
@@ -19,7 +18,7 @@ export type NodeAsset = {
   readonly source: string
 }
 
-export async function collectNodeAssets(target: NodeTarget, mode: OpencodePtyMode = "checkout") {
+export async function collectNodeAssets(target: NodeTarget, mode: OpencodePtyMode, ripgrep: string | undefined) {
   const opencodePty = await resolveOpencodePty(
     {
       platform: target.platform,
@@ -28,7 +27,6 @@ export async function collectNodeAssets(target: NodeTarget, mode: OpencodePtyMod
     },
     mode,
   )
-  const ripgrep = await resolveRipgrep({ os: target.platform, arch: target.arch })
   const ptyEntry = fileURLToPath(import.meta.resolve(target.nodePtyPackage))
   const ptyRoot = path.resolve(path.dirname(ptyEntry), "..")
   const assets: NodeAsset[] = [
@@ -49,7 +47,7 @@ export async function collectNodeAssets(target: NodeTarget, mode: OpencodePtyMod
       source: path.resolve(dir, "../ui/src/assets/audio", path.basename(key)),
     })),
     ...(opencodePty && target.opencodePtyAsset ? [{ key: target.opencodePtyAsset, source: opencodePty.source }] : []),
-    ...(ripgrep ? [{ key: target.ripgrepAsset, source: ripgrep.path }] : []),
+    ...(ripgrep ? [{ key: target.ripgrepAsset, source: ripgrep }] : []),
     ...(await collectFiles(ptyRoot))
       .filter((relative) => !relative.endsWith(".map") && !relative.endsWith(".pdb"))
       .map((relative) => ({
