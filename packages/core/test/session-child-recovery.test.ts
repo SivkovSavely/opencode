@@ -590,6 +590,47 @@ it.effect("notification retries three admissions on the caller clock at one and 
   }),
 )
 
+for (const change of ["orphan", "new prompt"] as const)
+  nativeIt.live(`nested notification rejects a concurrent ${change} without consuming adjacent work`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup
+      const sessions = yield* Session.Service
+      const inbox = yield* SessionInbox.Service
+      const queued = SessionMessage.ID.create()
+      yield* f.answer("original")
+      yield* f.children.promote(f.link.prompt_id)
+      yield* f.owner.settle(f.permit, "completed")
+      expect(yield* f.children.claim(f.link)).toBe(true)
+      const delivered = yield* f.children.deliver(f.link, (commit) =>
+        Effect.gen(function* () {
+          yield* inbox.admit({
+            id: queued,
+            sessionID: f.parent,
+            item: { type: "user", delivery: "queue", payload: { text: "later" } },
+          })
+          if (change === "orphan")
+            yield* f.db.update(SessionTable).set({ parent_id: Session.ID.create() }).where(eq(SessionTable.id, f.parent))
+          else yield* f.admit(SessionMessage.ID.create(), "replacement")
+          return yield* sessions.synthetic({
+            id: f.link.notification_id,
+            sessionID: f.parent,
+            text: "original",
+            resume: false,
+            commit,
+          })
+        }),
+      )
+      expect(delivered).toBe(false)
+      yield* f.children.release(f.link)
+      expect(yield* f.children.read(f.link.prompt_id)).toMatchObject({
+        notification_state: "pending",
+        notification_owner: null,
+      })
+      expect(yield* f.children.claim(f.link)).toBe(false)
+      expect(yield* SessionInbox.list(f.db, f.parent)).toMatchObject([{ id: queued, delivery: "queue" }])
+    }),
+  )
+
 it.live("lost acknowledgment after committed admission reconciles the stable notice without a second admission", () =>
   Effect.gen(function* () {
     const f = yield* setup
@@ -601,13 +642,17 @@ it.live("lost acknowledgment after committed admission reconciles the stable not
     let admissions = 0
     let acknowledgments = 0
     let notifications = 0
+    const root = yield* setup
+    yield* f.db.update(SessionTable).set({ parent_id: root.child }).where(eq(SessionTable.id, f.parent))
+    const queued = SessionMessage.ID.create()
     const delivery = () =>
       SubagentCompletion.deliverLinked(
         f.children,
         {
           ...SessionExecution.noop(),
-          notify: () =>
+          notify: (parent, id) =>
             Effect.sync(() => {
+              expect([parent, id]).toEqual([f.parent, f.link.notification_id])
               notifications++
               return false
             }),
@@ -638,14 +683,25 @@ it.live("lost acknowledgment after committed admission reconciles the stable not
     expect(Exit.isFailure(yield* Effect.exit(delivery()))).toBe(true)
     expect((yield* f.children.read(f.link.prompt_id))?.notification_state).toBe("delivered")
     expect(notifications).toBe(0)
+    yield* inbox.admit({
+      id: queued,
+      sessionID: f.parent,
+      item: { type: "user", delivery: "queue", payload: { text: "later" } },
+    })
+    expect(yield* SessionInbox.list(f.db, f.parent)).toHaveLength(2)
     yield* delivery()
-    expect(admissions).toBe(1)
-    expect(acknowledgments).toBe(2)
     expect(yield* f.db.select().from(SessionInboxTable).where(eq(SessionInboxTable.id, f.link.notification_id)).get()).toMatchObject({
       wake_on_restart: true,
     })
+    expect(admissions).toBe(1)
+    expect(acknowledgments).toBe(2)
+    yield* SessionInbox.promoteExact(f.db, f.bus, f.parent, f.link.notification_id, Effect.void)
+    expect(yield* f.store.message(f.link.notification_id)).toMatchObject({
+      sessionID: f.parent,
+      message: { type: "synthetic", text: expect.stringContaining("done") },
+    })
     expect(notifications).toBe(1)
-    expect(yield* SessionInbox.list(f.db, f.parent)).toHaveLength(1)
+    expect(yield* SessionInbox.list(f.db, f.parent)).toMatchObject([{ id: queued, delivery: "queue" }])
   }),
 )
 

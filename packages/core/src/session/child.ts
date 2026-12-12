@@ -234,7 +234,16 @@ export const make = Effect.fn("SessionChild.make")(function* (
       return { status: "error" as const, error: "Current child response did not finish successfully" }
     return { status: "completed" as const, output: SubagentCompletion.text(message) }
   })
+  const sameNotice = (current: Link, link: Link) =>
+    current.mode === "background" &&
+    current.notification_id === link.notification_id &&
+    current.parent_id === link.parent_id &&
+    current.parent_message_id === link.parent_message_id &&
+    current.parent_call_id === link.parent_call_id &&
+    current.child_id === link.child_id
   const eligible = Effect.fnUntraced(function* (link: Link) {
+    if (!(yield* notificationAncestry(link.parent_id))) return false
+    if (!(yield* validate(link, true))) return false
     const parent = yield* db
       .select()
       .from(SessionExecutionTable)
@@ -700,10 +709,10 @@ export const make = Effect.fn("SessionChild.make")(function* (
             !current ||
             current.notification_owner !== owner ||
             current.notification_state !== "claimed" ||
-            !(yield* validate(current))
+            !sameNotice(current, link)
           )
             return false
-          if (!(yield* eligible(link))) return false
+          if (!(yield* eligible(current))) return false
           return yield* guard
         })
         if (!(yield* valid)) return false
@@ -732,9 +741,7 @@ export const make = Effect.fn("SessionChild.make")(function* (
       const current = yield* read(link.prompt_id)
       if (
         !current ||
-        current.child_id !== link.child_id ||
-        current.parent_call_id !== link.parent_call_id ||
-        current.mode !== "background" ||
+        !sameNotice(current, link) ||
         current.notification_state === "delivered" ||
         !(yield* validate(current))
       )
@@ -748,8 +755,8 @@ export const make = Effect.fn("SessionChild.make")(function* (
         .transaction(
           () =>
             Effect.gen(function* () {
-              if (!(yield* validate(current))) return false
-              if (!(yield* eligible(link))) return false
+              const saved = yield* read(link.prompt_id)
+              if (!saved || !sameNotice(saved, link) || !(yield* eligible(saved))) return false
               const claimed = yield* db
                 .update(SessionChildTable)
                 .set({

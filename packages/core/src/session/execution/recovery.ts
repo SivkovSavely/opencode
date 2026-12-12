@@ -1,6 +1,6 @@
 export * as ExecutionRecovery from "./recovery.js"
 
-import { and, eq, sql } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { Clock, Effect, Schema } from "effect"
 import { randomUUID } from "node:crypto"
 import { SessionRecovery } from "@opencode/schema/session-recovery"
@@ -125,19 +125,7 @@ export const make = Effect.fn("ExecutionRecovery.make")(function* (
                 prepared: false,
                 reason: "Explicit warned continuation",
               })
-              .where(
-                and(
-                  eq(SessionExecutionTable.session_id, previous.session_id),
-                  eq(SessionExecutionTable.id, previous.id),
-                  eq(SessionExecutionTable.lineage, previous.lineage),
-                  eq(SessionExecutionTable.owner, previous.owner),
-                  eq(SessionExecutionTable.fence, previous.fence),
-                  eq(SessionExecutionTable.state, previous.state),
-                  eq(SessionExecutionTable.desired_active, true),
-                  eq(SessionExecutionTable.directory, input.scope.directory),
-                  sql`${SessionExecutionTable.workspace_id} is ${input.scope.workspaceID ?? null}`,
-                ),
-              )
+              .where(SessionExecutionStore.claimable(previous, true))
               .returning()
               .get()
             if (!row) return yield* new Error({ code: "conflict", message: "Recovery lost its compare-and-swap" })

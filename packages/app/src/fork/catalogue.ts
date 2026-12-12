@@ -282,7 +282,7 @@ export const copy = {
   "fork.F009.change":
     "Recovery checks ownership before taking over active work, settles children against the matching parent attempt first and records uncertain tool effects instead of replaying them. Automatic takeover requires matching lineage and proof on Linux that the previous owner died.",
   "fork.F009.usage":
-    "If recovery defers, inspect authenticated GET /api/experimental/recovery. Check for a surviving worker and external effects before considering POST /api/experimental/recovery/continue. Continuation resumes the conversation, not its queued backlog.",
+    "If recovery defers, inspect authenticated GET /api/experimental/recovery. Check for a surviving worker and external effects before considering POST /api/experimental/recovery/continue. Continuation resumes the conversation, not its queued backlog. A child whose parent is missing cannot resume this way.",
 
   "fork.F010.title": "Drain a server and reconnect in place",
   "fork.F010.upstream": "v2.5.1 has service controls and event reconnection, but no shared checkpoint confirmation in the two clients.",

@@ -9,7 +9,11 @@ import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
-import { SessionExecutionTable, SessionRecoveryDecisionTable } from "@opencode/core/session/execution/sql"
+import {
+  SessionExecutionLineageTable,
+  SessionExecutionTable,
+  SessionRecoveryDecisionTable,
+} from "@opencode/core/session/execution/sql"
 import { ExecutionRecovery } from "@opencode/core/session/execution/recovery"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionSchema } from "@opencode/core/session/schema"
@@ -289,6 +293,79 @@ it.effect("legacy claims and unknown or foreign owners defer without consuming c
     yield* db.delete(SessionExecutionTable).where(eq(SessionExecutionTable.session_id, id))
     yield* db.update(SessionTable).set({ time_suspended: 1 }).where(eq(SessionTable.id, id))
     expect(yield* next.begin(id)).toBeUndefined()
+  }),
+)
+
+it.effect("a parked orphan stays inspectable but cannot be claimed even with warned consent", () =>
+  Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    const id = yield* seed(db)
+    const owner = yield* SessionExecutionStore.make(db)
+    yield* owner.prepareChild(id)
+    yield* db.update(SessionTable).set({ parent_id: SessionSchema.ID.create() }).where(eq(SessionTable.id, id))
+    yield* db.update(SessionExecutionTable).set({ process: null }).where(eq(SessionExecutionTable.session_id, id))
+    const before = yield* owner.read(id)
+    if (!before) return yield* Effect.die("Missing parked child")
+    const recovery = yield* ExecutionRecovery.make(db, owner)
+    const scope = { sessionID: id, projectID: Project.ID.global, directory: AbsolutePath.make("/project") }
+    expect(yield* recovery.status(scope)).toMatchObject({ state: "parked" })
+    expect(yield* owner.begin(id, true)).toBeUndefined()
+    const decision = yield* Effect.exit(
+      recovery.authorize({
+        scope,
+        executionID: before.id,
+        lineage: before.lineage,
+        fence: before.fence,
+        state: before.state,
+        acknowledgeUncertainEffects: true,
+        reason: "Inspected synthetic orphan",
+      }),
+    )
+    expect(Exit.isFailure(decision)).toBe(true)
+    expect(yield* owner.read(id)).toEqual(before)
+    expect(yield* db.select().from(SessionRecoveryDecisionTable).all()).toHaveLength(0)
+  }),
+)
+
+it.effect("a cached runtime cannot reclaim a parked execution after database lineage changes", () =>
+  Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    const id = yield* seed(db)
+    const owner = yield* SessionExecutionStore.make(db)
+    yield* owner.prepareChild(id)
+    const before = yield* owner.read(id)
+    yield* db.update(SessionExecutionLineageTable).set({ id: "replacement" }).where(eq(SessionExecutionLineageTable.key, 1))
+    expect(yield* owner.begin(id, true)).toBeUndefined()
+    expect(yield* owner.read(id)).toEqual(before)
+  }),
+)
+
+it.effect("a dead retry owner must still match at takeover and keeps its absolute wait", () =>
+  Effect.gen(function* () {
+    if (process.platform !== "linux") return
+    const { db } = yield* Database.Service
+    const id = yield* seed(db)
+    const owner = yield* SessionExecutionStore.make(db)
+    const initial = yield* owner.begin(id)
+    if (!initial?.process) return yield* Effect.die("Missing Linux identity")
+    // Same PID, different start time: exercise PID reuse without killing a process.
+    const dead = initial.process.replace(/"start":"\d+"/, '"start":"0"')
+    expect(yield* owner.liveness(dead)).toBe("dead")
+    const set = (process: string | null) =>
+      db.update(SessionExecutionTable).set({ process }).where(eq(SessionExecutionTable.session_id, id)).pipe(Effect.orDie)
+    yield* owner.retry(initial, 123456)
+    yield* set(dead)
+    const next = yield* SessionExecutionStore.make(db)
+    expect(yield* next.begin(id, true, () => set(initial.process).pipe(Effect.as(true)))).toBeUndefined()
+    expect(yield* owner.read(id)).toMatchObject({ state: "retry_wait", fence: initial.fence, crash_attempts: 0 })
+    yield* set(dead)
+    expect(yield* next.begin(id, true)).toMatchObject({
+      id: initial.id,
+      fence: initial.fence + 1,
+      crash_attempts: 1,
+      retry_at: 123456,
+    })
+    expect(yield* owner.retry(initial, null)).toBe(false)
   }),
 )
 

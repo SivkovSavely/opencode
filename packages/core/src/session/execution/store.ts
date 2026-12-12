@@ -53,6 +53,26 @@ const matches = (permit: Permit, { placement = true, settling = false } = {}) =>
     sql`exists (select 1 from ${SessionExecutionLineageTable} where ${SessionExecutionLineageTable.id} = ${permit.lineage})`,
   )
 
+// Liveness and intent are sampled before the write. Only transfer the exact claim inspected.
+export const claimable = (previous: Record, recovery: boolean) =>
+  and(
+    eq(SessionExecutionTable.session_id, previous.session_id),
+    eq(SessionExecutionTable.id, previous.id),
+    eq(SessionExecutionTable.lineage, previous.lineage),
+    eq(SessionExecutionTable.owner, previous.owner),
+    eq(SessionExecutionTable.fence, previous.fence),
+    eq(SessionExecutionTable.state, previous.state),
+    eq(SessionExecutionTable.desired_active, previous.desired_active),
+    eq(SessionExecutionTable.directory, previous.directory),
+    sql`${SessionExecutionTable.workspace_id} is ${previous.workspace_id}`,
+    sql`${SessionExecutionTable.process} is ${previous.process}`,
+    sql`exists (select 1 from session_execution_lineage where key = 1 and id = ${previous.lineage})`,
+    sql`not exists (select 1 from session_retirement_member where session_id = ${previous.session_id})`,
+    sql`exists (select 1 from session_v2 s where s.id = ${previous.session_id}
+      and s.directory = ${previous.directory} and s.workspace_id is ${previous.workspace_id}
+      ${recovery ? sql`and (s.parent_id is null or exists (select 1 from session_v2 p where p.id = s.parent_id))` : sql``})`,
+  )
+
 /** One runtime instance, not a lease on a model, tool, queue entry, or remote process. */
 export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Database.Interface["db"]) {
   yield* ExecutionImport.capture(db, "native-legacy", (statement) => db.all(sql.raw(statement))).pipe(Effect.orDie)
@@ -130,6 +150,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
           sql`SELECT id, ${randomUUID()}, ${lineage.id}, ${owner}, ${process}, 1, 1, 'active',
           directory, workspace_id, 0, 0, NULL, NULL, 0, NULL FROM session_v2
           WHERE id = ${sessionID} AND time_suspended IS NULL
+            AND EXISTS (SELECT 1 FROM session_execution_lineage WHERE key = 1 AND id = ${lineage.id})
             AND NOT EXISTS (SELECT 1 FROM session_retirement_member WHERE session_id = ${sessionID})`,
         )
         .onConflictDoNothing()
@@ -164,18 +185,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
         prepared: false,
         reason: exhausted ? "Crash recovery budget exhausted" : null,
       })
-      .where(
-        and(
-          eq(SessionExecutionTable.session_id, sessionID),
-          sql`not exists (select 1 from session_retirement_member where session_id = ${sessionID})`,
-          eq(SessionExecutionTable.id, previous.id),
-          eq(SessionExecutionTable.lineage, previous.lineage),
-          eq(SessionExecutionTable.owner, previous.owner),
-          eq(SessionExecutionTable.fence, previous.fence),
-          eq(SessionExecutionTable.state, previous.state),
-          eq(SessionExecutionTable.desired_active, previous.desired_active),
-        ),
-      )
+      .where(claimable(previous, recovery))
       .returning()
       .get()
       .pipe(Effect.orDie)
@@ -218,6 +228,7 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
             sql`SELECT id, ${randomUUID()}, ${lineage.id}, ${owner}, ${process}, 0, 1, 'parked',
             directory, workspace_id, 0, 0, NULL, NULL, 0, NULL FROM session_v2
             WHERE id = ${sessionID} AND time_suspended IS NULL
+              AND EXISTS (SELECT 1 FROM session_execution_lineage WHERE key = 1 AND id = ${lineage.id})
               AND NOT EXISTS (SELECT 1 FROM session_retirement_member WHERE session_id = ${sessionID})`,
           )
           .onConflictDoNothing()

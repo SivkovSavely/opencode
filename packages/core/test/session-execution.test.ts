@@ -907,6 +907,8 @@ describe("SessionExecution lifecycle", () => {
         yield* Deferred.succeed(release, undefined)
         expect(Exit.isFailure(yield* Fiber.await(work))).toBe(true)
         yield* execution.awaitIdle(id)
+        // The runtime decides quiescence in a separate fiber after the coordinator goes idle.
+        yield* TestClock.adjust(0)
         expect(yield* execution.runtimeStatus).toMatchObject({ phase: "draining", active: 1, settlementFailures: 1 })
         expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({
           state: "active",
@@ -915,6 +917,7 @@ describe("SessionExecution lifecycle", () => {
         })
         if (HangDiagnostics.diagnostics.enabled) {
           const markers = HangDiagnostics.diagnostics.sample().markers
+          expect(markers).toContainEqual(expect.objectContaining({ kind: "runtime.drain.blocked", count: 1 }))
           expect(markers.some((row) => row.kind === "execution.settlement.failed" && row.sessionID === id)).toBe(true)
           expect(markers.some((row) => row.kind === "execution.settled" && row.sessionID === id)).toBe(false)
           if (failure === "fence")
@@ -1312,6 +1315,13 @@ describe("SessionExecution lifecycle", () => {
       yield* Scope.close(scope, Exit.void)
       expect((yield* claims(database))[interrupted]).toBe(true)
       expect(yield* execution.isActive(interrupted)).toBe(false)
+      expect(
+        yield* database.db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, interrupted))
+          .get(),
+      ).toMatchObject({ state: "parked", desired_active: true })
     }),
   )
 
@@ -1335,6 +1345,10 @@ describe("SessionExecution lifecycle", () => {
       expect(yield* execution.interrupt(sessionID)).toBeTrue()
       yield* execution.awaitIdle(sessionID)
       expect((yield* claims(database))[sessionID]).toBe(false)
+      expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({
+        state: "cancelled",
+        desired_active: false,
+      })
     }),
   )
 

@@ -16,6 +16,8 @@
 
 **V2 and proof.** Upstream `S/execution/restart.ts` assumes orphan owners dead; the fork changes its worker/Job sweep, `S/{execution,run-coordinator}.ts` and adds `S/execution/{store,sql,recovery}.ts`, `S/child.ts` and `server/src/handlers/recovery.ts`. Status/authorization is not enrolled-tree recovery. `core/test/session-{execution-owner,child-recovery,provider-attempt,execution}.test.ts` and `server/test/recovery.test.ts` cover competing owners, stale results and scoped access; replay passed selected death/child and nested notice cases, not the guarded profiles. Race a changed child during claim, a lost notice ACK and a separate queue writer; require no partial commit, old backlog wake or leaked hold. Keep guards in Core: post-commit plugin notifications cannot fence adoption or roll back delivery. Requires F006/F024; share F010/F040/F042/F043, exercise F011/F012/F029/F030/F035. Ordinary fences precede F041, not vice versa.
 
+**T08 ordinary recovery.** Recheck process identity, lineage, placement and retirement at claim time. Revalidate child prompt and ancestry before committing a nested notice. Failed protected settlement vetoes drain even after coordinator settlement. The five Core execution, owner, child-recovery, provider-attempt and queue-runtime suites passed 303 tests, including synthetic PID reuse, orphan refusal and nested lost-ACK retry with adjacent work. Server recovery scope passed separately. No real process death in this selection. Enrolled actions, watches and their hold rules remain separate.
+
 ## F010
 
 **Safe drain, responsive startup and terminal teardown**. **Disposition: retain native/fork lifecycle; partial startup and TUI delta.**
