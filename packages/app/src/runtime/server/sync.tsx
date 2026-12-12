@@ -1,5 +1,5 @@
 import type { Config, Project } from "@/runtime/server/types"
-import { createEffect, getOwner, onCleanup } from "solid-js"
+import { createEffect, getOwner, onCleanup, untrack } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLanguage } from "@/runtime/i18n/language"
 import { type ServerSDK } from "./client"
@@ -139,20 +139,25 @@ export function createServerSyncContext(
   createEffect(() => {
     if (!connected() || bootstrap.isFetching || !bootstrap.isError) return
 
-    const id = showToast({
-      variant: "error",
-      title: language.t("toast.project.reloadFailed.title", { project: serverSDK.url }),
-      description: formatServerError(bootstrap.error, language.t),
-      persistent: true,
-      actions: [
-        {
-          label: language.t("common.retry"),
-          onClick: () => {
-            if (connected()) void bootstrap.refetch()
+    const description = formatServerError(bootstrap.error, language.t)
+
+    // Publishing reads the live toast list. Tracking it would dismiss and recreate this toast on every update.
+    const id = untrack(() =>
+      showToast({
+        variant: "error",
+        title: language.t("toast.project.reloadFailed.title", { project: serverSDK.url }),
+        description,
+        persistent: true,
+        actions: [
+          {
+            label: language.t("common.retry"),
+            onClick: () => {
+              if (connected()) void bootstrap.refetch()
+            },
           },
-        },
-      ],
-    })
+        ],
+      }),
+    )
 
     onCleanup(() => toaster.dismiss(id))
   })

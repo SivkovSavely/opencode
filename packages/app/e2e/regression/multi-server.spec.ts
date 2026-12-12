@@ -121,14 +121,22 @@ test("F020 a failed native reconnect bootstrap keeps content and offers an in-pa
       ),
     })
   })
-  await backend.restart({ modelName: "F020 After" })
 
+  const failed = page.waitForResponse(
+    (response) => response.url() === locationURL && response.request().method() === "GET" && response.status() === 503,
+  )
+
+  await backend.restart({ modelName: "F020 After" })
+  expect(await (await failed).json()).toMatchObject({ message: "F020 transient bootstrap failure" })
+
+  // GET /api/location does not declare 503, so the client reports the status without exposing the response body.
   const toast = page
     .locator('[data-testid^="toast-v2-"]')
     .filter({ hasText: `Failed to reload ${backend.origin}` })
-    .filter({ hasText: "F020 transient bootstrap failure" })
+    .filter({ hasText: "UnexpectedStatus: 503" })
 
   await expect(toast).toBeVisible()
+  await expect(toast).not.toContainText("F020 transient bootstrap failure")
   await expect(page.locator('[data-timeline-row="UserMessage"]')).toContainText("F020 original native prompt")
   await expect(view.editor).toHaveText("Keep draft through failed bootstrap")
 
