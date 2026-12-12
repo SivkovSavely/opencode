@@ -301,6 +301,7 @@ export function createActiveSessionRegion(input: {
   }
 
   const handoffs = useServer().ctx.handoff
+
   const ownership = (sessionID: string, messageID: string) =>
     inboxOwnership(messageID, durable.owns(sessionID, messageID))
 
@@ -309,19 +310,27 @@ export function createActiveSessionRegion(input: {
     action: "convert" | "delete",
   ) => {
     const active = () => input.session.identity.sessionID() === sessionID
+
     if (!active()) return notifyFailed()
+
     if (ownership(sessionID, messageID) !== "native") {
       const snapshot = await durable.refresh()?.catch(() => undefined)
+
       if (!active() || snapshot?.sessionID !== sessionID || snapshot !== durable.authoritative()) return notifyFailed()
       const strict = snapshot.items.find((item) => item.messageID === messageID)
+
       if (strict) {
         const mutation =
           action === "convert" ? { action, id: strict.id, delivery: "queue" as const } : { action, id: strict.id }
+
         if (!(await durable.mutate(mutation, snapshot.revision))) notifyFailed()
+
         return
       }
+
       if (ownership(sessionID, messageID) === "strict") return notifyFailed()
     }
+
     if (
       !data.session.pending
         .list(sessionID)
@@ -329,10 +338,12 @@ export function createActiveSessionRegion(input: {
     )
       return notifyFailed()
     const target = { sessionID, inboxID: messageID }
+
     const request =
       action === "convert"
         ? server.api.session.inbox.update({ ...target, delivery: "queue" })
         : server.api.session.inbox.cancel(target)
+
     return request.then(() => undefined, notifyFailed)
   }
 
@@ -345,8 +356,10 @@ export function createActiveSessionRegion(input: {
     status: (sessionID, messageID) => {
       if (handoffs.held(sessionID, messageID)) return "sending"
       const snapshot = durable.state.snapshot
+
       const strict =
         snapshot?.sessionID === sessionID ? snapshot.items.find((item) => item.messageID === messageID) : undefined
+
       return strict
         ? strict.state === "pending" && strict.delivery === "steer"
           ? "steering"

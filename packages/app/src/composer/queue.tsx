@@ -23,6 +23,7 @@ export function createComposerQueue(adapter: ComposerAdapter) {
   const language = useLanguage()
   const dialog = useDialog()
   const location = useLocation()
+
   const actions = (session: ComposerSession) => [
     {
       label: language.t("queue.title"),
@@ -32,17 +33,23 @@ export function createComposerQueue(adapter: ComposerAdapter) {
           data.session.get(session.id)?.location.directory !== session.directory
         ) {
           showToast({ title: language.t("queue.originChanged") })
+
           return
         }
+
         dialog.show(() => createComponent(DialogQueue, { sessionID: session.id }))
       },
     },
   ]
+
   const scope = (session: ComposerSession) => {
     const info = data.session.get(session.id)
+
     if (!info || info.location.directory !== session.directory) throw new Error(language.t("queue.required"))
+
     return { sessionID: session.id, projectID: info.projectID, directory: session.directory }
   }
+
   return {
     async admit(session: ComposerSession, payload: SessionQueue.Payload, front: boolean) {
       const target = scope(session)
@@ -54,13 +61,16 @@ export function createComposerQueue(adapter: ComposerAdapter) {
       adapter.state.queueRetry.set({ id: receipt, fingerprint })
       // A lost response must still be retryable after reload, before the server can admit it.
       await adapter.state.flush()
+
       const entry = Schema.decodeUnknownSync(SessionQueue.Entry)(
         await server.api.experimental.queue.submit({
           scope: target,
           input: { id, payload: queueWirePayload(payload), front, delivery: "queue" },
         }),
       )
+
       if (entry.sessionID !== session.id || entry.id !== id) throw new Error(language.t("queue.failure"))
+
       if (adapter.state.queueRetry.current()?.id === receipt) adapter.state.queueRetry.set(undefined)
     },
     success: (session: ComposerSession) =>
@@ -68,37 +78,51 @@ export function createComposerQueue(adapter: ComposerAdapter) {
     async manage(intent: Exclude<QueueCommand.Result, { type: "enqueue" }>, session?: ComposerSession) {
       if (intent.type === "error") {
         showToast({ title: language.t("queue.invalid", { reason: intent.message }) })
+
         return false
       }
+
       if (!session) {
         showToast({ title: language.t("queue.required") })
+
         return false
       }
+
       const target = scope(session)
+
       if (intent.type === "manage") {
         dialog.show(() => createComponent(DialogQueue, { sessionID: session.id }))
+
         return true
       }
+
       let snapshot = queueSnapshot(await server.api.experimental.queue.snapshot(target), target)
+
       if (intent.type === "list") {
         const items = pendingQueue(snapshot, "queue")
+
         const description = [
           ...items.slice(0, 3).map((item, index) => `${index + 1}. ${queuePreview(item.payload)}`),
           ...(items.length > 3 ? [language.t("queue.overflow")] : !items.length ? [language.t("queue.empty")] : []),
         ].join("\n")
+
         showToast({
           title: language.plural("queue.count", items.length, { count: items.length }),
           description,
           actions: actions(session),
           duration: 10000,
         })
+
         return true
       }
+
       if (intent.type === "clear" && intent.indices.length) {
         const items = pendingQueue(snapshot, "queue")
+
         if (intent.indices.some((index) => index > items.length))
           throw new Error(language.t("queue.invalid", { reason: "indices" }))
         const ids = intent.indices.map((index) => items[index - 1].id)
+
         for (const id of ids)
           snapshot = queueSnapshot(
             await server.api.experimental.queue.update({
@@ -108,8 +132,10 @@ export function createComposerQueue(adapter: ComposerAdapter) {
             target,
             snapshot.revision,
           )
+
         return true
       }
+
       const response =
         intent.type === "start" || intent.type === "flush"
           ? await server.api.experimental.queue[intent.type === "start" ? "resume" : "flush"]({
@@ -123,7 +149,9 @@ export function createComposerQueue(adapter: ComposerAdapter) {
                 mutation: intent.type === "stop" ? { action: "pause", paused: true } : { action: "clear" },
               },
             })
+
       queueSnapshot(response, target, snapshot.revision)
+
       return true
     },
   }

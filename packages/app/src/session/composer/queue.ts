@@ -52,24 +52,31 @@ export function createSessionQueue(input: {
 }) {
   const durable = input.durable
   const ownership = (id: string) => inboxOwnership(id, durable.owns(input.sessionID, id))
+
   const isQueuedPrompt = (item: SessionInboxInfo): item is QueuedPrompt =>
     item.sessionID === input.sessionID && item.type === "user" && item.delivery === "queue"
+
   const pending = () => input.session.pending.list(input.sessionID)
 
   const queued = createMemo(() => {
     const verified = durable.authoritative()?.sessionID === input.sessionID
     const items: QueuedPrompt[] = []
     const unverified: string[] = []
+
     for (const item of pending()) {
       if (!isQueuedPrompt(item)) continue
       const owner = ownership(item.id)
+
       if (owner === "strict") continue
+
       if (owner === "unknown" && !verified) {
         unverified.push(item.id)
         continue
       }
+
       items.push(item)
     }
+
     return { items, unverified }
   })
 
@@ -229,14 +236,18 @@ export function createSessionQueue(input: {
   const verifyNative = async (ids: string[], signal: AbortSignal) => {
     signal.throwIfAborted()
     const owners = ids.map(ownership)
+
     if (owners.includes("strict")) throw new Error("Strict queue entries must be managed separately")
     const snapshot = owners.includes("unknown") ? await durable.refresh() : undefined
+
     return () => {
       signal.throwIfAborted()
       const verified = snapshot?.sessionID === input.sessionID && snapshot === durable.authoritative()
+
       if (
         ids.some((id) => {
           const owner = ownership(id)
+
           return owner === "strict" || (owner === "unknown" && !verified)
         })
       )
@@ -263,9 +274,11 @@ export function createSessionQueue(input: {
           verify()
           requirePending(operation.id)
           const target = { sessionID: input.sessionID, inboxID: operation.id }
+
           if (operation.type === "steer") {
             const background = input.background()
             await input.inbox.update({ ...target, delivery: "steer" })
+
             if (!signal.aborted) void background?.move()
           } else await input.inbox.cancel(target)
           dispatch({ type: "mutation.succeeded", attempt })
@@ -380,6 +393,7 @@ export function createSessionQueue(input: {
     if (listed.some((item) => item.delivery === "queue" && !isQueuedPrompt(item)))
       throw new Error("Queued control items block reordering")
     const current = listed.filter(isQueuedPrompt)
+
     if (inboxIDs && (inboxIDs.length !== current.length || new Set(inboxIDs).size !== inboxIDs.length))
       throw new Error("Reorder requires each queued prompt exactly once")
     const ordered = inboxIDs ? inboxIDs.flatMap((id) => current.filter((item) => item.id === id)) : current
@@ -390,10 +404,12 @@ export function createSessionQueue(input: {
     const changed = ordered.findIndex((item, index) => item.id !== current[index]?.id || item.id === replace?.original)
 
     if (changed < 0) return
+
     const verify = await verifyNative(
       current.map((item) => item.id),
       signal,
     )
+
     verify()
 
     // Existing inbox APIs cannot reorder rows, so replace only the changed suffix. A replacement
@@ -449,6 +465,7 @@ export function createSessionQueue(input: {
       const id = admission.id ?? SessionMessage.ID.create()
 
       await stopped()
+
       if (replacements.length === 0) verify()
       replacements.push(id)
       await input.session.prompt({ ...admission, id }).catch(async (error) => {

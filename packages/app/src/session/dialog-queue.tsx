@@ -10,6 +10,14 @@ import { pendingQueue, queuePreview } from "./queue-state"
 import type { SessionQueue } from "@opencode/schema/session-queue"
 import { useData } from "@/runtime/server/current"
 
+const labels = {
+  claimed: "queue.claimed",
+  uncertain: "queue.uncertain",
+  pending: "queue.pending",
+  delivered: "queue.pending",
+  deleted: "queue.pending",
+} as const
+
 export function DialogQueue(props: { sessionID: string }) {
   const language = useLanguage()
   const location = useLocation()
@@ -23,17 +31,21 @@ export function DialogQueue(props: { sessionID: string }) {
   })
   const queue = createDurableQueue(props.sessionID)
   const [state, setState] = createStore({ confirming: false, clearing: false })
+
   const pending = (delivery: SessionQueue.Delivery) =>
     queue.state.snapshot ? pendingQueue(queue.state.snapshot, delivery) : []
+
   const move = (id: string, delivery: SessionQueue.Delivery, direction: number) => {
     if (queue.state.busy) return
     const ids = pending(delivery).map((item) => item.id)
     const index = ids.indexOf(id)
     const next = index + direction
+
     if (index < 0 || next < 0 || next >= ids.length) return
     ;[ids[index], ids[next]] = [ids[next], ids[index]]
     void queue.mutate({ action: "reorder", delivery, ids })
   }
+
   return (
     <Dialog size="large" fit>
       <DialogHeader>
@@ -103,6 +115,7 @@ export function DialogQueue(props: { sessionID: string }) {
                       )
                       .sort((a, b) => a.position - b.position),
                   )
+
                   return (
                     <section
                       aria-label={language.t(delivery === "steer" ? "queue.steering" : "queue.queued")}
@@ -126,15 +139,7 @@ export function DialogQueue(props: { sessionID: string }) {
                                 </bdi>{" "}
                                 · <bdi>{item.payload.model.variant ?? "default"}</bdi>
                               </p>
-                              <p>
-                                {language.t(
-                                  item.state === "claimed"
-                                    ? "queue.claimed"
-                                    : item.state === "uncertain"
-                                      ? "queue.uncertain"
-                                      : "queue.pending",
-                                )}
-                              </p>
+                              <p>{language.t(labels[item.state])}</p>
                               <div class="flex flex-wrap gap-2">
                                 <Button
                                   disabled={item.state !== "pending"}

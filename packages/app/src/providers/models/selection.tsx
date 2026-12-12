@@ -325,11 +325,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const configuredModel = useConfiguredModel()
 
     const id = createMemo(() => params.id || undefined)
+
     const durable = () => {
       const session = id()
 
       return session ? data.session.get(session) : undefined
     }
+
     const child = createMemo(() => !!durable()?.parentID)
 
     const list = createMemo(() =>
@@ -426,17 +428,22 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       agent?: string
       choice: ModelChoice
     }>()
+
     const childHistory = (kind: "agent-switched" | "model-switched") => {
       const latest = history()
+
       if (!latest || latest.sessionID !== id() || latest.workspace !== workspace()) return
 
       // A newer switch supersedes just that part of the last user message's selection.
       const last = data.session.message
         .list(latest.sessionID)
         .findLast((item) => item.type === "user" || item.type === kind)
+
       if (last?.type !== kind) return latest
     }
+
     const childAgent = () => scope()?.agent ?? childHistory("agent-switched")?.agent ?? durable()?.agent
+
     const childChoice = createMemo<ModelChoice | undefined>(() => {
       if (!child()) return
       const explicit = scope()?.choice ?? childHistory("model-switched")?.choice
@@ -447,6 +454,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       if (model)
         return { providerID: model.providerID, modelID: model.id, variant: durableVariantSelection(model.variant) }
     })
+
     const childVariant = () => {
       const variant = childChoice()?.variant
 
@@ -489,6 +497,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (previous.agent === item.name) return
           edit({ type: "agent", agent: item.name, previous })
           // Pin both choices while the agent and model acknowledgments arrive separately.
+
           if (child()) {
             const choice = childChoice()
 
@@ -496,6 +505,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
             return
           }
+
           const selected = current()
 
           if (selected) model.set({ providerID: selected.provider.id, modelID: selected.id })
@@ -525,6 +535,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
         return choice && { providerID: choice.providerID, modelID: choice.modelID }
       }
+
       if (!configuredModel.ready()) return
 
       // Catalog availability must not replace a user's choice with a default on the next submission.
@@ -548,6 +559,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     // here: a local selection, else the Session's durable model unless the local selection picked another agent.
     const preview = () => {
       if (!ready()) return
+
       if (child()) {
         const model = key()
 
@@ -625,15 +637,18 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       }
 
       const targetDirectory = eventDirectory ?? current?.location?.directory
+
       const opened =
         targetDirectory && pathKey(targetDirectory) !== pathKey(directory())
           ? acquireWorkspace(serverSDK.scope, targetDirectory, platform)
           : undefined
+
       const target = opened?.workspace ?? workspace()
       target.dispatch({
         type: "commit.reconciled",
         sessionID,
         kind,
+        child: !!current?.parentID,
         // A command can acknowledge a child override without admitting any new user history.
         visible: !current?.parentID && target.visible(sessionID),
         durable,

@@ -7,7 +7,9 @@ import { createQueueProjection } from "../queue-state"
 import { createSessionQueue } from "./queue"
 
 const sessionID = "ses_queue"
+
 const scope = { sessionID, projectID: "proj_queue", directory: "/fixture" }
+
 const prompt = (text: string, id: string = SessionMessage.ID.create()): SessionInboxUser => ({
   id,
   sessionID,
@@ -27,6 +29,7 @@ function fixture(initial: SessionInboxInfo[], snapshot?: () => Promise<SessionQu
     const receiptIDs = new Set<string>()
     const steer = Promise.withResolvers<void>()
     const [accepted, setAccepted] = createSignal<ReturnType<ReturnType<typeof createQueueProjection>["current"]>>()
+
     const projection =
       snapshot &&
       createQueueProjection({
@@ -39,6 +42,7 @@ function fixture(initial: SessionInboxInfo[], snapshot?: () => Promise<SessionQu
         },
         failed: (error) => setError(() => error),
       })
+
     const queue = createSessionQueue({
       sessionID,
       durable: {
@@ -66,6 +70,7 @@ function fixture(initial: SessionInboxInfo[], snapshot?: () => Promise<SessionQu
           writes.push(`admit:${delivery}:${resume}:${text}`)
           const item = { ...prompt(text, id ?? undefined), delivery: delivery ?? "steer" }
           setItems((items) => [...items, item])
+
           return item
         },
       },
@@ -89,6 +94,7 @@ function fixture(initial: SessionInboxInfo[], snapshot?: () => Promise<SessionQu
       attachmentName: () => "attachment",
       notify: (key) => notices.push(key),
     })
+
     return { dispose, draft, items, notices, projection, queue, steer, writes }
   })
 }
@@ -99,6 +105,7 @@ test("native controls work with no queue snapshot and serialize writes without d
   const [steer, remove, undo, edit, last] = ["steer", "remove", "undo", "edit", "last"].map((text) => prompt(text))
   const strict = prompt("strict", "msg_queue_" + "a".repeat(64))
   const f = fixture([steer, remove, undo, edit, last, { ...strict, delivery: "steer" }])
+
   try {
     expect(f.queue.rows().map((row) => row.id)).toEqual([steer.id, remove.id, undo.id, edit.id, last.id])
     f.queue.steer(strict.id)
@@ -151,6 +158,7 @@ test("a failed snapshot never authorizes an unclassified or receipt-owned Inbox 
   const associated = prompt("receipt-owned despite its ID shape")
   const strict = prompt("receipt-shaped and owned", "msg_queue_" + "b".repeat(64))
   const unknown = prompt("custom ID", "msg_custom")
+
   const snapshot = {
     sessionID,
     revision: 1,
@@ -169,11 +177,14 @@ test("a failed snapshot never authorizes an unclassified or receipt-owned Inbox 
       })),
     ],
   } satisfies SessionQueueSnapshot
+
   let reads = 0
+
   const f = fixture([native, associated, unknown, strict], async () => {
     if (++reads === 1) return snapshot
     throw new Error("Unavailable")
   })
+
   try {
     await f.projection?.refresh()
     expect(f.queue.rows().map((row) => row.id)).toEqual([native.id, unknown.id])
@@ -196,6 +207,7 @@ test("a caller-supplied receipt-shaped Inbox ID needs a fresh same-session snaps
   const native = prompt("generated ID")
   const custom = prompt("caller-supplied ID", SessionMessage.ID.make("msg_queue_" + "c".repeat(64)))
   const strict = prompt("receipt-owned ID", SessionMessage.ID.make("msg_queue_" + "d".repeat(64)))
+
   const snapshot = {
     sessionID,
     revision: 1,
@@ -214,10 +226,12 @@ test("a caller-supplied receipt-shaped Inbox ID needs a fresh same-session snaps
       },
     ],
   } satisfies SessionQueueSnapshot
+
   let read = async (): Promise<SessionQueueSnapshot> => snapshot
   const f = fixture([native, custom, strict], () => read())
   const rows = () => f.queue.rows().map((row) => row.id)
   const projection = f.projection!
+
   try {
     expect(rows()).toEqual([native.id])
     f.queue.remove(custom.id)
@@ -272,6 +286,7 @@ test("an open custom-ID queue edit survives a stale ownership read without submi
   const projection = f.projection!
   const originalDraft = [{ type: "text" as const, content: "unsent draft", start: 0, end: 12 }]
   const edited = [{ type: "text" as const, content: "edited", start: 0, end: 6 }]
+
   try {
     await projection.refresh()
     f.draft.set(originalDraft, 12)

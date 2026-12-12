@@ -1,5 +1,6 @@
 import { checksum } from "@opencode/util/encode"
 import type { SessionMessage } from "@opencode/schema/session-message"
+import type { AttachedSecret } from "@/secrets/composer-secret-state"
 import type { ComposerDelivery, ComposerSelection } from "./adapter"
 import { buildPromptRequest } from "./request"
 import type { ContextItem, Prompt } from "./schema"
@@ -13,6 +14,7 @@ export type ComposerRetryPayload = {
   readonly selection: ComposerSelection
   readonly prompt: Prompt
   readonly context: readonly (ContextItem & { key: string })[]
+  readonly secrets?: readonly AttachedSecret[]
 }
 
 /**
@@ -50,6 +52,7 @@ export function retryFingerprint(payload: ComposerRetryPayload) {
     payload.selection.model.modelID,
     payload.selection.variant ?? null,
     request,
+    ...(payload.secrets ?? []).map((item) => [item.name, item.scope]),
   ])
 
   return `${raw.length}:${checksum(raw)}`

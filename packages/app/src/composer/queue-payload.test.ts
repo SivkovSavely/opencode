@@ -12,7 +12,9 @@ for (const prefix of ["/queue ", ""]) {
   test(`PASS2 serialized command arguments retain session tokens, references and generated context via ${prefix || "explicit Queue"}`, async () => {
     const original = `${prefix}/review \t@Auth\n@worker $research @a.ts`
     const intent = QueueCommand.parse(prefix ? original : `/queue front ${original}`, true)!
+
     if (intent.type !== "enqueue") throw new Error("Expected enqueue")
+
     const payload = await buildQueuePayload({
       intent,
       original,
@@ -56,6 +58,7 @@ for (const prefix of ["/queue ", ""]) {
         { type: "file", path: "a.ts", content: "@a.ts", start: prefix.length + 33, end: prefix.length + 38 },
       ],
     })
+
     const text = `\t@session:ses_0123456789abcdefghijklmnop\n@worker $research @a.ts\nThe user made the following comment regarding ${prefix ? "fixture" : "this file of context.ts"}: captured context`
     expect(payload).toEqual(
       Schema.decodeUnknownSync(SessionQueue.Payload)({
@@ -92,7 +95,9 @@ for (const prefix of ["/queue ", ""]) {
 test("PASS1 queued command captures structured skill and agent references in argument coordinates", async () => {
   const original = "/queue /review @worker $research"
   const intent = QueueCommand.parse(original, true)!
+
   if (intent.type !== "enqueue") throw new Error("Expected enqueue")
+
   const payload = await buildQueuePayload({
     intent,
     original,
@@ -113,6 +118,7 @@ test("PASS1 queued command captures structured skill and agent references in arg
       },
     ],
   })
+
   expect(payload).toMatchObject({
     kind: "command",
     arguments: "@worker $research",
@@ -124,7 +130,9 @@ test("PASS1 queued command captures structured skill and agent references in arg
 test("queued multiline named commands keep context in arguments and capture explicit default", async () => {
   const original = "/queue /review first\nsecond"
   const intent = QueueCommand.parse(original)!
+
   if (intent.type !== "enqueue") throw new Error("Expected enqueue")
+
   const payload = await buildQueuePayload({
     intent,
     original,
@@ -144,11 +152,13 @@ test("queued multiline named commands keep context in arguments and capture expl
       },
     ],
   })
+
   expect(payload).toMatchObject({
     kind: "command",
     command: "review",
     model: { id: "model", providerID: "fake", variant: "default" },
   })
+
   if (payload.kind !== "command") throw new Error("Expected command")
   expect(payload.arguments).toStartWith("first\nsecond")
   expect(payload.arguments).toContain("captured note")
@@ -157,7 +167,9 @@ test("queued multiline named commands keep context in arguments and capture expl
 test("queue prefix rebases structured mentions and resolves image bytes into durable data URLs", async () => {
   const original = "/queue read @file"
   const intent = QueueCommand.parse(original, true)!
+
   if (intent.type !== "enqueue") throw new Error("Expected enqueue")
+
   const payload = await buildQueuePayload({
     intent,
     original,
@@ -183,6 +195,7 @@ test("queue prefix rebases structured mentions and resolves image bytes into dur
       },
     ],
   })
+
   if (payload.kind !== "prompt") throw new Error("Expected prompt")
   expect(payload.text).toBe("read @file")
   expect(payload.files?.[0]).toMatchObject({
@@ -217,5 +230,6 @@ test("the SDK queue boundary preserves structured output, tools, system and subt
       },
     ],
   })
+
   expect(JSON.stringify(queueWirePayload(payload))).toBe(JSON.stringify(payload))
 })

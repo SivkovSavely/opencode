@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
+import type { JsonValue, SessionQueuePayload } from "@opencode/client/promise"
 import { createApiForServer } from "@/runtime/server/api"
 import { importQueueFollowups } from "./queue-import"
 
 const scope = { sessionID: "ses_legacy", projectID: "global", directory: "/fixture" }
 
-function fixture(prompt: unknown[], selection?: unknown, failedCatalog = false, other?: unknown) {
+function fixture(prompt: JsonValue[], selection?: JsonValue, failedCatalog = false, other?: JsonValue) {
   const original = JSON.stringify({
     items: {
       ses_other: other,
@@ -24,30 +25,40 @@ function fixture(prompt: unknown[], selection?: unknown, failedCatalog = false, 
     },
     edit: { retained: "source bytes" },
   })
+
   let raw = original
-  const submitted: Record<string, unknown>[] = []
+  const submitted: SessionQueuePayload[] = []
+
   const api = createApiForServer({
     server: { url: "http://fixture.invalid" },
-    fetch: (async (url, init) => {
-      const path = new URL(String(url)).pathname
-      if (path === "/api/command")
-        return failedCatalog
-          ? Response.json({ message: "Catalog unavailable" }, { status: 503 })
-          : Response.json({ data: [{ name: "review" }, { name: "research" }] })
-      if (path === "/api/skill")
+    fetch: Object.assign(
+      async (url: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(url)).pathname
+
+        if (path === "/api/command")
+          return failedCatalog
+            ? Response.json({ message: "Catalog unavailable" }, { status: 503 })
+            : Response.json({ data: [{ name: "review" }, { name: "research" }] })
+
+        if (path === "/api/skill")
+          return Response.json({
+            data: [
+              { id: "skill_catalog_identity", name: "research", path: "/fixture/research/SKILL.md", content: "fixture" },
+            ],
+          })
+
+        if (path !== "/api/experimental/queue") throw new Error(`Unexpected path ${path}`)
+        const body = JSON.parse(String(init?.body))
+        submitted.push(body.input.payload)
+
         return Response.json({
-          data: [
-            { id: "skill_catalog_identity", name: "research", path: "/fixture/research/SKILL.md", content: "fixture" },
-          ],
+          data: { ...body.input, sessionID: scope.sessionID, state: "pending", position: 0, created: 0 },
         })
-      if (path !== "/api/experimental/queue") throw new Error(`Unexpected path ${path}`)
-      const body = JSON.parse(String(init?.body))
-      submitted.push(body.input.payload)
-      return Response.json({
-        data: { ...body.input, sessionID: scope.sessionID, state: "pending", position: 0, created: 0 },
-      })
-    }) as typeof fetch,
+      },
+      { preconnect: () => {} },
+    ),
   })
+
   return {
     original,
     submitted,
@@ -73,6 +84,7 @@ test("actual V1 separate selection overrides base model and preserves explicit d
     model: { providerID: "selected", modelID: "selected" },
     variant: "default",
   })
+
   await state.run()
   expect(state.submitted[0]).toMatchObject({ model: { providerID: "selected", id: "selected", variant: "default" } })
 })
@@ -92,6 +104,7 @@ test("actual V1 command selection and multiline arguments remain explicit", asyn
     model: { providerID: "selected", modelID: "selected" },
     variant: "default",
   })
+
   await state.run()
   expect(state.submitted[0]).toMatchObject({
     kind: "command",
@@ -108,6 +121,7 @@ test("PASS1 actual V1 command keeps agent and ID-less skill chips despite a coll
     { type: "text", content: " ", start: 15, end: 16 },
     { type: "skill", name: "research", content: "$research", start: 16, end: 25 },
   ])
+
   await state.run()
   expect(state.submitted[0]).toMatchObject({
     kind: "command",
@@ -127,6 +141,7 @@ test("a failed command catalog cannot acknowledge a named command as an ordinary
 
 test("PASS2 legacy command serializes session titles before rebasing catalog skills and agents", async () => {
   const prefix = " \t/review \t"
+
   const state = fixture([
     { type: "text", content: prefix, start: 0, end: prefix.length },
     {
@@ -141,6 +156,7 @@ test("PASS2 legacy command serializes session titles before rebasing catalog ski
     { type: "text", content: " ", start: prefix.length + 15, end: prefix.length + 16 },
     { type: "agent", name: "worker", content: "@worker", start: prefix.length + 16, end: prefix.length + 23 },
   ])
+
   await state.run()
   const text = "\t@session:ses_0123456789abcdefghijklmnop\n/research @worker"
   expect(state.submitted[0]).toMatchObject({
@@ -194,6 +210,7 @@ test("legacy compact cannot silently discard an attachment", async () => {
     { type: "text", content: "/compact", start: 0, end: 8 },
     { type: "image", id: "image", filename: "image.png", mime: "image/png", dataUrl: "data:image/png;base64,aGVsbG8=" },
   ])
+
   await expect(state.run()).rejects.toThrow("queue.unsupported")
   expect(state.submitted).toEqual([])
   expect(state.raw()).toBe(state.original)

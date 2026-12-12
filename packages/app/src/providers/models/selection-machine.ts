@@ -95,6 +95,7 @@ export type ModelSelectionEvent =
   | {
       readonly type: "commit.reconciled"
       readonly sessionID: string
+      readonly child?: boolean
       readonly kind?: "agent" | "model"
       readonly visible: boolean
       readonly durable: DurableSelection | undefined
@@ -210,6 +211,7 @@ export function transitionModelSelection(
   if (event.type === "commit.reconciled") {
     if (!prev) {
       if (
+        !event.child &&
         state.status === "hydrating" &&
         hasDurableSelection(event.kind, event.durable) &&
         !state.deleted.includes(event.sessionID) &&
@@ -234,12 +236,18 @@ export function transitionModelSelection(
 
       if (prev.ignored && matchesIgnoredCommit(prev.ignored, event.kind, event.durable)) return same
 
+      if (event.child) return same
+
       if (!hasDurableSelection(event.kind, event.durable)) return same
 
       return settle(state, event.sessionID, normalize(undefined, undefined, prev.choices))
     }
 
     if (prev.ignored && matchesIgnoredCommit(prev.ignored, event.kind, event.durable)) return same
+
+    // Child picks belong to the child until submitted. Only a previously acknowledged
+    // choice can yield to a subsequent remote switch.
+    if (event.child && (!prev.ignored || !matchesTarget(prev, prev.ignored))) return same
 
     if (!hasDurableSelection(event.kind, event.durable)) return same
 

@@ -1,5 +1,6 @@
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { QueueCommand } from "@opencode/schema/queue-command"
+import type { AttachedSecret } from "@/secrets/composer-secret-state"
 import type { ComposerDelivery, ComposerSelection, ComposerSession, NewSessionComposerAdapter } from "./adapter"
 import { parseSlashCommand } from "./client-slash-command"
 import type { PromptHistoryComment } from "./history/entry"
@@ -14,6 +15,7 @@ export type ComposerSubmission = {
   mode: "normal" | "shell"
   prompt: Prompt
   context: ComposerStore["context"]["items"]
+  secrets?: readonly AttachedSecret[]
   text: string
   images: ImageAttachmentPart[]
   selection: ComposerSelection
@@ -38,6 +40,7 @@ export type CapturedDraft = {
   preserveDraft: boolean
   prompt: Prompt
   context: ComposerSubmission["context"]
+  secrets?: { key: string; items: readonly AttachedSecret[] }
   sources: { key: string; source: QuoteSource }[]
 }
 
@@ -460,6 +463,10 @@ function submit(state: ComposerSubmitState, snapshot: SubmitSnapshot, done: Subm
       effects: [{ type: "queue.run", attempt, snapshot, intent: queue }],
     }
 
+  // Strict queue receipts cannot represent the native prompt's secret references.
+  if (queue && snapshot.draft.secrets?.items.length)
+    return { state, effects: [{ type: "notify.unqueueable" }, { type: "done", done, sent: false }] }
+
   // Like the TUI, a blank Enter never interrupts; only Stop, Escape and Ctrl+G do.
   if (!queue && blank(snapshot)) return { state, effects: [{ type: "done", done, sent: false }] }
 
@@ -524,6 +531,7 @@ function prepare(
     mode: snapshot.mode,
     prompt: snapshot.draft.prompt,
     context: snapshot.draft.context,
+    secrets: snapshot.draft.secrets?.items,
     text: snapshot.text,
     images: snapshot.draft.prompt.filter((part): part is ImageAttachmentPart => part.type === "image"),
     selection,

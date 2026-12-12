@@ -5,6 +5,7 @@ import { createQueueProjection, pendingQueue, queuePreview, queueSnapshot } from
 import type { SessionQueueSnapshot } from "@opencode/client/promise"
 
 const scope = { sessionID: "ses_queue", projectID: "project", directory: "/fixture" }
+
 const snapshot = (revision: number, sessionID = scope.sessionID) =>
   Schema.decodeUnknownSync(SessionQueue.Snapshot)({ sessionID, revision, paused: false, blocked: false, items: [] })
 
@@ -14,18 +15,22 @@ test("overlapping initial read and event rereads without publishing stale data, 
   const requested = Promise.withResolvers<void>()
   const seen: number[] = []
   let calls = 0
+
   const queue = createQueueProjection({
     scope,
     api: {
       snapshot: async () => {
         calls++
+
         if (calls === 2) requested.resolve()
+
         return calls === 1 ? first.promise : second.promise
       },
     },
     changed: (value) => seen.push(value.revision),
     failed: () => {},
   })
+
   const read = queue.refresh()
   queue.observe(2)
   first.resolve({ sessionID: scope.sessionID, revision: 1, paused: false, blocked: false, items: [] })
@@ -59,8 +64,10 @@ test("queue previews are bounded plain text and pending groups exclude immutable
     text: "first\nsecond",
     files: [{ uri: "data:image/png;base64,SECRET", name: "image.png" }],
   })
+
   expect(queuePreview(payload)).toBe("first second image.png")
   expect(queuePreview({ ...payload, kind: "shell", command: "x".repeat(200) }).length).toBe(80)
+
   const entries = ["pending", "claimed", "uncertain", "delivered", "deleted"].map((state, index) =>
     Schema.decodeUnknownSync(SessionQueue.Entry)({
       id: `entry-${index}`,
@@ -72,5 +79,6 @@ test("queue previews are bounded plain text and pending groups exclude immutable
       payload,
     }),
   )
+
   expect(pendingQueue({ ...snapshot(1), items: entries }, "queue").map((entry) => entry.id)).toEqual(["entry-0"])
 })

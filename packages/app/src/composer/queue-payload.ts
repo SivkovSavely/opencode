@@ -1,11 +1,11 @@
-import { Schema } from "effect"
+import { Predicate, Schema } from "effect"
 import { SessionQueue } from "@opencode/schema/session-queue"
 import type { QueueCommand } from "@opencode/schema/queue-command"
 import { buildPromptRequest } from "./request"
 import type { ComposerSelection } from "./adapter"
 import type { ContextItem, Prompt } from "./state"
 import { blobDataUrl } from "@/runtime/persistence/drafts"
-import type { JsonValue, SessionQueuePayload } from "@opencode/client/promise"
+import type { JsonValue, ModelRef, PromptInputFileAttachment, SessionQueuePayload } from "@opencode/client/promise"
 
 export async function buildQueuePayload(input: {
   intent: Extract<QueueCommand.Result, { type: "enqueue" }>
@@ -16,14 +16,19 @@ export async function buildQueuePayload(input: {
   original: string
 }) {
   const intent = input.intent
-  const model = {
+
+  const model: ModelRef = {
     id: input.selection.model.modelID,
     providerID: input.selection.model.providerID,
-    ...(input.selection.variant !== undefined ? { variant: input.selection.variant } : {}),
   }
+
+  if (input.selection.variant !== undefined) model.variant = input.selection.variant
+
   const selection = { agent: input.selection.agent, model }
+
   if (intent.kind === "shell" || intent.kind === "compact") {
     if (input.context.length || input.prompt.some((part) => part.type !== "text")) throw new Error("queue.unsupported")
+
     return Schema.decodeUnknownSync(SessionQueue.Payload)(
       intent.kind === "shell"
         ? { ...selection, kind: "shell", command: intent.command }
@@ -31,15 +36,19 @@ export async function buildQueuePayload(input: {
     )
   }
   // For a prefix, the body starts after the command words, even if it is itself "queue" or "front".
+
   const offset =
     /^\s*\/queue(?:\s|$)/.test(input.original) && input.original !== intent.body
       ? input.original.lastIndexOf(intent.body)
       : input.original.indexOf(intent.body)
+
   const prompt = input.prompt.flatMap((part): Prompt => {
     if (!("content" in part)) return [part]
     const start = Math.max(part.start, offset)
     const end = Math.min(part.end, offset + intent.body.length)
+
     if (end <= start) return []
+
     return [
       {
         ...part,
@@ -49,6 +58,7 @@ export async function buildQueuePayload(input: {
       },
     ]
   })
+
   const request = buildPromptRequest({
     prompt,
     text: intent.body,
@@ -60,17 +70,26 @@ export async function buildQueuePayload(input: {
         .map(async (part) => ({ ...part, dataUrl: await blobDataUrl(part.blob, part.mime) })),
     ),
   })
-  const files = request.files.map((file) => ({
-    uri: file.uri,
-    ...(file.name !== undefined ? { name: file.name } : {}),
-    ...(file.description !== undefined ? { description: file.description } : {}),
-    ...(file.mention ? { mention: file.mention } : {}),
-  }))
+
+  const files = request.files.map((file) => {
+    const attachment: PromptInputFileAttachment = { uri: file.uri }
+
+    if (file.name !== undefined) attachment.name = file.name
+
+    if (file.description !== undefined) attachment.description = file.description
+
+    if (file.mention) attachment.mention = file.mention
+
+    return attachment
+  })
+
   if (intent.kind === "command" && !prompt.some((part) => part.type === "skill" && part.start === 0)) {
     const text = request.displayText.replace(/^\s*\/\S+(?:\r?\n|[ \t])?/, "")
     const prefix = request.displayText.length - text.length
+
     const mention = (value: { start: number; end: number; text: string } | undefined) =>
       value && { ...value, start: value.start - prefix, end: value.end - prefix }
+
     return Schema.decodeUnknownSync(SessionQueue.Payload)({
       ...selection,
       kind: "command",
@@ -81,6 +100,7 @@ export async function buildQueuePayload(input: {
       skills: request.skills.map((skill) => ({ ...skill, mention: mention(skill.mention) })),
     })
   }
+
   return Schema.decodeUnknownSync(SessionQueue.Payload)({
     ...selection,
     kind: "prompt",
@@ -94,6 +114,7 @@ export async function buildQueuePayload(input: {
 export function queueWirePayload(payload: SessionQueue.Payload): SessionQueuePayload {
   if (payload.kind === "shell" || payload.kind === "compact") return payload
   const files = payload.files?.map((file) => ({ ...file }))
+
   if (payload.kind === "command")
     return {
       ...payload,
@@ -101,6 +122,7 @@ export function queueWirePayload(payload: SessionQueue.Payload): SessionQueuePay
       agents: payload.agents?.map((agent) => ({ ...agent })),
       skills: payload.skills?.map((skill) => ({ ...skill })),
     }
+
   return {
     ...payload,
     files,
@@ -125,7 +147,9 @@ export function queueWirePayload(payload: SessionQueue.Payload): SessionQueuePay
 }
 
 function mutableJson(value: typeof Schema.Json.Type): JsonValue {
-  if (value === null || typeof value !== "object") return value
+  if (!Predicate.isObjectKeyword(value)) return value
+
   if (Array.isArray(value)) return value.map(mutableJson)
+
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mutableJson(item)]))
 }

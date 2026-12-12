@@ -492,6 +492,7 @@ function confirmEdit(state: LiveQueueState, event: Extract<QueueEvent, { type: "
 
   if (event.reverted) return changed(state, [{ type: "toast", key: "session.queue.reverted" }])
   const position = state.items.findIndex((entry) => entry.id === state.edit.id)
+
   if (position < 0) return changed(state, [{ type: "toast", key: "common.requestFailed" }])
 
   const closed = closeEdit(state)

@@ -160,6 +160,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
   const prepare = async <T>(attempt: number, run: (signal: AbortSignal) => Promise<T>) => {
     const controller = new AbortController()
     preparations.set(attempt, controller)
+
     try {
       return await run(controller.signal)
     } catch (error) {
@@ -292,6 +293,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
     if (effect.type === "queue.run") {
       const queue = input.queue
+
       if (!queue) return dispatch({ type: "run.settled", attempt: effect.attempt, sent: false })
 
       void prepare(effect.attempt, (signal) =>
@@ -509,6 +511,7 @@ function snapshot(
   const attachments = prompt.some((part) => part.type !== "text") || context.length > 0
   const intent = input.queue && mode === "normal" ? QueueCommand.parse(text, attachments) : undefined
   const clientCommand = !intent && mode === "normal" ? input.clientCommand?.(text) : undefined
+
   const explicit =
     input.queue && !queueFirst && !intent && !clientCommand && delivery === "queue" && (text.trim() || attachments)
       ? mode === "shell" && text.trim()
@@ -561,6 +564,7 @@ async function runQueue(
 ) {
   const snapshot = effect.snapshot
   const draft = snapshot.draft
+
   const unchanged = (target: CapturedDraft["target"]) =>
     JSON.stringify(serializePrompt(target.current())) === JSON.stringify(serializePrompt(draft.prompt)) &&
     JSON.stringify(target.context.items()) === JSON.stringify(draft.context) &&
@@ -571,24 +575,31 @@ async function runQueue(
     target.reset()
     draft.context.forEach((item) => target.context.remove(item.key))
     target.mode.set("normal")
+
     if (JSON.stringify(input.comments.capture()) === JSON.stringify(snapshot.comments)) input.comments.clear()
   }
 
   if (!("selection" in effect)) {
     const managed = await queue.manage(effect.intent, snapshot.session)
+
     if (managed && unchanged(draft.initial)) draft.initial.reset()
+
     return managed
   }
 
   const selection = effect.selection
+
   if (
     (effect.intent.kind === "shell" || effect.intent.kind === "compact") &&
     (draft.context.length || draft.prompt.some((part) => part.type !== "text"))
   ) {
     input.notify.unqueueable()
+
     return false
   }
+
   let target = draft.initial
+
   const started = snapshot.session
     ? { session: snapshot.session, cleanupReady: Promise.resolve(), complete: undefined }
     : snapshot.start
@@ -605,6 +616,7 @@ async function runQueue(
           { deferPromotion: true, signal },
         )
       : undefined
+
   if (!started || signal.aborted) return false
 
   const payload = await buildQueuePayload({
@@ -616,13 +628,17 @@ async function runQueue(
     directory: started.session.directory,
     original: snapshot.text,
   })
+
   if ((await started.cleanupReady) === false) return false
+
   if (signal.aborted) return false
   admitting()
   await queue.admit(started.session, payload, effect.intent.front)
+
   if (started.complete) await started.complete()
   else clear(draft.initial)
   queue.success(started.session)
+
   return true
 }
 
@@ -655,6 +671,7 @@ async function startSession(
 
   if (input.adapter.kind === "active-session")
     return { images, session: input.adapter.session(), cleanupReady: Promise.resolve(), complete: undefined }
+
   if (signal.aborted) return
   const started = await start?.(submission.selection, handle, handoffMessage({ ...submission, images }), { signal })
 
@@ -669,6 +686,7 @@ function clearSubmission(
   gate: Gate | undefined,
 ) {
   const held = effect.cleared
+
   const clear =
     held || effect.owned === false
       ? undefined
@@ -722,12 +740,14 @@ function clearComposer(
     draft.context.forEach((item) => {
       const current = target.context.items().find((entry) => entry.key === item.key)
       const source = draft.sources.find((entry) => entry.key === item.key)?.source
+
       if (
         JSON.stringify(current) === JSON.stringify(item) &&
         JSON.stringify(target.quoteSource.state.sources[item.key]) === JSON.stringify(source)
       )
         target.context.remove(item.key)
     })
+
     if (!comments || JSON.stringify(input.comments.capture()) === JSON.stringify(comments)) input.comments.clear()
     const secrets = draft.secrets
     secrets?.items.forEach((item) => {
@@ -738,6 +758,7 @@ function clearComposer(
   const unchanged = (composer: CapturedDraft["target"]) =>
     JSON.stringify(serializePrompt(composer.current())) === JSON.stringify(serializePrompt(draft.prompt)) &&
     (!mode || composer.mode.current() === mode)
+
   if (draft.initial !== target && unchanged(draft.initial)) draft.initial.reset()
 
   // A preparing session may already have an unsent follow-up in its promoted composer.
@@ -751,6 +772,7 @@ function clearComposer(
   const cleared = target.current()
   // The ID went with this send; a failure arms it again for this payload when it restores the draft.
   target.retry.clear()
+
   if (!following) target.mode.set("normal")
   input.closePopover()
 
@@ -1027,11 +1049,13 @@ function restoreDraft(
   submission.draft.sources.forEach((item) => target.quoteSource.add(item.key, item.source))
 
   const secrets = submission.draft.secrets
+
   if (secrets?.items.length) {
     const key =
       target !== submission.draft.initial && submission.session
         ? secretScopeKey(submission.session.id, submission.session.directory)
         : secrets.key
+
     if (!composerSecrets.attached(key).length) composerSecrets.restore(key, secrets.items)
   }
 

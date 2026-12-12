@@ -25,6 +25,7 @@ export function createTimelineActions(
   const pending: PendingActions = {
     confirmed: (messageID) => {
       const id = view.sessionID()
+
       return !!id && !!actions.pending.confirmed?.(id, messageID)
     },
     status: (messageID) => {

@@ -82,6 +82,7 @@ function fresh(state: ComposerStateTarget, start: NewSessionComposerAdapter["sta
 test("F016 unavailable selection blocks client commands without clearing the draft or interrupting", async () => {
   const state = createMemoryComposerState({ prompt: "/btw question" }).capture()
   const calls: string[] = []
+
   const adapter = active(state, session({ calls, current: () => ({ parentID: "parent" }) }), () => ({
     ...controls(),
     agents: { ...controls().agents, current: "" },
@@ -89,6 +90,7 @@ test("F016 unavailable selection blocks client commands without clearing the dra
 
   adapter.working = () => true
   adapter.interrupt = async () => void calls.push("interrupt")
+
   const submit = submitInput(
     adapter,
     {
@@ -115,11 +117,14 @@ test("F015 Stop during preparation prevents a late successful start from dispatc
   const pending = Promise.withResolvers<void>()
   const entered = Promise.withResolvers<void>()
   const calls: string[] = []
+
   const adapter = fresh(state, async () => {
     entered.resolve()
     await pending.promise
+
     return { session: session({ calls }), cleanupReady: Promise.resolve() }
   })
+
   const submit = submitInput(adapter)
   const sending = submit.submit(new Event("submit"))
   await entered.promise
@@ -139,6 +144,7 @@ test("F015 captures destination before attachment hydration can change the visib
   setMediaBlobLoader(key, async () => {
     entered.resolve()
     await release.promise
+
     return "data:image/png;base64,YQ=="
   })
   const state = createMemoryComposerState({ prompt: "read " }).capture()
@@ -152,11 +158,14 @@ test("F015 captures destination before attachment hydration can change the visib
   )
   let directory = "/first"
   const files: string[] = []
+
   const adapter = fresh(state, async () => {
     throw new Error("uncaptured start")
   })
+
   adapter.capture = () => {
     const captured = directory
+
     return async () => ({
       session: {
         ...session({
@@ -171,7 +180,9 @@ test("F015 captures destination before attachment hydration can change the visib
       cleanupReady: Promise.resolve(),
     })
   }
+
   const submit = submitInput(adapter)
+
   try {
     const sending = submit.submit(new Event("submit"))
     await entered.promise
@@ -193,19 +204,24 @@ test("F015 preparation locks one draft without blocking another destination", as
   const release = Promise.withResolvers<void>()
   const ready = Promise.withResolvers<void>()
   const sent = Promise.withResolvers<void>()
+
   const submits = ["/first", "/second"].map((directory) => {
     const state = createMemoryComposerState({ prompt: directory }).capture()
+
     return submitInput(
       fresh(state, async () => {
         entered.push(directory)
+
         if (entered.length === 2) ready.resolve()
         await release.promise
+
         return {
           session: {
             ...session({
               calls: [],
               prompt: async () => {
                 dispatched.push(directory)
+
                 if (dispatched.length === 2) sent.resolve()
               },
             }),
@@ -216,6 +232,7 @@ test("F015 preparation locks one draft without blocking another destination", as
       }),
     )
   })
+
   const first = submits[0]!.submit(new Event("submit"))
   await submits[0]!.submit(new Event("submit"))
   const second = submits[1]!.submit(new Event("submit"))
@@ -387,9 +404,11 @@ describe("Composer submission", () => {
     const key = "dir:strict-queue"
     const secret = { name: "EXAMPLE", scope: "global" } as const
     composerSecrets.attach(key, secret)
+
     const submit = submitInput(
       fresh(state, async () => {
         calls.push("start")
+
         return { session: session({ calls }), cleanupReady: Promise.resolve() }
       }),
       { missingSelection() {}, unqueueable: () => calls.push("unsupported"), failed() {} },
@@ -418,6 +437,7 @@ describe("Composer submission", () => {
     const state = createMemoryComposerState({ prompt: "review" }).capture()
     const sent: Parameters<ComposerSession["data"]["session"]["prompt"]>[0][] = []
     const failed = { settled: Promise.withResolvers<void>() }
+
     const target = session({
       calls: [],
       prompt: async (value) => {
@@ -425,9 +445,11 @@ describe("Composer submission", () => {
         throw new Error("offline")
       },
     })
+
     const key = `session:${target.id}`
     const secret = { name: "EXAMPLE", scope: "project", projectID: "local" } as const
     composerSecrets.attach(key, secret)
+
     const submit = submitInput(
       active(state, target),
       { missingSelection() {}, unqueueable() {}, failed: () => failed.settled.resolve() },
@@ -441,10 +463,12 @@ describe("Composer submission", () => {
       undefined,
       () => key,
     )
+
     const send = async () => {
       failed.settled = Promise.withResolvers<void>()
       await submit.submit(new Event("submit"))
       await failed.settled.promise
+
       return sent.at(-1)
     }
 
@@ -469,6 +493,7 @@ describe("Composer submission", () => {
     const captured: { payload: SessionQueue.Payload; front: boolean }[] = []
     const ctl = controls()
     ctl.model.selection = { ...selection, variant: { ...selection.variant, current: () => undefined } }
+
     const submit = submitInput(
       active(state, session({ calls }), () => ctl),
       undefined,
@@ -508,10 +533,13 @@ describe("Composer submission", () => {
     ctl.model.selection = { ...selection, variant: { ...selection.variant, current: () => undefined } }
     const native: Parameters<NewSessionComposerAdapter["start"]>[0][] = []
     const queued: SessionQueue.Payload[] = []
+
     const adapter = fresh(state, async (selection) => {
       native.push(selection)
+
       return { session: session({ calls: [] }), cleanupReady: Promise.resolve() }
     })
+
     const submit = submitInput(
       { ...adapter, controls: () => ctl },
       undefined,
@@ -1399,6 +1427,7 @@ describe("Composer submission", () => {
     const admitted = Promise.withResolvers<void>()
     const selected = controls()
     selected.model.selection = { ...selection, submissionVariant: () => "default" }
+
     const target = session({
       calls,
       current: () => ({ agent: "build", model: { providerID: "provider-1", id: "model-1" } }),
@@ -1824,8 +1853,10 @@ describe("Composer submission", () => {
     promoted.quoteSource.add(key, latest)
 
     const calls: string[] = []
+
     const adapter = fresh(draft, async (_selection, submission) => {
       submission.retarget(promoted, { preserveDraft: true })
+
       return { session: session({ calls }), cleanupReady: Promise.resolve() }
     })
 

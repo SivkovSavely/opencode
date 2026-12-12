@@ -40,7 +40,7 @@ import { createComposerQueue } from "./queue"
 import { QueueCommand } from "@opencode/schema/queue-command"
 import { useAttachmentDestination } from "./attachments/destination"
 import { parseClientSlashCommand } from "./client-slash-command"
-import { composerSecrets, secretScopeKey } from "@/secrets/composer-secret-state"
+import { secretScopeKey } from "@/secrets/composer-secret-state"
 
 const NO_ATTACHMENTS: ComposerAttachment[] = []
 
@@ -428,21 +428,8 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
       remove: comments.remove,
       restore: restoreHistoryComments,
     },
-    secrets: {
-      capture: () => {
-        const key = secretScopeKey(adapter.kind === "active-session" ? adapter.session().id : undefined, sdk().directory)
-
-        return [...composerSecrets.attached(key)]
-      },
-      clear: () => {
-        const key = secretScopeKey(adapter.kind === "active-session" ? adapter.session().id : undefined, sdk().directory)
-        composerSecrets.clearAttached(key)
-      },
-      restore: (items) => {
-        const key = secretScopeKey(adapter.kind === "active-session" ? adapter.session().id : undefined, sdk().directory)
-        composerSecrets.restore(key, items)
-      },
-    },
+    secretScope: () =>
+      secretScopeKey(adapter.kind === "active-session" ? adapter.session().id : undefined, sdk().directory),
     clientCommand: (text) => {
       const selected = parseClientSlashCommand(slashCommands(), text)
 
@@ -695,6 +682,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
           const queue = options?.queue
 
           if (queue?.undoing()) return
+
           if (childSelection()?.unavailable) {
             void submission.submit(new Event("submit"), submitOptions)
 
@@ -729,10 +717,12 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
 
   createEffect(() => {
     if (mode() !== "normal" || controller.state.popover.type !== "command-inline") return
+
     const text = prompt
       .current()
       .map((part) => ("content" in part ? part.content : ""))
       .join("")
+
     if (QueueCommand.parse(text) !== undefined) controller.dispatch({ type: "popover.close" })
   })
 
@@ -789,6 +779,7 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
 
 function composerErrorMessage(language: ReturnType<typeof useLanguage>, cause: unknown) {
   if (cause instanceof Error && cause.message === "queue.unsupported") return language.t("queue.unsupported")
+
   if (Predicate.hasProperty(cause, "message") && Predicate.isString(cause.message)) return cause.message
 
   if (
