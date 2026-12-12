@@ -1274,11 +1274,11 @@ export const layer = (options?: Options) =>
         if (entry.registration) yield* entry.registration.dispose
       })
 
+      const refuseGeneric = () =>
+        Effect.die(new Error("Managed profile refuses generic configured MCP, including disabled servers"))
+
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
-        if (profile.enabled)
-          return yield* Effect.die(
-            new Error("Managed profile refuses generic configured MCP, including disabled servers"),
-          )
+        if (profile.enabled) return yield* refuseGeneric()
         const previous = entries.get(name)
         if (previous) yield* disposeServer(name, previous)
         const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
@@ -1412,10 +1412,7 @@ export const layer = (options?: Options) =>
       const reconcileLock = Semaphore.makeUnsafe(1)
       const reconcile = Effect.fnUntraced(function* () {
         const servers = state.get()
-        if (profile.enabled && servers.size)
-          return yield* Effect.die(
-            new Error("Managed profile refuses generic configured MCP, including disabled servers"),
-          )
+        if (profile.enabled && servers.size) return yield* refuseGeneric()
         if (!booted) {
           booted = true
           const started = yield* Clock.currentTimeMillis
@@ -1592,6 +1589,8 @@ export const layer = (options?: Options) =>
             )
         }),
         add: Effect.fn("MCP.add")(function* (server, config) {
+          // A rejected override must not survive in configuration or poison later reloads.
+          if (profile.enabled) return yield* refuseGeneric()
           const name = ServerName.make(server)
           overrides.set(name, config)
           yield* state.reload()

@@ -1,8 +1,9 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Clock, Effect, Schedule } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
+import { OauthLoopback } from "@opencode/core/oauth/loopback"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { GitLabPlugin } from "@opencode/core/plugin/provider/gitlab"
@@ -46,7 +47,26 @@ const tokenRequests = (requests: Request[]) =>
     ),
   )
 
-const fixture = Effect.fn(function* () {
+const fixture = Effect.fn(function* (port = 0) {
+  // Keep the registered redirect URI on the wire. Only the test browser and the real
+  // loopback listener use a private socket, never the machine's port 8080.
+  const listener = { port: 0 }
+  const codeFlow = OauthLoopback.codeFlow
+  const flow = spyOn(OauthLoopback, "codeFlow").mockImplementation((options) => {
+    expect(options).toMatchObject({ provider: "GitLab", host: "127.0.0.1", port: 8080 })
+    return codeFlow({ ...options, port }).pipe(
+      Effect.tap((login) => Effect.sync(() => (listener.port = login.port))),
+    )
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(() => flow.mockRestore()))
+  const visit = (callback: URL) =>
+    Effect.promise(() => {
+      expect(callback.origin + callback.pathname).toBe("http://127.0.0.1:8080/callback")
+      if (!listener.port || listener.port === 8080) throw new Error("Missing private callback listener")
+      const url = new URL(callback)
+      url.port = String(listener.port)
+      return fetch(url, { headers: { Connection: "close" }, redirect: "error" })
+    })
   const requests: Request[] = []
   const replies: (Response | Effect.Effect<Response>)[] = []
   const http = HttpClient.make((request) =>
@@ -80,7 +100,7 @@ const fixture = Effect.fn(function* () {
     callback.searchParams.set("code", "auth-code")
     return { attempt, url, callback }
   })
-  return { requests, replies, integrations, credentials, status, connect }
+  return { requests, replies, integrations, credentials, status, connect, visit }
 })
 
 describe("GitLabPlugin OAuth", () => {
@@ -143,7 +163,7 @@ describe("GitLabPlugin OAuth", () => {
         test.replies.push(
           Response.json({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 7200 }),
         )
-        const page = yield* Effect.promise(() => fetch(login.callback, { headers: { Connection: "close" } }))
+        const page = yield* test.visit(login.callback)
         expect(page.status).toBe(200)
         expect(yield* Effect.promise(() => page.text())).toContain("Authorization successful")
         expect((yield* test.status(login.attempt.attemptID)).status).toBe("complete")
@@ -194,7 +214,7 @@ describe("GitLabPlugin OAuth", () => {
         test.replies.push(
           Response.json({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 3600 }),
         )
-        yield* Effect.promise(() => fetch(callback, { headers: { Connection: "close" } }))
+        yield* test.visit(callback)
         expect((yield* test.status(attempt.attemptID)).status).toBe("complete")
         expect(test.requests[0]?.url).toBe("https://example.com/gitlab/oauth/token")
         const saved = (yield* test.credentials.list(integrationID))[0]
@@ -372,7 +392,7 @@ describe("GitLabPlugin OAuth", () => {
         const test = yield* fixture()
         const login = yield* test.connect
         Object.entries(invalid.params).forEach(([key, value]) => login.callback.searchParams.set(key, value))
-        const response = yield* Effect.promise(() => fetch(login.callback, { headers: { Connection: "close" } }))
+        const response = yield* test.visit(login.callback)
         expect(response.status).toBe(400)
         const html = yield* Effect.promise(() => response.text())
         expect(html).toContain(invalid.page ?? "Authorization failed")
@@ -408,7 +428,7 @@ describe("GitLabPlugin OAuth", () => {
         const saved = yield* test.credentials.list(integrationID)
         const login = yield* test.connect
         test.replies.push(new Response(response.body, { status: response.status }))
-        const page = yield* Effect.promise(() => fetch(login.callback, { headers: { Connection: "close" } }))
+        const page = yield* test.visit(login.callback)
         expect(page.status).toBe(400)
         const text = yield* Effect.promise(() => page.text())
         expect(text).toContain(response.contains)
@@ -423,11 +443,13 @@ describe("GitLabPlugin OAuth", () => {
       const { createServer } = yield* Effect.promise(() => import("node:http"))
       const { EventEmitter } = yield* Effect.promise(() => import("node:events"))
       const blocker = createServer()
-      yield* Effect.tryPromise(() => EventEmitter.once(blocker.listen(8080, "127.0.0.1"), "listening"))
       yield* Effect.addFinalizer(() => Effect.sync(() => blocker.close()))
-      const test = yield* fixture()
+      yield* Effect.tryPromise(() => EventEmitter.once(blocker.listen(0, "127.0.0.1"), "listening"))
+      const address = blocker.address()
+      if (!address || typeof address === "string") throw new Error("Missing blocker port")
+      const test = yield* fixture(address.port)
       const error = yield* test.integrations.oauth.connect({ integrationID, methodID }).pipe(Effect.flip)
-      expect(error.message).toContain("port 8080")
+      expect(error.message).toContain(`port ${address.port}`)
       expect(error.message).toContain("already in use")
     }),
   )
@@ -439,7 +461,7 @@ describe("GitLabPlugin OAuth", () => {
         const login = yield* test.connect
         expect(login.url.searchParams.get("client_id")).toBe("custom-client-id")
         test.replies.push(Response.json({ access_token: "a", refresh_token: "r", expires_in: 3600 }))
-        yield* Effect.promise(() => fetch(login.callback, { headers: { Connection: "close" } }))
+        yield* test.visit(login.callback)
         expect((yield* test.status(login.attempt.attemptID)).status).toBe("complete")
         const form = new URLSearchParams(yield* Effect.promise(() => test.requests[0]?.text() ?? Promise.resolve("")))
         expect(form.get("client_id")).toBe("custom-client-id")

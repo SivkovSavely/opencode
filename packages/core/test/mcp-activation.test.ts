@@ -35,16 +35,18 @@ import { CommandPlugin } from "@opencode/core/plugin/command"
 import { Command } from "@opencode/core/command"
 import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
+import { Identity } from "@opencode/core/identity"
+import { KV } from "@opencode/core/kv"
 import { Form } from "@opencode/core/form"
 import { Flag } from "@opencode/core/flag"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { EventTable } from "@opencode/core/event/sql"
 import { eq } from "drizzle-orm"
-import { LanguageModel, LLMClient, Message, SystemPart } from "@opencode/ai/effect"
+import { AI, LanguageModel, Message, SystemPart } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
-import { OpenAIChat } from "@opencode/ai/protocols"
-import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
@@ -63,6 +65,7 @@ import { globalProjectNode } from "./lib/project"
 import { hostEnvironmentLayer } from "./fixture/environment"
 import { location } from "./fixture/location"
 import { imagePassthrough } from "./lib/image"
+import { permissionLayer } from "./lib/permission"
 import { codeModeListings, toolIdentity, registerToolPlugin } from "./lib/tool"
 import { readInitial } from "./lib/instructions"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -82,6 +85,11 @@ const ref = Location.Ref.make({ directory: AbsolutePath.make("/project") })
 const canonical = "opencode.mcp.activated.v1"
 const legacy = "opencode.mcp.activated"
 const llm = TestLLM.testLayer({ fallback: TestLLM.text("complete", "fixture answer") })
+const languageModel = LanguageModel.make({
+  id: "fixture",
+  provider: "fixture",
+  api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+})
 
 const connectedLayer = (current = ref, bindings: LayerNode.Replacements = []) =>
   AppNodeBuilder.build(
@@ -108,6 +116,8 @@ const connectedLayer = (current = ref, bindings: LayerNode.Replacements = []) =>
       Flag.node,
       Credential.node,
       Integration.node,
+      Identity.node,
+      KV.node,
       Command.node,
     ]),
     [
@@ -130,18 +140,15 @@ const connectedLayer = (current = ref, bindings: LayerNode.Replacements = []) =>
             }),
           resolve: () =>
             Effect.succeed(
-              SessionRunnerModel.resolved(
-                LanguageModel.make({ id: "fixture", provider: "fixture", route: OpenAIChat.route }),
-                {
-                  capabilities: { tools: true, input: ["text"], output: ["text"] },
-                  cost: [],
-                  limit: { context: 100000, output: 1000 },
-                },
-              ),
+              SessionRunnerModel.resolved(languageModel, {
+                capabilities: { tools: true, input: ["text"], output: ["text"] },
+                cost: [],
+                limit: { context: 100000, output: 1000 },
+              }),
             ),
         }),
       ),
-      llmClient.replace(llm),
+      aiClient.replace(llm),
       InstructionBuiltIns.node.replace(
         Layer.mock(InstructionBuiltIns.Service, { load: () => Effect.succeed(Instructions.empty) }),
       ),
@@ -387,6 +394,46 @@ connectedIt.live("native activation preserves a whitespace-only raw name in perm
   }),
 )
 
+testEffect(Layer.empty).live("an MCP App cannot reuse another Session's lazy grant, even for its ui:// view", () =>
+  Effect.gen(function* () {
+    const asked: Permission.AssertInput[] = []
+    yield* Effect.gen(function* () {
+      const server = yield* fakeServer()
+      const mcp = yield* Mcp.Service
+      const apps = yield* McpTool.Service
+      const sessions = yield* Session.Service
+      const bus = yield* Bus.Service
+      const a = yield* sessions.create({ location: ref })
+      const b = yield* sessions.create({ location: ref })
+      yield* mcp.add("docs", { type: "remote", url: server.url, disabled: true, oauth: false, protocol: "2026-07-28" })
+      const connected = yield* mcp.ensureConnected("docs")
+      yield* McpActivation.commit(bus, { sessionID: a.id, server: "docs", identity: connected.identity })
+      expect((yield* mcp.servers(a.id)).map((item) => item.name)).toEqual(["docs"])
+      expect(yield* mcp.servers(b.id)).toEqual([])
+      const read = (sessionID: Session.ID, uri: string) => apps.appResource({ sessionID, server: "docs", uri })
+      const call = (sessionID: Session.ID) => apps.appCall({ sessionID, server: "docs", name: "echo", args: {} })
+      expect(yield* read(b.id, "ui://view").pipe(Effect.flip)).toBeInstanceOf(Mcp.NotFoundError)
+      expect(yield* read(b.id, "fixture://secret").pipe(Effect.flip)).toBeInstanceOf(Mcp.NotFoundError)
+      expect(yield* call(b.id).pipe(Effect.flip)).toBeInstanceOf(McpTool.AppRefusedError)
+      expect(server.counts.reads).toBe(0)
+      expect(server.counts.calls).toBe(0)
+      yield* read(a.id, "ui://view")
+      expect(asked).toEqual([])
+      expect(server.counts.reads).toBe(1)
+      expect((yield* call(a.id)).isError).toBe(false)
+      expect(asked).toMatchObject([{ sessionID: a.id, action: "docs_echo" }])
+      expect(server.counts.calls).toBe(1)
+    }).pipe(
+      Effect.provide(
+        connectedLayer(ref, [
+          Flag.node.replace(Flag.testLayer([], { overrides: "mcp_apps" })),
+          Permission.node.replace(permissionLayer({ assert: (input) => Effect.sync(() => void asked.push(input)) })),
+        ]),
+      ),
+    )
+  }),
+)
+
 connectedIt.live("shared lazy connection is not a Session grant, including known prompt names and resource URIs", () =>
   Effect.gen(function* () {
     const server = yield* fakeServer()
@@ -627,7 +674,7 @@ connectedIt.live(
     Effect.gen(function* () {
       const fixture = yield* setup
       const server = yield* fakeServer()
-      const client = yield* LLMClient.Service
+      const client = yield* AI.Service
       const captured = yield* TestLLM.Test
       yield* fixture.mcp.add("docs", {
         type: "remote",
@@ -637,14 +684,11 @@ connectedIt.live(
         protocol: "2026-07-28",
         codemode: false,
       })
-      const model = SessionRunnerModel.resolved(
-        LanguageModel.make({ id: "fixture", provider: "fixture", route: OpenAIChat.route }),
-        {
-          capabilities: { tools: true, input: ["text"], output: ["text"] },
-          cost: [],
-          limit: { context: 10000, output: 1000 },
-        },
-      )
+      const model = SessionRunnerModel.resolved(languageModel, {
+        capabilities: { tools: true, input: ["text"], output: ["text"] },
+        cost: [],
+        limit: { context: 10000, output: 1000 },
+      })
       const first = yield* fixture.contexts.select(fixture.session.id)
       const initial = yield* readInitial(first.instructions)
       const issued = yield* fixture.contexts.request.primary({
@@ -1156,8 +1200,9 @@ testEffect(Layer.empty).live("native Move does not authorize a different relativ
         yield* b.execute("mcp_enable", { name: "relative" })
         expect(yield* b.mcp.tools(b.session.id)).toHaveLength(1)
         yield* a.sessions.move({ sessionID: a.session.id, directory: destination.directory })
-        expect((yield* runner.drain({ sessionID: a.session.id }))._tag).toBe("Moved")
+        // An idle move is applied immediately; there is no control left for the source runner.
         expect((yield* a.sessions.get(a.session.id)).location).toEqual(destination)
+        expect((yield* runner.drain({ sessionID: a.session.id }))._tag).toBe("Complete")
         expect((yield* a.sessions.get(a.session.id)).metadata).toEqual(original.metadata)
         const hidden = yield* b.contexts.select(a.session.id)
         expect(hidden.tools.definitions.map((tool) => tool.name)).not.toContain("relative_echo")
@@ -1286,15 +1331,15 @@ for (const codemode of [false, true]) {
   )
 }
 
-connectedIt.live(
-  "fresh Location services do not reconnect persisted disabled grants and a second Location owns its own transport",
-  () =>
+for (const pool of [undefined, false]) {
+  connectedIt.live(`fresh Locations neither auto-connect nor share disabled grants (pool: ${pool ?? "default"})`, () =>
     Effect.gen(function* () {
       const fixture = yield* setup
       const server = yield* fakeServer()
       const config = {
         type: "remote" as const,
         url: server.url,
+        pool,
         disabled: true,
         oauth: false as const,
         protocol: "2026-07-28" as const,
@@ -1320,15 +1365,24 @@ connectedIt.live(
         expect(yield* local.tools(fixture.session.id)).toEqual([])
         const connected = yield* local.ensureConnected("docs")
         expect(yield* local.tools(other.id)).toEqual([])
+        const call = { server: "docs", name: "echo", sessionID: other.id }
+        expect(yield* local.callTool(call).pipe(Effect.flip)).toMatchObject({
+          _tag: "MCP.ToolCallError",
+          message: 'MCP server "docs" is not activated for this Session. Use mcp_enable.',
+        })
+        expect(server.counts.calls).toBe(0)
         yield* McpActivation.commit(bus, { sessionID: other.id, server: "docs", identity: connected.identity })
         expect(yield* local.tools(other.id)).toHaveLength(1)
         expect(yield* local.tools(fixture.session.id)).toEqual([])
+        yield* local.callTool(call)
+        expect(server.counts.calls).toBe(1)
       }).pipe(Effect.provide(Mcp.layer()), Effect.provideService(Location.Service, location(second)), Effect.scoped)
-      expect(server.counts.lists).toBe(3)
+      expect(server.counts.lists).toBe(pool === false ? 3 : 1)
       expect(yield* fixture.mcp.tools(other.id)).toEqual([])
       expect(yield* fixture.mcp.tools(fixture.session.id)).toHaveLength(1)
     }),
-)
+  )
+}
 
 connectedIt.live(
   "administrative commands stay shared while Session prompt, slash and resource access remain grant-filtered",

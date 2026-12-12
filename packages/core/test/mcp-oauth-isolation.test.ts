@@ -10,6 +10,8 @@ import { CredentialTable } from "@opencode/core/credential/sql"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { Flag } from "@opencode/core/flag"
+import { Identity } from "@opencode/core/identity"
+import { KV } from "@opencode/core/kv"
 import { Mcp } from "@opencode/core/mcp/index"
 import { McpPool } from "@opencode/core/mcp/pool"
 import { Location } from "@opencode/core/location"
@@ -22,9 +24,10 @@ import { hostEnvironmentLayer } from "./fixture/environment"
 import { eventually } from "./lib/eventually"
 
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Integration.node, Credential.node, Bus.node, Database.node, McpPool.node]), [
-    Database.node.replace(Database.configured({ path: ":memory:" })),
-  ]),
+  AppNodeBuilder.build(
+    LayerNode.group([Integration.node, Credential.node, Bus.node, Database.node, McpPool.node, KV.node]),
+    [Database.node.replace(Database.configured({ path: ":memory:" }))],
+  ),
 )
 
 const instance = (directory = "/f014/a", independent = false) =>
@@ -50,6 +53,7 @@ const instance = (directory = "/f014/a", independent = false) =>
       Mcp.layer().pipe(
         Layer.provide(Form.layer),
         Layer.provide(Flag.testLayer()),
+        Layer.provide(Layer.mock(Identity.Service, { get: () => Effect.undefined })),
         Layer.provide(Layer.succeed(Location.Service, location({ directory: AbsolutePath.make(directory) }))),
         Layer.provide(Layer.mock(SessionStore.Service, { get: () => Effect.undefined })),
         Layer.provide(hostEnvironmentLayer),

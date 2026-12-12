@@ -23,6 +23,7 @@ export const identityProvider = () => {
   }
   const server = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     async fetch(request) {
       const url = new URL(request.url)
       const origin = url.origin

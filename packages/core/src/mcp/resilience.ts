@@ -76,7 +76,10 @@ export const savedKey = (input: {
             disabled: null,
             pool: null,
             // Servers that use an identity save no listing, so the key leaves it out and stays as it was.
-          } satisfies Record<Exclude<keyof Mcp.RemoteConfig, "identity"> | "workspaceID" | "credential", Schema.Json>)
+          } satisfies Record<
+            Exclude<keyof Mcp.RemoteConfig, "identity" | "experimental"> | "workspaceID" | "credential",
+            Schema.Json
+          >)
         : ({
             workspaceID: input.workspaceID ?? null,
             type: input.config.type,
@@ -88,7 +91,7 @@ export const savedKey = (input: {
             disabled: null,
             pool: null,
             codemode: null,
-          } satisfies Record<keyof Mcp.LocalConfig | "workspaceID", Schema.Json>),
+          } satisfies Record<Exclude<keyof Mcp.LocalConfig, "experimental"> | "workspaceID", Schema.Json>),
     ),
   )
 

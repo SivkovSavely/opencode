@@ -6,11 +6,11 @@ import { ManagedProfile } from "@opencode/core/managed-profile"
 import { tmpdirScoped } from "../fixture/tmpdir"
 import path from "node:path"
 import { State } from "@opencode/core/state"
-import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
+import { Cause, Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { testEffect } from "../lib/effect"
 import { serve, type Fixture } from "./fixture/http"
-import { integration, remote, until, world } from "./harness"
+import { DIRECTORIES, integration, remote, until, world } from "./harness"
 
 const it = testEffect(Layer.empty)
 
@@ -53,9 +53,36 @@ describe("MCP config", () => {
         })
         .pipe(Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined)), Effect.exit)
       expect(result._tag).toBe("Failure")
+      if (result._tag === "Failure") expect(Cause.pretty(result.cause)).toContain("Managed profile refuses generic")
       expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
     }),
   )
+
+  it.live("managed generic MCP cannot join an existing remote pool through config or a runtime add", () =>
+    Effect.gen(function* () {
+      const server = yield* serve({ era: "modern" })
+      const fixture = yield* world
+      const servers = { fixture: remote(server.url, { pool: true }) }
+      const ordinary = yield* fixture.open({ servers, directory: DIRECTORIES[0] })
+      expect((yield* ordinary.settled("fixture")).status).toBe("connected")
+
+      const managed = Effect.provideService(ManagedProfile.Policy, ManagedProfile.capture("1", undefined))
+      const configured = yield* fixture.open({ servers, directory: DIRECTORIES[1] }).pipe(managed, Effect.exit)
+      const place = yield* fixture.open({ directory: DIRECTORIES[1] }).pipe(managed)
+      const added = yield* Effect.exit(place.mcp.add("fixture", servers.fixture))
+      for (const result of [configured, added]) {
+        expect(result._tag).toBe("Failure")
+        if (result._tag === "Failure") expect(Cause.pretty(result.cause)).toContain("Managed profile refuses generic")
+      }
+      expect(yield* place.mcp.configuration("fixture").pipe(Effect.flip)).toBeInstanceOf(Mcp.NotFoundError)
+      yield* place.mcp.reload()
+      expect(yield* place.mcp.servers()).toEqual([])
+      expect(yield* place.mcp.tools()).toEqual([])
+      expect((yield* ordinary.mcp.tools()).length).toBeGreaterThan(0)
+      expect(server.seen.lists).toBe(1)
+    }),
+  )
+
   it.live("reconnects only servers whose config changed, and keeps runtime adds and removes across reloads", () =>
     Effect.gen(function* () {
       const server = yield* serve({ era: "modern" })

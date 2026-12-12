@@ -59,6 +59,7 @@ export const serve = (spec: Spec & { readonly era: Era }) =>
       // Every event emitted, which a stream opened from an older cursor replays.
       const log: Array<Record<string, unknown>> = []
       const http = Bun.serve({
+        hostname: "127.0.0.1",
         port: 0,
         // Event and listen streams stay open with nothing to send.
         idleTimeout: 0,
