@@ -1736,6 +1736,8 @@ describe("Code Mode scripts across a graceful restart", () => {
         yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(located))
         yield* sessions.prompt({ sessionID: session.id, text: "run both" })
         yield* waitFor(() => sessions.list({ parentID: session.id }).pipe(Effect.map((list) => list.data.length === 2)))
+        // The first request of each child blocks until shutdown. Creation alone does not establish that boundary.
+        yield* waitFor(() => Effect.sync(() => childTurns.has("A") && childTurns.has("B")))
         const parentRuns = runs(yield* toolParts(sessions, session.id))
         const runA = parentRuns.find((run) => run.code?.includes("Check A"))
         const runB = parentRuns.find((run) => run.code?.includes("Check B"))
