@@ -34,6 +34,7 @@ import { RetirementCoverage } from "@opencode/core/session/retirement-coverage"
 import { ManagedProfile } from "@opencode/core/managed-profile"
 import { ManagedCommand } from "@opencode/core/managed-command"
 import { SessionChild } from "@opencode/core/session/child"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
@@ -4324,12 +4325,9 @@ it.effect("PASS1 idle Stop cannot cancel another runtime's live generation", () 
   }),
 )
 
-it.effect("PASS1 startup gates a recoverable child before its safe repair", () =>
-  Effect.gen(function* () {
+function seedPreparedChild(parent: Session.ID, child: Session.ID) {
+  return Effect.gen(function* () {
     const database = yield* Database.Service
-    const parent = Session.ID.make("ses_pass1_gate_parent")
-    const child = Session.ID.make("ses_pass1_gate_child")
-    yield* seedSessions(database, [parent])
     yield* seedSessions(database, [child], { parent_id: parent, time_suspended: 1 })
     const model = Model.Ref.make({ id: Model.ID.make("fake"), providerID: Provider.ID.make("fake") })
     yield* database.db
@@ -4360,6 +4358,78 @@ it.effect("PASS1 startup gates a recoverable child before its safe repair", () =
     })
     if (!link) return yield* Effect.die("Missing prepared child link")
     yield* children.prepare(link.prompt_id, { text: "prepared child" })
+    return link
+  })
+}
+
+it.effect("PASS1 startup releases a skipped background child's gate without waking its reverted parent", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const bus = yield* Bus.Service
+    const store = yield* SessionStore.Service
+    const jobs = yield* Job.Service
+    const parent = Session.ID.make("ses_reverted_parent")
+    const child = Session.ID.make("ses_reverted_parent_child")
+    yield* seedSessions(database, [parent])
+    const ownership = yield* SessionExecutionStore.make(database.db)
+    const permit = yield* ownership.begin(parent)
+    if (!permit) return yield* Effect.die("Missing parent execution")
+    const link = yield* seedPreparedChild(parent, child)
+    const recovery = {
+      kind: "subagent" as const,
+      parentSessionID: parent,
+      childSessionID: child,
+      parentMessageID: link.parent_message_id,
+      parentCallID: link.parent_call_id,
+      promptID: link.prompt_id,
+      agent: link.agent,
+      description: link.description,
+    }
+    // Closing the old registry leaves a durable running job, not a local owner or a cancellation.
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const previous = yield* Job.make
+        yield* previous.start({
+          id: SubagentJob.id(recovery),
+          type: "subagent",
+          recovery,
+          notificationID: link.notification_id,
+          background: true,
+          run: Effect.never,
+        })
+      }),
+    )
+    expect(yield* ownership.settle(permit, "completed")).toBe(true)
+    const completed = yield* ownership.read(parent)
+    const revert = { messageID: link.parent_message_id, files: [] }
+    yield* bus.publish(SessionEvent.RevertEvent.Staged, { sessionID: parent, revert })
+    expect(yield* jobs.pendingBackground).toMatchObject([{ status: "running", recovery }])
+
+    const scope = yield* Scope.make()
+    yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+    const drains: Session.ID[] = []
+    const context = yield* buildExecution(scope, ({ sessionID }) => Effect.sync(() => void drains.push(sessionID)))
+    const execution = Context.get(context, SessionExecution.Service)
+    const waiter = yield* execution.awaitPrepared(child).pipe(Effect.forkChild({ startImmediately: true }))
+    expect(waiter.pollUnsafe()).toBeUndefined()
+    yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+    yield* TestClock.adjust(0)
+    expect(drains).toEqual([])
+    expect(yield* ownership.read(parent)).toEqual(completed)
+    expect((yield* store.get(parent))?.revert).toEqual(revert)
+    expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+    expect(waiter.pollUnsafe()).toBeDefined()
+    yield* Fiber.join(waiter)
+  }),
+)
+
+it.effect("PASS1 startup gates a recoverable child before its safe repair", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const parent = Session.ID.make("ses_pass1_gate_parent")
+    const child = Session.ID.make("ses_pass1_gate_child")
+    yield* seedSessions(database, [parent])
+    yield* seedPreparedChild(parent, child)
     const scope = yield* Scope.make()
     yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
     const entered = yield* Deferred.make<void>()

@@ -1512,8 +1512,12 @@ export const layer = (options?: Options) =>
 
           // Linkage is written before Job.start/background, so a crash in that window is discoverable too.
           const recorded = new Set(allPending.map((background) => background.notificationID))
+          const skipped = new Set<SessionSchema.ID>()
           for (const link of recoverableChildren) {
-            if (!suspended.has(link.child_id)) continue
+            if (!suspended.has(link.child_id)) {
+              if (!active.has(link.child_id)) skipped.add(link.child_id)
+              continue
+            }
             if (yield* ManagedTask.read(db, link.child_id)) continue
             if (recorded.has(link.notification_id)) continue
             yield* recoverSubagent(
@@ -1553,6 +1557,10 @@ export const layer = (options?: Options) =>
               repair,
             )
           }
+
+          // An excluded background child has no root drain or recoverChild finalizer
+          // to finish preparation. Release its waiter without changing durable intent.
+          yield* execution.deferRecovery(undefined, skipped)
 
           for (const report of yield* children.deletedReports()) {
             if (!(yield* bound(report.parent_id)) || (yield* isDeadWorkerTree(report.parent_id))) continue

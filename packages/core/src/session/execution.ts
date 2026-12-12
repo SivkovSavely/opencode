@@ -60,7 +60,7 @@ export interface Interface {
     repair: RecoveryRepair,
     prepare: RecoveryRepair,
   ) => Effect.Effect<void>
-  readonly deferRecovery: (reason?: string) => Effect.Effect<void>
+  readonly deferRecovery: (reason?: string, only?: ReadonlySet<SessionSchema.ID>) => Effect.Effect<void>
   readonly recover: (
     sessionID: SessionSchema.ID,
     repair?: RecoveryRepair,
@@ -1341,9 +1341,9 @@ export const layer = Layer.effect(
             return (yield* children.result(link)) !== undefined
           }).pipe(Effect.ensuring(openGate(link.child_id)))
         }),
-      deferRecovery: (reason) =>
+      deferRecovery: (reason, only) =>
         Effect.forEach(
-          [...gates.keys()],
+          [...gates.keys()].filter((id) => !only || (only.has(id) && !recovering.has(id))),
           (sessionID) =>
             (reason === undefined ? Effect.void : ownership.defer(sessionID, reason)).pipe(
               Effect.ensuring(openGate(sessionID)),
