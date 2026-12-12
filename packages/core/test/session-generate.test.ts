@@ -493,7 +493,7 @@ it.effect("retirement blocks direct generation at entry and after a provider ret
       prompt: "private synthetic input",
     }).pipe(
       Effect.provideService(Instance.Service, fixture.instances),
-      Effect.provideService(LLMClient.Service, llm),
+      Effect.provideService(AI.Service, TestAI.make(llm)),
       Effect.forkChild({ startImmediately: true }),
     )
     yield* llm.wait(1)
@@ -505,7 +505,7 @@ it.effect("retirement blocks direct generation at entry and after a provider ret
     expect(yield* llm.requests()).toHaveLength(1)
     const entryError = yield* SessionGenerate.generate({ session: fixture.session, prompt: "after retirement" }).pipe(
       Effect.provideService(Instance.Service, fixture.instances),
-      Effect.provideService(LLMClient.Service, llm),
+      Effect.provideService(AI.Service, TestAI.make(llm)),
       Effect.flip,
     )
     expect(entryError).toBeInstanceOf(RuntimeDrainingError)

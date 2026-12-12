@@ -3,6 +3,7 @@ import type { LanguageModelV3, LanguageModelV3StreamPart } from "@ai-sdk/provide
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { AISDK } from "@opencode/core/aisdk"
 import { ModelRetry } from "@opencode/core/model-retry"
+import { SessionRunnerRetry } from "@opencode/core/session/runner/retry"
 import { toSessionError } from "@opencode/core/session/to-session-error"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
@@ -1069,7 +1070,7 @@ it.effect("retains SDK-vetoed 429 quota evidence through twelve native adapter c
       expect(error.reason.http?.status).toBe(429)
       expect(error.reason.body).toBe(body)
       expect(error.reason.http?.headers["x-codex-secondary-reset-after-seconds"]).toBe("604800")
-      expect(SessionRunnerRetry.isRetryable(error)).toBe(false)
+      expect(error.isRetryable).toBe(false)
       expect(
         yield* policy({
           cause: error,
@@ -1077,7 +1078,7 @@ it.effect("retains SDK-vetoed 429 quota evidence through twelve native adapter c
           agent: Agent.ID.make("build"),
           model: Model.Ref.make({ providerID: Provider.ID.make("not-openai"), id: Model.ID.make("fixture") }),
           hook: () => Effect.void,
-          retry: false,
+          retry: error.isRetryable,
         }),
       ).toEqual({ retry: true, attempt: index + 2, delay: 604_801_000 })
     }

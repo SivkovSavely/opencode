@@ -24,7 +24,7 @@ import { SessionChild } from "../src/session/child.js"
 import { SessionStore } from "../src/session/store.js"
 import { SessionProjector } from "../src/session/projector.js"
 import { SessionMessage } from "../src/session/message.js"
-import { createLLMEventPublisher } from "../src/session/runner/publish-llm-event.js"
+import { createStreamEventPublisher } from "../src/session/runner/publish-stream-event.js"
 import { ManagedProfile } from "../src/managed-profile.js"
 import { tmpdirScoped } from "./fixture/tmpdir.js"
 import { managedFixture } from "./fixture/managed-linux.js"
@@ -246,12 +246,12 @@ describe.skipIf(!managedCapability.available)("managed command native ownership"
           yield* queueLink(db, root, child, parent.id)
         if (change === "parent-stop-task" || change === "task-none") {
           const messageID = SessionMessage.ID.create()
-          const publisher = createLLMEventPublisher(first.bus, {
+          const publisher = createStreamEventPublisher(first.bus, {
             sessionID: root,
             assistantMessageID: messageID,
             agent: Agent.ID.make("build"),
             model: Model.Ref.parse("test/test"),
-            providerMetadataKey: "test",
+            metadataKey: "test",
             started: 0,
           })
           yield* Effect.addFinalizer(() => publisher.close)

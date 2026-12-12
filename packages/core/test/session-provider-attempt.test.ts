@@ -11,7 +11,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessage } from "@opencode/core/session/message"
-import { createLLMEventPublisher } from "@opencode/core/session/runner/publish-llm-event"
+import { createStreamEventPublisher } from "@opencode/core/session/runner/publish-stream-event"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
 import { SessionExecutionToolTable } from "@opencode/core/session/execution/sql"
 import { eq } from "drizzle-orm"
@@ -123,7 +123,7 @@ it.effect("an old provider callback awaiting its snapshot cannot publish after o
     const publisher = fixture.publisher(
       Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as(undefined)),
     )
-    const pending = yield* publisher.publish({ type: "step-start", index: 0 }).pipe(Effect.forkChild)
+    const pending = yield* publisher.publish({ type: "text-start", id: "pending" }).pipe(Effect.forkChild)
     yield* Deferred.await(started)
     const successor = yield* fixture.handoff
     yield* Deferred.succeed(release, undefined)
@@ -191,7 +191,7 @@ const setup = Effect.gen(function* () {
       .all()
       .pipe(Effect.orDie),
     publisher: (pendingSnapshot?: Effect.Effect<Snapshot.ID | undefined>, accepting = Effect.succeed(true)) =>
-      createLLMEventPublisher(bus, {
+      createStreamEventPublisher(bus, {
         valid: accepting.pipe(Effect.flatMap((active) => (active ? ownership.valid(permit) : Effect.succeed(false)))),
         settlementValid: ownership.valid(permit),
         pendingSnapshot,
@@ -201,7 +201,7 @@ const setup = Effect.gen(function* () {
         assistantMessageID,
         agent: Agent.defaultID,
         model: Model.Ref.make({ id: Model.ID.make("fake-model"), providerID: Provider.ID.make("fake-provider") }),
-        providerMetadataKey: "fake",
+        metadataKey: "fake",
         started: 0,
       }),
   }

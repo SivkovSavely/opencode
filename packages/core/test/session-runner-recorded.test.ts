@@ -121,14 +121,16 @@ const execution = (aiClient: Layer.Layer<AI.Service>) =>
     Effect.gen(function* () {
       const sessionRunner = yield* SessionRunner.Service
       const coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError>({
-        drain: (sessionID, force) =>
-          sessionRunner.drain({ sessionID, at: { _tag: "Fresh", forced: force } }).pipe(Effect.asVoid),
+        drain: (sessionID, force, _scope, continued) =>
+          sessionRunner
+            .drain({ sessionID, at: continued ? { _tag: "Continue", step: 1 } : { _tag: "Fresh", forced: force } })
+            .pipe(Effect.asVoid),
       })
       return SessionExecution.Service.of({
         ...SessionExecution.noop(),
         active: coordinator.active,
         isActive: coordinator.isActive,
-        resume: coordinator.run,
+        resume: (id, options) => coordinator.run(id, !options?.continued, options?.continued),
         wake: (id) => coordinator.wake(id),
         interrupt: (sessionID) => coordinator.interrupt(sessionID),
         awaitIdle: coordinator.awaitIdle,

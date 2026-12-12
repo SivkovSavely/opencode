@@ -60,7 +60,7 @@ let requests: LLMRequest[] = []
 /** Runs before a request's response streams; tests hold it back to keep a background summary in flight. */
 let beforeResponse: Effect.Effect<void> = Effect.void
 let reject: ((request: LLMRequest) => boolean) | undefined
-let responseOverride: (() => Stream.Stream<LLMEvent>) | undefined
+let responseOverride: (() => Stream.Stream<StreamEvent>) | undefined
 const model = LanguageModel.make({
   id: "summary-model",
   provider: "test",
@@ -1255,8 +1255,8 @@ for (const background of [false, true])
             Stream.concat(
               Stream.make(
                 background
-                  ? LLMEvent.finish({ reason: { normalized: "unknown" } })
-                  : LLMEvent.textDelta({ id: "summary", text: "Missing all required headings" }),
+                  ? StreamEvent.finish({ reason: "unknown" })
+                  : StreamEvent.textDelta({ id: "summary", text: "Missing all required headings" }),
               ),
             ),
           )

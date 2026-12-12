@@ -21,6 +21,7 @@ import { Instance } from "@opencode/core/instance/service"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
+import { RipgrepBinary } from "@opencode/core/ripgrep/binary"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Agent } from "@opencode/core/agent"
 import { Job } from "@opencode/core/job"
@@ -196,14 +197,15 @@ const nodes = LayerNode.group([
   SessionExecution.node,
   LocationServiceMap.node,
   SessionQueueRuntime.node,
+  RipgrepBinary.node,
 ])
-const replacements = [
-  Config.node.replace(Config.configured({ system: false, global: false })),
+const replacements = (content?: string) => [
+  Config.node.replace(Config.configured({ system: false, global: false, project: false, content })),
   SessionExecution.node.replace(executionNode),
   Global.node.replace(tempGlobalLayer),
   offlineModels,
 ] satisfies LayerNode.Replacements
-const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
+const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements()))
 productionIt.live("managed native catalog exposes enqueue-only compress without changing ordinary tools", () =>
   Effect.gen(function* () {
     const dir = yield* Effect.acquireRelease(
@@ -228,9 +230,9 @@ productionIt.live("managed native catalog exposes enqueue-only compress without 
     }).pipe(Effect.provide(locations.get(parent.location)))
   }),
 )
-const it = testEffect(
-  AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(subagentPluginSupervisor)]),
-)
+const subagentTest = (content?: string) =>
+  testEffect(AppNodeBuilder.build(nodes, [...replacements(content), PluginSupervisor.node.replace(subagentPluginSupervisor)]))
+const it = subagentTest()
 class CompletionRequests extends Context.Service<
   CompletionRequests,
   {
@@ -302,7 +304,7 @@ const completionClient = makeGlobalNode({
 })
 const completionLayer = (filename?: string, scheduler?: Scheduler.Scheduler) =>
   AppNodeBuilder.build(LayerNode.group([nodes, SessionRestart.node, KV.node, requestNode, completionLLM]), [
-    Config.node.replace(Config.configured({ system: false, global: false })),
+    Config.node.replace(Config.configured({ system: false, global: false, project: false })),
     ...(filename ? [Database.node.replace(Database.configured({ path: filename }))] : []),
     Global.node.replace(tempGlobalLayer),
     offlineModels,
@@ -2184,7 +2186,7 @@ completionIt.live(
         assistantMessageID: first.messageID,
         agent: toolIdentity.agent,
         model: parentModel,
-        providerMetadataKey: "fake",
+        metadataKey: "fake",
         started: 1,
         valid: first.owner.valid(first.permit),
         retain: (assistantID, attemptID, callID, evidence) =>
@@ -2287,7 +2289,7 @@ function managedInvocation(
       assistantMessageID: messageID,
       agent: toolIdentity.agent,
       model: parentModel,
-      providerMetadataKey: "fake",
+      metadataKey: "fake",
       started: 0,
       retain: (assistantID, attemptID, id, evidence) => owner.retain(permit, assistantID, attemptID, id, evidence),
     })
@@ -2329,7 +2331,7 @@ completionIt.live(
         assistantMessageID: toolIdentity.messageID,
         agent: toolIdentity.agent,
         model: parentModel,
-        providerMetadataKey: "fake",
+        metadataKey: "fake",
         started: 0,
         retain: (assistantID, attemptID, id, evidence) => owner.retain(permit, assistantID, attemptID, id, evidence),
       })
@@ -2402,7 +2404,7 @@ for (const mode of ["managed", "managed-marker", "managed-repair", "ordinary", "
             assistantMessageID: messageID,
             agent: toolIdentity.agent,
             model: parentModel,
-            providerMetadataKey: "fake",
+            metadataKey: "fake",
             started: 0,
             retain: (assistantID, attemptID, id, evidence) =>
               owner.retain(permit, assistantID, attemptID, id, evidence),
@@ -2740,7 +2742,7 @@ function recoveryGraph(depth: number, directory?: string) {
         assistantMessageID: messageID,
         agent: parent.agent ?? toolIdentity.agent,
         model: parent.model ?? parentModel,
-        providerMetadataKey: "fake",
+        metadataKey: "fake",
         started: 0,
       })
       const input = { agent: "reviewer", prompt: `recovery prompt ${i + 1}`, description: "Recovered task" }
@@ -3567,7 +3569,7 @@ describe("SubagentTool", () => {
         assistantMessageID: SessionMessage.ID.create(),
         agent: Agent.ID.make("reviewer"),
         model: childModel,
-        providerMetadataKey: "fake",
+        metadataKey: "fake",
         started: 0,
       })
       yield* publisher.publish({ type: "tool-call", id: "cycle", name: "subagent", input: { prompt: "cycle" } })
@@ -3945,13 +3947,11 @@ describe("SubagentTool", () => {
     ),
   )
 
-  it.live("allows nested subagents up to the configured depth", () =>
+  const nested = subagentTest(JSON.stringify({ experimental: { subagent_depth: 2 } }))
+  nested.live("allows nested subagents up to the configured depth", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((dir) =>
         Effect.gen(function* () {
-          yield* Effect.promise(() =>
-            Bun.write(path.join(dir.path, "opencode.json"), JSON.stringify({ experimental: { subagent_depth: 2 } })),
-          )
           const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
           const sessions = yield* Session.Service
           const root = yield* sessions.create({ location })

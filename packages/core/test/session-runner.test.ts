@@ -510,8 +510,8 @@ const layer = Layer.unwrap(
         }
         let coordinator: SessionRunCoordinator.Coordinator<Session.ID, SessionRunner.RunError, "user">
         coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError, "user">({
-          drain: (sessionID, force) =>
-            drain(sessionID, { _tag: "Fresh", forced: force }, (reason) =>
+          drain: (sessionID, force, _scope, continued) =>
+            drain(sessionID, continued ? { _tag: "Continue", step: 1 } : { _tag: "Fresh", forced: force }, (reason) =>
               coordinator.interrupt(sessionID, reason).pipe(Effect.asVoid),
             ),
           settled: (sessionID, exit, reason) =>
@@ -521,7 +521,7 @@ const layer = Layer.unwrap(
           ...SessionExecution.noop(),
           active: coordinator.active,
           isActive: coordinator.isActive,
-          resume: coordinator.run,
+          resume: (id, options) => coordinator.run(id, !options?.continued, options?.continued),
           wake: (id) => coordinator.wake(id),
           interrupt: (sessionID) => coordinator.interrupt(sessionID),
           awaitIdle: coordinator.awaitIdle,
@@ -5620,7 +5620,7 @@ describe("SessionRunnerLLM", () => {
         agent: Agent.ID.make("build"),
         model: Model.Ref.make({ id: ID.make("fake-model"), providerID: Provider.ID.make("fake") }),
         started: 0,
-        providerMetadataKey: "fake",
+        metadataKey: "fake",
         retain: (assistantID, attemptID, callID, evidence) =>
           ownership.retain(permit, assistantID, attemptID, callID, evidence),
       })

@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
-import { ai, LanguageModel, LLMEvent } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { ai, LanguageModel } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -10,7 +10,7 @@ import path from "node:path"
 import { mkdir, writeFile } from "node:fs/promises"
 import { sql } from "drizzle-orm"
 import { AppNodeBuilder } from "../src/effect/app-node-builder.js"
-import { llmClient } from "../src/effect/app-node-platform.js"
+import { aiClient } from "../src/effect/app-node-platform.js"
 import { Agent } from "../src/agent.js"
 import { Bus } from "../src/bus.js"
 import { Database } from "../src/database/database.js"
@@ -127,7 +127,11 @@ for (const scenario of scenarios) {
         (f) => Effect.promise(() => f[Symbol.asyncDispose]()),
       )
       const model = SessionRunnerModel.resolved(
-        LanguageModel.make({ id: "test", provider: "test", route: OpenAIChat.route }),
+        LanguageModel.make({
+          id: "test",
+          provider: "test",
+          api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+        }),
         {
           capabilities: { tools: true, input: ["text"], output: ["text"] },
           limit: { context: 100_000, output: 1_000 },
@@ -315,6 +319,7 @@ for (const scenario of scenarios) {
                     retry: () => Effect.succeed({ retry: false }),
                     recoverContinuation: false,
                     recoverOverflow: Effect.succeed(false),
+                    recoverSignature: Effect.succeed(false),
                   })
                   return SessionRunner.DrainResult.Complete()
                 }),
@@ -330,7 +335,7 @@ for (const scenario of scenarios) {
           Tool.node,
           ToolOutput.node,
           Snapshot.node,
-          llmClient,
+          aiClient,
         ],
       })
       const llm = TestLLM.testLayer({})
@@ -354,22 +359,20 @@ for (const scenario of scenarios) {
             PluginSupervisor.node.replace(plugins),
             SessionRunnerLLM.node.replace(runner),
             Snapshot.node.replace(Snapshot.noopLayer),
-            llmClient.replace(llm),
+            aiClient.replace(llm),
           ],
         ),
       )
       yield* Effect.gen(function* () {
         const synthetic = yield* TestLLM.Test
         yield* synthetic.serve((request) =>
-          TestLLM.stop(
-            JSON.stringify(request).includes("Delegate controlled")
-              ? LLMEvent.toolCall({
-                  id: "delegate-call",
-                  name: "subagent",
-                  input: { agent: "reviewer", description: "Controlled child", prompt: "Call the synthetic queue" },
-                })
-              : LLMEvent.toolCall({ id: "wq-call", name: scenario.name, input: { issueId: "TEST-1" } }),
-          ),
+          JSON.stringify(request).includes("Delegate controlled")
+            ? TestLLM.toolCall("delegate-call", "subagent", {
+                agent: "reviewer",
+                description: "Controlled child",
+                prompt: "Call the synthetic queue",
+              })
+            : TestLLM.toolCall("wq-call", scenario.name, { issueId: "TEST-1" }),
         )
         const sessions = yield* Session.Service
         const execution = yield* SessionExecution.Service
@@ -426,10 +429,11 @@ for (const scenario of scenarios) {
         const outcome = yield* Fiber.await(running)
         if (mode === "stale") {
           expect(Exit.isFailure(outcome)).toBe(true)
-          if (Exit.isFailure(outcome))
-            expect(Cause.pretty(outcome.cause)).toContain(
-              "Stale step settlement refused",
-            )
+          if (Exit.isFailure(outcome)) {
+            const failure = Cause.pretty(outcome.cause)
+            expect(failure).toContain("Stale provider attempt publication refused")
+            expect(failure).toContain("Execution settlement fence lost")
+          }
         }
         if (mode === "concurrent") {
           const other = yield* sessions.create({

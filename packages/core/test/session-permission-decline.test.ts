@@ -16,6 +16,7 @@ import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { ManagedCommand } from "@opencode/core/managed-command"
 import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
@@ -28,6 +29,7 @@ import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { SessionRetirement } from "@opencode/core/session/retirement"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
@@ -60,16 +62,19 @@ const pluginSupervisor = makeLocationNode({
     Agent.node,
     Bus.node,
     Config.node,
+    Database.node,
     Environment.node,
     FileAccess.node,
     Flag.node,
     Job.node,
     Location.node,
+    ManagedCommand.node,
     Model.node,
     Permission.node,
     PluginHooks.node,
     RipgrepBinary.node,
     Session.node,
+    SessionRetirement.node,
     Shell.node,
     ShellSelect.node,
     Tool.node,

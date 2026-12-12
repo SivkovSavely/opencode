@@ -1,13 +1,13 @@
 import { describe, expect } from "bun:test"
 import path from "node:path"
-import { ai, LanguageModel, LLMEvent } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { ai, LanguageModel, StreamEvent } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Deferred, Effect, Fiber, Layer } from "effect"
 import { AppNodeBuilder } from "../src/effect/app-node-builder.js"
-import { llmClient } from "../src/effect/app-node-platform.js"
+import { aiClient } from "../src/effect/app-node-platform.js"
 import { Database } from "../src/database/database.js"
 import { Agent } from "../src/agent.js"
 import { Bus } from "../src/bus.js"
@@ -24,7 +24,9 @@ import { ManagedCommandTable } from "../src/managed-command.sql.js"
 import { ManagedProfile } from "../src/managed-profile.js"
 import { ManagedAccess } from "../src/managed-access.js"
 import { Permission } from "../src/permission.js"
+import { PersistentPty } from "../src/persistent-pty/index.js"
 import { PluginSupervisor } from "../src/plugin/supervisor.js"
+import { RipgrepBinary } from "../src/ripgrep/binary.js"
 import { Session } from "../src/session.js"
 import { SessionExecution } from "../src/session/execution.js"
 import { SessionExecutionStore } from "../src/session/execution/store.js"
@@ -45,6 +47,7 @@ import { ShellTool } from "../src/tool/plugin/shell.js"
 import { managedCapability } from "./fixture/managed-capability.js"
 import { managedFixture } from "./fixture/managed-linux.js"
 import { offlineModels } from "./fixture/models.js"
+import { disabledPersistentPtyLayer } from "./fixture/persistent-pty.js"
 import { tempGlobalLayer } from "./fixture/global.js"
 import { testEffect } from "./lib/effect.js"
 import { permissionLayer } from "./lib/permission.js"
@@ -66,6 +69,7 @@ const plugins = makeLocationNode({
     Environment.node,
     FileAccess.node,
     Permission.node,
+    RipgrepBinary.node,
     Session.node,
     Job.node,
     Shell.node,
@@ -96,7 +100,11 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
         const cancel = yield* Deferred.make<void>()
         const readOnly = mode === "readonly" || mode === "ordered-deny"
         const model = SessionRunnerModel.resolved(
-          LanguageModel.make({ id: "test", provider: "test", route: OpenAIChat.route }),
+          LanguageModel.make({
+            id: "test",
+            provider: "test",
+            api: ChatCompletions.with({ baseURL: "https://example.invalid/v1", metadataKey: "openai" }),
+          }),
           {
             capabilities: { tools: true, input: ["text"], output: ["text"] },
             limit: { context: 100_000, output: 1_000 },
@@ -148,13 +156,14 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
                       retry: () => Effect.succeed({ retry: false }),
                       recoverContinuation: false,
                       recoverOverflow: Effect.succeed(false),
+                      recoverSignature: Effect.succeed(false),
                     })
                     return SessionRunner.DrainResult.Complete()
                   }),
               })
             }),
           ),
-          deps: [Bus.node, Database.node, Tool.node, ToolOutput.node, Snapshot.node, llmClient],
+          deps: [Bus.node, Database.node, Tool.node, ToolOutput.node, Snapshot.node, aiClient],
         })
         const policy = ManagedProfile.capture("1", "[]", fixture.workspace)
         const layer = AppNodeBuilder.build(
@@ -169,17 +178,27 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
             Global.node.replace(tempGlobalLayer),
             Config.node.replace(Config.configured({ system: false, global: false, project: false })),
             offlineModels,
+            PersistentPty.node.replace(disabledPersistentPtyLayer),
+            RipgrepBinary.node.replace(
+              Layer.succeed(
+                RipgrepBinary.Service,
+                RipgrepBinary.Service.of({
+                  filepath: Effect.die("Unexpected rg download"),
+                  installed: Effect.succeed(undefined),
+                }),
+              ),
+            ),
             Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
             PluginSupervisor.node.replace(
               plugins.mapLayer((layer) => layer.pipe(Layer.provide(Layer.succeed(ManagedProfile.Policy, policy)))),
             ),
             SessionRunnerLLM.node.replace(runner),
             Snapshot.node.replace(Snapshot.noopLayer),
-            llmClient.replace(
+            aiClient.replace(
               TestLLM.testLayer({
                 fallback: TestLLM.complete(
-                  { reason: { normalized: "stop" } },
-                  LLMEvent.toolCall({
+                  { reason: "stop" },
+                  StreamEvent.toolCall({
                     id: "managed-call",
                     name: "shell",
                     input: {
@@ -236,7 +255,8 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
             if (mode === "retire") expect((yield* execution.retire(session.id)).commandStatus).not.toBe("drained")
             if (mode === "cooperative") yield* Deferred.succeed(cancel, undefined)
           }
-          yield* Fiber.await(running)
+          if (mode === "success") yield* Fiber.join(running)
+          else yield* Fiber.await(running)
           expect(captured?.session_id).toBe(session.id)
           expect(providerRequests).toBe(1)
           const rows = yield* db.select().from(ManagedCommandTable)

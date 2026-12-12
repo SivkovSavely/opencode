@@ -174,7 +174,7 @@ test("retains original non-record arguments in progress and terminal events befo
   for (const input of [null, false, 0, "", "original", [false, null, { nested: true }]]) {
     for (const failure of [false, true]) {
       const { published, publisher } = capture()
-      await Effect.runPromise(publisher.publish(LLMEvent.toolCall({ ...call, input })))
+      await Effect.runPromise(publisher.publish(StreamEvent.toolCall({ ...call, input })))
       await Effect.runPromise(publisher.progress(call.id, { phase: "running" }))
       if (failure) await Effect.runPromise(publisher.failTool(call.id, { type: "aborted", message: "Denied" }))
       if (!failure)
@@ -291,18 +291,18 @@ persisted.effect("keeps original arguments through called, progress, terminal pr
     for (const input of [null, false, 0, "", "original", [null, false], { original: { nested: true } }]) {
       for (const failure of [false, true]) {
         const assistantMessageID = SessionMessage.ID.create()
-        const publisher = createLLMEventPublisher(bus, {
+        const publisher = createStreamEventPublisher(bus, {
           sessionID,
           assistantMessageID,
           agent: Agent.defaultID,
           model: { id: Model.ID.make("test-model"), providerID: Provider.ID.opencode },
-          providerMetadataKey: "openai",
+          metadataKey: "openai",
           started: 0,
         })
-        yield* publisher.publish(LLMEvent.toolInputStart({ id: call.id, name: call.name }))
-        yield* publisher.publish(LLMEvent.toolInputDelta({ id: call.id, name: call.name, text: JSON.stringify(input) }))
-        yield* publisher.publish(LLMEvent.toolInputEnd({ id: call.id, name: call.name }))
-        yield* publisher.publish(LLMEvent.toolCall({ ...call, input }))
+        yield* publisher.publish(StreamEvent.toolInputStart({ id: call.id, name: call.name }))
+        yield* publisher.publish(StreamEvent.toolInputDelta({ id: call.id, name: call.name, text: JSON.stringify(input) }))
+        yield* publisher.publish(StreamEvent.toolInputEnd({ id: call.id, name: call.name }))
+        yield* publisher.publish(StreamEvent.toolCall({ ...call, input }))
         const read = Effect.gen(function* () {
           const rows = yield* database.db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, assistantMessageID)).all()
           const [row] = yield* SessionHistory.withParts(database.db, rows)

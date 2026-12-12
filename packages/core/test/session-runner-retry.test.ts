@@ -7,7 +7,7 @@ import {
   TimeoutError,
   TransportError,
 } from "@opencode/ai/effect"
-import { RequestExecutor } from "@opencode/ai/route"
+import { RequestExecutor } from "@opencode/ai/internal"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/core/provider"
@@ -94,7 +94,7 @@ describe("SessionRunnerRetry.policy", () => {
   it.effect("keeps genuine 429s eligible beyond ten despite a native retry veto", () =>
     Effect.gen(function* () {
       const cause = http({ headers: { "x-should-retry": "false" }, body: { error: { type: "usage_limit_reached" } } })
-      expect(SessionRunnerRetry.isRetryable(cause)).toBe(false)
+      expect(cause.isRetryable).toBe(false)
       expect(yield* decisions(cause, 12)).toEqual(Array(12).fill(true))
     }),
   )

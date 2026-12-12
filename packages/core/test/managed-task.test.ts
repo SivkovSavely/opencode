@@ -27,7 +27,7 @@ import { SessionRetirement } from "../src/session/retirement.js"
 import { SessionStore } from "../src/session/store.js"
 import { SessionProjector } from "../src/session/projector.js"
 import { SessionChild } from "../src/session/child.js"
-import { createLLMEventPublisher } from "../src/session/runner/publish-llm-event.js"
+import { createStreamEventPublisher } from "../src/session/runner/publish-stream-event.js"
 import { tmpdirScoped } from "./fixture/tmpdir.js"
 import { testEffect } from "./lib/effect.js"
 import SQLite from "bun:sqlite"
@@ -588,12 +588,12 @@ function captured(first: Connection, parentID: SessionSchema.ID) {
     if (!permit) return yield* Effect.die("Missing native fixture execution")
     const messageID = SessionMessage.ID.create()
     const callID = `call_${messageID}`
-    const publisher = createLLMEventPublisher(first.bus, {
+    const publisher = createStreamEventPublisher(first.bus, {
       sessionID: parentID,
       assistantMessageID: messageID,
       agent,
       model: Model.Ref.parse("test/test"),
-      providerMetadataKey: "fake",
+      metadataKey: "fake",
       started: 0,
       retain: (assistantID, attemptID, id, evidence) => ownership.retain(permit, assistantID, attemptID, id, evidence),
     })
