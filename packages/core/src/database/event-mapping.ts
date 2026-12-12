@@ -73,6 +73,13 @@ export function prepare(
   options: { applicationTime?: number; messageMetadata?: ReadonlyMap<string, Record<string, unknown>> } = {},
 ) {
   const legacy = EventLegacy.prepare(source)
+  // Synthetic observations cannot enforce a legacy checkpoint or its retained context.
+  for (const { part } of legacy.parts.values())
+    if (part.type === "compaction" && part.tail_start_id && !legacy.deleted.has(part.sessionID))
+      throw new Error(`Cannot map legacy compaction tail: ${part.id}`)
+  for (const { info } of legacy.folded)
+    if (info.role === "assistant" && info.summary && info.finish && !info.error)
+      throw new Error(`Cannot map completed legacy compaction summary: ${info.id}`)
   const hasLegacy = source.some(
     (event) =>
       event.type.startsWith("message.") || event.type === "session.deleted.1" || event.type === "session.updated.1",

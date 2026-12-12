@@ -54,6 +54,17 @@ test("historical finishes recognize native outcomes without inventing unknown pr
   expect(
     legacy.events.find((item) => item.type === "session.experimental.history.message.imported.1")?.data.message,
   ).toMatchObject({ finish: "length", rawFinish: "length" })
+  const summary = { ...info, parentID: "msg_test", summary: true, finish: "stop" }
+  expect(() => {
+    EventMapping.prepare(
+      [
+        event("session.created.1", 0),
+        event("message.updated.1", 1),
+        event("message.updated.1", 2, { sessionID: "ses_test", info: summary }),
+      ],
+      { applicationTime: 1000 },
+    )
+  }).toThrow(/compaction summary/)
 })
 
 test("legacy ordered edits/removals become settled native messages with exact part correspondence", () => {
@@ -180,6 +191,42 @@ test("settled historical messages retain source insertion order rather than thei
         item.data.message.id === "msg_assistant",
     ),
   ).toBeLessThan(plan.events.findIndex((item) => item.type === "session.inbox.enqueued.1"))
+})
+
+test("mapping refuses a legacy compaction tail rather than replaying the entire prefix", () => {
+  const user = payloads["message.updated.1"]
+  const history = [
+    event("session.created.1", 0),
+    event("message.updated.1", 1),
+    event("message.part.updated.1", 2),
+    event("message.updated.1", 3, { ...user, info: { ...user.info, id: "msg_tail" } }),
+    event("message.updated.1", 4, { ...user, info: { ...user.info, id: "msg_marker" } }),
+    event("message.part.updated.1", 5, {
+      sessionID: "ses_test",
+      time: 110,
+      part: {
+        id: "prt_marker",
+        sessionID: "ses_test",
+        messageID: "msg_marker",
+        type: "compaction",
+        auto: true,
+        tail_start_id: "msg_tail",
+      },
+    }),
+  ]
+  expect(() => EventMapping.prepare(history, { applicationTime: 1000 })).toThrow(/compaction tail/)
+})
+
+test("mapping refuses newer diff omission markers rather than presenting incomplete statistics as complete", () => {
+  const user = payloads["message.updated.1"]
+  const omitted = { reason: "aggregate-budget", files: 2, statisticsIncomplete: true }
+  const summary = { diffs: [{ additions: 1, deletions: 0, omitted }] }
+  expect(() =>
+    EventMapping.prepare(
+      [event("session.created.1", 0), event("message.updated.1", 1, { ...user, info: { ...user.info, summary } })],
+      { applicationTime: 1000 },
+    ),
+  ).toThrow(/omitted/)
 })
 
 test("pinned compaction creation is the completion observation, and committed revert keeps its source boundary", () => {

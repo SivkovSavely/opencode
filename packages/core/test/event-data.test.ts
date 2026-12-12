@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import zlib from "node:zlib"
 import { EventData } from "../src/database/event-data.js"
 import { envelope, frameEnvelope } from "./fixture/event-data.js"
@@ -10,6 +11,22 @@ const bytes = Buffer.from(JSON.stringify(logical))
 test("decodes logical TEXT and pinned OCEZ without losing nested Unicode, controls or null", () => {
   expect(EventData.decode(bytes.toString(), options)).toEqual(logical)
   expect(EventData.decode(envelope(bytes), options)).toEqual(logical)
+})
+
+test("decodes later V1 4 KiB OCEZ with less than 25% savings exactly like TEXT", () => {
+  const text = Buffer.concat(
+    Array.from({ length: 96 }, (_, index) => createHash("sha256").update(String(index)).digest()),
+  )
+    .toString("base64")
+    .slice(0, 4085)
+  const json = JSON.stringify({ text })
+  const blob = envelope(Buffer.from(json))
+  expect(Buffer.byteLength(json)).toBe(4096)
+  expect(blob.length).toBeGreaterThan(4096 * 0.75)
+  expect(blob.length).toBeLessThan(4096)
+  const limit = { maxBytes: 4096 }
+  expect(EventData.decode(json, limit)).toEqual({ text })
+  expect(EventData.decode(blob, limit)).toEqual(EventData.decode(json, limit))
 })
 
 test("respects the exact Uint8Array byte view", () => {

@@ -24,7 +24,7 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { Event } from "@opencode/schema/event"
 import { ProjectTable } from "../src/project/sql.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable } from "../src/session/sql.js"
-import { EventTable } from "../src/event/sql.js"
+import { EventSequenceTable, EventTable } from "../src/event/sql.js"
 import { EventImportReceiptTable } from "../src/database/event-import.sql.js"
 import { SessionRetirementTable } from "../src/session/retirement.sql.js"
 import { SessionPruneTable } from "../src/session/prune.sql.js"
@@ -1857,6 +1857,84 @@ it.live(
       }
       expect(results[0]).toEqual(results[1])
     }),
+)
+
+it.live("mixed import preserves ordered facts, bookmark and indexed prompt through reopen and TEXT retry", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.promise(() => tmpdir())
+    yield* Effect.addFinalizer(() => Effect.promise(() => dir[Symbol.asyncDispose]()))
+    const target = `${dir.path}/target.sqlite`
+    const mixed = `${dir.path}/mixed.sqlite`
+    const text = `${dir.path}/text.sqlite`
+    const prompt = { text: "Find amberquartz here" }
+    const events = [
+      rows[0],
+      ["session.updated.1", payloads["session.updated.1"]],
+      [rows[1][0], { ...rows[1][1], prompt }],
+      [rows[2][0], { ...rows[2][1], prompt }],
+    ] as const
+    source(mixed, true, events)
+    source(text, false, events)
+    const originals = yield* Effect.promise(() => Promise.all([readFile(mixed), readFile(text)]))
+    const run = (path: string) => EventImport.run({ source: { path, maxBytes: 65536 }, scope, applicationTime: 200 })
+    const verify = Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const stored = yield* db.select().from(EventTable).orderBy(EventTable.seq)
+      expect(stored.map((row) => [row.seq, row.id, row.type, row.created])).toEqual([
+        [0, "evt_import_0_native_0", "session.created.1", 1],
+        [1, "evt_import_1_native_0", "session.experimental.history.state.applied.1", 200],
+        [2, "evt_import_3_native_0", "session.inbox.enqueued.1", 100],
+        [3, "evt_import_3_native_1", "session.inbox.delivered.1", 100],
+        [4, "evt_import_3_state_historical", "session.experimental.history.state.applied.1", 200],
+      ])
+      expect(stored[2]?.data).toMatchObject({ inboxID: "msg_test", item: { type: "user", payload: prompt } })
+      expect(stored[3]?.data).toEqual({ sessionID: "ses_test", inboxID: "msg_test" })
+      expect(yield* db.select().from(EventSequenceTable)).toEqual([
+        { aggregate_id: "ses_test", seq: 4, owner_id: null },
+      ])
+      const receipts = yield* db.select().from(EventImportReceiptTable)
+      expect(receipts).toHaveLength(1)
+      expect(receipts[0]).toMatchObject({
+        aggregate_id: "ses_test",
+        source_pin: EventSource.Pin,
+        source_seq: 3,
+        native_seq: 4,
+        plan: { owner: { aggregate_id: "ses_test", seq: 3, owner_id: "source-owner-evidence" } },
+      })
+      expect(receipts[0]?.plan.source.map((row) => [row.id, row.seq, row.type, row.data])).toEqual(
+        events.map(([type, data], seq) => [`evt_import_${seq}`, seq, type, data]),
+      )
+      expect(receipts[0]?.plan.events).toEqual(
+        stored.map(({ aggregate_id, ...event }) => ({ ...event, aggregateID: aggregate_id })),
+      )
+      expect(yield* db.select().from(SessionTable)).toMatchObject([
+        { id: "ses_test", title: "Fixture", directory: scope.directory, bookmarked: true, time_updated: 1 },
+      ])
+      expect(yield* db.select().from(SessionMessageTable)).toMatchObject([
+        { session_id: "ses_test", id: "msg_test", type: "user", time_created: 100, data: prompt },
+      ])
+      expect(yield* db.select().from(SessionInboxTable)).toEqual([])
+      const search = yield* TranscriptSearch.make
+      const result = yield* search.search({ query: "amberquartz" })
+      expect(result.hits.map((hit) => [hit.sessionID, hit.messageID, hit.role])).toEqual([
+        ["ses_test", "msg_test", "user"],
+      ])
+      return { stored, receipts }
+    })
+    const committed = yield* Effect.gen(function* () {
+      yield* initialize
+      yield* run(mixed)
+      const search = yield* TranscriptSearch.make
+      yield* search.advance()
+      return yield* verify
+    }).pipe(Effect.provide(layers(target)), Effect.scoped)
+    yield* Effect.gen(function* () {
+      expect(yield* verify).toEqual(committed)
+      yield* run(text)
+      expect(yield* verify).toEqual(committed)
+    }).pipe(Effect.provide(layers(target)), Effect.scoped)
+    expect(yield* Effect.promise(() => Promise.all([readFile(mixed), readFile(text)]))).toEqual(originals)
+  }),
 )
 
 it.live("reopened TEXT imports expose versioned events that replay into native history", () =>

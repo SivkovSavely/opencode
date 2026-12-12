@@ -310,7 +310,7 @@ export const copy = {
   "fork.F026.change":
     "Read-only checks reject incompatible migration histories, relationships and event encodings before writable setup. A separate Core importer validates ordered JSON text and OCEZ v1 compressed events and commits supported history with its media and provenance, not execution rights.",
   "fork.F026.usage":
-    "Startup checks are automatic. On refusal, check the reported file and cause. Startup does not repair or decode the database. Use the explicit Core import path with an isolated V1 copy, not a live database. Gaps, unsupported events and unsettled work can block import.",
+    "Startup checks are automatic. On refusal, check the reported file and cause. Startup does not repair or decode the database. Use the explicit Core import path with an isolated V1 copy, not a live database. Gaps, unsettled work, unsupported legacy compaction history and diffs marked incomplete can block import.",
 
   "fork.F023.title": "Build and verify a local fork binary",
   "fork.F023.upstream": "v2.5.1 provides a CLI build script without this separate verified opencode-fork installation target.",

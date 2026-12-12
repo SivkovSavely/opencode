@@ -22,6 +22,8 @@ Static comparison: personal `bd2e4d88` against upstream `d98c6c1`. Paths below s
 
 ## F026
 
+**T02 R01-06.** 123 admission tests passed. Disposable populated stock `d98c6c183c` and fork `73fd3b93f9` schemas upgraded from 75 and 101 to 111 exact journal IDs on two opens, preserving timestamps, event payloads, messages and applicable bookmarks, schedules and receipts. Repeated committed-WAL schedule-loss and non-TEXT refusals preserved main/WAL bytes and modes. SQLite read-only controls also changed SHM read marks. Linux synthetic copies only, not Windows or a live-history rehearsal.
+
 **Read-only SQLite admission and legacy journal equality** · Verify existing fork admission; offline comparator deferred with T03 (Q2). Retain T02 documented stock and fork upgrades.
 
 [C-01..08, A-01..24, D-01..08](../sqlite-readonly-preflight.md), [baseline](F024-F030.md#f026). V1 `95248f45eb`, `core/src/database/{compatibility,database,sqlite.bun,sqlite.node,migration}.ts`; `5b12261ff9` adds existing-file search opens. `3d56d7f379` changes `core/script/event-verify.ts`, **not** migration trust.
@@ -32,6 +34,8 @@ Static comparison: personal `bd2e4d88` against upstream `d98c6c1`. Paths below s
 **V2.** Upstream providers/migrations plus fork `core/src/database/database.ts:79`, `sqlite.{bun,node}.ts` call added `compatibility.ts`; injected clients only get narrower schedule lineage checks. Follow `migration.gen.ts` and `migration.ts`: separate stock/fork prefixes, retained IDs, strict native journal and schedule-loss checks, not V1 tolerance of extra names. Legacy completion sets cannot prove multiset equality. `core/test/database-compatibility.test.ts` and `test/fixture/database-{history,probe}.ts`: compare main/WAL after repeated refusal and last close, gate concurrent schema+journal commit, reopen supported upgrades with sentinel history, inject cleanup failure. C: 123 checks passed, ten synthetic copies reached 111 migrations twice; A-20 real history and Windows unproved. No V2 SERIAL comparator coverage. Keep pre-open Core gate, earlier than plugin activation; no DB SDK or runtime comparator. Share F032/F034, validate F002 worker opens.
 
 ## F034
+
+**T02 R01-04, R18-22.** Actual `0c0c85823b` encoder samples including marginal 4 KiB frames matched TEXT. Mixed replay checked event order, projected messages, FTS hits, bookmarks, receipts, sequence tail and unchanged sources through reopen and opposite-encoding retry. Refuse unrepresentable legacy compaction tails, completed legacy summaries and diff omission markers rather than silently changing meaning. No wider source-manifest claim. T29 owns bounded context hydration, not this sequence check.
 
 **Durable events, mixed-source replay and offline maintenance** · Keep explicit fork import; later source compatibility unverified. Converter, independent verifier and timing tools absent; T03 physical tooling deferred (Q2). Independently compare committed logical records including tails on disposable copies for T02 and T29. Refuse lossy import.
 

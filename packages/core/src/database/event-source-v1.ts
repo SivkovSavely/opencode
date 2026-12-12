@@ -64,6 +64,8 @@ const prompt = Schema.Struct({
   ),
 })
 const diff = Schema.Struct({
+  // Later V1 marks partial patches and incomplete counts. Dropping that marker changes their meaning.
+  omitted: optional(Schema.Never),
   file: optional(string),
   patch: optional(string),
   additions: finite,
