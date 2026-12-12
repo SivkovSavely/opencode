@@ -90,9 +90,9 @@ test("F017 sibling discovery searches explicit parents without adding until sele
       return directory === "/work/spaces" && query === "sibling" ? ["/work/spaces/sibling"] : []
     },
     fileList: (path) => {
-      const name = path === "/" ? "absolute" : path === "/absolute" ? "unrelated" : undefined
-      if (!name) return []
-      const node = fileNode(path === "/" ? "" : path, name, "directory")
+      if (path !== "/" && path !== "/absolute") return []
+
+      const node = path === "/" ? fileNode("", "absolute", "directory") : fileNode(path, "unrelated", "directory")
 
       return [{ ...node, path: node.absolute }]
     },

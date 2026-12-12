@@ -657,7 +657,7 @@ function ownedDirectories(config: MockServerConfig) {
     [
       config.directory,
       ...projects.flatMap((item) => [item.worktree, item.canonical, ...(item.sandboxes ?? [])]),
-      ...(typeof worktrees === "function"
+      ...(Predicate.isFunction(worktrees)
         ? [...new Set(projects.flatMap((project) => (project.id ? [project.id] : [])))].flatMap(worktrees)
         : (worktrees ?? [])
       )
@@ -755,6 +755,7 @@ function mockHandlers(
     )
 
   const runtimeHandler = config.runtime
+
   const runtime = (action: "status" | RuntimeLifecycle.Action) =>
     runtimeHandler
       ? Effect.promise(async () => ({ data: await runtimeHandler(action) }))
@@ -1267,7 +1268,7 @@ function mockHandlers(
         worktreeList: (ctx) =>
           Effect.sync(() => {
             if (config.worktrees)
-              return typeof config.worktrees === "function" ? config.worktrees(ctx.query.projectID) : config.worktrees
+              return Predicate.isFunction(config.worktrees) ? config.worktrees(ctx.query.projectID) : config.worktrees
 
             const project = (config.projects ? resolve(config.projects) : [])
               .flatMap((item) => Option.toArray(decodeProject(item)))
@@ -1528,6 +1529,7 @@ function mockHandlers(
             )
             .filter((session) => {
               const bookmark = ctx.query["experimental.bookmarked"]
+
               return (
                 bookmark === undefined ||
                 (Predicate.isObject(session.experimental) && session.experimental.bookmarked === true) ===
@@ -1773,11 +1775,11 @@ function mockHandlers(
             }
 
             const bookmark = Option.getOrUndefined(decodeSessionBookmark(ctx.payload))?.experimental.bookmarked
+
             if (bookmark !== undefined) {
-              session.experimental = {
-                ...(Predicate.isObject(session.experimental) ? session.experimental : {}),
-                bookmarked: bookmark,
-              }
+              session.experimental = Predicate.isObject(session.experimental)
+                ? { ...session.experimental, bookmarked: bookmark }
+                : { bookmarked: bookmark }
               state.emit([
                 {
                   id: `evt_bookmark_${ctx.params.sessionID}_${Date.now()}`,

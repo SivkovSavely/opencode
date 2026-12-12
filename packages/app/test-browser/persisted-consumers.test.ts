@@ -16,6 +16,7 @@ test("acknowledged migration survives dirty held cache replication, disposal and
   const subscribers: PersistenceSyncCallback[] = []
   const scope = ServerScope.fromServerKey(ServerConnection.Key.make("https://marker-boundary.example"))
   const platform = { platform: "web" as const, openExternal() {}, async restart() {}, async notify() {} }
+
   const schema = Persistence.withInitial(ServerState, {
     list: [],
     hidden: {},
@@ -24,6 +25,7 @@ test("acknowledged migration survives dirty held cache replication, disposal and
     hostnames: {},
     projects: {},
   })
+
   const make = (scope: ServerScope) =>
     createRoot((dispose) => {
       const [store, setStore] = createStore(
@@ -31,6 +33,7 @@ test("acknowledged migration survives dirty held cache replication, disposal and
           projects: { [scope]: [{ worktree: "/Alpha" }, { worktree: "/Beta" }] },
         }),
       )
+
       const persist = persistStore({
         store,
         setStore,
@@ -56,15 +59,19 @@ test("acknowledged migration survives dirty held cache replication, disposal and
               .forEach((subscriber) => subscriber({ key, newValue: String(newValue), timeStamp: 0 })),
         ],
       })
+
       const index = subscribers.length - 1
+
       return {
         projects: createServerProjects({ scope: () => scope, store, setStore: persist.setStore, platform }),
         persist,
         dispose,
       }
     })
+
   const a = make(scope)
   const b = make(scope)
+
   try {
     expect(a.projects.migrated(1)).toBe(false)
     a.projects.replace(["/Alpha", "/Beta", "/fallback"])
@@ -80,6 +87,7 @@ test("acknowledged migration survives dirty held cache replication, disposal and
     b.dispose()
     const reload = make(scope)
     const other = make(ServerScope.fromServerKey(ServerConnection.Key.make("https://other-marker.example")))
+
     try {
       expect(reload.projects.migrated(1)).toBe(true)
       expect(reload.projects.migrated(2)).toBe(true)
@@ -88,6 +96,7 @@ test("acknowledged migration survives dirty held cache replication, disposal and
       reload.dispose()
       other.dispose()
     }
+
     const legacyScope = ServerScope.fromServerKey(ServerConnection.Key.make("https://legacy-marker.example"))
     documents.set("server", JSON.stringify({ projectListVersion: { [legacyScope]: 3 } }))
     const legacy = make(legacyScope)
@@ -95,6 +104,7 @@ test("acknowledged migration survives dirty held cache replication, disposal and
     legacy.dispose()
     documents.set("server", "{}")
     const legacyReload = make(legacyScope)
+
     try {
       expect(legacyReload.projects.migrated(3)).toBe(true)
     } finally {

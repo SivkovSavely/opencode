@@ -1,4 +1,4 @@
-import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
+import type { ModelRef, OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
 import { timelinePresets } from "@opencode/session-ui/timeline/detail"
 import { base64Encode } from "@opencode/util/encode"
 import { expect, test, type Locator, type Page, type Request } from "@playwright/test"
@@ -38,10 +38,15 @@ const taskDescription = "Inspect child navigation"
 test.use({ viewport: { width: 1440, height: 900 } })
 
 const searchIngresses = ["palette", "sessions", "transcript"] as const
+
 const searchID = "ses_f016_search_descendant"
+
 const searchTitle = "Search descendant"
+
 const searchMessageID = "msg_f016_search"
+
 const searchPartID = `${searchMessageID}:text:0`
+
 const searchText = "needle in the exact descendant part"
 
 for (const ingress of searchIngresses) {
@@ -466,7 +471,8 @@ test("F016 PASS3 blocked child submission preserves running work and its retaine
   expect(interrupts()).toEqual([])
   expect(prompts).toHaveLength(1)
 
-  await stop.click()
+  // Release outside the 400 ms guard against double-clicking Send in the same position.
+  await stop.click({ delay: 400 })
   await expect
     .poll(() => interrupts().map((request) => request.url()))
     .toEqual([`${SERVER}/api/session/${childID}/interrupt?resume=true`])
@@ -712,6 +718,7 @@ for (const history of ["default", "high"] as const) {
         prompt: expect.stringContaining(`Side question ${index}`),
       })
       const child = workspace.sessions.find((session) => session.id === childID)
+
       if (!child) throw new Error("Missing child session fixture")
       Object.assign(child, { model })
       const eventID = `evt_f016_ack_${index}`
@@ -1021,6 +1028,7 @@ for (const pending of ["exact fetch", "native sync"] as const) {
         await expectSessionTitle(page, "Still selected")
         await expect(page).toHaveURL(href)
         await expect(page.locator('[data-slot="titlebar-tabs"] [data-titlebar-tab-slot]')).toHaveCount(3)
+
         for (const server of [SERVER, REMOTE_SERVER])
           await expect(page.locator(`[data-titlebar-tab-link][href="${sessionHref(childID, server)}"]`)).toHaveCount(0)
       } finally {
@@ -1101,6 +1109,7 @@ for (const failure of ["missing", "failed"] as const) {
     }
 
     const rootAPI = sessionAPI(parentID, REMOTE_SERVER)
+
     if (failure === "failed") {
       await page.route(rootAPI, (route) => {
         if (route.request().method() !== "GET") return route.fallback()
@@ -1113,6 +1122,7 @@ for (const failure of ["missing", "failed"] as const) {
         })
       })
     }
+
     const rootFetch = await holdRoute(page, rootAPI, { method: "GET" })
 
     try {
@@ -1130,6 +1140,7 @@ for (const failure of ["missing", "failed"] as const) {
 
       // Changing routes cancels the parent's lookup. Wait for the descendant's own lookup while it is still held.
       await expect.poll(() => rootFetch.requests.some((request) => request !== parentLookup)).toBe(true)
+
       const answered = page.waitForResponse(
         (response) => response.request() !== parentLookup && rootFetch.requests.includes(response.request()),
       )
@@ -1318,6 +1329,7 @@ for (const foreground of [false, true]) {
     const card = tool.getByRole("link")
     await expect(card).toHaveAttribute("href", sessionHref(runningChildID))
     const hint = page.getByRole("button", { name: /move running work to the background/i })
+
     if (foreground) await expect(hint).toBeVisible()
     else await expect(hint).toHaveCount(0)
     await tool.hover()
@@ -1481,6 +1493,7 @@ test("shows parent lineage while the child timeline loads", async ({ page }) => 
   await page.goto(sessionHref(parentID))
   await expectSessionTitle(page, parentTitle)
   await page.locator(`a[href="${sessionHref(childID)}"]`).click()
+
   try {
     await Promise.all([messages.arrived, expect(page).toHaveURL(sessionHref(childID))])
     await Promise.all([
@@ -1490,6 +1503,7 @@ test("shows parent lineage while the child timeline loads", async ({ page }) => 
   } finally {
     messages.release()
   }
+
   await expectSessionTitle(page, taskDescription)
 })
 
@@ -1500,6 +1514,7 @@ test("keeps the parent visible while the child session resolves", async ({ page 
   await expectSessionTitle(page, parentTitle)
 
   await page.locator(`a[href="${sessionHref(childID)}"]`).click()
+
   try {
     await child.arrived
     await Promise.all([expect(page).toHaveURL(sessionHref(parentID)), expectSessionTitle(page, parentTitle)])
@@ -1524,6 +1539,7 @@ test("keeps the parent tab selected while a loaded child session resolves", asyn
   })
 
   await page.locator(`a[href="${sessionHref(childID)}"]`).click()
+
   try {
     await Promise.all([child.arrived, expect(page).toHaveURL(sessionHref(childID))])
     await Promise.all([
@@ -1533,6 +1549,7 @@ test("keeps the parent tab selected while a loaded child session resolves", asyn
   } finally {
     child.release()
   }
+
   await expectSessionTitle(page, taskDescription)
 
   const home = page.getByRole("button", { name: "Home" })
@@ -1722,6 +1739,7 @@ function observeSessionPosts(page: Page) {
   page.on("request", (request) => {
     if (request.method() === "POST" && new URL(request.url()).pathname.startsWith("/api/session/")) posts.push(request)
   })
+
   return posts
 }
 
@@ -1729,7 +1747,7 @@ function expectModelBefore(
   posts: Request[],
   id: string,
   kind: "prompt" | "command" | "client command",
-  model: unknown,
+  model: ModelRef,
 ) {
   const endpoint = { prompt: "/prompt", command: "/command", "client command": "/generate" }[kind]
   const operation = posts.findLastIndex((request) => sessionAPI(id, SERVER, endpoint).test(request.url()))
@@ -1756,8 +1774,11 @@ function descendantHit() {
 
 async function openDescendantSearch(page: Page, ingress: (typeof searchIngresses)[number]) {
   const transcript = ingress === "transcript"
+
   if (ingress === "palette") await page.keyboard.press("ControlOrMeta+Shift+P")
+
   if (transcript) await page.keyboard.press("Control+Shift+f")
+
   const dialog =
     ingress === "sessions"
       ? await openSessionSearch(page)
@@ -1768,9 +1789,11 @@ async function openDescendantSearch(page: Page, ingress: (typeof searchIngresses
   const query = dialog.getByRole("combobox", transcript ? { name: "Search transcript content", exact: true } : {})
   await expect(query).toBeFocused()
   await query.fill(transcript ? "needle" : searchID)
+
   const option = dialog.getByRole("option").filter({
     has: transcript ? page.getByText(searchText, { exact: true }) : page.getByText(searchTitle, { exact: true }),
   })
+
   await expect(option).toHaveCount(1)
   await expect(option).toBeVisible()
 

@@ -6,8 +6,9 @@ import { PlatformProvider } from "../src/runtime/platform/platform"
 
 export function exerciseProjectOwner(initialized: boolean) {
   const key = ServerConnection.Key.make(`https://owner-${initialized}.example`)
+
   const app = createRoot((dispose) => {
-    const context: { servers?: ReturnType<typeof useServers> } = {}
+    let servers: ReturnType<typeof useServers> | undefined
     createComponent(PlatformProvider, {
       value: { platform: "web", openExternal() {}, restart: async () => undefined, notify: async () => undefined },
       get children() {
@@ -17,7 +18,8 @@ export function exerciseProjectOwner(initialized: boolean) {
             return createComponent(ServersProvider, {
               servers: [],
               get children() {
-                context.servers = useServers()
+                servers = useServers()
+
                 return undefined
               },
             })
@@ -25,19 +27,25 @@ export function exerciseProjectOwner(initialized: boolean) {
         })
       },
     })
-    if (!context.servers) throw new Error("Server provider did not initialize")
-    return { servers: context.servers, dispose }
+
+    if (!servers) throw new Error("Server provider did not initialize")
+
+    return { servers, dispose }
   })
+
   try {
     const first = createRoot((dispose) => {
       try {
         const projects = app.servers.projects.forServer(key)
+
         if (initialized) projects.migrated(1)
+
         return projects
       } finally {
         dispose()
       }
     })
+
     const result = createRoot((dispose) => {
       try {
         const projects = app.servers.projects.forServer(key)
@@ -45,12 +53,15 @@ export function exerciseProjectOwner(initialized: boolean) {
         flushPersisted()
         const acknowledged = projects.migrated(1)
         projects.markMigrated(2)
+
         return { same: first === projects, acknowledged }
       } finally {
         dispose()
       }
     })
+
     flushPersisted()
+
     return { ...result, later: app.servers.projects.forServer(key).migrated(2) }
   } finally {
     app.dispose()

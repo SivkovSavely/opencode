@@ -160,6 +160,35 @@ describe("command palette sessions", () => {
     expect(result).toMatchObject([{ sessionID: exact.id, title: exact.title }])
   })
 
+  test("an exact lookup accepts an archived child only under its own ID", async () => {
+    const child = {
+      ...session,
+      id: "ses_12345678901234567890123456",
+      parentID: session.id,
+      time: { ...session.time, archived: 0 },
+    }
+
+    const root = createRoot((dispose) => ({
+      dispose,
+      search: createServerSessionEntries({
+        server: ServerConnection.Key.make("selected-server"),
+        projects: () => [project],
+        load: async () => ({ data: [] }),
+        get: async () => child,
+        untitled: () => "Untitled",
+        category: () => "Sessions",
+        recentCategory: () => "Recent sessions",
+        includeArchived: true,
+      }),
+    }))
+
+    const found = await root.search(child.id)
+    const wrong = await root.search("ses_12345678901234567890123457")
+    root.dispose()
+    expect(found).toMatchObject([{ sessionID: child.id, archived: 0 }])
+    expect(wrong).toEqual([])
+  })
+
   test("the caller's abort cancels a search while it waits and while it fetches", async () => {
     const signals: AbortSignal[] = []
     const fetched = Promise.withResolvers<void>()

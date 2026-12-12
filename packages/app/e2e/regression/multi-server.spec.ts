@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test"
+import { Schema } from "effect"
+import { MockServiceUnavailable } from "../utils/mock-api"
 import {
   NO_PROVIDER,
   REMOTE_SERVER,
@@ -21,6 +23,7 @@ test("F020 native process restart rehydrates the same mounted page without refre
   const requests: string[] = []
   page.on("request", (request) => {
     const url = new URL(request.url())
+
     if (url.origin === backend.origin) requests.push(url.pathname)
   })
   const view = await openNativeSession(page, backend)
@@ -109,23 +112,30 @@ test("F020 a failed native reconnect bootstrap keeps content and offers an in-pa
   let recovering = false
   await page.route(locationURL, (route) => {
     if (route.request().method() !== "GET" || recovering) return route.fallback()
+
     return route.fulfill({
       status: 503,
       headers: { "access-control-allow-origin": appOrigin },
-      json: { _tag: "ServiceUnavailableError", message: "F020 transient bootstrap failure" },
+      json: Schema.encodeSync(MockServiceUnavailable)(
+        new MockServiceUnavailable({ message: "F020 transient bootstrap failure" }),
+      ),
     })
   })
   await backend.restart({ modelName: "F020 After" })
+
   const toast = page
     .locator('[data-testid^="toast-v2-"]')
     .filter({ hasText: `Failed to reload ${backend.origin}` })
     .filter({ hasText: "F020 transient bootstrap failure" })
+
   await expect(toast).toBeVisible()
   await expect(page.locator('[data-timeline-row="UserMessage"]')).toContainText("F020 original native prompt")
   await expect(view.editor).toHaveText("Keep draft through failed bootstrap")
+
   const retried = page.waitForResponse(
     (response) => response.url() === locationURL && response.request().method() === "GET" && response.ok(),
   )
+
   recovering = true
   await toast.getByRole("button", { name: "Try again", exact: true }).click()
   await retried

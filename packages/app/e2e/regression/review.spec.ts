@@ -1923,10 +1923,12 @@ test("safety-skipped turn patches never load details, while unmarked legacy patc
       return "must not reconstruct skipped content"
     },
   })
+
   const panel = page.locator("#review-panel")
   const file = panel.locator('[data-slot="session-review-v2-file-name"]')
   const notice = panel.getByText("Patch omitted by the safety limit", { exact: true })
   const summary = { sessionID: target.id, context: undefined }
+
   const waitForDiff = (context: string | null) =>
     page.waitForResponse((response) => {
       const url = new URL(response.url())

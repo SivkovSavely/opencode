@@ -114,12 +114,14 @@ for (const reversed of [false, true]) {
     const directories = reversed ? [worktree, root] : [root, worktree]
     const draft = "draft_exact_directory"
     const locations: unknown[] = []
+
     const metadata = project({
       id: "proj_exact_directory",
       directory: root,
       name: "ExactDirectory",
       sandboxes: [worktree],
     })
+
     const view = await openDraft(page, {
       name: "ExactDirectory",
       directory: worktree,
@@ -140,6 +142,7 @@ for (const reversed of [false, true]) {
         locations.push(body.location)
       },
     })
+
     const path = page.locator('[data-slot="new-session-location-path"]')
     await expect(path).toHaveText(worktree)
     await newSessionWorktree(page).click()
@@ -584,6 +587,7 @@ test("F015 an unsaved linked-context draft defaults to that checkout, not the pr
   const root = "C:/OpenCode/LinkedDefault"
   const linked = `${root}/.worktrees/current`
   const locations: unknown[] = []
+
   const view = await openDraft(page, {
     name: "LinkedDefault",
     directory: linked,
@@ -594,6 +598,7 @@ test("F015 an unsaved linked-context draft defaults to that checkout, not the pr
       locations.push(body.location)
     },
   })
+
   await expect(page.locator('[data-slot="new-session-location-path"]')).toHaveText(linked)
   await view.editor.fill("Use this linked checkout")
   await submit(page).click()
@@ -607,6 +612,7 @@ test("F015 reopening the production picker discovers external changes without an
   const inventory: WorktreeDirectory[] = [{ directory: root }, { directory: sibling }]
   const locations: unknown[] = []
   let discovered = false
+
   const view = await openDraft(page, {
     name: "ExternalDiscovery",
     worktrees: () => inventory,
@@ -618,6 +624,7 @@ test("F015 reopening the production picker discovers external changes without an
     onSessionCreate: (body) => void locations.push(body.location),
     seed: { settings: { workspaces: { defaultDestination: "local" } } },
   })
+
   await newSessionWorktree(page).click()
   const dialog = page.getByRole("dialog")
   await expect(checkoutOption(page, root)).toBeVisible()
@@ -625,12 +632,14 @@ test("F015 reopening the production picker discovers external changes without an
   await expect(checkoutOption(page, external)).toHaveCount(0)
   await dialog.getByRole("combobox").press("Escape")
   await expect(dialog).toHaveCount(0)
+
   const refreshed = page.waitForResponse(
     (response) =>
       response.url() === `${SERVER}/api/worktree/refresh` &&
       response.request().method() === "POST" &&
       response.request().postDataJSON().projectID === view.projectID,
   )
+
   discovered = true
   await newSessionWorktree(page).click()
   expect((await refreshed).status()).toBe(204)
@@ -646,6 +655,7 @@ test("F015 a pending metadata context keeps the selected checkout through submis
   const linked = `${root}/.worktrees/selected`
   const metadata = project({ id: "proj_context_inventory", directory: root })
   const locations: unknown[] = []
+
   const view = await openDraft(page, {
     name: "ContextInventory",
     project: metadata,
@@ -654,11 +664,13 @@ test("F015 a pending metadata context keeps the selected checkout through submis
       locations.push(body.location)
     },
   })
+
   await newSessionWorktree(page).click()
   await checkoutOption(page, linked).click()
   const path = page.locator('[data-slot="new-session-location-path"]')
   await expect(path).toHaveText(linked)
   const inventory = await holdRoute(page, /\/api\/worktree\?/, { method: "GET" })
+
   try {
     await view.push([
       {
@@ -724,6 +736,7 @@ test("a saved worktree remains the submission destination during the first inven
 test("F015 a late drilled-project inventory cannot replace the current rendered picker", async ({ page }) => {
   const root = "C:/OpenCode/PickerContext"
   const other = "C:/OpenCode/PickerOther"
+
   const projects = [
     project({ id: "proj_picker_context", directory: root }),
     project({ id: "proj_picker_other", directory: other }),
@@ -744,8 +757,10 @@ test("F015 a late drilled-project inventory cannot replace the current rendered 
       locations.push(body.location)
     },
   })
+
   const late = await holdRoute(page, /\/api\/worktree\?projectID=proj_picker_other/, { method: "GET" })
   const dialog = page.getByRole("dialog")
+
   try {
     await newSessionLocation(page).click()
     await dialog
@@ -784,6 +799,7 @@ test("F015 acknowledged preparation reuses the Session only for the unchanged de
   queue.controls.submitAnswer = { status: 503, body: { message: "Synthetic admission refusal" } }
   const creates: { id: unknown; location: unknown }[] = []
   const attempts: string[] = []
+
   const view = await openDraft(page, {
     name: "PreparedDestination",
     worktrees: () => [{ directory: root }, { directory: linked }],
@@ -792,14 +808,17 @@ test("F015 acknowledged preparation reuses the Session only for the unchanged de
     },
     queue: (input) => {
       if (input.action === "submit") attempts.push(input.sessionID)
+
       return queue.handle(input)
     },
     seed: { settings: { workspaces: { defaultDestination: "local" } } },
   })
+
   const queueResponse = () =>
     page.waitForResponse(
       (response) => response.url() === `${SERVER}/api/experimental/queue` && response.request().method() === "POST",
     )
+
   await view.editor.fill("/queue Retry this captured destination")
   const first = queueResponse()
   await view.editor.press("Enter")
@@ -813,18 +832,23 @@ test("F015 acknowledged preparation reuses the Session only for the unchanged de
   await expect.poll(() => attempts.length).toBe(2)
   expect(creates).toHaveLength(1)
   expect(attempts[1]).toBe(attempts[0])
+
   const branch = await holdRoute(
     page,
     /\/api\/vcs\?.*location%5Bdirectory%5D=C%3A%2FOpenCode%2FPreparedDestination%2F\.worktrees%2Fselected(?:&|$)/,
     { method: "GET" },
   )
+
   const arrived = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   queue.controls.beforeSubmit = () => {
     arrived.resolve()
+
     return release.promise
   }
+
   delete queue.controls.submitAnswer
+
   try {
     await newSessionWorktree(page).click()
     await checkoutOption(page, linked).click()
@@ -841,6 +865,7 @@ test("F015 acknowledged preparation reuses the Session only for the unchanged de
     branch.release()
     release.resolve()
   }
+
   await expect.poll(() => queue.entries.length).toBe(1)
   expect(attempts).toEqual([creates[0]?.id, creates[0]?.id, creates[1]?.id])
   expect(creates).toEqual([
@@ -867,7 +892,9 @@ for (const cancel of [false, true])
       page.on("request", (request) => {
         if (request.method() !== "POST") return
         const path = new URL(request.url()).pathname
+
         if (/^\/api\/session\/[^/]+\/interrupt$/.test(path)) interrupts.push(request.url())
+
         if (/^\/api\/session\/[^/]+\/prompt$/.test(path))
           prompts.push({ url: request.url(), text: request.postDataJSON().text })
       })
@@ -887,11 +914,14 @@ for (const cancel of [false, true])
         },
       })
       const first = await holdRoute(page, `${SERVER}/api/session`, { method: "POST" })
+
       const second = await holdRoute(page, /\/api\/fs\/list\?.*location%5Bdirectory%5D=%2Fcheckouts%2Fsecond(?:&|$)/, {
         method: "GET",
       })
+
       const firstText = "Captured first destination"
       const secondText = "Captured second destination"
+
       try {
         await editor(page).fill(firstText)
         await submit(page).click()
@@ -921,6 +951,7 @@ for (const cancel of [false, true])
         await expectPath(page, pending)
         expect(creates).toEqual([{ id: firstID, location: { directory: root } }])
         expect(prompts).toEqual([{ url: `${SERVER}/api/session/${firstID}/prompt`, text: firstText }])
+
         if (cancel) {
           await submit(page).click()
           await expectPath(page, draftHref(secondDraft))
@@ -928,8 +959,10 @@ for (const cancel of [false, true])
           await expect(editor(page)).toHaveText(secondText)
           await expect(locationPath(page)).toHaveText(linked)
         }
+
         second.release()
         expect((await check.response())?.ok()).toBe(true)
+
         if (cancel) await submit(page).click()
         await expect.poll(() => prompts.length).toBe(2)
         const secondPath = new URL(page.url()).pathname
@@ -971,20 +1004,25 @@ for (const [mode, variant] of [
     const queue = queueFixture("ses_f015_selection")
     page.on("request", (request) => {
       const kind = new URL(request.url()).pathname.match(/\/session\/[^/]+\/(prompt|command|shell)$/)?.[1]
+
       if (request.method() === "POST" && kind) requests.push({ kind, body: request.postDataJSON() })
     })
+
     const view = await openDraft(page, {
       name: "NewerSelection",
       provider: provider({ id: "alpha", name: "Alpha" }, { id: "beta", name: "Beta", variants: { high: {} } }),
-      agents: ["build", "plan"].map((id) => ({
-        id,
-        name: id,
-        mode: "primary",
-        hidden: false,
-        request: { settings: {}, headers: {}, body: {} },
-        permissions: [],
-        ...(id === "plan" ? { model: { id: "beta", providerID: "opencode", variant: "high" } } : {}),
-      })),
+      agents: ["build", "plan"].map((id) => {
+        const agent = {
+          id,
+          name: id,
+          mode: "primary",
+          hidden: false,
+          request: { settings: {}, headers: {}, body: {} },
+          permissions: [],
+        }
+
+        return id === "plan" ? { ...agent, model: { id: "beta", providerID: "opencode", variant: "high" } } : agent
+      }),
       commands: [{ name: "review", template: "Review" }],
       onCommand: () => undefined,
       queue: queue.handle,
@@ -996,12 +1034,15 @@ for (const [mode, variant] of [
         prompts.push(body)
       },
     })
+
     const model = page.locator('[data-action="composer-model"]')
+    const label = model.locator("bdi")
     await model.click()
     await page
       .getByRole("dialog", { name: "Select model" })
       .getByRole("button", { name: "Alpha Free", exact: true })
       .click()
+
     // Ordinary submissions have a text-only pending composer. Their controls mount on the live Session;
     // the deferred queue still exposes the draft controls before promotion.
     const admission = await holdRoute(
@@ -1009,23 +1050,22 @@ for (const [mode, variant] of [
       mode === "queue" ? /\/api\/experimental\/queue(?:\?|$)/ : new RegExp(`/api/session/[^/]+/${mode}(?:\\?|$)`),
       { method: "POST" },
     )
+
     try {
       if (mode === "shell") await view.editor.press("!")
-      await view.editor.fill(
-        mode === "command"
-          ? "/review First uses captured Alpha"
-          : mode === "queue"
-            ? "/queue First uses captured Alpha"
-            : "First uses captured Alpha",
-      )
+      const prefix = { command: "/review ", queue: "/queue ", prompt: "", shell: "" }[mode]
+      await view.editor.fill(`${prefix}First uses captured Alpha`)
       await view.editor.press("Enter")
       const request = await admission.arrived
       expect(new URL(request.url()).origin).toBe(SERVER)
+
       if (mode === "queue") await expectPath(page, draftHref(view.draftID))
+
       if (mode !== "queue") {
         await expect(page.locator('[data-component="session-preparing"]')).toHaveCount(0)
-        await expect(model).toHaveText("Alpha")
+        await expect(label).toHaveText("Alpha")
       }
+
       await page.getByRole("button", { name: "Choose agent", exact: true }).click()
       await page.getByRole("menuitemradio", { name: "plan", exact: true }).click()
       await model.click()
@@ -1033,20 +1073,24 @@ for (const [mode, variant] of [
         .getByRole("dialog", { name: "Select model" })
         .getByRole("button", { name: "Beta Free", exact: true })
         .click()
+
       if (variant !== "unset") {
         await view.editor.hover()
         await page.getByRole("button", { name: "Choose model variant", exact: true }).click()
         await page.getByRole("menuitemradio", { name: variant, exact: true }).click()
       }
+
       admission.release()
       expect((await request.response())?.ok()).toBe(true)
+
       if (mode === "queue") {
         await expect.poll(() => queue.entries.length).toBe(1)
         const sessionID = queue.entries[0]!.sessionID
         await expectPath(page, sessionHref(sessionID))
         await expect(page.locator('[data-component="session-preparing"]')).toHaveCount(0)
       }
-      await expect(model).toHaveText("Beta")
+
+      await expect(label).toHaveText("Beta")
       await expect(page.getByRole("button", { name: "Choose model variant", exact: true })).toHaveText(
         variant === "default" ? "default" : "high",
       )
@@ -1055,41 +1099,41 @@ for (const [mode, variant] of [
       await editor(page).press("Enter")
       await expect.poll(() => prompts.length).toBe(mode === "prompt" ? 2 : 1)
       expect(creates).toMatchObject([{ agent: "build", model: { id: "alpha", providerID: "opencode" } }])
+
       if (mode === "prompt")
         expect(prompts[0]).toMatchObject({
           metadata: { agent: "build", model: { modelID: "alpha", providerID: "opencode" } },
           text: "First uses captured Alpha",
         })
+
       if (mode === "command")
         expect(requests[0]).toMatchObject({
           kind: "command",
           body: { name: "review", text: "First uses captured Alpha" },
         })
+
       if (mode === "shell")
         expect(requests[0]).toMatchObject({ kind: "shell", body: { command: "First uses captured Alpha" } })
+
       if (mode === "queue")
         expect(queue.entries[0]).toMatchObject({
           payload: { agent: "build", model: { id: "alpha", providerID: "opencode", variant: "default" } },
         })
+      const beta = { modelID: "beta", providerID: "opencode" }
+      const expectedModel = variant === "default" ? beta : { ...beta, variant: "high" }
       expect(prompts.at(-1)).toMatchObject({
-        metadata: {
-          agent: "plan",
-          model: { modelID: "beta", providerID: "opencode", ...(variant === "default" ? {} : { variant: "high" }) },
-        },
+        metadata: { agent: "plan", model: expectedModel },
         text: "Next uses the newer selection",
       })
-      expect(prompts.at(-1)).toHaveProperty("metadata.model", {
-        modelID: "beta",
-        providerID: "opencode",
-        ...(variant === "default" ? {} : { variant: "high" }),
-      })
+      expect(prompts.at(-1)).toHaveProperty("metadata.model", expectedModel)
+
       if (mode === "prompt" && variant === "high") {
         await page.getByRole("button", { name: "Choose agent", exact: true }).click()
         await page.getByRole("menuitemradio", { name: "build", exact: true }).click()
-        await expect(model).toHaveText("Alpha")
+        await expect(label).toHaveText("Alpha")
         await page.getByRole("button", { name: "Choose agent", exact: true }).click()
         await page.getByRole("menuitemradio", { name: "plan", exact: true }).click()
-        await expect(model).toHaveText("Beta")
+        await expect(label).toHaveText("Beta")
         await expect(page.getByRole("button", { name: "Choose model variant", exact: true })).toHaveText("high")
       }
     } finally {
@@ -1100,6 +1144,7 @@ for (const [mode, variant] of [
 
 test("F015 ordinary preparation transfers newer same-context text without resending it", async ({ page }) => {
   const prompts: unknown[] = []
+
   const view = await openDraft(page, {
     name: "OrdinaryNewerEdit",
     seed: { settings: { workspaces: { defaultDestination: "local" } } },
@@ -1107,7 +1152,9 @@ test("F015 ordinary preparation transfers newer same-context text without resend
       prompts.push(input.body.text)
     },
   })
+
   const creation = await holdRoute(page, `${SERVER}/api/session`, { method: "POST" })
+
   try {
     await view.editor.fill("Send only this original text")
     await submit(page).click()
@@ -1163,6 +1210,7 @@ for (const mode of ["prompt", "command", "shell"] as const) {
           body: request.postDataJSON(),
         })
     })
+
     const view = await openDraft(page, {
       name: "StaleOrdinary",
       draftID: "draft_stale_origin",
@@ -1183,7 +1231,9 @@ for (const mode of ["prompt", "command", "shell"] as const) {
         creates.push({ id: body.id, location: body.location })
       },
     })
+
     const creation = await holdRoute(page, `${SERVER}/api/session`, { method: "POST" })
+
     try {
       if (mode === "shell") await view.editor.press("!")
       await view.editor.fill(mode === "command" ? "/review captured" : "Captured on the original server")
@@ -1205,20 +1255,23 @@ for (const mode of ["prompt", "command", "shell"] as const) {
           "base64",
         ),
       })
+
       const attachment = page
         .locator('[data-component="composer-attachments"]')
         .getByRole("img", { name: "newer-context.png", exact: true })
+
       await expect(attachment).toBeVisible()
       const target = `${SERVER}/api/session/${sessionID}/${mode}`
       const finished = page.waitForResponse(target)
       creation.release()
       expect((await finished).ok()).toBe(mode !== "command")
+
       if (mode === "command") await expect(page.getByText("Failed to send command", { exact: true })).toBeVisible()
       await expectPath(page, draftHref(otherDraft))
       await expect(locationPath(page)).toHaveText(remoteRoot)
       await expect(editor(page)).toHaveJSProperty("innerText", newer)
       await expect(attachment).toBeVisible()
-      await expect(page.getByRole("button", { name: "Test", exact: true })).toBeVisible()
+      await expect(page.getByRole("button", { name: "Test Free", exact: true })).toBeVisible()
       expect(foreign).toEqual([])
       expect(creates).toEqual([{ id: sessionID, location: { directory: view.directory } }])
       expect(requests).toEqual([
@@ -1226,11 +1279,11 @@ for (const mode of ["prompt", "command", "shell"] as const) {
           server: SERVER,
           path: `/api/session/${sessionID}/${mode}`,
           body: expect.objectContaining(
-            mode === "command"
-              ? { name: "review", text: "captured" }
-              : mode === "shell"
-                ? { command: "Captured on the original server" }
-                : { text: "Captured on the original server" },
+            {
+              command: { name: "review", text: "captured" },
+              shell: { command: "Captured on the original server" },
+              prompt: { text: "Captured on the original server" },
+            }[mode],
           ),
         },
       ])
@@ -2017,6 +2070,7 @@ test("F015 Stop prevents late preparation dispatch and removes only its acknowle
   page,
 }) => {
   const removals: unknown[] = []
+
   const mock = await openWorktreeDraft(page, {
     ...pendingDraft,
     worktrees: [{ directory }, { directory: "/checkouts/already-owned" }],
@@ -2024,10 +2078,13 @@ test("F015 Stop prevents late preparation dispatch and removes only its acknowle
       removals.push(input)
     },
   })
+
   const pending = await submitPending(page, mock)
+
   const cleanup = page.waitForResponse(
     (response) => response.url() === `${SERVER}/api/worktree` && response.request().method() === "DELETE",
   )
+
   await submit(page).click()
   await expectPath(page, draftHref(draftID))
   await expect(editor(page)).toHaveText(text)
@@ -2068,7 +2125,7 @@ test("F015 Stop after prompt acknowledgement interrupts only the admitted Sessio
       durable: { aggregateID: pending.sessionID, seq: 1, version: 1 },
       location: { directory: workspace },
       data: { sessionID: pending.sessionID },
-    } as OpenCodeEvent,
+    },
   ])
   await expect(submit(page)).toHaveAccessibleName("Stop")
   const target = `${SERVER}/api/session/${pending.sessionID}/interrupt?resume=true`
@@ -2116,9 +2173,11 @@ test("F015 pending preparation stays on its original server after the draft swit
   await selectRemoteCheckout(page, remoteRoot)
   await editor(page).fill("Keep the second-server draft")
   const requested = `${SERVER}/api/experimental/queue`
+
   const acknowledged = page.waitForResponse(
     (response) => response.url() === requested && response.request().method() === "POST",
   )
+
   mock.worktree.resolve({ status: 200, json: { directory: workspace } })
   const response = await acknowledged
   expect(response.ok()).toBe(true)
@@ -2160,6 +2219,7 @@ test("a late inventory from the old server cannot retarget the new server draft"
   const localRoot = "C:/OpenCode/OldServerInventory"
   const localWorktrees = [{ directory: localRoot }, { directory: `${localRoot}/.worktrees/local-only` }]
   const localCreates: unknown[] = []
+
   const view = await openDraft(page, {
     name: "OldServerInventory",
     worktrees: () => localWorktrees,
@@ -2167,6 +2227,7 @@ test("a late inventory from the old server cannot retarget the new server draft"
       localCreates.push(body.location)
     },
   })
+
   const late = await holdRoute(page, `${SERVER}/api/worktree?projectID=${view.projectID}`, { method: "GET" })
 
   try {

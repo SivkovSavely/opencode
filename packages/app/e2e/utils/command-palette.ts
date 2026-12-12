@@ -29,8 +29,10 @@ export async function observeStalePreview(page: Page, message: string) {
             channel.port1.close()
             channel.port2.close()
           }
+
           channel.port2.postMessage(null)
         }
+
         return body
       })
     }
@@ -69,6 +71,7 @@ export async function openSessionSearch(page: Page) {
   await palette.getByRole("option", { name: "Search sessions", exact: true }).click()
   const dialog = page.getByRole("dialog").filter({ has: page.getByPlaceholder("Search sessions", { exact: true }) })
   await expect(dialog.getByRole("combobox")).toBeFocused()
+
   return dialog
 }
 
@@ -130,8 +133,7 @@ export async function openRuntimeWorkspace(
                 await ready.promise
               } else mutations.push({ server, action })
 
-              return {
-                phase: action === "status" ? "running" : "draining",
+              const status = {
                 available: true,
                 restartSupported: true,
                 lineage: server,
@@ -139,8 +141,9 @@ export async function openRuntimeWorkspace(
                 active: 0,
                 parked: 0,
                 settlementFailures: 0,
-                ...(action === "status" ? {} : { action }),
               }
+
+              return action === "status" ? { ...status, phase: "running" } : { ...status, phase: "draining", action }
             },
           } satisfies MockServerConfig,
         ]

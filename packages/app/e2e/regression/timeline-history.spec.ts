@@ -629,6 +629,7 @@ test.describe("jump to message", () => {
 
           if (intent.startsWith("reopen")) {
             await openJump(page)
+
             if (intent === "reopen-scroll") await dismissWithFramesPaused(page)
             else await page.getByRole("dialog").getByRole("button", { name: "Close" }).click()
           }
@@ -656,6 +657,7 @@ test.describe("jump to message", () => {
           await timelineScroller(page).evaluate((element) => {
             element.scrollTop = 600
           })
+
           if (intent === "reopen-scroll") await page.clock.resume()
           await expect.poll(() => timelineScroller(page).evaluate((element) => element.scrollTop)).toBeGreaterThan(400)
           await expect.poll(() => timelineScroller(page).evaluate((element) => element.scrollTop)).toBeLessThan(1000)

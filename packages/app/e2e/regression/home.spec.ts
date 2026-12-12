@@ -28,6 +28,7 @@ test("F017 a failed tab's late cache write cannot erase another tab's migration 
   await using backend = await startTranscriptServer()
   const headers = { authorization: `Basic ${btoa("opencode:synthetic-f002")}` }
   const second = await context.newPage()
+
   try {
     for (const client of [page, second]) {
       await client.setExtraHTTPHeaders(headers)
@@ -43,6 +44,7 @@ test("F017 a failed tab's late cache write cannot erase another tab's migration 
         legacyProjects: { [backend.origin]: [{ worktree: "/F017/Alpha" }, { worktree: "/F017/Beta" }] },
       })
     }
+
     await page.route(`${backend.origin}/api/experimental/projects`, (route) =>
       route.request().method() === "PATCH"
         ? route.fulfill({
@@ -52,12 +54,14 @@ test("F017 a failed tab's late cache write cannot erase another tab's migration 
           })
         : route.fallback(),
     )
+
     const failed = page.waitForResponse(
       (r) =>
         r.url() === `${backend.origin}/api/experimental/projects` &&
         r.request().method() === "PATCH" &&
         r.status() === 503,
     )
+
     await page.goto("/")
     await failed
     const rows = (client: Page) => client.locator('[data-component="home-project-row"] [data-slot="home-row-label"]')
@@ -65,6 +69,7 @@ test("F017 a failed tab's late cache write cannot erase another tab's migration 
     // Freeze only this owned tab's persistence save timer; pagehide deterministically flushes it later.
     await page.clock.install({ time: new Date("2040-01-01T00:00:00Z") })
     await page.clock.pauseAt(new Date("2040-01-01T00:00:01Z"))
+
     const close = async (client: Page, name: string) => {
       await client
         .locator('[data-component="home-project-row"]')
@@ -74,11 +79,14 @@ test("F017 a failed tab's late cache write cannot erase another tab's migration 
         .click()
       await client.getByRole("menuitem", { name: "Close", exact: true }).click()
     }
+
     await close(page, "Beta")
     await expect(rows(page)).toHaveText(["Alpha"])
+
     const migrated = second.waitForResponse(
       (r) => r.url() === `${backend.origin}/api/experimental/projects` && r.request().method() === "PATCH" && r.ok(),
     )
+
     await second.goto(page.url())
     await migrated
     await expect(rows(second)).toHaveText(["Alpha", "Beta"])
@@ -115,9 +123,12 @@ for (const scenario of ["reconnect", "replicated fallback", "metadata completion
   test(`F017 ${scenario} cannot replace acknowledged native membership`, async ({ page, browser, context }) => {
     await using backend = await startTranscriptServer()
     const headers = { authorization: `Basic ${btoa("opencode:synthetic-f002")}` }
+
     const otherContext =
       scenario === "replicated fallback" ? undefined : await browser.newContext({ serviceWorkers: "block" })
+
     const second = await (otherContext ?? context).newPage()
+
     try {
       for (const client of [page, second]) {
         await client.setExtraHTTPHeaders(headers)
@@ -133,16 +144,21 @@ for (const scenario of ["reconnect", "replicated fallback", "metadata completion
           legacyProjects: { [backend.origin]: [{ worktree: "/F017/Alpha" }, { worktree: "/F017/Beta" }] },
         })
       }
+
       const stream =
         scenario === "reconnect" ? await installSseTransport(second, { server: backend.origin, retry: 1 }) : undefined
+
       const rows = (client: Page) => client.locator('[data-component="home-project-row"] [data-slot="home-row-label"]')
+
       const membership = () =>
         page.request.get(`${backend.origin}/api/experimental/projects`, { headers }).then((r) => r.json())
+
       const close = async (directory: string) => {
         const item = page.locator('[data-component="home-project-row"]').filter({ hasText: directory })
         await item.locator("..").getByRole("button", { name: "More options", exact: true }).click()
         await page.getByRole("menuitem", { name: "Close", exact: true }).click()
       }
+
       await page.goto("/")
       await expect(rows(page)).toHaveText(["Alpha", "Beta"])
       await second.goto(page.url())
@@ -163,19 +179,23 @@ for (const scenario of ["reconnect", "replicated fallback", "metadata completion
         await close("Alpha")
         await expect.poll(membership).toMatchObject({ projects: ["/F017/Beta"] })
         await expect(rows(second)).toHaveText(["Alpha", "Beta"])
+
         const refreshed = second.waitForResponse(
           (r) => r.url() === `${backend.origin}/api/experimental/projects` && r.request().method() === "GET",
         )
+
         await stream.disconnect()
         await stream.waitForConnection({ after: connected.id })
         await refreshed
         await expect(rows(second)).toHaveText(["Beta"])
+
         return
       }
 
       if (scenario === "replicated fallback") {
         const observed = await second.evaluateHandle(() => {
           const labels: string[] = []
+
           const observer = new MutationObserver(() =>
             labels.push(
               Array.from(
@@ -184,9 +204,12 @@ for (const scenario of ["reconnect", "replicated fallback", "metadata completion
               ).join(","),
             ),
           )
+
           observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+
           return { labels, stop: () => observer.disconnect() }
         })
+
         const failed = Promise.withResolvers<void>()
         await page.route(`${backend.origin}/api/experimental/projects`, async (route) => {
           if (route.request().method() !== "PATCH") return route.fallback()
@@ -213,10 +236,12 @@ for (const scenario of ["reconnect", "replicated fallback", "metadata completion
         expect(
           await observed.evaluate((state) => {
             state.stop()
+
             return state.labels.filter((label) => label !== "Alpha,Beta")
           }),
         ).toEqual([])
         await observed.dispose()
+
         return
       }
 
@@ -225,9 +250,11 @@ for (const scenario of ["reconnect", "replicated fallback", "metadata completion
         .filter({ has: page.getByText("Shared F017", { exact: true }) })
         .getByRole("button", { name: "Add project", exact: true })
         .click()
+
       const picker = page
         .getByRole("dialog")
         .filter({ has: page.getByRole("button", { name: "Select folder", exact: true }) })
+
       await expect(picker.getByRole("button", { name: "Select folder", exact: true })).toBeEnabled()
       await picker.getByRole("combobox").fill(backend.directory)
       await picker.getByRole("combobox").press("Enter")
@@ -257,9 +284,11 @@ for (const scenario of ["reconnect", "replicated fallback", "metadata completion
         .filter({ has: page.getByText("Shared F017", { exact: true }) })
         .getByRole("button", { name: "Add project", exact: true })
         .click()
+
       const reopened = page
         .getByRole("dialog")
         .filter({ has: page.getByRole("button", { name: "Select folder", exact: true }) })
+
       await expect(reopened.getByRole("button", { name: "Select folder", exact: true })).toBeEnabled()
       await reopened.getByRole("combobox").fill(backend.directory)
       await reopened.getByRole("combobox").press("Enter")
@@ -314,17 +343,22 @@ test("F017 two isolated browser clients share native durable close, keyboard reo
     }
 
     const rows = (client: Page) => client.locator('[data-component="home-project-row"] [data-slot="home-row-label"]')
+
     const membership = async () => {
       const response = await page.request.get(`${backend.origin}/api/experimental/projects`, { headers })
       expect(response.ok()).toBe(true)
+
       return response.json()
     }
+
     await page.goto("/")
     await expect(rows(page)).toHaveText(["Alpha", "Beta"])
     await expect.poll(membership).toEqual({ projects: ["/F017/Alpha", "/F017/Beta"], revision: 1 })
+
     const navigation = await page.evaluate(
       () => JSON.parse(localStorage.getItem("opencode.global.dat:server") ?? "{}").lastProjectID,
     )
+
     await second.goto(page.url())
     await second.getByRole("button", { name: "Projects", exact: true }).tap()
     await expect(rows(second)).toHaveText(["Alpha", "Beta"])
@@ -343,6 +377,7 @@ test("F017 two isolated browser clients share native durable close, keyboard reo
     expect(
       await page.evaluate(() => {
         const cache = JSON.parse(localStorage.getItem("opencode.global.dat:server") ?? "{}")
+
         return { lastProjectID: cache.lastProjectID, recentlyClosed: cache.recentlyClosed }
       }),
     ).toEqual({ lastProjectID: navigation, recentlyClosed: undefined })
@@ -465,6 +500,7 @@ test("Home projects, utility rows, search and recent sessions show keyboard focu
 for (const away of ["another server", "session"]) {
   test(`Home Bookmarks refreshes an inactive origin after its unknown-session bookmark event (${away})`, async ({ page }) => {
     let bookmarkReads = 0
+
     const workspace = await mockWorkspace(page, {
       name: "InactiveOwner",
       sessions: [{ id: "ses_inactive_existing", title: "Existing A", experimental: { bookmarked: true } }],
@@ -473,6 +509,7 @@ for (const away of ["another server", "session"]) {
         if (bookmarked) bookmarkReads++
       },
     })
+
     await mockRemoteServer(page, { name: "Owner B" })
     await seed(page, {
       servers: [{ url: SERVER, name: "Owner A" }, { url: REMOTE_SERVER, name: "Owner B" }],
@@ -480,12 +517,15 @@ for (const away of ["another server", "session"]) {
     await page.goto("/")
     await page.getByRole("button", { name: "Bookmarks · Owner A", exact: true }).press("Enter")
     await expect(row(page, "Existing A")).toBeVisible()
+
     if (away === "another server")
       await page.getByRole("button", { name: "Bookmarks · Owner B", exact: true }).press("Enter")
+
     if (away === "session") {
       await page.locator('[data-slot="titlebar-tabs"] a').filter({ hasText: "Existing A" }).click()
       await expectPath(page, sessionHref("ses_inactive_existing"))
     }
+
     const added = session({
       id: "ses_inactive_unknown_bookmark",
       title: "Previously unloaded A bookmark",
@@ -493,6 +533,7 @@ for (const away of ["another server", "session"]) {
       projectID: workspace.projectID,
       experimental: { bookmarked: true },
     })
+
     workspace.sessions.push(added)
     workspace.sessions[0].title = "A event processed"
     await workspace.push([
@@ -512,6 +553,7 @@ for (const away of ["another server", "session"]) {
       },
     ])
     await expect(page.locator('[data-slot="titlebar-tabs"] a').filter({ hasText: "A event processed" })).toBeVisible()
+
     if (away === "session") await page.getByRole("button", { name: "Home", exact: true }).click()
     await page.getByRole("button", { name: "Bookmarks · Owner A", exact: true }).press("Enter")
     await expect(row(page, "Previously unloaded A bookmark")).toBeVisible()
@@ -554,23 +596,30 @@ for (const pending of [false, true]) {
     const search = page.getByRole("textbox", { name: /Search sessions/ })
     hold = pending
     await search.fill(id)
+
     if (pending) await arrived.promise
+
     if (!pending) await expect(page.getByRole("option").filter({ hasText: "Local exact bookmark" })).toBeVisible()
+
     const cancelled = pending
       ? page.waitForEvent(
           "requestfailed",
           (request) => request.method() === "GET" && request.url() === `${SERVER}/api/session/${id}`,
         )
       : undefined
+
     await page.getByRole("button", { name: "Bookmarks · Owner B", exact: true }).press("Enter")
     await search.focus()
     await expect(search).toHaveValue(id)
+
     if (!pending) {
       await expect(page.getByText(/No sessions found/)).toBeVisible()
       await expect(page.getByRole("option")).toHaveCount(0)
       await expect(page.locator('[data-slot="titlebar-tabs"] a').filter({ hasText: "Local exact bookmark" })).toHaveCount(0)
+
       return
     }
+
     const remote = page.getByRole("option").filter({ hasText: "Remote exact bookmark" })
     // The new owner's lookup must finish even while the old owner's request is held.
     await expect(remote).toBeVisible()
@@ -590,6 +639,7 @@ test("Home Bookmarks refetches an initial uncached snapshot invalidated by an un
   const arrived = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   let reads = 0
+
   const workspace = await mockWorkspace(page, {
     name: "BookmarkOverlap",
     sessions: [{ id: "ses_overlap_existing_root", title: "Existing root" }],
@@ -599,11 +649,13 @@ test("Home Bookmarks refetches an initial uncached snapshot invalidated by an un
       await release.promise
     },
   })
+
   await seed(page, { tabs: ["ses_overlap_existing_root"] })
   await page.goto("/")
   await expect(row(page, "Existing root")).toBeVisible()
   await page.getByRole("button", { name: "Bookmarks", exact: true }).click()
   await arrived.promise
+
   const added = session({
     id: "ses_overlap_previously_unloaded",
     title: "New remote bookmark",
@@ -611,6 +663,7 @@ test("Home Bookmarks refetches an initial uncached snapshot invalidated by an un
     projectID: workspace.projectID,
     experimental: { bookmarked: true },
   })
+
   workspace.sessions.push(added)
   await workspace.push([
     {
@@ -638,12 +691,14 @@ test("Home Bookmarks refetches an initial uncached snapshot invalidated by an un
 test("Home Bookmarks exact-ID search excludes unmarked roots and children across collection changes", async ({ page }) => {
   const marked = { id: "ses_exact_marked_root_12345", title: "Exact marked root", experimental: { bookmarked: true } }
   const plain = { id: "ses_exact_unmarked_root_12345", title: "Exact unmarked root" }
+
   const child = {
     id: "ses_exact_marked_child_12345",
     title: "Exact marked child",
     parentID: marked.id,
     experimental: { bookmarked: true },
   }
+
   const arrived = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   let hold = false
@@ -694,6 +749,7 @@ for (const viewport of [
     page,
   }) => {
     await page.setViewportSize(viewport)
+
     const keeper = {
       id: "ses_bookmark_keeper",
       title: "Old bookmark keeper",
@@ -702,6 +758,7 @@ for (const viewport of [
       projectID: "proj_closed",
       experimental: { bookmarked: true },
     }
+
     await mockWorkspace(page, {
       name: "Bookmarks",
       sessions: [
@@ -717,6 +774,7 @@ for (const viewport of [
     })
     await page.goto("/")
     await expect(page.getByRole("textbox", { name: /Search sessions/ })).toBeEditable()
+
     if (viewport.width < 1024) await page.getByRole("button", { name: "Projects", exact: true }).click()
     await page.getByRole("button", { name: "Bookmarks", exact: true }).click()
     await expect(page.getByRole("region", { name: "Bookmarks", exact: true })).toBeVisible()
@@ -737,28 +795,35 @@ for (const viewport of [
     await page.keyboard.press("Control+Shift+P")
     const palette = page.getByRole("dialog")
     await palette.getByRole("combobox").fill("Remove bookmark")
+
     const removed = page.waitForResponse(
       (response) => response.request().method() === "PATCH" && response.url().includes(`/session/${keeper.id}`),
     )
+
     await palette.getByRole("option", { name: /Remove bookmark/ }).click()
     expect((await removed).ok()).toBe(true)
     await expect(palette).toBeHidden()
     await page.keyboard.press("Control+Shift+P")
     await palette.getByRole("combobox").fill("bookmark")
     await expect(palette.getByRole("option", { name: "Bookmark session", exact: true })).toBeVisible()
+
     const added = page.waitForResponse(
       (response) => response.request().method() === "PATCH" && response.url().includes(`/session/${keeper.id}`),
     )
+
     await palette.getByRole("option", { name: "Bookmark session", exact: true }).click()
     expect((await added).ok()).toBe(true)
     await expect(palette).toBeHidden()
+
     if (viewport.width >= 1024) {
       await page.reload()
       await expect(page.locator('[data-component="composer-editor"]')).toBeEditable()
     }
+
     await page.keyboard.press("Control+Shift+P")
     await palette.getByRole("combobox").fill("Remove bookmark")
     await palette.getByRole("option", { name: /Remove bookmark/ }).click()
+
     if (viewport.width < 1024) await page.getByRole("button", { name: "Tabs", exact: true }).click()
     await page.getByRole("button", { name: "Home", exact: true }).click()
     await expect(page.getByText("No bookmarked sessions", { exact: true })).toBeVisible()

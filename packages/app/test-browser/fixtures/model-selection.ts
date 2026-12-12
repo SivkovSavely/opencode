@@ -29,6 +29,7 @@ Bun.plugin({
 })
 
 type Commit = {
+  parentID?: string
   title?: string
   time?: { updated?: number }
   metadata?: { step?: number }
@@ -131,6 +132,7 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
     connection: "connected",
     locationLoads: 0,
     route: { id: "ses_a" as string | undefined },
+    messages: new Array<{ type: "user" | "model-switched" | "agent-switched" }>(),
     agents: input.agents ?? [agent("build"), agent("plan")],
     config: input.config,
     sessions: Object.fromEntries([["ses_a", input.session]]),
@@ -185,7 +187,7 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
       favorite: () => preferences.favorite,
     },
     data: {
-      session: { get: (id: string) => state.sessions[id] },
+      session: { get: (id: string) => state.sessions[id], message: { list: () => state.messages } },
       location: {
         agent: { list: () => state.agents, sync: async () => undefined },
         config: {
@@ -290,6 +292,51 @@ test("restores durable agents even when the agent selector is hidden", () => {
   const { local } = f.mount()
   expect(local.agent.visible()).toBe(false)
   expect(selection(local)).toEqual({ agent: "plan", model: "b", variant: "high" })
+})
+
+test("child history yields to newer switches per field, without inheriting root variants", () => {
+  const f = fixture({ session: { ...durable("a", undefined, "plan"), parentID: "parent" }, preferred: "high" })
+  const { local } = f.mount()
+  f.set("messages", [{ type: "user" }])
+  local.session.restore({ sessionID: "ses_a", agent: "build", model: { ...key("b"), variant: "low" } })
+  expect(selection(local)).toEqual({ agent: "build", model: "b", variant: "low" })
+  f.set("messages", 1, { type: "model-switched" })
+  expect(selection(local)).toEqual({ agent: "build", model: "a", variant: undefined })
+  expect(local.model.child?.()).toEqual({ unavailable: false, variant: "default" })
+  f.set("messages", 2, { type: "agent-switched" })
+  expect(local.agent.current()?.name).toBe("plan")
+})
+
+test("a child pick survives external changes and command echoes without changing sibling defaults", () => {
+  const f = fixture({ session: { ...durable("a"), parentID: "parent" }, preferred: "high" })
+  const { local } = f.mount()
+  local.model.set(key("b"))
+  local.model.variant.set("low")
+  f.set("sessions", "ses_a", durable("c", "high"))
+  f.emit("session.model.selected")
+  expect(selection(local)).toEqual({ agent: "build", model: "b", variant: "low" })
+  local.model.trackSessionCommit?.("ses_a", { agent: "build", model: key("b"), variant: "low" })
+  f.set("sessions", "ses_a", durable("b", "low"))
+  f.emit("session.model.selected")
+  f.emit("session.model.selected")
+  f.set("sessions", "ses_b", { ...durable("a"), parentID: "parent" })
+  f.set("route", "id", "ses_b")
+  expect(local.model.child?.()).toEqual({ unavailable: false, variant: "default" })
+  f.set("route", "id", "ses_a")
+  local.session.restore({ sessionID: "ses_a", agent: "plan", model: key("a") })
+  expect(selection(local)).toEqual({ agent: "build", model: "b", variant: "low" })
+  f.set("sessions", "ses_a", durable("b", "high"))
+  f.set("messages", [{ type: "user" }, { type: "model-switched" }])
+  f.emit("session.model.selected")
+  expect(selection(local)).toEqual({ agent: "plan", model: "b", variant: "high" })
+})
+
+test("missing child identities stay unavailable rather than selecting a default", () => {
+  const f = fixture({ session: { ...durable("unlisted", "high", "missing"), parentID: "parent" } })
+  const { local } = f.mount()
+  expect(local.agent.current()).toBeUndefined()
+  expect(local.model.current()).toBeUndefined()
+  expect(local.model.child?.()).toEqual({ unavailable: true, variant: "high" })
 })
 
 test("waits for initial configuration and reloads it after reconnecting", () => {

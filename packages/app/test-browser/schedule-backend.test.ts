@@ -25,6 +25,7 @@ setTimeout(() => process.exit(1), 15000)
     process.env.BUN_BINARY = binary
 
     await expect(scheduleBackend()).rejects.toThrow("Owned child identity mismatch")
+    // SAFETY: the dummy above is the only writer in this private directory and writes both fields before readiness.
     const child = (await Bun.file(marker).json()) as { pid: number; directory: string }
     expect(child.pid).toBeGreaterThan(0)
     expect(path.basename(child.directory)).toStartWith("f035-native-ui-")

@@ -106,12 +106,15 @@ export async function startTranscriptServer(options: NativeFixtureOptions = {}) 
     })
     child.once("error", ready.reject)
     child.once("exit", (code) => ready.reject(new Error(`Fixture exited ${code}; ${root}/server.log`)))
+
     return { child, ready: ready.promise }
   }
 
   const state = { current: launch(0, options) }
+
   const stop = async () => {
     const child = state.current.child
+
     if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
     const ended = once(child, "exit")
     child.kill("SIGTERM")
@@ -132,6 +135,7 @@ export async function startTranscriptServer(options: NativeFixtureOptions = {}) 
 
   try {
     const origin = await state.current.ready
+
     return {
       origin,
       directory: `${root}/home`,
@@ -142,6 +146,7 @@ export async function startTranscriptServer(options: NativeFixtureOptions = {}) 
         await stop()
         state.current = launch(Number(new URL(origin).port), next)
         const restarted = await state.current.ready
+
         if (restarted !== origin) throw new Error(`Fixture origin changed: ${origin} -> ${restarted}`)
       },
       [Symbol.asyncDispose]: close,
@@ -161,12 +166,14 @@ export async function openNativeSession(
     baseUrl: backend.origin,
     headers: { authorization: `Basic ${btoa("opencode:synthetic-f002")}` },
   })
+
   const session = await api.session.create({
     title: "F020 native session",
     agent: "build",
     model: { providerID: "f020", id: "native" },
     location: { directory: backend.directory },
   })
+
   await api.session.prompt({ sessionID: session.id, text: "F020 original native prompt" })
   await api.experimental.session.wait({ sessionID: session.id })
   await mockOpenCodeServer(page, {
@@ -192,5 +199,6 @@ export async function openNativeSession(
     },
   })
   await page.goto(sessionHref(session.id, backend.origin))
+
   return { api, session, editor: page.locator('[data-component="composer-editor"]') }
 }

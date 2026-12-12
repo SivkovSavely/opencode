@@ -374,6 +374,7 @@ export async function interruptNextMessagePage(page: Page, mode: "failure" | "st
 
     if (!cursor || query.get("type") !== "user") return route.fallback()
     await page.unroute(pattern)
+
     const failed = (event: typeof request) => {
       if (event !== request) return
       page.off("requestfailed", failed)

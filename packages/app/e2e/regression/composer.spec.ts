@@ -23,16 +23,19 @@ test("F020 native admission survives a lost response without duplicating input o
 }, testInfo) => {
   await using backend = await startTranscriptServer({ modelName: "F020 Original" })
   await using other = await startTranscriptServer({ modelName: "F020 Other" })
+
   const otherAPI = OpenCode.make({
     baseUrl: other.origin,
     headers: { authorization: `Basic ${btoa("opencode:synthetic-f002")}` },
   })
+
   const otherSession = await otherAPI.session.create({
     title: "F020 other server",
     agent: "build",
     model: { providerID: "f020", id: "native" },
     location: { directory: other.directory },
   })
+
   const view = await openNativeSession(page, backend, { backend: other, sessionID: otherSession.id })
   const admitted = Promise.withResolvers<SessionPromptOutput>()
   const release = Promise.withResolvers<void>()
@@ -42,12 +45,15 @@ test("F020 native admission survives a lost response without duplicating input o
     attempts.push(route.request().postDataJSON())
     const response = await route.fetch({ maxRetries: 0 })
     expect(response.ok()).toBe(true)
+
     if (attempts.length === 1) {
       const receipt: { data: SessionPromptOutput } = await response.json()
       admitted.resolve(receipt.data)
       await release.promise
+
       return route.abort("connectionreset")
     }
+
     await route.fulfill({ response })
     retried.resolve()
   })
@@ -56,6 +62,7 @@ test("F020 native admission survives a lost response without duplicating input o
   await page.getByRole("button", { name: "Send", exact: true }).click()
   const receipt = await admitted.promise
   const draft = "New server draft  \nnot the old submission"
+
   try {
     expect(receipt).toMatchObject({ sessionID: view.session.id, type: "user", payload: { text } })
     await view.api.experimental.session.wait({ sessionID: view.session.id })
@@ -70,6 +77,7 @@ test("F020 native admission survives a lost response without duplicating input o
   } finally {
     release.resolve()
   }
+
   await retried.promise
   await expect(view.editor).toHaveJSProperty("innerText", draft)
   await expect(page.locator('[data-action="composer-model"]')).toContainText("F020 Other")
@@ -180,7 +188,7 @@ for (const newTimeline of [false, true]) {
     await view.editor.fill("Keep draft @Retry")
     await page
       .locator('[data-component="composer-suggestions"]')
-      .getByRole("button", { name: /Retry context/ })
+      .getByRole("option", { name: /Retry context/ })
       .click()
     await page.locator('input[type="file"]').setInputFiles({
       name: "diagram.png",
@@ -204,11 +212,13 @@ for (const newTimeline of [false, true]) {
       )
 
     const content = await imageContent()
+
     const response = page.waitForResponse(
       (response) =>
         response.request().method() === "POST" &&
         new URL(response.url()).pathname === `/api/experimental/session/${id}/retry`,
     )
+
     await retry.click()
     await expect.poll(() => requests.length).toBe(1)
     expect(requests).toEqual([{ sessionID: id, directory, ...tuple }])

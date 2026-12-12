@@ -465,8 +465,10 @@ for (const failure of ["malformed", "wrong-session", "rejected"] as const) {
     const release = Promise.withResolvers<void>()
     mock.durable.controls.beforeSubmit = () => {
       arrived.resolve()
+
       return release.promise
     }
+
     mock.durable.controls.submitAnswer =
       failure === "rejected"
         ? undefined
@@ -487,6 +489,7 @@ for (const failure of ["malformed", "wrong-session", "rejected"] as const) {
                     },
             },
           })
+
     if (failure === "rejected")
       mock.durable.controls.afterSubmit = { status: 503, body: { message: "Admission acknowledged only on retry" } }
     const view = await openQueue(page, mock)
@@ -502,11 +505,13 @@ for (const failure of ["malformed", "wrong-session", "rejected"] as const) {
     await expect(view.input).toHaveText("/queue captured input")
     delete mock.durable.controls.submitAnswer
     delete mock.durable.controls.afterSubmit
+
     if (failure === "rejected") {
       expect(mock.durable.entries).toHaveLength(1)
       await page.reload()
       await expect(view.input).toHaveText("/queue captured input")
     }
+
     await view.input.press("Enter")
     await expect(page.getByText("Queued", { exact: true })).toBeVisible()
     await expect(view.input).toHaveText("")
@@ -655,8 +660,10 @@ test("F007 held admission captures its payload while concurrent text survives", 
   const release = Promise.withResolvers<void>()
   mock.durable.controls.beforeSubmit = () => {
     arrived.resolve()
+
     return release.promise
   }
+
   const view = await openQueue(page, mock)
   await view.input.fill("/queue original")
   await view.input.press("Enter")
@@ -729,11 +736,13 @@ test("F007 worktree admission reuses creation on retry and invalidates it when t
   const durable = queueFixture("new-worktree-session")
   durable.controls.submitAnswer = { status: 503, body: { message: "not acknowledged" } }
   const model = { id: "queue-model", name: "Queue Model" }
+
   const view = await openWorktreeDraft(page, {
     name: "QueueWorktree",
     provider: provider(model),
     queue: durable.handle,
   })
+
   const workspace = "C:/OpenCode/QueueWorktree-disposable"
   view.worktree.resolve({ status: 200, json: { directory: workspace } })
   await view.editor.fill("/queue retained worktree input")
@@ -763,6 +772,7 @@ for (const name of ["start", "stop", "flush", "clear"] as const)
     const durable = queueFixture(sessionID)
     const actions: string[] = []
     const model = { id: "queue-model", name: "Queue Model" }
+
     const view = await openSession(page, {
       name: "QueueControlAcknowledgment",
       sessions: [{ id: sessionID, model: { id: model.id, providerID: "opencode" } }],
@@ -770,19 +780,23 @@ for (const name of ["start", "stop", "flush", "clear"] as const)
       queue: async (input) => {
         if (input.action === "snapshot") return durable.handle(input)
         actions.push(input.action)
+
         if (input.action === "resume")
           return { status: 200, body: { data: { ...durable.snapshot(), sessionID: "ses_foreign" } } }
+
         if (input.action === "flush") return { status: 200, body: { error: { message: "Resolved error" } } }
+
         return name === "stop"
           ? { status: 200, body: { data: {} } }
           : { status: 503, body: { message: "Control unavailable" } }
       },
     })
+
     await view.editor.fill(`/queue ${name}`)
     await view.editor.press("Enter")
     await expect(page.getByText("Failed to send command", { exact: true })).toBeVisible()
     await expect(view.editor).toHaveText(`/queue ${name}`)
-    expect(actions).toEqual([name === "start" ? "resume" : name === "flush" ? "flush" : "update"])
+    expect(actions).toEqual([{ start: "resume", stop: "update", flush: "flush", clear: "update" }[name]])
     await expect(page.getByRole("dialog", { name: "Manage queue" })).toHaveCount(0)
   })
 
@@ -856,6 +870,7 @@ test("F007 queue manager outer container and controls fit short landscape and na
   await view.input.press("Enter")
   const manager = page.getByRole("dialog", { name: "Manage queue" })
   await expect(manager.getByRole("article")).toHaveCount(12)
+
   for (const viewport of [
     { width: 900, height: 390 },
     { width: 900, height: 320 },
@@ -867,6 +882,7 @@ test("F007 queue manager outer container and controls fit short landscape and na
         manager.evaluate((element) => {
           const container = element.closest('[data-slot="dialog-container"]')
           const bounds = container?.getBoundingClientRect()
+
           return (
             !!bounds &&
             bounds.top >= 0 &&
@@ -881,10 +897,12 @@ test("F007 queue manager outer container and controls fit short landscape and na
     await expect(manager.getByRole("button", { name: "Close", exact: true })).toBeInViewport({ ratio: 1 })
     await manager.getByRole("button", { name: "Pause queue" }).scrollIntoViewIfNeeded()
     await expect(manager.getByRole("button", { name: "Pause queue" })).toBeInViewport({ ratio: 1 })
+
     const last = manager
       .getByRole("article")
       .filter({ hasText: "queued row 11" })
       .getByRole("button", { name: "Delete", exact: true })
+
     await last.scrollIntoViewIfNeeded()
     await expect(last).toBeInViewport({ ratio: 1 })
   }
@@ -902,6 +920,7 @@ test("F007 disposable native F006 admission round trips through the real manager
   expect(info.ok()).toBe(true)
   const session = await info.json()
   scope.projectID = session.data.projectID
+
   const admission = await request.post(`${backend.origin}/api/experimental/queue`, {
     headers,
     data: {
@@ -919,6 +938,7 @@ test("F007 disposable native F006 admission round trips through the real manager
       },
     },
   })
+
   expect(admission.ok()).toBe(true)
   await page.setExtraHTTPHeaders(headers)
   await seed(page, {
@@ -937,6 +957,7 @@ test("F007 disposable native F006 admission round trips through the real manager
   const read = await request.get(`${backend.origin}/api/experimental/queue?${new URLSearchParams(scope)}`, { headers })
   expect(read.ok()).toBe(true)
   expect((await read.json()).data.items).toEqual([])
+
   const retry = await request.post(`${backend.origin}/api/experimental/queue`, {
     headers,
     data: {
@@ -954,6 +975,7 @@ test("F007 disposable native F006 admission round trips through the real manager
       },
     },
   })
+
   expect(retry.ok()).toBe(true)
   expect((await retry.json()).data).toMatchObject({ id: "f007-native-browser", state: "deleted" })
 })
@@ -965,6 +987,7 @@ test("F007 new draft rejects management without creating a session and reuses it
   durable.controls.submitAnswer = { status: 503, body: { message: "not acknowledged" } }
   const creates: unknown[] = []
   const model = { id: "queue-model", name: "Queue Model" }
+
   const view = await openDraft(page, {
     name: "Queue new draft",
     provider: provider(model),
@@ -973,6 +996,7 @@ test("F007 new draft rejects management without creating a session and reuses it
       creates.push(body)
     },
   })
+
   await view.editor.fill("/queue list")
   await view.editor.press("Enter")
   await expect(page.getByText("Select a session to manage its queue.", { exact: true })).toBeVisible()
@@ -988,8 +1012,10 @@ test("F007 new draft rejects management without creating a session and reuses it
   delete durable.controls.submitAnswer
   durable.controls.beforeSubmit = () => {
     arrived.resolve()
+
     return release.promise
   }
+
   await view.editor.press("Enter")
   await arrived.promise
   await view.editor.fill("draft typed during admission")
@@ -1016,10 +1042,12 @@ test("F007 list is pending-only and bounded; indexed clear binds original IDs an
   await view.input.fill("/queue list")
   await view.input.press("Enter")
   await expect(page.getByText("4 pending queued entries", { exact: true })).toBeVisible()
+
   const description = page.getByText(
     "1. first line\n2. second\n3. third\nMore entries are available in Manage queue.",
     { exact: true },
   )
+
   await expect(description).toBeVisible()
   await expect(description).toHaveCSS("white-space", "pre-line")
   await view.input.fill("/queue clear 1 3")
@@ -1053,6 +1081,7 @@ test("F007 actual legacy browser storage imports sequentially after catalog and 
       ? { status: 503, body: { message: "retain unacknowledged source" } }
       : undefined
   await seed(page, { storage: { "followup.v1": source } })
+
   const view = await openSession(page, {
     name: "SessionQueueRegression",
     directory,
@@ -1062,6 +1091,7 @@ test("F007 actual legacy browser storage imports sequentially after catalog and 
     commands: [{ name: "review", description: "Review fixture", template: "fixture $ARGUMENTS" }],
     skills: [{ id: "skill_legacy_research", name: "research", path: "/fixture/research/SKILL.md", content: "fixture" }],
   })
+
   await expect(
     page.getByText("Could not import the remaining browser queue. Its source and attachments have been kept.", {
       exact: true,
@@ -1170,6 +1200,7 @@ test("F007 authoritative pending attachment roots lose their outline on a matchi
   page,
 }) => {
   const id = Schema.decodeUnknownSync(SessionMessage.ID)("msg_authoritative_attachments")
+
   const mock = createQueueMock(
     [],
     [
@@ -1190,6 +1221,7 @@ test("F007 authoritative pending attachment roots lose their outline on a matchi
       },
     ],
   )
+
   mock.durable.entries.push({ ...mock.durable.add("attachment-receipt", "", "steer"), messageID: id })
   mock.durable.entries.shift()
   const view = await openQueue(page, mock)
@@ -1236,8 +1268,10 @@ test("F007 late acknowledgment preserves another session and its delayed Manage 
   const release = Promise.withResolvers<void>()
   durable.controls.beforeSubmit = () => {
     arrived.resolve()
+
     return release.promise
   }
+
   const view = await openSession(page, {
     name: "Queue switching",
     provider: provider({ id: "queue-model", name: "Queue Model" }),
@@ -1247,6 +1281,7 @@ test("F007 late acknowledgment preserves another session and its delayed Manage 
       { id: "ses_other_queue", title: "Other queue" },
     ],
   })
+
   await view.editor.fill("/queue origin input")
   await view.editor.press("Enter")
   await arrived.promise
@@ -1273,8 +1308,10 @@ test("F007 held initial queue read does not suspend editing, rereads a racing ev
   durable.controls.beforeSnapshot = () => {
     reads++
     arrived.resolve()
+
     return reads === 1 ? release.promise : Promise.resolve()
   }
+
   await mockWorkspace(page, {
     name: "Queue reconnect",
     queue: durable.handle,
@@ -2182,6 +2219,7 @@ for (const [action, failure] of [
       ["Retain the failed strict steer"],
       [{ id: "msg_queue_delivered", type: "user", text: "First prompt", time: { created: 1 } }],
     )
+
     const messageID = Schema.decodeUnknownSync(SessionMessage.ID)("msg_strict_timeline")
     mock.rows[0].id = messageID
     mock.rows[0].delivery = "steer"
@@ -2367,10 +2405,12 @@ for (const delivery of ["steer", "queue"] as const) {
     await expect(transcript.getByText("A1: I will inspect the current implementation.", { exact: true })).toBeVisible()
     await expect(thinking).toHaveCount(0)
     await expect(view.input).toBeEditable()
+
     if (delivery === "steer") {
       await view.input.fill(followUp)
       await view.input.press("Enter")
     }
+
     await expect.poll(() => mock.rows.map((row) => row.delivery)).toEqual([delivery])
     await expect(view.input).toHaveText("")
 
@@ -2422,6 +2462,7 @@ for (const delivery of ["steer", "queue"] as const) {
 
     const meta = pending.locator('[data-slot="user-message-meta"]')
     const clock = meta.locator('[data-slot="user-message-meta-item"]').filter({ hasText: /^\d{2}:\d{2}:\d{2}$/ })
+
     if (colors) {
       // A pending steer is grey, switches to it without a transition, and keeps its Pending row in view without hover.
       await expect(bubble).toHaveCSS("background-color", colors.pending.background)
@@ -2434,6 +2475,7 @@ for (const delivery of ["steer", "queue"] as const) {
       })
       await bubble.evaluate((element) => (element.dataset.deliveryMarker = "pending"))
     }
+
     const creationTime = colors ? await clock.innerText() : undefined
 
     // The next assistant step still belongs to U1: U2 has been admitted, not delivered.

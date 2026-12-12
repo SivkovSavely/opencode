@@ -1,4 +1,9 @@
-import { expect, story } from "../../stories/playwright/story"
+import { Schema } from "effect"
+import { expect, test } from "../../lab/playwright/test"
+
+const unauthorized = Schema.TaggedStruct("UnauthorizedError", {})
+
+const rejected = Schema.TaggedStruct("InvalidRequestError", { message: Schema.String })
 
 const status = {
   phase: "running",
@@ -11,7 +16,7 @@ const status = {
   settlementFailures: 0,
 }
 
-story("confirmation submits once and reports the effective opposite action", async ({ mount, page }) => {
+test("confirmation submits once and reports the effective opposite action", async ({ mount, page }) => {
   const reply = Promise.withResolvers<void>()
   const mutations: string[] = []
   await page.route(/\/api\/experimental\/runtime(?:\/restart)?$/, async (route) => {
@@ -28,6 +33,7 @@ story("confirmation submits once and reports the effective opposite action", asy
   )
   const confirm = dialog.getByRole("button", { name: "Restart server when safe", exact: true })
   await expect(confirm).toBeEnabled()
+
   try {
     await confirm.evaluate((button: HTMLButtonElement) => {
       // Deliver both activations in one task, including one already queued before the button disables.
@@ -40,18 +46,20 @@ story("confirmation submits once and reports the effective opposite action", asy
   } finally {
     reply.resolve()
   }
+
   await expect(dialog.getByRole("status")).toContainText("Effective action: shutdown")
   await expect(dialog.getByRole("status")).toContainText("not yet complete")
   expect(mutations).toEqual(["http://f010-a.invalid/api/experimental/runtime/restart"])
 })
 
 for (const action of ["restart", "shutdown"]) {
-  story(`cancel ${action} has no mutation`, async ({ mount, page }) => {
+  test(`cancel ${action} has no mutation`, async ({ mount, page }) => {
     const mutations: string[] = []
     await page.route(/\/api\/experimental\/runtime(?:\/(?:restart|shutdown))?$/, async (route) => {
       if (route.request().method() !== "GET") mutations.push(route.request().url())
       await route.fulfill({ json: { data: status } })
     })
+
     if (action === "shutdown") await page.setViewportSize({ width: 390, height: 340 })
     await mount("app-runtime-lifecycle--confirmation", {
       args: { action },
@@ -68,10 +76,12 @@ for (const action of ["restart", "shutdown"]) {
     ).toBeEnabled()
     const cancel = dialog.getByRole("button", { name: "Cancel", exact: true })
     await expect(cancel).toBeFocused()
+
     if (action === "shutdown") {
       await expect(dialog).toBeInViewport({ ratio: 1 })
       await expect(cancel).toBeInViewport({ ratio: 1 })
     }
+
     await cancel.press("Enter")
     await expect(dialog).not.toBeVisible()
     await expect(opener).toBeFocused()
@@ -80,7 +90,7 @@ for (const action of ["restart", "shutdown"]) {
 }
 
 for (const outcome of ["unavailable", "restart-unsupported", "rejected", "lost", "missing", "status-failed"]) {
-  story(`confirmation handles ${outcome} truthfully`, async ({ mount, page }) => {
+  test(`confirmation handles ${outcome} truthfully`, async ({ mount, page }) => {
     let mutations = 0
     await page.route(/\/api\/experimental\/runtime(?:\/restart)?$/, async (route) => {
       if (route.request().method() === "GET")
@@ -88,7 +98,7 @@ for (const outcome of ["unavailable", "restart-unsupported", "rejected", "lost",
           status: outcome === "status-failed" ? 401 : 200,
           json:
             outcome === "status-failed"
-              ? { _tag: "UnauthorizedError" }
+              ? unauthorized.make({})
               : {
                   data: {
                     ...status,
@@ -98,24 +108,28 @@ for (const outcome of ["unavailable", "restart-unsupported", "rejected", "lost",
                 },
         })
       mutations++
+
       if (outcome === "lost") return route.abort("connectionreset")
       await route.fulfill({
         status: outcome === "rejected" ? 400 : 200,
-        json: outcome === "rejected" ? { _tag: "InvalidRequestError", message: "Unsupported" } : {},
+        json: outcome === "rejected" ? rejected.make({ message: "Unsupported" }) : {},
       })
     })
     await mount("app-runtime-lifecycle--confirmation")
     await page.getByRole("button", { name: "Open confirmation" }).click()
     const dialog = page.getByRole("dialog")
     const confirm = dialog.getByRole("button", { name: "Restart server when safe", exact: true })
+
     if (outcome === "unavailable" || outcome === "restart-unsupported" || outcome === "status-failed") {
       await expect(dialog.getByRole("status")).toContainText(
         outcome === "status-failed" ? "No lifecycle request was sent" : "does not support",
       )
       await expect(confirm).toBeDisabled()
       expect(mutations).toBe(0)
+
       return
     }
+
     await expect(confirm).toBeEnabled()
     await confirm.click()
     await expect(dialog.getByRole("status")).toContainText(

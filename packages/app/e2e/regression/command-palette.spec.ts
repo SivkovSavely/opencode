@@ -23,13 +23,16 @@ test("mock schedule manager preserves selection and ignores stale preview during
   const mock = scheduleMock()
   await observeStalePreview(page, "stale preview")
   const view = await openRuntimeWorkspace(page, mock.fetch)
+
   try {
     await page.keyboard.press("Control+Shift+P")
     await page.getByRole("dialog").getByRole("combobox").fill("Session schedules")
     await page.getByRole("option", { name: "Session schedules", exact: true }).click()
     const manager = page.getByRole("dialog", { name: "Session schedules", exact: true })
+
     const record = (name: string) =>
       manager.getByRole("article").filter({ has: page.getByRole("heading", { name, exact: true }) })
+
     await manager.getByRole("button", { name: "New schedule", exact: true }).click()
     await manager.getByLabel("Name", { exact: true }).fill("record A")
     await manager.getByLabel("Prompt", { exact: true }).fill("A input")
@@ -592,6 +595,7 @@ test("runtime palette command captures server A before status awaits even when i
   page,
 }) => {
   const view = await openRuntimeWorkspace(page)
+
   try {
     await page.keyboard.press("ControlOrMeta+Shift+P")
     const palette = page.getByRole("dialog")
@@ -1004,6 +1008,7 @@ test("Search sessions keeps recent order stable across agent steps", async ({ pa
   const openAndClose = async () => {
     const listed = page.waitForResponse((response) => {
       const url = new URL(response.url())
+
       return (
         url.pathname === "/api/session" &&
         url.searchParams.get("limit") === "50" &&
@@ -1011,6 +1016,7 @@ test("Search sessions keeps recent order stable across agent steps", async ({ pa
         !url.searchParams.get("search")
       )
     })
+
     const dialog = await openSessionSearch(page)
     await listed
     await expect(dialog.getByRole("option")).toHaveText([/Fresh fixture session/, /Palette fixture session/])

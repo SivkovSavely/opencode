@@ -952,6 +952,7 @@ test("scrolling cancels held exact-target history and selecting the same hit can
     beforeMessagesResponse: ({ before }) => {
       if (!before) return Promise.resolve()
       arrived.resolve()
+
       return held.promise
     },
     transcript: {
@@ -962,6 +963,7 @@ test("scrolling cancels held exact-target history and selecting the same hit can
   await expect(page.getByText("Newer prompt 31", { exact: true })).toBeInViewport()
   await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(300)
   const target = page.locator(`[data-timeline-part-id="${messageID}:text:0"]`)
+
   const select = async () => {
     await page.keyboard.press("Control+Shift+f")
     const dialog = page.getByRole("dialog", { name: "Search transcripts" })
@@ -973,6 +975,7 @@ test("scrolling cancels held exact-target history and selecting the same hit can
   try {
     await select()
     await arrived.promise
+
     const canceled = page.waitForEvent("requestfailed", {
       predicate: (request) => {
         const url = new URL(request.url())
@@ -980,6 +983,7 @@ test("scrolling cancels held exact-target history and selecting the same hit can
         return url.pathname === `/api/session/${sessionID}/message` && url.searchParams.has("cursor")
       },
     })
+
     await scroller.hover({ position: { x: 30, y: 120 } })
     await page.mouse.wheel(0, -80)
     expect((await canceled).failure()?.errorText).toBe("net::ERR_ABORTED")

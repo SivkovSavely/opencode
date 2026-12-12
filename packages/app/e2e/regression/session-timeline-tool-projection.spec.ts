@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test"
 import type { JsonValue } from "@opencode/client/promise"
 import { timelinePresets } from "@opencode/session-ui/timeline/detail"
+import { Predicate } from "effect"
 import {
   assistantMessage,
   partUpdated,
@@ -298,7 +299,9 @@ async function openTools(page: Page, count = 1) {
   const group = page.locator('[data-component="collapsed-tool-group"]')
   const triggers = group.locator(':scope > [data-component="collapsible"] > [data-slot="collapsible-trigger"]')
   await expect(triggers).toHaveCount(count)
+
   for (const trigger of await triggers.all()) await trigger.click()
+
   return group
 }
 
@@ -307,16 +310,21 @@ test.describe("raw tool inspection", () => {
 
   test("keeps shell inspection lazy and independent while a real live result arrives", async ({ page }) => {
     const command = "  printf '%s\\n' 'fixture  value'  "
+
     const message = assistantMessage([toolPart("prt_raw_shell", "shell", "streaming", { command })], {
       completed: false,
     })
+
     const tool = message.content.find((part) => part.type === "tool")
+
     if (!tool || tool.type !== "tool") throw new Error("missing fixture tool")
     tool.state = { status: "streaming", input: JSON.stringify({ command }) }
+
     const timeline = await setupTimeline(page, {
       settings: { timelineDetail: timelinePresets[2].value },
       messages: [userMessage(), message],
     })
+
     await expect(page.locator('[data-component="raw-tool-details"]')).toHaveCount(0)
     const group = await openTools(page)
     const card = group.locator('[data-timeline-part-id="prt_raw_shell"]')
@@ -361,7 +369,9 @@ test.describe("raw tool inspection", () => {
     const message = assistantMessage([toolPart("prt_raw_partial", "plugin_fixture", "streaming", {})], {
       completed: false,
     })
+
     const tool = message.content.find((part) => part.type === "tool")
+
     if (!tool || tool.type !== "tool") throw new Error("missing fixture tool")
     tool.state = { status: "streaming", input: '  {"command":"unfinished ' }
     const timeline = await setupTimeline(page, { messages: [userMessage(), message] })
@@ -394,11 +404,14 @@ test.describe("raw tool inspection", () => {
     )
     await card.getByRole("button", { name: "Response", exact: true }).click()
     await expect(card.getByRole("region", { name: "Response", exact: true })).toContainText('"result": false')
+
     const order = await card.evaluate((element) => {
       const raw = element.querySelector('[data-component="raw-tool-details"]')!
       const body = element.querySelector('[data-slot="tool-error-card-content"]')
+
       return body ? !!(raw.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING) : false
     })
+
     expect(order).toBe(true)
     await card.getByRole("button", { name: "Copy error", exact: true }).click()
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("Denied fixture command")
@@ -409,24 +422,27 @@ test.describe("raw tool inspection", () => {
     page,
   }) => {
     const values: JsonValue[] = [null, false, 0, "", [false, null], { original: { nested: true } }]
+
     const message = assistantMessage(
       values.map((value, index) => toolPart(`prt_argument_${index}`, "plugin_fixture", "streaming", {})),
       { completed: false },
     )
+
     message.content.forEach((part, index) => {
       if (part.type === "tool") part.state = { status: "streaming", input: JSON.stringify(values[index]) }
     })
     const timeline = await setupTimeline(page, { messages: [userMessage(), message] })
     const group = await openTools(page)
+
     for (const [index, value] of values.entries()) {
       const id = `prt_argument_${index}`
       const card = group.locator(`[data-timeline-part-id="${id}"]`)
       await card.locator(':scope > [data-component="collapsible"] > [data-slot="collapsible-trigger"]').click()
       await card.getByRole("button", { name: "Request", exact: true }).click()
       const request = card.getByRole("region", { name: "Request", exact: true })
-      const rendered = typeof value === "string" ? value : JSON.stringify(value, null, 2)
+      const rendered = Predicate.isString(value) ? value : JSON.stringify(value, null, 2)
       await expect(request).toHaveText(rendered)
-      const normalized = value !== null && typeof value === "object" && !Array.isArray(value) ? value : { value }
+      const normalized = Predicate.isObject(value) ? value : { value }
       await timeline.send(
         partUpdated(toolPart(id, "plugin_fixture", "running", normalized)).filter(
           (event) => event.type === "session.tool.called" || event.type === "session.tool.progress",
@@ -441,10 +457,12 @@ test.describe("raw tool inspection", () => {
             : toolPart(id, "plugin_fixture", "completed", normalized, { output: "done" }),
         ).filter((event) => event.type === "session.tool.failed" || event.type === "session.tool.success"),
       )
+
       if (failed) {
         await expect(card.locator('[data-kind="tool-error-card"]')).toBeVisible()
         await card.getByRole("button", { name: "Request", exact: true }).click()
       }
+
       await expect(request).toHaveText(rendered)
     }
   })
@@ -453,8 +471,10 @@ test.describe("raw tool inspection", () => {
     page,
   }) => {
     const request = ' {"original":true,"nested":[1,2]} '
+
     const output =
       '<?xml version="1.0"?><result><!--fixture--><?keep value?><one/><two xml:space="preserve"><a/><b/></two></result>'
+
     const timeline = await setupTimeline(page, {
       messages: [
         userMessage(),
@@ -474,6 +494,7 @@ test.describe("raw tool inspection", () => {
         ),
       ],
     })
+
     const group = await openTools(page)
     const card = group.locator('[data-timeline-part-id="prt_raw_format"]')
     await card.locator(':scope > [data-component="collapsible"] > [data-slot="collapsible-trigger"]').click()
@@ -525,14 +546,18 @@ test.describe("raw tool inspection", () => {
     await expect(result).toContainText("\n  <!--fixture-->\n")
     await expect(result).toContainText("<?keep value?>")
     await expect(result).toContainText('<two xml:space="preserve"><a/><b/></two>')
+
     const responseSection = card
       .locator('[data-component="raw-tool-details"] > [data-component="collapsible"]')
       .filter({ has: page.getByRole("button", { name: "Response", exact: true }) })
+
     await responseSection.getByRole("button", { name: "Show raw", exact: true }).click()
     expect(await result.textContent()).toBe(output)
+
     const requestSection = card
       .locator('[data-component="raw-tool-details"] > [data-component="collapsible"]')
       .filter({ has: page.getByRole("button", { name: "Request", exact: true }) })
+
     await requestSection.getByRole("button", { name: "Show raw", exact: true }).click()
     expect(await input.textContent()).toBe(changed)
     await expect(card.getByText("No response yet", { exact: true })).toHaveCount(0)
@@ -541,7 +566,7 @@ test.describe("raw tool inspection", () => {
   test("shows equivalent loaded and live provider data with descriptors and paths but no attachment retrieval", async ({
     page,
   }) => {
-    const raw: Record<string, JsonValue> = {
+    const raw = {
       input: { path: "/original/file", nested: { untouched: [false, null, ""] } },
       providerExecuted: true,
       hasResult: true,
@@ -560,11 +585,13 @@ test.describe("raw tool inspection", () => {
       },
       attachments: [{ name: "fixture.bin", mime: "application/octet-stream", uri: "file:///never-open" }],
       outputPaths: ["/never/read/output", 3],
-    }
+    } satisfies Record<string, JsonValue>
+
     const forbidden: string[] = []
     page.on("request", (request) => {
       if (/never-fetch|never-open|never\/read/.test(request.url())) forbidden.push(request.url())
     })
+
     const timeline = await setupTimeline(page, {
       messages: [
         userMessage(),
@@ -583,6 +610,7 @@ test.describe("raw tool inspection", () => {
         ),
       ],
     })
+
     await timeline.send(
       partUpdated(
         toolPart(
@@ -596,6 +624,7 @@ test.describe("raw tool inspection", () => {
     )
     const group = await openTools(page)
     const values: string[] = []
+
     for (const id of ["prt_raw_loaded", "prt_raw_live"]) {
       const card = group.locator(`[data-timeline-part-id="${id}"]`)
       await card.locator(':scope > [data-component="collapsible"] > [data-slot="collapsible-trigger"]').click()
@@ -613,6 +642,7 @@ test.describe("raw tool inspection", () => {
       expect(text).not.toContain("reduced output")
       values.push(text)
     }
+
     expect(values[0]).toBe(values[1])
     expect(forbidden).toEqual([])
   })
@@ -634,6 +664,7 @@ test.describe("raw tool inspection", () => {
     const group = await openTools(page)
     await expect(group.locator('[data-slot="accordion-trigger"]').filter({ hasText: "out.ts" })).toBeVisible()
     await group.getByRole("button", { name: /Read.*alpha.ts.*beta.ts/ }).click()
+
     for (const [name, value] of [
       ["alpha.ts", '"offset": 7'],
       ["beta.ts", '"offset": 9'],
@@ -671,6 +702,7 @@ test.describe("raw tool inspection", () => {
         ),
       ],
     })
+
     const group = await openTools(page)
     const loaded = group.locator('[data-timeline-part-id="prt_loaded_skill"]')
     await loaded.getByRole("button", { name: /skill/i }).click()
@@ -741,10 +773,12 @@ test.describe("raw tool inspection", () => {
       toolPart("prt_empty_write_a", "write", "completed", { path: "/src/empty-a.ts", content: "" }),
       toolPart("prt_empty_write_b", "write", "completed", { path: "/src/empty-b.ts", content: "" }),
     ])
+
     for (const [index, part] of message.content.entries())
       if (part.type === "tool") part.time.ran = Date.UTC(2026, 0, 1, 12, 0, index + 1)
     await setupTimeline(page, { messages: [userMessage(), message] })
     const group = await openTools(page)
+
     for (const [name, clock] of [
       ["empty-a.ts", "12:00:01"],
       ["empty-b.ts", "12:00:02"],
@@ -843,6 +877,7 @@ test.describe("raw tool inspection", () => {
         ],
       })
       const group = await openTools(page)
+
       for (const [index, [source, accepted]] of cases.entries()) {
         const card = group.locator(`[data-timeline-part-id="prt_xml_${index}"]`)
         await card.locator(':scope > [data-component="collapsible"] > [data-slot="collapsible-trigger"]').click()
@@ -850,16 +885,19 @@ test.describe("raw tool inspection", () => {
         const body = card.getByRole("region", { name: "Response", exact: true })
         expect(await body.textContent()).toBe(source)
         const format = card.getByRole("button", { name: "Format XML", exact: true })
+
         if (!accepted) {
           await expect(format).toHaveCount(0)
           continue
         }
+
         await format.click()
         await expect(body).toContainText("\n")
         expect(await body.textContent()).not.toBe(source)
         expect(
           await body.evaluate((element) => {
             const document = new DOMParser().parseFromString(element.textContent!, "application/xml")
+
             return !!document.documentElement && !document.querySelector("opencode-parsererror")
           }),
         ).toBe(true)
@@ -883,6 +921,7 @@ test.describe("raw tool inspection", () => {
       ],
     })
     const group = await openTools(page)
+
     for (const [id, output] of [
       ["prt_raw_long", source],
       ["prt_raw_empty", ""],
@@ -894,6 +933,7 @@ test.describe("raw tool inspection", () => {
       expect(await body.textContent()).toBe(output)
       await expect(body.locator("script")).toHaveCount(0)
       await expect(card.getByText("No response yet", { exact: true })).toHaveCount(0)
+
       if (id !== "prt_raw_long") continue
       expect(await body.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
     }

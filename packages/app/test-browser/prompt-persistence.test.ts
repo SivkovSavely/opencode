@@ -39,18 +39,22 @@ describe("prompt persistence", () => {
     const documents = new Map<string, string>()
     let failed = true
     let writes = 0
+
     const draftStore = createDraftStore({
       get: async (key) => documents.get(key) ?? null,
       set: async (key, value) => {
         writes++
+
         if (failed) throw new Error("checkpoint unavailable")
         documents.set(key, value)
+
         return []
       },
       remove: async () => {},
       putBlob: async () => "unused",
       getBlob: async () => null,
     })
+
     const host = {
       platform: "web" as const,
       draftStore,
@@ -58,11 +62,14 @@ describe("prompt persistence", () => {
       restart: async () => {},
       notify: async () => {},
     }
+
     const schema = Schema.Struct({ prompt: Schema.String, retry: Schema.String })
+
     const owner = createRoot((dispose) => ({
       dispose,
       saved: persisted(Persist.prompt(Persist.draft("pass1-retry", "prompt")), schema, { prompt: "", retry: "" }, host),
     }))
+
     try {
       await owner.saved[2]
       owner.saved[1]({ prompt: "authored", retry: "web-queue-stable" })
@@ -71,6 +78,7 @@ describe("prompt persistence", () => {
       failed = false
       await owner.saved[4]()
       expect(writes).toBe(2)
+
       const loaded = createRoot((dispose) => ({
         dispose,
         saved: persisted(
@@ -80,6 +88,7 @@ describe("prompt persistence", () => {
           host,
         ),
       }))
+
       try {
         await loaded.saved[2]
         expect(loaded.saved[0]).toEqual({ prompt: "authored", retry: "web-queue-stable" })

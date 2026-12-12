@@ -84,6 +84,7 @@ export async function scheduleBackend(options: { now?: number } = {}) {
   const stop = async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
     let deadline: ReturnType<typeof setTimeout> | undefined
+
     const exit = await Promise.race([
       exited,
       new Promise<never>((_, reject) => {
@@ -92,6 +93,7 @@ export async function scheduleBackend(options: { now?: number } = {}) {
     ]).finally(() => {
       if (deadline) clearTimeout(deadline)
     })
+
     console.log(
       JSON.stringify({
         token,
@@ -127,6 +129,7 @@ export async function scheduleBackend(options: { now?: number } = {}) {
       } finally {
         await rm(directory, { recursive: true })
       }
+
       throw error
     })
 
