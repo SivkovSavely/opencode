@@ -609,6 +609,8 @@ export const layer = Layer.effect(
         Complete: () =>
           Effect.sync(() => {
             if (recovery) completedRecovery.add(sessionID)
+            // A coalesced wake owns its own promotion scope, not the opening notice's isolation.
+            notices.delete(sessionID)
           }),
         Moved: (result) =>
           ownership

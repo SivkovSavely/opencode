@@ -1171,20 +1171,24 @@ export const layer = (options?: Options) =>
           }
           const reattached = new Set<string>()
           let deferred: Array<Effect.Effect<void>> | undefined = []
-          const notify = (sessionID: SessionSchema.ID, id: SessionMessage.ID, marked = false) =>
+          const markedIDs = new Set(marked.map((item) => item.id))
+          const markedAllowed = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, id: SessionMessage.ID) {
+            if (!(yield* children.notificationAncestry(sessionID))) return false
+            const pending = yield* db
+              .select({ wake: SessionInboxTable.wake_on_restart })
+              .from(SessionInboxTable)
+              .where(and(eq(SessionInboxTable.session_id, sessionID), eq(SessionInboxTable.id, id)))
+              .get()
+              .pipe(Effect.orDie)
+            return pending?.wake === true
+          })
+          const notify = (sessionID: SessionSchema.ID, id: SessionMessage.ID) =>
             execution.awaitPrepared(sessionID).pipe(
               Effect.andThen(execution.awaitIdle(sessionID)),
               Effect.andThen(execution.notify(sessionID, id, Effect.gen(function* () {
                 const session = yield* store.get(sessionID)
                 if (!session || session.revert || CodeModeAgents.isClosedWorker(sessionID, session.metadata)) return false
-                if (!marked) return true
-                const pending = yield* db
-                  .select({ wake: SessionInboxTable.wake_on_restart })
-                  .from(SessionInboxTable)
-                  .where(eq(SessionInboxTable.id, id))
-                  .get()
-                  .pipe(Effect.orDie)
-                return pending?.wake === true
+                return !markedIDs.has(id) || (yield* markedAllowed(sessionID, id))
               }))),
               Effect.ignoreCause,
               Effect.forkIn(scope),
@@ -1193,7 +1197,7 @@ export const layer = (options?: Options) =>
           for (const { sessionID, id } of marked) {
             if (!(yield* eligible(sessionID)) || (yield* isDeadWorkerTree(sessionID))) continue
             if (!gated.has(sessionID)) {
-              deferred.push(notify(sessionID, id, true))
+              deferred.push(notify(sessionID, id))
               continue
             }
             retain(sessionID, id)
@@ -1223,11 +1227,19 @@ export const layer = (options?: Options) =>
             // Only admit exact tool receipts recorded by this sweep; never deliver neighboring inputs.
             for (const id of recovered.get(sessionID) ?? []) {
               if (!(yield* children.retainedNotificationAllowed(sessionID, id))) continue
+              if (markedIDs.has(id) && !(yield* markedAllowed(sessionID, id))) continue
               yield* guard
-              yield* SessionInbox.promoteExact(db, bus, sessionID, id, guard).pipe(
+              const blocked = Symbol("Marked wake retired before promotion")
+              const check = Effect.gen(function* () {
+                yield* guard
+                // InboxDelivered already consumed the marker inside this transaction.
+                if (markedIDs.has(id) && !(yield* children.notificationAncestry(sessionID))) return yield* Effect.die(blocked)
+              })
+              const delivered = yield* SessionInbox.promoteExact(db, bus, sessionID, id, check).pipe(
                 Effect.provideService(SessionInbox.Service, inbox),
+                Effect.catchDefect((cause) => cause === blocked ? Effect.succeed(0) : Effect.die(cause)),
               )
-              yield* jobs.completeBackground(id)
+              if (delivered || !markedIDs.has(id)) yield* jobs.completeBackground(id)
             }
             // A claim alone isn't a cut-off turn. Only the fenced recovery of an unfinished
             // assistant adds continuation context, without waking or promoting ordinary input.

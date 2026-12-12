@@ -33,7 +33,7 @@ import {
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
-import { SessionTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { RipgrepBinary } from "@opencode/core/ripgrep/binary"
@@ -391,6 +391,32 @@ const deliveredReports = (app: { readonly sessions: Session.Interface }, session
 
 const retainedReports = (app: { readonly database: Database.Interface }) =>
   app.database.db.select().from(SessionDeletedChildReportTable).all().pipe(Effect.orDie)
+
+// Boot may filter out a notice or fork its delivery. Join the latter even if the parent is still idle.
+const noticeAttempt = Effect.fnUntraced(function* (before: Effect.Effect<unknown> = Effect.void) {
+  const done = yield* Deferred.make<void>()
+  let scheduled = false
+  const node = SessionExecution.node.mapLayer((layer) =>
+    Layer.effect(
+      SessionExecution.Service,
+      Effect.gen(function* () {
+        const execution = yield* SessionExecution.Service
+        const notify: typeof execution.notify = (...args) => {
+          scheduled = true
+          return before.pipe(
+            Effect.andThen(execution.notify(...args)),
+            Effect.ensuring(Deferred.succeed(done, undefined)),
+          )
+        }
+        return { ...execution, notify }
+      }),
+    ).pipe(Layer.provide(layer)),
+  )
+  return {
+    replacement: SessionExecution.node.replace(node),
+    settled: Effect.suspend(() => (scheduled ? Deferred.await(done) : Effect.void)),
+  }
+})
 
 const noticeStart = Effect.fnUntraced(function* (when: "before" | "after") {
   const reached = yield* Deferred.make<void>()
@@ -887,6 +913,47 @@ describe("subagent idle reports end to end", () => {
     )
   }
 
+  e2e.live("an archived parent keeps its acknowledged linked report pending on restart", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const snapshot = { file: path.join(dir.path, "ack.sqlite"), ready: yield* Deferred.make<void>() }
+      const h = yield* harness({ replacements: [Job.node.replace(snapshotOnAck(snapshot))] })
+      const launched = yield* h.call("launch")
+      yield* Deferred.await(snapshot.ready)
+      yield* waitForReports(h, h.parent.id, 1)
+
+      const attempt = yield* noticeAttempt()
+      const next = yield* boot(yield* Effect.scope, {
+        database: snapshot.file,
+        global: h.global,
+        llm: h.llmContext,
+        replacements: [attempt.replacement],
+      })
+      yield* prepareLocation(next, h.location)
+      const id = launched.link.notification_id
+      const marker = next.database.db
+        .select({ wake: SessionInboxTable.wake_on_restart })
+        .from(SessionInboxTable)
+        .where(eq(SessionInboxTable.id, id))
+        .get()
+      expect(yield* marker).toEqual({ wake: true })
+      expect(yield* next.jobs.pendingBackground).toEqual([])
+      expect(yield* next.store.listSuspended()).toEqual([])
+      yield* next.sessions.archive(h.parent.id)
+      const count = (yield* h.llm.requests()).length
+      yield* next.restart.resumeSuspendedSessions
+      yield* attempt.settled
+      expect({
+        calls: (yield* h.llm.requests()).length,
+        pending: (yield* next.sessions.inbox(h.parent.id)).map((item) => item.id),
+      }).toEqual({ calls: count, pending: [id] })
+      expect(yield* next.store.message(id)).toBeUndefined()
+      expect(yield* next.sessions.inbox(h.parent.id)).toMatchObject([
+        { id, type: "synthetic", payload: { metadata: { childID: launched.link.child_id } } },
+      ])
+    }),
+  )
+
   e2e.live(
     "replays the report committed before a crash without running the child again",
     () =>
@@ -1306,6 +1373,87 @@ describe("subagent idle reports end to end", () => {
       expect(yield* h.llm.requests()).toHaveLength(2)
     }),
   )
+
+  for (const prompt of [false, true])
+    e2e.live(
+      prompt
+        ? "a prompt during an exact notice reaches the model once in the next step"
+        : "an exact notice alone does not promote older backlog",
+      () =>
+        Effect.gen(function* () {
+          const h = yield* harness()
+          const started = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const first = Stream.unwrap(
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as(Stream.fromIterable(TestLLM.text("Report received", "ack"))),
+            ),
+          )
+          yield* h.llm.serve(script({ build: [first, TestLLM.text("Answered", "answer")] }))
+          const sessionID = h.parent.id
+          const text = prompt ? "New question during report" : "Old queued question"
+          const backlog = prompt
+            ? undefined
+            : yield* h.sessions.prompt({ sessionID, text, delivery: "queue", resume: false })
+          const notice = yield* h.sessions.synthetic({ sessionID, text: "Exact report", resume: false })
+          const notifying = yield* h.execution.notify(sessionID, notice.id).pipe(Effect.forkScoped)
+          yield* Deferred.await(started)
+          const user = yield* Effect.gen(function* () {
+            const item = backlog ?? (yield* h.sessions.prompt({ sessionID, text }))
+            expect(yield* h.sessions.inbox(sessionID)).toMatchObject([{ id: item.id }])
+            return item
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+          expect(yield* Fiber.join(notifying)).toBe(true)
+          yield* h.execution.awaitIdle(sessionID)
+          const inputs = (yield* h.llm.requests()).map((request) =>
+            request.messages.flatMap((message) =>
+              message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+            ),
+          )
+          expect(inputs[0]).toContain("Exact report")
+          expect({
+            questions: inputs.map((step) => step.filter((part) => part === text)),
+            pending: (yield* h.sessions.inbox(sessionID)).map((item) => item.id),
+          }).toEqual(prompt ? { questions: [[], [text]], pending: [] } : { questions: [[]], pending: [user.id] })
+        }),
+    )
+
+  for (const deleted of [false, true])
+    e2e.live(`a staged revert blocks a live ${deleted ? "deleted" : "linked"} child notice`, () =>
+      Effect.gen(function* () {
+        const admitted = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const attempt = yield* noticeAttempt(
+          Deferred.succeed(admitted, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+        const h = yield* harness({ replacements: [attempt.replacement] })
+        const link = deleted ? yield* launchBlockedChild(h) : (yield* h.call("launch")).link
+        if (deleted) yield* h.sessions.remove(link.child_id)
+        yield* Deferred.await(admitted)
+        const sessionID = h.parent.id
+        const count = (yield* h.llm.requests()).length
+        const owner = h.database.db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, sessionID))
+          .get()
+        const before = yield* owner
+        yield* Effect.gen(function* () {
+          expect(before?.state).toBe("completed")
+          expect(yield* h.sessions.inbox(sessionID)).toMatchObject([{ id: link.notification_id }])
+          yield* h.sessions.revert.stage({ sessionID, messageID: link.parent_message_id, files: false })
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        yield* attempt.settled
+        expect({
+          calls: (yield* h.llm.requests()).length,
+          pending: (yield* h.sessions.inbox(sessionID)).map((item) => item.id),
+        }).toEqual({ calls: count, pending: [link.notification_id] })
+        expect(yield* owner).toEqual(before)
+        expect((yield* h.sessions.get(sessionID)).revert?.messageID).toBe(link.parent_message_id)
+        expect(yield* h.store.message(link.notification_id)).toBeUndefined()
+      }),
+    )
 
   e2e.live("an ordinary parent execution cannot promote a retained report after archive", () =>
     Effect.gen(function* () {

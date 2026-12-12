@@ -261,7 +261,7 @@ export const make = Effect.fn("SessionChild.make")(function* (
       ) SELECT 1 FROM ancestry a
         LEFT JOIN session_v2 s ON s.id = a.id
         LEFT JOIN session_execution e ON e.session_id = a.id
-        WHERE s.id IS NULL OR s.time_archived IS NOT NULL
+        WHERE s.id IS NULL OR s.time_archived IS NOT NULL OR s.revert IS NOT NULL
           OR e.state IN ('cancelled', 'recovery_needed')
           OR (e.desired_active = 0 AND e.state IN ('active', 'retry_wait'))
         LIMIT 1`,
