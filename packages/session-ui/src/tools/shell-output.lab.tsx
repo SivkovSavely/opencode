@@ -3,7 +3,7 @@ import { createStore } from "solid-js/store"
 import { DataProvider } from "../context/data"
 import { SessionShellMessage } from "./tool-renderer"
 
-export default { title: "OpenCode/Work/Shell Cursor", id: "shell-cursor" }
+export default { title: "Current/Work/Shell Cursor", id: "shell-cursor" }
 
 export const ColdOutput = {
   render: () => {

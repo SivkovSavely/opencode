@@ -66,6 +66,7 @@ export const SafetySkipped = {
         patchSkipped: args.reason === "both" ? ["size", "churn"] : [args.reason === "churn" ? "churn" : "size"],
       },
     }
+
     const [state, setState] = createStore({ open: [diff.file] })
 
     return (

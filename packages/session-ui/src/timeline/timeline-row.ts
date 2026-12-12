@@ -155,9 +155,10 @@ export namespace TimelineRow {
 
   export function transcriptMessageID(row: TimelineRow) {
     if ("messageID" in row) return row.messageID
-    if (row._tag === "AssistantPart" && row.group.type === "part") return row.group.ref.messageID
 
-    return row._tag === "UserMessage" ? row.userMessageID : undefined
+    if (Predicate.isTagged(row, "AssistantPart") && row.group.type === "part") return row.group.ref.messageID
+
+    return Predicate.isTagged(row, "UserMessage") ? row.userMessageID : undefined
   }
 
   // Every projection change compares each row with its previous version. Effect's structural `Equal.equals` hashes

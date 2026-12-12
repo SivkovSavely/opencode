@@ -401,6 +401,7 @@ export function CurrentUserMessageDisplay(props: {
   // A waiting steer reads agent · model · Pending; mobile shows the agent and model in the composer instead.
   const metaLabels = createMemo(() => {
     const clock = formatTimestamp(props.message.time.created, i18n.locale())
+
     return [...(mobile() ? [] : [...agentItems(), ...modelItems(data, props.model)]), ...(clock ? [{ label: clock }] : [])]
   })
 

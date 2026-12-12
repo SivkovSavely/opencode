@@ -49,6 +49,7 @@ export interface BasicToolProps {
 
 export function BasicTool(props: BasicToolProps) {
   const pending = () => props.status === "streaming" || props.status === "running"
+
   const hasChildren = () =>
     !!props.rawDetails || (props.hasContent ?? (props.defer ? "children" in props : props.children))
 

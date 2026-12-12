@@ -1,6 +1,6 @@
-import { expect, story } from "../../stories/playwright/story"
+import { expect, test } from "../../lab/playwright/test"
 
-story("manual retry owns pending, no-op, failure and accepted generations", async ({ mount }) => {
+test("manual retry owns pending, no-op, failure and accepted generations", async ({ mount }) => {
   const root = await mount("current-session-timeline-rows--manual-retry")
   const retry = root.getByRole("button", { name: "Retry Now", exact: true })
   await expect(root.locator('[data-timeline-row="UserMessage"]')).toHaveCount(2)
@@ -35,7 +35,7 @@ story("manual retry owns pending, no-op, failure and accepted generations", asyn
   await expect(root.getByRole("status", { name: "Request count" })).toHaveText("5")
 })
 
-story("manual retry suppresses obsolete server and session responses including finalizers", async ({ mount }) => {
+test("manual retry suppresses obsolete server and session responses including finalizers", async ({ mount }) => {
   const root = await mount("current-session-timeline-rows--manual-retry")
   const retry = root.getByRole("button", { name: "Retry Now", exact: true })
   await expect(retry).toBeEnabled()
@@ -59,7 +59,7 @@ story("manual retry suppresses obsolete server and session responses including f
   await expect(retry).toBeEnabled()
 })
 
-story("manual retry countdown never wakes and capability stays active-only on mobile RTL", async ({ mount, page }) => {
+test("manual retry countdown never wakes and capability stays active-only on mobile RTL", async ({ mount, page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.clock.install({ time: new Date("2026-11-01T00:00:00Z") })
   const root = await mount("current-session-timeline-rows--manual-retry", { globals: { direction: "rtl" } })

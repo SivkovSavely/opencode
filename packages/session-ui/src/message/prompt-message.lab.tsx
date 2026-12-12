@@ -163,7 +163,7 @@ export const Multipart = {
       id: "msg_multipart_story",
       type: "user",
       text: "Flattened prompt must not replace the original parts",
-      time: { created: STORY_TIME },
+      time: { created: LAB_TIME },
       experimental: {
         textParts: parts,
         filePartIDs: ["file_reference", "file_report", "file_image"],
@@ -198,7 +198,7 @@ export const Multipart = {
             message={message}
             text={message.text}
             agent="build"
-            model={STORY_MODEL}
+            model={LAB_MODEL}
             comments={[{ type: "note", label: "Local comment", comment: "Keep the original references", icon: "file" }]}
             actions={{ openAttachment: (file) => setState("action", `Opened ${file.name}`) }}
           />

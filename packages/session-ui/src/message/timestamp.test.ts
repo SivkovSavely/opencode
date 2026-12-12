@@ -16,11 +16,13 @@ test("does not fabricate missing or invalid instants", () => {
 test("uses localized digits and the client timezone", () => {
   const time = new Date(2026, 0, 2, 19, 44, 37).getTime()
   expect(formatTimestamp(time, "ar-EG")).toBe("١٩:٤٤:٣٧")
+
   const command = [
     "bun",
     "-e",
     'import { formatTimestamp } from "./src/message/timestamp.ts"; console.log(formatTimestamp(0, "en-US"))',
   ]
+
   const utc = Bun.spawnSync(command, { env: { ...process.env, TZ: "UTC" } })
   const eastern = Bun.spawnSync(command, { env: { ...process.env, TZ: "America/New_York" } })
   expect(utc.exitCode).toBe(0)

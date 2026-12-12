@@ -130,6 +130,7 @@ export function createNextTimelineProjection(input: {
    * while keeping script file diff cards and edit deduplication active.
    */
   flattenCodeMode?: Accessor<boolean>
+  transcriptTarget?: Accessor<{ messageID: string; partID?: string } | undefined>
 }) {
   const scriptDiffs = () => input.scriptDiffs?.() ?? false
   const flattenCodeMode = () => input.flattenCodeMode?.() ?? false
@@ -202,9 +203,15 @@ export function createNextTimelineProjection(input: {
     const place = placer(detail, "next", factOf)
     const diffs = scriptDiffs()
     const block = executeBlock()
+    const target = input.transcriptTarget?.()
+    const addressed = target?.partID ? resolveContent(sessionMessageByID().get(target.messageID), target.partID) : undefined
 
-    const flatten = (tool: Extract<Content, { type: "tool" }>) =>
-      executeByTool().get(tool)?.() ?? flattenExecuteParts(tool, diffs, block)
+    const flatten = (tool: Extract<Content, { type: "tool" }>): FlattenedExecuteResult => {
+      // A stored transcript hit names the script itself, never an arbitrary synthetic call.
+      if (tool === addressed) return { flattened: false, parts: [] }
+
+      return executeByTool().get(tool)?.() ?? flattenExecuteParts(tool, diffs, block)
+    }
 
     return constructRows({
       messages: input.sessionMessages(),

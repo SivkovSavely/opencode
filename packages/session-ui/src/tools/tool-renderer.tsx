@@ -1136,6 +1136,7 @@ export function CurrentFileToolGroup(props: {
         onContentRendered={props.onSizeChange}
         fileTimestamps={(path) => {
           const owners = new Set(files().filter((file) => file.value.file === path).map((file) => file.toolID))
+
           return props.tools
             .filter((tool) => owners.has(tool.id))
             .map((tool) => toolTimestamp(tool, i18n.locale()))
@@ -1158,12 +1159,14 @@ function RawToolList(props: {
 }) {
   const i18n = useI18n()
   const calls = createMemo(() => new Map(props.tools.map((tool) => [tool.id, tool] as const)))
+
   return (
     <For each={[...calls().keys()]}>
       {(id) => {
         const tool = () => calls().get(id)!
         const input = () => toolInput(currentToolInput(tool()))
         const stamp = () => props.timestamp?.(tool())
+
         return (
           <div data-component="raw-tool-entry" data-timestamped={stamp() ? "true" : undefined}>
             <BasicTool
@@ -1743,8 +1746,10 @@ export function ToolDisplay(
   const i18n = useI18n()
 
   const raw = () => <RawToolDetails tool={props.rawTool!} />
+
   const details = () =>
     props.hideDetails || props.tool === "request_secret" ? undefined : props.rawTool ? raw : props.rawDetails
+
   const fileOwner = () => !props.hideDetails && ["edit", "write", "patch"].includes(props.tool) && props.rawTool
   const hideQuestion = () => props.tool === "question" && (props.status === "streaming" || props.status === "running")
 
@@ -2110,6 +2115,7 @@ ToolRegistry.register({
 function createRawAction(props: ToolProps, i18n: UiI18n) {
   const [open, setOpen] = createSignal(false)
   const id = createUniqueId()
+
   return {
     button: () => props.rawDetails && (
       <IconButton
@@ -2139,6 +2145,7 @@ ToolRegistry.register({
     const url = createMemo(() => toolInput(props.input).url ?? "")
 
     const inspection = createRawAction(props, i18n)
+
     return (
       <>
         <BasicTool
@@ -3237,6 +3244,7 @@ ToolRegistry.register({
         )}
       </Show>
     )
+
     return (
       <Show when={props.rawDetails} fallback={trigger()}>
         <BasicTool {...props} icon="mcp" defer={props.deferContent} trigger={trigger()} />

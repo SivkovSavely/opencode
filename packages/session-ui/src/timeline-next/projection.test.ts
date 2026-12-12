@@ -30,6 +30,7 @@ const step = (id: string, created: number, rest: Partial<SessionMessageAssistant
 describe("New timeline projection", () => {
   test("a final error keeps its exact source when an idle marker repeats it", () => {
     const error = { type: "provider.no-route", message: "Model unavailable" }
+
     const messages: SessionMessageInfo[] = [
       { id: "user", type: "user", text: "Go", time: { created: 0 } },
       step("failed-step", 1, { error, time: { created: 1, completed: 2 } }),

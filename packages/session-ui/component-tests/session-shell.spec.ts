@@ -4,7 +4,7 @@ import type { Route } from "@playwright/test"
 test(
   "F033 cold output cancels on collapse, remounts, copies, and keeps the cancelled partial",
   async ({ mount, page, baseURL }) => {
-    if (!baseURL) throw new Error("Owned story URL required")
+    if (!baseURL) throw new Error("Owned Lab URL required")
     await page.route("**/*", (route) =>
       new URL(route.request().url()).origin === new URL(baseURL).origin ? route.continue() : route.abort(),
     )

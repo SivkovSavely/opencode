@@ -1,5 +1,7 @@
 import { expect, test } from "../../lab/playwright/test"
 
+test.use({ timezoneId: "UTC" })
+
 test("preserves original multipart prompts, exact targets, and native attachment actions", async ({ mount, page }) => {
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
   const root = await mount("current-prompt-message--multipart")
@@ -10,6 +12,7 @@ test("preserves original multipart prompts, exact targets, and native attachment
   await expect(first).toBeVisible()
   expect(await first.textContent()).toBe(" \t@notes.txt\n")
   expect(await second.textContent()).toBe(" \t@notes.txt\n")
+
   for (const part of [first, second])
     await expect(part.locator('[data-highlight="file"][data-timeline-part-id="file_reference"]')).toHaveText("@notes.txt")
   await expect(stale.locator('[data-highlight="file"]')).toHaveCount(0)
@@ -111,8 +114,6 @@ test.describe("response duration tooltip", () => {
 })
 
 test.describe("message actions menu", () => {
-  test.use({ timezoneId: "UTC" })
-
   test(
     "opens from a chevron in the bubble with the send time and the actions the message can take",
     async ({ mount, page }) => {

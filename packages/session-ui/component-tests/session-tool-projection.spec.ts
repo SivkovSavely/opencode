@@ -1,5 +1,7 @@
 import { expect, test } from "../../lab/playwright/test"
 
+const summary = '[data-component="context-tool-group-list"] [data-component="tool-trigger"]:not([data-component="raw-tool-entry"] *)'
+
 // Moved from packages/app/e2e/regression/session-timeline-projection.spec.ts
 test("renders every admitted tool family and hides timeline-only exclusions", async ({ mount }) => {
   const timeline = await mount("current-session-research-agents--agent-research", { args: { scenario: "workflow" } })
@@ -25,7 +27,8 @@ test("renders every admitted tool family and hides timeline-only exclusions", as
   await expect(files).toBeVisible()
   await expect(files.locator('[data-scope="apply-patch"]')).toHaveCount(1)
   await expect(files.locator('[data-slot="apply-patch-filename"]')).toHaveText(["a.ts", "new.ts", "extra.ts"])
-  await expect(files.locator('[data-slot="basic-tool-tool-title"]')).toHaveCount(0)
+  await expect(files.locator('[data-component="raw-tool-entry"] [data-slot="basic-tool-tool-title"]')).toHaveCount(4)
+  await expect(files.locator('[data-slot="basic-tool-tool-title"]:not([data-component="raw-tool-entry"] *)')).toHaveCount(0)
   await expect(files.locator('[data-scope="apply-patch"] button')).toHaveCount(3)
   await expect(files.locator('[data-scope="apply-patch"] button[aria-expanded="false"]')).toHaveCount(3)
   await expect(timeline.locator('[data-timeline-part-id="tool_family_todo"]')).toHaveCount(0)
@@ -98,7 +101,7 @@ test("labels completed searches with result counts", async ({ mount }) => {
   const timeline = await mount("current-session-research-agents--agent-research", { args: { scenario: "results" } })
   const group = timeline.locator('[data-timeline-part-ids="tool_label_glob,tool_label_grep,tool_label_read"]')
   await group.locator('[data-slot="collapsible-trigger"]').click()
-  const rows = group.locator('[data-component="context-tool-group-list"] [data-component="tool-trigger"]')
+  const rows = group.locator(summary)
   await expect(rows.filter({ hasText: "Glob" })).toContainText("(1 match)")
   await expect(rows.filter({ hasText: "Grep" })).toContainText("(12 matches)")
 })
@@ -108,11 +111,7 @@ test("labels read tools from their path input", async ({ mount }) => {
   const timeline = await mount("current-session-research-agents--agent-research", { args: { scenario: "read" } })
   const group = timeline.locator('[data-timeline-part-ids="prt_read_path"]')
   await group.locator('[data-slot="collapsible-trigger"]').click()
-  await expect(
-    group
-      .locator('[data-component="context-tool-group-list"] [data-component="tool-trigger"]')
-      .filter({ hasText: "Read" }),
-  ).toContainText("a.ts")
+  await expect(group.locator(summary).filter({ hasText: "Read" })).toContainText("a.ts")
 })
 
 // Moved from packages/app/e2e/regression/session-timeline-tool-projection.spec.ts

@@ -42,6 +42,7 @@ export function SessionRetry(props: SessionRetryProps) {
 
     // The App reports a busy session and the assistant row supplies its raw retry tuple.
     if (active.type === "idle") return
+
     if (active.type === "retry" && (active.attempt !== current.attempt || active.next !== current.next)) return
 
     return JSON.stringify([props.retryKey, current.attempt, current.next])

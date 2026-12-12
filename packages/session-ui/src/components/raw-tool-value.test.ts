@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { SessionMessageAssistantTool } from "@opencode/client/promise"
+import type { JsonValue, SessionMessageAssistantTool } from "@opencode/client/promise"
 import { formatRawToolValue, rawToolRequest, rawToolResponse } from "./raw-tool-value"
 import { formatRawToolString } from "./raw-tool-format"
 
@@ -22,6 +22,7 @@ function tool(
 
 test("requests retain original fields and explicit falsey imported inputs", () => {
   expect(rawToolRequest(tool())).toEqual({ path: "original", nested: { keep: [false, null, ""] } })
+
   for (const input of [null, false, "", 0]) {
     expect(rawToolRequest(tool({ __opencode_raw_tool_details: { input } }))).toBe(input)
   }
@@ -47,12 +48,14 @@ test("terminal text, structured/content combinations and explicit empty content 
   expect(rawToolResponse(tool({ __opencode_raw_tool_details: { hasStructured: true, structured: {} } }))?.value).toBe(
     "  exact\n output\t ",
   )
+
   for (const structured of [null, false, [], { value: 3 }]) {
     expect(rawToolResponse(tool({ __opencode_raw_tool_details: { hasStructured: true, structured } }))?.value).toEqual({
       structured,
       content: [{ type: "text", text: "  exact\n output\t " }],
     })
   }
+
   expect(
     rawToolResponse(
       tool({ __opencode_raw_tool_details: { hasContent: true, content: [], hasStructured: true, structured: null } }),
@@ -71,6 +74,7 @@ test("provider result presence wins over ordinary output even for falsey values"
         ?.value,
     ).toEqual(result)
   }
+
   expect(
     rawToolResponse(
       tool({ __opencode_raw_tool_details: { providerExecuted: true, hasResult: false, result: "not present" } }),
@@ -87,6 +91,7 @@ test("recognized file payloads are descriptive; ordinary JSON is not a secret sc
     data: "bytes",
     description: "fixture",
   }
+
   const value = tool({
     __opencode_raw_tool_details: {
       providerExecuted: true,
@@ -98,6 +103,7 @@ test("recognized file payloads are descriptive; ordinary JSON is not a secret sc
       outputPaths: ["/never/read", 3, null],
     },
   })
+
   expect(rawToolResponse(value)).toEqual({
     value: { type: "content", value: [{ type: "file", name: "demo.png", mime: "image/png", description: "fixture" }] },
     attachments: [{ name: "demo.png", mime: "image/png", description: "fixture" }],
@@ -145,7 +151,7 @@ test("raw value rendering is exact for strings and honest for undefined and unse
   expect(formatRawToolValue(undefined)).toBe("undefined")
   expect(formatRawToolValue(null)).toBe("null")
   expect(formatRawToolValue({ a: [false] })).toBe('{\n  "a": [\n    false\n  ]\n}')
-  const cyclic: { self?: unknown } = {}
+  const cyclic: Record<string, JsonValue> = {}
   cyclic.self = cyclic
   expect(formatRawToolValue(cyclic)).toBeUndefined()
 })
@@ -157,6 +163,7 @@ test("JSON formatting changes only whitespace outside lexical tokens", () => {
     value:
       '{\n  "key": 9007199254740993,\n  "key": 1e400,\n  "escape": "\\u0061\\/\\\"",\n  "array": [\n    {},\n    [],\n    true,\n    null\n  ]\n}',
   })
+
   for (const source of ["prose", '"scalar"', "false", "[invalid]", '{"a":1} trailing', '{\n  "a": 1\n}'])
     expect(formatRawToolString(source)).toBeUndefined()
 })

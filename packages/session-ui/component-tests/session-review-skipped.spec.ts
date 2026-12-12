@@ -1,7 +1,7 @@
-import { expect, story } from "../../stories/playwright/story"
+import { expect, test } from "../../lab/playwright/test"
 
 for (const preview of [false, true]) {
-  story(`explains a safety-skipped patch in ${preview ? "file preview" : "inline review"}`, async ({ mount, page }) => {
+  test(`explains a safety-skipped patch in ${preview ? "file preview" : "inline review"}`, async ({ mount, page }) => {
     const root = await mount("components-session-review--safety-skipped", { args: { preview, reason: "both" } })
     const notice = root.locator('[data-slot="session-review-patch-skipped"]')
     await expect(notice).toContainText("Patch omitted by the safety limit")
@@ -18,7 +18,7 @@ for (const preview of [false, true]) {
   })
 }
 
-story("keeps a zero-count binary safety skip explicit and expandable", async ({ mount }) => {
+test("keeps a zero-count binary safety skip explicit and expandable", async ({ mount }) => {
   const root = await mount("components-session-review--safety-skipped", { args: { binary: true } })
   const file = root.getByRole("button", { name: /large\.txt/ })
   const notice = root.locator('[data-slot="session-review-patch-skipped"]')

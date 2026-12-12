@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { useI18n } from "@opencode/ui/context/i18n"
 import { Predicate } from "effect"
+import { createSignal } from "solid-js"
 import type { SessionMessageInfo } from "@opencode/client/promise"
 import { currentToolImages, currentToolMetadata } from "../message/current-tool-state"
 import { labTool } from "../lab/current-session-scenarios"
@@ -329,6 +330,39 @@ describe("Code Mode flattening in New timeline", () => {
     expect(refs(true, false)).toEqual(["exec_block"])
     expect(refs(false, false)).toEqual(["exec_block:call:0", "exec_block:call:1"])
     expect(refs(true, true)).toEqual(["exec_block:call:0", "exec_block:call:1"])
+  })
+
+  test("transcript navigation reveals only the addressed execute, not a synthetic call or sibling", () => {
+    const script = (id: string) =>
+      labTool(id, "execute", "completed", {}, {
+        metadata: { toolCalls: [{ tool: "shell", status: "completed", input: { command: "ls" } }] },
+      })
+
+    const messages = sessionWith(script("first"))
+    const assistant = messages[1]!
+
+    if (assistant.type !== "assistant") throw new Error("Expected an assistant message")
+    assistant.content.push(script("second"))
+    const [target, setTarget] = createSignal({ messageID: "other", partID: "second" })
+
+    const projection = createNextTimelineProjection({
+      sessionMessages: () => messages,
+      status: () => ({ type: "idle" }),
+      timelineDetail: () => preset("everything"),
+      flattenCodeMode: () => true,
+      transcriptTarget: target,
+    })
+
+    const ids = () =>
+      projection.rows().flatMap((row) =>
+        Predicate.isTagged(row, "AssistantPart") && row.group.type === "part" ? [row.group.ref.partID] : [],
+      )
+
+    expect(ids()).toEqual(["first:call:0", "second:call:0"])
+    setTarget({ messageID: assistant.id, partID: "second" })
+    expect(ids()).toEqual(["first:call:0", "second"])
+    setTarget({ messageID: assistant.id, partID: "first" })
+    expect(ids()).toEqual(["first", "second:call:0"])
   })
 
   test("with full_codemode + flattenCodeMode, flattens calls, keeps script file diffs, and orders :error after them", () => {
