@@ -1,4 +1,6 @@
-import { Route, useParams } from "@solidjs/router"
+import { Route, useLocation, useNavigate, useParams } from "@solidjs/router"
+import { useLanguage } from "@/runtime/i18n/language"
+import { useCommand } from "@/shell/commands/command"
 import { createMemo, lazy, Show, Suspense, type ParentProps } from "solid-js"
 import { AutomationSourceProvider } from "@/automations/source"
 import { Home } from "@/home/route"
@@ -23,6 +25,8 @@ const loadSessionRoute = () => Promise.all([import("@/session/route"), File.prel
 const DraftRoute = lazy(() => import("@/new-session/route").then((module) => ({ default: module.DraftRoute })))
 
 const SettingsScreen = lazy(() => import("@/settings/shell").then((module) => ({ default: module.SettingsScreen })))
+
+const ForkFeatures = lazy(() => import("@/fork/features"))
 
 const AutomationsScreen = lazy(() =>
   import("@/automations/route").then((module) => ({ default: module.AutomationsScreen })),
@@ -64,6 +68,7 @@ export function AppRoutes() {
       <Route path="/" component={Home} />
       <Route path="/automations" component={AutomationsScreen} />
       <Route path="/settings" component={SettingsScreen} />
+      <Route path="/fork/features" component={ForkFeatures} />
       <Route
         path="/server/:serverKey/session/:id"
         component={() => (
@@ -117,6 +122,20 @@ function TargetServerRoute(props: ParentProps) {
 }
 
 function AppLayout(props: ParentProps) {
+  const command = useCommand()
+  const language = useLanguage()
+  const navigate = useNavigate()
+  const location = useLocation()
+  command.register("fork", () => [
+    {
+      id: "fork.features",
+      title: language.t("fork.title"),
+      category: language.t("command.category.view"),
+      disabled: location.pathname === "/fork/features",
+      onSelect: () => navigate("/fork/features", { state: { forkBack: true } }),
+    },
+  ])
+
   const servers = useServers()
   const global = useGlobal()
   const tabs = useTabs()

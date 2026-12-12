@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createResource, createSignal, onCleanup, untrack } from "solid-js"
+import { useNavigate } from "@solidjs/router"
 import { writeClipboard } from "@opencode/session-ui/copy"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { Tooltip } from "@opencode/ui/tooltip"
@@ -40,6 +41,7 @@ const writers = [
 const illustrators = ["usrnk1", "ludvigrask_", "arvsrn", "iamdavidhill"] as const
 
 export function SettingsAbout(props: { active: boolean }) {
+  const navigate = useNavigate()
   const language = useLanguage()
   const platform = usePlatform()
   const dialog = useDialog()
@@ -145,6 +147,13 @@ export function SettingsAbout(props: { active: boolean }) {
           </Tooltip>
         </div>
         <p>{language.t("settings.about.license")}</p>
+        <button
+          type="button"
+          class="settings-about-link"
+          onClick={() => navigate("/fork/features", { state: { forkBack: true } })}
+        >
+          {language.t("fork.title")}
+        </button>
       </div>
 
       <AnimatedWordmark active={props.active} />

@@ -5,7 +5,11 @@ import { parseArgs } from "node:util"
 // Serves the e2e build with vite preview's routing rules. vite preview checks the case of every requested
 // path with a synchronous directory read on case-insensitive file systems (Windows, macOS), and the
 // 3000-file _assets directory makes that the bottleneck for every page load across all workers.
-const options = parseArgs({ options: { host: { type: "string" }, port: { type: "string" } } }).values
+const options = parseArgs({
+  options: { host: { type: "string" }, port: { type: "string" }, authenticated: { type: "boolean" } },
+}).values
+
+const mount = options.authenticated ? await import("./base-path") : undefined
 
 const dist = path.resolve(import.meta.dirname, "../../dist")
 
@@ -16,7 +20,17 @@ Bun.serve({
   hostname: options.host,
   port: Number(options.port),
   async fetch(request) {
-    const pathname = decode(new URL(request.url).pathname)
+    const url = new URL(request.url)
+
+    if (mount) {
+      if (!url.pathname.startsWith(`${mount.basePath}/`)) return new Response(null, { status: 404 })
+      const denied = await mount.authorize(request)
+
+      if (denied) return denied
+      url.pathname = url.pathname.slice(mount.basePath.length)
+    }
+
+    const pathname = decode(url.pathname)
 
     if (pathname === undefined) return new Response(null, { status: 404 })
 

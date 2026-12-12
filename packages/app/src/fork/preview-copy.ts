@@ -1,0 +1,10 @@
+export const previewCopy = {
+  "fork.preview.instructions":
+    "Drag to reorder or select a prompt to edit it. Steer takes it out of this sample queue without sending anything.",
+  "fork.preview.plan": "Plan the search filter",
+  "fork.preview.test": "Test an empty search",
+  "fork.preview.docs": "Update the search guide",
+  "fork.preview.edit": "Edit sample prompt",
+  "fork.preview.empty": "The sample queue is empty.",
+  "fork.preview.reset": "Reset example",
+} as const

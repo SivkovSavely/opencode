@@ -65,7 +65,9 @@ Update the relevant entry, not a parallel ledger: contract and case source, owne
 
 ## F060
 
-**Production Web guide to fork features** · T00 in progress before T01. Owner-requested V2 addition, not a V1 port. App owns navigation and presentation; the registry remains the historical authority. Implementation and browser verification outstanding.
+**Production Web guide to fork features** · T00 complete. Owner-requested V2 addition, not a V1 port. App owns navigation and presentation; the registry remains the historical authority.
+
+Initial evidence: `packages/app/src/fork/` groups 33 baseline references into 24 entries. Catalogue test, changed-file lint and four F060 production browser cases passed (Settings, palette, narrow keyboard navigation, queue isolation and authenticated `/opencode/` deployment via `e2e/base-path.config.ts` with `build --base=/opencode/`). Asset inspection confirmed separate lazy guide and preview chunks, still eligible for PWA precaching. Broader App and E2E typechecks reported unrelated diagnostics. Independent review passed on round two after lazy-copy, coverage, classification and prefixed-auth corrections.
 
 - **A01 Navigation.** Lazy production `/fork/features` route from Settings > About, command palette and direct links to individual features. Respect the application base path and authentication on entry and refresh. Back returns to the previous context. Support narrow and wide layouts, keyboard operation and visible focus.
 - **A02 Content.** Compare this build with upstream `v2.5.1` (`d98c6c1`). Cover every real surviving fork difference across surfaces, not just Web. For mixed features describe only the implemented residual. Exclude retired, wholly native, undefined and unfinished work. Explain the difference, why it matters, defaults, where and how to use it, examples, prerequisites and limitations. Do not infer availability on a connected server or probe it.

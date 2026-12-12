@@ -213,6 +213,61 @@ async function openQueue(
   }
 }
 
+test("F060 palette opens a lazy queue example isolated from the session", async ({ page }) => {
+  const chunks: string[] = []
+  page.on("request", (request) => {
+    const chunk = new URL(request.url()).pathname.match(/\/(features|queue-preview)(?:-[\w-]+\.js|\.tsx)$/)
+
+    if (chunk) chunks.push(chunk[1])
+  })
+  const mock = createQueueMock(["Unrelated session prompt"])
+  mock.durable.add("existing", "Unrelated durable prompt")
+  const before = structuredClone(mock.durable.snapshot())
+  const { rows } = await openQueue(page, mock)
+  const prompts = rows.locator('[data-action="session-queue-edit"]')
+  await expect(prompts).toHaveText(["Unrelated session prompt"])
+  await page.keyboard.press("Control+Shift+P")
+  const palette = page.getByRole("dialog")
+  await palette.getByRole("combobox").fill("Fork features")
+  const command = palette.getByRole("option", { name: "Fork features" })
+  await expect(command).toBeVisible()
+  expect(chunks).toEqual([])
+  const requests: string[] = []
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname
+
+    if (path.startsWith("/api/")) requests.push(`${request.method()} ${path}`)
+  })
+  await command.click()
+  const guide = page.getByRole("region", { name: "Fork features" })
+  await guide.getByRole("button", { name: /F006/ }).click()
+  const demo = guide.getByRole("button", { name: "Try the queue example" })
+  await expect(demo).toBeEnabled()
+  expect(chunks).toEqual(["features"])
+  const storage = () => page.evaluate(() => ({ ...localStorage }))
+  const saved = await storage()
+  await demo.click()
+  const sample = ["Plan the search filter", "Test an empty search", "Update the search guide"]
+  await expect(prompts).toHaveText(sample)
+  expect(chunks).toEqual(["features", "queue-preview"])
+  await prompts.filter({ hasText: sample[0] }).click()
+  const edit = guide.getByRole("textbox", { name: "Edit sample prompt" })
+  await expect(edit).toBeFocused()
+  await edit.fill("Only in the example")
+  await edit.press("Enter")
+  await expect(prompts).toHaveText(["Only in the example", ...sample.slice(1)])
+  await rows.filter({ hasText: sample[1] }).getByRole("button", { name: "Steer", exact: true }).click()
+  await expect(prompts).toHaveText(["Only in the example", sample[2]])
+  await guide.getByRole("button", { name: "Reset example" }).click()
+  await expect(prompts).toHaveText(sample)
+  expect(await storage()).toEqual(saved)
+  expect(requests).toEqual([])
+  await page.goBack()
+  await expect(page).toHaveURL(sessionHref(sessionID))
+  await expect(prompts).toHaveText(["Unrelated session prompt"])
+  expect(mock.durable.snapshot()).toEqual(before)
+})
+
 async function runSlash(page: Page, input: Awaited<ReturnType<typeof openQueue>>["input"], name: string) {
   await input.pressSequentially(`/${name}`)
   await expect(page.locator('[data-component="composer-suggestions"] [data-suggestion-id][data-active]')).toContainText(

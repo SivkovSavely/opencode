@@ -1,6 +1,6 @@
 # V2.5.1 remaining migration
 
-Single work list, not execution authority. Replaces inventory M01-M15 sequencing; keep the evidence. **T00 in progress; T03 and T17 deferred; other rows open.** Each ID in Spec means the [registry entry plus its named supplement](features/README.md#remaining-parity), including original cases, defaults, exclusions, source/test maps, placement rationale and all applicable `report/features/Fnnn.md` and `coverage/acceptance.csv` rows unless partitioned here. F060 is new, not an inventory port. The [owner decisions](#owner-decisions) control conflicting proposals, not unrelated guarantees. Deferred work is outside acceptance, not retired.
+Single work list, not execution authority. Replaces inventory M01-M15 sequencing; keep the evidence. **T00 complete; T03 and T17 deferred; other rows open.** Each ID in Spec means the [registry entry plus its named supplement](features/README.md#remaining-parity), including original cases, defaults, exclusions, source/test maps, placement rationale and all applicable `report/features/Fnnn.md` and `coverage/acceptance.csv` rows unless partitioned here. F060 is new, not an inventory port. The [owner decisions](#owner-decisions) control conflicting proposals, not unrelated guarantees. Deferred work is outside acceptance, not retired.
 
 ## Execution rules for a later authorized session
 
@@ -14,7 +14,7 @@ Single work list, not execution authority. Replaces inventory M01-M15 sequencing
 
 | ID | Spec | After / scope | Outcome, enforcing owner and discriminating exit check | Excludes |
 | --- | --- | --- | --- | --- |
-| T00 | [F060](features/README.md#f060) | - | **In progress.** Production Web fork guide. Verify built route, content against actual deltas, navigation, filters, lazy loading and isolated queue demo in browser. | No Lab, live data or capability detection |
+| T00 | [F060](features/README.md#f060) | - | **Complete.** Production Web fork guide. Built route, navigation, filters, lazy loading and isolated queue demo verified. | No Lab, live data or capability detection |
 | T01 | F036 | T00 Q1 | First implement typed intent and first admission, then both editors, permissions and durable choices. Use [crosswalk and execution oracle](features/operations.md#f036): test A/B/C through tool, withdrawal, queue conversion, lost ACK, command child, denied Skill before read, stale save and real Web/TUI/API handoff. | No archive application, model lease or implicit text controls |
 | T02 | F026 R01-06, F034 R01-04, R18-22 | - Q2 for lineage | Verify Core read-only admission and explicit logical import; compare mixed witnesses, malformed frames, journal, replay, FTS, bookmarks and receipts before/after second open, byte-identical refusal. | No automatic conversion or new writer |
 | T03 | F026 R07-11, F034 R05-17, F002 R32-34 | Deferred (Q2) | Optional physical maintenance, converter, standalone comparator and benchmarks only. T02/T29 still require independent logical fidelity checks. | No in-place original writes or weaker admission |

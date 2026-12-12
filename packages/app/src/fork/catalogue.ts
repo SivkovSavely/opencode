@@ -1,0 +1,341 @@
+export const catalogue = [
+  {
+    ids: ["F006", "F007", "F008"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop", "TUI", "API", "Backend"],
+    area: "composer",
+  },
+  {
+    ids: ["F001"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["Web", "Desktop", "API", "Backend"],
+    area: "sessions",
+  },
+  {
+    ids: ["F002"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["Web", "Desktop", "API", "Backend"],
+    area: "sessions",
+  },
+  {
+    ids: ["F003"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop"],
+    area: "sessions",
+  },
+  {
+    ids: ["F004", "F005"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "Desktop"],
+    area: "tools",
+  },
+  {
+    ids: ["F016"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop"],
+    area: "sessions",
+  },
+  {
+    ids: ["F018"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "Desktop"],
+    area: "composer",
+  },
+  {
+    ids: ["F035"],
+    change: "new",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop", "TUI", "API", "Backend"],
+    area: "sessions",
+  },
+  {
+    ids: ["F011", "F012"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop", "API", "Backend"],
+    area: "models",
+  },
+  {
+    ids: ["F009"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["API", "Backend"],
+    area: "recovery",
+  },
+  {
+    ids: ["F010", "F020"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop", "TUI", "API", "Backend"],
+    area: "recovery",
+  },
+  {
+    ids: ["F013", "F014"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Backend", "TUI"],
+    area: "tools",
+  },
+  {
+    ids: ["F033"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop", "TUI", "API", "Backend"],
+    area: "tools",
+  },
+  {
+    ids: ["F015"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop", "API", "Backend"],
+    area: "workspaces",
+  },
+  {
+    ids: ["F017"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop", "API"],
+    area: "workspaces",
+  },
+  {
+    ids: ["F021"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["CLI", "API", "Backend"],
+    area: "operations",
+  },
+  {
+    ids: ["F022", "F032"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["Web", "Desktop", "API", "Backend"],
+    area: "diagnostics",
+  },
+  {
+    ids: ["F026", "F034"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Backend"],
+    area: "storage",
+  },
+  {
+    ids: ["F023"],
+    change: "new",
+    implementation: "mixed",
+    surfaces: ["CLI"],
+    area: "operations",
+  },
+  {
+    ids: ["F024"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["API", "Backend"],
+    area: "operations",
+  },
+  {
+    ids: ["F029"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["API", "Backend"],
+    area: "storage",
+  },
+  {
+    ids: ["F031", "F025"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["CLI", "API", "Backend"],
+    area: "workspaces",
+  },
+  {
+    ids: ["F030"],
+    change: "altered",
+    implementation: "mixed",
+    surfaces: ["Backend"],
+    area: "tools",
+  },
+  {
+    ids: ["F028"],
+    change: "new",
+    implementation: "mixed",
+    surfaces: ["Backend"],
+    area: "tools",
+  },
+] as const
+
+export const copy = {
+  "fork.F006.title": "Manage queued prompts and steering",
+  "fork.F006.upstream":
+    "v2.5.1 already stores inbox items, delivers steering between steps and takes queued work one item at a time when idle.",
+  "fork.F006.change":
+    "The server keeps receipts for prompts, commands, shell input and compaction so a retry cannot restore deleted work. Both clients can reorder, convert or remove pending items. Pause holds the backlog but still allows steering. Stop blocks the backlog, and uncertain work is not replayed automatically.",
+  "fork.F006.usage":
+    "While busy, Send steers by default. Choose Queue to save a follow-up with its model and attachments. Use /queue for previews or /queues to manage items. Web Clear covers pending queued items at confirmation. In normal TUI mode, y confirms deletion of the reviewed items only. Refresh after errors: earlier changes may have succeeded.",
+
+  "fork.F001.title": "Bookmark sessions across projects",
+  "fork.F001.upstream": "v2.5.1 lists sessions by project and recency without a server-side bookmark filter.",
+  "fork.F001.change":
+    "Bookmarks stay with root sessions on the selected server, so you can find older conversations even after closing their projects.",
+  "fork.F001.usage":
+    "Choose Bookmark session in the session menu, then open Home > Bookmarks. Archiving hides a bookmark until you restore the session. Forks start unmarked and child sessions cannot be bookmarked.",
+
+  "fork.F002.title": "Search transcripts across servers",
+  "fork.F002.upstream": "v2.5.1 offers session lookup and in-session Find, not a cross-server index of tool results.",
+  "fork.F002.change":
+    "Search persisted public messages, filenames, tool inputs, outputs and errors, including archived and child sessions. A hit opens the matching message or part, even if its history was not loaded.",
+  "fork.F002.usage":
+    "Open Search transcripts from the command palette. Enter at least three characters or a bounded regex such as /timeout/iu. Filter by server, model, date or tool status. Check indexing and truncation notices and retry failed pages. Reasoning and attachment contents are excluded.",
+
+  "fork.F003.title": "Jump to a previous prompt",
+  "fork.F003.upstream": "v2.5.1 has a prompt picker with text filtering separate from Find.",
+  "fork.F003.change":
+    "The picker searches older pages and supports regular expressions without blocking the interface. Partial results remain usable if loading stalls. Attachment-only prompts have their own rows, but filenames are not search terms here.",
+  "fork.F003.usage":
+    "Choose Jump to message in the session menu. Type a case-insensitive phrase or enable Regex and try ^Explain. Use the arrow keys and Enter to jump, or retry loading older prompts.",
+
+  "fork.F004.title": "Inspect tool requests, responses and timestamps",
+  "fork.F004.upstream": "v2.5.1 shows specialized tool summaries and elapsed times rather than a raw pair for each call.",
+  "fork.F004.change":
+    "Each call keeps its own collapsed Request and Response, even in a group. Local 24-hour clocks with seconds show message creation and tool start times so you can reconstruct the order of events.",
+  "fork.F004.usage":
+    "Expand a call and open either section. Switch formatted JSON or XML back to the original text to check exact values. These are retained values, not a network capture. Files appear as descriptors and sensitive text may be present.",
+
+  "fork.F016.title": "Follow nested subagents in one tab",
+  "fork.F016.upstream": "v2.5.1 links parent and child sessions but does not check every ancestor and selection on a deep link.",
+  "fork.F016.change":
+    "Task links and search hits resolve the exact descendant under its root tab. Clickable ancestors let you go back without losing your place. The child uses its own agent, model and variant rather than a sibling's choice.",
+  "fork.F016.usage":
+    "Open the child from a Task result, then follow another Task or choose an ancestor. If a recorded selection is unavailable, choose an available replacement before sending. Your draft stays in the child.",
+
+  "fork.F018.title": "Swap Enter and Shift+Enter",
+  "fork.F018.upstream": "v2.5.1 uses Enter to send and Shift+Enter for a line break.",
+  "fork.F018.change":
+    "The default stays the same, but you can make multiline drafting safer. The editor also ignores repeated submits and Enter used to confirm composed text.",
+  "fork.F018.usage":
+    "Turn on Settings > General > Enter adds a new line. Enter now inserts a line break and Shift+Enter sends. The switch takes effect immediately and stays local to this client.",
+
+  "fork.F035.title": "Schedule recurring prompts in a session",
+  "fork.F035.upstream": "v2.5.1 includes automations, not this recurring queue for an existing root session.",
+  "fork.F035.change":
+    "Schedule by interval, local calendar or cron. The server checks session activity before admission, distinguishes accepted from delivered prompts and does not automatically repeat uncertain occurrences.",
+  "fork.F035.usage":
+    "Enable experimental.schedules: true on the server. In a root session open /schedules, preview a weekday prompt at 09:00 in your time zone and save. Only idle rules can defer. Catch-up defaults to the latest missed slot; choose all or none instead. Check history before retrying. Deleting stops future admissions only.",
+
+  "fork.F011.title": "Wait for quota resets or retry now",
+  "fork.F011.upstream": "v2.5.1 normally retries up to ten times and caps provider-requested delays at 15 minutes.",
+  "fork.F011.change":
+    "An HTTP 429 can retry beyond ten attempts. Quota waits prefer the longest valid reset plus one second, then retry headers and backoff. The server saves the deadline so recovery waits only for the remaining time. Ordinary retries have a five-retry allowance and transport timeouts cap at three.",
+  "fork.F011.usage":
+    "If quota returns early, select Retry Now on the active model countdown. It wakes that wait once without resending your prompt or resetting the budget. Recovered waits and compaction use the timer only. Stop cancels the wait.",
+
+  "fork.F009.title": "Recover interrupted conversations and child tasks",
+  "fork.F009.upstream": "v2.5.1 records execution claims for restart recovery and lets subagent jobs recover their children.",
+  "fork.F009.change":
+    "Recovery checks ownership before taking over active work, settles children against the matching parent attempt first and records uncertain tool effects instead of replaying them. Automatic takeover requires matching lineage and proof on Linux that the previous owner died.",
+  "fork.F009.usage":
+    "If recovery defers, inspect authenticated GET /api/experimental/recovery. Check for a surviving worker and external effects before considering POST /api/experimental/recovery/continue. Continuation resumes the conversation, not its queued backlog.",
+
+  "fork.F010.title": "Drain a server and reconnect in place",
+  "fork.F010.upstream": "v2.5.1 has service controls and event reconnection, but no shared checkpoint confirmation in the two clients.",
+  "fork.F010.change":
+    "Draining stops new execution while allowing inbox storage. Current work can park at safe checkpoints instead of being cancelled. On reconnect the Web tab refreshes history, status and models, and can retry a lost submission with the same item ID.",
+  "fork.F010.usage":
+    "Choose Restart server when safe or Shut down server when safe from the command palette. Confirm the named server, not just the session. Restart needs a supported supervisor. Acceptance is not completion: a held tool or question can delay shutdown indefinitely. Offline drafts remain editable but Send waits for reconnection.",
+
+  "fork.F013.title": "Enable MCP servers per session",
+  "fork.F013.upstream": "v2.5.1 manages MCP connections at the location level and looks up OAuth credentials by registration.",
+  "fork.F013.change":
+    "The built-in mcp_enable tool requests access to a permitted disabled server without starting every integration. Grants follow the session and configuration. Separate OAuth attempts check callback state and server URL so concurrent sign-ins cannot exchange accounts.",
+  "fork.F013.usage":
+    "Configure a disabled MCP server, then ask the agent to enable it by its exact name. Approve only the intended server. If authentication is required, sign in through /mcps and ask again. Changing the endpoint needs fresh approval. Tool permissions still apply.",
+
+  "fork.F033.title": "Follow shell output while a command runs",
+  "fork.F033.upstream": "v2.5.1 stores shell output and can move long foreground jobs into the background.",
+  "fork.F033.change":
+    "Readers can wait for the first bytes and follow the same shell independently. Cancellation and execution deadlines trigger cleanup even if progress reporting stalls. Partial output survives and an incomplete final read is marked.",
+  "fork.F033.usage":
+    "Open a running shell tool's output in the session or TUI, for example during a build. A foreground wait timeout can leave the job running in the background. Check its status before running it again.",
+
+  "fork.F015.title": "Use externally created Git worktrees",
+  "fork.F015.upstream": "v2.5.1 already offers Local, New and existing worktrees for Git projects.",
+  "fork.F015.change":
+    "Opening the picker also discovers readable external worktrees by canonical path without granting deletion rights. Session creation waits for checkout, startup commands and workspace initialization so a failed setup cannot silently run on Main.",
+  "fork.F015.usage":
+    "After adding a linked worktree with Git, reopen the new-session picker and select its directory. Check the linked default versus explicit Main. If preparation fails, fix the destination and retry. Existing sessions keep their saved placement.",
+
+  "fork.F017.title": "Share open projects and sidebar order",
+  "fork.F017.upstream": "v2.5.1 keeps the open project list in client storage.",
+  "fork.F017.change":
+    "Clients on the same server share an ordered list of directories, including multiple paths for one project. The first successful merge preserves server order and appends local-only paths.",
+  "fork.F017.usage":
+    "Use Move up or Move down in a sidebar project menu. Closing a directory removes it from the shared list without deleting files or sessions or forcing another client away from its current view.",
+
+  "fork.F021.title": "Explore and call the HTTP API from the CLI",
+  "fork.F021.upstream": "v2.5.1 resolves opencode api operation IDs against the selected server's OpenAPI document.",
+  "fork.F021.change":
+    "A bundled command tree adds offline help, schemas and completion, local validation and raw requests. Workspace routing needs an explicit host grant per operation and never silently falls back to local execution.",
+  "fork.F021.usage":
+    "Try opencode api session list --help or opencode api session create --schema offline. For an authorized server, use opencode api health --server http://127.0.0.1:4096. Event streams are supported, interactive WebSockets are not. Routing is not a sandbox.",
+
+  "fork.F022.title": "Diagnose hangs and oversized diffs",
+  "fork.F022.upstream": "v2.5.1 handles SQLite transactions and snapshot diffs without the fork's process-wide contention sampler.",
+  "fork.F022.change":
+    "Optional samples correlate event backlog, memory, lag and diff work with SQLite keywords and approximate queue depth, not SQL text or parameters. Even with sampling off, patches over 2 MiB on either side or 20,000 changed lines are omitted to limit stalls. Counts and skip reasons remain visible.",
+  "fork.F022.usage":
+    "For a diagnostic run, set OPENCODE_HANG_DIAGNOSTICS=1 at process startup. Inspect the JSONL file under hang-diagnostics in the log directory. For an omitted patch, use Git to inspect the file directly.",
+
+  "fork.F026.title": "Check SQLite compatibility and import older events",
+  "fork.F026.upstream": "v2.5.1 uses JSON text for native events and applies migrations during database initialization.",
+  "fork.F026.change":
+    "Read-only checks reject incompatible migration histories, relationships and event encodings before writable setup. A separate Core importer validates ordered JSON text and OCEZ v1 compressed events and commits supported history with its media and provenance, not execution rights.",
+  "fork.F026.usage":
+    "Startup checks are automatic. On refusal, check the reported file and cause. Startup does not repair or decode the database. Use the explicit Core import path with an isolated V1 copy, not a live database. Gaps, unsupported events and unsettled work can block import.",
+
+  "fork.F023.title": "Build and verify a local fork binary",
+  "fork.F023.upstream": "v2.5.1 provides a CLI build script without this separate verified opencode-fork installation target.",
+  "fork.F023.change":
+    "The helper checks the executable architecture and release plus short Git revision. It verifies staged bytes and permissions before replacing the old binary atomically, so a failed build leaves the previous installation intact.",
+  "fork.F023.usage":
+    "On GNU/Linux x86-64 with Bun, Git, GNU tools and project dependencies available, run ./build-and-install.sh --build-only from the checkout. Omit --build-only to install into an existing ~/.local/bin as opencode-fork. The helper neither tests nor restarts services.",
+
+  "fork.F024.title": "Permanently retire a session tree",
+  "fork.F024.upstream": "v2.5.1 can stop work or delete a session. Neither permanently bars work across its execution tree.",
+  "fork.F024.change":
+    "Retirement closes the root and linked descendants to new work, queued dispatch and recovery before requesting cancellation. This prevents a delayed request from reviving a retired tree.",
+  "fork.F024.usage":
+    "For permanent closure only, authenticate and POST /api/experimental/session/:sessionID/retire with a root ID. Use Stop for a temporary interruption. A draining or unknown result is not proof that external activity has finished.",
+
+  "fork.F029.title": "Protect historical sessions before pruning",
+  "fork.F029.upstream": "v2.5.1 session deletion does not enroll signed historical ownership or block future work under those IDs.",
+  "fork.F029.change":
+    "Maintenance binds signed evidence to a database and workspace without recreating missing sessions. Pruning checks both session and execution relationships, blocks further admission and deletes the observed subtree children first in one transaction.",
+  "fork.F029.usage":
+    "Operators need normal authentication and a trusted Ed25519 key set via OPENCODE_HISTORICAL_FENCE_PUBLIC_KEY. Under /api/experimental/maintenance, GET identity before preparing signed proof for POST enroll. POST prune is destructive. Partial evidence does not certify the full archive.",
+
+  "fork.F031.title": "Restrict a managed server to one workspace",
+  "fork.F031.upstream": "v2.5.1 routes requests to workspaces, but selecting a directory does not isolate HTTP access or shell commands.",
+  "fork.F031.change":
+    "Dedicated Serve limits routes, sessions and events to one checkout and blocks workspace plugins, generic MCP and file: attachments. Agents can load only operator-approved Skills, subject to permission checks, without seeing host paths. Managed foreground commands require Linux isolation and a current permit, with no host fallback. Reviewers get read-only mounts. Even builders can only inspect Git metadata through an independent read-only snapshot.",
+  "fork.F031.usage":
+    "At startup, set OPENCODE_MANAGED_PROFILE=1 and OPENCODE_MANAGED_WORKSPACE to the canonical absolute path of an exclusively delegated directory. Profile alone does not isolate HTTP. Two optional settings are independent. Set OPENCODE_MANAGED_SKILLS to a JSON map of Skill names to canonical SKILL.md paths outside both project and workspace. Set OPENCODE_MANAGED_GIT to a JSON object with directory matching the workspace and snapshot pointing to a separate, validated Git metadata directory. Operators must keep the snapshot current. Shell execution requires Linux namespaces. Unconfirmed cleanup can block a drain.",
+
+  "fork.F030.title": "Delegate foreground tasks under managed permissions",
+  "fork.F030.upstream": "v2.5.1 supports subagent jobs and compaction without the managed child admission rules.",
+  "fork.F030.change":
+    "Managed children run in the foreground to depth eight. They keep the parent's placement constraints and must satisfy both original and current permissions. A result belongs only to its matching attempt, so a stale child cannot answer a newer task.",
+  "fork.F030.usage":
+    "In a managed session, configure a permitted subagent and delegate a literal prompt. Resume only a matching child. The agent can call compress({}) to queue native compaction after the current tools finish without resetting the step allowance.",
+
+  "fork.F028.title": "Allow selected WorkQueue tools in managed sessions",
+  "fork.F028.upstream": "v2.5.1 offers general MCP integrations, not a project-bound managed WorkQueue gateway.",
+  "fork.F028.change":
+    "A built-in provider exposes only approved tools. The server checks the catalog, arguments, inherited permissions and command permit before dispatch. A lost reply leaves the outcome unknown rather than repeating an external action.",
+  "fork.F028.usage":
+    "Off by default. In managed mode, set OPENCODE_MANAGED_WORK_QUEUE at startup for one canonical checkout, project, exact HTTP endpoint on 127.0.0.1 and approved tool subset. Grant the exact wq_* actions separately. Check WorkQueue itself before retrying an unknown outcome.",
+} as const

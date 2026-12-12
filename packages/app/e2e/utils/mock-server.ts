@@ -60,6 +60,7 @@ export interface MockServerConfig {
   }) => MockAnswer | Promise<MockAnswer>
   runtime?: (action: "status" | RuntimeLifecycle.Action) => RuntimeLifecycle.Status | Promise<RuntimeLifecycle.Status>
   server?: string
+  basePath?: string
   // The machine name `/api/info` reports; omitted like a server that predates it.
   hostname?: string
   provider: Resolvable<MockProviderCatalog>
@@ -252,7 +253,7 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
   mockedOrigins(page).add(server)
 
   await page.addInitScript(
-    ({ server, retry, keepalive: idle }) => {
+    ({ server, basePath, retry, keepalive: idle }) => {
       // SAFETY: only this script, `installSseTransport`, and the benchmarks' event source write these globals, in the declared shapes.
       const host = window as MockStreamWindow
 
@@ -283,7 +284,7 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
         const request = new Request(input, init)
         const url = new URL(request.url)
 
-        if (url.origin !== server || url.pathname !== "/api/event") return originalFetch(request)
+        if (url.origin !== server || url.pathname !== `${basePath}/api/event`) return originalFetch(request)
 
         if (host.__testSseTransports?.[server]) return originalFetch(request)
         state.connections += 1
@@ -340,7 +341,7 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
 
       Object.defineProperty(window, "fetch", { configurable: true, writable: true, value: fetch })
     },
-    { server, retry: config.eventRetry, keepalive: config.keepalive !== false },
+    { server, basePath: config.basePath ?? "", retry: config.eventRetry, keepalive: config.keepalive !== false },
   )
 
   // Delivers events on this server's mock stream; buffered until the app connects.
@@ -408,6 +409,11 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
     const url = new URL(route.request().url())
 
     if (!answers(page, server, url)) return route.fallback()
+
+    if (config.basePath) {
+      if (!url.pathname.startsWith(`${config.basePath}/api/`)) return route.fallback()
+      url.pathname = url.pathname.slice(config.basePath.length)
+    }
 
     // Production serves the UI and API from one origin; leave app assets to Vite.
     if (!url.pathname.startsWith("/api/")) return route.fallback()

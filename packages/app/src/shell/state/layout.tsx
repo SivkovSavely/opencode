@@ -76,6 +76,7 @@ export type LayoutRoute =
   | { type: "home" }
   | { type: "automations" }
   | { type: "settings" }
+  | { type: "fork-features" }
   | { type: "connect" }
   | { type: "components" }
   | { type: "draft"; draftID: string }
@@ -89,6 +90,8 @@ export const currentRoute = (pathname: string, search: string): LayoutRoute => {
   if (parts[0] === "automations") return { type: "automations" }
 
   if (parts[0] === "settings") return { type: "settings" }
+
+  if (parts[0] === "fork" && parts[1] === "features") return { type: "fork-features" }
 
   if (parts[0] === "connect") return { type: "connect" }
 
