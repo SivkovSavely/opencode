@@ -1,7 +1,7 @@
 export * as RequestSite from "./request-site"
 
 import { Effect } from "effect"
-import { HttpMiddleware, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { HttpEffect, HttpMiddleware, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { type CorsOptions, isAllowedRequestOrigin } from "./cors"
 
 // Artifact pages render in sandboxed frames, so their own requests come from an opaque origin.
@@ -33,10 +33,20 @@ function requestPathname(url: string) {
   }
 }
 
+export const noStore = HttpEffect.appendPreResponseHandler((_request, response) =>
+  Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
+)
+
+export function isDcp(url: string) {
+  return /^\/api\/experimental\/session\/[^/]+\/dcp\/?$/i.test(requestPathname(url))
+}
+
 export const middleware = (options?: CorsOptions) =>
   HttpMiddleware.make((app) =>
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest
+      // Network authentication and cross-site checks can answer before the API router.
+      if (isDcp(request.url)) yield* noStore
       if (!rejected(request, options)) return yield* app
       return HttpServerResponse.jsonUnsafe(
         { _tag: "ForbiddenError", message: "Cross-site requests to the API are not allowed" },

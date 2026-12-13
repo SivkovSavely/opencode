@@ -99,6 +99,8 @@ import type {
   ExperimentalSessionRetryOutput,
   ExperimentalSessionWaitInput,
   ExperimentalSessionWaitOutput,
+  ExperimentalSessionDcpInput,
+  ExperimentalSessionDcpOutput,
   ExperimentalSessionContextUsageInput,
   ExperimentalSessionContextUsageOutput,
   ExperimentalSessionContextRawInput,
@@ -1311,6 +1313,18 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        dcp: (input: ExperimentalSessionDcpInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalSessionDcpOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/dcp`,
+              query: { directory: input["directory"], workspaceID: input["workspaceID"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 500],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
         contextUsage: (input: ExperimentalSessionContextUsageInput, requestOptions?: RequestOptions) =>
           request<{ readonly data: ExperimentalSessionContextUsageOutput }>(
             {

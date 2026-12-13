@@ -105,6 +105,8 @@ import type {
   ExperimentalSessionRetryOutput,
   ExperimentalSessionWaitInput,
   ExperimentalSessionWaitOutput,
+  ExperimentalSessionDcpInput,
+  ExperimentalSessionDcpOutput,
   ExperimentalSessionContextUsageInput,
   ExperimentalSessionContextUsageOutput,
   ExperimentalSessionContextRawInput,
@@ -1026,6 +1028,17 @@ const EndpointExperimentalSessionWait = (raw: RawClient["server.session"]) => (i
     raw["session.wait"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
   )
 
+const EndpointExperimentalSessionDcp = (raw: RawClient["server.session"]) => (input: ExperimentalSessionDcpInput) =>
+  preserveEffect<ExperimentalSessionDcpOutput>()(
+    raw["session.dcp"]({
+      params: { sessionID: input["sessionID"] },
+      query: { directory: input["directory"], workspaceID: input["workspaceID"] },
+    }).pipe(
+      Effect.mapError(mapClientError),
+      Effect.map((value) => value.data),
+    ),
+  )
+
 const EndpointExperimentalSessionContextUsage =
   (raw: RawClient["server.session"]) => (input: ExperimentalSessionContextUsageInput) =>
     preserveEffect<ExperimentalSessionContextUsageOutput>()(
@@ -1106,6 +1119,7 @@ const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
   skill: EndpointExperimentalSessionSkill(raw),
   retry: EndpointExperimentalSessionRetry(raw),
   wait: EndpointExperimentalSessionWait(raw),
+  dcp: EndpointExperimentalSessionDcp(raw),
   contextUsage: EndpointExperimentalSessionContextUsage(raw),
   contextRaw: EndpointExperimentalSessionContextRaw(raw),
   instructions: {

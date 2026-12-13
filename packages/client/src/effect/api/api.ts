@@ -627,6 +627,74 @@ export type ExperimentalSessionWaitOperation<E = never> = (
   input: ExperimentalSessionWaitInput,
 ) => Effect.Effect<ExperimentalSessionWaitOutput, E>
 
+export type ExperimentalSessionDcpInput = {
+  readonly sessionID: Session.ID
+  readonly directory?: string | undefined
+  readonly workspaceID?: string | undefined
+}
+export type ExperimentalSessionDcpOutput =
+  | {
+      readonly sessionID: Session.ID
+      readonly state: "available"
+      readonly lastUpdated?: string | undefined
+      readonly blocks: ReadonlyArray<{
+        readonly blockId: number
+        readonly status: "active" | "pruned" | "nested" | "superseded" | "user-decompressed" | "inactive" | "unknown"
+        readonly active?: boolean | undefined
+        readonly summaryPruned?: boolean | undefined
+        readonly topic?: string | undefined
+        readonly batchTopic?: string | undefined
+        readonly summary?: string | undefined
+        readonly mode?: string | undefined
+        readonly runId?: number | undefined
+        readonly startId?: string | undefined
+        readonly endId?: string | undefined
+        readonly createdAt?: number | undefined
+        readonly deactivatedAt?: number | undefined
+        readonly deactivatedByBlockId?: number | undefined
+        readonly includedBlockIds?: ReadonlyArray<number> | undefined
+        readonly consumedBlockIds?: ReadonlyArray<number> | undefined
+        readonly parentBlockIds?: ReadonlyArray<number> | undefined
+        readonly directMessageCount?: number | undefined
+        readonly directToolCount?: number | undefined
+        readonly effectiveMessageCount?: number | undefined
+        readonly effectiveToolCount?: number | undefined
+        readonly compressedTokens?: number | undefined
+        readonly summaryTokens?: number | undefined
+        readonly durationMs?: number | undefined
+      }>
+      readonly stats: {
+        readonly activeSummaryTokens?: number | undefined
+        readonly historicalRemovedTokens?: number | undefined
+        readonly prunedToolCount?: number | undefined
+        readonly prunedMessageCount?: number | undefined
+      }
+      readonly operations?:
+        | ReadonlyArray<{
+            readonly id: number
+            readonly type: string
+            readonly timestamp?: number | undefined
+            readonly topic?: string | undefined
+            readonly blockIds?: ReadonlyArray<number> | undefined
+            readonly consumedBlockIds?: ReadonlyArray<number> | undefined
+            readonly newlyCoveredMessages?: number | undefined
+            readonly existingBlocks?: number | undefined
+            readonly savings?:
+              | {
+                  readonly before?: number | undefined
+                  readonly after?: number | undefined
+                  readonly saved?: number | undefined
+                  readonly reductionPercent?: number | undefined
+                }
+              | undefined
+          }>
+        | undefined
+    }
+  | { readonly sessionID: Session.ID; readonly state: "absent" | "invalid" | "too-large" | "unavailable" }
+export type ExperimentalSessionDcpOperation<E = never> = (
+  input: ExperimentalSessionDcpInput,
+) => Effect.Effect<ExperimentalSessionDcpOutput, E>
+
 export type ExperimentalSessionContextUsageInput = {
   readonly sessionID: Session.ID
   readonly topItems?: number | undefined
@@ -1658,6 +1726,7 @@ export interface ExperimentalSessionApi<E = never> {
   readonly skill: ExperimentalSessionSkillOperation<E>
   readonly retry: ExperimentalSessionRetryOperation<E>
   readonly wait: ExperimentalSessionWaitOperation<E>
+  readonly dcp: ExperimentalSessionDcpOperation<E>
   readonly contextUsage: ExperimentalSessionContextUsageOperation<E>
   readonly contextRaw: ExperimentalSessionContextRawOperation<E>
   readonly instructions: {

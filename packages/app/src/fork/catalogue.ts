@@ -203,6 +203,13 @@ export const catalogue = [
     area: "workspaces",
   },
   {
+    ids: ["F051"],
+    change: "new",
+    implementation: "mixed",
+    surfaces: ["Web", "Desktop", "API", "Backend"],
+    area: "models",
+  },
+  {
     ids: ["F052"],
     change: "altered",
     implementation: "source",
@@ -487,6 +494,13 @@ export const copy = {
     "Clients on the same server share an ordered list of open directories. The first successful merge preserves server order and appends local-only paths. The server stores name, icon and color overrides separately for each directory, so two folders in one repository can look different.",
   "fork.F017.usage":
     "Use Move up or Move down in the sidebar. In Settings → Projects, give the API folder a distinct color. Saving requires server support for directory appearance. Closing a folder removes it from the shared list but keeps its appearance, files, sessions and other clients' tabs.",
+
+  "fork.F051.title": "Inspect saved DCP context",
+  "fork.F051.upstream": "v2.5.1 shows session context usage but not saved DCP snapshots.",
+  "fork.F051.change":
+    "The Context panel shows active and historical summary blocks and recent operations from the selected session's Linux host. This read-only view requires server authentication and permission to access that workspace. It does not change the session or measure live model context.",
+  "fork.F051.usage":
+    "Open Context > Saved DCP context and choose Refresh to reread the snapshot. For a remote workspace, the snapshot must exist on the remote host. Historical gross tokens removed are not net savings.",
 
   "fork.F052.title": "Size and group session tabs",
   "fork.F052.upstream": "v2.5.1 lets you reorder tabs and group them automatically by project or server.",

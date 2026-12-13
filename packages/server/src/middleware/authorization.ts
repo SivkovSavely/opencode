@@ -1,4 +1,5 @@
 import { ServerAuth } from "../auth"
+import { noStore } from "../request-site"
 import { UnauthorizedError } from "@opencode/protocol/errors"
 import { Authorization } from "@opencode/protocol/middleware/authorization"
 export { Authorization } from "@opencode/protocol/middleware/authorization"
@@ -108,11 +109,13 @@ export const authorizationLayer = Layer.effect(
   Authorization,
   Effect.gen(function* () {
     const config = yield* ServerAuth.Config
-    if (!ServerAuth.required(config)) return Authorization.of((effect) => effect)
     return Authorization.of((effect) =>
       Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest
         const route = yield* HttpRouter.RouteContext
+        const dcp = route.route.path === "/api/experimental/session/:sessionID/dcp"
+        if (dcp) yield* noStore
+        if (!ServerAuth.required(config)) return yield* effect
+        const request = yield* HttpServerRequest.HttpServerRequest
         const params = yield* HttpServerRequest.ParsedSearchParams
         // Ticketed PTY and client MCP connects (browsers cannot set headers on WebSocket upgrades) and pairing links
         // skip credential checks here; their handlers consume and validate the ticket or code. Use the route and
@@ -146,7 +149,12 @@ export const authorizationLayer = Layer.effect(
         // Browser stream tunnel upgrades authenticate with a short-lived, single-use attachment-bound ticket
         // in the x-opencode-browser-ticket header, consumed atomically by the handler.
         if (route.route.path === BROWSER_TUNNEL_PATH && hasBrowserTunnelUpgrade(request)) return yield* effect
-        if (yield* authorizedRequest(request, config)) return yield* effect
+        if (yield* authorizedRequest(request, config)) {
+          // DCP validates every occurrence on the original URL. The scalar client schema
+          // would reject even identical repeated selectors before reaching the handler.
+          if (dcp) return yield* effect.pipe(Effect.provideService(HttpServerRequest.ParsedSearchParams, {}))
+          return yield* effect
+        }
         if (challengeRequest(request))
           yield* HttpEffect.appendPreResponseHandler((_request, response) =>
             Effect.succeed(HttpServerResponse.setHeader(response, "www-authenticate", WWW_AUTHENTICATE)),

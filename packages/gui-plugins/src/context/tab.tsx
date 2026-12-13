@@ -16,6 +16,7 @@ import { createKeyed, usePlugin, type MountedSession } from "@opencode/plugin/gu
 import { catalogModel, syncCatalog } from "./catalog"
 import { fetchSessionExport, sessionExportFilename } from "./export"
 import { createSessionContextFormatter } from "./format"
+import { SavedContext } from "./saved"
 import {
   createContextScrollState,
   createSessionExportState,
@@ -398,6 +399,8 @@ export default function SessionContextTab(props: { session: MountedSession }) {
             {(stat) => <Show when={stat.value()}>{(value) => <Stat label={ctx.t(stat.label)} value={value()} />}</Show>}
           </For>
         </div>
+
+        <SavedContext session={props.session} />
 
         <div class="flex flex-col gap-2">
           <div class="flex items-center justify-between">

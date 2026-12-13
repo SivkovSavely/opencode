@@ -10,6 +10,7 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Effect, Option, Schema } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { isDcp, noStore } from "./request-site"
 
 // Deliberately independent of the API catalog: new operations never inherit authority.
 export const grants = [
@@ -52,7 +53,10 @@ export function guard<A extends HttpServerResponse.HttpServerResponse, E, R>(
     const allowed = yield* validate(request, binding.directory, sessions, replay).pipe(
       Effect.orElseSucceed(() => false),
     )
-    if (!allowed) return forbidden()
+    if (!allowed) {
+      if (isDcp(request.url)) yield* noStore
+      return forbidden()
+    }
     return yield* app
   })
 }

@@ -464,6 +464,12 @@ const Group = HttpApiGroup.make("mock")
     }),
   )
   .add(
+    HttpApiEndpoint.get("sessionDcp", "/api/experimental/session/:sessionID/dcp", {
+      params: SessionParams,
+      success: Json,
+    }),
+  )
+  .add(
     HttpApiEndpoint.get("sessionDiff", "/api/session/:sessionID/diff", {
       params: SessionParams,
       query: { context: Schema.optional(Schema.NumberFromString) },

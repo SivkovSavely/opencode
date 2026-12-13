@@ -80,7 +80,11 @@ export const makeHandoff = Effect.gen(function* () {
         query.queueID && query.userMessageID
           ? { queueID: query.queueID, userMessageID: query.userMessageID }
           : undefined
-      return { data: yield* SessionHandoff.inspect(query.sessionID, selector).pipe(Effect.mapError(failure(query))) }
+      const data = yield* SessionHandoff.inspect(query.sessionID, selector).pipe(Effect.mapError(failure(query)))
+      const taskNotifications = data.taskNotifications.map(({ authorizationUserMessageID, ...notification }) =>
+        authorizationUserMessageID === undefined ? notification : { ...notification, authorizationUserMessageID },
+      )
+      return { data: { ...data, taskNotifications } }
     }),
     enroll: Effect.fnUntraced(function* (scope: Scope) {
       yield* authorize(scope)

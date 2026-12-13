@@ -16,6 +16,7 @@ import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SessionMediaMessageResponse } from "@opencode/protocol/groups/message"
 import { SessionMediaInboxResponse } from "@opencode/protocol/groups/session"
 import { Api } from "../api"
+import { makeDcp } from "./session-dcp"
 import { wantsMediaRefs } from "../media-uri"
 import {
   ConflictError,
@@ -42,6 +43,7 @@ function missingForm(id: Form.ID) {
 export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handlers) =>
   Effect.gen(function* () {
     const session = yield* Session.Service
+    const dcp = yield* makeDcp
     const binding = yield* ManagedWorkspace.Policy
     const execution = yield* SessionExecution.Service
     const transfer = yield* SessionTransfer.Service
@@ -94,6 +96,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       )
 
     return handlers
+      .handleRaw("session.dcp", (ctx) => dcp(ctx.params.sessionID, ctx.request))
       .handle("session.retire", (ctx) => execution.retire(ctx.params.sessionID).pipe(Effect.map((data) => ({ data }))))
       .handle(
         "session.list",

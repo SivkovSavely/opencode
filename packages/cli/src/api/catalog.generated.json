@@ -15188,6 +15188,303 @@
         ],
         "additionalProperties": false
       },
+      "SessionDcp.Block": {
+        "type": "object",
+        "properties": {
+          "blockId": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "pruned",
+              "nested",
+              "superseded",
+              "user-decompressed",
+              "inactive",
+              "unknown"
+            ]
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "summaryPruned": {
+            "type": "boolean"
+          },
+          "topic": {
+            "type": "string"
+          },
+          "batchTopic": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "startId": {
+            "type": "string"
+          },
+          "endId": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "deactivatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "deactivatedByBlockId": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "includedBlockIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "maximum": 9007199254740991,
+              "exclusiveMinimum": 0
+            }
+          },
+          "consumedBlockIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "maximum": 9007199254740991,
+              "exclusiveMinimum": 0
+            }
+          },
+          "parentBlockIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "maximum": 9007199254740991,
+              "exclusiveMinimum": 0
+            }
+          },
+          "directMessageCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "directToolCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "effectiveMessageCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "effectiveToolCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "compressedTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "summaryTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "durationMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "blockId",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "SessionDcp.Info": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "available"
+            ]
+          },
+          "lastUpdated": {
+            "type": "string"
+          },
+          "blocks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionDcp.Block"
+            }
+          },
+          "stats": {
+            "type": "object",
+            "properties": {
+              "activeSummaryTokens": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "historicalRemovedTokens": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "prunedToolCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "prunedMessageCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionDcp.Operation"
+            }
+          }
+        },
+        "required": [
+          "sessionID",
+          "state",
+          "blocks",
+          "stats"
+        ],
+        "additionalProperties": false
+      },
+      "SessionDcp.Operation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "type": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "topic": {
+            "type": "string"
+          },
+          "blockIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "maximum": 9007199254740991,
+              "exclusiveMinimum": 0
+            }
+          },
+          "consumedBlockIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "maximum": 9007199254740991,
+              "exclusiveMinimum": 0
+            }
+          },
+          "newlyCoveredMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "existingBlocks": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "savings": {
+            "type": "object",
+            "properties": {
+              "before": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "after": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "saved": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "reductionPercent": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "type"
+        ],
+        "additionalProperties": false
+      },
+      "SessionDcp.Snapshot": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SessionDcp.Info"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "$ref": "#/components/schemas/Session.ID"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "absent",
+                  "invalid",
+                  "too-large",
+                  "unavailable"
+                ]
+              }
+            },
+            "required": [
+              "sessionID",
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
       "SessionGenerateResponse": {
         "type": "object",
         "properties": {
@@ -31777,6 +32074,45 @@
           },
           "required": false,
           "description": "When true, include verbatim text/JSON bodies on prompt.system[] and prompt.tools[] entries. Defaults to false."
+        }
+      ],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.session.dcp",
+      "command": [
+        "experimental",
+        "session",
+        "dcp"
+      ],
+      "method": "GET",
+      "path": "/api/experimental/session/{sessionID}/dcp",
+      "summary": "Get saved session DCP context",
+      "description": "Experimental: may change without compatibility guarantees. Read the saved DCP snapshot on the session's serving host without modifying the session.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "path",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "directory",
+          "in": "query",
+          "schema": {
+            "type": "string"
+          },
+          "required": false
+        },
+        {
+          "name": "workspaceID",
+          "in": "query",
+          "schema": {
+            "type": "string"
+          },
+          "required": false
         }
       ],
       "transport": "http"

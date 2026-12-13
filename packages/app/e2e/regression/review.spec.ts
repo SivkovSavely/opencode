@@ -1,7 +1,7 @@
 import type { FileDiffInfo, OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
 import { expect, test, type Locator, type Page } from "@playwright/test"
 import { base64Encode } from "@opencode/util/encode"
-import { SERVER, holdRoute, project, provider, session } from "../utils/app"
+import { SERVER, holdRoute, project, provider, session, sessionHref } from "../utils/app"
 import { browseFiles, openFileLauncher, openReviewLauncher, reviewTabs } from "../utils/side-panel"
 import { mockOpenCodeServer } from "../utils/mock-server"
 import { fileDiff, fileNode, openSession } from "../utils/workspace"
@@ -456,6 +456,82 @@ for (const listed of [false, true]) {
     )
   })
 }
+
+test("F051 saved context discloses literal detail, refreshes and follows only the visible session", async ({ page }) => {
+  const first = "ses_saved_first"
+  const second = "ses_saved_second"
+  const reads: string[] = []
+  const held = Promise.withResolvers<void>()
+  const literal = "**saved** <strong>not HTML</strong> [not a link](./notes.md)"
+  await page.clock.install()
+  await openSession(page, {
+    name: "SavedContext",
+    sessions: [
+      { id: first, title: "First session" },
+      { id: second, title: "Second session" },
+    ],
+    sessionDcp: async (sessionID) => {
+      reads.push(sessionID)
+
+      if (sessionID === second) return { sessionID, state: "absent" }
+
+      if (reads.length === 2) await held.promise
+
+      return {
+        sessionID,
+        state: "available",
+        stats: { activeSummaryTokens: 23 },
+        blocks: [
+          {
+            blockId: 1,
+            status: "active",
+            topic: reads.length === 1 ? "Original topic" : "Updated topic",
+            summary: literal,
+          },
+          { blockId: 2, status: "inactive", topic: "Archived topic" },
+        ],
+      }
+    },
+  })
+  const toggle = page.getByRole("button", { name: "Toggle session context" })
+  const panel = page.locator("#review-panel")
+  const refresh = panel.getByRole("button", { name: "Refresh", exact: true })
+  const detail = panel.getByText(literal, { exact: true })
+  expect(reads).toEqual([])
+  await toggle.click()
+  await expect(panel.getByRole("heading", { name: "Active blocks" })).toBeVisible()
+  await expect(panel.getByRole("heading", { name: "Historical blocks" })).toBeVisible()
+  const original = panel.locator("summary").filter({ hasText: "Original topic" })
+  await expect(original).toBeVisible()
+  await expect(detail).toHaveCount(0)
+  await original.click()
+  await expect(detail).toBeVisible()
+  await expect(detail.locator("a, strong")).toHaveCount(0)
+  await original.click()
+  await expect(detail).toHaveCount(0)
+
+  try {
+    await refresh.click()
+    await expect.poll(() => reads).toEqual([first, first])
+    await expect(refresh).toBeDisabled()
+    await expect(original).toBeVisible()
+  } finally {
+    held.resolve()
+  }
+
+  await expect(panel.getByText("Updated topic", { exact: true })).toBeVisible()
+  const review = page.getByRole("button", { name: "Toggle review", exact: true })
+  await review.click()
+  await expect(review).toHaveAttribute("aria-expanded", "false")
+  await page.clock.fastForward(11_000)
+  expect(reads).toEqual([first, first])
+  await page.locator(`[data-titlebar-tab-link][href="${sessionHref(second)}"]`).click()
+  await expectSessionTitle(page, "Second session")
+  await toggle.click()
+  await expect(panel.getByText("No saved DCP snapshot for this session.", { exact: true })).toBeVisible()
+  await expect(panel.getByText("Updated topic", { exact: true })).toHaveCount(0)
+  expect(reads).toEqual([first, first, second])
+})
 
 test("context closes the side region only when its button opened it", async ({ page }) => {
   // A /btw tab saved before plugins must not linger as a hidden tab that keeps the region open.

@@ -8,6 +8,7 @@ import { HttpApi, OpenApi } from "effect/http-api"
 import { Api } from "./api"
 import type { ServerOptions } from "./options"
 import { ServerAuth } from "./auth"
+import { isDcp, noStore } from "./request-site"
 
 export const WorkspaceTargets = Context.Reference<NonNullable<ServerOptions["experimental"]>["workspaceTargets"]>(
   "@opencode/WorkspaceTargets",
@@ -18,7 +19,9 @@ export const makeWorkspaceDispatch = Effect.gen(function* () {
   const config = yield* WorkspaceTargets
   const auth = yield* ServerAuth.Config
   const denied = () => new ForbiddenError({ message: "Workspace target is unknown or denied" })
-  if (!config?.length || !ServerAuth.required(auth)) return () => Effect.fail(denied())
+  if (!config?.length || !ServerAuth.required(auth))
+    return (_id: string, input: typeof WorkspaceDispatchInput.Type) =>
+      isDcp(input.path) ? noStore.pipe(Effect.andThen(Effect.fail(denied()))) : Effect.fail(denied())
   const router = FindMyWay.make<{ id: string; path: string; supported: boolean; sessionOwned: boolean }>(
     yield* HttpRouter.RouterConfig,
   )
@@ -63,7 +66,7 @@ export const makeWorkspaceDispatch = Effect.gen(function* () {
         !["http:", "https:"].includes(url.protocol) ||
         url.username ||
         url.password ||
-        url.pathname !== "/" ||
+        (url.pathname !== "/" && target.operations.some((id) => id !== "experimental.session.dcp")) ||
         url.search ||
         url.hash ||
         !target.password ||
@@ -76,6 +79,10 @@ export const makeWorkspaceDispatch = Effect.gen(function* () {
   if (targets.size !== config.length) throw new Error("Duplicate host workspace target")
   return (id: string, input: typeof WorkspaceDispatchInput.Type) =>
     Effect.gen(function* () {
+      if (isDcp(input.path)) {
+        yield* noStore
+        if (/[;#]/.test(input.path)) return yield* new InvalidRequestError({ message: "Ambiguous DCP request URL" })
+      }
       const target = targets.get(id)
       if (!target) return yield* denied()
       if (
@@ -141,6 +148,17 @@ export const makeWorkspaceDispatch = Effect.gen(function* () {
       const backendHeaders = {
         authorization: `Basic ${Buffer.from(`opencode:${target.password}`).toString("base64")}`,
         "x-opencode-directory": encodeURIComponent(target.directory),
+      }
+      if (operation === "experimental.session.dcp") {
+        if (!route.params.sessionID || input.body !== undefined) return yield* conflict()
+        yield* Effect.try({ try: () => decodeURIComponent(input.path), catch: conflict })
+        for (const key of url.searchParams.keys()) {
+          if (/directory/i.test(key) && key !== "directory" && key !== "location[directory]") return yield* conflict()
+        }
+        for (const key of headers.keys()) {
+          if (/^x-opencode-.*directory/i.test(key) && key !== "x-opencode-directory") return yield* conflict()
+        }
+        return yield* forwardDcp(target, route.params.sessionID)
       }
       for (const [name, value] of Object.entries(backendHeaders)) headers.set(name, value)
       const controller = new AbortController()
@@ -349,6 +367,28 @@ export const makeWorkspaceDispatch = Effect.gen(function* () {
         error instanceof Response ? Effect.succeed(backendResponse(error)) : Effect.fail(error),
       ),
     )
+})
+
+export const forwardDcp = Effect.fn("Workspace.forwardDcp")(function* (
+  target: { url: URL; password: string; directory: string },
+  sessionID: string,
+) {
+  const url = new URL(target.url)
+  url.pathname = `${url.pathname.replace(/\/$/, "")}/api/experimental/session/${encodeURIComponent(sessionID)}/dcp`
+  const response = yield* Effect.tryPromise({
+    try: (signal) =>
+      fetch(url, {
+        signal,
+        redirect: "manual",
+        headers: {
+          authorization: `Basic ${Buffer.from(`opencode:${target.password}`).toString("base64")}`,
+          "x-opencode-directory": encodeURIComponent(target.directory),
+          "x-opencode-dcp-local": "1",
+        },
+      }),
+    catch: () => new ServiceUnavailableError({ message: "Workspace backend is unavailable" }),
+  })
+  return HttpServerResponse.setHeader(backendResponse(response), "cache-control", "no-store")
 })
 
 function backendResponse(response: Response) {

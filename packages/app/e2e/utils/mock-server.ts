@@ -1,5 +1,11 @@
 import type { Page } from "@playwright/test"
-import type { OpenCodeEvent, AutomationInfo, FileDiffInfo, SessionMessageInfo } from "@opencode/client/promise"
+import type {
+  OpenCodeEvent,
+  AutomationInfo,
+  FileDiffInfo,
+  SessionMessageInfo,
+  SessionDcpSnapshot,
+} from "@opencode/client/promise"
 import { Permission } from "@opencode/schema/permission"
 import { artifactKind, artifactMime } from "@opencode/util/artifact"
 import { Model } from "@opencode/schema/model"
@@ -123,6 +129,7 @@ export interface MockServerConfig {
 
   // Last-turn diffs, including bounded-context detail requests. Without a handler this answers 501.
   sessionDiff?: (input: { sessionID: string; context?: number }) => FileDiffInfo[]
+  sessionDcp?: (sessionID: string) => SessionDcpSnapshot | Promise<SessionDcpSnapshot>
 
   beforeMessagesResponse?: (input: { sessionID: string; before?: string }) => Promise<void>
   beforeAgentsResponse?: () => Promise<void>
@@ -1661,6 +1668,12 @@ function mockHandlers(
                   return { data }
                 })
               : Effect.fail(new MockNotFound({ message: "Session not found" }))
+          }),
+        sessionDcp: (ctx) =>
+          Effect.promise(async () => {
+            const sessionID = ctx.params.sessionID
+
+            return { data: (await config.sessionDcp?.(sessionID)) ?? { sessionID, state: "absent" } }
           }),
         sessionDiff: (ctx) => {
           const diff = config.sessionDiff

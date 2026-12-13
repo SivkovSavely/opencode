@@ -161,6 +161,45 @@ export type SessionStatsToolUsage = {
 
 export type SessionStatsActivity = { date: string; steps: number }
 
+export type SessionDcpBlock = {
+  blockId: number
+  status: "active" | "pruned" | "nested" | "superseded" | "user-decompressed" | "inactive" | "unknown"
+  active?: boolean
+  summaryPruned?: boolean
+  topic?: string
+  batchTopic?: string
+  summary?: string
+  mode?: string
+  runId?: number
+  startId?: string
+  endId?: string
+  createdAt?: number
+  deactivatedAt?: number
+  deactivatedByBlockId?: number
+  includedBlockIds?: Array<number>
+  consumedBlockIds?: Array<number>
+  parentBlockIds?: Array<number>
+  directMessageCount?: number
+  directToolCount?: number
+  effectiveMessageCount?: number
+  effectiveToolCount?: number
+  compressedTokens?: number
+  summaryTokens?: number
+  durationMs?: number
+}
+
+export type SessionDcpOperation = {
+  id: number
+  type: string
+  timestamp?: number
+  topic?: string
+  blockIds?: Array<number>
+  consumedBlockIds?: Array<number>
+  newlyCoveredMessages?: number
+  existingBlocks?: number
+  savings?: { before?: number; after?: number; saved?: number; reductionPercent?: number }
+}
+
 export type SessionContextUsageCacheTokens = { input: number; cacheRead: number; cacheWrite: number }
 
 export type SessionContextUsageMediaDim = { width: number; height: number; mime: string }
@@ -1127,6 +1166,20 @@ export type SessionStatsTools =
   | { mode: "summary"; totals: SessionStatsToolTotals }
   | { mode: "detail"; totals: SessionStatsToolTotals; usage: Array<SessionStatsToolUsage> }
 
+export type SessionDcpInfo = {
+  sessionID: SessionID
+  state: "available"
+  lastUpdated?: string
+  blocks: Array<SessionDcpBlock>
+  stats: {
+    activeSummaryTokens?: number
+    historicalRemovedTokens?: number
+    prunedToolCount?: number
+    prunedMessageCount?: number
+  }
+  operations?: Array<SessionDcpOperation>
+}
+
 export type SessionContextUsageCache = {
   last: SessionContextUsageCacheTokens
   session: SessionContextUsageCacheTokens
@@ -1926,6 +1979,10 @@ export type FormState =
   | { status: "pending" }
   | { status: "answered"; answer: FormAnswer }
   | { status: "cancelled"; message?: string }
+
+export type SessionDcpSnapshot =
+  | SessionDcpInfo
+  | { sessionID: SessionID; state: "absent" | "invalid" | "too-large" | "unavailable" }
 
 export type SessionContextUsageBucketItem = {
   id: string
@@ -5409,6 +5466,14 @@ export type ExperimentalSessionRetryOutput = { accepted: boolean }
 export type ExperimentalSessionWaitInput = { readonly sessionID: string }
 
 export type ExperimentalSessionWaitOutput = void
+
+export type ExperimentalSessionDcpInput = {
+  readonly sessionID: string
+  readonly directory?: string | undefined
+  readonly workspaceID?: string | undefined
+}
+
+export type ExperimentalSessionDcpOutput = { data: SessionDcpSnapshot }["data"]
 
 export type ExperimentalSessionContextUsageInput = {
   readonly sessionID: string

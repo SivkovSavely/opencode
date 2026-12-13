@@ -3,6 +3,7 @@ import { SessionInbox } from "@opencode/schema/session-inbox"
 import { PromptInput } from "@opencode/schema/prompt-input"
 import { Session } from "@opencode/schema/session"
 import { SessionContextUsage } from "@opencode/schema/session-context-usage"
+import { SessionDcp } from "@opencode/schema/session-dcp"
 import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 import { SessionStats } from "@opencode/schema/session-stats"
 import { TokenUsage } from "@opencode/schema/token-usage"
@@ -626,6 +627,21 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         success: HttpApiSchema.NoContent,
         error: [SessionNotFoundError, SessionBusyError],
       }).annotateMerge(OpenApi.annotations({ identifier: "session.revert.commit", summary: "Commit staged revert" })),
+    )
+    .add(
+      HttpApiEndpoint.get("session.dcp", "/api/experimental/session/:sessionID/dcp", {
+        params: { sessionID: Session.ID },
+        query: Schema.Struct({ directory: optional(Schema.String), workspaceID: optional(Schema.String) }),
+        success: Schema.Struct({ data: SessionDcp.Snapshot }),
+        error: [InvalidRequestError, SessionNotFoundError, UnknownError],
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.session.dcp",
+          summary: "Get saved session DCP context",
+          description:
+            "Experimental: may change without compatibility guarantees. Read the saved DCP snapshot on the session's serving host without modifying the session.",
+        }),
+      ),
     )
     .add(
       HttpApiEndpoint.get("session.contextUsage", "/api/experimental/session/:sessionID/context/usage", {
