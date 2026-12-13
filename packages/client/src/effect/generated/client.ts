@@ -376,6 +376,9 @@ import type {
   ExperimentalProjectsListOutput,
   ExperimentalProjectsUpdateInput,
   ExperimentalProjectsUpdateOutput,
+  ExperimentalProjectAppearanceListOutput,
+  ExperimentalProjectAppearanceUpdateInput,
+  ExperimentalProjectAppearanceUpdateOutput,
   ExperimentalWorkspaceDispatchInput,
   ExperimentalWorkspaceDispatchOutput,
   ExperimentalQueueSnapshotInput,
@@ -2483,6 +2486,19 @@ const EndpointExperimentalProjectsUpdate =
       raw["projects.update"]({ payload: { operation: input["operation"] } }).pipe(Effect.mapError(mapClientError)),
     )
 
+const EndpointExperimentalProjectAppearanceList = (raw: RawClient["server.experimental"]) => () =>
+  preserveEffect<ExperimentalProjectAppearanceListOutput>()(
+    raw["projectAppearance.list"]({}).pipe(Effect.mapError(mapClientError)),
+  )
+
+const EndpointExperimentalProjectAppearanceUpdate =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalProjectAppearanceUpdateInput) =>
+    preserveEffect<ExperimentalProjectAppearanceUpdateOutput>()(
+      raw["projectAppearance.update"]({
+        payload: { directory: input["directory"], name: input["name"], icon: input["icon"], color: input["color"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const EndpointExperimentalWorkspaceDispatch =
   (raw: RawClient["server.experimental"]) => (input: ExperimentalWorkspaceDispatchInput) =>
     preserveEffect<ExperimentalWorkspaceDispatchOutput>()(
@@ -2854,6 +2870,10 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     facets: EndpointExperimentalTranscriptFacets(raw),
   },
   projects: { list: EndpointExperimentalProjectsList(raw), update: EndpointExperimentalProjectsUpdate(raw) },
+  projectAppearance: {
+    list: EndpointExperimentalProjectAppearanceList(raw),
+    update: EndpointExperimentalProjectAppearanceUpdate(raw),
+  },
   workspace: { dispatch: EndpointExperimentalWorkspaceDispatch(raw) },
   queue: {
     snapshot: EndpointExperimentalQueueSnapshot(raw),

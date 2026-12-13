@@ -219,6 +219,109 @@ function fresh(state: ComposerStateTarget, start: NewSessionComposerAdapter["sta
   return { kind: "new-session", state, ready: () => true, controls, working: () => false, submitted() {}, start }
 }
 
+test.each(["prompt", "command", "shell"])("F053 %s keeps the origin until admission", async (kind) => {
+  const draft = createMemoryComposerState({ prompt: kind === "command" ? "/review changes" : "original" }).capture()
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const events: string[] = []
+
+  const send = async () => {
+    events.push("send")
+    entered.resolve()
+    await release.promise
+  }
+
+  const target = session({ calls: [], prompt: send, command: send, shell: send })
+
+  const adapter = fresh(draft, async () => ({
+    session: target,
+    cleanupReady: Promise.resolve(),
+    complete: async () => void events.push("promote"),
+  }))
+
+  const submit = () =>
+    submitInput(adapter, undefined, kind === "shell" ? "shell" : "normal", () => [{ name: "review" }]).submit(
+      new Event("submit"),
+    )
+
+  const first = submit()
+  await entered.promise
+
+  try {
+    expect(events).toEqual(["send"])
+    await submit()
+    expect(events).toEqual(["send"])
+    draft.set([{ type: "text", content: "later", start: 0, end: 5 }])
+  } finally {
+    release.resolve()
+    await first
+  }
+
+  expect(events).toEqual(["send", "promote"])
+  expect(text(draft)).toBe("later")
+})
+
+test("F053 Stop releases a hydrating destination before its storage responds", async () => {
+  const draft = createMemoryComposerState({ prompt: "keep" }).capture()
+  const loading = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<void>()
+  const events: string[] = []
+
+  const adapter = fresh(draft, async () => ({
+    session: session({ calls: events }),
+    get cleanupReady() {
+      entered.resolve()
+
+      return loading.promise
+    },
+    complete: async () => void events.push("promote"),
+    release: () => events.push("release"),
+  }))
+
+  const submit = submitInput(adapter)
+  const sending = submit.submit(new Event("submit"))
+  await entered.promise
+  await submit.stop()
+  await sending
+  expect(events).toEqual(["release"])
+  expect(text(draft)).toBe("keep")
+  loading.resolve()
+})
+
+test("F053 a refused queue receipt releases the hold and retry merges edits after the destination", async () => {
+  const draft = createMemoryComposerState({ prompt: "/queue original" }).capture()
+  const target = createMemoryComposerState({ prompt: "destination" }).capture()
+  const events: string[] = []
+  const created = session({ calls: [] })
+
+  const adapter = fresh(draft, async () => ({
+    session: created,
+    cleanupReady: Promise.resolve(),
+    complete: async (transfer) => transfer?.(target),
+    release: () => events.push("release"),
+  }))
+
+  const send = () =>
+    submitInput(adapter, undefined, "normal", undefined, [], undefined, undefined, undefined, undefined, {
+      manage: async () => false,
+      success: () => events.push("success"),
+      admit: async () => {
+        if (!events.length) throw new Error("invalid receipt")
+        draft.set([{ type: "file", path: "test", content: "@test", start: 0, end: 5 }])
+        draft.context.add({ type: "file", path: "edit.ts" })
+      },
+    }).submit(new Event("submit"))
+
+  await send()
+  expect(events).toEqual(["release"])
+  expect(text(draft)).toBe("/queue original")
+  await send()
+  expect(events).toEqual(["release", "success", "release"])
+  expect(text(target)).toBe("destination\n\n@test")
+  expect(target.current().at(-1)).toMatchObject({ start: 13, end: 18 })
+  expect(target.context.items().map((item) => item.type === "file" && item.path)).toEqual(["edit.ts"])
+})
+
 test("F016 unavailable selection blocks client commands without clearing the draft or interrupting", async () => {
   const state = createMemoryComposerState({ prompt: "/btw question" }).capture()
   const calls: string[] = []

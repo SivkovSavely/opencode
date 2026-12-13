@@ -575,6 +575,8 @@ export type TranscriptSearchFacets = {
 
 export type ProjectListSnapshot = { projects: Array<string>; revision: number }
 
+export type ProjectAppearanceFields = { name?: string | null; icon?: string | null; color?: string | null }
+
 export type SessionQueueFormat =
   | { type: "text" }
   | { type: "json_schema"; schema: { [x: string]: JsonValue }; retryCount?: number }
@@ -1647,6 +1649,8 @@ export type TranscriptSearchResponse = {
   truncatedDocuments: number
   status: TranscriptSearchStatus
 }
+
+export type ProjectAppearanceSnapshot = { revision: number; entries: { [x: string]: ProjectAppearanceFields } }
 
 export type SessionHandoffEnrollmentReceipt = {
   sessionID: SessionID
@@ -2737,6 +2741,15 @@ export type ServerProjectsUpdated = {
   type: "server.projects.updated"
   location?: LocationRef
   data: { projects: Array<string>; revision: number }
+}
+
+export type ServerProjectAppearanceUpdated = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "server.project-appearance.updated"
+  location?: LocationRef
+  data: { revision: number }
 }
 
 export type WorktreeUpdated = {
@@ -4281,6 +4294,7 @@ export type V2Event =
   | PluginUpdated
   | ProjectUpdated
   | ServerProjectsUpdated
+  | ServerProjectAppearanceUpdated
   | WorktreeUpdated
   | WorktreeResolved
   | CommandUpdated
@@ -5993,6 +6007,7 @@ export type EventSubscribeInput = {
         | "plugin.updated"
         | "project.updated"
         | "server.projects.updated"
+        | "server.project-appearance.updated"
         | "worktree.updated"
         | "worktree.resolved"
         | "command.updated"
@@ -6699,6 +6714,17 @@ export type ExperimentalProjectsUpdateInput = {
 }
 
 export type ExperimentalProjectsUpdateOutput = ProjectListSnapshot
+
+export type ExperimentalProjectAppearanceListOutput = ProjectAppearanceSnapshot
+
+export type ExperimentalProjectAppearanceUpdateInput = {
+  readonly directory: string
+  readonly name?: string | null | undefined
+  readonly icon?: string | null | undefined
+  readonly color?: string | null | undefined
+}
+
+export type ExperimentalProjectAppearanceUpdateOutput = ProjectAppearanceSnapshot
 
 export type ExperimentalWorkspaceDispatchInput = {
   readonly workspaceID: string

@@ -1,5 +1,6 @@
 import type { ProjectUpdateInput } from "@opencode/client/promise"
 import { getFilename } from "@opencode/util/path"
+import { validProjectImage } from "@/runtime/server/project-appearance"
 
 /** How long one save may take before its request is aborted and the queue moves on. */
 export const PROJECT_SAVE_TIMEOUT_MS = 15_000
@@ -146,8 +147,30 @@ export function transitionProjectSettings(
       return { state: { status: "disposed" }, effects: [...abortRead, ...flush(state)] }
 
     case "project.synced":
-      if (event.project.id === state.target.id && event.project.worktree === state.target.worktree)
-        return { state, effects: NONE }
+      if (event.project.id === state.target.id && event.project.worktree === state.target.worktree) {
+        const fresh = createProjectSettingsState(event.project)
+
+        if (fresh.status === "disposed" || FIELDS.every((field) => same(field, fresh.saved, state.saved)))
+          return { state, effects: NONE }
+
+        const untouched = (field: ProjectField) =>
+          same(field, draftWrite(state, field), state.saved) &&
+          (state.status !== "saving" || (state.active[field] === undefined && state.pending?.[field] === undefined))
+
+        return {
+          state: {
+            ...state,
+            saved: fresh.saved,
+            draft: {
+              name: untouched("name") ? fresh.draft.name : state.draft.name,
+              startup: untouched("startup") ? fresh.draft.startup : state.draft.startup,
+              color: untouched("icon") ? fresh.draft.color : state.draft.color,
+              iconOverride: untouched("icon") ? fresh.draft.iconOverride : state.draft.iconOverride,
+            },
+          },
+          effects: NONE,
+        }
+      }
 
       // Another project: saves already sent finish against the project they were sent for, and commits still queued
       // are flushed to it, but their results are stale.
@@ -202,6 +225,8 @@ export function transitionProjectSettings(
 
     case "icon.file-loaded": {
       if (state.reading !== event.attempt) return { state, effects: NONE }
+
+      if (!validProjectImage(event.dataUrl)) return { state: { ...state, reading: undefined }, effects: NONE }
       const next = { ...state, draft: { ...state.draft, iconOverride: event.dataUrl }, reading: undefined }
 
       return enqueue(next, draftWrite(next, "icon"))
@@ -284,7 +309,9 @@ export function selectProjectSettingsView(state: ProjectSettingsState): ProjectS
 function flush(state: Live): readonly ProjectSettingsEffect[] {
   if (state.status !== "saving" || !state.pending) return NONE
 
-  return [{ type: "flush", target: state.target, patch: patchOf(state.pending) }]
+  const afterActive = { ...state.saved, ...state.active }
+
+  return split(state.pending).map((write) => ({ type: "flush", target: state.target, patch: patchOf(write, afterActive) }))
 }
 
 function edited(state: Live, field: ProjectField, draft: ProjectDraft): ProjectSettingsTransition {
@@ -327,12 +354,19 @@ function advance(state: Live, pending: ProjectWrite | undefined): ProjectSetting
   }
 }
 
+function split(write: ProjectWrite): ProjectWrite[] {
+  if (write.startup === undefined || (write.icon === undefined && write.name === undefined)) return [write]
+
+  return [{ name: write.name, icon: write.icon }, { startup: write.startup }]
+}
+
 function start(state: Live, write: ProjectWrite): ProjectSettingsTransition {
   const saveAttempt = state.attempt + 1
+  const [active, pending] = split(write)
 
   return {
-    state: { ...state, status: "saving", attempt: saveAttempt, saveAttempt, active: write, pending: undefined },
-    effects: [{ type: "run-save", saveAttempt, target: state.target, patch: patchOf(write) }],
+    state: { ...state, status: "saving", attempt: saveAttempt, saveAttempt, active: active!, pending },
+    effects: [{ type: "run-save", saveAttempt, target: state.target, patch: patchOf(active!, state.saved) }],
   }
 }
 
@@ -361,12 +395,15 @@ function same(field: ProjectField, a: ProjectWrite, b: ProjectWrite) {
 }
 
 /** A patch carries only the fields written, so a local project's metadata keeps the rest. */
-function patchOf(write: ProjectWrite): ProjectPatch {
+function patchOf(write: ProjectWrite, saved: ProjectSaved): ProjectPatch {
   const patch: PatchDraft = {}
 
   if (write.name !== undefined) patch.name = write.name
 
-  if (write.icon) patch.icon = write.icon
+  if (write.icon) patch.icon = {
+    ...(write.icon.color !== saved.icon.color && { color: write.icon.color }),
+    ...(write.icon.override !== saved.icon.override && { override: write.icon.override }),
+  }
 
   if (write.startup !== undefined) patch.commands = { start: write.startup }
 

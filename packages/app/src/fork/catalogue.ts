@@ -157,7 +157,14 @@ export const catalogue = [
     ids: ["F017"],
     change: "altered",
     implementation: "mixed",
-    surfaces: ["Web", "Desktop", "API"],
+    surfaces: ["Web", "Desktop", "API", "Backend"],
+    area: "workspaces",
+  },
+  {
+    ids: ["F053"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "Desktop"],
     area: "workspaces",
   },
   {
@@ -378,12 +385,19 @@ export const copy = {
   "fork.F015.usage":
     "After adding a linked worktree with Git, reopen the new-session picker and select its directory. If your selection disappears or changes, choose a destination again before sending. Choose Local explicitly to use the primary checkout. A failed startup can leave a checkout for inspection. Existing sessions keep their saved placement.",
 
-  "fork.F017.title": "Share open projects and sidebar order",
-  "fork.F017.upstream": "v2.5.1 keeps the open project list in client storage.",
+  "fork.F017.title": "Share project order and customize each directory",
+  "fork.F017.upstream": "v2.5.1 keeps the open list on each client and edits Git project appearance by project ID.",
   "fork.F017.change":
-    "Clients on the same server share an ordered list of directories, including multiple paths for one project. The first successful merge preserves server order and appends local-only paths.",
+    "Clients on the same server share an ordered list of open directories. The first successful merge preserves server order and appends local-only paths. The server stores name, icon and color overrides separately for each directory, so two folders in one repository can look different.",
   "fork.F017.usage":
-    "Use Move up or Move down in a sidebar project menu. Closing a directory removes it from the shared list without deleting files or sessions or forcing another client away from its current view.",
+    "Use Move up or Move down in the sidebar. In Settings → Projects, give the API folder a distinct color. Saving requires server support for directory appearance. Closing a folder removes it from the shared list but keeps its appearance, files, sessions and other clients' tabs.",
+
+  "fork.F053.title": "Name a new worktree per draft",
+  "fork.F053.upstream": "v2.5.1 lets you select a new worktree without choosing its name in the draft.",
+  "fork.F053.change":
+    "Draft tabs show prompt text to help distinguish unsent work. Each draft remembers its confirmed worktree name separately from the prompt. Switching projects or servers clears the name. Creation waits until you send.",
+  "fork.F053.usage":
+    "In a new session for a Git project, choose New worktree. Enter API Fix to preview api-fix, or leave it blank for a generated name. The normalized name must be 1–100 characters. Select Use name to confirm or cancel to keep your previous selection.",
 
   "fork.F021.title": "Explore and call the HTTP API from the CLI",
   "fork.F021.upstream": "v2.5.1 resolves opencode api operation IDs against the selected server's OpenAPI document.",

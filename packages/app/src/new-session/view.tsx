@@ -310,7 +310,21 @@ function NewSessionLocation(props: {
             {(onWorktree) => (
               <Show
                 when={props.workspace.selection.value() !== "create"}
-                fallback={<BaseBranchPicker workspace={props.workspace} onDone={props.onDone} />}
+                fallback={
+                  <>
+                    <BaseBranchPicker workspace={props.workspace} onDone={props.onDone} />
+                    <button
+                      type="button"
+                      class={`${TRIGGER} min-w-0 max-w-[160px]`}
+                      aria-haspopup="dialog"
+                      onClick={() => props.workspace.selection.set("create")}
+                    >
+                      <span class="truncate" dir="auto">
+                        {props.workspace.selection.name() ?? language.t("workspace.new.name")}
+                      </span>
+                    </button>
+                  </>
+                }
               >
                 <Tooltip
                   appearance={props.onboarding ? "large" : undefined}

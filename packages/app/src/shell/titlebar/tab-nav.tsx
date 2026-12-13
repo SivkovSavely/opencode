@@ -1,4 +1,14 @@
-import { createEffect, createMemo, createSignal, onCleanup, Show, untrack, type JSX, type Ref } from "solid-js"
+import {
+  createEffect,
+  createMemo,
+  createResource,
+  createSignal,
+  onCleanup,
+  Show,
+  untrack,
+  type JSX,
+  type Ref,
+} from "solid-js"
 import { createStore } from "solid-js/store"
 import { Predicate } from "effect"
 import { makeEventListener } from "@solid-primitives/event-listener"
@@ -7,7 +17,9 @@ import { ActivityRing } from "@opencode/ui/activity-ring"
 import { IconButton } from "@opencode/ui/icon-button"
 import { Icon } from "@opencode/ui/icon"
 import { Menu } from "@opencode/ui/menu"
-import { useServerCtx } from "@/runtime/server/runtime"
+import { useGlobal, useServerCtx } from "@/runtime/server/runtime"
+import { sameDirectory } from "@opencode/util/path"
+import type { DraftTab } from "@/shell/tabs/tabs"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { displayName, ProjectAvatar } from "@opencode/ui/project-avatar"
@@ -18,7 +30,7 @@ import { createSessionExporter } from "@/session/commands/export-session"
 import { useSessionTitleRegenerator } from "@/session/commands/regenerate-title"
 import { SessionCopyMenu } from "@/session/session-copy-menu"
 import { SessionReadMenuItem } from "@/session/session-read-menu-item"
-import { sessionTabTitle } from "./tab-title"
+import { sessionTabTitle, workspaceLabel } from "./tab-title"
 import { TabPreviewPopover } from "./tab-popover"
 import {
   INITIAL_TAB_RENAME_STATE,
@@ -581,6 +593,9 @@ export function TabNavItem(
             event.preventDefault()
           }}
         />
+        <Show when={props.orientation === "vertical" && props.session}>
+          {(session) => <TabProject server={props.server} session={session()} />}
+        </Show>
       </Menu.Context.Trigger>
       <Show when={props.label}>
         {(label) => (
@@ -741,11 +756,77 @@ export function MutedIcon(props: { "data-mark"?: string; class?: string }) {
   )
 }
 
+function TabProject(props: {
+  server: ServerConnection.Key
+  session?: SessionInfo
+  draft?: DraftTab
+  workspaceName?: string
+}) {
+  const global = useGlobal()
+  const ctx = createMemo(() => global.serverCtx(props.server))
+  const directory = () => props.session?.location.directory ?? props.draft?.directory ?? ""
+
+  const project = createMemo(() => {
+    const projects = ctx()?.projects
+
+    return props.session ? projects?.forSession(props.session) : projects?.forDirectory(directory())
+  })
+
+  const target = createMemo(() => {
+    const server = ctx()
+    const id = props.session?.projectID ?? project()?.id
+    const choice = props.draft?.worktree
+
+    if (!server || !id || choice === "create" || choice === "main") return
+    const canonical = server.data.project.get(id)?.canonical
+    const path = choice || directory()
+
+    if (!canonical || sameDirectory(path, canonical)) return
+
+    return { server, id, canonical, directory: path }
+  })
+
+  const [checkout, actions] = createResource(target, async (target) => {
+    const location = await target.server.sdk.api.location
+      .get({ location: { directory: target.directory } })
+      .catch(() => undefined)
+
+    return location && { target, location }
+  })
+
+  createEffect(() => {
+    const current = target()
+
+    if (!current) return
+    onCleanup(
+      current.server.sdk.event.listen((event) => {
+        if (event.type === "worktree.updated" && event.data.projectID === current.id) void actions.refetch()
+      }),
+    )
+  })
+
+  const label = createMemo(() => {
+    const alias = displayName(project() ?? { worktree: directory() })
+
+    if (props.workspaceName) return `${alias} \u00b7 ${props.workspaceName}`
+
+    return workspaceLabel(alias, target(), checkout.state === "ready" ? checkout.latest : undefined)
+  })
+
+  return (
+    <span data-slot="tab-project" dir="auto">
+      {label()}
+    </span>
+  )
+}
+
 export function DraftTabItem(
   props: TabCloseActions & {
     ref?: Ref<HTMLDivElement>
     href: string
     title: string
+    draft?: DraftTab
+    workspaceName?: string
     shortcut?: number
     /** A faint trailing label, such as the tab's server. */
     label?: string
@@ -849,11 +930,15 @@ export function DraftTabItem(
             </Show>
           </span>
           <span
+            data-slot="tab-title"
             data-titlebar-tab-title
             class="min-w-0 flex-1 overflow-hidden text-clip whitespace-nowrap outline-none leading-4"
           >
             {props.title}
           </span>
+          <Show when={props.orientation === "vertical" && props.draft}>
+            {(draft) => <TabProject server={draft().server} draft={draft()} workspaceName={props.workspaceName} />}
+          </Show>
         </Menu.Context.Trigger>
         <Show when={props.label}>
           {(label) => (

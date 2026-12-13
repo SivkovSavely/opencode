@@ -136,6 +136,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
 
     const [closed, setClosed, , closedReady] = persisted(Persist.window("tabs.closed"), TabStorage.Closed, [])
     const [promotion, setPromotion] = createSignal(INITIAL_TAB_PROMOTION_STATE)
+    const holds = new Map<string, number>()
 
     const navigate = useNavigate()
     const location = useLocation()
@@ -269,8 +270,13 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
 
     const runPromotionEffect = (effect: TabPromotionEffect) => {
       if (effect.type === "composer.transfer") {
-        if (promptLength(effect.composer.current()))
-          effect.target.set(effect.composer.current(), effect.composer.cursor())
+        if (promptLength(effect.composer.current())) {
+          const value = promptLength(effect.target.current())
+            ? appendPrompt(effect.target.current(), effect.composer.current())
+            : effect.composer.current()
+
+          effect.target.set(value, promptLength(value))
+        }
 
         return
       }
@@ -419,6 +425,8 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
 
     const disposeTab = (tab: Tab) => {
       const key = tabKey(tab)
+
+      if (holds.has(key)) return
 
       memory.remove(key)
       removeInfo(key)
@@ -703,6 +711,9 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
           setStore(
             produce((tabs) => {
               tabs[index] = next
+              const duplicate = tabs.findIndex((tab, position) => position !== index && tabKey(tab) === key)
+
+              if (duplicate !== -1) tabs.splice(duplicate, 1)
             }),
           )
 
@@ -1014,6 +1025,26 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
         }
 
         navigate("/automations")
+      },
+      hold(tab: Tab) {
+        const key = tabKey(tab)
+        holds.set(key, (holds.get(key) ?? 0) + 1)
+
+        return () => {
+          const count = holds.get(key)
+
+          if (!count) return
+
+          if (count > 1) {
+            holds.set(key, count - 1)
+
+            return
+          }
+
+          holds.delete(key)
+
+          if (!store.some((item) => tabKey(item) === key)) disposeTab(tab)
+        }
       },
       state<T>(tab: Tab, name: string, init: () => T) {
         return memory.ensure(tabKey(tab), name, init)

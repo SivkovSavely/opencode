@@ -51,6 +51,7 @@ import { isProjectDirectory } from "@/workspaces/paths"
 import type { Project } from "@/runtime/server/types"
 import type { LocalProject } from "@/shell/state/layout"
 import { createProjectListSync, PROJECT_LIST_MIGRATION } from "./project-list"
+import { createAppearanceSync, presentation, type Appearances } from "./project-appearance"
 
 export const { use: useGlobal, provider: GlobalProvider } = createSimpleContext({
   name: "Global",
@@ -318,7 +319,22 @@ function createServerController(
     return { ...project, ...sync.child(project.worktree)[0].projectMeta }
   }
 
-  const list = createMemo(() => sync.data.project.map(withLocalMeta))
+  const [entries, publish] = createSignal<Appearances>(new Map())
+
+  const appearance = createAppearanceSync({
+    list: (signal) => sdk.api.experimental.projectAppearance.list({ signal }),
+    update: (patch, signal) => sdk.api.experimental.projectAppearance.update(patch, { signal }),
+    publish,
+  })
+
+  const refreshAppearance = () => void appearance.refresh().catch(() => undefined)
+  onCleanup(appearance.dispose)
+  onCleanup(sdk.event.on("server.connected", refreshAppearance))
+  onCleanup(sdk.event.on("server.project-appearance.updated", refreshAppearance))
+  refreshAppearance()
+
+  const raw = createMemo(() => sync.data.project.map(withLocalMeta))
+  const list = createMemo(() => raw().map((project) => presentation(project, entries())))
 
   // One directory can belong to several project IDs, for example a folder resolved before `.git` existed and again
   // after a remote was added. The list is most recent first, so the first project per path is the current one.
@@ -342,13 +358,13 @@ function createServerController(
     return unique().filter((project) => paths.has(pathKey(project.worktree)))
   }
 
-  const forDirectory = (directory: string): Project | undefined => {
+  const repository = (directory: string): Project | undefined => {
     const key = pathKey(directory)
 
     return (
-      list().find((project) => pathKey(project.worktree) === key) ??
-      list().find((project) => project.sandboxes.some((sandbox) => pathKey(sandbox) === key)) ??
-      list()
+      raw().find((project) => pathKey(project.worktree) === key) ??
+      raw().find((project) => project.sandboxes.some((sandbox) => pathKey(sandbox) === key)) ??
+      raw()
         .filter((project) => isProjectDirectory(project, directory))
         .toSorted((a, b) => b.worktree.length - a.worktree.length)[0]
     )
@@ -371,13 +387,17 @@ function createServerController(
     return members().has(key) || closedDirectories().has(key)
   }
 
-  const used = createMemo<LocalProject[]>(() =>
-    directories().map((directory) => {
-      const project = forDirectory(directory)
+  const forDirectory = (directory: string): Project | undefined => {
+    const project = repository(directory)
 
-      return project ? { ...project, worktree: directory } : { worktree: directory }
-    }),
-  )
+    return project && presentation(project, entries(), directory, members().has(pathKey(directory)))
+  }
+
+  const display = (directory: string): LocalProject =>
+    presentation(repository(directory) ?? { worktree: directory }, entries(), directory, true)
+
+  const used = createMemo(() => directories().map(display))
+  const inventory = createMemo(() => [...used(), ...unique().filter((item) => !members().has(pathKey(item.worktree)))])
 
   let projectList: ReturnType<typeof createProjectListSync> | undefined
   const early: Parameters<ReturnType<typeof createProjectListSync>["send"]>[0][] = []
@@ -428,9 +448,7 @@ function createServerController(
         await sync.project.refresh()
         projects.touch(location.project.id)
 
-        const project = list().find((project) => project.id === location.project.id)
-
-        return project ? { ...project, worktree: directory } : { worktree: directory }
+        return display(directory)
       })
       .catch((error) => {
         showToast({
@@ -451,6 +469,10 @@ function createServerController(
       return isLocal()
     },
     projects: {
+      display,
+      inventory,
+      repository,
+      updateAppearance: appearance.update,
       list,
       unique,
       used,
@@ -460,12 +482,10 @@ function createServerController(
       forDirectory,
       explicit,
       forSession(session: SessionInfo): Project | undefined {
-        const project = projectForSession(session, list())
         const directory = session.location.directory
+        const project = repository(directory) ?? projectForSession(session, raw())
 
-        return project && directory !== project.worktree && explicit(directory)
-          ? { ...project, worktree: directory }
-          : project
+        return project && presentation(project, entries(), directory, members().has(pathKey(directory)))
       },
       last: () => list().find((project) => project.id === projects.last()),
       // Async admission completion remembers navigation without repeating the already submitted add.

@@ -15,6 +15,9 @@ test("guide IDs are unique, cover surviving features and have complete English c
   }
 
   expect(ids).toContain("F040")
+  expect(ids).toContain("F053")
+  expect(catalogue.find((entry) => entry.ids[0] === "F017")?.surfaces).toContain("Backend")
+  expect(catalogue.find((entry) => entry.ids[0] === "F053")?.surfaces).toEqual(["Web", "Desktop"])
   expect(copy["fork.F040.usage"]).toContain("session_control")
   expect(copy["fork.F040.usage"]).toContain("requestID")
 

@@ -5,6 +5,7 @@ import { Button } from "@opencode/ui/button"
 import { Icon } from "@opencode/ui/icon"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useServer } from "@/runtime/server/current"
+import { pathKey } from "@/workspaces/path-key"
 import { ServerConnection } from "@/runtime/server/registry"
 import { displayName } from "@opencode/ui/project-avatar"
 import { homeProjectDirectories } from "@/shell/layout/helpers"
@@ -32,10 +33,10 @@ export const SettingsProjects: Component<{
 
   let focus: string | undefined
 
-  const projects = createMemo(() => context.projects.unique())
-  const used = createMemo(() => new Set(context.projects.used().map((project) => project.id)))
+  const projects = context.projects.inventory
+  const used = createMemo(() => new Set(context.projects.directories().map(pathKey)))
 
-  const others = createMemo(() => projects().filter((project) => !used().has(project.id)))
+  const others = createMemo(() => projects().filter((project) => !used().has(pathKey(project.worktree))))
   const searchable = createMemo(() => projects().length > 7 || others().length > 0)
   const query = createMemo(() => (searchable() ? store.filter.trim().toLowerCase() : ""))
 
@@ -46,8 +47,8 @@ export const SettingsProjects: Component<{
     ),
   )
 
-  const added = createMemo(() => filtered().filter((project) => used().has(project.id)))
-  const otherResults = createMemo(() => filtered().filter((project) => !used().has(project.id)))
+  const added = createMemo(() => filtered().filter((project) => used().has(pathKey(project.worktree))))
+  const otherResults = createMemo(() => filtered().filter((project) => !used().has(pathKey(project.worktree))))
 
   createEffect(() => {
     if (!searchable()) setStore("filter", "")

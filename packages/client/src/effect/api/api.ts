@@ -2413,6 +2413,7 @@ export type EventSubscribeInput = {
         | "plugin.updated"
         | "project.updated"
         | "server.projects.updated"
+        | "server.project-appearance.updated"
         | "worktree.updated"
         | "worktree.resolved"
         | "command.updated"
@@ -3335,6 +3336,41 @@ export type ExperimentalProjectsUpdateOperation<E = never> = (
   input: ExperimentalProjectsUpdateInput,
 ) => Effect.Effect<ExperimentalProjectsUpdateOutput, E>
 
+export type ExperimentalProjectAppearanceListOutput = {
+  readonly revision: number
+  readonly entries: {
+    readonly [x: string]: {
+      readonly name?: string | null | undefined
+      readonly icon?: string | null | undefined
+      readonly color?: string | null | undefined
+    }
+  }
+}
+export type ExperimentalProjectAppearanceListOperation<E = never> = () => Effect.Effect<
+  ExperimentalProjectAppearanceListOutput,
+  E
+>
+
+export type ExperimentalProjectAppearanceUpdateInput = {
+  readonly directory: string
+  readonly name?: string | null | undefined
+  readonly icon?: string | null | undefined
+  readonly color?: string | null | undefined
+}
+export type ExperimentalProjectAppearanceUpdateOutput = {
+  readonly revision: number
+  readonly entries: {
+    readonly [x: string]: {
+      readonly name?: string | null | undefined
+      readonly icon?: string | null | undefined
+      readonly color?: string | null | undefined
+    }
+  }
+}
+export type ExperimentalProjectAppearanceUpdateOperation<E = never> = (
+  input: ExperimentalProjectAppearanceUpdateInput,
+) => Effect.Effect<ExperimentalProjectAppearanceUpdateOutput, E>
+
 export type ExperimentalWorkspaceDispatchInput = {
   readonly workspaceID: string
   readonly method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE" | "QUERY"
@@ -4074,6 +4110,10 @@ export interface ExperimentalApi<E = never> {
   readonly projects: {
     readonly list: ExperimentalProjectsListOperation<E>
     readonly update: ExperimentalProjectsUpdateOperation<E>
+  }
+  readonly projectAppearance: {
+    readonly list: ExperimentalProjectAppearanceListOperation<E>
+    readonly update: ExperimentalProjectAppearanceUpdateOperation<E>
   }
   readonly workspace: { readonly dispatch: ExperimentalWorkspaceDispatchOperation<E> }
   readonly queue: {

@@ -38,13 +38,7 @@ export function SettingsProjectRow(props: {
     onSave: async (name) => {
       const value = name === getFilename(props.project.worktree) ? "" : name
 
-      return (
-        props.project.id && props.project.id !== "global"
-          ? context.sdk.api.project
-              .update({ projectID: props.project.id, name: value })
-              .then((project) => context.sync.project.update(project))
-          : Promise.resolve(context.sync.project.meta(props.project.worktree, { name: value }))
-      )
+      return context.projects.updateAppearance({ directory: props.project.worktree, name: value || null })
         .then(() => true)
         .catch((cause: unknown) => {
           showToast({

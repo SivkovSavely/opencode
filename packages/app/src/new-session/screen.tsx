@@ -1,9 +1,13 @@
-import { createPromptProjectController } from "@/new-session/project/selector"
+import { createPromptProjectController, type PromptProject } from "@/new-session/project/selector"
 import { useNewSessionLocationDialog } from "@/new-session/location/dialog"
 import { useTabs, type DraftTab } from "@/shell/tabs/tabs"
 import { useLayout } from "@/shell/state/layout"
 import { useSearchParams } from "@solidjs/router"
-import { createEffect, createMemo, createResource, on, untrack } from "solid-js"
+import { createEffect, createMemo, createResource, on, onCleanup, startTransition, untrack } from "solid-js"
+import { useDialog } from "@opencode/ui/context/dialog"
+import { sameDirectory } from "@opencode/util/path"
+import { draftPlacement } from "./workspace/placement"
+import { WorkspaceNameDialog } from "./workspace/name-dialog"
 import { createComposerModel } from "@/composer/model"
 import { useComposerCommands } from "@/composer/commands"
 import { createNewSessionComposerAdapter, createNewSessionStartStore } from "./composer-adapter"
@@ -17,24 +21,96 @@ export default function NewSessionPage(props: { draftId: string }) {
   const [search, setSearch] = useSearchParams<{ draftId?: string; prompt?: string }>()
   const tabs = useTabs()
   const layout = useLayout()
+  const dialog = useDialog()
+  const draft = tabs.draft(props.draftId)
+  const placement = draftPlacement(tabs, draft)
+  const lifetime = new AbortController()
+  onCleanup(() => lifetime.abort())
 
   const draftTab = createMemo(() =>
-    tabs.store.find((tab): tab is DraftTab => tab.type === "draft" && tab.draftID === search.draftId),
+    tabs.store.find((tab): tab is DraftTab => tab.type === "draft" && tab.draftID === props.draftId),
   )
+
+  const workspaceName = () => {
+    const tab = draftTab()
+
+    return tab && placement.current(tab)
+  }
+
+  createEffect(() => {
+    const tab = draftTab()
+
+    if (tab && placement.ready() && !placement.matches(tab)) placement.save(tab)
+  })
+
+  const nameWorkspace = (next?: PromptProject) => {
+    const tab = draftTab()
+
+    if (!tab || !placement.ready()) return
+    const { server, directory } = tab
+    const current = next ? undefined : workspaceName()
+
+    // Let the location picker close its own layer before opening the name form.
+    queueMicrotask(() => {
+      void dialog.show(
+        () => (
+          <WorkspaceNameDialog
+            current={current}
+            confirm={(value) => {
+              const target = draftTab()
+
+              if (!target || lifetime.signal.aborted || search.draftId !== target.draftID) return
+
+              if (target.server !== server || !sameDirectory(target.directory, directory) || value === current) return
+
+              if (next) {
+                const destination = picker.projects().find(
+                  (item) =>
+                    item.id === next.id &&
+                    item.server?.key === next.server?.key &&
+                    sameDirectory(item.worktree, next.worktree),
+                )
+
+                if (!destination) return
+                void startTransition(() => {
+                  picker.select(destination, "create")
+                  placement.save({ server: destination.server?.key ?? server, directory: destination.worktree }, value)
+                })
+
+                return
+              }
+
+              placement.save(target, value)
+              tabs.updateDraft(target.draftID, { worktree: "create" })
+              workspace.selection.remember("create")
+            }}
+          />
+        ),
+        model.restoreFocus,
+        undefined,
+        lifetime.signal,
+      )
+    })
+  }
 
   const workspace = createNewSessionWorkspaceController({
     draftID: props.draftId,
+    name: () => workspaceName()?.name,
+    nameWorkspace,
     selectedWorktree: () => draftTab()?.worktree,
     selectedBranch: () => draftTab()?.branch,
     setSelectedWorktree: (worktree) => {
-      if (search.draftId) tabs.updateDraft(search.draftId, { worktree })
+      const tab = draftTab()
+
+      if (!tab) return
+
+      if (worktree !== "create") placement.save(tab)
+      tabs.updateDraft(tab.draftID, { worktree })
     },
     setSelectedBranch: (branch) => {
-      if (search.draftId) tabs.updateDraft(search.draftId, { branch })
+      if (draftTab()) tabs.updateDraft(props.draftId, { branch })
     },
   })
-
-  const draft = tabs.draft(props.draftId)
 
   const start = tabs.state(
     draft,
@@ -49,15 +125,18 @@ export default function NewSessionPage(props: { draftId: string }) {
     preparing: () => start.view().preparingMcp,
   })
 
-  const composer = createNewSessionComposerAdapter({
+  const adapter = {
     draftID: props.draftId,
+    workspaceName,
     worktree: workspace.selection.value,
     root: workspace.project.root,
     branch: () => draftTab()?.branch,
     submitted: workspace.selection.remember,
     mcp,
     start,
-  })
+  }
+
+  const composer = createNewSessionComposerAdapter(adapter)
 
   const model = createComposerModel({
     ...composer.adapter,
@@ -74,7 +153,20 @@ export default function NewSessionPage(props: { draftId: string }) {
 
   useComposerCommands({ model: composer.model })
 
-  const project = createPromptProjectController({ controls: composer.project })
+  const picker = createPromptProjectController({ controls: composer.project })
+
+  const project = {
+    ...picker,
+    select(next: PromptProject, worktree?: string) {
+      if (picker.isSelected(next)) return
+
+      if (worktree === "create") return nameWorkspace(next)
+      picker.select(next, worktree)
+
+      if (!worktree) tabs.updateDraft(props.draftId, { worktree: undefined })
+    },
+  }
+
   const location = useNewSessionLocationDialog({ project, workspace, onDone: model.restoreFocus })
 
   useNewSessionCommands({
@@ -125,7 +217,7 @@ export default function NewSessionPage(props: { draftId: string }) {
   const ready = Promise.resolve()
 
   const [suspendUntilPromptReady] = createResource(
-    () => composer.ready.promise ?? ready,
+    () => Promise.all([composer.ready.promise ?? ready, placement.ready.promise ?? ready]),
     (promise) => promise.then(() => true),
   )
 

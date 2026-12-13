@@ -106,6 +106,8 @@ type Gate = { open: Promise<void>; cancel: () => void }
 // composer, so the composer the person presses Stop in is not always the one that made the send.
 const waiting = new Map<string, Set<Gate>>()
 
+const origins = new Map<string | CapturedDraft["initial"], AbortController>()
+
 type ComposerSubmitInput = {
   queue?: {
     manage: (intent: Exclude<QueueCommand.Result, { type: "enqueue" }>, session?: ComposerSession) => Promise<boolean>
@@ -152,6 +154,7 @@ type ComposerSubmitInput = {
 // The submit lifecycle is `transitionComposerSubmit`; this runs its effects and turns their results into events.
 export function createComposerSubmit(input: ComposerSubmitInput) {
   const [state, setState] = createSignal(createComposerSubmitState())
+  const origin = input.adapter.kind === "new-session" ? (input.adapter.origin ?? input.adapter.state) : undefined
 
   const dispatch = (event: ComposerSubmitEvent) => {
     const result = transitionComposerSubmit(state(), event)
@@ -164,7 +167,11 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
   const preparations = new Map<number, AbortController>()
 
   const prepare = async <T>(attempt: number, run: (signal: AbortSignal) => Promise<T>) => {
+    if (origin && origins.has(origin)) return
+
     const controller = new AbortController()
+
+    if (origin) origins.set(origin, controller)
     preparations.set(attempt, controller)
 
     try {
@@ -172,6 +179,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     } catch (error) {
       if (!controller.signal.aborted) throw error
     } finally {
+      if (origin) origins.delete(origin)
       preparations.delete(attempt)
     }
   }
@@ -351,8 +359,12 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
 
     if (effect.type === "session.start") {
       input.adapter.beforeSubmit?.()
-      void prepare(effect.attempt, (signal) =>
-        startSession(
+      const current = state()
+
+      if (current.type !== "preparing") return
+
+      void prepare(effect.attempt, async (signal) => {
+        const started = await startSession(
           input,
           effect.value,
           {
@@ -367,23 +379,72 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
           },
           effect.start,
           signal,
-        ),
-      ).then(
+          () => preparations.get(effect.attempt)?.abort(),
+        )
+
+        if (!started?.complete) return started
+
+        const value = { ...effect.value, images: started.images }
+        const session = started.session
+
+        try {
+          if (!(await destinationReady(started.cleanupReady, signal))) return
+
+          const gate = current.kind.type === "shell" ? undefined : openGate(effect.attempt, session)
+          signal.addEventListener("abort", () => gate?.cancel(), { once: true })
+
+          if (current.kind.type === "prompt") {
+            const sent = await dispatchPrompt(input, session, value, gate).settled(() => {
+              current.draft.initial.retry.set({ id: value.id, fingerprint: retryFingerprint(value) })
+
+              return true
+            })
+
+            if (!sent) return
+          }
+
+          if (current.kind.type === "command")
+            await sendCommand(
+              session,
+              value,
+              current.kind.command,
+              false,
+              input.adapter.controls().model.selection.trackSessionCommit,
+              gate,
+            )
+
+          if (current.kind.type === "shell") await sendShell(session, value)
+
+          if (signal.aborted) await started.interrupt?.().catch(() => undefined)
+
+          await started.complete((target) => {
+            clearComposer(input, current.draft, current.kind.type, value.mode, current.comments)
+            transferDraft(current.draft.initial, target)
+          })
+
+          return "admitted" as const
+        } finally {
+          await started.rollback?.()
+          started.release?.()
+        }
+      }).then(
         (started) =>
           dispatch(
-            started
-              ? {
-                  type: "session.started",
-                  attempt: effect.attempt,
-                  images: started.images,
-                  session: started.session,
-                  ready: started.cleanupReady,
-                  complete: started.complete,
-                }
-              : { type: "submit.aborted", attempt: effect.attempt },
+            started === "admitted"
+              ? { type: "session.admitted", attempt: effect.attempt }
+              : started
+                ? {
+                    type: "session.started",
+                    attempt: effect.attempt,
+                    images: started.images,
+                    session: started.session,
+                    ready: started.cleanupReady,
+                    complete: started.complete,
+                  }
+                : { type: "submit.aborted", attempt: effect.attempt },
           ),
         (error) => {
-          input.notify.failed(effect.value.mode === "shell" ? "shell" : "prompt", error)
+          input.notify.failed(current.kind.type, error)
           dispatch({ type: "submit.aborted", attempt: effect.attempt })
         },
       )
@@ -490,6 +551,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       )
     },
     stop() {
+      if (origin) origins.get(origin)?.abort()
       dispatch({ type: "stop" })
 
       return Promise.resolve()
@@ -569,6 +631,20 @@ function snapshot(
   }
 }
 
+async function destinationReady(ready: Promise<void | boolean>, signal: AbortSignal) {
+  const stopped = Promise.withResolvers<boolean>()
+  const cancel = () => stopped.resolve(false)
+
+  if (signal.aborted) cancel()
+  else signal.addEventListener("abort", cancel, { once: true })
+
+  try {
+    return (await Promise.race([ready, stopped.promise])) !== false && !signal.aborted
+  } finally {
+    signal.removeEventListener("abort", cancel)
+  }
+}
+
 async function runQueue(
   input: ComposerSubmitInput,
   queue: NonNullable<ComposerSubmitInput["queue"]>,
@@ -614,7 +690,7 @@ async function runQueue(
 
   let target = draft.initial
 
-  const started = snapshot.session
+  const started: Awaited<ReturnType<NewSessionComposerAdapter["start"]>> = snapshot.session
     ? { session: snapshot.session, cleanupReady: Promise.resolve(), complete: undefined }
     : snapshot.start
       ? await snapshot.start(
@@ -631,29 +707,41 @@ async function runQueue(
         )
       : undefined
 
-  if (!started || signal.aborted) return false
+  if (!started) return false
 
-  const payload = await buildQueuePayload({
-    intent: effect.intent,
-    prompt: withoutControls(draft.prompt),
-    context: draft.context,
-    // The strict payload distinguishes an explicit Default from inheritance; native model selection omits it.
-    selection: { ...selection, variant: selection.variant ?? "default" },
-    directory: started.session.directory,
-    original: snapshot.text,
-  })
+  try {
+    if (signal.aborted) return false
 
-  if ((await started.cleanupReady) === false) return false
+    const payload = await buildQueuePayload({
+      intent: effect.intent,
+      prompt: withoutControls(draft.prompt),
+      context: draft.context,
+      // The strict payload distinguishes an explicit Default from inheritance; native model selection omits it.
+      selection: { ...selection, variant: selection.variant ?? "default" },
+      directory: started.session.directory,
+      original: snapshot.text,
+    })
 
-  if (signal.aborted) return false
-  admitting()
-  await queue.admit(started.session, payload, effect.intent.front, selection.inline)
+    if (!(await destinationReady(started.cleanupReady, signal))) return false
 
-  if (started.complete) await started.complete()
-  else clear(draft.initial)
-  queue.success(started.session)
+    if (signal.aborted) return false
+    admitting()
+    await queue.admit(started.session, payload, effect.intent.front, selection.inline)
 
-  return true
+    if (signal.aborted) await started.interrupt?.().catch(() => undefined)
+
+    if (started.complete)
+      await started.complete((destination) => {
+        clearComposer(input, draft, "prompt", snapshot.mode, snapshot.comments)
+        transferDraft(draft.initial, destination)
+      })
+    else clear(draft.initial)
+    queue.success(started.session)
+
+    return true
+  } finally {
+    started.release?.()
+  }
 }
 
 async function runClientCommand(
@@ -674,6 +762,7 @@ async function startSession(
   handle: ComposerSubmissionHandle,
   start: NewSessionComposerAdapter["start"] | undefined,
   signal: AbortSignal,
+  stop: () => void,
 ) {
   // Images restored from a draft or history carry ids only; the optimistic message shows their URLs.
   const images = await Promise.all(
@@ -687,9 +776,30 @@ async function startSession(
     return { images, session: input.adapter.session(), cleanupReady: Promise.resolve(), complete: undefined }
 
   if (signal.aborted) return
-  const started = await start?.(submission.selection, handle, handoffMessage({ ...submission, images }), { signal })
 
-  return started && !signal.aborted ? { ...started, images } : undefined
+  const started = await start?.(submission.selection, handle, handoffMessage({ ...submission, images }), {
+    signal,
+    stop,
+  })
+
+  return started && (!signal.aborted || started.complete) ? { ...started, images } : undefined
+}
+
+function transferDraft(origin: CapturedDraft["initial"], target: CapturedDraft["target"]) {
+  const dirty = (draft: typeof origin) => draft.current().some((part) => isAttachment(part) || part.content.length > 0)
+
+  if (dirty(origin)) {
+    const merged = dirty(target) ? appendPrompt(target.current(), origin.current()) : clonePrompt(origin.current())
+    target.set(merged, promptLength(merged))
+    target.mode.set(origin.mode.current())
+  }
+
+  for (const item of origin.context.items()) {
+    target.context.add(item)
+    const source = origin.quoteSource.state.sources[item.key]
+
+    if (source && !target.quoteSource.state.sources[item.key]) target.quoteSource.add(item.key, source)
+  }
 }
 
 // The composer clears its captured draft once the Session's composer is ready; then the send settles. A shown hold

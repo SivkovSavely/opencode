@@ -25,6 +25,9 @@ import { useGlobal, type ServerCtx } from "@/runtime/server/runtime"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useCommand } from "@/shell/commands/command"
 import { useTabs } from "@/shell/tabs/tabs"
+import { createDraftComposerState } from "@/composer/state"
+import { draftPlacement } from "@/new-session/workspace/placement"
+import { draftTitle } from "./tab-title"
 import { useSessionTabAvatarState } from "@/shell/layout/project-avatar-state"
 import { createTabComposerState } from "@/composer/persistence"
 import { base64Encode } from "@opencode/util/encode"
@@ -334,7 +337,10 @@ function createSessionTabTracker(input: {
     )
       return
 
-    const timer = window.setTimeout(() => syncInactiveSession(server, input.tab.sessionId), 300 + untrack(input.index) * 50)
+    const timer = window.setTimeout(
+      () => syncInactiveSession(server, input.tab.sessionId),
+      300 + untrack(input.index) * 50,
+    )
 
     onCleanup(() => window.clearTimeout(timer))
   })
@@ -535,6 +541,7 @@ function DraftTabSlot(
     active: boolean
     orientation: "horizontal" | "vertical"
     title: string
+    workspaceName?: string
     shortcut?: number
     customDrag?: boolean
     dragSource?: boolean
@@ -596,6 +603,8 @@ function DraftTabSlot(
         }}
         href={tabHref(props.tab)}
         title={props.title}
+        draft={props.tab}
+        workspaceName={props.workspaceName}
         shortcut={props.shortcut}
         label={props.label}
         onNavigate={() => props.onNavigate(ref)}
@@ -867,6 +876,20 @@ export function TitlebarTabStrip(props: {
       )
     }
 
+    const preview = createMemo(() => {
+      if (active()) return
+      const composer = appTabs.state(tab, "prompt", () => createDraftComposerState(tab.draftID))
+
+      return composer.ready() ? draftTitle(composer.current()) : undefined
+    })
+
+    const workspaceName = createMemo(() => {
+      if (!vertical() || tab.worktree !== "create") return
+      const placement = draftPlacement(appTabs, tab)
+
+      return placement.ready() ? placement.current(tab)?.name : undefined
+    })
+
     return (
       <DraftTabSlot
         tab={tab}
@@ -877,7 +900,8 @@ export function TitlebarTabStrip(props: {
         label={label()}
         active={active() && props.highlightActive !== false}
         orientation={vertical() ? "vertical" : "horizontal"}
-        title={language.t("session.tab.session")}
+        title={preview() ?? language.t("command.session.new")}
+        workspaceName={workspaceName()}
         shortcut={shortcutNumber()}
         customDrag={!!customDrag()}
         dragSource={customDrag()?.isDraggingTab(id)}
@@ -1013,10 +1037,7 @@ export function TitlebarTabStrip(props: {
         }}
       >
         {vertical() ? leading()?.content : undefined}
-        <Show
-          when={!customDrag()}
-          fallback={renderList()}
-        >
+        <Show when={!customDrag()} fallback={renderList()}>
           <DragDropProvider
             sensors={[
               PointerSensor.configure({
@@ -1037,7 +1058,10 @@ export function TitlebarTabStrip(props: {
             ]}
             plugins={(defaults) => [
               ...defaults.filter((plugin) => plugin !== Accessibility),
-              AutoScroller.configure({ acceleration: 8, threshold: vertical() ? { x: 0, y: 0.05 } : { x: 0.05, y: 0 } }),
+              AutoScroller.configure({
+                acceleration: 8,
+                threshold: vertical() ? { x: 0, y: 0.05 } : { x: 0.05, y: 0 },
+              }),
               Feedback.configure({ dropAnimation: null }),
             ]}
             onDragStart={(event) => {

@@ -28,6 +28,27 @@ function replay(state: ProjectSettingsState, events: ProjectSettingsEvent[]) {
 const saves = (effects: readonly ProjectSettingsEffect[]) => effects.filter((effect) => effect.type === "run-save")
 
 describe("project settings autosave", () => {
+  test("rejects an invalid image before issuing a save", () => {
+    const file = new File(["x"], "icon.png", { type: "image/png" })
+
+    const result = replay(createProjectSettingsState(alpha), [
+      { type: "icon.file-selected", file },
+      { type: "icon.file-loaded", attempt: 1, dataUrl: "data:image/png;base64,!!!!" },
+    ])
+
+    expect(saves(result.effects)).toEqual([])
+    expect(selectProjectSettingsView(result.state).iconOverride).toBeFalsy()
+  })
+
+  test("late appearance fills untouched fields without replacing typed edits", () => {
+    const result = replay(createProjectSettingsState(alpha), [
+      { type: "name.edited", value: "typing" },
+      { type: "project.synced", project: { ...alpha, name: "remote", color: "pink" } },
+    ])
+
+    expect(selectProjectSettingsView(result.state)).toMatchObject({ name: "typing", color: "pink" })
+  })
+
   test("a timed out or failed save marks its field and the queue moves on to the next one", () => {
     const start = createProjectSettingsState(alpha)
     const sent = replay(start, [{ type: "name.edited", value: "Beta" }, { type: "name.committed" }])
@@ -61,7 +82,7 @@ describe("project settings autosave", () => {
         type: "run-save",
         saveAttempt: 2,
         target: { id: "project-a", worktree: "/work/alpha" },
-        patch: { icon: { color: "pink", override: "" }, commands: { start: "bun dev" } },
+        patch: { icon: { color: "pink" } },
       },
     ])
     expect(selectProjectSettingsView(timedOut.state).failed).toEqual({ name: true, icon: false, startup: false })
@@ -70,14 +91,18 @@ describe("project settings autosave", () => {
       timedOut.state,
     )
 
-    const failed = transitionProjectSettings(timedOut.state, { type: "save.failed", saveAttempt: 2, error: "500" })
+    const startup = transitionProjectSettings(timedOut.state, { type: "save.succeeded", saveAttempt: 2 })
+    expect(saves(startup.effects)[0]?.patch).toEqual({ commands: { start: "bun dev" } })
+    const failed = transitionProjectSettings(startup.state, { type: "save.failed", saveAttempt: 3, error: "500" })
+    const retry = transitionProjectSettings(failed.state, { type: "field.retried", field: "startup" })
+    expect(saves(retry.effects)[0]?.patch).toEqual({ commands: { start: "bun dev" } })
     expect(failed.state.status).toBe("idle")
     expect(selectProjectSettingsView(failed.state)).toMatchObject({
       busy: false,
       name: "Beta",
       color: "pink",
       startup: "bun dev",
-      failed: { name: true, icon: true, startup: true },
+      failed: { name: true, icon: false, startup: true },
     })
   })
 
@@ -95,7 +120,7 @@ describe("project settings autosave", () => {
         type: "run-save",
         saveAttempt: 2,
         target: { id: "project-a", worktree: "/work/alpha" },
-        patch: { icon: { color: "blue", override: "" } },
+        patch: { icon: { color: "blue" } },
       },
     ])
     expect(selectProjectSettingsView(retried.state).failed.icon).toBe(false)
@@ -139,7 +164,7 @@ describe("project settings autosave", () => {
         type: "run-save",
         saveAttempt: 2,
         target: { id: "project-a", worktree: "/work/alpha" },
-        patch: { icon: { color: "mint", override: "" } },
+        patch: { icon: { color: "mint" } },
       },
     ])
   })
@@ -231,7 +256,7 @@ describe("project settings autosave", () => {
         type: "run-save",
         saveAttempt: 2,
         target: { id: "project-a", worktree: "/work/alpha" },
-        patch: { icon: { color: "", override: "" } },
+        patch: { icon: { override: "" } },
       },
     ])
 
@@ -245,11 +270,23 @@ describe("project settings autosave", () => {
     const loaded = replay(createProjectSettingsState(alpha), [
       { type: "icon.drag-over" },
       { type: "icon.file-selected", file },
-      { type: "icon.file-loaded", attempt: 1, dataUrl: "data:new" },
+      { type: "icon.file-loaded", attempt: 1, dataUrl: "data:image/png;base64,eA==" },
     ])
 
-    expect(selectProjectSettingsView(loaded.state)).toMatchObject({ iconOverride: "data:new", dragOver: false })
-    expect(saves(loaded.effects)[0]).toMatchObject({ patch: { icon: { color: "", override: "data:new" } } })
+    expect(selectProjectSettingsView(loaded.state)).toMatchObject({ iconOverride: "data:image/png;base64,eA==", dragOver: false })
+    expect(saves(loaded.effects)[0]?.patch).toEqual({ icon: { override: "data:image/png;base64,eA==" } })
+  })
+
+  test("closing before blue saves flushes the queued color revert", () => {
+    const blue = transitionProjectSettings(createProjectSettingsState(alpha), { type: "color.selected", color: "blue" })
+
+    expect(saves(blue.effects)[0]?.patch).toEqual({ icon: { color: "blue" } })
+
+    const closed = replay(blue.state, [{ type: "color.selected", color: undefined }, { type: "disposed" }])
+
+    expect(closed.effects).toEqual([
+      { type: "flush", target: { id: "project-a", worktree: "/work/alpha" }, patch: { icon: { color: "" } } },
+    ])
   })
 
   test("closing the page with commits queued flushes them after the save in flight", () => {

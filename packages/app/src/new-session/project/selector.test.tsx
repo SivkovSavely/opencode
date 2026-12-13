@@ -7,6 +7,57 @@ mock.module("@/runtime/i18n/language", () => ({ useLanguage: () => ({ t: (key: s
 const { createPromptProjectController } = await import("./selector")
 
 describe("new session project selection", () => {
+  test("a shared project ID supplies a label but cannot prevent switching to the displayed folder", () => {
+    const first = { id: "shared", worktree: "/one" }
+
+    const controls: PromptProjectControls = {
+      available: [{ id: "other", worktree: "/other" }, first, { id: "shared", worktree: "/two" }],
+      directory: "/missing",
+      projectID: "shared",
+      select(directory) {
+        controls.directory = directory
+      },
+      add() {},
+    }
+
+    createRoot((dispose) => {
+      const picker = createPromptProjectController({ controls: () => controls })
+      expect(picker.selected()).toBe(first)
+      expect(picker.isSelected(first)).toBe(false)
+      picker.select(first)
+      expect(controls.directory).toBe("/one")
+      expect(picker.isSelected(first)).toBe(true)
+      dispose()
+    })
+  })
+
+  test.each(["different directory", "different server"])("can select the first displayed project with a %s", (reason) => {
+    const server = { key: "remote", name: "Remote", kind: "remote" as const }
+    const first = { worktree: "/repo", server }
+
+    const controls: PromptProjectControls = {
+      available: [first],
+      directory: reason === "different directory" ? "/missing" : "/repo",
+      server: reason === "different server" ? "local" : server.key,
+      select(directory, key) {
+        controls.directory = directory
+        controls.server = key
+      },
+      add() {},
+    }
+
+    createRoot((dispose) => {
+      const picker = createPromptProjectController({ controls: () => controls })
+      expect(picker.selected()).toBe(first)
+      expect(picker.isSelected(first)).toBe(false)
+      picker.select(first)
+      expect(controls.directory).toBe("/repo")
+      expect(controls.server).toBe("remote")
+      expect(picker.isSelected(first)).toBe(true)
+      dispose()
+    })
+  })
+
   test.each([false, true])("exact directory wins over shared sandbox metadata (reversed: %s)", (reversed) => {
     const metadata = { id: "shared", sandboxes: ["/repo/worktree"], worktrees: [{ directory: "/repo/worktree" }] }
     const parent = { ...metadata, worktree: "/repo", used: true }

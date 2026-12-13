@@ -1,6 +1,5 @@
 import { Icon } from "@opencode/ui/icon"
 import {
-  displayName,
   getProjectAvatarVariant,
   ProjectAvatar,
   PROJECT_AVATAR_VARIANTS,
@@ -43,14 +42,14 @@ export const SettingsProjectGeneral: Component<{
               fallback={model.view().name || model.defaultName()}
               icon={{
                 color: model.view().color,
-                url: props.project.icon?.url,
+                url: props.project.icon?.override ? undefined : props.project.icon?.url,
                 override: model.view().iconOverride,
               }}
               class="!size-8 shrink-0 [&_[data-slot=project-avatar-surface]]:!rounded-[6px] [&_[data-slot=project-avatar-surface]]:!text-[16px]"
             />
             <div class="flex min-w-0 flex-col gap-1">
               <h2 class="settings-tab-title truncate">
-                <bdi dir="auto">{model.view().name || displayName(props.project)}</bdi>
+                <bdi dir="auto">{model.view().name || model.defaultName()}</bdi>
               </h2>
               <Show when={servers().length > 1}>
                 <button type="button" class="project-settings-server-link" onClick={() => props.onOpenServer()}>
@@ -108,7 +107,7 @@ export const SettingsProjectGeneral: Component<{
                   fallback={model.view().name || model.defaultName()}
                   icon={{
                     color: model.view().color,
-                    url: props.project.icon?.url,
+                    url: props.project.icon?.override ? undefined : props.project.icon?.url,
                     override: model.view().iconOverride,
                   }}
                   class="!size-8 [&_[data-slot=project-avatar-surface]]:!rounded-[6px] [&_[data-slot=project-avatar-surface]]:!text-[16px]"

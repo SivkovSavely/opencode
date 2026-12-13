@@ -34,6 +34,7 @@ export async function createWorktree(input: {
   directory: string
   project?: LocationGetOutput["project"]
   branch?: string
+  name?: string
   signal?: AbortSignal
 }) {
   if (input.signal?.aborted) return
@@ -45,6 +46,7 @@ export async function createWorktree(input: {
     projectID: project.id,
     from: input.branch ? project.canonical : project.directory,
     branch: input.branch,
+    name: input.name,
   })
 
   if (!created.directory || [input.directory, project.directory, project.canonical].includes(created.directory))

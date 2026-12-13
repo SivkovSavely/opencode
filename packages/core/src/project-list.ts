@@ -3,6 +3,7 @@ export * as ProjectList from "./project-list.js"
 import path from "node:path"
 import { Context, Effect, Layer, Schema, Semaphore } from "effect"
 import { ProjectList } from "@opencode/schema/project-list"
+import { ProjectAppearance } from "@opencode/schema/project-appearance"
 import { NonNegativeInt } from "@opencode/schema/schema"
 import { comparablePath } from "@opencode/util/path"
 import { Global } from "@opencode/util/global"
@@ -12,6 +13,7 @@ import { KV } from "./kv.js"
 import { Bus } from "./bus.js"
 
 const key = "global:projects"
+const appearanceKey = "global:project-appearance"
 // Existing directory-only KV records start at revision zero; the next change persists the revision with the list.
 const Stored = Schema.Struct({
   projects: ProjectList.Snapshot.fields.projects,
@@ -24,6 +26,8 @@ export class StorageError extends Schema.TaggedError<StorageError>()("ProjectLis
 }) {}
 
 export interface Interface {
+  readonly appearance: () => Effect.Effect<ProjectAppearance.Snapshot, StorageError>
+  readonly updateAppearance: (patch: ProjectAppearance.Patch) => Effect.Effect<ProjectAppearance.Snapshot, StorageError>
   readonly list: () => Effect.Effect<ProjectList.Snapshot, StorageError>
   readonly apply: (operation: ProjectList.Operation) => Effect.Effect<ProjectList.Snapshot, StorageError>
 }
@@ -64,7 +68,44 @@ const layer = Layer.effect(
       )
       return { projects: applyOperation(decoded.projects, { type: "merge", projects: [] }), revision: 0 }
     })
+    const appearanceLock = yield* Semaphore.make(1)
+    const appearanceFile = path.join(global.data, "storage", "global", "project-appearance.json")
+    const invalid = () => new StorageError({ message: "Cannot read project appearance. No overrides were overwritten." })
+    const appearance = Effect.fn("ProjectList.appearance")(function* () {
+      const stored = yield* kv.get(appearanceKey)
+      if (stored !== undefined) {
+        return yield* Schema.decodeUnknownEffect(ProjectAppearance.Snapshot)(stored).pipe(Effect.mapError(invalid))
+      }
+      const text = yield* fs.readFileString(appearanceFile).pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound",
+          () => Effect.succeed(undefined),
+        ),
+        Effect.mapError(invalid),
+      )
+      if (text === undefined) return ProjectAppearance.Snapshot.make({ revision: 0, entries: {} })
+      return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(ProjectAppearance.Snapshot))(text).pipe(
+        Effect.mapError(invalid),
+      )
+    })
     return Service.of({
+      appearance: () => appearanceLock.withPermit(appearance()),
+      updateAppearance: ({ directory, ...fields }) =>
+        appearanceLock.withPermit(
+          Effect.gen(function* () {
+            const current = yield* appearance()
+            const revision = current.revision + 1
+            if (!Number.isSafeInteger(revision)) {
+              return yield* new StorageError({ message: "Project appearance revision exhausted." })
+            }
+            const id = comparablePath(directory)
+            const previous = Object.hasOwn(current.entries, id) ? current.entries[id] : undefined
+            const snapshot = { revision, entries: { ...current.entries, [id]: { ...previous, ...fields } } }
+            yield* kv.set(appearanceKey, snapshot)
+            yield* bus.publish(ProjectAppearance.Events.Updated, { revision }, { global: true })
+            return snapshot
+          }).pipe(Effect.uninterruptible),
+        ),
       list: () => lock.withPermit(read()),
       apply: (operation) =>
         lock.withPermit(

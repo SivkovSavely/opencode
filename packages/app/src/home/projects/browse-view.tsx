@@ -121,7 +121,7 @@ function ProjectSessions(props: { target: ProjectBrowserTarget; back: () => void
   const context = useServerCtx(connection)
 
   const project = createMemo<LocalProject>(
-    () => context()?.projects.forDirectory(props.target.directory) ?? { worktree: props.target.directory },
+    () => context()?.projects.display(props.target.directory) ?? { worktree: props.target.directory },
   )
 
   const directories = createMemo(() => projectSessionDirectories(project()))

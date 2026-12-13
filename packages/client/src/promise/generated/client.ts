@@ -380,6 +380,9 @@ import type {
   ExperimentalProjectsListOutput,
   ExperimentalProjectsUpdateInput,
   ExperimentalProjectsUpdateOutput,
+  ExperimentalProjectAppearanceListOutput,
+  ExperimentalProjectAppearanceUpdateInput,
+  ExperimentalProjectAppearanceUpdateOutput,
   ExperimentalWorkspaceDispatchInput,
   ExperimentalWorkspaceDispatchOutput,
   ExperimentalQueueSnapshotInput,
@@ -2659,6 +2662,31 @@ export function make(options: ClientOptions) {
               method: "PATCH",
               path: `/api/experimental/projects`,
               body: { operation: input["operation"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 503],
+              empty: false,
+            },
+            requestOptions,
+          ),
+      },
+      projectAppearance: {
+        list: (requestOptions?: RequestOptions) =>
+          request<ExperimentalProjectAppearanceListOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/project-appearance`,
+              successStatus: 200,
+              declaredStatuses: [400, 401, 503],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        update: (input: ExperimentalProjectAppearanceUpdateInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalProjectAppearanceUpdateOutput>(
+            {
+              method: "PATCH",
+              path: `/api/experimental/project-appearance`,
+              body: { directory: input["directory"], name: input["name"], icon: input["icon"], color: input["color"] },
               successStatus: 200,
               declaredStatuses: [400, 401, 503],
               empty: false,

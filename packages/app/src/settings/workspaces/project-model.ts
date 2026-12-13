@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, untrack } from "solid-js"
 import { useServer } from "@/runtime/server/current"
+import { validProjectImage } from "@/runtime/server/project-appearance"
 import { useLanguage } from "@/runtime/i18n/language"
 import type { LocalProject } from "@/shell/state/layout"
 import { ServerConnection } from "@/runtime/server/registry"
@@ -60,16 +61,29 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
     )
   }
 
-  const request = (target: ProjectTarget, patch: ProjectPatch, signal: AbortSignal): Promise<void> => {
-    if (target.id && target.id !== "global") {
-      const projectID = target.id
+  const request = async (target: ProjectTarget, patch: ProjectPatch, signal: AbortSignal) => {
+    const directory = target.worktree
 
-      return serverCtx.sdk.api.project.update({ projectID, ...patch }, { signal }).then((project) => {
-        serverCtx.sync.project.update(project)
-      })
+    if (!patch.commands) {
+      return serverCtx.projects.updateAppearance({
+        directory,
+        ...(patch.name !== undefined && { name: patch.name || null }),
+        ...(patch.icon?.override !== undefined && { icon: patch.icon.override || null }),
+        ...(patch.icon?.color !== undefined && { color: patch.icon.color || null }),
+      }, signal)
     }
 
-    return Promise.try(() => serverCtx.sync.project.meta(target.worktree, patch))
+    const current = serverCtx.projects.repository(directory)
+
+    if (!current || current.id !== target.id) throw new Error(language.t("common.requestFailed"))
+
+    if (current.id === "global") return serverCtx.sync.project.meta(directory, { commands: patch.commands })
+    const project = await serverCtx.sdk.api.project.update({ projectID: current.id, commands: patch.commands }, { signal })
+    signal.throwIfAborted()
+
+    if (project.id !== current.id || (project.commands?.start ?? "") !== patch.commands.start)
+      throw new Error(language.t("common.requestFailed"))
+    serverCtx.sync.project.update(project)
   }
 
   const run = (effect: ProjectSettingsEffect) => {
@@ -123,8 +137,12 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
       current.onload = () => {
         const result = current.result
 
-        if (!result || result instanceof ArrayBuffer)
+        if (!result || result instanceof ArrayBuffer || !validProjectImage(result)) {
+          showToast({ variant: "error", title: language.t("common.requestFailed") })
+
           return dispatch({ type: "icon.file-failed", attempt: effect.attempt })
+        }
+
         dispatch({ type: "icon.file-loaded", attempt: effect.attempt, dataUrl: result })
       }
 
@@ -147,8 +165,8 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
   // The settings shell keeps this page mounted when it moves to another project on the same server.
   createEffect(
     on(
-      () => [props.project.id, props.project.worktree],
-      () => dispatch({ type: "project.synced", project: untrack(snapshot) }),
+      snapshot,
+      (project) => dispatch({ type: "project.synced", project }),
       { defer: true },
     ),
   )
@@ -159,7 +177,7 @@ export function createEditProjectModel(props: { project: LocalProject; server: S
 
   return {
     view,
-    defaultName: () => props.project.name || view().folderName,
+    defaultName: () => view().folderName,
     editName: (value: string) => dispatch({ type: "name.edited", value }),
     saveName: () => dispatch({ type: "name.committed" }),
     editStartup: (value: string) => dispatch({ type: "startup.edited", value }),

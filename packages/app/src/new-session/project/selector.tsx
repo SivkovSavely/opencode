@@ -43,7 +43,7 @@ export type PromptProjectControls = {
 export function createPromptProjectController(input: { controls: Accessor<PromptProjectControls> }) {
   const language = useLanguage()
 
-  const current = () => {
+  const current = (display = false) => {
     const controls = input.controls()
     const key = pathKey(controls.directory)
     const projects = controls.available.filter((project) => !project.server || project.server.key === controls.server)
@@ -51,7 +51,7 @@ export function createPromptProjectController(input: { controls: Accessor<Prompt
     return (
       projects.find((project) => pathKey(project.worktree) === key) ??
       projects.find((project) => project.sandboxes?.some((sandbox) => pathKey(sandbox) === key)) ??
-      projects.find((project) => controls.projectID && project.id === controls.projectID)
+      (display ? projects.find((project) => controls.projectID && project.id === controls.projectID) : undefined)
     )
   }
 
@@ -65,14 +65,14 @@ export function createPromptProjectController(input: { controls: Accessor<Prompt
       ),
   )
 
-  const selected = () => current() ?? projects()[0]
+  const selected = () => current(true) ?? projects()[0]
 
   const matches = (project: PromptProject, other?: PromptProject) =>
     !!other && pathKey(other.worktree) === pathKey(project.worktree) && other.server?.key === project.server?.key
 
   return {
     selected,
-    isSelected: (project: PromptProject) => matches(project, selected()),
+    isSelected: (project: PromptProject) => matches(project, current()),
     empty: () => input.controls().available.length === 0,
     projects,
     servers: () => input.controls().servers ?? [],

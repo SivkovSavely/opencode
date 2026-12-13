@@ -5,13 +5,15 @@ import { artifactKind, artifactMime } from "@opencode/util/artifact"
 import { Model } from "@opencode/schema/model"
 import { TranscriptSearch } from "@opencode/schema/transcript-search"
 import { ProjectList } from "@opencode/schema/project-list"
+import { ProjectAppearance } from "@opencode/schema/project-appearance"
+import { comparablePath } from "@opencode/util/path"
 import { Worktree } from "@opencode/schema/worktree"
 import type { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
 import { Effect, Layer, Option, Predicate, Schema } from "effect"
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SERVER } from "./app"
-import { ForbiddenError } from "../../../protocol/src/errors"
+import { ForbiddenError, InvalidRequestError } from "../../../protocol/src/errors"
 import {
   MockApi,
   MockBadRequest,
@@ -405,6 +407,10 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
   const transport = createMockServerHandler(config, emit)
   page.on("close", () => void transport.dispose())
 
+  const appearance: ProjectAppearance.Snapshot = { revision: 0, entries: {} }
+  const entries = { ...appearance.entries }
+  let revision = appearance.revision
+
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url())
 
@@ -442,6 +448,39 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
     }
 
     const body = route.request().postDataBuffer()
+
+    if (url.pathname === "/api/experimental/project-appearance") {
+      const method = route.request().method()
+
+      if (method === "GET") return route.fulfill({ headers: corsHeaders, json: { revision, entries } })
+
+      if (method === "PATCH") {
+        const patch = Schema.decodeUnknownOption(Schema.fromJsonString(ProjectAppearance.Patch))(body?.toString())
+
+        if (Option.isNone(patch)) return route.fulfill({ status: 400, headers: corsHeaders })
+        const { directory, ...fields } = patch.value
+
+        if (!ProjectAppearance.validPadding(fields.icon)) {
+          return route.fulfill({
+            status: 400,
+            headers: corsHeaders,
+            json: new InvalidRequestError({ message: "Invalid base64 image padding", kind: "icon" }),
+          })
+        }
+
+        const key = comparablePath(directory)
+        entries[key] = { ...entries[key], ...fields }
+        revision++
+        emit([{
+          id: `evt_appearance_${revision}`,
+          type: "server.project-appearance.updated",
+          created: Date.now(),
+          data: { revision },
+        }])
+
+        return route.fulfill({ headers: corsHeaders, json: { revision, entries } })
+      }
+    }
 
     if (url.pathname.startsWith("/api/experimental/automation/recurring")) {
       if (config.scheduleFetch) {

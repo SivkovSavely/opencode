@@ -2031,6 +2031,10 @@ export const dict = {
   "session.delete.button": "Delete session",
 
   "workspace.new": "New worktree",
+  "workspace.new.name": "Worktree name",
+  "workspace.new.preview": "Created on send: {{name}}",
+  "workspace.new.invalid": "Use letters A–Z or digits. The resulting name must be 1–100 characters.",
+  "workspace.new.confirm": "Use name",
   "common.viewAll": "View all",
   "session.new.workspace.local.tooltip": "Uses project’s current checkout",
   "session.new.workspace.new.tooltip": "Creates isolated copy from current checkout",

@@ -8,7 +8,7 @@ Returns: `Location.PublicInfo`
 
 ## POST /api/location/reload
 
-Shut down and rebuild every loaded location. Pending permissions and forms are cancelled; running sessions continue with fresh services at the next step boundary. Emits location.shutdown for client recovery and responds once all replacement builds settle.
+Validate and rebuild every loaded location when idle. Returns a conflict while busy. Emits location.shutdown for client recovery and responds once all replacement builds settle.
 
 Returns: nothing
 

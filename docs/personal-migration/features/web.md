@@ -22,6 +22,8 @@
 
 ## F017
 
+**T21 implemented.** Authenticated sparse directory overrides use Core project-list KV and App synchronization. HTTP regression (12 assertions), 82 focused App checks and 18 editor checks including close during queued reversion passed. No failed-write or cancellation fault injection claimed.
+
 **Shared projects and directory appearance** | Verify fork membership; independent durable appearance is an extension.
 
 [Original](F017-F023.md#f017) P-01..14, A-01..30, D-01..08; [B15](../PORT-STATUS.md#b15-f017-complete-shared-project-list). V1 `3fe8474afe`, `8b34775f0b`, `87a48f4bcd`: `opencode/src/server/global-project-list.ts`, `schema/src/project-appearance.ts`, `context/{project-appearance.ts,global.tsx}`. Share F015/F050, validate F053/F020.
@@ -71,6 +73,8 @@ V1 `83242c571a`, `a75e58dc94`, `54fb2944cc`, `bc36cd6088`: `pages/layout-new.tsx
 **Trace and gaps.** Native `settings/model.tsx`, `shell/shell.tsx` and `shell/titlebar/titlebar.tsx` retain horizontal default, vertical/Inbox and 136-640 resize. New navigation suppresses legacy `tabGroups` (otherwise dev default outside fixtures). `tab-strip.tsx` uses equal `w-56` sizing; `tabs.spec.ts:170` requires equal widths and mouse-down navigation. `tab-groups-ui.tsx` uses separate `tabs.groups` and vertical drag; `tab-groups.test.ts` protects promotion, pruning and dwell, not nested-store migration or early release in both axes. Preserve pins, filters, drawer and experiments. Keep measurement and version-checked moves in host strip/reducer; a plugin observer cannot reject stale drops. Compare 30 tabs, desktop hit regions and Web separately.
 
 ## F053
+
+**T21 implemented.** Confirmed named New placement, bounded inactive previews and admission-gated tab promotion remain App-owned. Production Chromium passed 71 new-session cases before review fixes. Focused selector tests (10) distinguish directory identity from server/project display fallbacks. Both review passes used; final same-ID correction tested but not independently re-reviewed.
 
 **Draft workspace intent, labels and promotion** | Provisional mixed delta; requires F015 verified placement and F006 admission.
 

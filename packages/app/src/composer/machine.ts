@@ -151,6 +151,7 @@ export type ComposerSubmitEvent =
     }
   | { type: "run.settled"; attempt: number; sent: boolean }
   | { type: "queue.admitting"; attempt: number }
+  | { type: "session.admitted"; attempt: number }
   | {
       type: "session.started"
       attempt: number
@@ -343,6 +344,12 @@ export function transitionComposerSubmit(
     return current(state, "queueing", event.attempt) && state.preparing
       ? { state: { ...state, preparing: false }, effects: [] }
       : unchanged(state)
+
+  if (event.type === "session.admitted") {
+    if (!current(state, "preparing", event.attempt)) return unchanged(state)
+
+    return settle(state, true, [{ type: "history.record", prompt: state.value.prompt, mode: state.value.mode }])
+  }
 
   if (event.type === "session.started") {
     if (!current(state, "preparing", event.attempt)) return unchanged(state)

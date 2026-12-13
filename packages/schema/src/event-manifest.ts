@@ -26,6 +26,7 @@ import { PersistentPty } from "./persistent-pty.js"
 import { Plugin } from "./plugin.js"
 import { Project } from "./project.js"
 import { ProjectList } from "./project-list.js"
+import { ProjectAppearance } from "./project-appearance.js"
 import { Provider } from "./provider.js"
 import { Worktree } from "./worktree.js"
 import { Pty } from "./pty.js"
@@ -66,6 +67,7 @@ const featureDefinitions = Event.inventory(
   ...Plugin.Event.Definitions,
   ...Project.Event.Definitions,
   ...ProjectList.Events.Definitions,
+  ...ProjectAppearance.Events.Definitions,
   ...Worktree.Event.Definitions,
   ...Command.Event.Definitions,
   ...Config.Event.Definitions,

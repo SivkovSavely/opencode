@@ -563,6 +563,10 @@ export const dict = {
   "session.delete.button": "Удалить сессию",
 
   "workspace.new": "Новое рабочее пространство",
+  "workspace.new.name": "Имя рабочего дерева",
+  "workspace.new.preview": "Будет создано при отправке: {{name}}",
+  "workspace.new.invalid": "Используйте буквы A–Z или цифры. Длина итогового имени — от 1 до 100 символов.",
+  "workspace.new.confirm": "Использовать имя",
   "workspace.delete.failed.title": "Не удалось удалить рабочее пространство",
   "workspace.status.checking": "Проверка незафиксированных изменений…",
   "workspace.status.error": "Не удалось проверить состояние Git.",

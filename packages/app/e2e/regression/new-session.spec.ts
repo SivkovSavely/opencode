@@ -29,6 +29,15 @@ import {
 
 const directory = "C:/OpenCode/WorkspacePending"
 
+async function openNamedDraft(page: Page, input: Parameters<typeof openWorktreeDraft>[1]) {
+  const [view] = await Promise.all([
+    openWorktreeDraft(page, input),
+    page.getByRole("dialog", { name: "New worktree" }).getByRole("button", { name: "Use name" }).click(),
+  ])
+
+  return view
+}
+
 const workspace = "C:/OpenCode/pending-workspace"
 
 const projectID = "proj_workspace_pending"
@@ -441,7 +450,7 @@ test("a new worktree uses the base branch chosen in the draft", async ({ page })
 
   const searches: { directory: string; search?: string; limit?: number }[] = []
 
-  const view = await openWorktreeDraft(page, {
+  const view = await openNamedDraft(page, {
     name: "BranchContext",
     vcs: { current: "timeline-quotes", default: "main" },
     branches: (input) => {
@@ -486,13 +495,25 @@ test("a new worktree uses the base branch chosen in the draft", async ({ page })
   await expect(page.getByRole("option", { selected: true })).toContainText("BranchContext")
   await projects.press("ArrowRight")
   await page.getByRole("option", { name: /^New worktree/, selected: true }).click()
+  const name = page.getByRole("textbox", { name: "Worktree name", exact: true })
+
+  await expect(name).toBeFocused()
+  await name.fill(" API / Debugging ")
+  await expect(page.getByText("Created on send: api-debugging", { exact: true })).toBeVisible()
+  await page.getByRole("button", { name: "Use name", exact: true }).click()
+  await page.getByRole("button", { name: "api-debugging", exact: true }).click()
+  await expect(name).toHaveValue("api-debugging")
+  await name.fill("Discard this")
+  await page.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(page.getByRole("button", { name: "api-debugging", exact: true })).toBeVisible()
+  expect(view.worktreeRequests).toEqual([])
   await expect(base).toHaveText("from release/base")
   await expect(view.editor).toBeFocused()
   await view.editor.fill("Use the selected base")
   await submit(page).click()
   await expect
     .poll(() => view.worktreeRequests.map((request) => request.body))
-    .toEqual([expect.objectContaining({ from: view.directory, branch: "release/base" })])
+    .toEqual([expect.objectContaining({ from: view.directory, branch: "release/base", name: "api-debugging" })])
   view.worktree.resolve({ status: 200, json: { directory: `${view.directory}/.worktrees/stellar-orchid` } })
   await expect
     .poll(() => view.prompts)
@@ -1062,7 +1083,18 @@ for (const [mode, variant] of [
       if (mode === "queue") await expectPath(page, draftHref(view.draftID))
 
       if (mode !== "queue") {
+        const sessionID = new URL(request.url()).pathname.split("/").at(-2)!
+        expect(creates).toMatchObject([{ id: sessionID }])
+        await expectPath(page, sessionHref(sessionID))
+        const preview = page.locator('[data-component="session-preparing"]')
+        await expect(preview.locator('[data-component="user-message"]')).toContainText("First uses captured Alpha")
+        await expect(submit(page)).toHaveAccessibleName("Stop")
+        await expect(label).toHaveCount(0)
+        admission.release()
+        expect((await request.response())?.ok()).toBe(true)
         await expect(page.locator('[data-component="session-preparing"]')).toHaveCount(0)
+        await expectPath(page, sessionHref(sessionID))
+        await expect(draftTab(page, view.draftID)).toHaveCount(0)
         await expect(label).toHaveText("Alpha")
       }
 
@@ -1080,10 +1112,9 @@ for (const [mode, variant] of [
         await page.getByRole("menuitemradio", { name: variant, exact: true }).click()
       }
 
-      admission.release()
-      expect((await request.response())?.ok()).toBe(true)
-
       if (mode === "queue") {
+        admission.release()
+        expect((await request.response())?.ok()).toBe(true)
         await expect.poll(() => queue.entries.length).toBe(1)
         const sessionID = queue.entries[0]!.sessionID
         await expectPath(page, sessionHref(sessionID))
@@ -1549,7 +1580,7 @@ test("the workspace selector remembers destination kind across new drafts and re
 })
 
 test("the branch shortcut chooses a base branch and stays inactive on the main checkout", async ({ page }) => {
-  const view = await openWorktreeDraft(page, {
+  const view = await openNamedDraft(page, {
     name: "BranchShortcut",
     vcs: { default: "dev" },
     branches: () => ["dev", "release/base"],
@@ -1593,7 +1624,7 @@ test("the branch shortcut chooses a base branch and stays inactive on the main c
 test("a pending branch picker can be dismissed before its results arrive", async ({ page }) => {
   const listed = Promise.withResolvers<string[]>()
 
-  const view = await openWorktreeDraft(page, {
+  const view = await openNamedDraft(page, {
     name: "BranchDismiss",
     branches: () => listed.promise,
   })
@@ -1623,7 +1654,7 @@ test("a pending branch picker can be dismissed before its results arrive", async
 test("reopening the branch picker shows branches created since it last opened", async ({ page }) => {
   let created = false
 
-  await openWorktreeDraft(page, {
+  await openNamedDraft(page, {
     name: "BranchRefresh",
     branches: () => (created ? ["main", "feature/new"] : ["main"]),
   })
@@ -1641,7 +1672,7 @@ test("reopening the branch picker shows branches created since it last opened", 
 test("branch search keeps results on screen while a query is pending", async ({ page }) => {
   const held = Promise.withResolvers<string[]>()
 
-  await openWorktreeDraft(page, {
+  await openNamedDraft(page, {
     name: "BranchPending",
     branches: (input) => (input.search ? held.promise : ["release/base", "release/next", "timeline-quotes"]),
   })
@@ -1682,7 +1713,7 @@ test("branch search keeps results on screen while a query is pending", async ({ 
 })
 
 test("the empty branch search state is as tall as a single result", async ({ page }) => {
-  await openWorktreeDraft(page, {
+  await openNamedDraft(page, {
     name: "BranchEmptyHeight",
     branches: () => [],
   })
@@ -1703,7 +1734,7 @@ test("backspacing keeps confirmed branch results until the broader search answer
 
   const closed = ["closed-search-beta", "closed-session-search", "reopen-closed-tab", "recently-closed-projects"]
 
-  await openWorktreeDraft(page, {
+  await openNamedDraft(page, {
     name: "BranchBackspace",
     branches: (input) => {
       if (input.search === "clo") return broader.promise
@@ -1773,9 +1804,9 @@ test("the dark new session panel exposes no lighter background at its rounded co
 test("a pending worktree session shows immediately, keeps its draft, and hands off to the created session", async ({
   page,
 }) => {
-  const mock = await openWorktreeDraft(page, { ...pendingDraft, createdSessionTitle: "" })
+  const mock = await openNamedDraft(page, { ...pendingDraft, createdSessionTitle: "" })
   const label = page.locator('[data-titlebar-tab-slot][data-active="true"] [data-titlebar-tab-title]')
-  await expect(label).toHaveText("Session")
+  await expect(label).toHaveText("New session")
   const pending = await submitPending(page, mock)
 
   const spinner = page.locator(
@@ -1839,7 +1870,7 @@ test("a pending worktree session shows immediately, keeps its draft, and hands o
 test("a variant picked on a worktree draft stays with the session it starts, even while another tab is open", async ({
   page,
 }) => {
-  const mock = await openWorktreeDraft(page, {
+  const mock = await openNamedDraft(page, {
     ...pendingDraft,
     provider: provider({ id: "pending-model", name: "Pending Model", variants: { balanced: {}, high: {} } }),
   })
@@ -1880,7 +1911,7 @@ test("a pending worktree session keeps Session as its mobile title until the gen
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  const mock = await openWorktreeDraft(page, { ...pendingDraft, createdSessionTitle: "" })
+  const mock = await openNamedDraft(page, { ...pendingDraft, createdSessionTitle: "" })
   const label = page.locator('[data-slot="mobile-tab-title"]')
   await expect(label).toHaveText("Session")
   const pending = await submitPending(page, mock)
@@ -1894,7 +1925,7 @@ test("a pending worktree session keeps Session as its mobile title until the gen
 })
 
 test("the title and folded message stay stable through worktree creation", async ({ page }) => {
-  const mock = await openWorktreeDraft(page, {
+  const mock = await openNamedDraft(page, {
     ...pendingDraft,
     seed: { settings: { general: { foldUserMessages: true } } },
   })
@@ -1992,7 +2023,7 @@ test("the title and folded message stay stable through worktree creation", async
 })
 
 test("the created session's composer keeps focus and a caret placed mid-draft", async ({ page }) => {
-  const mock = await openWorktreeDraft(page, pendingDraft)
+  const mock = await openNamedDraft(page, pendingDraft)
   const pending = await submitPending(page, mock)
   await draftFollowUp(page)
   // The start of the second line: not where focusing the editor alone would put the caret.
@@ -2012,7 +2043,7 @@ test("the created session's composer keeps focus and a caret placed mid-draft", 
 })
 
 test("a user who leaves the pending composer keeps focus there once the session is created", async ({ page }) => {
-  const mock = await openWorktreeDraft(page, pendingDraft)
+  const mock = await openNamedDraft(page, pendingDraft)
   const pending = await submitPending(page, mock)
   await draftFollowUp(page)
   await pending.shimmer.click()
@@ -2037,7 +2068,7 @@ for (const row of [
   { failure: "worktree", followUp: false, calls: ["worktree"] },
 ]) {
   test(`a ${row.failure} failure restores the draft (follow-up: ${row.followUp})`, async ({ page }) => {
-    const mock = await openWorktreeDraft(page, {
+    const mock = await openNamedDraft(page, {
       ...pendingDraft,
       onSessionCreate: row.failure === "session" ? failFirstCreate : undefined,
     })
@@ -2078,7 +2109,7 @@ test("F015 Stop prevents late preparation dispatch and removes only its acknowle
 }) => {
   const removals: unknown[] = []
 
-  const mock = await openWorktreeDraft(page, {
+  const mock = await openNamedDraft(page, {
     ...pendingDraft,
     worktrees: [{ directory }, { directory: "/checkouts/already-owned" }],
     onWorktreeRemove: (input) => {
@@ -2113,7 +2144,7 @@ test("F015 Stop after prompt acknowledgement interrupts only the admitted Sessio
       interrupts.push(request.url())
   })
   const running: Record<string, { type: string }> = {}
-  const mock = await openWorktreeDraft(page, { ...pendingDraft, sessionStatus: () => running })
+  const mock = await openNamedDraft(page, { ...pendingDraft, sessionStatus: () => running })
   const pending = await submitPending(page, mock)
   const acknowledged = page.waitForResponse(`${SERVER}/api/session/${pending.sessionID}/prompt`)
   mock.worktree.resolve({ status: 200, json: { directory: workspace } })
@@ -2172,7 +2203,7 @@ test("F015 pending preparation stays on its original server after the draft swit
     if (request.method() === "POST" && new URL(request.url()).pathname === "/api/experimental/queue")
       admissions.push(request.url())
   })
-  const mock = await openWorktreeDraft(page, { ...pendingDraft, queue: queue.handle })
+  const mock = await openNamedDraft(page, { ...pendingDraft, queue: queue.handle })
   await editor(page).fill("/queue Captured on the first server")
   await editor(page).press("Enter")
   await expect.poll(() => mock.worktreeRequests.length).toBe(1)
@@ -2306,7 +2337,7 @@ async function submitAtCheckout(page: Page, server: string, directory: string, t
 }
 
 test("retains the draft and reuses the created workspace after session creation fails", async ({ page }) => {
-  const mock = await openWorktreeDraft(page, { ...pendingDraft, onSessionCreate: failFirstCreate })
+  const mock = await openNamedDraft(page, { ...pendingDraft, onSessionCreate: failFirstCreate })
   const pending = await submitPending(page, mock)
 
   mock.worktree.resolve({ status: 200, json: { directory: workspace } })
@@ -2460,7 +2491,7 @@ test("a new session's first prompt stays once its missed admission echo resyncs 
 })
 
 test("restores the draft after closing and revisiting a pending session that fails", async ({ page }) => {
-  const mock = await openWorktreeDraft(page, pendingDraft)
+  const mock = await openNamedDraft(page, pendingDraft)
   const pending = await submitPending(page, mock)
   await draftFollowUp(page)
   const tab = tabLink(page, pending.sessionID)
@@ -2501,7 +2532,7 @@ test("restores the draft after closing and revisiting a pending session that fai
 test("executes a selected slash command after creating its worktree", async ({ page }) => {
   const commands: { sessionID: string; body: unknown }[] = []
 
-  const mock = await openWorktreeDraft(page, {
+  const mock = await openNamedDraft(page, {
     ...pendingDraft,
     commands: [{ name: "review", description: "Review changes" }],
     onCommand: (input) => commands.push(input),

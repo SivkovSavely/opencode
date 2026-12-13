@@ -9613,6 +9613,110 @@
         "type": "string",
         "pattern": "^[a-z][a-z0-9._-]*$"
       },
+      "ProjectAppearance.Fields": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 8388608
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "color": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProjectAppearance.Patch": {
+        "type": "object",
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 8388608
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "color": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "directory"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectAppearance.Snapshot": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "entries": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProjectAppearance.Fields"
+            }
+          }
+        },
+        "required": [
+          "revision",
+          "entries"
+        ],
+        "additionalProperties": false
+      },
       "ProjectList.Operation": {
         "anyOf": [
           {
@@ -18977,6 +19081,9 @@
             "$ref": "#/components/schemas/server.projects.updated"
           },
           {
+            "$ref": "#/components/schemas/server.project-appearance.updated"
+          },
+          {
             "$ref": "#/components/schemas/worktree.updated"
           },
           {
@@ -21543,6 +21650,50 @@
             },
             "required": [
               "sessionID"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "created",
+          "type",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "server.project-appearance.updated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "server.project-appearance.updated"
+            ]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "revision"
             ],
             "additionalProperties": false
           }
@@ -27191,6 +27342,7 @@
                   "plugin.updated",
                   "project.updated",
                   "server.projects.updated",
+                  "server.project-appearance.updated",
                   "worktree.updated",
                   "worktree.resolved",
                   "command.updated",
@@ -27312,6 +27464,7 @@
                         "plugin.updated",
                         "project.updated",
                         "server.projects.updated",
+                        "server.project-appearance.updated",
                         "worktree.updated",
                         "worktree.resolved",
                         "command.updated",
@@ -30583,6 +30736,44 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/PersistentPty.UpdateInput"
+            }
+          }
+        },
+        "required": true
+      },
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.projectAppearance.list",
+      "command": [
+        "experimental",
+        "project-appearance",
+        "list"
+      ],
+      "method": "GET",
+      "path": "/api/experimental/project-appearance",
+      "summary": "List directory appearance overrides",
+      "description": "Experimental: may change without compatibility guarantees. Includes closed directories.",
+      "parameters": [],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.projectAppearance.update",
+      "command": [
+        "experimental",
+        "project-appearance",
+        "update"
+      ],
+      "method": "PATCH",
+      "path": "/api/experimental/project-appearance",
+      "summary": "Update directory appearance overrides",
+      "description": "Experimental: may change without compatibility guarantees. Omit fields to retain them or pass null to clear. Icons must be base64 image data URLs up to 8 MiB including the prefix.",
+      "parameters": [],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProjectAppearance.Patch"
             }
           }
         },

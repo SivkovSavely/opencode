@@ -2,6 +2,7 @@ import { ServerHandoff } from "@opencode/core/codemode/handoff-signal"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { PtyTicket } from "@opencode/core/pty/ticket"
 import { ProjectList } from "@opencode/core/project-list"
+import { ProjectAppearance } from "@opencode/schema/project-appearance"
 import { TranscriptSearch } from "@opencode/core/session/transcript-search"
 import {
   ForbiddenError,
@@ -94,6 +95,17 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handle("queue.resume", (ctx) => queue.control(ctx.payload.scope, ctx.payload.revision, "resume"))
       .handle("queue.flush", (ctx) => queue.control(ctx.payload.scope, ctx.payload.revision, "flush"))
       .handle("workspace.dispatch", (ctx) => workspaceDispatch(ctx.params.workspaceID, ctx.payload))
+      .handle("projectAppearance.list", () =>
+        projectList.appearance().pipe(Effect.mapError((error) => new ServiceUnavailableError({ message: error.message }))),
+      )
+      .handle("projectAppearance.update", (ctx) => {
+        if (!ProjectAppearance.validPadding(ctx.payload.icon)) {
+          return Effect.fail(new InvalidRequestError({ message: "Invalid base64 image padding", kind: "icon" }))
+        }
+        return projectList
+          .updateAppearance(ctx.payload)
+          .pipe(Effect.mapError((error) => new ServiceUnavailableError({ message: error.message })))
+      })
       .handle("projects.list", () =>
         projectList.list().pipe(Effect.mapError((error) => new ServiceUnavailableError({ message: error.message }))),
       )

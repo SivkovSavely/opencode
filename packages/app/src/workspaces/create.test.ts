@@ -36,7 +36,8 @@ describe("worktree creation", () => {
       })
 
       try {
-        const result = createWorktree({ api, data, directory: "/linked/sub", project: source })
+        const name = scenario === "linked" ? "api-debugging" : undefined
+        const result = createWorktree({ api, data, directory: "/linked/sub", project: source, name })
 
         if (scenario === "linked") expect(await result).toBe("/actual")
         else await expect(result).rejects.toBeDefined()
@@ -44,6 +45,7 @@ describe("worktree creation", () => {
         expect(await requests.find((item) => item.method === "POST")?.json()).toEqual({
           projectID: source.id,
           from: "/linked",
+          ...(name && { name }),
         })
       } finally {
         dispose()

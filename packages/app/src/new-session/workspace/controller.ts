@@ -63,6 +63,8 @@ export function cycleNewSessionWorktree(input: { current: string; existing?: str
 
 export function createNewSessionWorkspaceController(input: {
   draftID?: string
+  name?: () => string | undefined
+  nameWorkspace?: () => void
   selectedWorktree: () => string | undefined
   selectedBranch: () => string | undefined
   setSelectedWorktree: (worktree: string | undefined) => void
@@ -276,6 +278,7 @@ export function createNewSessionWorkspaceController(input: {
   return {
     selection: {
       value,
+      name: () => input.name?.(),
       reconfirm: () => destination().type === "reconfirm",
       workspace: createMemo(() => {
         const project = currentProject()
@@ -294,7 +297,10 @@ export function createNewSessionWorkspaceController(input: {
         input.setSelectedBranch(undefined)
       },
       remember,
-      set: select,
+      set: (worktree: string) => {
+        if (worktree === "create" && input.nameWorkspace) return input.nameWorkspace()
+        select(worktree)
+      },
       branch: (branch: string) => input.setSelectedBranch(branch),
       cycle: () => select(cycleNewSessionWorktree({ current: value(), existing: existing() })),
     },
