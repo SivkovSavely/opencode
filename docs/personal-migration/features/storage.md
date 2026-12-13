@@ -53,7 +53,9 @@ Static comparison: personal `bd2e4d88` against upstream `d98c6c1`. Paths below s
 
 ## F058
 
-**Stop at retained model history** · Provisional; verify upstream bounded reads first. Require imported tail fidelity and structured completion with F006, not a second compactor.
+**Stop at retained model history** · Implemented T29. Native checkpoints plus a missing-prefix read on invalid windows. Q2 supports no-tail/self-tail legacy summaries and refuses lossy earlier tails, damaged summaries and unsupported structured results. Durable messages win over stale duplicates without losing session selection fallback.
+
+**Verification.** R01–11: 62 compaction, 7 native compaction, 152 queue runtime and 70 disposable migration cases passed, including committed formats, atomic refusal and simultaneous steer/backlog. Eager comparison (6,000 messages): no cut 6,000 rows/50,063,448 bytes, cut 5980 21/166,976, tail 5844 157/1,301,801; matching model input and instruction state, maximum timer gaps 64.8/3.0/8.9 ms in one run. Schema and generated checks passed; Core declaration checks remain blocked. No concurrent cancellation benchmark. Two reviews; final duplicate fallback correction red-green, not re-reviewed.
 
 V1 `6176093c60`, `2d9d50abf1`, `opencode/src/session/{message-v2,prompt,compaction,session}.ts`, `opencode/test/session/{messages-pagination,prompt}.test.ts`; [ledger](../PORT-STATUS.md) lines 1140, 1193, 3056.
 
@@ -61,7 +63,7 @@ V1 `6176093c60`, `2d9d50abf1`, `opencode/src/session/{message-v2,prompt,compacti
 - **F058-R06, R07, R08.** Requested stored formats decode on direct/page reads without rewrite: absent stays absent, text or JSON schema (two retries unless specified), malformed fails. Completed error-free structured stop/tool-calls for current parent must not repeat output or lose eligible steer/queue work. Capture alone cannot override cutoff, denial, pause, recovery or unknown finish; missing required output fails.
 - **F058-R09, R10, R11.** Compare actual model input, instruction state and hydrated range, not SQL shape. V1 benchmark: 6,000 messages, 16 KiB tools, no cut vs 5980 with/without tail 5844; measure elapsed and timer gaps. Probe forked media/tools, model switch, invalid window fallback and cancellation/new admission without partial success or double delivery. No fixed latency or snapshot guarantee.
 
-**V2.** `core/src/session/context.ts:342` calls upstream `history.ts:entriesForRunner`: completed sequence checkpoint, model/provider-compatible decodable window or earlier fallback, `keepID` recent text; fork adds queue migration and visibility. `projector.ts` remaps child references. `core/src/database/v1-migration.bun.ts:313` pairs by completion time rather than truthy finish and reduces earlier tail to recent text; missing/newer targets can lose context. F034 `event-source.ts` checks references separately. Decide supported loss/refusal, not silent parity. `core/test/{session-compaction,session-native-compaction,v1-migration}.test.ts` cover native windows, fork, corrupt older row and text examples. Fork `session/runner/llm.ts:522`, `queue-format.ts` and `session-queue-runtime.test.ts:4130` cover valid queued continuation vs missing/invalid output, not all historic formats or combined steer races. Keep localized store/import/runner fixes only for proved differences; plugins see already loaded history and cannot authorize admission. Share F006/F030; validate F009/F034/F036/F051.
+**Placement.** Core `session/history.ts` owns checkpoint reads before plugins run. `database/v1-migration.bun.ts` owns conversion and refusal; F034 event import checks references separately. Schema `SessionMessage.Info` preserves requested formats on direct and paged reads. Reuse F006 runner and queue-format validation.
 
 ## F059
 

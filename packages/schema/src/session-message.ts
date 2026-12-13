@@ -1,7 +1,7 @@
 export * as SessionMessage from "./session-message.js"
 
-import { Schema } from "effect"
-import { optional } from "./schema.js"
+import { Effect, Schema } from "effect"
+import { NonNegativeInt, optional } from "./schema.js"
 import { Content } from "./tool.js"
 import { Location } from "./location.js"
 import { Model } from "./model.js"
@@ -80,6 +80,14 @@ export interface User extends Schema.Schema.Type<typeof User> {}
 export const User = Schema.Struct({
   ...Base,
   selection: Selection.pipe(optional),
+  format: Schema.Union([
+    Schema.Struct({ type: Schema.Literal("text") }),
+    Schema.Struct({
+      type: Schema.Literal("json_schema"),
+      schema: Schema.Record(Schema.String, Schema.Json),
+      retryCount: NonNegativeInt.pipe(Schema.optional, Schema.withDecodingDefault(Effect.succeed(2))),
+    }),
+  ]).pipe(optional),
   /** Read by the session search index's SQL (`packages/core/src/session/search-index.ts`); a rename needs its `Version` bumped. */
   text: Prompt.fields.text,
   files: Prompt.fields.files,

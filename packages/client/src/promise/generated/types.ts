@@ -3335,6 +3335,9 @@ export type SessionMessageUser = {
   metadata?: { [x: string]: JsonValue }
   time: { created: number }
   selection?: SessionMessageSelection
+  format?:
+    | { type: "text" }
+    | { type: "json_schema"; schema: { [x: string]: JsonValue }; retryCount?: number | null | null }
   text: string
   files?: Array<PromptFileAttachment>
   agents?: Array<PromptAgentAttachment>
@@ -3352,6 +3355,9 @@ export type SessionMessageUser1 = {
   metadata?: { [x: string]: any }
   time: { created: number }
   selection?: SessionMessageSelection
+  format?:
+    | { type: "text" }
+    | { type: "json_schema"; schema: { [x: string]: JsonValue }; retryCount?: number | undefined | undefined }
   text: string
   files?: Array<PromptFileAttachment>
   agents?: Array<PromptAgentAttachment>

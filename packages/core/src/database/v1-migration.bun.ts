@@ -237,6 +237,7 @@ let runtimeState: RuntimeState = { status: "idle" }
 
 export function transformSession(input: TransformInput): TransformResult {
   const warnings: Warning[] = []
+  const preferred = new Map(input.durableMessages?.map((row) => [row.id, row.type]))
   const messages = input.messages
     .filter((row) => !input.hiddenMessageIDs?.includes(row.id))
     .map((row) => {
@@ -245,7 +246,16 @@ export function transformSession(input: TransformInput): TransformResult {
         value && typeof value === "object"
           ? Option.getOrUndefined(decodeMessage({ ...value, id: row.id, sessionID: row.session_id }))
           : undefined
+      // Superseded rows still contribute legacy usage, but are never projected.
+      if (preferred.has(row.id)) return decoded ? { row, value: decoded } : undefined
+      if (value && typeof value === "object") {
+        if ("structured" in value) throw new Error(`Unsupported V1 structured result on ${row.id}`)
+        if ("format" in value && (decoded?.role !== "user" || !decoded.format))
+          throw new Error(`Invalid V1 output format on ${row.id}`)
+      }
       if (decoded) return { row, value: decoded }
+      if (value && typeof value === "object" && "summary" in value && value.summary === true)
+        throw new Error(`Invalid V1 summary ${row.id}`)
       warnings.push({ reason: "invalid-message", sessionID: input.session.id, messageID: row.id })
       return undefined
     })
@@ -253,6 +263,7 @@ export function transformSession(input: TransformInput): TransformResult {
     .sort((a, b) => a.row.time_created - b.row.time_created || a.row.id.localeCompare(b.row.id))
   const messageIDs = new Set(input.messages.map((row) => row.id))
   const parts = input.parts
+    .filter((row) => !preferred.has(row.message_id))
     .map((row) => {
       const value = Option.getOrUndefined(decodeJson(row.data))
       const observedType = value && typeof value === "object" && "type" in value ? String(value.type) : undefined
@@ -273,6 +284,7 @@ export function transformSession(input: TransformInput): TransformResult {
             )
           : undefined
       if (decoded) return { row, value: decoded }
+      if (observedType === "compaction") throw new Error(`Invalid V1 compaction ${row.id}`)
       warnings.push({
         reason: "invalid-part",
         sessionID: input.session.id,
@@ -287,36 +299,45 @@ export function transformSession(input: TransformInput): TransformResult {
   const byMessage = Map.groupBy(parts, (item) => item.row.message_id)
   const partTimes = new Map(parts.map((item) => [item.row.id, item.row.time_created]))
   const paired = new Set<string>()
-  const used = new Set(messages.map((item) => item.row.id))
-  const projected = messages
+  const used = new Set([...messages.map((item) => item.row.id), ...preferred.keys()])
+  const remaining = messages.filter((item) => !preferred.has(item.row.id))
+  const legacy = remaining
     .flatMap((item) => {
       if (paired.has(item.row.id)) return []
       const owned = byMessage.get(item.row.id)?.map((part) => part.value) ?? []
       if (item.value.role === "user") {
+        const format = item.value.format
         const compaction = owned.find((part): part is SessionV1.CompactionPart => part.type === "compaction")
         if (compaction) {
-          const pairedSummary = messages.find(
+          if (format) throw new Error(`Unsupported V1 format on compaction ${item.row.id}`)
+          const summaries = remaining.filter(
             (candidate): candidate is (typeof messages)[number] & { value: SessionV1.Assistant } =>
               candidate.value.role === "assistant" &&
               candidate.value.parentID === item.row.id &&
               candidate.value.summary === true,
           )
-          if (!pairedSummary) return []
-          paired.add(pairedSummary.row.id)
-          if (pairedSummary.value.error || pairedSummary.value.time.completed === undefined) return []
-          const summary = pairedSummary
-          const summaryText = (byMessage.get(summary.row.id) ?? [])
+          if (summaries.length > 1 || owned.length !== 1) throw new Error(`Ambiguous V1 compaction ${item.row.id}`)
+          const summary = summaries[0]
+          if (!summary) return []
+          paired.add(summary.row.id)
+          if (summary.value.error || !summary.value.finish) return []
+          // Even a text-only tail loses message roles and boundaries in metadata.recent.
+          if (compaction.tail_start_id !== undefined && compaction.tail_start_id !== item.row.id)
+            throw new Error(`Unsupported V1 compaction tail on ${item.row.id}`)
+          const content = byMessage.get(summary.row.id) ?? []
+          if (
+            warnings.some((warning) => warning.messageID === summary.row.id || warning.messageID === item.row.id) ||
+            content.some(({ value }) =>
+              value.type === "text" ? value.ignored : value.type !== "step-start" && value.type !== "step-finish",
+            )
+          )
+            throw new Error(`Unsupported V1 summary content on ${summary.row.id}`)
+          const summaryText = content
             .map((part) => part.value)
             .filter((part): part is SessionV1.TextPart => part.type === "text" && part.text.length > 0)
             .map((part) => part.text)
             .join("\n\n")
-          const tailIndex = compaction.tail_start_id
-            ? messages.findIndex((candidate) => candidate.row.id === compaction.tail_start_id)
-            : -1
-          const compactionIndex = messages.findIndex((candidate) => candidate.row.id === item.row.id)
-          const tail = tailIndex < 0 ? [] : messages.slice(tailIndex, compactionIndex)
-          // V1 kept these messages beside the summary; they replay as text, like compactions before v2.1.
-          const recent = serializeRecent(tail, byMessage)
+          if (!summaryText) throw new Error(`Empty V1 summary ${summary.row.id}`)
           return [
             row(
               { ...item.row, time_updated: Math.max(item.row.time_updated, summary.row.time_updated) },
@@ -326,7 +347,6 @@ export function transformSession(input: TransformInput): TransformResult {
                 status: "completed",
                 reason: compaction.auto ? "auto" : "manual",
                 summary: summaryText,
-                ...(recent ? { metadata: { recent } } : {}),
                 time: { created: item.row.time_created },
               },
             ),
@@ -336,7 +356,10 @@ export function transformSession(input: TransformInput): TransformResult {
         const visible = owned.filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
         const files = owned.filter((part): part is SessionV1.FilePart => part.type === "file")
         const agents = owned.filter((part): part is SessionV1.AgentPart => part.type === "agent")
-        if (subtasks.length > 0 && visible.length === 0 && files.length === 0 && agents.length === 0) return []
+        if (subtasks.length > 0 && visible.length === 0 && files.length === 0 && agents.length === 0) {
+          if (format) throw new Error(`Unsupported V1 format on subtask ${item.row.id}`)
+          return []
+        }
         const ordinary = visible.filter((part) => !part.synthetic)
         const synthetic = visible.filter((part) => part.synthetic)
         const attachments = files.flatMap((part) => migrateFile(part))
@@ -353,7 +376,8 @@ export function transformSession(input: TransformInput): TransformResult {
           synthetic.length > 0 &&
           attachments.length === 0 &&
           agentAttachments.length === 0
-        )
+        ) {
+          if (format) throw new Error(`Unsupported V1 format on synthetic message ${item.row.id}`)
           return [
             row(item.row, {
               id: item.row.id,
@@ -362,9 +386,11 @@ export function transformSession(input: TransformInput): TransformResult {
               time: { created: item.row.time_created },
             }),
           ]
+        }
         const user = row(item.row, {
           id: item.row.id,
           type: "user",
+          ...(format ? { format } : {}),
           text: ordinary.map((part) => part.text).join(""),
           experimental: {
             textParts: ordinary.map((part) => ({
@@ -397,6 +423,8 @@ export function transformSession(input: TransformInput): TransformResult {
       }
       if (item.value.role !== "assistant") return []
       const assistant = item.value
+      if (assistant.summary && preferred.get(assistant.parentID) === "compaction") return []
+      if (assistant.summary) throw new Error(`Unpaired V1 summary ${item.row.id}`)
       const parent = messages.find((candidate) => candidate.row.id === assistant.parentID)
       const parentParts = parent ? (byMessage.get(parent.row.id)?.map((part) => part.value) ?? []) : []
       if (
@@ -490,9 +518,6 @@ export function transformSession(input: TransformInput): TransformResult {
     else Schema.decodeUnknownSync(SessionMessage.Info)(message)
     return [{ ...row, data }]
   })
-  const preferred = new Set(durable.map((row) => row.id))
-  durable.forEach((row) => used.add(row.id))
-  const legacy = projected.filter((row) => !preferred.has(row.id))
   const merged: TransformResult["messages"][number][] = []
   let position = 0
   // Preserve durable sequence even across clock changes; weave legacy-only rows without reordering either source.
@@ -1395,31 +1420,6 @@ function syntheticID(source: string, used: Set<string>) {
     used.add(id)
     return id
   }
-}
-
-function serializeRecent(
-  messages: ReadonlyArray<{ row: SourceMessage; value: typeof SessionV1.Info.Type }>,
-  parts: Map<string, Array<{ row: SourcePart; value: typeof SessionV1.Part.Type }>>,
-) {
-  return messages
-    .flatMap((message) => {
-      const owned = parts.get(message.row.id)?.map((part) => part.value) ?? []
-      if (message.value.role === "user")
-        return [
-          `[User]: ${owned
-            .filter((part) => part.type === "text" && !part.ignored)
-            .map((part) => (part.type === "text" ? part.text : ""))
-            .join("\n\n")}`,
-        ]
-      return owned.flatMap((part) =>
-        part.type === "text"
-          ? [`[Assistant]: ${part.text}`]
-          : part.type === "reasoning" && part.text
-            ? [`[Assistant reasoning]: ${part.text}`]
-            : [],
-      )
-    })
-    .join("\n\n")
 }
 
 function readState(db: Database.Interface["db"]): Effect.Effect<MigrationState | undefined> {

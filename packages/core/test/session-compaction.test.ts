@@ -1,5 +1,5 @@
 import { TestAI } from "@opencode/ai/testing"
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import {
   AIError,
   InvalidRequestError,
@@ -20,6 +20,7 @@ import { EventTable } from "@opencode/core/event/sql"
 import { Instructions } from "@opencode/core/instructions/index"
 import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
+import { SessionBlob } from "@opencode/core/session/blob"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionCompactionBackground } from "@opencode/core/session/compaction-background"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
@@ -28,6 +29,7 @@ import type { SessionContext } from "@opencode/core/session/context"
 import { MessageDecodeError } from "@opencode/core/session/error"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionHistory } from "@opencode/core/session/history"
+import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -291,15 +293,17 @@ it.effect("history from the latest completed compaction matches the full transcr
       time: { created: DateTime.makeUnsafe(0) },
     })
     const scenarios = {
+      empty: [],
       none: [textUser("a"), textUser("b")],
       one: [textUser("a"), completedSummary("one"), textUser("b")],
       several: [textUser("a"), completedSummary("one"), textUser("b"), completedSummary("two"), textUser("c")],
       failed: [textUser("a"), completedSummary("one"), textUser("b"), failed, textUser("c")],
     }
+    expect(yield* SessionHistory.load(db, Session.ID.create(), resolved.ref)).toEqual([])
     for (const [name, messages] of Object.entries(scenarios)) {
       const id = Session.ID.make(`ses_history_bound_${name}`)
       yield* insertSession(id)
-      yield* storeMessages(id, messages)
+      if (messages.length) yield* storeMessages(id, messages)
       const all = yield* store.messages({ sessionID: id, order: "asc" })
       const start = Math.max(
         0,
@@ -346,6 +350,88 @@ it.effect("history never decodes rows before the latest compaction or its kept t
         resolved.ref,
       ),
     )
+  }),
+)
+
+it.effect("runner history keeps text across an intervening summary without hydrating discarded tools", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const bus = yield* Bus.Service
+    const sessionID = Session.ID.create()
+    yield* insertSession(sessionID)
+    const kept = textUser("first")
+    const cut = SessionMessage.CompactionCompleted.make({ ...completedSummary("latest"), metadata: { keepID: kept.id } })
+    const after = textUser("after")
+    yield* storeMessages(sessionID, [
+      toolResult([{ type: "text", text: "x".repeat(16_384) }]),
+      kept,
+      completedSummary("older"),
+      textUser("second"),
+      cut,
+      after,
+    ])
+    const key = Instructions.Key.make("test/history")
+    const instructions = Instructions.make({
+      key,
+      codec: Schema.toCodecJson(Schema.String),
+      read: Effect.succeed("baseline"),
+      render: { initial: String, changed: (_, value) => value, removed: () => "removed" },
+    })
+    yield* InstructionState.prepare(db, bus, instructions, sessionID)
+    const data = spyOn(SessionMessageTable.data, "mapFromDriverValue")
+    yield* Effect.addFinalizer(() => Effect.sync(() => data.mockRestore()))
+    const result = yield* SessionHistory.entriesForRunner(db, sessionID, instructions, resolved.ref)
+    expect(data.mock.calls).toHaveLength(5)
+    expect(result.initial).toEqual([{ key, text: "baseline" }])
+    const recent = "[User]: first\n\n[User]: second"
+    expect(toLLMMessages(result.entries.map((entry) => entry.message), resolved.ref)).toEqual(
+      toLLMMessages([{ ...cut, metadata: { keepID: kept.id, recent } }, after], resolved.ref),
+    )
+    yield* db.update(SessionMessageTable).set({ data: sql`json('{}')` }).where(eq(SessionMessageTable.id, kept.id)).run()
+    expect(yield* SessionHistory.load(db, sessionID, resolved.ref).pipe(Effect.flip)).toBeInstanceOf(MessageDecodeError)
+  }),
+)
+
+it.effect("history hydrates a forked tool result once across invalid native windows", () =>
+  Effect.gen(function* () {
+    const parentID = Session.ID.create()
+    const sessionID = Session.ID.create()
+    yield* insertSession(parentID)
+    const window = (messages: unknown) =>
+      SessionMessage.CompactionCompleted.make({ ...completedSummary("native"), model: resolved.ref, native: { messages } })
+    const uri = "data:image/png;base64,QUJD"
+    const tool = toolResult([{ type: "file", mime: "image/png", uri }])
+    yield* storeMessages(parentID, [
+      textUser("discarded"),
+      completedSummary("local"),
+      textUser("before window"),
+      window([{ role: "user", content: [{ type: "text", text: "replacement" }] }]),
+      textUser("between"),
+      window([{}]),
+      window("broken"),
+      tool,
+    ])
+    const bus = yield* Bus.Service
+    yield* bus.publish(SessionEvent.Forked, {
+      sessionID,
+      parentID,
+      boundary: { type: "through", messageID: tool.id },
+    }).pipe(Effect.provideService(SessionBlob.ForkMedia, true))
+    const store = yield* SessionStore.Service
+    const db = (yield* Database.Service).db
+    const all = yield* store.messages({ sessionID, order: "asc" })
+    expect(JSON.stringify(all.at(-1))).toContain(uri)
+    const spy = spyOn(SessionBlob, "hydrate")
+    yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+    for (const ref of [resolved.ref, { ...resolved.ref, id: Model.ID.make("other") }]) {
+      const start = ref === resolved.ref ? 3 : 1
+      const expected = start === 3 ? [all[3], all[4], all[7]] : [all[1], all[2], all[4], all[7]]
+      spy.mockClear()
+      const history = yield* SessionHistory.load(db, sessionID, ref)
+      const ids = spy.mock.calls.flatMap(([, rows]) => rows.map((row) => row.id))
+      expect(ids.sort()).toEqual(all.slice(start).map((message) => message.id).sort())
+      expect(toLLMMessages(history, ref)).toEqual(toLLMMessages(expected, ref))
+    }
   }),
 )
 
@@ -651,34 +737,29 @@ const storeMessages = (sessionID: Session.ID, messages: readonly SessionMessage.
     yield* Bus.reserveSequence(db, sessionID, messages.length)
   })
 
+const toolResult = (content: SessionMessage.ToolStateCompleted["content"]) =>
+  Schema.decodeUnknownSync(SessionMessage.Assistant)({
+    id: SessionMessage.ID.create(),
+    type: "assistant",
+    agent: Agent.defaultID,
+    model: { id: "summary-model", providerID: "test" },
+    content: [
+      {
+        type: "tool",
+        id: "call_read",
+        name: "read",
+        state: { status: "completed", input: {}, content },
+        time: { created: 0 },
+      },
+    ],
+    time: { created: 0, completed: 0 },
+  })
+
 /** The recent text a manual compaction keeps when the latest exchange is one tool call with this output. */
 const recentWithToolOutput = (id: Session.ID, content: SessionMessage.ToolStateCompleted["content"]) =>
   Effect.gen(function* () {
     const session = yield* insertSession(id)
-    const user = (text: string) =>
-      SessionMessage.User.make({
-        id: SessionMessage.ID.create(),
-        type: "user",
-        text,
-        time: { created: DateTime.makeUnsafe(0) },
-      })
-    const assistant = Schema.decodeUnknownSync(SessionMessage.Assistant)({
-      id: SessionMessage.ID.create(),
-      type: "assistant",
-      agent: Agent.defaultID,
-      model: { id: "summary-model", providerID: "test" },
-      content: [
-        {
-          type: "tool",
-          id: "call_read",
-          name: "read",
-          state: { status: "completed", input: {}, content },
-          time: { created: 0 },
-        },
-      ],
-      time: { created: 0, completed: 0 },
-    })
-    const messages = [user("Earlier question"), user("Read it"), assistant]
+    const messages = [textUser("Earlier question"), textUser("Read it"), toolResult(content)]
     yield* storeMessages(id, messages)
     expect(yield* compactManually(session, messages)).toEqual({
       status: "completed",
@@ -1556,8 +1637,9 @@ it.effect("automatic compaction swaps in the background summary without another 
 it.effect("automatic compaction waits for a background summary still being written", () =>
   Effect.gen(function* () {
     requests = []
+    const entered = yield* Deferred.make<void>()
     const release = yield* Deferred.make<void>()
-    beforeResponse = Deferred.await(release)
+    beforeResponse = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
     const bus = yield* Bus.Service
     const compaction = yield* SessionCompaction.Service
     const session = yield* insertSession(Session.ID.make("ses_precompute_join"))
@@ -1567,16 +1649,18 @@ it.effect("automatic compaction waits for a background summary still being writt
       .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild({ startImmediately: true }))
 
     yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+    yield* Deferred.await(entered)
     const compacting = yield* compaction
       .compact({ reason: "auto", context: loaded(session, history.due) })
       .pipe(Effect.forkChild({ startImmediately: true }))
 
-    // The compaction shows as running while the summary it waits for is still being written.
-    expect(yield* Fiber.join(started)).toHaveLength(1)
+    // Admission stays quiet until the background summary is ready and the pause check can run.
+    expect(started.pollUnsafe()).toBeUndefined()
     expect(compacting.pollUnsafe()).toBeUndefined()
     yield* Deferred.succeed(release, undefined)
 
     expect(yield* Fiber.join(compacting)).toEqual({ status: "completed" })
+    expect(yield* Fiber.join(started)).toHaveLength(1)
     expect(requests).toHaveLength(1)
   }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
 )

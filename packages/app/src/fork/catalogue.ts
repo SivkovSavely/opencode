@@ -126,6 +126,13 @@ export const catalogue = [
     area: "sessions",
   },
   {
+    ids: ["F058"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["API", "Backend"],
+    area: "storage",
+  },
+  {
     ids: ["F035"],
     change: "new",
     implementation: "mixed",
@@ -395,6 +402,14 @@ export const copy = {
     "Scroll up even slightly in a long transcript to pause automatic scrolling. If the transcript shrinks or the window grows, following stays paused even when the last message comes into view.",
   "fork.F057.usage":
     "To resume, scroll down to the latest message or choose Jump to latest. While paused, the button stays available whenever the transcript can scroll, even at the bottom. With the transcript focused, press End to resume even when everything fits.",
+
+  "fork.F058.title": "Read compacted history and stored output formats",
+  "fork.F058.upstream":
+    "v2.5.1 already loads model history from a compaction checkpoint and tries an earlier one if it cannot replay the saved window.",
+  "fork.F058.change":
+    "Each fallback reads only the missing older messages instead of rereading newer ones. Direct and paged reads now return the text or JSON Schema output format stored on a user message without rewriting it.",
+  "fork.F058.usage":
+    "Check the message's format field. An omitted format stays absent. For JSON Schema, retryCount defaults to 2 only when omitted. Zero stays zero. Malformed formats fail the read.",
 
   "fork.F035.title": "Schedule recurring prompts in a session",
   "fork.F035.upstream": "v2.5.1 includes automations, not this recurring queue for an existing root session.",

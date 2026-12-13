@@ -243,7 +243,6 @@ describe("V1Migration.transformSession", () => {
     const message = user("msg_000000000001aaaaaaaaaaaaaa", {
       system: "discard",
       tools: { read: false },
-      format: { type: "text" },
       summary: { title: "discard", diffs: [] },
     })
     const result = transform(
@@ -453,7 +452,6 @@ describe("V1Migration.transformSession", () => {
     const parent = user("msg_000000000006aaaaaaaaaaaaaa")
     const message = assistant("msg_000000000007aaaaaaaaaaaaaa", parent.id, {
       variant: "fast",
-      structured: { discard: true },
       finish: "stop",
       cost: 2.5,
     })
@@ -690,7 +688,7 @@ describe("V1Migration.transformSession", () => {
     ])
 
     const compact = user("msg_000000000064aaaaaaaaaaaaaa", {}, 30)
-    const summary = assistant("msg_000000000065aaaaaaaaaaaaaa", compact.id, { summary: true }, 31)
+    const summary = assistant("msg_000000000065aaaaaaaaaaaaaa", compact.id, { summary: true, finish: "stop" }, 31)
     const later = user("msg_000000000066aaaaaaaaaaaaaa", {}, 40)
     const answer = assistant("msg_000000000067aaaaaaaaaaaaaa", later.id, {}, 41)
     const result = transform(
@@ -779,7 +777,7 @@ describe("V1Migration.transformSession", () => {
     const taskAssistant = assistant("msg_000000000021aaaaaaaaaaaaaa", subtask.id, {}, 2)
     const compact = user("msg_000000000022aaaaaaaaaaaaaa", {}, 3)
     const unrelated = assistant("msg_000000000023aaaaaaaaaaaaaa", subtask.id, {}, 4)
-    const summary = assistant("msg_000000000024aaaaaaaaaaaaaa", compact.id, { summary: true }, 5)
+    const summary = assistant("msg_000000000024aaaaaaaaaaaaaa", compact.id, { summary: true, finish: "stop" }, 5)
     const result = transform(
       [summary, compact, unrelated, taskAssistant, subtask],
       [
@@ -815,11 +813,109 @@ describe("V1Migration.transformSession", () => {
     })
   })
 
-  test("serializes the retained compaction tail and preserves existing session selections", () => {
+  test("F058 keeps session selection from a legacy user when the durable duplicate lacks it", () => {
+    const source = user("msg_000000000001aaaaaaaaaaaaaa", {
+      agent: "plan",
+      model: { providerID: "provider", modelID: "model", variant: "fast" },
+    })
+    const data = { text: "durable", time: { created: 10 } }
+    const result = V1Migration.transformSession({
+      session: session(),
+      messages: [source],
+      parts: [part("prt_1", source.id, { type: "text", text: "legacy" })],
+      durableMessages: [{ ...source, type: "user", seq: 0, data: JSON.stringify(data) }],
+    })
+    expect(result.messages.map((row) => row.data)).toEqual([data])
+    expect(result.session).toMatchObject({
+      agent: "plan",
+      model: { providerID: "provider", id: "model", variant: "fast" },
+    })
+  })
+
+  test("F058 preserves historical user formats and defaults only omitted retry counts", () => {
+    const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] }
+    const read = (format?: unknown) => {
+      const message = user("msg_000000000001aaaaaaaaaaaaaa", { format })
+      const [row] = transform([message], [part("prt_1", message.id, { type: "text", text: "answer" })]).messages
+      return Schema.decodeUnknownSync(SessionMessage.User)({ id: row.id, type: row.type, ...row.data })
+    }
+    expect(read()).not.toHaveProperty("format")
+    expect(read({ type: "text" }).format).toEqual({ type: "text" })
+    const json = { type: "json_schema", schema }
+    expect(read(json).format).toEqual({ ...json, retryCount: 2 })
+    expect(read({ ...json, retryCount: 0 }).format).toEqual({ ...json, retryCount: 0 })
+  })
+
+  test("F058 refuses unsupported or malformed output formats instead of dropping them", () => {
+    for (const format of [{ type: "json_schema", schema: {}, retryCount: -1 }, { type: "json_schema" }, null]) {
+      expect(() => transform([user("msg_000000000001aaaaaaaaaaaaaa", { format })], [])).toThrow(/format/)
+    }
+    const request = user("msg_000000000001aaaaaaaaaaaaaa", { format: { type: "text" } })
+    const synthetic = part("prt_1", request.id, { type: "text", text: "continue", synthetic: true })
+    expect(() => transform([request], [synthetic])).toThrow(/format/)
+    for (const structured of [false, { discard: true }]) {
+      const answer = assistant("msg_000000000002aaaaaaaaaaaaaa", "msg_000000000001aaaaaaaaaaaaaa", { structured })
+      expect(() => transform([answer], [])).toThrow(/structured/)
+    }
+  })
+
+  test("F058 refuses retained, missing, newer or malformed tails instead of flattening history", () => {
+    const prior = user("msg_000000000025aaaaaaaaaaaaaa", {}, 1)
+    const compact = user("msg_000000000027aaaaaaaaaaaaaa", {}, 3)
+    const summary = assistant("msg_000000000028aaaaaaaaaaaaaa", compact.id, { summary: true, finish: "stop" }, 4)
+    for (const tail_start_id of [prior.id, "msg_000000000026aaaaaaaaaaaaaa", summary.id, null]) {
+      const messages = [summary, compact, prior]
+      const parts = [
+        part("prt_1", prior.id, { type: "text", text: "question" }),
+        part("prt_2", compact.id, { type: "compaction", auto: true, tail_start_id }),
+        part("prt_3", summary.id, { type: "text", text: "summary" }),
+      ]
+      const before = JSON.stringify({ messages, parts })
+      expect(() => transform(messages, parts)).toThrow(/compaction/)
+      expect(JSON.stringify({ messages, parts })).toBe(before)
+    }
+  })
+
+  test("F058 accepts a completed no-tail summary with V1 step markers", () => {
+    const compact = user("msg_000000000027aaaaaaaaaaaaaa")
+    const summary = assistant("msg_000000000028aaaaaaaaaaaaaa", compact.id, { summary: true, finish: "stop" })
+    const result = transform([compact, summary], [
+      part("prt_1", compact.id, { type: "compaction", auto: true }),
+      part("prt_2", summary.id, { type: "step-start", snapshot: "start" }),
+      part("prt_3", summary.id, { type: "text", text: "kept summary" }),
+      part("prt_4", summary.id, {
+        type: "step-finish",
+        reason: "stop",
+        snapshot: "end",
+        cost: 1,
+        tokens: { input: 2, output: 3, reasoning: 4, cache: { read: 5, write: 6 } },
+      }),
+    ])
+    expect(result.messages).toMatchObject([
+      { id: compact.id, type: "compaction", data: { status: "completed", summary: "kept summary" } },
+    ])
+    expect(result.session).toMatchObject({ cost: 1, tokens_input: 2, tokens_output: 3 })
+  })
+
+  test("F058 does not cut on completion time alone or accept a damaged finished summary", () => {
+    const compact = user("msg_000000000027aaaaaaaaaaaaaa")
+    const summary = assistant("msg_000000000028aaaaaaaaaaaaaa", compact.id, { summary: true })
+    const marker = part("prt_1", compact.id, { type: "compaction", auto: true })
+    expect(transform([compact, summary], [marker]).messages).toEqual([])
+    const finished = assistant(summary.id, compact.id, { summary: true, finish: "stop" })
+    expect(() => transform([compact, finished], [marker, part("prt_2", summary.id, "{")])).toThrow(/summary/)
+  })
+
+  test("F058 accepts a finished self-tail without completion time and preserves existing session selections", () => {
     const tailUser = user("msg_000000000025aaaaaaaaaaaaaa", {}, 1)
     const tailAssistant = assistant("msg_000000000026aaaaaaaaaaaaaa", tailUser.id, {}, 2)
     const compact = user("msg_000000000027aaaaaaaaaaaaaa", {}, 3)
-    const summary = assistant("msg_000000000028aaaaaaaaaaaaaa", compact.id, { summary: true }, 4)
+    const summary = assistant(
+      "msg_000000000028aaaaaaaaaaaaaa",
+      compact.id,
+      { summary: true, finish: "stop", time: { created: 4 } },
+      4,
+    )
     const existing = session({
       agent: Agent.ID.make("existing"),
       model: { id: "existing-model", providerID: "existing-provider", variant: "existing" },
@@ -829,7 +925,7 @@ describe("V1Migration.transformSession", () => {
       [
         part("prt_1", tailUser.id, { type: "text", text: "question" }),
         part("prt_2", tailAssistant.id, { type: "text", text: "answer" }),
-        part("prt_3", compact.id, { type: "compaction", auto: true, tail_start_id: tailUser.id }),
+        part("prt_3", compact.id, { type: "compaction", auto: true, tail_start_id: compact.id }),
         part("prt_4", summary.id, { type: "text", text: "summary" }),
       ],
       existing,
@@ -837,9 +933,8 @@ describe("V1Migration.transformSession", () => {
     expect(result.messages[2].data).toMatchObject({
       reason: "auto",
       summary: "summary",
-      metadata: { recent: "[User]: question\n\n[Assistant]: answer" },
     })
-    expect(result.messages[2].data).not.toHaveProperty("recent")
+    expect(result.messages[2].data).not.toHaveProperty("metadata.recent")
     expect(result.session.agent).toBe(Agent.ID.make("existing"))
     expect(result.session.model).toEqual(existing.model)
   })
@@ -1778,6 +1873,67 @@ describe("V1Migration database workflow", () => {
       }),
     )
   })
+
+  for (const tail of ["none", "self", "earlier"]) {
+    test(`F058 migrates mixed history atomically with ${tail} tail`, async () => {
+      await database(
+        Effect.gen(function* () {
+          const { db } = yield* Database.Service
+          yield* db.run(
+            sql`INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/tmp/test', 1, 2, '[]')`,
+          )
+          yield* db.run(
+            sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_test', 'global', 'test', '/tmp/test', 'Test', '1', 1, 2)`,
+          )
+          const format = { type: "json_schema", schema: { type: "boolean" } }
+          const request = user("msg_000000000025aaaaaaaaaaaaaa", { format }, 1)
+          const stale = assistant("msg_000000000026aaaaaaaaaaaaaa", request.id, { structured: false }, 2)
+          const compact = user("msg_000000000027aaaaaaaaaaaaaa", {}, 3)
+          const summary = assistant("msg_000000000028aaaaaaaaaaaaaa", compact.id, { summary: true, finish: "stop" }, 4)
+          const tail_start_id = tail === "none" ? undefined : tail === "self" ? compact.id : request.id
+          const messages = [request, stale, compact, summary]
+          const parts = [
+            part("prt_1", request.id, { type: "text", text: "question" }),
+            part("prt_2", compact.id, { type: "compaction", auto: true, tail_start_id }),
+            part("prt_3", summary.id, { type: "text", text: "summary" }),
+          ]
+          for (const row of messages)
+            yield* db.run(sql`INSERT INTO message (id, session_id, time_created, time_updated, data)
+              VALUES (${row.id}, 'ses_test', ${row.time_created}, ${row.time_updated}, ${row.data})`)
+          for (const row of parts)
+            yield* db.run(sql`INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+              VALUES (${row.id}, ${row.message_id}, 'ses_test', 1, 2, ${row.data})`)
+          const durable = '{"agent":"build","model":{"id":"model","providerID":"provider","variant":"default"},"content":[],"time":{"created":2}}'
+          yield* db.run(sql`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+            VALUES (${stale.id}, 'ses_test', 'assistant', 0, 2, 3, ${durable})`)
+          const exit = yield* V1Migration.run().pipe(Effect.exit)
+          expect(yield* db.all(sql`SELECT * FROM message ORDER BY id`)).toEqual(messages)
+          expect(yield* db.all(sql`SELECT * FROM part ORDER BY id`)).toEqual(parts)
+          if (tail === "earlier") {
+            expect(Exit.isFailure(exit)).toBe(true)
+            if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("compaction tail")
+            expect(yield* db.all(sql`SELECT id FROM session_v2`)).toEqual([])
+            expect(yield* db.all(sql`SELECT seq FROM event_sequence WHERE aggregate_id = 'ses_test'`)).toEqual([])
+            expect(yield* db.all(sql`SELECT id, seq, data FROM session_message`)).toEqual([
+              { id: stale.id, seq: 0, data: durable },
+            ])
+            return
+          }
+          if (Exit.isFailure(exit)) throw new Error(Cause.pretty(exit.cause))
+          expect(exit.value).toEqual({ status: "completed" })
+          const rows = yield* db.all<{ id: string; type: string; seq: number; data: string }>(
+            sql`SELECT id, type, seq, data FROM session_message ORDER BY seq`,
+          )
+          expect(rows.map((row) => ({ ...row, data: JSON.parse(row.data) }))).toMatchObject([
+            { id: request.id, type: "user", seq: 0, data: { text: "question", format: { ...format, retryCount: 2 } } },
+            { id: stale.id, type: "assistant", seq: 1, data: JSON.parse(durable) },
+            { id: compact.id, type: "compaction", seq: 2, data: { status: "completed", summary: "summary" } },
+          ])
+          expect(yield* db.get(sql`SELECT seq FROM event_sequence WHERE aggregate_id = 'ses_test'`)).toEqual({ seq: 2 })
+        }),
+      )
+    })
+  }
 
   test("prefers retained durable history, withholds unverified MCP grants and checkpoints completion", async () => {
     await database(

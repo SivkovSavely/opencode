@@ -219,17 +219,12 @@ export const decodeMessageRowsWithRefs = Effect.fnUntraced(function* (
   )
 })
 
-const messageEntries = Effect.fnUntraced(function* (
+const readRange = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
-  boundary: Boundary,
+  from?: number,
   before?: number,
-): Effect.fn.Return<
-  ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
-  MessageDecodeError
-> {
-  yield* SessionQueueMigration.ensure(db, sessionID)
-  const compaction = yield* latestCompaction(db, sessionID, boundary, before)
+) {
   const rows = yield* db
     .select()
     .from(SessionMessageTable)
@@ -237,21 +232,33 @@ const messageEntries = Effect.fnUntraced(function* (
       and(
         eq(SessionMessageTable.session_id, sessionID),
         SessionQueueMigration.visible,
-        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+        from === undefined ? undefined : gte(SessionMessageTable.seq, from),
+        before === undefined ? undefined : lt(SessionMessageTable.seq, before),
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  const decoded = yield* Effect.forEach(
+  return yield* Effect.forEach(
     yield* SessionBlob.hydrate(db, yield* withParts(db, rows)),
     (row) => decodeMessageRow(row).pipe(Effect.map((message) => ({ seq: row.seq, message }))),
     { concurrency: 1 },
   )
-  // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
-  const start = decoded[0]
-  if (compaction && start && !replayable(start.message, boundary))
-    return yield* messageEntries(db, sessionID, boundary, compaction.seq)
+})
+
+const messageEntries = Effect.fnUntraced(function* (db: DatabaseService, sessionID: SessionSchema.ID, boundary: Boundary) {
+  yield* SessionQueueMigration.ensure(db, sessionID)
+  let compaction = yield* latestCompaction(db, sessionID, boundary)
+  let range = yield* readRange(db, sessionID, compaction?.seq)
+  const ranges = [range]
+  // Extend only the missing prefix. Keep skipped checkpoints until instruction filtering sees the full epoch.
+  while (compaction && range[0] && !replayable(range[0].message, boundary)) {
+    const before = compaction.seq
+    compaction = yield* latestCompaction(db, sessionID, boundary, before)
+    range = yield* readRange(db, sessionID, compaction?.seq, before)
+    ranges.push(range)
+  }
+  const decoded = ranges.length === 1 ? range : ranges.reverse().flat()
   const entries = compaction ? yield* withRecentText(db, sessionID, decoded) : decoded
   // Re-expansion may cross a native checkpoint whose completion already advanced the instruction
   // epoch: the baseline supersedes the chronological updates before it. Forks seed their baseline

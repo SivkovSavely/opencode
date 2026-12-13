@@ -44,6 +44,7 @@ import { SessionRetirement } from "@opencode/core/session/retirement"
 import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
 import { SessionStore } from "@opencode/core/session/store"
+import { SessionStored } from "@opencode/core/session/stored"
 import { EventTable } from "@opencode/core/event/sql"
 import { SessionRevert } from "@opencode/core/session/revert"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
@@ -4508,6 +4509,124 @@ describe("native durable queue runtime", () => {
       expect((yield* fixture.queue.snapshot(fixture.scope)).paused).toBe(true)
     }),
   )
+
+  it.live("direct and paged reads decode stored user formats without rewriting rows", () =>
+    Effect.gen(function* () {
+      const { session } = yield* setup
+      const store = yield* SessionStore.Service
+      const database = yield* Database.Service
+      const json = { type: "json_schema", schema: { type: "object" } }
+      const formats = [undefined, { type: "text" }, json, { ...json, retryCount: 0 }]
+      const rows = formats.map((format, index) => ({
+        id: SessionMessage.ID.create(),
+        session_id: session.id,
+        type: "user" as const,
+        seq: index + 1,
+        data: { text: "historic", time: { created: 1 }, ...(format && { format }) },
+      }))
+      yield* database.db.insert(SessionMessageTable).values(rows)
+      const direct = yield* Effect.forEach(rows, (row) =>
+        store.message(row.id).pipe(Effect.map((entry) => entry?.message)),
+      )
+      const page = yield* store.messages({ sessionID: session.id, order: "asc", limit: rows.length })
+      for (const messages of [direct, page]) {
+        expect(messages[0]).not.toHaveProperty("format")
+        expect(messages[1]).toHaveProperty("format", { type: "text" })
+        expect(messages[2]).toHaveProperty("format", { ...json, retryCount: 2 })
+        expect(messages[3]).toHaveProperty("format", { ...json, retryCount: 0 })
+      }
+      const stored = yield* database.db
+        .select()
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.session_id, session.id))
+        .orderBy(SessionMessageTable.seq)
+      expect(stored.map((row) => row.data)).toEqual(rows.map((row) => row.data))
+    }),
+  )
+
+  it.live("direct and paged reads reject malformed stored user formats", () =>
+    Effect.gen(function* () {
+      const { session } = yield* setup
+      const store = yield* SessionStore.Service
+      const database = yield* Database.Service
+      const id = SessionMessage.ID.create()
+      yield* database.db.insert(SessionMessageTable).values({
+        id,
+        session_id: session.id,
+        type: "user",
+        seq: 1,
+        data: { text: "historic", time: { created: 1 }, format: { type: "json_schema" } },
+      })
+      const direct = yield* Effect.exit(store.message(id))
+      const page = yield* Effect.exit(store.messages({ sessionID: session.id, limit: 1 }))
+      expect([direct._tag, page._tag]).toEqual(["Failure", "Failure"])
+    }),
+  )
+
+  it.effect("stored user formats preserve explicit retries and default only omitted JSON retries", () =>
+    Effect.sync(() => {
+      const decode = Schema.decodeUnknownSync(SessionStored.User)
+      const row = { id: SessionMessage.ID.create(), type: "user", text: "historic", time: { created: 1 } }
+      const format = { type: "json_schema", schema: { type: "object" } }
+      expect(decode(row)).not.toHaveProperty("format")
+      expect(decode({ ...row, format: { type: "text" } })).toHaveProperty("format", { type: "text" })
+      expect(decode({ ...row, format })).toHaveProperty("format", { ...format, retryCount: 2 })
+      expect(format).not.toHaveProperty("retryCount")
+      expect(decode({ ...row, format: { ...format, retryCount: 0 } })).toHaveProperty("format.retryCount", 0)
+      for (const invalid of [null, { type: "json_schema" }, { ...format, retryCount: -1 }])
+        expect(() => decode({ ...row, format: invalid })).toThrow()
+    }),
+  )
+
+  for (const reason of ["stop", "tool-calls"] as const)
+    it.live(`structured ${reason} drains concurrent steer before backlog exactly once`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        const client = yield* TestLLM.Test
+        const gate = yield* client.gate()
+        yield* client.push(
+          TestLLM.complete(
+            { reason },
+            StreamEvent.toolCall({ id: "answer", name: "StructuredOutput", input: { ok: true } }),
+          ),
+          TestLLM.text("steered", "second"),
+          TestLLM.text("queued", "third"),
+        )
+        const prompt = { kind: "prompt", agent: Agent.ID.make("build"), model: ref } as const
+        yield* fixture.queue.submit(fixture.scope, {
+          id: "first",
+          payload: { ...prompt, text: "first", format: { type: "json_schema", schema: { type: "object" } } },
+        })
+        yield* gate.started
+        yield* fixture.queue.submit(fixture.scope, { id: "later", payload: { ...prompt, text: "later" } })
+        yield* fixture.queue.submit(fixture.scope, {
+          id: "now",
+          delivery: "steer",
+          payload: { ...prompt, text: "now" },
+        })
+        expect(yield* client.requests()).toHaveLength(1)
+        yield* gate.release
+        yield* fixture.sessions.wait(fixture.session.id)
+        const history = yield* fixture.sessions.context(fixture.session.id)
+        expect(history.filter((message) => message.type === "user").map((message) => message.text)).toEqual([
+          "first",
+          "now",
+          "later",
+        ])
+        expect(history.filter((message) => message.type === "assistant")).toMatchObject([
+          {
+            finish: reason,
+            content: [
+              { name: "StructuredOutput", state: { status: "completed", metadata: { structuredOutput: { ok: true } } } },
+            ],
+          },
+          { finish: "stop" },
+          { finish: "stop" },
+        ])
+        expect(yield* client.requests()).toHaveLength(3)
+        expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({ blocked: false, items: [] })
+      }),
+    )
 
   it.live("successful structured terminal output still drains the next queued prompt", () =>
     Effect.gen(function* () {
