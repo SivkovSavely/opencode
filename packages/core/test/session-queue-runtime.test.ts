@@ -28,6 +28,7 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { ReferenceInstructions } from "@opencode/core/reference/instructions"
 import { Session } from "@opencode/core/session"
 import { Schedule } from "@opencode/core/schedule"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { SessionQueueRuntime } from "@opencode/core/session/queue-runtime"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
 import { SessionQueueMessageTable } from "@opencode/core/session/queue.sql"
@@ -78,6 +79,8 @@ class QueueBusFixture extends Context.Service<
     read: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>
     beforeContext: Effect.Effect<void>
     beforeSelect: Effect.Effect<void>
+    variants: string[]
+    unavailable: boolean
     beforeResolve: Effect.Effect<void>
     nativeCompaction: boolean
   }
@@ -88,6 +91,8 @@ const queueBusLayer = Layer.sync(QueueBusFixture, () => ({
   read: <A, E>(effect: Effect.Effect<A, E>) => effect,
   beforeContext: Effect.void,
   beforeSelect: Effect.void,
+  variants: ["high", "low"],
+  unavailable: false,
   beforeResolve: Effect.void,
   nativeCompaction: false,
 }))
@@ -241,6 +246,20 @@ const layer = (client: Layer.Layer<AI.Service> = llm) =>
     [
       offlineModels,
       Bus.node.replace(observedBus),
+      ModelResolver.node.replace(
+        Node.makeLocationNode({
+          service: ModelResolver.Service,
+          deps: [queueBusNode],
+          layer: Layer.unwrap(
+            Effect.gen(function* () {
+              const probe = yield* QueueBusFixture
+              return Layer.mock(ModelResolver.Service, {
+                fallback: () => probe.beforeResolve.pipe(Effect.as(Model.Info.default(providerID, ref.id))),
+              })
+            }),
+          ),
+        }),
+      ),
       Watcher.node.replace(Watcher.configured({ enabled: false })),
       Database.node.replace(
         Database.node.mapLayer((layer) =>
@@ -326,17 +345,22 @@ const layer = (client: Layer.Layer<AI.Service> = llm) =>
               const probe = yield* QueueBusFixture
               return {
                 select: (session) =>
-                  !session.model && session.title === "No catalog"
-                    ? Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id }))
-                    : probe.beforeSelect.pipe(
-                    Effect.as({
-                      info: {
-                        ...Model.Info.default(session.model?.providerID ?? providerID, session.model?.id ?? ref.id),
-                        variants: ["high", "low"].map((id) => ({ id: Model.VariantID.make(id) })),
-                      },
-                      variant: session.model?.variant,
-                    }),
-                  ),
+                  probe.unavailable
+                    ? Effect.fail(new SessionRunnerModel.ModelUnavailableError({ providerID, modelID: ref.id }))
+                    : !session.model && session.title === "No catalog"
+                      ? Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id }))
+                      : probe.beforeSelect.pipe(
+                          Effect.as({
+                            info: {
+                              ...Model.Info.default(
+                                session.model?.providerID ?? providerID,
+                                session.model?.id ?? ref.id,
+                              ),
+                              variants: probe.variants.map((id) => ({ id: Model.VariantID.make(id) })),
+                            },
+                            variant: session.model?.variant,
+                          }),
+                        ),
                 resolve: (session) =>
                   probe.beforeResolve.pipe(
                     Effect.as(
@@ -499,7 +523,7 @@ it.live("F036 inherits a strict conversion during a held tool without taking del
     yield* Deferred.succeed(release, undefined)
     yield* sessions.wait(sessionID)
     expect(follower.payload.selection?.model).toEqual(model)
-    expect((yield* client.requests()).map((request) => request.model.id)).toEqual(["live", "strict"])
+    expect((yield* client.requests()).map<string>((request) => request.model.id)).toEqual(["live", "strict"])
     expect((yield* queue.snapshot(scope)).items).toHaveLength(0)
   }),
 )
@@ -580,7 +604,7 @@ it.live("F036 inherits a promoted selection before the first stream", () =>
     yield* Deferred.succeed(release, undefined)
     yield* sessions.wait(sessionID)
     const client = yield* TestLLM.Test
-    expect((yield* client.requests()).map((request) => request.model.id)).toEqual([winner.id])
+    expect((yield* client.requests()).map<string>((request) => request.model.id)).toEqual([winner.id])
     expect(next.payload.selection?.model).toEqual(model)
     expect((yield* sessions.get(sessionID)).model).toEqual(ref)
   }),
@@ -603,7 +627,7 @@ it.live("F036 uses Z when preview X Y becomes Y Z without changing batch size", 
     yield* Deferred.succeed(release, undefined)
     yield* sessions.wait(sessionID)
     const client = yield* TestLLM.Test
-    expect((yield* client.requests()).map((request) => request.model.id)).toEqual(["Z"])
+    expect((yield* client.requests()).map<string>((request) => request.model.id)).toEqual(["Z"])
   }),
 )
 
@@ -624,7 +648,7 @@ it.live("F036 does not resurrect a cancelled preview when its ID is admitted aga
     yield* Deferred.succeed(release, undefined)
     yield* sessions.wait(sessionID)
     const client = yield* TestLLM.Test
-    expect((yield* client.requests()).map((request) => request.model.id)).toEqual([model.id])
+    expect((yield* client.requests()).map<string>((request) => request.model.id)).toEqual([model.id])
   }),
 )
 
@@ -719,10 +743,10 @@ for (const timing of [
         if (beforeClaim) {
           const preflight = yield* Deferred.make<void>()
           const join = yield* Deferred.make<void>()
-          // Finish Resume's SQL reads before the advisory transaction takes the only SQLite connection.
+          // Finish both retirement checks and the handoff check before the advisory writer takes SQLite.
           let reads = 0
           probe.read = (effect) =>
-            ++reads === 2
+            ++reads === 3
               ? effect.pipe(
                   Effect.tap(() => Deferred.succeed(preflight, undefined).pipe(Effect.andThen(Deferred.await(join)))),
                 )
@@ -733,8 +757,8 @@ for (const timing of [
             Fiber.join(resume).pipe(Effect.andThen(Effect.die("Resume did not reach admission"))),
           )
           reads = 0
-          // The wake checks retirement twice, then ownership.begin checks it inside its transaction.
-          probe.read = (effect) => (++reads === 3 ? pause.pipe(Effect.andThen(effect)) : effect)
+          // Wake runs the same preflight; pause the next read inside ownership.begin.
+          probe.read = (effect) => (++reads === 4 ? pause.pipe(Effect.andThen(effect)) : effect)
           yield* execution.wake(id)
           yield* Effect.raceFirst(
             Deferred.await(paused),
@@ -835,8 +859,10 @@ for (const barrier of ["disposed", "disposed-error", "draining", "retired"] as c
       const instances = yield* Instance.Service
       const client = yield* TestLLM.Test
       const database = yield* Database.Service
+      // Without a saved model, selection must reach the provider fallback before admission.
+      const session = yield* fixture.sessions.create({ location: fixture.session.location, agent: fixture.session.agent })
       const scheduled = yield* schedules.create({
-        sessionID: fixture.session.id,
+        sessionID: session.id,
         when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
         action: { type: "prompt", prompt: "lifecycle fence" },
       })
@@ -855,10 +881,10 @@ for (const barrier of ["disposed", "disposed-error", "draining", "retired"] as c
         yield* execution.configureRuntime(false)
         yield* execution.requestRuntime("shutdown")
       }
-      if (barrier === "retired") yield* execution.retire(fixture.session.id)
+      if (barrier === "retired") yield* execution.retire(session.id)
       yield* Deferred.succeed(release, undefined)
       yield* Fiber.join(firing)
-      expect((yield* schedules.history({ scheduleID: scheduled.id, sessionID: fixture.session.id })).items).toEqual([])
+      expect((yield* schedules.history({ scheduleID: scheduled.id, sessionID: session.id })).items).toEqual([])
       expect((yield* schedules.get(scheduled.id)).runCount).toBe(0)
       expect(yield* client.requests()).toHaveLength(0)
       if (barrier.startsWith("disposed"))
@@ -954,6 +980,96 @@ for (const barrier of ["disposed", "draining", "retired"] as const)
       expect((yield* schedules.get(schedule.id)).runCount).toBe(0)
       expect((yield* schedules.history({ scheduleID: schedule.id, sessionID: fixture.session.id })).items).toEqual([])
       expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+    }),
+  )
+
+it.effect("a detached scheduled steer ID cannot credit an unrelated native user", () =>
+  Effect.gen(function* () {
+    const { queue, scope, sessions } = yield* setup
+    const sessionID = scope.sessionID
+    const schedules = yield* Schedule.Service
+    const execution = yield* SessionExecution.Service
+    yield* queue.update(scope, { revision: 0, mutation: { action: "pause", paused: true } })
+    const schedule = yield* schedules.create({
+      sessionID,
+      when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+      action: { type: "prompt", prompt: "Scheduled" },
+      limit: 1,
+    })
+    yield* schedules.tick
+    yield* execution.awaitIdle(sessionID)
+    const snapshot = yield* queue.snapshot(scope)
+    const id = snapshot.items[0].id
+    yield* queue.update(
+      scope,
+      { revision: snapshot.revision, mutation: { action: "convert", id, delivery: "steer" } },
+      { wake: false },
+    )
+    const staged = yield* queue.snapshot(scope)
+    const messageID = staged.items[0].messageID
+    if (!messageID) return yield* Effect.die("Expected a staged steer")
+    yield* queue.update(scope, { revision: staged.revision, mutation: { action: "delete", id } })
+    yield* sessions.prompt({ sessionID, id: messageID, text: "Unrelated" })
+    yield* execution.awaitIdle(sessionID)
+    expect(yield* sessions.messages({ sessionID })).toContainEqual(
+      expect.objectContaining({ type: "user", text: "Unrelated" }),
+    )
+    yield* schedules.tick
+    expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(0)
+    expect((yield* schedules.history({ scheduleID: schedule.id, sessionID })).items[0].status).toBe("discarded")
+  }),
+)
+
+for (const delivery of ["queue", "steer"] as const)
+  it.effect(`scheduled ${delivery} holds missing choices across flush and wake, then delivers once`, () =>
+    Effect.gen(function* () {
+      const { queue, scope } = yield* setup
+      const sessionID = scope.sessionID
+      const schedules = yield* Schedule.Service
+      const execution = yield* SessionExecution.Service
+      const client = yield* TestLLM.Test
+      const probe = yield* QueueBusFixture
+      yield* queue.update(scope, { revision: 0, mutation: { action: "pause", paused: true } })
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "Frozen" },
+        limit: 1,
+      })
+      const history = schedules.history({ scheduleID: schedule.id, sessionID })
+      yield* schedules.tick
+      yield* execution.awaitIdle(sessionID)
+      const snapshot = yield* queue.snapshot(scope)
+      const id = snapshot.items[0].id
+      if (delivery === "steer")
+        yield* queue.update(
+          scope,
+          { revision: snapshot.revision, mutation: { action: "convert", id, delivery } },
+          { wake: false },
+        )
+      probe.variants = ["high"]
+      if (delivery === "queue") yield* queue.flush(scope)
+      else yield* execution.wake(sessionID)
+      yield* execution.awaitIdle(sessionID)
+      expect(yield* client.requests()).toHaveLength(0)
+      expect((yield* history).items[0]).toMatchObject({ status: "accepted", reason: expect.stringContaining("low") })
+      probe.unavailable = true
+      yield* queue.resume(scope)
+      yield* execution.awaitIdle(sessionID)
+      expect((yield* history).items[0].reason).toContain("captured")
+      expect((yield* queue.snapshot(scope)).items).toMatchObject([{ id, state: "pending" }])
+      expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(0)
+      probe.unavailable = false
+      probe.variants = ["low"]
+      yield* execution.wake(sessionID)
+      yield* execution.awaitIdle(sessionID)
+      yield* schedules.tick
+      yield* execution.awaitIdle(sessionID)
+      const requests = yield* client.requests()
+      expect(requests).toHaveLength(1)
+      expect((yield* compileRequest(requests[0])).body).toMatchObject({ temperature: 0.1 })
+      expect((yield* history).items).toMatchObject([{ queueID: id, status: "delivered" }])
+      expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(1)
     }),
   )
 

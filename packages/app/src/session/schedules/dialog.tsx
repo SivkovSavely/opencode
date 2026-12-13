@@ -1,4 +1,4 @@
-import { For, Show, createEffect, onCleanup, onMount } from "solid-js"
+import { For, Show, createEffect, createMemo, onCleanup, onMount } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLocation } from "@solidjs/router"
 import { Dialog, DialogBody, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
@@ -118,6 +118,8 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
     }),
   )
 
+  const historyZone = createMemo(() => manager.state.rows.find((row) => row.id === manager.state.historyID)?.tz)
+
   const field = (
     key: "name" | "prompt" | "tz" | "amount" | "time" | "days" | "day" | "cron" | "limit",
     type: "text" | "number" | "time" = "text",
@@ -160,7 +162,9 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
             <For each={manager.state.rows}>
               {(row) => (
                 <article class="border-b border-v2-border-border-base py-3">
-                  <h3 dir="auto">{row.name || row.action.prompt}</h3>
+                  <h3 dir="auto" class="whitespace-pre-wrap break-words">
+                    {row.name || row.action.prompt}
+                  </h3>
                   <code dir="ltr" class="break-all">
                     {row.id}
                   </code>
@@ -304,7 +308,9 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
                 <For each={manager.state.preview}>
                   {(instant) => (
                     <li>
-                      <time>{new Date(instant).toISOString()}</time>
+                      <time dir="ltr" datetime={new Date(instant).toISOString()}>
+                        {timestamp(instant, state.draft.tz)}
+                      </time>
                     </li>
                   )}
                 </For>
@@ -342,7 +348,8 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
               {(item) => (
                 <article class="border-b border-v2-border-border-base py-2">
                   <p>
-                    {language.t(`schedules.occurrence.${item.status}`)} · {new Date(item.scheduledAt).toISOString()}
+                    {language.t(`schedules.occurrence.${item.status}`)} ·{" "}
+                    <bdi dir="ltr">{timestamp(item.scheduledAt, historyZone())}</bdi>
                   </p>
                   <code dir="ltr">{item.id}</code>
                   <p dir="auto" class="whitespace-pre-wrap">
@@ -365,4 +372,17 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
       </DialogBody>
     </Dialog>
   )
+}
+
+function timestamp(at: number, timeZone?: string) {
+  const date = new Date(at)
+  const iso = date.toISOString()
+
+  if (!timeZone || timeZone === "UTC") return iso
+
+  try {
+    return `${date.toLocaleString("sv-SE", { timeZone })} ${timeZone} · ${iso}`
+  } catch {
+    return iso
+  }
 }

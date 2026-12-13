@@ -9,10 +9,14 @@ import type { SessionSchema } from "./schema.js"
 import type { Bus } from "../bus.js"
 import type { SessionRunner } from "./runner/index.js"
 
+export class Unavailable extends Error {}
+
 export interface Interface {
   readonly check: (sessionID: SessionSchema.ID, request: SessionQueue.Submit) => Effect.Effect<void, unknown>
   readonly prepare: (input: {
     readonly entry: SessionQueue.Entry
+    readonly scheduled?: boolean
+    readonly cached?: SessionQueuePrepared.Info
     readonly selection?: SessionQueue.Submit["selection"]
     readonly messageID: SessionMessage.ID
   }) => Effect.Effect<SessionQueuePrepared.Info, unknown>

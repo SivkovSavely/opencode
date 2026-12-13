@@ -35,6 +35,7 @@ test("mock schedule manager preserves selection and ignores stale preview during
 
     await manager.getByRole("button", { name: "New schedule", exact: true }).click()
     await manager.getByLabel("Name", { exact: true }).fill("record A")
+    await manager.getByLabel("IANA time zone", { exact: true }).fill("UTC")
     await manager.getByLabel("Prompt", { exact: true }).fill("A input")
     await manager.getByRole("button", { name: "Preview on server", exact: true }).click()
     await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveText([
@@ -198,7 +199,11 @@ test("Web DST preview displays the exact native server spring-gap calculation", 
     "2026-03-13T06:30:00.000Z",
   ])
   await expect(manager.getByRole("list", { name: "Preview on server" }).getByRole("listitem")).toHaveText(
-    native.map((value) => new Date(value).toISOString()),
+    native.map((value) => {
+      const iso = new Date(value).toISOString()
+
+      return `${iso.slice(0, 10)} 02:30:00 America/New_York · ${iso}`
+    }),
   )
   await page.keyboard.press("Escape")
   await page.unrouteAll({ behavior: "wait" })

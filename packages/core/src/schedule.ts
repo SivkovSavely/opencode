@@ -50,10 +50,11 @@ import { Model } from "./model.js"
 import { Bus } from "./bus.js"
 import { SessionQueue } from "@opencode/schema/session-queue"
 import { SessionQueueStore } from "./session/queue-store.js"
-import { SessionRunnerModel } from "./session/runner/model.js"
+import { ModelResolver } from "./model-resolver.js"
 import { SessionExecutionTable } from "./session/execution/sql.js"
 import { LocationLifecycle } from "./location-lifecycle.js"
-import { SessionQueueEntryTable } from "./session/queue.sql.js"
+import { SessionQueueControlTable, SessionQueueEntryTable } from "./session/queue.sql.js"
+import { SessionQueueMigration } from "./session/queue-migration.js"
 import { ScheduleOccurrence } from "./schedule/occurrence.js"
 import { SessionQueueProcess } from "./session/queue-process.js"
 
@@ -413,6 +414,7 @@ const layer = Layer.effect(
         .where(eq(SessionExecutionTable.session_id, sessionID))
         .get()
         .pipe(Effect.orDie)
+      if (persisted?.state === "cancelled") return "stopped" as const
       // Committed foreign/recovery claims do not prove either idle or locally owned busy.
       if (
         persisted &&
@@ -603,6 +605,47 @@ const layer = Layer.effect(
                     !isDeepStrictEqual(target.permission, session.permissions ?? null)
                   )
                     return
+                  const busy = yield* activity(session.id, active)
+                  if (busy === undefined) return
+                  if (busy === "stopped") {
+                    const failure = { status: "failed" as const, reason: "Session stopped", time_updated: now }
+                    yield* db
+                      .update(ScheduleOccurrenceTable)
+                      .set(failure)
+                      .where(
+                        and(
+                          eq(ScheduleOccurrenceTable.schedule_id, row.id),
+                          eq(ScheduleOccurrenceTable.status, "deferred"),
+                        ),
+                      )
+                      .run()
+                      .pipe(Effect.orDie)
+                    if (current.next_due_at !== null && current.next_due_at <= now)
+                      yield* db
+                        .insert(ScheduleOccurrenceTable)
+                        .values({
+                          ...failure,
+                          id: OccurrenceID.create(row.id, current.next_due_at),
+                          schedule_id: row.id,
+                          session_id: session.id,
+                          scheduled_at: current.next_due_at,
+                          revision: current.revision,
+                          directory: session.location.directory,
+                          project_id: session.projectID,
+                          workspace_id: session.location.workspaceID ?? null,
+                          time_created: now,
+                        })
+                        .onConflictDoNothing()
+                        .run()
+                        .pipe(Effect.orDie)
+                    yield* update(current, {
+                      status: "paused",
+                      last_outcome: "failed",
+                      retry_at: null,
+                      time_updated: now,
+                    })
+                    return
+                  }
                   const followingMissed = following(current, due)
                   if (
                     !deferred &&
@@ -640,8 +683,6 @@ const layer = Layer.effect(
                     if (done) yield* discardDeferred(row.id, now)
                     return
                   }
-                  const busy = yield* activity(session.id, active)
-                  if (busy === undefined) return
                   const mismatch = row.session_state === "busy" ? !busy : row.session_state === "idle" && busy
                   if (mismatch) {
                     const next = deferred ? (current.next_due_at ?? undefined) : nextSlot(current, due, now)
@@ -813,20 +854,28 @@ const layer = Layer.effect(
           }
         const selected = yield* Effect.gen(function* () {
           const agents = yield* Agent.Service
-          const models = yield* Model.Service
-          const resolver = yield* SessionRunnerModel.Service
+          const resolver = yield* ModelResolver.Service
           const lifecycle = yield* Effect.serviceOption(LocationLifecycle.Service)
           const agent = yield* agents.select(session.agent)
-          if (!agent.info) return yield* new InvalidError({ reason: "Scheduled agent is unavailable" })
-          const model = yield* resolver.resolve({ ...session, agent: agent.id }, models.available, {
-            kind: "primary",
-            agent: agent.id,
-          })
+          if (!agent.info || (session.agent && agent.id !== session.agent))
+            return yield* new InvalidError({ reason: "Scheduled agent is unavailable" })
+          // A run's routed model or temporary steer is not a saved preference.
+          const saved = session.model ?? agent.info.model
+          const model = saved ?? (yield* resolver.fallback())
+          if (!model) return yield* new InvalidError({ reason: "Scheduled model is unavailable" })
           return {
-            selection: { agent: agent.id, model: model.ref },
+            selection: {
+              agent: agent.id,
+              model: Model.Ref.make({
+                id: model.id,
+                providerID: model.providerID,
+                variant: saved?.variant ?? Model.VariantID.make("default"),
+              }),
+            },
             closed: Option.isSome(lifecycle) ? lifecycle.value.isClosed : () => false,
           }
         }).pipe(instances.provide(session))
+        yield* SessionQueueMigration.ensure(db, session.id).pipe(instances.provide(session))
         const admission = yield* store.prepareSubmit(
           scope,
           { id, delivery: "queue", payload: { kind: "prompt", ...selected.selection, text: checked.text } },
@@ -942,7 +991,7 @@ const layer = Layer.effect(
                   () =>
                     Effect.gen(function* () {
                       yield* eligible(session.value)
-                      return (yield* activity(sessionID, active)) !== undefined
+                      return typeof (yield* activity(sessionID, active)) === "boolean"
                     }),
                   { behavior: "immediate" },
                 )
@@ -956,91 +1005,120 @@ const layer = Layer.effect(
         { discard: true },
       )
     })
-    const tickAt = Effect.fnUntraced(function* (now: number) {
-      const generation = yield* claimLeader(yield* Clock.currentTimeMillis)
-      if (!generation) return
-      yield* reconcile
-      const cursor = yield* db.select().from(KVTable).where(eq(KVTable.key, CURSOR_KEY)).get().pipe(Effect.orDie)
-      const after = typeof cursor?.value === "string" ? cursor.value : ""
-      const ranked = db
-        .select({
-          ...getTableColumns(ScheduleTable),
-          position: sql<number>`row_number() OVER (PARTITION BY ${ScheduleTable.session_id}
-            ORDER BY CASE WHEN ${ScheduleTable.id} > ${after} THEN 0 ELSE 1 END, ${ScheduleTable.id})`.as("position"),
-        })
-        .from(ScheduleTable)
-        .where(
-          and(
-            eq(ScheduleTable.status, "active"),
-            or(
-              lte(ScheduleTable.next_due_at, now),
-              sql`EXISTS (SELECT 1 FROM ${ScheduleOccurrenceTable} WHERE schedule_id = ${ScheduleTable.id} AND status = 'deferred')`,
-            ),
-            or(isNull(ScheduleTable.retry_at), lte(ScheduleTable.retry_at, now)),
-          ),
-        )
-        .as("ranked_schedule")
-      // Include other Sessions before filling a page with one Session's remainder.
-      const due = yield* db
-        .select()
-        .from(ranked)
-        .orderBy(asc(ranked.position), sql`CASE WHEN ${ranked.id} > ${after} THEN 0 ELSE 1 END`, asc(ranked.id))
-        .limit(TICK_BATCH)
-        .all()
-        .pipe(Effect.orDie)
-      // Rotate the bounded scan before preparation, so a blocked Session cannot pin the next batch.
-      const last = due.at(-1)
-      if (last)
-        yield* db
-          .transaction(
-            () =>
-              Effect.gen(function* () {
-                if (!(yield* ownsLease(generation, yield* Clock.currentTimeMillis))) return
-                yield* db
-                  .insert(KVTable)
-                  .values({ key: CURSOR_KEY, value: last.id, time_created: now, time_updated: now })
-                  .onConflictDoUpdate({ target: KVTable.key, set: { value: last.id, time_updated: now } })
-                  .run()
-                  .pipe(Effect.orDie)
-              }),
-            { behavior: "immediate" },
-          )
-          .pipe(Effect.orDie)
-      yield* Effect.forEach(
-        [...Map.groupBy(due, (row) => row.session_id).values()],
-        (rows) =>
-          Effect.forEach(
-            rows,
-            (row) =>
-              step(row, now).pipe(
-                Effect.catchCause((cause) => {
-                  if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
-                  if (Cause.squash(cause) instanceof FileSystem.DirectoryNotFoundError) {
-                    // The Session's folder (e.g. a removed worktree) is gone; pause rather than retrying every 5 minutes.
-                    return record(row, generation, {
-                      status: "paused",
-                      last_outcome: "failed",
-                      retry_at: null,
-                      time_updated: now,
-                    })
-                  }
-                  // Back off rather than retrying a failing prompt on every tick.
-                  return Effect.logWarning("schedule failed to fire", { scheduleID: row.id, cause }).pipe(
-                    Effect.andThen(
-                      record(row, generation, {
-                        last_outcome: "failed",
-                        retry_at: now + FAILED_RETRY,
-                        time_updated: now,
-                      }),
-                    ),
-                  )
-                }),
+    const tickAt = Effect.fnUntraced(
+      function* (now: number) {
+        const generation = yield* claimLeader(yield* Clock.currentTimeMillis)
+        if (!generation) return
+        yield* reconcile
+        const cursor = yield* db.select().from(KVTable).where(eq(KVTable.key, CURSOR_KEY)).get().pipe(Effect.orDie)
+        const after = typeof cursor?.value === "string" ? cursor.value : ""
+        const slot = sql<number>`coalesce((SELECT min(scheduled_at) FROM ${ScheduleOccurrenceTable}
+        WHERE schedule_id = ${ScheduleTable.id} AND status = 'deferred'), ${ScheduleTable.next_due_at})`
+        // Keep reserved rows visible for Stop, but never let them fill a page ahead of eligible work.
+        const full = sql`CASE WHEN ${ScheduleTable.delivery_limit} IS NULL THEN 0 ELSE
+          ${ScheduleTable.delivered_count} + (SELECT count(*) FROM ${ScheduleOccurrenceTable}
+            WHERE schedule_id = ${ScheduleTable.id} AND status IN ('admission','accepted','uncertain'))
+          >= ${ScheduleTable.delivery_limit} END`
+        const ranked = db
+          .select({
+            ...getTableColumns(ScheduleTable),
+            slot: slot.as("slot"),
+            position: sql<number>`row_number() OVER (PARTITION BY ${ScheduleTable.session_id}
+            ORDER BY ${full}, ${slot}, rowid)`.as("position"),
+          })
+          .from(ScheduleTable)
+          .where(
+            and(
+              eq(ScheduleTable.status, "active"),
+              or(
+                lte(ScheduleTable.next_due_at, now),
+                sql`EXISTS (SELECT 1 FROM ${ScheduleOccurrenceTable} WHERE schedule_id = ${ScheduleTable.id} AND status = 'deferred')`,
               ),
-            { discard: true, concurrency: 1 },
-          ).pipe(Effect.andThen(notify(rows[0]?.session_id))),
-        { discard: true, concurrency: 4 },
-      )
-    }, Effect.withSpan("Schedule.tick"), execution.activity)
+              or(isNull(ScheduleTable.retry_at), lte(ScheduleTable.retry_at, now)),
+            ),
+          )
+          .as("ranked_schedule")
+        // Include other Sessions before filling a page with one Session's remainder.
+        const due = yield* db
+          .select()
+          .from(ranked)
+          .orderBy(
+            asc(ranked.position),
+            sql`CASE WHEN ${ranked.session_id} > ${after} THEN 0 ELSE 1 END`,
+            asc(ranked.session_id),
+          )
+          .limit(TICK_BATCH)
+          .all()
+          .pipe(Effect.orDie)
+        // Rotate the bounded scan before preparation, so a blocked Session cannot pin the next batch.
+        const last = due.at(-1)
+        if (last?.session_id)
+          yield* db
+            .transaction(
+              () =>
+                Effect.gen(function* () {
+                  if (!(yield* ownsLease(generation, yield* Clock.currentTimeMillis))) return
+                  yield* db
+                    .insert(KVTable)
+                    .values({ key: CURSOR_KEY, value: last.session_id, time_created: now, time_updated: now })
+                    .onConflictDoUpdate({ target: KVTable.key, set: { value: last.session_id, time_updated: now } })
+                    .run()
+                    .pipe(Effect.orDie)
+                }),
+              { behavior: "immediate" },
+            )
+            .pipe(Effect.orDie)
+        yield* Effect.forEach(
+          [...Map.groupBy(due, (row) => row.session_id).values()],
+          (rows) =>
+            Effect.gen(function* () {
+              // A successor outside this page can precede another definition's first slot.
+              let boundary = Infinity
+              for (const row of rows) {
+                if (row.slot >= boundary) break
+                yield* step(row, now).pipe(
+                  Effect.catchCause((cause) => {
+                    if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
+                    if (Cause.squash(cause) instanceof FileSystem.DirectoryNotFoundError) {
+                      // The Session's folder (e.g. a removed worktree) is gone; pause rather than retrying every 5 minutes.
+                      return record(row, generation, {
+                        status: "paused",
+                        last_outcome: "failed",
+                        retry_at: null,
+                        time_updated: now,
+                      })
+                    }
+                    // Back off rather than retrying a failing prompt on every tick.
+                    return Effect.logWarning("schedule failed to fire", { scheduleID: row.id, cause }).pipe(
+                      Effect.andThen(
+                        record(row, generation, {
+                          last_outcome: "failed",
+                          retry_at: now + FAILED_RETRY,
+                          time_updated: now,
+                        }),
+                      ),
+                    )
+                  }),
+                )
+                if (row.slot >= now) continue
+                // A held reservation can leave the original slot in place. Only a committed
+                // successor can precede work remaining on this page.
+                const next = yield* db
+                  .select({ slot })
+                  .from(ScheduleTable)
+                  .where(and(eq(ScheduleTable.id, row.id), eq(ScheduleTable.status, "active")))
+                  .get()
+                  .pipe(Effect.orDie)
+                if (next && next.slot > row.slot && next.slot <= now) boundary = Math.min(boundary, next.slot)
+              }
+              yield* notify(rows[0]?.session_id)
+            }),
+          { discard: true, concurrency: 4 },
+        )
+      },
+      Effect.withSpan("Schedule.tick"),
+      execution.activity,
+    )
 
     const tick = Effect.flatMap(Clock.currentTimeMillis, tickAt)
 
@@ -1394,10 +1472,28 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 const row = yield* find(id)
                 if (row.status !== "paused") return toInfo(row)
+                if (!row.session_id || typeof (yield* activity(row.session_id, false)) !== "boolean") return toInfo(row)
+                const control = yield* db
+                  .select()
+                  .from(SessionQueueControlTable)
+                  .where(eq(SessionQueueControlTable.session_id, row.session_id))
+                  .get()
+                  .pipe(Effect.orDie)
+                if (control?.blocked || control?.paused) return toInfo(row)
                 yield* discardDeferred(id, now)
-                // A one-shot that fell due while paused fires once, late; a repeating schedule resumes at its next slot.
-                const next = following(row, now) ?? row.next_due_at
-                const done = next === null || finished(row, next, row.remaining_runs)
+                // A paused one-shot can fire late only if Stop hasn't already settled its slot.
+                const future = following(row, now)
+                const next = future ?? row.next_due_at
+                const settled =
+                  future === undefined &&
+                  next !== null &&
+                  (yield* db
+                    .select({ id: ScheduleOccurrenceTable.id })
+                    .from(ScheduleOccurrenceTable)
+                    .where(eq(ScheduleOccurrenceTable.id, OccurrenceID.create(id, next)))
+                    .get()
+                    .pipe(Effect.orDie))
+                const done = !!settled || next === null || finished(row, next, row.remaining_runs)
                 yield* db
                   .update(ScheduleTable)
                   .set({

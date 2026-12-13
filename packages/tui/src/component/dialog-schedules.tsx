@@ -10,6 +10,17 @@ import { useClient } from "../context/client"
 import { useTheme } from "../context/theme"
 import { DialogHeader, useDialog } from "../ui/dialog"
 
+function timestamp(at: number, timeZone?: string) {
+  const date = new Date(at)
+  const iso = date.toISOString()
+  if (!timeZone || timeZone === "UTC") return iso
+  try {
+    return `${date.toLocaleString("sv-SE", { timeZone })} ${timeZone} · ${iso}`
+  } catch {
+    return iso
+  }
+}
+
 export function DialogSchedules(props: { sessionID: string; projectID: string; directory: string }) {
   let prompt: TextareaRenderable | undefined
   const client = useClient()
@@ -35,6 +46,7 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
     historyOffset: 0,
   })
   const selected = () => manager.state.rows.find((row) => row.id === state.selectedID)
+  const historyZone = createMemo(() => manager.state.rows.find((row) => row.id === manager.state.historyID)?.tz)
   let draftGeneration = 0
   let editorGeneration = 0
   const fields = createMemo(
@@ -387,6 +399,9 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
                         initialValue={state.draft.prompt}
                         ref={(value) => {
                           prompt = value
+                          queueMicrotask(() => {
+                            if (!value.isDestroyed) value.gotoBufferEnd()
+                          })
                         }}
                         textColor={theme.text.formfield.base}
                         focusedTextColor={theme.text.formfield.focused}
@@ -400,7 +415,7 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
                   )}
                 </Show>
                 <For each={manager.state.preview}>
-                  {(instant) => <text fg={theme.text.muted}>{new Date(instant).toISOString()}</text>}
+                  {(instant) => <text fg={theme.text.muted}>{timestamp(instant, state.draft.tz)}</text>}
                 </For>
               </box>
             </Show>
@@ -411,7 +426,7 @@ export function DialogSchedules(props: { sessionID: string; projectID: string; d
                   {(item) => (
                     <box marginBottom={1}>
                       <text fg={theme.text.base} wrapMode="word">
-                        {item.status} · {new Date(item.scheduledAt).toISOString()}
+                        {item.status} · {timestamp(item.scheduledAt, historyZone())}
                         {"\n"}
                         {item.id}
                         {"\n"}

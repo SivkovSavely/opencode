@@ -53,7 +53,7 @@ Static comparison: upstream `d98c6c1` to personal V2.5.1 `bd2e4d88`. Paths below
 
 ## F035
 
-**Recurring session schedules, delivery and recovery**. **Disposition: retain fork recurrence alongside native automation; reconcile ordering, Stop and snapshot failures before claiming parity.**
+**Recurring session schedules, delivery and recovery**. T19 retains the fork scheduler alongside native automation. Due ordering, Stop and explicit safe resume, captured selection holds, linked-user accounting and named-zone displays are implemented in the existing owners. Isolated checks: 109 schedule and 147 queue runtime tests, one TUI regression, three mocked Chromium cases and focused Core noEmit passed. Package declaration checks remain non-green. Native browser DST and exhaustive restart races were not rerun.
 
 [Original](../recurring-schedules.md) C01-12/A01-40/D01-12, V1 `abf6eb9a37`; `e57c8ca270`, `e019d88e16`, `6aafba5b63` refine `opencode/src/server/scheduler.ts`, `session/{schedule,schedule-time,queue,prompt}.ts` and `tui/src/component/dialog-schedules.tsx`. Do not transplant V1 migrations or deletion cascade over retained V2 audit.
 

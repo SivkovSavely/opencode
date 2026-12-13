@@ -65,11 +65,12 @@ import { imagePassthrough } from "./lib/image"
 import { offlineModels } from "./fixture/models"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { ManagedProfile } from "@opencode/core/managed-profile"
-import { SessionQueueEntryTable } from "@opencode/core/session/queue.sql"
+import { SessionQueueControlTable, SessionQueueEntryTable } from "@opencode/core/session/queue.sql"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Model } from "@opencode/core/model"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { LanguageModel } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { KVTable } from "@opencode/core/kv/sql"
@@ -333,7 +334,19 @@ const locations = makeGlobalNode({
             ),
             Layer.mock(McpTool.Service, { flush: Effect.void }),
             Layer.mock(Model.Service, { available: () => Effect.succeed([]) }),
+            Layer.mock(ModelResolver.Service, {
+              fallback: () =>
+                Effect.suspend(() => beforeSelection).pipe(
+                  Effect.as(Model.Info.default(Provider.ID.make("synthetic"), Model.ID.make("synthetic"))),
+                ),
+            }),
             Layer.mock(SessionRunnerModel.Service, {
+              // Prompt delivery can run inside schedule preparation without re-entering its gate.
+              select: () =>
+                Effect.succeed({
+                  info: Model.Info.default(Provider.ID.make("synthetic"), Model.ID.make("synthetic")),
+                  variant: undefined,
+                }),
               resolve: () =>
                 Effect.suspend(() => beforeSelection).pipe(
                   Effect.as(
@@ -908,7 +921,6 @@ describe("Schedule", () => {
             })
             .pipe(Effect.map((x) => x.id)),
         )
-        ids.sort()
         const first = ids[0]
         if (!first) return yield* Effect.die("Missing first deferred schedule")
         yield* schedules.tick
@@ -917,7 +929,7 @@ describe("Schedule", () => {
         ])
         const database = yield* Database.Service
         const cursor = yield* database.db.select().from(KVTable).where(eq(KVTable.key, "schedule:cursor")).get()
-        expect(cursor?.value).toBe(ids[31])
+        expect(cursor?.value).toBe(sessionID)
         yield* Deferred.succeed(release, undefined)
         yield* Fiber.join(running)
         yield* runtime.awaitIdle(sessionID)
@@ -939,8 +951,8 @@ describe("Schedule", () => {
           .from(SessionQueueEntryTable)
           .orderBy(SessionQueueEntryTable.position)
           .all()
-        expect(entries.slice(0, 2).map((x) => x.id)).toEqual(
-          initial.ids.slice(32).map((x) => Schedule.OccurrenceID.create(x, 0)),
+        expect(entries.map((x) => x.id)).toEqual(
+          initial.ids.slice(0, 32).map((x) => Schedule.OccurrenceID.create(x, 0)),
         )
         expect(entries).toHaveLength(32)
         expect(yield* queueItem(Schedule.OccurrenceID.create(id, 0))).toMatchObject({
@@ -1117,11 +1129,12 @@ describe("Schedule", () => {
         id: other,
         project_id: Project.ID.global,
         slug: "normal-run-other",
+        model: Model.Ref.make({ id: Model.ID.make("synthetic"), providerID: Provider.ID.make("synthetic") }),
         directory: enabledDirectory,
         title: "normal run other",
         version: "test",
       })
-      const ids = yield* Effect.forEach(Array.from({ length: 33 }), () =>
+      const ids = yield* Effect.forEach(Array.from({ length: 34 }), () =>
         schedules
           .create({
             sessionID,
@@ -1139,7 +1152,7 @@ describe("Schedule", () => {
       const release = yield* Deferred.make<void>()
       const admitted = yield* Deferred.make<void>()
       yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
-      // Exactly one selected-path preparation is held. B uses the same real resolver after it enters.
+      // Only A needs fallback. B's saved selection can proceed regardless of scan order.
       beforeSelection = Effect.sync(() => {
         beforeSelection = Effect.void
       }).pipe(Effect.andThen(Deferred.succeed(entered, undefined)), Effect.andThen(Deferred.await(release)))
@@ -1488,6 +1501,183 @@ describe("Schedule", () => {
       expect(yield* queued).toEqual([])
       expect(yield* queueItem(id)).toMatchObject({ state: "claimed", intent: "unknown-test-claim" })
       expect((yield* schedules.get(schedule.id)).deliveredCount).toBe(0)
+    }),
+  )
+
+  it.effect("merges catchup by slot and definition order before admitting later work", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const create = (amount: number) =>
+        schedules.create({
+          sessionID,
+          when: { type: "interval", amount, unit: "minutes", immediate: false, tz: "UTC" },
+          missed: "all",
+          action: { type: "prompt", prompt: "ordered" },
+        })
+      const slow = yield* create(3)
+      const fast = yield* create(1)
+      yield* TestClock.adjust("3 minutes")
+      for (const _ of [1, 2, 3]) yield* schedules.tick
+      expect(yield* queued).toEqual([
+        Schedule.OccurrenceID.create(fast.id, 60_000),
+        Schedule.OccurrenceID.create(fast.id, 120_000),
+        Schedule.OccurrenceID.create(slow.id, 180_000),
+        Schedule.OccurrenceID.create(fast.id, 180_000),
+      ])
+    }),
+  )
+
+  it.effect("32 fully reserved schedules cannot pin the page ahead of eligible slots", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      yield* Effect.forEach(Array.from({ length: 32 }), () =>
+        schedules.create({
+          sessionID,
+          when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+          missed: "all",
+          limit: 1,
+          action: { type: "prompt", prompt: "held" },
+        }),
+      )
+      yield* schedules.tick
+      expect(yield* queued).toHaveLength(32)
+      const create = (delay: string) =>
+        schedules.create({ sessionID, when: { type: "in", in: delay }, action: { type: "prompt", prompt: delay } })
+      const later = yield* create("3 minutes")
+      const earlier = yield* create("2 minutes")
+      yield* TestClock.adjust("3 minutes")
+      yield* schedules.tick
+      expect((yield* queued).slice(32)).toEqual([
+        Schedule.OccurrenceID.create(earlier.id, 120_000),
+        Schedule.OccurrenceID.create(later.id, 180_000),
+      ])
+    }),
+  )
+
+  it.effect("a fully reserved catchup does not starve later work in the same Session", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const held = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        missed: "all",
+        limit: 1,
+        action: { type: "prompt", prompt: "held" },
+      })
+      yield* schedules.tick
+      const later = yield* schedules.create({
+        sessionID,
+        when: { type: "in", in: "3 minutes" },
+        action: { type: "prompt", prompt: "later" },
+      })
+      yield* TestClock.adjust("3 minutes")
+      yield* schedules.tick
+      expect(yield* queued).toEqual([
+        Schedule.OccurrenceID.create(held.id, 0),
+        Schedule.OccurrenceID.create(later.id, 180_000),
+      ])
+      expect(yield* schedules.get(held.id)).toMatchObject({ runCount: 1, deliveredCount: 0 })
+      expect((yield* schedules.get(held.id)).nextDueAt).toEqual(DateTime.makeUnsafe(60_000))
+    }),
+  )
+
+  it.effect("safe resume finishes a Stop-failed one-shot but still fires an unattempted one late", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const create = (prompt: string) =>
+        schedules.create({ sessionID, when: { type: "in", in: "1 minute" }, action: { type: "prompt", prompt } })
+      const stopped = yield* create("stopped")
+      const paused = yield* create("paused")
+      yield* schedules.pause(paused.id)
+      yield* database.db.insert(SessionExecutionTable).values({
+        session_id: sessionID,
+        id: "stop",
+        lineage: "old",
+        owner: "old",
+        fence: 1,
+        desired_active: false,
+        state: "cancelled",
+        directory: enabledDirectory,
+      })
+      yield* TestClock.adjust("2 minutes")
+      yield* schedules.tick
+      expect((yield* schedules.resume(stopped.id)).status).toBe("paused")
+      yield* database.db.update(SessionExecutionTable).set({ state: "completed" })
+      const resumed = yield* schedules.resume(stopped.id)
+      expect(resumed.status).toBe("done")
+      expect(resumed.nextDueAt).toBeUndefined()
+      yield* schedules.resume(paused.id)
+      yield* schedules.tick
+      expect(yield* queued).toEqual([Schedule.OccurrenceID.create(paused.id, 60_000)])
+      expect((yield* schedules.history({ sessionID, scheduleID: stopped.id })).items).toMatchObject([
+        { id: Schedule.OccurrenceID.create(stopped.id, 60_000), status: "failed" },
+      ])
+    }),
+  )
+
+  it.effect("Stop survives file reopen and requires safe explicit resume", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped("f035-stop-")
+      const path = `${directory.path}/schedule.sqlite`
+      const id = yield* Effect.gen(function* () {
+        const schedules = yield* setup()
+        const database = yield* Database.Service
+        const schedule = yield* schedules.create({
+          sessionID,
+          when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+          action: { type: "prompt", prompt: "stop" },
+        })
+        yield* database.db.insert(SessionExecutionTable).values({
+          session_id: sessionID,
+          id: "stop",
+          lineage: "old",
+          owner: "old",
+          fence: 1,
+          desired_active: false,
+          state: "cancelled",
+          directory: enabledDirectory,
+        })
+        yield* schedules.tick
+        expect(yield* schedules.get(schedule.id)).toMatchObject({ status: "paused", runCount: 0 })
+        return schedule.id
+      }).pipe(Effect.provide(graph(path).pipe(Layer.fresh)), Effect.scoped)
+      yield* TestClock.adjust("61 seconds")
+      yield* Effect.gen(function* () {
+        const schedules = yield* Schedule.Service
+        const database = yield* Database.Service
+        expect((yield* schedules.history({ sessionID, scheduleID: id })).items).toMatchObject([{ status: "failed" }])
+        expect((yield* schedules.resume(id)).status).toBe("paused")
+        yield* database.db.update(SessionExecutionTable).set({ state: "completed" })
+        yield* database.db.insert(SessionQueueControlTable).values({ session_id: sessionID, blocked: true })
+        expect((yield* schedules.resume(id)).status).toBe("paused")
+        yield* database.db.update(SessionQueueControlTable).set({ blocked: false })
+        yield* schedules.update(id, { action: { type: "prompt", prompt: "edited" } })
+        yield* schedules.tick
+        expect(yield* queued).toEqual([])
+        expect((yield* schedules.resume(id)).nextDueAt).toEqual(DateTime.makeUnsafe(120_000))
+        yield* TestClock.adjust("59 seconds")
+        yield* schedules.tick
+        expect(yield* queued).toEqual([Schedule.OccurrenceID.create(id, 120_000)])
+      }).pipe(Effect.provide(graph(path).pipe(Layer.fresh)), Effect.scoped)
+    }),
+  )
+
+  it.effect("freezes saved selection rather than the routed model", () =>
+    Effect.gen(function* () {
+      const schedules = yield* setup()
+      const database = yield* Database.Service
+      const model = Model.Ref.make({ id: Model.ID.make("saved"), providerID: Provider.ID.make("synthetic") })
+      yield* database.db.update(SessionTable).set({ model, agent: Agent.defaultID })
+      const schedule = yield* schedules.create({
+        sessionID,
+        when: { type: "interval", amount: 1, unit: "minutes", immediate: true, tz: "UTC" },
+        action: { type: "prompt", prompt: "saved" },
+      })
+      yield* schedules.tick
+      const selection = { agent: Agent.defaultID, model: { ...model, variant: "default" } }
+      expect(yield* queueItem(Schedule.OccurrenceID.create(schedule.id, 0))).toMatchObject({ payload: selection })
+      expect((yield* schedules.history({ sessionID, scheduleID: schedule.id })).items).toMatchObject([{ selection }])
     }),
   )
 

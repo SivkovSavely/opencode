@@ -42,7 +42,7 @@ import { SessionStore } from "./store.js"
 import { SubagentJob } from "./subagent-job.js"
 import { toSessionError } from "./to-session-error.js"
 
-import { Service } from "./queue-materializer-service.js"
+import { Service, Unavailable } from "./queue-materializer-service.js"
 export { Service, type Interface } from "./queue-materializer-service.js"
 
 const layer = Layer.effect(
@@ -129,7 +129,13 @@ const layer = Layer.effect(
         if (!session) return yield* new SessionQueueStore.Error({ code: "not-found", message: "Session not found" })
         yield* selection(session, request.payload, choice)
       }),
-      prepare: Effect.fn("SessionQueue.prepare")(function* ({ entry, messageID, selection: authored }) {
+      prepare: Effect.fn("SessionQueue.prepare")(function* ({
+        entry,
+        messageID,
+        selection: authored,
+        scheduled,
+        cached,
+      }) {
         yield* ManagedInput.assert({ selection: authored }).pipe(
           Effect.andThen(ManagedInput.assert(entry.payload)),
           Effect.mapError(
@@ -167,6 +173,24 @@ const layer = Layer.effect(
             ...(payload.kind === "shell" ? { command: payload.command } : {}),
           }
         const choice = SessionQueueSelection.authored(payload, authored)
+        // Only selection failures before prompt expansion are safe to retry.
+        const frozen =
+          scheduled && payload.kind === "prompt"
+            ? yield* selection(session, payload, choice).pipe(
+                Effect.mapError((error) => new Unavailable(error.message)),
+              )
+            : undefined
+        if (cached && frozen) {
+          const saved = cached.selection
+          if (
+            saved.agent !== frozen.agent ||
+            saved.model.id !== frozen.model.id ||
+            saved.model.providerID !== frozen.model.providerID ||
+            saved.model.variant !== frozen.model.variant
+          )
+            return yield* Effect.fail(new Unavailable("Prepared prompt differs from the scheduled selection"))
+          return cached
+        }
         if (payload.kind === "command" && choice.model) yield* selection(session, payload, choice)
         const command =
           payload.kind === "command"
@@ -187,12 +211,8 @@ const layer = Layer.effect(
                 },
               })
             : undefined
-        const target = yield* selection(
-          session,
-          { ...payload, agent: command?.agent ?? payload.agent },
-          choice,
-          command,
-        )
+        const target =
+          frozen ?? (yield* selection(session, { ...payload, agent: command?.agent ?? payload.agent }, choice, command))
         const parent = command?.task ? yield* selection(session, payload) : target
         const item = yield* SessionPrompt.prepare({
           session,

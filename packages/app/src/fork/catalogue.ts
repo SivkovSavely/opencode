@@ -332,9 +332,9 @@ export const copy = {
   "fork.F035.title": "Schedule recurring prompts in a session",
   "fork.F035.upstream": "v2.5.1 includes automations, not this recurring queue for an existing root session.",
   "fork.F035.change":
-    "Schedule by interval, local calendar or cron. The server checks session activity before admission, distinguishes accepted from delivered prompts and does not automatically repeat uncertain occurrences.",
+    "Schedule by interval, calendar or cron. Preview local times alongside UTC. Prompts enter each session in due order and retain their captured model and variant. If that choice disappears, delivery waits instead of switching models. History distinguishes accepted from delivered work.",
   "fork.F035.usage":
-    "Enable experimental.schedules: true on the server. In a root session open /schedules, preview a weekday prompt at 09:00 in your time zone and save. Only idle rules can defer. Catch-up defaults to the latest missed slot; choose all or none instead. Check history before retrying. Deleting stops future admissions only.",
+    "Enable experimental.schedules: true on the server. In a root session open /schedules, preview a weekday prompt at 09:00 in your time zone and save. Only idle rules can defer. Catch-up defaults to the latest missed slot; choose all or none instead. After Stop, clear the session and queue blocks before resuming a paused schedule. Deleting stops future admissions only.",
 
   "fork.F011.title": "Wait for quota resets or retry now",
   "fork.F011.upstream": "v2.5.1 normally retries up to ten times and caps provider-requested delays at 15 minutes.",

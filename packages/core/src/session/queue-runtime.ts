@@ -30,6 +30,7 @@ type Options = { readonly wake?: boolean }
 type State = {
   epoch: number
   active?: string
+  held?: string
   recovery: boolean
   flush?: Set<string>
   operations: Set<Fence>
@@ -269,6 +270,26 @@ const layer = Layer.effect(
         return yield* fail("Queue association is no longer an attached pending steer")
       return [SessionEvent.InboxCancelled, { sessionID: scope.sessionID, inboxID: id }] as const
     })
+    const prepare = Effect.fn("SessionQueue.prepareClaim")(function* (
+      scope: Scope,
+      fence: Fence,
+      entry: SessionQueue.Entry,
+      row: Effect.Success<ReturnType<typeof store.read>>,
+      messageID: SessionMessage.ID,
+    ) {
+      if (row.prepared && !row.scheduled) return row.prepared
+      return yield* materializer(scope.sessionID, (service) =>
+        service
+          .prepare({ entry, messageID, selection: row.selection, scheduled: row.scheduled, cached: row.prepared })
+          .pipe(
+            Effect.catch((error) =>
+              error instanceof SessionQueueMaterializer.Unavailable
+                ? store.defer(scope, { ...fence, id: entry.id, reason: error.message }).pipe(Effect.as(undefined))
+                : Effect.fail(error),
+            ),
+          ),
+      )
+    })
     const prepareVisible = Effect.fn("SessionQueue.prepareVisible")(function* (
       scope: Scope,
       id: string,
@@ -289,11 +310,8 @@ const layer = Layer.effect(
         if (!claimed) return yield* fail("Another queue preparation owns this Session")
         const nativeID = messageID(scope.sessionID, id, before.attempt)
         yield* collision(nativeID)
-        const prepared =
-          before.prepared ??
-          (yield* materializer(scope.sessionID, (service) =>
-            service.prepare({ entry: claimed, messageID: nativeID, selection: before.selection }),
-          ))
+        const prepared = yield* prepare(scope, fence, claimed, before, nativeID)
+        if (!prepared) return yield* fail("Scheduled selection unavailable")
         yield* guard
         const staged = yield* admission(scope, prepared.kind)
         const prefix: Bus.PublishInput[] = staged?.to
@@ -362,6 +380,7 @@ const layer = Layer.effect(
       const snapshot = yield* store.snapshot(yield* scopeFor(sessionID))
       if (snapshot.items.some((entry) => entry.state === "claimed" || entry.effect === "unconfirmed")) return false
       const current = state(sessionID)
+      if (current.active && current.held === current.active) return false
       return snapshot.items.some(
         (entry) =>
           entry.state === "pending" &&
@@ -407,11 +426,11 @@ const layer = Layer.effect(
       const nativeID = row.message_id ?? messageID(sessionID, row.id, row.attempt)
       yield* guard
       if (!row.message_id) yield* collision(nativeID)
-      const prepared =
-        row.prepared ??
-        (yield* materializer(sessionID, (service) =>
-          service.prepare({ entry: claimed, messageID: nativeID, selection: row.selection }),
-        ))
+      const prepared = yield* prepare(scope, fence, claimed, row, nativeID)
+      if (!prepared) {
+        current.held = active
+        return { prompt: false, delivered: false }
+      }
       const effect = prepared.kind === "shell" || prepared.kind === "compact" || Boolean(prepared.tasks?.length)
       let rejected = false
       const admit = checkpoint.pipe(

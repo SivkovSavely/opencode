@@ -2,7 +2,7 @@ export * as SessionQueueStore from "./queue-store.js"
 
 import { ManagedInput } from "./managed-input.js"
 
-import { asc, eq, inArray, sql } from "drizzle-orm"
+import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { Clock, Effect, Schema } from "effect"
 import { SessionQueue } from "@opencode/schema/session-queue"
 import type { Project } from "@opencode/schema/project"
@@ -24,6 +24,7 @@ import type { SessionMessage } from "./message.js"
 import { AfterCommit } from "../database/after-commit.js"
 import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
 import { ScheduleOccurrence } from "../schedule/occurrence.js"
+import { ScheduleOccurrenceTable } from "../schedule/sql.js"
 
 export interface Scope {
   readonly sessionID: SessionSchema.ID
@@ -540,7 +541,6 @@ export function make(
         .values({ message_id: messageID, entry_id: id, session_id: scope.sessionID })
         .run()
         .pipe(Effect.orDie)
-    yield* ScheduleOccurrence.delivered(db, scope.sessionID, messageID)
   })
 
   const deliver = Effect.fn("SessionQueue.deliver")(
@@ -577,6 +577,7 @@ export function make(
             .where(eq(SessionQueueEntryTable.id, row.id))
             .run()
             .pipe(Effect.orDie)
+          if (input.messageID) yield* ScheduleOccurrence.delivered(db, scope.sessionID, input.messageID)
           yield* bump(scope.sessionID)
         }),
       ),
@@ -585,9 +586,20 @@ export function make(
   const read = Effect.fn("SessionQueue.read")(function* (scope: Scope, id: string) {
     yield* checkScope(scope)
     const row = yield* lookup(scope, id)
+    const occurrence =
+      row.payload.kind === "prompt" &&
+      (yield* db
+        .select({ status: ScheduleOccurrenceTable.status })
+        .from(ScheduleOccurrenceTable)
+        .where(ScheduleOccurrence.linked(scope.sessionID, id))
+        .get()
+        .pipe(Effect.orDie))
     return {
       ...row,
-      selection: admission(row.identity).selection,
+      scheduled: !!occurrence,
+      selection: occurrence
+        ? { model: row.payload.model, variant: row.payload.model.variant ?? null }
+        : admission(row.identity).selection,
       prepared: row.prepared === null ? undefined : Schema.decodeUnknownSync(SessionQueuePrepared.Info)(row.prepared),
     }
   })
@@ -638,10 +650,7 @@ export function make(
   const defer = Effect.fn("SessionQueue.defer")(
     (
       scope: Scope,
-      input: Fence & {
-        readonly id: string
-        readonly prepared: SessionQueuePrepared.Info
-      },
+      input: Fence & { readonly id: string } & ({ prepared: SessionQueuePrepared.Info } | { reason: string }),
     ) =>
       transact(
         Effect.gen(function* () {
@@ -649,13 +658,31 @@ export function make(
           const row = yield* lookup(scope, input.id)
           if (row.state !== "claimed" || row.owner !== input.owner || row.intent !== input.intent)
             return yield* new Error({ code: "conflict", message: "Queue reservation changed before deferral" })
+          if ("reason" in input) {
+            if (row.effect !== null || row.payload.kind !== "prompt")
+              return yield* new Error({ code: "conflict", message: "Unsafe schedule deferral" })
+            const held = yield* db
+              .update(ScheduleOccurrenceTable)
+              .set({ reason: input.reason, time_updated: yield* Clock.currentTimeMillis })
+              .where(
+                and(
+                  ScheduleOccurrence.linked(scope.sessionID, row.id),
+                  inArray(ScheduleOccurrenceTable.status, ["accepted", "uncertain"]),
+                ),
+              )
+              .returning({ id: ScheduleOccurrenceTable.id })
+              .get()
+              .pipe(Effect.orDie)
+            if (!held) return yield* new Error({ code: "conflict", message: "Schedule reservation changed" })
+          }
           yield* db
             .update(SessionQueueEntryTable)
             .set({
               state: "pending",
               owner: null,
               intent: null,
-              prepared: Schema.encodeSync(SessionQueuePrepared.Info)(input.prepared),
+              prepared:
+                "prepared" in input ? Schema.encodeSync(SessionQueuePrepared.Info)(input.prepared) : row.prepared,
             })
             .where(eq(SessionQueueEntryTable.id, row.id))
             .run()

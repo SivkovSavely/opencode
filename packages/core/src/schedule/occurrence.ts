@@ -10,6 +10,9 @@ import { SessionQueueEntryTable, SessionQueueMessageTable } from "../session/que
 import { ScheduleOccurrenceTable, ScheduleTable } from "./sql.js"
 import type { SessionQueueProcess } from "../session/queue-process.js"
 
+export const linked = (sessionID: SessionSchema.ID, id: string) =>
+  and(eq(ScheduleOccurrenceTable.session_id, sessionID), eq(ScheduleOccurrenceTable.queue_id, id))
+
 /** SQL-only: called in the native message/queue writer transaction, in either association order. */
 export const delivered = Effect.fn("ScheduleOccurrence.delivered")(function* (
   db: Database.Interface["db"],
@@ -27,6 +30,14 @@ export const delivered = Effect.fn("ScheduleOccurrence.delivered")(function* (
       ),
     )
     .innerJoin(
+      SessionQueueEntryTable,
+      and(
+        eq(SessionQueueEntryTable.id, SessionQueueMessageTable.entry_id),
+        eq(SessionQueueEntryTable.session_id, SessionQueueMessageTable.session_id),
+        eq(SessionQueueEntryTable.message_id, SessionQueueMessageTable.message_id),
+      ),
+    )
+    .innerJoin(
       SessionMessageTable,
       and(
         eq(SessionMessageTable.id, SessionQueueMessageTable.message_id),
@@ -38,7 +49,7 @@ export const delivered = Effect.fn("ScheduleOccurrence.delivered")(function* (
         eq(SessionMessageTable.id, messageID),
         eq(SessionMessageTable.session_id, sessionID),
         eq(SessionMessageTable.type, "user"),
-        ne(ScheduleOccurrenceTable.status, "delivered"),
+        inArray(ScheduleOccurrenceTable.status, ["accepted", "uncertain"]),
       ),
     )
     .all()
@@ -153,14 +164,13 @@ export const reconcile = Effect.fn("ScheduleOccurrence.reconcile")(function* (
       owners.get(queued.owner) === "live"
     )
       continue
+    const deleted = queued?.session_id === item.session_id && queued.state === "deleted"
+    if (!deleted && item.status === "uncertain") continue
     yield* db
       .update(ScheduleOccurrenceTable)
       .set({
-        status: queued?.session_id === item.session_id && queued.state === "deleted" ? "discarded" : "uncertain",
-        reason:
-          queued?.state === "deleted"
-            ? "Queue item deleted before delivery"
-            : "No conclusive native user delivery evidence",
+        status: deleted ? "discarded" : "uncertain",
+        reason: deleted ? "Queue item deleted before delivery" : "No conclusive native user delivery evidence",
         time_updated: now,
       })
       .where(and(eq(ScheduleOccurrenceTable.id, item.id), ne(ScheduleOccurrenceTable.status, "delivered")))

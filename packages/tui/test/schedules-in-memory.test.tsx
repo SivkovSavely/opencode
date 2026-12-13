@@ -76,26 +76,38 @@ test("schedule dialog previews, creates, edits, shows history and deletes agains
   setup.mockInput.pressArrow("down")
   setup.mockInput.pressEnter()
   await setup.waitForFrame(() => setup.renderer.currentFocusedRenderable instanceof TextareaRenderable)
-  await setup.mockInput.pasteBracketedText("first prompt")
+  const prompt = "first prompt\n\n  second line"
+  await setup.mockInput.pasteBracketedText(prompt)
   setup.mockInput.pressEscape()
   setup.mockInput.pressKey("s", { ctrl: true })
   await setup.waitForFrame((frame) => frame.includes("first prompt") && frame.includes("n new"))
-  expect(rows[0].action.prompt).toBe("first prompt")
+  expect(rows[0].action.prompt).toBe(prompt)
+  rows[0] = {
+    ...rows[0],
+    tz: "America/New_York",
+    when: { type: "calendar", rule: { type: "daily" }, hour: 19, minute: 1, tz: "America/New_York" },
+    name: "Eastern",
+  }
+  setup.mockInput.pressKey("r")
+  await setup.waitForFrame((frame) => frame.includes("Eastern") && frame.includes("n new"))
   setup.mockInput.pressEnter()
   await setup.waitForFrame((frame) => frame.includes("Prompt: first prompt"))
+  setup.mockInput.pressKey("p", { ctrl: true })
+  await setup.waitForFrame((frame) => frame.includes("1970-01-01T00:01:00.000Z"))
+  expect(setup.captureCharFrame()).toContain("1969-12-31 19:01:00 America/New_York")
   setup.mockInput.pressArrow("down")
   setup.mockInput.pressEnter()
   await setup.waitForFrame(() => setup.renderer.currentFocusedRenderable instanceof TextareaRenderable)
-  await setup.mockInput.pasteBracketedText(" edited")
+  await setup.mockInput.pasteBracketedText(" edited\nthird line")
   setup.mockInput.pressEscape()
   setup.mockInput.pressKey("s", { ctrl: true })
-  await setup.waitForFrame((frame) => frame.includes("edited") && frame.includes("n new"))
-  expect(rows[0].action.prompt).toContain("edited")
+  await setup.waitForFrame((frame) => frame.includes("Eastern") && frame.includes("n new"))
+  expect(rows[0].action.prompt).toBe(`${prompt} edited\nthird line`)
   setup.mockInput.pressKey("h")
   await setup.waitForFrame((frame) => frame.includes("sch_fixture") && frame.includes("m older"))
   setup.mockInput.pressEscape()
   await setup.waitForFrame((frame) => frame.includes("n new"))
-  rows.push({ ...rows[0], id: "sch_other", action: { type: "prompt", prompt: "other prompt" } })
+  rows.push({ ...rows[0], id: "sch_other", name: "", action: { type: "prompt", prompt: "other prompt" } })
   setup.mockInput.pressKey("r")
   await refreshing.promise
   try {
