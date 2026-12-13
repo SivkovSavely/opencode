@@ -1,5 +1,12 @@
 export const catalogue = [
   {
+    ids: ["F056"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "Desktop"],
+    area: "composer",
+  },
+  {
     ids: ["F050"],
     change: "altered",
     implementation: "source",
@@ -233,6 +240,10 @@ export const catalogue = [
 ] as const
 
 export const copy = {
+  "fork.F056.title": "Recognize repeat image pastes",
+  "fork.F056.upstream": "Without browser digest support, drafts use random identifiers for inline files.",
+  "fork.F056.change": "The composer and saved draft use the same SHA-256 fingerprint, even without WebCrypto.",
+  "fork.F056.usage": "Paste the same clipboard image twice. It stays one attachment even if the clipboard renames it. Edited bytes count as a different image.",
   "fork.F050.title": "Reload configuration while idle",
   "fork.F050.upstream": "The native reload discards cached locations before rebuilding them, even during active work.",
   "fork.F050.change":

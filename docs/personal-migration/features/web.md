@@ -113,7 +113,7 @@ V1 `0c52a3fb8f`: `session-ui/src/components/{markdown-link.ts,markdown-cache.tsx
 
 ## F056
 
-**Attachment identity without SubtleCrypto** | Provisional deterministic identity gap, not a transport change.
+**Attachment identity without SubtleCrypto** | T23 implemented in App persistence and composer. R01–07: 116 persistence and 333 composer tests passed, including digest failure, restored and queued bytes and delayed multi-image placement after edits. No transport change. App declaration diagnostics remain.
 
 V1 `ca8130c0cb`: `session-ui/src/attachment-id.ts`, `app/src/utils/draft-store.ts`, `session-ui/src/v2/components/prompt-input/attachments.ts`. Share F036 structured parts; validate F020/F053.
 

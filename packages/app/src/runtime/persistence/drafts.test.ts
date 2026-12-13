@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
 import {
   blobDataUrl,
+  createBlobReference,
+  createBrowserDraftStore,
   createDraftStore,
   draftTextChunk,
   draftTextThreshold,
@@ -50,6 +52,102 @@ function memoryDriver() {
     },
   }
 }
+
+describe("inline attachment identity", () => {
+  const original = Object.getOwnPropertyDescriptor(crypto, "subtle")
+  const database = Object.getOwnPropertyDescriptor(globalThis, "indexedDB")
+
+  afterEach(() => {
+    jest.useRealTimers()
+
+    if (original) Object.defineProperty(crypto, "subtle", original)
+    else globalThis.Reflect.deleteProperty(crypto, "subtle")
+
+    if (database) Object.defineProperty(globalThis, "indexedDB", database)
+    else globalThis.Reflect.deleteProperty(globalThis, "indexedDB")
+  })
+
+  test("browser writes use the transient digest and cannot publish an aborted write", async () => {
+    jest.useFakeTimers()
+    const blobs = new Map<string, Blob>()
+
+    const open = Object.assign(new EventTarget(), {
+      result: {
+        transaction: () => {
+          const tx = Object.assign(new EventTarget(), {
+            error: new Error("write aborted"),
+            objectStore: () => ({
+              getAll: () => {
+                queueMicrotask(() => tx.dispatchEvent(new Event("complete")))
+
+                return new EventTarget()
+              },
+              put: (blob: Blob, key: string) => {
+                const abort = blobs.size > 0
+
+                if (!abort) blobs.set(key, blob)
+                queueMicrotask(() => tx.dispatchEvent(new Event(abort ? "abort" : "complete")))
+              },
+            }),
+          })
+
+          return tx
+        },
+      },
+    })
+
+    Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: { open: () => open } })
+    const store = createBrowserDraftStore()
+    open.dispatchEvent(new Event("success"))
+    const image = new Blob(["hello"], { type: "image/png" })
+    const ref = await createBlobReference(image)
+    Object.defineProperty(crypto, "subtle", { configurable: true, value: undefined })
+    expect(await store.putBlob(image)).toEqual(ref)
+    expect(await blobs.get(ref.id)?.text()).toBe("hello")
+    await expect(store.putBlob(new Blob(["edited"]))).rejects.toThrow("write aborted")
+  })
+
+  test("without subtle, renamed images keep the same byte digest and edits change it", async () => {
+    const files = [
+      new File(["hello"], "image.png", { type: "image/png" }),
+      new File(["hello"], "copy.jpg", { type: "image/jpeg" }),
+      new File(["edited"], "image.png", { type: "image/png" }),
+      ...[0, 55, 56, 64, 129].map((size) => new Blob([new Uint8Array(size).fill(255)], { type: "image/png" })),
+    ]
+
+    const expected = await Promise.all(files.map(createBlobReference))
+    Object.defineProperty(crypto, "subtle", { configurable: true, value: undefined })
+    const refs = await Promise.all(files.map(createBlobReference))
+    const hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    expect(refs.slice(0, 3).map((ref) => ref.id)).toEqual([
+      hello,
+      hello,
+      "1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618",
+    ])
+    expect(refs).toEqual(expected)
+  })
+
+  test("unreadable bytes cannot acquire an ID without subtle", async () => {
+    Object.defineProperty(crypto, "subtle", { configurable: true, value: undefined })
+
+    class Unreadable extends Blob {
+      override async arrayBuffer(): Promise<ArrayBuffer> {
+        throw new Error("unreadable")
+      }
+    }
+
+    await expect(createBlobReference(new Unreadable())).rejects.toThrow("unreadable")
+  })
+
+  test("a failing digest is not replaced with a software result", async () => {
+    const digest = async () => {
+      throw new Error("digest failed")
+    }
+
+    Object.defineProperty(crypto, "subtle", { configurable: true, value: { digest } })
+    await expect(createBlobReference(new Blob(["hello"]))).rejects.toThrow("digest failed")
+  })
+})
 
 const large = "x".repeat(draftTextThreshold)
 

@@ -1,6 +1,7 @@
 import type { AsyncStorage } from "@solid-primitives/storage"
 import { Option, Schema } from "effect"
 import { mediaHashFromUri } from "@/runtime/server/media"
+import { sha256 } from "./sha256"
 import {
   createDraftRetentionState,
   isCurrentSave,
@@ -177,9 +178,11 @@ function imageIDs(value: unknown, into = new Set<string>()): Set<string> {
 }
 
 async function blobID(blob: Blob) {
-  const bytes = crypto.subtle
-    ? new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()))
-    : crypto.getRandomValues(new Uint8Array(16))
+  const data = await blob.arrayBuffer()
+  const subtle = globalThis.crypto?.subtle
+
+  if (!subtle?.digest) return sha256(data)
+  const bytes = new Uint8Array(await subtle.digest("SHA-256", data))
 
   const id = Array.from(bytes)
     .map((byte) => byte.toString(16).padStart(2, "0"))
@@ -392,8 +395,7 @@ export function createDraftStore(driver: Driver, options: { grace?: number } = {
   }
 
   // Upload the bytes behind `ids` again and return the ids they were stored under. Ids are
-  // usually content hashes and come back unchanged, but a store without WebCrypto assigns fresh
-  // ones, so callers must rename references rather than assume.
+  // usually content hashes, but older clients without WebCrypto assigned random ids.
   const restore = async (ids: readonly string[], sources: Sources, pin: Pin) => {
     const renamed = new Map<string, string>()
     await Promise.all(
@@ -580,6 +582,7 @@ export function createBrowserDraftStore(): DraftStore {
     return new Promise<void>((resolve, reject) => {
       transaction.addEventListener("complete", () => resolve())
       transaction.addEventListener("error", () => reject(transaction.error))
+      transaction.addEventListener("abort", () => reject(transaction.error))
     })
   }
 

@@ -65,19 +65,29 @@ export function createComposerAttachments(
 
   type AddOptions = {
     clipboard?: boolean
-    paste?: boolean
     snapshot?: { text: string; cursor: number }
   }
 
-  const canMentionPaste = (target: NonNullable<ReturnType<typeof capture>>, mime: string, options?: AddOptions) => {
-    if (!options?.paste || !mime.startsWith("image/")) return false
+  const mentionPaste = (
+    target: NonNullable<ReturnType<typeof capture>>,
+    attachment: ImageAttachmentPart | PathAttachmentPart,
+    options?: AddOptions,
+    next = target.prompt.current(),
+  ) => {
+    if (!options?.snapshot || !attachment.mime.startsWith("image/")) return false
 
     if (input.shouldMentionPaste && !input.shouldMentionPaste()) return false
 
-    if (!options.snapshot) return true
     const cursor = target.prompt.cursor() ?? target.cursor
 
-    return inlineText(target.prompt.current()) === options.snapshot.text && cursor === options.snapshot.cursor
+    if (cursor !== options.snapshot.cursor || inlineText(target.prompt.current()) !== options.snapshot.text)
+      return false
+
+    const inserted = insertAttachmentMention(next, cursor, attachment)
+    options.snapshot = { text: inlineText(inserted.prompt), cursor: inserted.cursor }
+    target.prompt.set(inserted.prompt, inserted.cursor)
+
+    return true
   }
 
   // Media the model reads natively travels inline with the prompt, so its bytes live in the draft
@@ -85,6 +95,7 @@ export function createComposerAttachments(
   // tools open; those bytes never enter the store, and never get base64-encoded into the request.
   const add = async (file: File, target = capture(), options?: AddOptions) => {
     if (!target) return false
+
     const mime = await attachmentMime(file)
     const destination = input.destination()
 
@@ -94,11 +105,7 @@ export function createComposerAttachments(
     if (destination.local && sourcePath)
       return addPath(target, { filename: file.name, mime, path: sourcePath }, options)
 
-    const snapshot = options?.paste
-      ? { text: inlineText(target.prompt.current()), cursor: target.prompt.cursor() ?? target.cursor }
-      : undefined
-
-    void stage(file, mime, target, destination, options ? { ...options, snapshot } : undefined)
+    void stage(file, mime, target, destination, options)
 
     return true
   }
@@ -109,16 +116,9 @@ export function createComposerAttachments(
     options?: AddOptions,
   ) => {
     const next = [...target.prompt.current(), attachment]
-    const cursor = target.prompt.cursor() ?? target.cursor
 
-    if (canMentionPaste(target, attachment.mime, options)) {
-      const inserted = insertAttachmentMention(next, cursor, attachment)
-      target.prompt.set(inserted.prompt, inserted.cursor)
-
-      return
-    }
-
-    target.prompt.set(next, cursor)
+    if (!mentionPaste(target, attachment, options, next))
+      target.prompt.set(next, target.prompt.cursor() ?? target.cursor)
   }
 
   const addInline = async (
@@ -144,15 +144,7 @@ export function createComposerAttachments(
       )
 
     if (existing) {
-      if (canMentionPaste(target, existing.mime, options)) {
-        const cursor = target.prompt.cursor() ?? target.cursor
-        const inserted = insertAttachmentMention(target.prompt.current(), cursor, existing)
-        target.prompt.set(inserted.prompt, inserted.cursor)
-
-        return true
-      }
-
-      input.duplicate()
+      if (!mentionPaste(target, existing, options)) input.duplicate()
 
       return true
     }
@@ -173,15 +165,7 @@ export function createComposerAttachments(
       .find((part): part is PathAttachmentPart => part.type === "path" && part.path === attachment.path)
 
     if (existing) {
-      if (canMentionPaste(target, existing.mime, options)) {
-        const cursor = target.prompt.cursor() ?? target.cursor
-        const inserted = insertAttachmentMention(target.prompt.current(), cursor, existing)
-        target.prompt.set(inserted.prompt, inserted.cursor)
-
-        return true
-      }
-
-      input.duplicate()
+      if (!mentionPaste(target, existing, options)) input.duplicate()
 
       return true
     }
@@ -214,18 +198,27 @@ export function createComposerAttachments(
 
   // Callers start this without awaiting it, so a failure (for example a blob write on a full disk)
   // is reported through onError instead of escaping as an unhandled rejection.
-  const addAttachments = (files: File[], target = capture(), options?: AddOptions) =>
-    files
+  const addAttachments = (files: File[], target = capture(), options?: { clipboard?: boolean; paste?: boolean }) => {
+    if (!target) return Promise.resolve(false)
+
+    const batch: AddOptions = { clipboard: options?.clipboard }
+
+    if (options?.paste) {
+      batch.snapshot = { text: inlineText(target.prompt.current()), cursor: target.prompt.cursor() ?? target.cursor }
+    }
+
+    return files
       .reduce(async (result, file) => {
         const previous = await result
 
-        return (await add(file, target, options)) || previous
+        return (await add(file, target, batch)) || previous
       }, Promise.resolve(false))
       .catch((error) => {
         input.onError(error)
 
         return false
       })
+  }
 
   const handlePaste = async (event: ClipboardEvent) => {
     const clipboardData = event.clipboardData
