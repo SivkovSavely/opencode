@@ -3651,6 +3651,45 @@ export type ExperimentalHandoffRecoverInput = {
   readonly recoveryRevision: string
   readonly descendantDigest: string
   readonly mode?: "same-action/1" | "notice-and-continue/1" | undefined
+  readonly legacyResourceApproval?:
+    | {
+        readonly path: string
+        readonly sha256: string
+        readonly content: {
+          readonly version: 1
+          readonly expected: {
+            readonly queueID: string
+            readonly userMessageID: string
+            readonly ownerLineage: string
+            readonly ownerInstance: string
+            readonly fence: number
+            readonly revision: number
+            readonly contextDigest: string
+          }
+          readonly expectedRecoveryRevision: string
+          readonly expectedDescendantDigest: string
+          readonly resources: ReadonlyArray<{
+            readonly profile: "systemd-user-scope-wait-status/1"
+            readonly sessionID: string
+            readonly assistantMessageID: string
+            readonly partID: string
+            readonly resourceRef?: string | undefined
+            readonly callID: string
+            readonly tool: string
+            readonly commandSHA256: string
+            readonly unit: string
+            readonly invocationID: string
+            readonly host: string
+            readonly bootID: string
+            readonly unitStarted: true
+            readonly unitClosed: true
+            readonly historicalSourceUnproven: true
+            readonly pidDeathUnproven: true
+            readonly evidenceSHA256: ReadonlyArray<string>
+          }>
+        }
+      }
+    | undefined
 }
 export type ExperimentalHandoffRecoverOutput = {
   readonly sessionID: Session.ID

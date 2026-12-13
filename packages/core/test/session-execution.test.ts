@@ -1,5 +1,5 @@
 import type { FileSystem } from "@opencode/core/filesystem"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { AIError, TransportError } from "@opencode/ai/effect"
 import { Money } from "@opencode/schema/money"
 import { Database } from "@opencode/core/database/database"
@@ -2467,6 +2467,32 @@ describe("SessionExecution lifecycle", () => {
         }
       }),
     )
+
+  it.live("guarded handoff preparation does not delay drain or transfer after shutdown", () =>
+    Effect.gen(function* () {
+      const { sessionID, ownership } = yield* crashedHandoff
+      const input = yield* transfer(sessionID)
+      const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), () => Effect.die("unexpected run"))
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* execution.configureRuntime(false)
+      const preparing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const prepare = SessionHandoff.prepareRecovery
+      const spy = spyOn(SessionHandoff, "prepareRecovery").mockImplementationOnce((id, request) =>
+        prepare(id, request).pipe(
+          Effect.tap(() => Deferred.succeed(preparing, undefined)),
+          Effect.tap(() => Deferred.await(release)),
+        ),
+      )
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      const recovery = yield* execution.recoverHandoff(sessionID, input).pipe(Effect.flip, Effect.forkScoped)
+      yield* Deferred.await(preparing).pipe(Effect.timeout("2 seconds"))
+      const shutdown = yield* execution.requestRuntime("shutdown").pipe(Effect.forkScoped)
+      yield* Fiber.join(shutdown).pipe(Effect.timeout("2 seconds"), Effect.ensuring(Deferred.succeed(release, undefined)))
+      expect(yield* Fiber.join(recovery)).toMatchObject({ code: "runtime_draining" })
+      expect(yield* ownership.read(sessionID)).toMatchObject({ fence: 1 })
+    }),
+  )
 
   it.effect("guarded handoff refuses runtime drain before claiming an enrolled execution", () =>
     Effect.gen(function* () {

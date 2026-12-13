@@ -6,6 +6,7 @@ import type { RecoveryRequest } from "@opencode/schema/session-handoff"
 import type { Database } from "../database/database.js"
 import { SessionChildTable, SessionExecutionTable, SessionExecutionToolTable } from "./execution/sql.js"
 import { SessionExecutionStore } from "./execution/store.js"
+import type { Observation } from "./handoff-wait.js"
 import { HandoffAction, HandoffMember } from "./handoff.sql.js"
 import { SessionQueueProcess } from "./queue-process.js"
 import { SessionQueueControlTable } from "./queue.sql.js"
@@ -45,6 +46,7 @@ export const graph = Effect.fnUntraced(function* (
   action: typeof HandoffAction.$inferSelect,
   matches: boolean,
   mode?: RecoveryRequest["mode"],
+  wait = false,
 ) {
   const members = yield* db
     .select()
@@ -57,6 +59,7 @@ export const graph = Effect.fnUntraced(function* (
   ]
   const seen = new Set([action.session_id])
   const claims: SessionExecutionStore.Record[] = []
+  const observed: Observation[] = []
   const interrupted: (typeof SessionPartTable.$inferSelect)[] = []
   const evidence: string[] = []
   const resources: {
@@ -264,9 +267,33 @@ export const graph = Effect.fnUntraced(function* (
         !tool.state.metadata?.crashInterrupted
       )
         continue
-      if (mode && tool.name !== "subagent" && (tool.state.status === "running" || tool.state.status === "error")) {
+      if (
+        (mode || wait) &&
+        tool.name !== "subagent" &&
+        (tool.state.status === "running" || tool.state.status === "error")
+      ) {
         const metadata = tool.state.metadata
         const shell = tool.name === "shell" || tool.name === "bash"
+        if (wait) {
+          const command = tool.state.input.command
+          if (
+            !shell ||
+            typeof command !== "string" ||
+            !command ||
+            terminal ||
+            tool.state.metadata?.legacyApprovalSHA256
+          )
+            valid = false
+          else
+            observed.push({
+              sessionID: id,
+              assistantMessageID: part.message_id,
+              partID: `${part.message_id}:${tool.id}`,
+              callID: tool.id,
+              tool: tool.name,
+              command,
+            })
+        }
         const key = digest([part.message_id, tool.id])
         const row = outstanding.get(key)
         if (row && (shell || mode === "notice-and-continue/1")) {
@@ -324,9 +351,10 @@ export const graph = Effect.fnUntraced(function* (
     if (outstanding.size) valid = false
   }
   const descendantDigest = digest([members, evidence.slice(1)])
-  if (mode && !resources.length) valid = false
+  if ((mode || wait) && !resources.length) valid = false
   return {
     members,
+    observed,
     resources,
     interrupted,
     claims: claims.reverse(),

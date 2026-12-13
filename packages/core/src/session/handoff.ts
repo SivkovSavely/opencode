@@ -570,6 +570,7 @@ export const receipt = Effect.fn("SessionHandoff.receipt")(function* (sessionID:
 const submit = Effect.fnUntraced(function* (
   sessionID: SessionID,
   input: EnrollRequest | ControlRequest | RecoveryRequest | PauseRequest | ResumeRequest,
+  verifiedWait?: string,
 ) {
   const { db } = yield* Database.Service
   return yield* transaction(
@@ -691,7 +692,9 @@ const submit = Effect.fnUntraced(function* (
         const a = s.action
         if (!a || digest(input.expected) !== digest(a.identity)) return yield* refuse("stale_context")
         if (input.mode && env.OPENCODE_AGENT_RECONCILIATION !== "1") return yield* refuse("unsupported")
-        const proof = yield* graph(db, a, s.matches && s.isCurrent, input.mode)
+        const proof = yield* graph(db, a, s.matches && s.isCurrent, input.mode, !!input.legacyResourceApproval)
+        if (input.legacyResourceApproval && verifiedWait !== digest([submission, proof.observed]))
+          return yield* refuse("stale_context")
         if (input.recoveryRevision !== proof.revision || input.descendantDigest !== proof.descendantDigest)
           return yield* refuse("stale_context")
         const identity = yield* SessionQueueProcess.capture
@@ -745,8 +748,10 @@ const submit = Effect.fnUntraced(function* (
           const tool = part.data
           if (tool.type !== "tool" || (tool.state.status !== "running" && tool.state.status !== "error"))
             return yield* refuse("stale_context")
-          const message =
-            input.mode === "same-action/1"
+          const approval = tool.name !== "subagent" && input.legacyResourceApproval
+          const message = approval
+            ? "Interrupted wait. Outcome unknown; historical source and PID death unproven. Do not replay."
+            : input.mode === "same-action/1"
               ? "Unknown effect. Do not replay. Investigate without new grants and record recovery_disposition using completed evidence from this recovery epoch."
               : input.mode
                 ? "Interrupted tool. Effects remain uncertain. Do not replay. No new authorization is granted."
@@ -761,15 +766,24 @@ const submit = Effect.fnUntraced(function* (
                   ...tool.state,
                   status: "error",
                   error: tool.state.status === "error" ? tool.state.error : { type: "Interrupted", message },
-                  metadata: input.mode
+                  metadata: approval
                     ? {
                         ...tool.state.metadata,
-                        crashInterrupted: true,
-                        recoveryMode: input.mode,
+                        legacyApprovalSHA256: approval.sha256,
                         recoveryRequestID: input.requestID,
-                        recoveryFence: members[0].fence,
+                        historicalSourceUnproven: true,
+                        pidDeathUnproven: true,
+                        outcome: "unknown",
                       }
-                    : tool.state.metadata,
+                    : input.mode
+                      ? {
+                          ...tool.state.metadata,
+                          crashInterrupted: true,
+                          recoveryMode: input.mode,
+                          recoveryRequestID: input.requestID,
+                          recoveryFence: members[0].fence,
+                        }
+                      : tool.state.metadata,
                 },
               },
             })
@@ -866,12 +880,58 @@ export const control = Effect.fn("SessionHandoff.control")(function* (sessionID:
   return result
 })
 
-export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID: SessionID, input: RecoveryRequest) {
+// Coordinators with an outer admission transaction must prepare before opening their writer.
+export const prepareRecovery = Effect.fn("SessionHandoff.prepareRecovery")(function* (
+  sessionID: SessionID,
+  input: RecoveryRequest,
+) {
   const decoded = Schema.decodeUnknownOption(RecoveryRequest, strict)(input)
   if (Option.isNone(decoded)) return yield* refuse("invalid_request")
-  const result = yield* submit(sessionID, decoded.value)
+  const request = decoded.value
+  if (!request.legacyResourceApproval) return transfer(sessionID, request)
+  const { db } = yield* Database.Service
+  const candidate = yield* transaction(
+    db,
+    Effect.gen(function* () {
+      const root = yield* session(db, sessionID)
+      const submission = digest([sessionID, root.directory, request])
+      const retry = yield* stored(db, request.requestID)
+      if (retry) {
+        if (retry.submission !== submission || retry.receipt.kind !== "recovery")
+          return yield* refuse("request_id_conflict")
+        return
+      }
+      const s = yield* snapshot(db, sessionID, request.expected)
+      if (!s.action || digest(s.action.identity) !== digest(request.expected)) return yield* refuse("stale_context")
+      const proof = yield* graph(db, s.action, s.matches && s.isCurrent, undefined, true)
+      if (request.recoveryRevision !== proof.revision || request.descendantDigest !== proof.descendantDigest)
+        return yield* refuse("stale_context")
+      if (!proof.eligible) return yield* refuse("recovery_blocked")
+      return { observed: proof.observed, binding: digest([submission, proof.observed]) }
+    }),
+    false,
+  )
+  if (!candidate) return transfer(sessionID, request)
+  const verified = yield* Effect.tryPromise({
+    try: async () => {
+      const { verify } = await import("./handoff-wait.js")
+      return verify(request, candidate.observed)
+    },
+    catch: () => refuse("unresolved_resource"),
+  })
+  if (!verified) return yield* refuse("unresolved_resource")
+  return transfer(sessionID, request, candidate.binding)
+})
+
+const transfer = Effect.fnUntraced(function* (sessionID: SessionID, input: RecoveryRequest, verifiedWait?: string) {
+  const result = yield* submit(sessionID, input, verifiedWait)
   if (result.kind !== "recovery") return yield* refuse("request_id_conflict")
   return result
+})
+
+export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID: SessionID, input: RecoveryRequest) {
+  const commit = yield* prepareRecovery(sessionID, input)
+  return yield* commit
 })
 
 export const pause = Effect.fn("SessionHandoff.pause")(function* (sessionID: SessionID, input: PauseRequest) {

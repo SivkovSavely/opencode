@@ -1,4 +1,5 @@
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
+import { createHash } from "node:crypto"
 import { Effect } from "effect"
 import { eq, sql } from "drizzle-orm"
 import { Agent } from "@opencode/schema/agent"
@@ -330,6 +331,103 @@ for (const mode of ["same-action/1", "notice-and-continue/1"] as const) {
     }),
   )
 }
+it.live("legacy wait approval checks the exact interrupted call before transfer and never re-observes retries", () =>
+  Effect.gen(function* () {
+    const { db, next } = yield* crashed
+    const unit = "fixture.scope"
+    const command = `while systemctl --user is-active --quiet ${unit}; do sleep 2; done\nsystemctl --user show ${unit} --property=Id,LoadState,ActiveState,SubState,ControlGroup`
+    const call = {
+      type: "tool",
+      name: "shell",
+      id: "call",
+      time: { created: 2, ran: 2 },
+      state: { status: "running", input: { command }, metadata: { output: "partial" } },
+    } as const
+    yield* db.update(SessionPartTable).set({ data: call })
+    const key = yield* request
+    const observed = {
+      sessionID,
+      assistantMessageID: next.afterAssistantMessageID,
+      partID: `${next.afterAssistantMessageID}:call`,
+      callID: "call",
+      tool: "shell",
+      command,
+    }
+    const hash = "a".repeat(64)
+    const resource = {
+      sessionID,
+      assistantMessageID: next.afterAssistantMessageID,
+      callID: "call",
+      tool: "shell",
+      partID: `${next.afterAssistantMessageID}:call`,
+      commandSHA256: createHash("sha256").update(command).digest("hex"),
+      unit,
+      invocationID: "fixture",
+      host: "fixture",
+      bootID: "fixture",
+      unitStarted: true,
+      unitClosed: true,
+      historicalSourceUnproven: true,
+      pidDeathUnproven: true,
+      evidenceSHA256: [hash],
+      profile: "systemd-user-scope-wait-status/1",
+    } as const
+    const approval = {
+      path: "/fixture/approval",
+      sha256: hash,
+      content: {
+        version: 1,
+        expected: key.expected,
+        expectedRecoveryRevision: key.recoveryRevision,
+        expectedDescendantDigest: key.descendantDigest,
+        resources: [resource],
+      },
+    } as const
+    const input = { ...key, legacyResourceApproval: approval }
+    const wait = yield* Effect.promise(() => import("@opencode/core/session/handoff-wait"))
+    const verify = spyOn(wait, "verify").mockImplementation(async () => false)
+    yield* Effect.gen(function* () {
+      expect((yield* Effect.flip(SessionHandoff.recover(sessionID, input))).code).toBe("unresolved_resource")
+      expect(verify).toHaveBeenCalledWith(input, [observed])
+      verify.mockImplementation(async () => true)
+      const transfer = yield* SessionHandoff.prepareRecovery(sessionID, input)
+      yield* db
+        .update(SessionPartTable)
+        .set({ data: { ...call, state: { ...call.state, input: { command: command + " " } } } })
+      expect((yield* Effect.flip(transfer)).code).toBe("stale_context")
+      expect(yield* db.select().from(SessionExecutionTable).get()).toMatchObject({ fence: 1 })
+      yield* db.update(SessionPartTable).set({ data: call })
+      const fresh = yield* request
+      const accepted = {
+        ...fresh,
+        legacyResourceApproval: {
+          ...approval,
+          content: { ...approval.content, expectedRecoveryRevision: fresh.recoveryRevision },
+        },
+      }
+      const receipt = yield* SessionHandoff.recover(sessionID, accepted)
+      expect(yield* db.select().from(SessionPartTable).get()).toMatchObject({
+        data: {
+          state: {
+            status: "error",
+            metadata: { output: "partial", historicalSourceUnproven: true, pidDeathUnproven: true, outcome: "unknown" },
+          },
+        },
+      })
+      expect(yield* SessionHandoff.recover(sessionID, accepted)).toEqual(receipt)
+      expect(
+        (yield* Effect.flip(
+          SessionHandoff.recover(sessionID, {
+            ...accepted,
+            legacyResourceApproval: { ...accepted.legacyResourceApproval, sha256: "b".repeat(64) },
+          }),
+        )).code,
+      ).toBe("request_id_conflict")
+      expect(verify).toHaveBeenCalledTimes(3)
+    }).pipe(Effect.ensuring(Effect.sync(() => verify.mockRestore())))
+  }),
+)
+
 it.live("cooperative pause verifies pending and promoted in-action notifications", () =>
   Effect.gen(function* () {
     const f = yield* familyFor(yield* pauseFixture)

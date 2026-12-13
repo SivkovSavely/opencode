@@ -99,7 +99,9 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 
 ## F043
 
-**Exact systemd wait evidence and detached-job qualification**. **Disposition: provisional Linux recovery extension; internal probe only, not a product launcher.**
+**Exact systemd wait evidence and detached-job qualification**. **Disposition: Linux recovery extension implemented for R01–04; detached-job qualification deferred.**
+
+T15: `S/handoff-wait.ts` checks the local approval and host evidence outside the transfer writer. `S/handoff.ts` rechecks the observed resources and revision on transfer. Isolated execution, handoff and wait suites passed (173 tests), as did strict schema and generated contract checks. Host observations were synthetic, not a live systemd qualification.
 
 `report/features/F043.md`: V1 `b2c9a3a3d6`, `2fc7c745de`, `O/session/{handoff,handoff-legacy-approval}.ts`, `schema/src/v1/session-handoff.ts`; independent `5004b422e3`, `O/detached-job/{ledger,runner}.ts`.
 

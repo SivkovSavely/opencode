@@ -2665,6 +2665,7 @@ const EndpointExperimentalHandoffRecover =
           recoveryRevision: input["recoveryRevision"],
           descendantDigest: input["descendantDigest"],
           mode: input["mode"],
+          legacyResourceApproval: input["legacyResourceApproval"],
         },
       }).pipe(
         Effect.mapError(mapClientError),

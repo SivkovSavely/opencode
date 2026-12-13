@@ -1634,8 +1634,15 @@ export const layer = Layer.effect(
           )
         }),
       recoverHandoff: (sessionID, input) =>
-        Effect.uninterruptible(
-          lifecycleLock.withPermit(
+        Effect.gen(function* () {
+          if (phase !== "running")
+            return yield* new SessionHandoff.Error({ code: "runtime_draining", message: "Runtime is draining" })
+          yield* SessionRetirement.assertOpen(db, sessionID)
+          // Host verification must not hold up an unrelated runtime drain.
+          const transfer = yield* SessionHandoff.prepareRecovery(sessionID, input).pipe(
+            Effect.provideService(Database.Service, database),
+          )
+          return yield* lifecycleLock.withPermit(
             Effect.gen(function* () {
               if (phase !== "running")
                 return yield* new SessionHandoff.Error({ code: "runtime_draining", message: "Runtime is draining" })
@@ -1651,9 +1658,7 @@ export const layer = Layer.effect(
                         .where(eq(HandoffRequest.request_id, input.requestID))
                         .get()
                         .pipe(Effect.orDie)
-                      const receipt = yield* SessionHandoff.recover(sessionID, input).pipe(
-                        Effect.provideService(Database.Service, database),
-                      )
+                      const receipt = yield* transfer.pipe(Effect.provideService(Database.Service, database))
                       const batch: Transfer[] = []
                       if (prior) return { receipt, batch }
                       const members = yield* db
@@ -1690,9 +1695,9 @@ export const layer = Layer.effect(
                 .pipe(Effect.catchTag("SqlError", Effect.die))
               if (batch.length) forkRuntime(runHandoff(batch))
               return receipt
-            }),
-          ),
-        ),
+            }).pipe(Effect.uninterruptible),
+          )
+        }),
       continueRecovery: (input) =>
         Effect.uninterruptible(
           lifecycleLock.withPermit(

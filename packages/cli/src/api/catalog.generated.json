@@ -15740,6 +15740,163 @@
         ],
         "additionalProperties": false
       },
+      "SessionHandoff.LegacyResourceApprovalEntry": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "type": "string",
+            "enum": [
+              "systemd-user-scope-wait-status/1"
+            ]
+          },
+          "sessionID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "assistantMessageID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "partID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "resourceRef": {
+            "type": "string"
+          },
+          "callID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tool": {
+            "type": "string",
+            "minLength": 1
+          },
+          "commandSHA256": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "invocationID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "host": {
+            "type": "string",
+            "minLength": 1
+          },
+          "bootID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "unitStarted": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "unitClosed": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "historicalSourceUnproven": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "pidDeathUnproven": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "evidenceSHA256": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "profile",
+          "sessionID",
+          "assistantMessageID",
+          "partID",
+          "callID",
+          "tool",
+          "commandSHA256",
+          "unit",
+          "invocationID",
+          "host",
+          "bootID",
+          "unitStarted",
+          "unitClosed",
+          "historicalSourceUnproven",
+          "pidDeathUnproven",
+          "evidenceSHA256"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.LegacyResourceApprovalFile": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "enum": [
+              1
+            ]
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          },
+          "expectedRecoveryRevision": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedDescendantDigest": {
+            "type": "string",
+            "minLength": 1
+          },
+          "resources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionHandoff.LegacyResourceApprovalEntry"
+            }
+          }
+        },
+        "required": [
+          "version",
+          "expected",
+          "expectedRecoveryRevision",
+          "expectedDescendantDigest",
+          "resources"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.LegacyResourceApprovalReference": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "content": {
+            "$ref": "#/components/schemas/SessionHandoff.LegacyResourceApprovalFile"
+          }
+        },
+        "required": [
+          "path",
+          "sha256",
+          "content"
+        ],
+        "additionalProperties": false
+      },
       "SessionHandoff.PauseRequest": {
         "type": "object",
         "properties": {
@@ -15880,6 +16037,9 @@
               "same-action/1",
               "notice-and-continue/1"
             ]
+          },
+          "legacyResourceApproval": {
+            "$ref": "#/components/schemas/SessionHandoff.LegacyResourceApprovalReference"
           }
         },
         "required": [

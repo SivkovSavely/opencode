@@ -2868,6 +2868,7 @@ export function make(options: ClientOptions) {
                 recoveryRevision: input["recoveryRevision"],
                 descendantDigest: input["descendantDigest"],
                 mode: input["mode"],
+                legacyResourceApproval: input["legacyResourceApproval"],
               },
               successStatus: 200,
               declaredStatuses: [400, 401, 403, 404, 409],

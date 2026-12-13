@@ -57,12 +57,51 @@ export const ControlRequest = Schema.Struct({ requestID: ID, expected: Identity,
 })
 export interface ControlRequest extends Schema.Schema.Type<typeof ControlRequest> {}
 
+const SHA256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))
+export const LegacyResourceApprovalEntry = Schema.Struct({
+  profile: Schema.Literal("systemd-user-scope-wait-status/1"),
+  sessionID: ID,
+  assistantMessageID: ID,
+  partID: ID,
+  resourceRef: optional(Schema.String),
+  callID: ID,
+  tool: ID,
+  commandSHA256: SHA256,
+  unit: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.@:-]*\.scope$/)),
+  invocationID: ID,
+  host: ID,
+  bootID: ID,
+  unitStarted: Schema.Literal(true),
+  unitClosed: Schema.Literal(true),
+  historicalSourceUnproven: Schema.Literal(true),
+  pidDeathUnproven: Schema.Literal(true),
+  evidenceSHA256: Schema.Array(SHA256),
+}).annotate({ identifier: "SessionHandoff.LegacyResourceApprovalEntry", parseOptions })
+export interface LegacyResourceApprovalEntry extends Schema.Schema.Type<typeof LegacyResourceApprovalEntry> {}
+
+export const LegacyResourceApprovalFile = Schema.Struct({
+  version: Schema.Literal(1),
+  expected: Identity,
+  expectedRecoveryRevision: ID,
+  expectedDescendantDigest: ID,
+  resources: Schema.Array(LegacyResourceApprovalEntry),
+}).annotate({ identifier: "SessionHandoff.LegacyResourceApprovalFile", parseOptions })
+export interface LegacyResourceApprovalFile extends Schema.Schema.Type<typeof LegacyResourceApprovalFile> {}
+
+export const LegacyResourceApprovalReference = Schema.Struct({
+  path: Schema.String.check(Schema.isPattern(/^\//)),
+  sha256: SHA256,
+  content: LegacyResourceApprovalFile,
+}).annotate({ identifier: "SessionHandoff.LegacyResourceApprovalReference", parseOptions })
+export interface LegacyResourceApprovalReference extends Schema.Schema.Type<typeof LegacyResourceApprovalReference> {}
+
 export const RecoveryRequest = Schema.Struct({
   requestID: ID,
   expected: Identity,
   recoveryRevision: ID,
   descendantDigest: ID,
   mode: optional(Schema.Literals(["same-action/1", "notice-and-continue/1"])),
+  legacyResourceApproval: optional(LegacyResourceApprovalReference),
 }).annotate({ identifier: "SessionHandoff.RecoveryRequest", parseOptions })
 export interface RecoveryRequest extends Schema.Schema.Type<typeof RecoveryRequest> {}
 

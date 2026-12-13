@@ -7,7 +7,7 @@ export const catalogue = [
     area: "recovery",
   },
   {
-    ids: ["F041"],
+    ids: ["F041", "F043"],
     change: "new",
     implementation: "source",
     surfaces: ["API", "Backend"],
@@ -221,7 +221,7 @@ export const copy = {
   "fork.F041.title": "Change or recover an enrolled queue action",
   "fork.F041.upstream": "Upstream does not offer a control receipt tied to one delivered queue prompt.",
   "fork.F041.change":
-    "Enroll an eligible root action while a local tool is running. Request another model for the continuation without changing the current request or saved preference. Application and provider dispatch are recorded separately.",
+    "Enroll an eligible root action while a local tool is running. Request another model for the continuation without changing the current request or saved preference. Application and provider dispatch are recorded separately. On Linux, recover can also take legacyResourceApproval for an interrupted systemd scope wait. A private local approval file and matching journal evidence are required. The server never reruns the wait or assumes the job succeeded.",
   "fork.F041.usage":
     "Use the authenticated experimental handoff API: inspect the session, enroll the returned candidate, then submit control with the current identity and a fresh request ID. Check receipt before retrying. Only verifiable Responses and Chat Completions routes are supported. Restart holds enrolled work. Request recover explicitly with fresh inspection evidence after owner death. Recovery is strict unless the server sets OPENCODE_AGENT_RECONCILIATION=1 and you request same-action/1 investigation or notice-and-continue/1. Neither repeats an uncertain shell action.",
   "fork.F044.title": "Choose a model for one delegated task",
