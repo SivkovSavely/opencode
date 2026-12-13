@@ -39,6 +39,18 @@ export const HandoffEndpoints = [
     success: Schema.Struct({ data: SessionHandoff.RecoveryReceipt }),
     error: [...error, RuntimeDrainingError],
   }).annotateMerge(annotations("recover", "Claim enrolled work leaves first; omit mode for strict recovery")),
+  HttpApiEndpoint.post("handoff.pause", "/api/experimental/handoff/pause", {
+    query: SessionHandoff.Scope,
+    payload: SessionHandoff.PauseRequest,
+    success: Schema.Struct({ data: SessionHandoff.CooperativePauseReceipt }),
+    error: [...error, RuntimeDrainingError],
+  }).annotateMerge(annotations("pause", "Request a cooperative pause; poll the receipt for paused, not just accepted")),
+  HttpApiEndpoint.post("handoff.resume", "/api/experimental/handoff/resume", {
+    query: SessionHandoff.Scope,
+    payload: SessionHandoff.ResumeRequest,
+    success: Schema.Struct({ data: SessionHandoff.CooperativeResumeReceipt }),
+    error: [...error, RuntimeDrainingError],
+  }).annotateMerge(annotations("resume", "Resume an acknowledged pause under the same execution owner")),
   HttpApiEndpoint.get("handoff.receipt", "/api/experimental/handoff/receipt", {
     query: SessionHandoff.ReceiptRequest,
     success: Schema.Struct({ data: SessionHandoff.Receipt }),

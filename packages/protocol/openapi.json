@@ -19867,6 +19867,264 @@
         }
       }
     },
+    "/api/experimental/handoff/pause": {
+      "post": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.handoff.pause",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "projectID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Project.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/AbsolutePath"
+            },
+            "required": true
+          },
+          {
+            "name": "workspaceID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Workspace.ID"
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionHandoff.CooperativePauseReceipt"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError | RuntimeDrainingError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement.",
+        "summary": "Request a cooperative pause; poll the receipt for paused, not just accepted",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionHandoff.PauseRequest"
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/api/experimental/handoff/resume": {
+      "post": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.handoff.resume",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "projectID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Project.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/AbsolutePath"
+            },
+            "required": true
+          },
+          {
+            "name": "workspaceID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Workspace.ID"
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionHandoff.CooperativeResumeReceipt"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError | RuntimeDrainingError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement.",
+        "summary": "Resume an acknowledged pause under the same execution owner",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionHandoff.ResumeRequest"
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
     "/api/experimental/handoff/receipt": {
       "get": {
         "tags": ["persistentPty"],
@@ -35615,6 +35873,183 @@
         "required": ["requestID", "expected", "target"],
         "additionalProperties": false
       },
+      "SessionHandoff.CooperativePauseReceipt": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "directory": {
+            "type": "string",
+            "minLength": 1
+          },
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "version": {
+            "type": "string",
+            "enum": ["cooperative-execution-pause/1"]
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["cooperative_pause"]
+          },
+          "expectedRecoveryRevision": {
+            "type": "string",
+            "minLength": 1
+          },
+          "pauseRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "state": {
+            "type": "string",
+            "enum": ["accepted", "draining", "paused", "terminal", "refused"]
+          },
+          "boundaryAssistantMessageID": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["stale_action", "pending_control", "conflicting_input", "not_quiet", "unresolved_resource"]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "sessionID",
+          "directory",
+          "requestID",
+          "createdAt",
+          "version",
+          "expected",
+          "updatedAt",
+          "kind",
+          "expectedRecoveryRevision",
+          "pauseRevision",
+          "state",
+          "boundaryAssistantMessageID",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.CooperativeResumeReceipt": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "directory": {
+            "type": "string",
+            "minLength": 1
+          },
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "version": {
+            "type": "string",
+            "enum": ["cooperative-execution-pause/1"]
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["cooperative_resume"]
+          },
+          "pauseRequestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedPauseRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "state": {
+            "type": "string",
+            "enum": ["accepted", "resumed", "terminal", "refused", "recovery_required"]
+          },
+          "resumeFence": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["stale_action", "pending_control", "conflicting_input", "terminal_action", "owner_lost"]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "sessionID",
+          "directory",
+          "requestID",
+          "createdAt",
+          "version",
+          "expected",
+          "updatedAt",
+          "kind",
+          "pauseRequestID",
+          "expectedPauseRevision",
+          "state",
+          "resumeFence",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
       "SessionHandoff.EnrollRequest": {
         "type": "object",
         "properties": {
@@ -35929,6 +36364,28 @@
         "required": ["queueID", "userMessageID", "ownerLineage", "ownerInstance", "fence", "revision", "contextDigest"],
         "additionalProperties": false
       },
+      "SessionHandoff.PauseRequest": {
+        "type": "object",
+        "properties": {
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedDirectory": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          },
+          "expectedRecoveryRevision": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": ["requestID", "expectedDirectory", "expected", "expectedRecoveryRevision"],
+        "additionalProperties": false
+      },
       "SessionHandoff.Receipt": {
         "anyOf": [
           {
@@ -35939,6 +36396,12 @@
           },
           {
             "$ref": "#/components/schemas/SessionHandoff.RecoveryReceipt"
+          },
+          {
+            "$ref": "#/components/schemas/SessionHandoff.CooperativePauseReceipt"
+          },
+          {
+            "$ref": "#/components/schemas/SessionHandoff.CooperativeResumeReceipt"
           }
         ]
       },
@@ -36020,6 +36483,33 @@
           }
         },
         "required": ["requestID", "expected", "recoveryRevision", "descendantDigest"],
+        "additionalProperties": false
+      },
+      "SessionHandoff.ResumeRequest": {
+        "type": "object",
+        "properties": {
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedDirectory": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          },
+          "pauseRequestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedPauseRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["requestID", "expectedDirectory", "expected", "pauseRequestID", "expectedPauseRevision"],
         "additionalProperties": false
       },
       "SessionHandoff.Selection": {

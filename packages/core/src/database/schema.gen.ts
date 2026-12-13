@@ -71,6 +71,15 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_cooperative_pause\` (
+          \`session_id\` text PRIMARY KEY,
+          \`request_id\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`revision\` integer NOT NULL,
+          \`state\` text NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`session_handoff_action\` (
           \`queue_id\` text PRIMARY KEY,
           \`user_id\` text NOT NULL UNIQUE,

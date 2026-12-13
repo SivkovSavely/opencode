@@ -135,7 +135,7 @@ const layer = Layer.effect(
           (pending._tag === "Empty" || pending._tag === "Parked") &&
           !(yield* queue.eligible(sessionID, promotable).pipe(Effect.mapError(queueError)))
         )
-          return DrainResult.Complete()
+          return DrainResult.Complete({})
       }
       yield* setup(plugins.awaitActivation)
       const guard = input.execution?.guard.pipe(Effect.orDie) ?? Effect.void
@@ -148,6 +148,22 @@ const layer = Layer.effect(
       yield* input.execution?.ready ?? Effect.void
       const retained = input.execution && (yield* reconcile(database, input.execution))
       const recovery = retained?.reconciliation
+      let previous = at._tag === "Continue" ? at.previous : undefined
+      const pause = Effect.gen(function* () {
+        const permit = input.execution?.managed
+        if (!permit || !previous) return false
+        while (yield* SessionHandoff.pauseActive(sessionID)) {
+          yield* guard
+          if (input.interruption?.()) return yield* Effect.interrupt
+          if (yield* SessionHandoff.acknowledgePause(sessionID, permit, previous)) return true
+          // Return to the inbox boundary for in-action delivery without subscribing.
+          if (!isolated && (yield* SessionInbox.boundary(db, sessionID, "steer"))._tag === "Promote")
+            return "replan" as const
+          // Descendant cleanup can still be in flight after the root tool settles.
+          yield* Effect.sleep(100)
+        }
+        return false
+      }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
 
       const advanceToStep = Effect.fn("SessionRunner.advanceToStep")(() =>
         Effect.uninterruptibleMask((restore) =>
@@ -297,7 +313,7 @@ const layer = Layer.effect(
                 pending._tag !== "Promote"
               ) {
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
-                if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
+                if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete({})
                 // The Session would go idle; a plugin may admit input to keep this execution working.
                 yield* restore(
                   SessionBackground.outstanding(jobs, store, sessionID).pipe(
@@ -311,7 +327,7 @@ const layer = Layer.effect(
                   (next._tag === "Empty" || next._tag === "Parked") &&
                   !(yield* queue.eligible(sessionID, promotable).pipe(Effect.mapError(queueError)))
                 )
-                  return DrainResult.Complete()
+                  return DrainResult.Complete({})
                 continue
               }
               const ready = yield* restore(
@@ -385,21 +401,27 @@ const layer = Layer.effect(
           input.stopReason,
           input.execution,
           recovery,
+          pause,
         ).pipe(Effect.tapCause(() => Effect.sync(() => input.execution?.select?.())))
+        if (result === "paused")
+          return DrainResult.Complete({ type: "paused", next: { _tag: "Continue", step, previous } })
         if (result === "replan") {
-          at = { _tag: "Continue", step, control: next.context.control }
+          at = { _tag: "Continue", step, control: next.context.control, previous }
           entering = false
           continue
         }
         const continuing = result.continuing
+        previous = continuing && next.context.queueUser ? result.assistantMessageID : undefined
+        if (previous && (yield* pause) === true)
+          return DrainResult.Complete({ type: "paused", next: { _tag: "Continue", step: step + 1, previous } })
         if (!continuing) input.execution?.select?.()
         saved = continuing ? next.context.saved : undefined
         if (isolated && !continuing) {
           if (recovery) yield* recovery.resolved
-          return DrainResult.Complete()
+          return DrainResult.Complete({})
         }
         step++
-        at = continuing ? { _tag: "Continue", step, control: result.control } : { _tag: "BetweenTurns" }
+        at = continuing ? { _tag: "Continue", step, control: result.control, previous } : { _tag: "BetweenTurns" }
         entering = false
       }
     })
@@ -446,6 +468,7 @@ const layer = Layer.effect(
       stopReason: DrainInput["stopReason"],
       execution?: Execution,
       recovery?: NonNullable<Effect.Success<ReturnType<typeof reconcile>>>["reconciliation"],
+      pause: Effect.Effect<boolean | "replan"> = Effect.succeed(false),
     ) {
       const sessionID = first.session.id
       const admit = (execution?.guard ?? Effect.void).pipe(
@@ -486,7 +509,24 @@ const layer = Layer.effect(
           ))
         initial = undefined
         const estimate = SessionCompaction.estimatePrompt(loaded)
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate }, admit, execution)
+        let stopped: "paused" | "replan" | undefined
+        const stop =
+          execution?.managed && loaded.queueUser
+            ? pause.pipe(
+                Effect.map((decision) => {
+                  if (!decision) return false
+                  stopped = decision === true ? "paused" : "replan"
+                  return true
+                }),
+              )
+            : undefined
+        const compacted = yield* compaction.compact(
+          { reason: "auto", context: loaded, estimate },
+          admit,
+          execution,
+          stop,
+        )
+        if (stopped) return stopped
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
           mediaLimits.clearSession(sessionID)
@@ -559,6 +599,7 @@ const layer = Layer.effect(
           CodeModeAgents.sessionMarker(loaded.session.id, loaded.session.metadata)?.structured === true
             ? CodeModeAgents.OUTPUT_TOOL
             : undefined
+        let paused = false
         const outcome = yield* steps
           .attempt({
             dispatch,
@@ -576,6 +617,9 @@ const layer = Layer.effect(
                 if (yield* queue.eligible(sessionID, "steer").pipe(Effect.orDie)) return false
               }
               yield* (execution?.guard ?? Effect.void).pipe(Effect.orDie)
+              const decision = yield* pause
+              paused = decision === true
+              if (decision) return false
               execution?.select?.({ agent: loaded.agent.id, model: loaded.model.ref })
               return true
             }),
@@ -613,8 +657,8 @@ const layer = Layer.effect(
             recoverOverflow: Effect.suspend(() =>
               recoverOverflow
                 ? compaction
-                    .compact({ reason: "overflow", context: loaded, estimate }, admit, execution)
-                    .pipe(Effect.map((result) => result.status === "completed"))
+                    .compact({ reason: "overflow", context: loaded, estimate }, admit, execution, stop)
+                    .pipe(Effect.map((result) => stopped !== undefined || result.status === "completed"))
                 : Effect.succeed(false),
             ),
             recoverMedia: (failure, request) =>
@@ -639,6 +683,7 @@ const layer = Layer.effect(
             Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd),
             Effect.onError(() => boundary(false, true).pipe(Effect.ignore)),
           )
+        if (stopped) return stopped
         retryAttempt = undefined
         if (dispatch?.prepared()) preparedAssistant = assistantMessageID
         started = true
@@ -761,9 +806,9 @@ const layer = Layer.effect(
             recoverContinuation = false
           }),
         })
-        if (completed === "replan") return completed
+        if (completed === "replan") return paused ? ("paused" as const) : completed
         if (completed !== undefined)
-          return { continuing: completed, control: yield* boundary(completed, !!interruption?.()) }
+          return { assistantMessageID, continuing: completed, control: yield* boundary(completed, !!interruption?.()) }
       }
     })
 

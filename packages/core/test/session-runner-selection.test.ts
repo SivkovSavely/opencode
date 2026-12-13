@@ -4,14 +4,21 @@ import { CurrentDispatch, type DispatchSelection } from "@opencode/ai/internal"
 import { Database } from "@opencode/core/database/database"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
 import { SessionHandoff } from "@opencode/core/session/handoff"
-import { HandoffAction } from "@opencode/core/session/handoff.sql"
-import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import { HandoffAction, HandoffMember } from "@opencode/core/session/handoff.sql"
+import { SessionChildTable, SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import { Bus } from "@opencode/core/bus"
+import { SessionStore } from "@opencode/core/session/store"
+import { SessionChild } from "@opencode/core/session/child"
+import { SessionMessage } from "@opencode/core/session/message"
+import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRunner } from "@opencode/core/session/runner/index"
-import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { and, desc, eq } from "drizzle-orm"
 import { Tool } from "@opencode/core/tool"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
+import { AIError, InvalidRequestError, StreamEvent } from "@opencode/ai/effect"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -19,6 +26,7 @@ import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Instance } from "@opencode/core/instance/service"
 import { Model } from "@opencode/core/model"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
@@ -31,7 +39,14 @@ import { TestDatabase } from "./lib/database"
 import { testEffect } from "./lib/effect"
 
 const llm = TestLLM.testLayer({ fallback: TestLLM.text("complete", "answer") })
-const nodes = LayerNode.group([Session.node, Instance.node, Database.node])
+const nodes = LayerNode.group([
+  Session.node,
+  Instance.node,
+  Database.node,
+  SessionExecution.node,
+  Bus.node,
+  SessionStore.node,
+])
 const replacements = [
   offlineModels,
   TestDatabase.replacement,
@@ -168,6 +183,139 @@ const held = Effect.fnUntraced(function* (baseURL?: string, override?: Partial<S
   expect(receipt.state).toBe("pending")
   return { sessions, session, sessionID, run, release, target, second }
 })
+
+for (const timing of ["tool", "preparation", "notification", "auto", "overflow"] as const)
+  it.live(`F042 pause during ${timing} stops before the next subscription`, () =>
+    Effect.gen(function* () {
+      const client = yield* TestLLM.Test
+      yield* client.push(
+        timing === "auto"
+          ? TestLLM.complete(
+              { reason: "tool-calls", usage: { inputTokens: 2_000_000, nonCachedInputTokens: 2_000_000 } },
+              StreamEvent.toolCall({ id: "held", name: "hold", input: {} }),
+            )
+          : TestLLM.toolCall("held", "hold", {}),
+      )
+      if (timing === "overflow")
+        yield* client.push(
+          TestLLM.failAfter(
+            new AIError({
+              reason: new InvalidRequestError({ message: "Too long", classification: "context-overflow" }),
+            }),
+          ),
+        )
+      const { session, sessionID, run, release, sessions } = yield* timing === "preparation" ? held() : enrolled()
+      const started = yield* Deferred.make<void>()
+      const proceed = yield* Deferred.make<void>()
+      const instances = yield* Instance.Service
+      if (timing === "tool")
+        yield* Agent.Service.use((agents) =>
+          agents.transform((editor) =>
+            editor.update(Agent.ID.make("build"), (agent) => {
+              agent.steps = 2
+            }),
+          ),
+        ).pipe(instances.provide(session))
+      if (timing !== "tool" && timing !== "notification") {
+        yield* PluginHooks.Service.use((hooks) =>
+          hooks.register("session", timing === "preparation" ? "context" : "compaction", () =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(proceed))),
+          ),
+        ).pipe(instances.provide(session))
+        yield* Deferred.succeed(release, undefined)
+        yield* Effect.raceFirst(Deferred.await(started), Fiber.join(run))
+      }
+      if (timing === "preparation" || timing === "notification") {
+        const { db } = yield* Database.Service
+        const children = yield* SessionChild.make(db, yield* SessionStore.Service, yield* Bus.Service)
+        const child = yield* sessions.create({
+          location: session.location,
+          parentID: sessionID,
+          agent: Agent.ID.make("build"),
+          model,
+        })
+        const part = yield* db.select().from(SessionPartTable).where(eq(SessionPartTable.call_id, "held")).get()
+        if (!part) return yield* Effect.die("missing held call")
+        const link = yield* children.register({
+          prompt_id: SessionMessage.ID.create(),
+          child_id: child.id,
+          parent_id: sessionID,
+          parent_message_id: part.message_id,
+          parent_call_id: "held",
+          directory: session.location.directory,
+          agent: Agent.ID.make("build"),
+          model,
+          description: "test",
+          source: "tool",
+          input: {},
+          mode: "background",
+        })
+        if (!link) return yield* Effect.die("missing background child")
+        const store = yield* SessionExecutionStore.make(db)
+        yield* store.begin(child.id)
+        yield* db
+          .update(SessionExecutionTable)
+          .set({ state: "completed", desired_active: false })
+          .where(eq(SessionExecutionTable.session_id, child.id))
+        yield* db.update(SessionChildTable).set({ notification_state: "delivered" })
+        yield* db.update(HandoffMember).set({ classification: "in_action" })
+        yield* db
+          .insert(SessionInboxTable)
+          .values({
+            session_id: sessionID,
+            id: link.notification_id,
+            type: "synthetic",
+            delivery: "steer",
+            enqueued_seq: 3,
+            payload: SubagentCompletion.linkedPayload(link, { status: "completed", output: "CHILD_RESULT_42" }),
+          })
+      }
+      const view = yield* SessionHandoff.inspect(sessionID)
+      if (!view.recoveryRevision || !view.identity) return yield* Effect.die("missing revision")
+      const execution = yield* SessionExecution.Service
+      const key = { expectedDirectory: session.location.directory, expected: view.identity }
+      const request = { ...key, requestID: "pause", expectedRecoveryRevision: view.recoveryRevision }
+      const first = yield* execution.pauseHandoff(sessionID, request)
+      const accepted =
+        first.reason === "stale_action"
+          ? yield* execution.pauseHandoff(sessionID, {
+              ...request,
+              requestID: "refresh",
+              expectedRecoveryRevision: (yield* SessionHandoff.inspect(sessionID)).recoveryRevision!,
+            })
+          : first
+      expect(accepted).toMatchObject({ state: "accepted", reason: null })
+      yield* Deferred.succeed(timing === "tool" || timing === "notification" ? release : proceed, undefined)
+      yield* Fiber.join(run)
+      if (timing === "notification") {
+        const { db } = yield* Database.Service
+        expect(yield* db.select().from(SessionInboxTable)).toHaveLength(1)
+      }
+      expect((yield* client.requests()).length).toBe(timing === "overflow" ? 2 : 1)
+      expect((yield* sessions.context(sessionID)).some((m) => m.type === "compaction")).toBe(false)
+      expect(yield* SessionHandoff.receipt(sessionID, accepted.requestID)).toMatchObject({
+        state: "paused",
+        boundaryAssistantMessageID: view.assistants[0].messageID,
+      })
+      const resume = {
+        ...key,
+        requestID: "resume",
+        pauseRequestID: accepted.requestID,
+        expectedPauseRevision: accepted.pauseRevision,
+      }
+      if (timing === "auto") yield* client.push(TestLLM.text("## Objective\n- Continue", "summary"))
+      expect((yield* execution.resumeHandoff(sessionID, resume)).state).toBe("resumed")
+      yield* sessions.wait(sessionID)
+      expect((yield* execution.resumeHandoff(sessionID, resume)).state).toBe("resumed")
+      expect(yield* client.requests()).toHaveLength(timing === "overflow" || timing === "auto" ? 3 : 2)
+      if (timing === "tool") expect((yield* client.requests())[1].toolChoice).toEqual({ type: "none" })
+      if (timing === "preparation" || timing === "notification")
+        expect(JSON.stringify((yield* client.requests())[1].messages).match(/CHILD_RESULT_42/g)).toEqual([
+          "CHILD_RESULT_42",
+        ])
+      expect((yield* SessionHandoff.inspect(sessionID)).assistants[1].selection).toEqual(view.effectiveSelection)
+    }),
+  )
 
 for (const mode of ["same-action/1", "notice-and-continue/1", "strict"] as const) {
   for (const scenario of mode === "strict" ? ["controlled"] : ["plain", "controlled", "structured"]) {

@@ -400,6 +400,10 @@ import type {
   ExperimentalHandoffControlOutput,
   ExperimentalHandoffRecoverInput,
   ExperimentalHandoffRecoverOutput,
+  ExperimentalHandoffPauseInput,
+  ExperimentalHandoffPauseOutput,
+  ExperimentalHandoffResumeInput,
+  ExperimentalHandoffResumeOutput,
   ExperimentalHandoffReceiptInput,
   ExperimentalHandoffReceiptOutput,
   ExperimentalRuntimeStatusOutput,
@@ -2668,6 +2672,51 @@ const EndpointExperimentalHandoffRecover =
       ),
     )
 
+const EndpointExperimentalHandoffPause =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffPauseInput) =>
+    preserveEffect<ExperimentalHandoffPauseOutput>()(
+      raw["handoff.pause"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+        },
+        payload: {
+          requestID: input["requestID"],
+          expectedDirectory: input["expectedDirectory"],
+          expected: input["expected"],
+          expectedRecoveryRevision: input["expectedRecoveryRevision"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalHandoffResume =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffResumeInput) =>
+    preserveEffect<ExperimentalHandoffResumeOutput>()(
+      raw["handoff.resume"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+        },
+        payload: {
+          requestID: input["requestID"],
+          expectedDirectory: input["expectedDirectory"],
+          expected: input["expected"],
+          pauseRequestID: input["pauseRequestID"],
+          expectedPauseRevision: input["expectedPauseRevision"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const EndpointExperimentalHandoffReceipt =
   (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffReceiptInput) =>
     preserveEffect<ExperimentalHandoffReceiptOutput>()(
@@ -2818,6 +2867,8 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     enroll: EndpointExperimentalHandoffEnroll(raw),
     control: EndpointExperimentalHandoffControl(raw),
     recover: EndpointExperimentalHandoffRecover(raw),
+    pause: EndpointExperimentalHandoffPause(raw),
+    resume: EndpointExperimentalHandoffResume(raw),
     receipt: EndpointExperimentalHandoffReceipt(raw),
   },
   runtime: {

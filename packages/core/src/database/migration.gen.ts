@@ -115,6 +115,7 @@ import m112 from "./migration/20261213001049_session_watch.js"
 import m113 from "./migration/20261213003447_session_handoff.js"
 import m114 from "./migration/20261213004304_session_handoff_members.js"
 import m115 from "./migration/20261213010529_handoff_recovery.js"
+import m116 from "./migration/20261213013350_cooperative_pause.js"
 
 export const migrations = [
   m00,
@@ -233,4 +234,5 @@ export const migrations = [
   m113,
   m114,
   m115,
+  m116,
 ] satisfies DatabaseMigration.Migration[]

@@ -85,7 +85,9 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 
 ## F042
 
-**Cooperative pause and explicit same-owner continuation**. **Disposition: provisional, blocked on F041; no cross-owner bridge.**
+**Cooperative pause and explicit same-owner continuation**. **Disposition: T14 implemented on the F041 ledger and native execution owner; no cross-owner bridge.**
+
+**T14 evidence.** Isolated ledger (30), execution and runner selection (157), authenticated HTTP (3) tests passed, including pause during preparation, same-fence continuation after finalization, applied model retention, Stop and duplicate resume. Migration and generated checks passed. No live process qualification.
 
 `report/features/F042.md`: V1 `b2c9a3a3d6`, `S/cooperative-pause.ts`, `O/server/runtime-lifecycle.ts`, `O/session/{handoff,prompt}.ts`. `specs/session-cooperative-pause.md` is a proposal, not authority to expand the observed scope.
 

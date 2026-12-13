@@ -2,13 +2,14 @@ export * as SessionExecution from "./execution.js"
 import { ManagedCommand } from "../managed-command.js"
 
 import { setImmediate } from "node:timers/promises"
-import { eq } from "drizzle-orm"
+import { and, eq } from "drizzle-orm"
 import { Cause, Clock, Context, Deferred, Effect, Exit, FiberSet, Layer, Semaphore } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
 import { SessionHandoff } from "./handoff.js"
-import { HandoffMember, HandoffRequest } from "./handoff.sql.js"
+import { CooperativePause } from "./cooperative-pause.js"
+import { HandoffAction, HandoffMember, HandoffRequest } from "./handoff.sql.js"
 import type { RecoveryReceipt, RecoveryRequest } from "@opencode/schema/session-handoff"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
@@ -63,6 +64,14 @@ export interface Interface {
   readonly configureRuntime: (restartSupported: boolean) => Effect.Effect<void>
   readonly requestRuntime: (action: RuntimeLifecycle.Action) => Effect.Effect<RuntimeLifecycle.Status, StepFailedError>
   readonly awaitRuntimeStop: Effect.Effect<void>
+  readonly pauseHandoff: (
+    sessionID: SessionSchema.ID,
+    input: SessionHandoff.PauseRequest,
+  ) => Effect.Effect<SessionHandoff.CooperativePauseReceipt, SessionHandoff.Error | RuntimeDrainingError>
+  readonly resumeHandoff: (
+    sessionID: SessionSchema.ID,
+    input: SessionHandoff.ResumeRequest,
+  ) => Effect.Effect<SessionHandoff.CooperativeResumeReceipt, SessionHandoff.Error | RuntimeDrainingError>
   readonly recoverHandoff: (
     sessionID: SessionSchema.ID,
     input: RecoveryRequest,
@@ -165,7 +174,8 @@ export const layer = Layer.effect(
     const queue = yield* SessionQueueRuntime.Service
     const database = yield* Database.Service
     const db = database.db
-    const held = (id: SessionSchema.ID) => SessionHandoff.held(id).pipe(Effect.provideService(Database.Service, database))
+    const held = (id: SessionSchema.ID) =>
+      SessionHandoff.held(id).pipe(Effect.provideService(Database.Service, database))
     const startupTrace = yield* RecoveryTrace.make()
     const ownership = yield* SessionExecutionStore.make(db).pipe(startupTrace.track("bootstrap"))
     const managedRuns = new Map<SessionSchema.ID, object>()
@@ -260,6 +270,18 @@ export const layer = Layer.effect(
     const pendingStarts = new Map<SessionSchema.ID, SessionExecutionStore.Record>()
     const recovering = new Set<SessionSchema.ID>()
     const guarded = new Set<SessionExecutionStore.Permit>()
+    const paused = new Map<SessionSchema.ID, SessionExecutionStore.Permit>()
+    const resumed = new WeakSet<SessionExecutionStore.Permit>()
+    const continuation = new WeakMap<SessionExecutionStore.Permit, SessionRunner.Position>()
+    const cancelPermit = Effect.fnUntraced(function* (permit: SessionExecutionStore.Permit) {
+      const slot = yield* CooperativePause.read(db, permit.session_id)
+      if (!CooperativePause.active(slot) || slot?.execution_id !== permit.id) return yield* ownership.cancel(permit)
+      yield* SessionHandoff.abortPause(permit.session_id, permit).pipe(
+        Effect.provideService(Database.Service, database),
+      )
+      const row = yield* ownership.read(permit.session_id)
+      return !!row && isRetiredRevocation(permit, row)
+    })
     const completedRecovery = new Set<SessionSchema.ID>()
     const linkedPeriods = new Set<SessionSchema.ID>()
     const linkedStarts = new Map<SessionSchema.ID, SessionMessage.ID>()
@@ -441,7 +463,9 @@ export const layer = Layer.effect(
           if (state !== "parked" && state !== "recovery_needed")
             yield* store.release(permit.session_id, wakeThrough.get(permit.session_id))
           if (state === "completed" || state === "failed" || state === "cancelled") {
-            yield* SessionHandoff.finish(permit.session_id, permit).pipe(Effect.provideService(Database.Service, database))
+            yield* SessionHandoff.finish(permit.session_id, permit).pipe(
+              Effect.provideService(Database.Service, database),
+            )
             yield* capture(permit, state)
           }
         }),
@@ -478,6 +502,7 @@ export const layer = Layer.effect(
       if (!permit) return yield* lost()
       yield* checkpoint
       yield* requireOwned(permit)
+      if (paused.get(sessionID) === permit) return
       const recovery = recovering.has(sessionID) && !completedRecovery.has(sessionID)
       const startup = recovery ? startups.get(sessionID) : undefined
       const isolated = recovery || notices.has(sessionID)
@@ -620,10 +645,44 @@ export const layer = Layer.effect(
             if (attempts === undefined || attempts >= 3) return yield* Effect.failCause(result.cause)
           }
         })
+      const next = continuation.get(permit)
+      continuation.delete(permit)
+      // The isolated drain never sweeps the inbox. Deliver only this paused action's child results.
+      if (next) {
+        const action = yield* db
+          .select()
+          .from(HandoffAction)
+          .where(
+            and(
+              eq(HandoffAction.session_id, sessionID),
+              eq(HandoffAction.execution_id, permit.id),
+              eq(HandoffAction.finished, false),
+            ),
+          )
+          .get()
+          .pipe(Effect.orDie)
+        if (!action) return yield* lost()
+        for (const notice of yield* CooperativePause.notifications(db, action)) {
+          if (!notice.pending) continue
+          const guard = Effect.gen(function* () {
+            yield* requireOwned(permit)
+            const verified = yield* CooperativePause.notifications(db, action)
+            if (!verified.some((item) => item.id === notice.id)) return yield* lost()
+          }).pipe(Effect.orDie)
+          const delivered = yield* SessionInbox.promoteExact(
+            db,
+            bus,
+            sessionID,
+            SessionMessage.ID.make(notice.id),
+            guard,
+          ).pipe(Effect.provideService(SessionInbox.Service, inbox))
+          if (!delivered) return yield* lost()
+        }
+      }
       const result = yield* SessionRunner.Service.use((runner) =>
         runner.drain({
           sessionID,
-          at: recovery && at._tag === "Fresh" ? { ...at, forced: true } : at,
+          at: next ?? (recovery && at._tag === "Fresh" ? { ...at, forced: true } : at),
           promotable,
           interruption: () => coordinator.interruption(sessionID),
           stopReason: () => service.interrupt(sessionID).pipe(Effect.asVoid),
@@ -704,13 +763,24 @@ export const layer = Layer.effect(
         Effect.provideServiceEffect(CodeModeJob.Current, background),
         instances.provide(session),
         (effect) => ManagedTask.running(managedRuns.get(sessionID), effect),
-        Effect.tapCause(() => Effect.sync(() => { selections.delete(permit) })),
+        Effect.tapCause(() =>
+          Effect.sync(() => {
+            selections.delete(permit)
+          }),
+        ),
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.void
             : Effect.logError("Failed to drain Session", cause).pipe(Effect.annotateLogs({ sessionID })),
         ),
       )
+      if (result._tag === "Complete" && result.type === "paused") {
+        const slot = yield* CooperativePause.read(db, sessionID)
+        if (slot?.state !== "paused" || slot.execution_id !== permit.id) return yield* lost()
+        if (result.next) continuation.set(permit, result.next)
+        paused.set(sessionID, permit)
+        return
+      }
       return yield* SessionRunner.DrainResult.$match(result, {
         Complete: () =>
           Effect.sync(() => {
@@ -807,7 +877,11 @@ export const layer = Layer.effect(
                           const link = yield* children.read(prompt)
                           if (!link || link.source !== "tool" || link.child_id !== sessionID) return
                           const parent = permits.get(link.parent_id)
-                          if (!parent || parent.id !== link.parent_execution_id || !coordinator.isRunning(link.parent_id))
+                          if (
+                            !parent ||
+                            parent.id !== link.parent_execution_id ||
+                            !coordinator.isRunning(link.parent_id)
+                          )
                             return
                           if (!(yield* ownership.valid(parent)) || !(yield* ownership.unclaimed(sessionID))) return
                           const member = yield* db
@@ -848,7 +922,8 @@ export const layer = Layer.effect(
                 }).pipe(Effect.ensuring(Effect.sync(() => void openingClaims.delete(sessionID))))
                 if (!permit) return yield* lost().pipe(Effect.orDie)
                 yield* requireOwned(permit).pipe(Effect.orDie)
-                yield* queue.begin(sessionID, recovering.has(sessionID))
+                // Pause kept this fence's queue intent open. Beginning recovery would block it as failed.
+                if (!resumed.delete(permit)) yield* queue.begin(sessionID, recovering.has(sessionID))
                 return yield* bus.publish(
                   SessionEvent.Execution.Started,
                   { sessionID },
@@ -915,6 +990,16 @@ export const layer = Layer.effect(
               return
             }
             const current = yield* ownership.read(sessionID)
+            const slot = yield* CooperativePause.read(db, sessionID)
+            if (slot?.execution_id === permit.id && current) {
+              if (slot.state === "terminal" && isRetiredRevocation(permit, current))
+                return yield* queue.end(sessionID, true)
+              if (slot.state === "paused" && (yield* ownership.valid(permit))) {
+                // ACK ends this coordinator period, not the durable execution.
+                paused.set(sessionID, permit)
+                return
+              }
+            }
             // Retirement owns exactly one terminal revocation. A foreign/successor owner
             // still goes through the ordinary lost-fence failure path below.
             if (
@@ -1067,7 +1152,11 @@ export const layer = Layer.effect(
           if (active) {
             const permit = permits.get(sessionID)
             return (
-              !!permit && row.id === permit.id && row.owner === permit.owner && row.fence === permit.fence && row.desired_active
+              !!permit &&
+              row.id === permit.id &&
+              row.owner === permit.owner &&
+              row.fence === permit.fence &&
+              row.desired_active
             )
           }
           if (!row.desired_active) return row.state === "completed"
@@ -1103,9 +1192,9 @@ export const layer = Layer.effect(
                 },
                 (permit) =>
                   permit
-                    ? settleOnCommit(permit, "parked").commit().pipe(
-                        Effect.tapCause(() => Effect.sync(() => failedSettlements.add(sessionID))),
-                      )
+                    ? settleOnCommit(permit, "parked")
+                        .commit()
+                        .pipe(Effect.tapCause(() => Effect.sync(() => failedSettlements.add(sessionID))))
                     : Effect.void,
               )
               adopted.set(sessionID, repair)
@@ -1250,11 +1339,17 @@ export const layer = Layer.effect(
     // Recovery may reuse an execution ID, but not its ownership fence.
     const generation = (permit: SessionExecutionStore.Permit) => `${permit.id}:${permit.owner}:${permit.fence}`
     const locations = yield* Effect.serviceOption(LocationServiceMap.Service)
-    const deliverWatches: Effect.Effect<void> = locations._tag === "None" ? Effect.void : SessionWatchDelivery.make(
-      db, inbox, scope, locations.value,
-      (id) => phase === "running" && !gates.has(id) && !failedSettlements.has(id),
-      (...args) => service.notify(...args),
-    ).kick
+    const deliverWatches: Effect.Effect<void> =
+      locations._tag === "None"
+        ? Effect.void
+        : SessionWatchDelivery.make(
+            db,
+            inbox,
+            scope,
+            locations.value,
+            (id) => phase === "running" && !gates.has(id) && !failedSettlements.has(id),
+            (...args) => service.notify(...args),
+          ).kick
     type Transfer = { permit: SessionExecutionStore.Permit; link?: SessionChild.Link }
     const runHandoff = (batch: Transfer[]) =>
       Effect.gen(function* () {
@@ -1455,6 +1550,89 @@ export const layer = Layer.effect(
           ),
         ),
       recoveryStatus: recoveryControl.status,
+      pauseHandoff: (sessionID, input) =>
+        lifecycleLock.withPermit(
+          Effect.gen(function* () {
+            if (phase !== "running")
+              return yield* new SessionHandoff.Error({ code: "runtime_draining", message: "Runtime is draining" })
+            yield* SessionRetirement.assertOpen(db, sessionID)
+            return yield* db
+              .transaction(
+                () =>
+                  Effect.gen(function* () {
+                    const receipt = yield* SessionHandoff.pause(sessionID, input).pipe(
+                      Effect.provideService(Database.Service, database),
+                    )
+                    if (
+                      receipt.state === "accepted" &&
+                      (input.expected.ownerInstance !== ownership.owner || !coordinator.isRunning(sessionID))
+                    )
+                      return yield* new SessionHandoff.Error({
+                        code: "conflict",
+                        message: "Execution is not locally active",
+                      })
+                    return receipt
+                  }),
+                { behavior: "immediate" },
+              )
+              .pipe(Effect.catchTag("SqlError", Effect.die))
+          }),
+        ),
+      resumeHandoff: (sessionID, input) =>
+        Effect.gen(function* () {
+          const slot = yield* CooperativePause.read(db, sessionID)
+          if (slot?.state === "paused" && slot.request_id === input.pauseRequestID)
+            yield* coordinator.awaitIdle(sessionID)
+          return yield* Effect.uninterruptible(
+            lifecycleLock.withPermit(
+              Effect.gen(function* () {
+                if (phase !== "running")
+                  return yield* new SessionHandoff.Error({ code: "runtime_draining", message: "Runtime is draining" })
+                yield* SessionRetirement.assertOpen(db, sessionID)
+                const permit = paused.get(sessionID)
+                const result = yield* db
+                  .transaction(
+                    () =>
+                      Effect.gen(function* () {
+                        const prior = yield* db
+                          .select({ id: HandoffRequest.request_id })
+                          .from(HandoffRequest)
+                          .where(eq(HandoffRequest.request_id, input.requestID))
+                          .get()
+                          .pipe(Effect.orDie)
+                        const receipt = yield* SessionHandoff.resumePause(sessionID, input).pipe(
+                          Effect.provideService(Database.Service, database),
+                        )
+                        if (prior || receipt.state !== "resumed") return { receipt }
+                        if (
+                          !permit ||
+                          permit.owner !== ownership.owner ||
+                          permit.fence !== receipt.resumeFence ||
+                          !(yield* ownership.valid(permit)) ||
+                          (yield* coordinator.isActive(sessionID))
+                        )
+                          return yield* new SessionHandoff.Error({
+                            code: "conflict",
+                            message: "Paused execution is not locally owned",
+                          })
+                        return { receipt, permit }
+                      }),
+                    { behavior: "immediate" },
+                  )
+                  .pipe(Effect.catchTag("SqlError", Effect.die))
+                if (result.permit) {
+                  paused.delete(sessionID)
+                  resumed.add(result.permit)
+                  guarded.add(result.permit)
+                  permits.set(sessionID, result.permit)
+                  recovering.add(sessionID)
+                  yield* coordinator.wake(sessionID)
+                }
+                return result.receipt
+              }),
+            ),
+          )
+        }),
       recoverHandoff: (sessionID, input) =>
         Effect.uninterruptible(
           lifecycleLock.withPermit(
@@ -1733,7 +1911,7 @@ export const layer = Layer.effect(
                 () =>
                   Effect.gen(function* () {
                     if (!(yield* ownership.controllable(permit)) || !coordinator.isRunning(sessionID)) return false
-                    if (!(yield* ownership.cancel(permit))) return false
+                    if (!(yield* cancelPermit(permit))) return false
                     yield* SessionStore.retireWakes(db, sessionID)
                     return true
                   }),
@@ -1779,7 +1957,7 @@ export const layer = Layer.effect(
                   .transaction(
                     () =>
                       Effect.gen(function* () {
-                        if (!(yield* ownership.cancel(permit))) {
+                        if (!(yield* cancelPermit(permit))) {
                           const record = yield* ownership.read(sessionID)
                           if (
                             record?.id !== permit.id ||
@@ -1815,13 +1993,13 @@ export const layer = Layer.effect(
             Effect.uninterruptible(
               Effect.gen(function* () {
                 const opening = notices.get(sessionID) ?? openingClaims.get(sessionID)
-                const permit = permits.get(sessionID) ?? opening?.permit
+                const permit = permits.get(sessionID) ?? opening?.permit ?? paused.get(sessionID)
                 if (opening && !permit) opening.stopped = true
                 const cancelled = yield* db
                   .transaction(() =>
                     Effect.gen(function* () {
-                      if (permit && !(yield* ownership.cancel(permit))) return false
-                      if (active) yield* SessionStore.retireWakes(db, sessionID)
+                      if (permit && !(yield* cancelPermit(permit))) return false
+                      if (active || permit) yield* SessionStore.retireWakes(db, sessionID)
                       return true
                     }),
                   )
@@ -1832,13 +2010,14 @@ export const layer = Layer.effect(
                     yield* coordinator.interrupt(sessionID, "user")
                   return
                 }
-                const interrupted = active ? yield* coordinator.interrupt(sessionID, "user") : false
+                if (paused.delete(sessionID)) yield* queue.end(sessionID, true)
+                const interrupted = active ? yield* coordinator.interrupt(sessionID, "user") : !!permit
                 return { active, permit, interrupted }
               }),
             ),
           )
           if (!stopped) return false
-          if (!stopped.active) {
+          if (!stopped.active && !stopped.permit) {
             if (!options?.resume) return false
             const row = yield* ownership.read(sessionID)
             if (row && row.state !== "completed") return false
@@ -1976,7 +2155,12 @@ export const noop = () =>
         new StepFailedError({ error: { type: "runtime.unavailable", message: "Runtime lifecycle is unavailable" } }),
       ),
     awaitRuntimeStop: Effect.never,
-    recoverHandoff: () => Effect.fail(new SessionHandoff.Error({ code: "conflict", message: "Execution is unavailable" })),
+    pauseHandoff: () =>
+      Effect.fail(new SessionHandoff.Error({ code: "conflict", message: "Execution is unavailable" })),
+    resumeHandoff: () =>
+      Effect.fail(new SessionHandoff.Error({ code: "conflict", message: "Execution is unavailable" })),
+    recoverHandoff: () =>
+      Effect.fail(new SessionHandoff.Error({ code: "conflict", message: "Execution is unavailable" })),
     recoveryStatus: () =>
       Effect.fail(new ExecutionRecovery.Error({ code: "conflict", message: "Execution is unavailable" })),
     continueRecovery: () =>

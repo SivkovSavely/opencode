@@ -29,7 +29,12 @@ export type RunError =
  */
 export type Position =
   | { readonly _tag: "Fresh"; readonly forced: boolean }
-  | { readonly _tag: "Continue"; readonly step: number; readonly control?: Control }
+  | {
+      readonly _tag: "Continue"
+      readonly step: number
+      readonly control?: Control
+      readonly previous?: SessionMessage.ID
+    }
   | { readonly _tag: "BetweenTurns" }
 
 export type Control = Pick<SessionHandoff.Dispatch, "userMessageID" | "selection" | "requestID" | "permit">
@@ -58,7 +63,7 @@ export interface Execution {
 }
 
 export type DrainResult = Data.TaggedEnum<{
-  Complete: {}
+  Complete: { readonly type?: "paused"; readonly next?: Position }
   Moved: { readonly at: Position }
   Reloaded: { readonly at: Position }
 }>

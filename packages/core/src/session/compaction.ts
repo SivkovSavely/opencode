@@ -41,6 +41,7 @@ import { SessionRunnerRetry } from "./runner/retry.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
 import { SessionStore } from "./store.js"
+import { CooperativePause } from "./cooperative-pause.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
 
@@ -83,6 +84,7 @@ export interface Interface extends State.Transformable<Editor> {
     trigger: Trigger,
     admit?: Effect.Effect<void>,
     execution?: SessionRunner.Execution,
+    stop?: Effect.Effect<boolean>,
   ) => Effect.Effect<Outcome>
   /**
    * Starts a background summary when the context nears the threshold. Never waits for it. Loads `context` only when
@@ -327,8 +329,9 @@ export const layer = Layer.effect(
 
     const compact = Effect.fn("SessionCompaction.compact")(function* (
       trigger: Trigger,
-      admit = Effect.void,
+      admit: Effect.Effect<void> = Effect.void,
       execution?: SessionRunner.Execution,
+      stop?: Effect.Effect<boolean>,
     ): Effect.fn.Return<Outcome> {
       const settings = state.get()
       const context = trigger.context
@@ -340,6 +343,7 @@ export const layer = Layer.effect(
         !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
       )
         return { status: "skipped" }
+      if (stop && (yield* stop)) return { status: "skipped" }
       const native = context.model.compaction?.type === "native"
       const selection = yield* selectModel(
         context,
@@ -347,14 +351,37 @@ export const layer = Layer.effect(
         native || (trigger.reason === "manual" && trigger.captured === true),
       ).pipe(Effect.result)
       // The runner already opened manual compaction when it delivered the `/compact` item.
-      if (trigger.reason !== "manual")
-        yield* bus.publish(
-          SessionEvent.Compaction.Started,
-          { sessionID: context.session.id, reason: "auto" },
-          { commit: () => admit },
-        )
-      if (selection._tag === "Failure")
+      const start =
+        trigger.reason === "manual"
+          ? Effect.succeed(true)
+          : bus
+              .publish(
+                SessionEvent.Compaction.Started,
+                { sessionID: context.session.id, reason: "auto" },
+                {
+                  // Serialize admission with acceptance. The ACK runs outside this transaction.
+                  commit: () =>
+                    stop
+                      ? admit.pipe(
+                          Effect.andThen(CooperativePause.read(db, context.session.id)),
+                          Effect.flatMap((slot) =>
+                            CooperativePause.active(slot) ? Effect.fail("pause" as const) : Effect.void,
+                          ),
+                        )
+                      : admit,
+                },
+              )
+              .pipe(
+                Effect.as(true),
+                Effect.catch(() => Effect.succeed(false)),
+              )
+      if (selection._tag === "Failure") {
+        if (!(yield* start)) {
+          if (stop) yield* stop
+          return { status: "skipped" }
+        }
         return yield* publish(trigger, { error: { type: "compaction.failed", message: selection.failure.message } })
+      }
       const model = selection.success
       // The provider just rejected this context, so the estimate ran low; the first attempt already aims below it.
       const budget =
@@ -363,15 +390,25 @@ export const layer = Layer.effect(
           : model.cap
 
       const selected = model.context === context ? trigger : { ...trigger, context: model.context }
+      const held = precomputed.get(context.session.id)
+      precomputed.delete(context.session.id)
+      const swapped = held ? yield* usePrecomputed(selected, held, budget, native) : undefined
+      // A pending marker would make the pause boundary non-quiet during request hooks.
+      const prepared =
+        stop && !swapped
+          ? yield* prepare(selected.context, selected.context.messages, budget, native ? "session" : undefined)
+          : undefined
+      if (stop && (yield* stop)) return { status: "skipped" }
+      if (!(yield* start)) {
+        if (stop) yield* stop
+        return { status: "skipped" }
+      }
       return yield* Effect.gen(function* () {
-        const held = precomputed.get(context.session.id)
-        precomputed.delete(context.session.id)
-        const swapped = held ? yield* usePrecomputed(selected, held, budget, native) : undefined
         const compaction = swapped
           ? Effect.succeed(swapped)
           : native
-            ? compactNatively(selected, budget, settings.keep, execution)
-            : summarize(selected, budget, settings.keep, undefined, execution)
+            ? compactNatively(selected, budget, settings.keep, execution, prepared)
+            : summarize(selected, budget, settings.keep, undefined, execution, prepared)
         return yield* compaction.pipe(
           Effect.matchEffect({
             onSuccess: (result) => publish(result.native === undefined ? selected : trigger, result),
@@ -547,6 +584,7 @@ export const layer = Layer.effect(
       keep: number,
       background?: Background,
       execution?: SessionRunner.Execution,
+      ready?: Prepared,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       const messages = background?.messages ?? context.messages
@@ -563,7 +601,7 @@ export const layer = Layer.effect(
       )
       const headings = SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##"))
       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
-      const prepared = yield* prepare(context, messages, budget)
+      const prepared = ready ?? (yield* prepare(context, messages, budget))
       // Size the unchanged request with the number that decided to compact: the last response's count plus an
       // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.
       // A hook can still make this request larger than that count; the provider then rejects it and it is resent as
@@ -646,12 +684,13 @@ export const layer = Layer.effect(
       budget: number,
       keep: number,
       execution?: SessionRunner.Execution,
+      ready?: Prepared,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       if (!context.messages.some(SessionRecentText.messageToText)) return yield* Effect.fail(NOTHING_TO_COMPACT)
       const unsupported = (message: string) =>
         Effect.fail<Failure>({ error: { type: "provider.unsupported-operation", message } })
-      const prepared = yield* prepare(context, context.messages, budget, "session")
+      const prepared = ready ?? (yield* prepare(context, context.messages, budget, "session"))
 
       const toResult = (window: ReadonlyArray<Message>, usage: Usage | undefined) =>
         spend(context.session.id, usage && SessionUsage.record(usage, context.model.cost)).pipe(
@@ -897,6 +936,14 @@ export const layer = Layer.effect(
         (background?.admit ?? Effect.void).pipe(
           Effect.andThen(SessionRetirement.assertOpen(db, sessionID)),
           Effect.orDie,
+          Effect.andThen(
+            background
+              ? Effect.gen(function* () {
+                  if (CooperativePause.active(yield* CooperativePause.read(db, sessionID)))
+                    return yield* Effect.interrupt
+                })
+              : Effect.void,
+          ),
           Effect.map(() => llm.stream(request, options)),
         ),
       ).pipe(
@@ -1055,8 +1102,8 @@ export const layer = Layer.effect(
       transform: state.transform,
       reload: state.reload,
       // A manual compaction settles through its `/compact` inbox item, which the runner owns.
-      compact: (trigger, admit, execution) =>
-        compact(trigger, admit, execution).pipe(
+      compact: (trigger, admit, execution, stop) =>
+        compact(trigger, admit, execution, stop).pipe(
           Effect.ensuring(Effect.sync(() => spent.delete(trigger.context.session.id))),
         ),
       precompute,

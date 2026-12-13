@@ -7,6 +7,8 @@ import {
   type Inspect,
   ControlRequest,
   EnrollRequest,
+  PauseRequest,
+  ResumeRequest,
   RecoveryRequest,
   type ReceiptRequest,
 } from "@opencode/schema/session-handoff"
@@ -24,6 +26,9 @@ const failure = (scope: Scope) => (error: SessionHandoff.Error) => {
     return new InvalidRequestError({ message })
   return new ConflictError({ message })
 }
+
+const executionFailure = (scope: Scope) => (error: SessionHandoff.Error | RuntimeDrainingError) =>
+  error instanceof RuntimeDrainingError ? error : failure(scope)(error)
 
 // Decode before the HTTP codec can strip unknown keys from a submission.
 const payload = <A>(schema: Schema.Decoder<A>) =>
@@ -90,9 +95,23 @@ export const makeHandoff = Effect.gen(function* () {
     recover: Effect.fnUntraced(function* (scope: Scope) {
       yield* authorize(scope)
       const input = yield* payload(RecoveryRequest)
-      const data = yield* execution
-        .recoverHandoff(scope.sessionID, input)
-        .pipe(Effect.mapError((error) => (error instanceof RuntimeDrainingError ? error : failure(scope)(error))))
+      const data = yield* execution.recoverHandoff(scope.sessionID, input).pipe(Effect.mapError(executionFailure(scope)))
+      return { data }
+    }),
+    pause: Effect.fnUntraced(function* (scope: Scope) {
+      yield* authorize(scope)
+      const input = yield* payload(PauseRequest)
+      if (input.expectedDirectory !== scope.directory)
+        return yield* new ForbiddenError({ message: "Pause directory does not match session placement" })
+      const data = yield* execution.pauseHandoff(scope.sessionID, input).pipe(Effect.mapError(executionFailure(scope)))
+      return { data }
+    }),
+    resume: Effect.fnUntraced(function* (scope: Scope) {
+      yield* authorize(scope)
+      const input = yield* payload(ResumeRequest)
+      if (input.expectedDirectory !== scope.directory)
+        return yield* new ForbiddenError({ message: "Resume directory does not match session placement" })
+      const data = yield* execution.resumeHandoff(scope.sessionID, input).pipe(Effect.mapError(executionFailure(scope)))
       return { data }
     }),
     receipt: Effect.fnUntraced(function* (query: ReceiptRequest) {

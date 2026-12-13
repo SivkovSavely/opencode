@@ -5,6 +5,20 @@ import { env } from "node:process"
 import { hostname } from "node:os"
 import { digest, invocation, graph, liveness } from "./handoff-recovery.js"
 import { RecoveryRequest, type RecoveryReceipt } from "@opencode/schema/session-handoff"
+import {
+  PauseRequest,
+  ResumeRequest,
+  type CooperativePauseReceipt,
+  type CooperativeResumeReceipt,
+} from "@opencode/schema/session-handoff"
+export type {
+  PauseRequest,
+  ResumeRequest,
+  CooperativePauseReceipt,
+  CooperativeResumeReceipt,
+} from "@opencode/schema/session-handoff"
+import { CooperativePause } from "./cooperative-pause.js"
+import { CooperativePauseTable } from "./cooperative-pause.sql.js"
 export type { RecoveryRequest, RecoveryReceipt } from "@opencode/schema/session-handoff"
 import { and, eq, asc, sql } from "drizzle-orm"
 import { Clock, Effect, Option, Schema } from "effect"
@@ -55,7 +69,12 @@ export interface ControlReceipt extends Base, Omit<ControlRequest, "requestID"> 
   interruptedResources: []
   children: []
 }
-export type Receipt = EnrollmentReceipt | ControlReceipt | RecoveryReceipt
+export type Receipt =
+  | EnrollmentReceipt
+  | ControlReceipt
+  | RecoveryReceipt
+  | CooperativePauseReceipt
+  | CooperativeResumeReceipt
 export class Error extends Schema.TaggedError<Error>()("SessionHandoff.Error", {
   code: Schema.String,
   message: Schema.String,
@@ -233,7 +252,7 @@ export const recordChild = (db: DB, queueID: string, link: SessionChild.Link) =>
 
 // Inspect the strict delivery, current execution and action window in the same snapshot.
 // Neither a visible prompt nor a provider-side tool call establishes local work.
-const snapshot = Effect.fnUntraced(function* (db: DB, id: SessionID, selector?: Selector) {
+const snapshot = Effect.fnUntraced(function* (db: DB, id: SessionID, selector?: Selector, cooperative = false) {
   const root = yield* session(db, id)
   const messages = yield* db
     .select()
@@ -276,12 +295,15 @@ const snapshot = Effect.fnUntraced(function* (db: DB, id: SessionID, selector?: 
     .where(eq(SessionQueueControlTable.session_id, id))
     .get()
     .pipe(Effect.orDie)
-  const competing = yield* db
+  const slot = !cooperative && action ? yield* CooperativePause.read(db, id) : undefined
+  const resumed = slot?.state === "resumed" && slot.execution_id === action?.execution_id
+  const notices = action && (cooperative || resumed) ? yield* CooperativePause.notifications(db, action) : []
+  const inbox = yield* db
     .select({ id: SessionInboxTable.id })
     .from(SessionInboxTable)
     .where(eq(SessionInboxTable.session_id, id))
-    .get()
     .pipe(Effect.orDie)
+  const competing = inbox.some((item) => !cooperative || !notices.some((n) => n.pending === 1 && n.id === item.id))
   const reserved = yield* db
     .select({ id: SessionQueueEntryTable.id })
     .from(SessionQueueEntryTable)
@@ -364,9 +386,12 @@ const snapshot = Effect.fnUntraced(function* (db: DB, id: SessionID, selector?: 
     !competing &&
     !reserved &&
     !queue?.paused &&
-    !queue?.blocked &&
+    (cooperative || !queue?.blocked) &&
     history.every(
-      (m) => m.type === "assistant" || (m.type === "compaction" && "status" in m.data && m.data.status === "completed"),
+      (m) =>
+        m.type === "assistant" ||
+        (m.type === "synthetic" && notices.some((n) => n.pending === 0 && n.id === m.id)) ||
+        (m.type === "compaction" && "status" in m.data && m.data.status === "completed"),
     ) &&
     (yield* SessionExecutionStore.valid(db, execution))
   )
@@ -403,6 +428,7 @@ const snapshot = Effect.fnUntraced(function* (db: DB, id: SessionID, selector?: 
     evidence,
     fingerprint,
     matches: !!matches,
+    competing,
     isCurrent: !!user && user === current,
   }
 })
@@ -543,7 +569,7 @@ export const receipt = Effect.fn("SessionHandoff.receipt")(function* (sessionID:
 
 const submit = Effect.fnUntraced(function* (
   sessionID: SessionID,
-  input: EnrollRequest | ControlRequest | RecoveryRequest,
+  input: EnrollRequest | ControlRequest | RecoveryRequest | PauseRequest | ResumeRequest,
 ) {
   const { db } = yield* Database.Service
   return yield* transaction(
@@ -564,6 +590,102 @@ const submit = Effect.fnUntraced(function* (
           .values({ session_id: sessionID, request_id: input.requestID, submission, receipt })
           .run()
           .pipe(Effect.orDie, Effect.as(receipt))
+      const slot = yield* CooperativePause.read(db, sessionID)
+      if ("expectedDirectory" in input) {
+        const s = yield* snapshot(db, sessionID, undefined, true)
+        const a = s.action
+        const current = yield* SessionQueueProcess.capture
+        const local = current && s.execution?.process === JSON.stringify({ host: hostname(), identity: current })
+        const common = {
+          ...base,
+          version: "cooperative-execution-pause/1" as const,
+          expected: input.expected,
+          updatedAt: createdAt,
+        }
+        const exact = a && input.expectedDirectory === directory && digest(a.identity) === digest(input.expected)
+        const conflict = s.competing || (yield* CooperativePause.conflict(db, sessionID))
+        if ("expectedRecoveryRevision" in input) {
+          const revision = a && (yield* graph(db, a, s.matches && s.isCurrent)).revision
+          const reason = a?.pending
+            ? "pending_control"
+            : CooperativePause.active(slot) || conflict
+              ? "conflicting_input"
+              : !exact || !local || !s.matches || a.generation || revision !== input.expectedRecoveryRevision
+                ? "stale_action"
+                : !s.valid && !a.finished
+                  ? "not_quiet"
+                  : null
+          const pauseRevision = (slot?.revision ?? 0) + 1
+          const state = reason ? "refused" : a?.finished ? "terminal" : "accepted"
+          if (state === "accepted" && a) {
+            const values = {
+              session_id: sessionID,
+              request_id: input.requestID,
+              revision: pauseRevision,
+              execution_id: a.execution_id,
+              state,
+            } as const
+            yield* db
+              .insert(CooperativePauseTable)
+              .values(values)
+              .onConflictDoUpdate({ target: CooperativePauseTable.session_id, set: values })
+              .run()
+              .pipe(Effect.orDie)
+          }
+          return yield* save({
+            ...common,
+            kind: "cooperative_pause",
+            expectedRecoveryRevision: input.expectedRecoveryRevision,
+            pauseRevision,
+            state,
+            boundaryAssistantMessageID: null,
+            reason,
+          })
+        }
+        const original = slot && (yield* stored(db, slot.request_id))?.receipt
+        const stale =
+          !exact ||
+          !slot ||
+          slot.request_id !== input.pauseRequestID ||
+          slot.revision !== input.expectedPauseRevision ||
+          slot.execution_id !== a.execution_id ||
+          original?.kind !== "cooperative_pause" ||
+          digest(original.expected) !== digest(input.expected)
+        const reason = stale
+          ? "stale_action"
+          : slot.state === "terminal" && original.state !== "paused"
+            ? "terminal_action"
+            : !local || !s.matches || slot.state === "terminal"
+              ? "owner_lost"
+              : slot.state !== "paused" || original.state !== "paused"
+                ? "stale_action"
+                : a.pending
+                  ? "pending_control"
+                  : conflict || (yield* CooperativePause.busy(db, a))
+                    ? "conflicting_input"
+                    : !s.valid || s.last?.id !== original.boundaryAssistantMessageID
+                      ? "stale_action"
+                      : null
+        if (!reason && slot) yield* CooperativePause.transition(db, slot, "resumed")
+        return yield* save({
+          ...common,
+          kind: "cooperative_resume",
+          pauseRequestID: input.pauseRequestID,
+          expectedPauseRevision: input.expectedPauseRevision,
+          state:
+            reason === "owner_lost"
+              ? "recovery_required"
+              : reason === "terminal_action"
+                ? "terminal"
+                : reason
+                  ? "refused"
+                  : "resumed",
+          resumeFence: reason ? null : input.expected.fence,
+          reason,
+        })
+      }
+      if (CooperativePause.active(slot) && (!("recoveryRevision" in input) || (yield* checkPause(db, sessionID))))
+        return yield* refuse("pause_active")
       const s = yield* snapshot(db, sessionID, "recoveryRevision" in input ? input.expected : undefined)
       if ("recoveryRevision" in input) {
         const a = s.action
@@ -750,6 +872,137 @@ export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID:
   const result = yield* submit(sessionID, decoded.value)
   if (result.kind !== "recovery") return yield* refuse("request_id_conflict")
   return result
+})
+
+export const pause = Effect.fn("SessionHandoff.pause")(function* (sessionID: SessionID, input: PauseRequest) {
+  const parsed = Schema.decodeUnknownOption(PauseRequest, strict)(input)
+  if (Option.isNone(parsed)) return yield* refuse("invalid_request")
+  const receipt = yield* submit(sessionID, parsed.value)
+  if (receipt.kind !== "cooperative_pause") return yield* refuse("request_id_conflict")
+  return receipt
+})
+
+export const resumePause = Effect.fn("SessionHandoff.resumePause")(function* (
+  sessionID: SessionID,
+  input: ResumeRequest,
+) {
+  const parsed = Schema.decodeUnknownOption(ResumeRequest, strict)(input)
+  if (Option.isNone(parsed)) return yield* refuse("invalid_request")
+  const receipt = yield* submit(sessionID, parsed.value)
+  if (receipt.kind !== "cooperative_resume") return yield* refuse("request_id_conflict")
+  return receipt
+})
+
+export const pauseActive = Effect.fn("SessionHandoff.pauseActive")(function* (sessionID: SessionID) {
+  const { db } = yield* Database.Service
+  const prior = yield* CooperativePause.read(db, sessionID)
+  if (prior?.state !== "accepted") return CooperativePause.active(prior)
+  return yield* transaction(db, checkPause(db, sessionID))
+})
+
+const checkPause = Effect.fnUntraced(function* (db: DB, sessionID: SessionID) {
+  const slot = yield* CooperativePause.read(db, sessionID)
+  if (slot?.state !== "accepted") return CooperativePause.active(slot)
+  const original = (yield* stored(db, slot.request_id))?.receipt
+  if (
+    original?.kind !== "cooperative_pause" ||
+    original.state !== "accepted" ||
+    original.boundaryAssistantMessageID !== null ||
+    original.requestID !== slot.request_id ||
+    original.pauseRevision !== slot.revision ||
+    original.sessionID !== sessionID
+  )
+    return true
+  // The unfinished enrollment is the durable root hold. Never retire an ACK here.
+  const s = yield* snapshot(db, sessionID).pipe(
+    Effect.catchTag("SessionHandoff.Error", () => Effect.succeed(undefined)),
+  )
+  if (
+    !s?.action ||
+    s.action.directory !== original.directory ||
+    s.action.finished ||
+    s.action.execution_id !== slot.execution_id ||
+    !s.matches ||
+    s.live !== "dead" ||
+    digest(s.action.identity) !== digest(original.expected)
+  )
+    return true
+  yield* CooperativePause.transition(db, slot, "refused")
+  return false
+})
+
+export const acknowledgePause = Effect.fn("SessionHandoff.acknowledgePause")(function* (
+  sessionID: SessionID,
+  permit: SessionExecutionStore.Permit,
+  assistantMessageID: string,
+) {
+  const { db } = yield* Database.Service
+  return yield* transaction(
+    db,
+    Effect.gen(function* () {
+      const slot = yield* CooperativePause.read(db, sessionID)
+      if (!slot || !CooperativePause.active(slot) || slot.execution_id !== permit.id) return false
+      const receipt = (yield* stored(db, slot.request_id))?.receipt
+      if (receipt?.kind !== "cooperative_pause") return false
+      const s = yield* snapshot(db, sessionID, undefined, true).pipe(Effect.orDie)
+      const a = s.action
+      if (
+        !a ||
+        !owns(a, permit) ||
+        !s.valid ||
+        a.pending ||
+        digest(a.identity) !== digest(receipt.expected) ||
+        s.last?.id !== assistantMessageID ||
+        !s.settled ||
+        !s.continuing ||
+        (yield* CooperativePause.conflict(db, sessionID)) ||
+        (yield* CooperativePause.busy(db, a))
+      )
+        return false
+      if (slot.state === "paused") return receipt.boundaryAssistantMessageID === assistantMessageID
+      yield* CooperativePause.transition(db, slot, "paused", assistantMessageID)
+      return true
+    }),
+  )
+})
+
+export const abortPause = Effect.fn("SessionHandoff.abortPause")(function* (
+  sessionID: SessionID,
+  permit: SessionExecutionStore.Permit,
+) {
+  const { db } = yield* Database.Service
+  yield* transaction(
+    db,
+    Effect.gen(function* () {
+      const slot = yield* CooperativePause.read(db, sessionID)
+      if (!slot || !CooperativePause.active(slot) || slot.execution_id !== permit.id) return
+      const original = (yield* stored(db, slot.request_id))?.receipt
+      if (original?.kind !== "cooperative_pause") return
+      const a = yield* actionFor(db, sessionID, original.expected.userMessageID)
+      const execution = yield* db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      if (!a || !execution || !owns(a, permit) || !owns(a, execution)) return
+      const changed = yield* db
+        .update(SessionExecutionTable)
+        .set({ state: "cancelled", desired_active: false, fence: permit.fence + 1 })
+        .where(SessionExecutionStore.claimable(execution, false))
+        .returning()
+        .get()
+        .pipe(Effect.orDie)
+      if (!changed) return yield* Effect.die(refuse("stale_fence"))
+      yield* CooperativePause.transition(db, slot, "terminal")
+      yield* db
+        .update(HandoffAction)
+        .set({ finished: true })
+        .where(eq(HandoffAction.queue_id, a.queue_id))
+        .run()
+        .pipe(Effect.orDie)
+    }),
+  )
 })
 
 export const reconciliation = Effect.fn("SessionHandoff.reconciliation")(function* (sessionID: SessionID) {
@@ -949,6 +1202,9 @@ export const finish = Effect.fn("SessionHandoff.finish")(function* (
         return
       for (const action of actions) {
         if (!owns(action, permit) || !owns(action, execution)) continue
+        const slot = yield* CooperativePause.read(db, sessionID)
+        if (slot && slot.execution_id === permit.id && CooperativePause.active(slot))
+          yield* CooperativePause.transition(db, slot, "terminal")
         if (action.pending) {
           const receipt = (yield* stored(db, action.pending.requestID))?.receipt
           if (receipt?.kind !== "model_control" || receipt.state !== "pending")

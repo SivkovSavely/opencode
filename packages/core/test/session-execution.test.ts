@@ -2158,14 +2158,12 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  const crashedHandoff = Effect.gen(function* () {
+  const handoffHistory = Effect.gen(function* () {
     const database = yield* Database.Service
     const db = database.db
     const sessionID = Session.ID.create()
     yield* seedSessions(database, [sessionID])
     const ownership = yield* SessionExecutionStore.make(db)
-    const permit = yield* ownership.begin(sessionID)
-    if (!permit?.process) return yield* Effect.die("Missing owner")
     const queue = SessionQueueStore.make(db)
     const scope = { sessionID, projectID: Project.ID.global, directory: "/project" }
     const selection = {
@@ -2212,6 +2210,12 @@ describe("SessionExecution lifecycle", () => {
         state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] },
       },
     })
+    return { db, database, sessionID, selection, assistant, ownership }
+  })
+  const crashedHandoff = Effect.gen(function* () {
+    const { db, database, sessionID, selection, assistant, ownership } = yield* handoffHistory
+    const permit = yield* ownership.begin(sessionID)
+    if (!permit?.process) return yield* Effect.die("Missing owner")
     const proc = Bun.spawn(["/bin/cat"], { stdin: "pipe" })
     const proof = JSON.parse(permit.process)
     yield* Effect.gen(function* () {
@@ -2232,6 +2236,96 @@ describe("SessionExecution lifecycle", () => {
     )
     return { db, database, sessionID, selection, assistant, ownership, permit, process: JSON.stringify(proof) }
   })
+  for (const action of ["resume", "stop before ACK", "stop during finalizers", "stop after ACK"] as const)
+    it.live(`cooperative pause: ${action}`, () =>
+      Effect.gen(function* () {
+        const { sessionID, database, assistant, ownership } = yield* handoffHistory
+        const started = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const finalizing = yield* Deferred.make<void>()
+        const finish = yield* Deferred.make<void>()
+        const fences: number[] = []
+        const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ execution }) =>
+          Effect.gen(function* () {
+            const permit = execution?.managed
+            if (!permit) return yield* Effect.die("Missing permit")
+            fences.push(permit.fence)
+            if (fences.length > 1) return
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(release)
+            const ack = yield* SessionHandoff.acknowledgePause(sessionID, permit, assistant).pipe(
+              Effect.provideService(Database.Service, database),
+            )
+            if (!ack) return yield* Effect.die("Pause was not acknowledged")
+            yield* Deferred.succeed(finalizing, undefined)
+            yield* Deferred.await(finish)
+            return SessionRunner.DrainResult.Complete({ type: "paused" })
+          }),
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* execution.wake(sessionID, true)
+        yield* Deferred.await(started)
+        const { candidate } = yield* SessionHandoff.inspect(sessionID)
+        if (!candidate) return yield* Effect.die("Missing candidate")
+        const { identity: expected } = yield* SessionHandoff.enroll(sessionID, { ...candidate, requestID: "original" })
+        const { recoveryRevision } = yield* SessionHandoff.inspect(sessionID)
+        if (!recoveryRevision) return yield* Effect.die("Missing revision")
+        const input = {
+          requestID: "pause",
+          expectedDirectory: "/project",
+          expected,
+          expectedRecoveryRevision: recoveryRevision,
+        }
+        const accepted = yield* execution.pauseHandoff(sessionID, input)
+        expect(accepted.state).toBe("accepted")
+        if (action !== "stop before ACK") {
+          yield* Deferred.succeed(release, undefined)
+          yield* Deferred.await(finalizing)
+          expect((yield* execution.pauseHandoff(sessionID, input)).state).toBe("paused")
+          expect(Exit.isFailure(yield* execution.resume(sessionID).pipe(Effect.exit))).toBe(true)
+        }
+        const resume = {
+          requestID: "resume",
+          expectedDirectory: "/project",
+          expected,
+          pauseRequestID: "pause",
+          expectedPauseRevision: accepted.pauseRevision,
+        }
+        if (action === "resume") {
+          const both = yield* Effect.all(
+            [execution.resumeHandoff(sessionID, resume), execution.resumeHandoff(sessionID, resume)],
+            { concurrency: "unbounded" },
+          ).pipe(Effect.forkScoped)
+          yield* Effect.yieldNow
+          expect((yield* execution.pauseHandoff(sessionID, input)).state).toBe("paused")
+          yield* Deferred.succeed(finish, undefined)
+          const [first, retry] = yield* Fiber.join(both)
+          expect(first).toMatchObject({ state: "resumed", resumeFence: 1 })
+          expect(retry).toEqual(first)
+          yield* execution.awaitIdle(sessionID)
+          expect(fences).toEqual([1, 1])
+          expect(yield* ownership.read(sessionID)).toMatchObject({
+            state: "completed",
+            fence: 1,
+            owner: expected.ownerInstance,
+          })
+          return
+        }
+        if (action === "stop after ACK") {
+          yield* Deferred.succeed(finish, undefined)
+          yield* execution.awaitIdle(sessionID)
+        }
+        expect(yield* execution.interrupt(sessionID)).toBe(true)
+        yield* execution.awaitIdle(sessionID)
+        expect(yield* ownership.read(sessionID)).toMatchObject({ state: "cancelled", desired_active: false, fence: 2 })
+        expect((yield* execution.pauseHandoff(sessionID, input)).state).toBe(
+          action === "stop before ACK" ? "terminal" : "paused",
+        )
+        expect((yield* execution.resumeHandoff(sessionID, resume)).state).not.toBe("resumed")
+        expect(fences).toEqual([1])
+      }),
+    )
+
   const transfer = Effect.fnUntraced(function* (sessionID: Session.ID) {
     const view = yield* SessionHandoff.inspect(sessionID)
     if (!view.identity || !view.recoveryRevision || !view.descendantDigest) return yield* Effect.die("Missing proof")
@@ -5403,7 +5497,7 @@ function buildExecution(
   scope: Scope.Closeable,
   drain: (
     input: Parameters<SessionRunner.Interface["drain"]>[0],
-  ) => Effect.Effect<void, SessionRunner.RunError, SessionInbox.Service>,
+  ) => Effect.Effect<void | SessionRunner.DrainResult, SessionRunner.RunError, SessionInbox.Service>,
   options?: SessionRestart.Options,
   overrideJobs?: Job.Interface,
   shell?: Shell.Interface,
@@ -5444,7 +5538,7 @@ function buildExecution(
             Effect.andThen(input.execution?.ready ?? Effect.void),
             Effect.andThen(drain(input)),
             Effect.provideService(SessionInbox.Service, inbox),
-            Effect.as(SessionRunner.DrainResult.Complete()),
+            Effect.map((result) => result && result._tag === "Complete" ? result : SessionRunner.DrainResult.Complete()),
           ),
       }),
     )

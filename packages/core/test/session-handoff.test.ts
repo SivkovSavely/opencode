@@ -14,7 +14,8 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { SessionSchema } from "@opencode/core/session/schema"
-import { SessionTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
+import { SessionTable, SessionMessageTable, SessionPartTable, SessionInboxTable } from "@opencode/core/session/sql"
+import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
 import { SessionQueueControlTable, SessionQueueMessageTable } from "@opencode/core/session/queue.sql"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -26,6 +27,8 @@ import {
 } from "@opencode/core/session/execution/sql"
 import { ExecutionRecovery } from "@opencode/core/session/execution/recovery"
 import { SessionHandoff } from "@opencode/core/session/handoff"
+import { CooperativePauseTable } from "@opencode/core/session/cooperative-pause.sql"
+import { HandoffMember, HandoffRequest } from "@opencode/core/session/handoff.sql"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SessionStore.node])))
@@ -141,6 +144,69 @@ const familyFor = Effect.fnUntraced(function* <A extends Effect.Success<ReturnTy
   return { ...root, children, child }
 })
 const family = enroll.pipe(Effect.flatMap(familyFor))
+
+const pauseFixture = Effect.gen(function* () {
+  const f = yield* enroll
+  const expectedRecoveryRevision = (yield* SessionHandoff.inspect(sessionID)).recoveryRevision
+  if (!expectedRecoveryRevision) return yield* Effect.die("missing revision")
+  const key = { expectedDirectory: scope.directory, expected: f.control.expected }
+  const input = { ...key, requestID: "pause", expectedRecoveryRevision }
+  const resume = { ...key, requestID: "resume", pauseRequestID: input.requestID, expectedPauseRevision: 1 }
+  const ack = SessionHandoff.acknowledgePause(sessionID, f.next.permit, f.next.afterAssistantMessageID)
+  return { ...f, input, resume, ack }
+})
+
+it.live("cooperative pause accepts once, acknowledges a quiet boundary and resumes once", () =>
+  Effect.gen(function* () {
+    const { input, resume, control, ack, next, db } = yield* pauseFixture
+    expect(
+      (yield* SessionHandoff.pause(sessionID, { ...input, requestID: "old", expectedRecoveryRevision: "stale" })).state,
+    ).toBe("refused")
+    expect(yield* SessionHandoff.pause(sessionID, input)).toMatchObject({
+      state: "accepted",
+      boundaryAssistantMessageID: null,
+      pauseRevision: 1,
+    })
+    expect(yield* SessionHandoff.pauseActive(sessionID)).toBe(true)
+    expect((yield* SessionHandoff.pause(sessionID, { ...input, requestID: "second" })).state).toBe("refused")
+    expect((yield* SessionHandoff.resumePause(sessionID, { ...resume, requestID: "early" })).state).toBe("refused")
+    expect((yield* Effect.flip(SessionHandoff.control(sessionID, control))).code).toBe("pause_active")
+    expect(yield* SessionHandoff.acknowledgePause(sessionID, next.permit, "wrong")).toBe(false)
+    expect(yield* ack).toBe(true)
+    expect(yield* SessionHandoff.pause(sessionID, input)).toMatchObject({
+      state: "paused",
+      boundaryAssistantMessageID: next.afterAssistantMessageID,
+    })
+    expect(
+      (yield* SessionHandoff.resumePause(sessionID, { ...resume, requestID: "stale", expectedPauseRevision: 2 })).state,
+    ).toBe("refused")
+    const result = yield* SessionHandoff.resumePause(sessionID, resume)
+    expect(result).toMatchObject({ state: "resumed", resumeFence: 1 })
+    expect(yield* SessionHandoff.resumePause(sessionID, resume)).toEqual(result)
+    expect((yield* SessionHandoff.resumePause(sessionID, { ...resume, requestID: "again" })).state).toBe("refused")
+    expect(yield* SessionHandoff.pauseActive(sessionID)).toBe(false)
+    expect(yield* SessionExecutionStore.valid(db, next.permit)).toBe(true)
+  }),
+)
+
+it.live("cooperative pause abort retains ACK and revokes only the matching generation", () =>
+  Effect.gen(function* () {
+    const { input, resume, ack, next, db } = yield* pauseFixture
+    yield* SessionHandoff.pause(sessionID, input)
+    expect(yield* ack).toBe(true)
+    yield* SessionHandoff.abortPause(sessionID, { ...next.permit, fence: 0 })
+    expect(yield* SessionHandoff.pauseActive(sessionID)).toBe(true)
+    yield* SessionHandoff.abortPause(sessionID, next.permit)
+    expect(yield* SessionHandoff.pauseActive(sessionID)).toBe(false)
+    expect(yield* SessionHandoff.receipt(sessionID, "pause")).toMatchObject({ state: "paused" })
+    expect(yield* db.select().from(SessionExecutionTable).get()).toMatchObject({
+      fence: 2,
+      state: "cancelled",
+      desired_active: false,
+    })
+    expect((yield* SessionHandoff.resumePause(sessionID, resume)).state).toBe("recovery_required")
+  }),
+)
 
 const crashed = Effect.gen(function* () {
   const root = yield* setup()
@@ -264,6 +330,118 @@ for (const mode of ["same-action/1", "notice-and-continue/1"] as const) {
     }),
   )
 }
+it.live("cooperative pause verifies pending and promoted in-action notifications", () =>
+  Effect.gen(function* () {
+    const f = yield* familyFor(yield* pauseFixture)
+    const link = yield* f.children.register(yield* f.child("ses_notice", "background"))
+    if (!link) return yield* Effect.die("missing child")
+    const store = yield* SessionExecutionStore.make(f.db)
+    yield* store.begin(link.child_id)
+    yield* f.db
+      .update(SessionExecutionTable)
+      .set({ state: "completed", desired_active: false })
+      .where(eq(SessionExecutionTable.session_id, link.child_id))
+    yield* f.db.update(SessionChildTable).set({ notification_state: "delivered" })
+    yield* f.db.update(HandoffMember).set({ classification: "in_action" })
+    const payload = SubagentCompletion.linkedPayload(link, { status: "completed", output: "fixture" })
+    const wrong = { ...payload, metadata: { ...payload.metadata, parentCallID: "other" } }
+    const notice = { session_id: sessionID, id: link.notification_id, type: "synthetic" } as const
+    yield* f.db.insert(SessionInboxTable).values({ ...notice, delivery: "steer", enqueued_seq: 3, payload: wrong })
+    expect(
+      (yield* SessionHandoff.pause(sessionID, {
+        ...f.input,
+        requestID: "bad",
+        expectedRecoveryRevision: (yield* request).recoveryRevision,
+      })).state,
+    ).toBe("refused")
+    yield* f.db.update(SessionInboxTable).set({ payload })
+    expect(
+      (yield* SessionHandoff.pause(sessionID, {
+        ...f.input,
+        expectedRecoveryRevision: (yield* request).recoveryRevision,
+      })).state,
+    ).toBe("accepted")
+    expect(yield* f.ack).toBe(true)
+    yield* f.db.delete(SessionInboxTable)
+    yield* f.db.insert(SessionMessageTable).values({ ...notice, seq: 3, data: { ...wrong, time: { created: 4 } } })
+    expect((yield* SessionHandoff.resumePause(sessionID, { ...f.resume, requestID: "mismatch" })).state).toBe("refused")
+    yield* f.db
+      .update(SessionMessageTable)
+      .set({ data: { ...payload, time: { created: 4 } } })
+      .where(eq(SessionMessageTable.id, notice.id))
+    expect((yield* SessionHandoff.resumePause(sessionID, f.resume)).state).toBe("resumed")
+  }),
+)
+
+it.live("cooperative pause refuses a dead pre-ACK owner only under the enrolled hold", () =>
+  Effect.gen(function* () {
+    const { db, next } = yield* crashed
+    const input = yield* request
+    yield* db.insert(CooperativePauseTable).values({
+      session_id: sessionID,
+      execution_id: next.permit.id,
+      revision: 1,
+      request_id: "pause",
+      state: "accepted",
+    })
+    yield* db.insert(HandoffRequest).values({
+      session_id: sessionID,
+      request_id: "pause",
+      submission: "fixture",
+      receipt: {
+        sessionID,
+        directory: scope.directory,
+        kind: "cooperative_pause",
+        version: "cooperative-execution-pause/1",
+        state: "accepted",
+        expected: input.expected,
+        expectedRecoveryRevision: input.recoveryRevision,
+        requestID: "pause",
+        pauseRevision: 1,
+        boundaryAssistantMessageID: null,
+        reason: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    })
+    expect(yield* SessionHandoff.held(sessionID)).toBe(true)
+    expect(yield* db.select().from(SessionExecutionTable).get()).toMatchObject({ fence: 1 })
+    expect((yield* SessionHandoff.recover(sessionID, input)).members).toEqual([
+      { sessionID, executionID: next.permit.id, fence: 2 },
+    ])
+    expect(yield* SessionHandoff.pauseActive(sessionID)).toBe(false)
+    expect(yield* SessionHandoff.held(sessionID)).toBe(true)
+    expect(yield* SessionHandoff.receipt(sessionID, "pause")).toMatchObject({
+      state: "refused",
+      reason: "not_quiet",
+      boundaryAssistantMessageID: null,
+    })
+  }),
+)
+
+it.live("cooperative pause preserves an empty queue block and waits for child progress", () =>
+  Effect.gen(function* () {
+    const f = yield* familyFor(yield* pauseFixture)
+    yield* f.db.update(SessionQueueControlTable).set({ blocked: true })
+    const input = yield* request
+    expect(
+      (yield* SessionHandoff.pause(sessionID, { ...f.input, expectedRecoveryRevision: input.recoveryRevision })).state,
+    ).toBe("accepted")
+    const child = yield* f.child("ses_wait", "foreground")
+    expect(yield* f.children.register(child)).toBeDefined()
+    const store = yield* SessionExecutionStore.make(f.db)
+    expect(yield* store.begin(child.child_id)).toBeDefined()
+    expect(yield* f.ack).toBe(false)
+    yield* f.db
+      .update(SessionExecutionTable)
+      .set({ state: "completed", desired_active: false })
+      .where(eq(SessionExecutionTable.session_id, child.child_id))
+    expect(yield* f.ack).toBe(true)
+    expect((yield* SessionHandoff.resumePause(sessionID, f.resume)).state).toBe("resumed")
+    expect(yield* f.db.select().from(SessionQueueControlTable).get()).toMatchObject({ blocked: true })
+  }),
+)
+
 const tree = Effect.gen(function* () {
   const f = yield* familyFor(yield* crashed)
   const child = yield* f.child("ses_transfer", "foreground")

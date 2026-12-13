@@ -66,6 +66,20 @@ export const RecoveryRequest = Schema.Struct({
 }).annotate({ identifier: "SessionHandoff.RecoveryRequest", parseOptions })
 export interface RecoveryRequest extends Schema.Schema.Type<typeof RecoveryRequest> {}
 
+const cooperative = { requestID: ID, expectedDirectory: ID, expected: Identity }
+export const PauseRequest = Schema.Struct({
+  ...cooperative,
+  expectedRecoveryRevision: ID,
+}).annotate({ identifier: "SessionHandoff.PauseRequest", parseOptions })
+export interface PauseRequest extends Schema.Schema.Type<typeof PauseRequest> {}
+
+export const ResumeRequest = Schema.Struct({
+  ...cooperative,
+  pauseRequestID: ID,
+  expectedPauseRevision: NonNegativeInt,
+}).annotate({ identifier: "SessionHandoff.ResumeRequest", parseOptions })
+export interface ResumeRequest extends Schema.Schema.Type<typeof ResumeRequest> {}
+
 export const Boundary = Schema.Struct({
   sequence: NonNegativeInt,
   kind: Schema.Literal("model_control"),
@@ -117,7 +131,45 @@ export const RecoveryReceipt = Schema.Struct({
 }).annotate({ identifier: "SessionHandoff.RecoveryReceipt" })
 export interface RecoveryReceipt extends Schema.Schema.Type<typeof RecoveryReceipt> {}
 
-export const Receipt = Schema.Union([EnrollmentReceipt, ControlReceipt, RecoveryReceipt]).annotate({
+const cooperativeReceipt = {
+  ...receipt,
+  version: Schema.Literal("cooperative-execution-pause/1"),
+  expected: Identity,
+  updatedAt: NonNegativeInt,
+}
+export const CooperativePauseReceipt = Schema.Struct({
+  ...cooperativeReceipt,
+  kind: Schema.Literal("cooperative_pause"),
+  expectedRecoveryRevision: ID,
+  pauseRevision: NonNegativeInt,
+  state: Schema.Literals(["accepted", "draining", "paused", "terminal", "refused"]),
+  boundaryAssistantMessageID: Schema.NullOr(ID),
+  reason: Schema.NullOr(
+    Schema.Literals(["stale_action", "pending_control", "conflicting_input", "not_quiet", "unresolved_resource"]),
+  ),
+}).annotate({ identifier: "SessionHandoff.CooperativePauseReceipt" })
+export interface CooperativePauseReceipt extends Schema.Schema.Type<typeof CooperativePauseReceipt> {}
+
+export const CooperativeResumeReceipt = Schema.Struct({
+  ...cooperativeReceipt,
+  kind: Schema.Literal("cooperative_resume"),
+  pauseRequestID: ID,
+  expectedPauseRevision: NonNegativeInt,
+  state: Schema.Literals(["accepted", "resumed", "terminal", "refused", "recovery_required"]),
+  resumeFence: Schema.NullOr(NonNegativeInt),
+  reason: Schema.NullOr(
+    Schema.Literals(["stale_action", "pending_control", "conflicting_input", "terminal_action", "owner_lost"]),
+  ),
+}).annotate({ identifier: "SessionHandoff.CooperativeResumeReceipt" })
+export interface CooperativeResumeReceipt extends Schema.Schema.Type<typeof CooperativeResumeReceipt> {}
+
+export const Receipt = Schema.Union([
+  EnrollmentReceipt,
+  ControlReceipt,
+  RecoveryReceipt,
+  CooperativePauseReceipt,
+  CooperativeResumeReceipt,
+]).annotate({
   identifier: "SessionHandoff.Receipt",
 })
 export type Receipt = typeof Receipt.Type

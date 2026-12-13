@@ -3669,6 +3669,97 @@ export type ExperimentalHandoffRecoverOperation<E = never> = (
   input: ExperimentalHandoffRecoverInput,
 ) => Effect.Effect<ExperimentalHandoffRecoverOutput, E>
 
+export type ExperimentalHandoffPauseInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly requestID: string
+  readonly expectedDirectory: string
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly expectedRecoveryRevision: string
+}
+export type ExperimentalHandoffPauseOutput = {
+  readonly sessionID: Session.ID
+  readonly directory: string
+  readonly requestID: string
+  readonly createdAt: number
+  readonly version: "cooperative-execution-pause/1"
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly updatedAt: number
+  readonly kind: "cooperative_pause"
+  readonly expectedRecoveryRevision: string
+  readonly pauseRevision: number
+  readonly state: "accepted" | "draining" | "paused" | "terminal" | "refused"
+  readonly boundaryAssistantMessageID: string | null
+  readonly reason: "stale_action" | "pending_control" | "conflicting_input" | "not_quiet" | "unresolved_resource" | null
+}
+export type ExperimentalHandoffPauseOperation<E = never> = (
+  input: ExperimentalHandoffPauseInput,
+) => Effect.Effect<ExperimentalHandoffPauseOutput, E>
+
+export type ExperimentalHandoffResumeInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly requestID: string
+  readonly expectedDirectory: string
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly pauseRequestID: string
+  readonly expectedPauseRevision: number
+}
+export type ExperimentalHandoffResumeOutput = {
+  readonly sessionID: Session.ID
+  readonly directory: string
+  readonly requestID: string
+  readonly createdAt: number
+  readonly version: "cooperative-execution-pause/1"
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly updatedAt: number
+  readonly kind: "cooperative_resume"
+  readonly pauseRequestID: string
+  readonly expectedPauseRevision: number
+  readonly state: "accepted" | "resumed" | "terminal" | "refused" | "recovery_required"
+  readonly resumeFence: number | null
+  readonly reason: "stale_action" | "pending_control" | "conflicting_input" | "terminal_action" | "owner_lost" | null
+}
+export type ExperimentalHandoffResumeOperation<E = never> = (
+  input: ExperimentalHandoffResumeInput,
+) => Effect.Effect<ExperimentalHandoffResumeOutput, E>
+
 export type ExperimentalHandoffReceiptInput = {
   readonly sessionID: Session.ID
   readonly projectID: Project.ID
@@ -3742,6 +3833,64 @@ export type ExperimentalHandoffReceiptOutput =
         readonly executionID: string
         readonly fence: number
       }>
+    }
+  | {
+      readonly sessionID: Session.ID
+      readonly directory: string
+      readonly requestID: string
+      readonly createdAt: number
+      readonly version: "cooperative-execution-pause/1"
+      readonly expected: {
+        readonly queueID: string
+        readonly userMessageID: string
+        readonly ownerLineage: string
+        readonly ownerInstance: string
+        readonly fence: number
+        readonly revision: number
+        readonly contextDigest: string
+      }
+      readonly updatedAt: number
+      readonly kind: "cooperative_pause"
+      readonly expectedRecoveryRevision: string
+      readonly pauseRevision: number
+      readonly state: "accepted" | "draining" | "paused" | "terminal" | "refused"
+      readonly boundaryAssistantMessageID: string | null
+      readonly reason:
+        | "stale_action"
+        | "pending_control"
+        | "conflicting_input"
+        | "not_quiet"
+        | "unresolved_resource"
+        | null
+    }
+  | {
+      readonly sessionID: Session.ID
+      readonly directory: string
+      readonly requestID: string
+      readonly createdAt: number
+      readonly version: "cooperative-execution-pause/1"
+      readonly expected: {
+        readonly queueID: string
+        readonly userMessageID: string
+        readonly ownerLineage: string
+        readonly ownerInstance: string
+        readonly fence: number
+        readonly revision: number
+        readonly contextDigest: string
+      }
+      readonly updatedAt: number
+      readonly kind: "cooperative_resume"
+      readonly pauseRequestID: string
+      readonly expectedPauseRevision: number
+      readonly state: "accepted" | "resumed" | "terminal" | "refused" | "recovery_required"
+      readonly resumeFence: number | null
+      readonly reason:
+        | "stale_action"
+        | "pending_control"
+        | "conflicting_input"
+        | "terminal_action"
+        | "owner_lost"
+        | null
     }
 export type ExperimentalHandoffReceiptOperation<E = never> = (
   input: ExperimentalHandoffReceiptInput,
@@ -3904,6 +4053,8 @@ export interface ExperimentalApi<E = never> {
     readonly enroll: ExperimentalHandoffEnrollOperation<E>
     readonly control: ExperimentalHandoffControlOperation<E>
     readonly recover: ExperimentalHandoffRecoverOperation<E>
+    readonly pause: ExperimentalHandoffPauseOperation<E>
+    readonly resume: ExperimentalHandoffResumeOperation<E>
     readonly receipt: ExperimentalHandoffReceiptOperation<E>
   }
   readonly runtime: {

@@ -1660,6 +1660,38 @@ export type SessionHandoffEnrollmentReceipt = {
   identity: SessionHandoffIdentity
 }
 
+export type SessionHandoffCooperativePauseReceipt = {
+  sessionID: SessionID
+  directory: string
+  requestID: string
+  createdAt: number
+  version: "cooperative-execution-pause/1"
+  expected: SessionHandoffIdentity
+  updatedAt: number
+  kind: "cooperative_pause"
+  expectedRecoveryRevision: string
+  pauseRevision: number
+  state: "accepted" | "draining" | "paused" | "terminal" | "refused"
+  boundaryAssistantMessageID: string | null
+  reason: "stale_action" | "pending_control" | "conflicting_input" | "not_quiet" | "unresolved_resource" | null
+}
+
+export type SessionHandoffCooperativeResumeReceipt = {
+  sessionID: SessionID
+  directory: string
+  requestID: string
+  createdAt: number
+  version: "cooperative-execution-pause/1"
+  expected: SessionHandoffIdentity
+  updatedAt: number
+  kind: "cooperative_resume"
+  pauseRequestID: string
+  expectedPauseRevision: number
+  state: "accepted" | "resumed" | "terminal" | "refused" | "recovery_required"
+  resumeFence: number | null
+  reason: "stale_action" | "pending_control" | "conflicting_input" | "terminal_action" | "owner_lost" | null
+}
+
 export type SessionHandoffBoundary = {
   sequence: number
   kind: "model_control"
@@ -3869,6 +3901,8 @@ export type SessionHandoffReceipt =
   | SessionHandoffEnrollmentReceipt
   | SessionHandoffControlReceipt
   | SessionHandoffRecoveryReceipt
+  | SessionHandoffCooperativePauseReceipt
+  | SessionHandoffCooperativeResumeReceipt
 
 export type SessionInboxUser = {
   id: SessionMessageID
@@ -6941,6 +6975,49 @@ export type ExperimentalHandoffRecoverInput = {
 }
 
 export type ExperimentalHandoffRecoverOutput = { data: SessionHandoffRecoveryReceipt }["data"]
+
+export type ExperimentalHandoffPauseInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+  readonly requestID: string
+  readonly expectedDirectory: string
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly expectedRecoveryRevision: string
+}
+
+export type ExperimentalHandoffPauseOutput = { data: SessionHandoffCooperativePauseReceipt }["data"]
+
+export type ExperimentalHandoffResumeInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+  readonly requestID: string
+  readonly expectedDirectory: string
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly pauseRequestID: string
+  readonly expectedPauseRevision: number
+}
+
+export type ExperimentalHandoffResumeOutput = { data: SessionHandoffCooperativeResumeReceipt }["data"]
 
 export type ExperimentalHandoffReceiptInput = {
   readonly sessionID: string

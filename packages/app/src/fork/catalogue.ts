@@ -1,5 +1,12 @@
 export const catalogue = [
   {
+    ids: ["F042"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["API", "Backend"],
+    area: "recovery",
+  },
+  {
     ids: ["F041"],
     change: "new",
     implementation: "source",
@@ -205,6 +212,12 @@ export const catalogue = [
 ] as const
 
 export const copy = {
+  "fork.F042.title": "Pause an enrolled action between steps",
+  "fork.F042.upstream": "Stopping a session does not provide a resumable checkpoint between model requests.",
+  "fork.F042.change":
+    "Let admitted work finish, then hold the next request without changing the model or conversation. Only the same running owner can continue it.",
+  "fork.F042.usage":
+    "Call experimental.handoff.pause with the current enrollment and recovery revision. Poll the receipt: accepted is not paused. Once paused, call experimental.handoff.resume with a new request ID, the pause ID and revision. Restart does not resume a pause.",
   "fork.F041.title": "Change or recover an enrolled queue action",
   "fork.F041.upstream": "Upstream does not offer a control receipt tied to one delivered queue prompt.",
   "fork.F041.change":

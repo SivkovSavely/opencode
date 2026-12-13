@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "1e167090-9e46-4bca-b44f-43856ba24ea5",
-  "prevIds": ["42cda375-3857-4681-a983-c0eb1d00f0fe"],
+  "id": "0a367349-fbc5-4beb-9e05-8ccb9a502c9b",
+  "prevIds": ["1e167090-9e46-4bca-b44f-43856ba24ea5"],
   "ddl": [
     {
       "name": "event_import_receipt",
@@ -30,6 +30,10 @@
     },
     {
       "name": "session_control_request",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_cooperative_pause",
       "entityType": "tables"
     },
     {
@@ -627,6 +631,56 @@
       "name": "cancelled",
       "entityType": "columns",
       "table": "session_control_request"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_cooperative_pause"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request_id",
+      "entityType": "columns",
+      "table": "session_cooperative_pause"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "execution_id",
+      "entityType": "columns",
+      "table": "session_cooperative_pause"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "session_cooperative_pause"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "session_cooperative_pause"
     },
     {
       "type": "text",
@@ -6243,6 +6297,13 @@
       "nameExplicit": false,
       "name": "managed_command_pk",
       "table": "managed_command",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["session_id"],
+      "nameExplicit": false,
+      "name": "session_cooperative_pause_pk",
+      "table": "session_cooperative_pause",
       "entityType": "pks"
     },
     {
