@@ -88,6 +88,8 @@ export interface Interface {
   ) => Effect.Effect<boolean, SessionRunner.RunError>
   /** Snapshots active execution owned by this process. */
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
+  readonly controlGeneration: (sessionID: SessionSchema.ID) => Effect.Effect<string | undefined>
+  readonly controlCancel: (sessionID: SessionSchema.ID, generation: string) => Effect.Effect<boolean>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   readonly live?: (sessionID: SessionSchema.ID) => Effect.Effect<SessionMessage.Selection | undefined>
@@ -1156,6 +1158,8 @@ export const layer = Layer.effect(
             return yield* Effect.die(new Error("Pruned Session terminal settlement failed; cleanup remains unknown"))
         })
       })
+    // Recovery may reuse an execution ID, but not its ownership fence.
+    const generation = (permit: SessionExecutionStore.Permit) => `${permit.id}:${permit.owner}:${permit.fence}`
     const service: Interface = Service.of({
       startupTrace,
       ...workerRecovery,
@@ -1460,6 +1464,37 @@ export const layer = Layer.effect(
           yield* runRecovery(sessionID, repair, startup)
         }),
       active: coordinator.active,
+      controlGeneration: Effect.fnUntraced(function* (sessionID) {
+        const permit = permits.get(sessionID)
+        if (!permit || !coordinator.isRunning(sessionID) || !(yield* ownership.controllable(permit))) return
+        if (permits.get(sessionID) === permit && coordinator.isRunning(sessionID)) return generation(permit)
+      }),
+      controlCancel: (sessionID, expected) =>
+        coordinator.withAdmission(sessionID, () =>
+          Effect.gen(function* () {
+            const permit = permits.get(sessionID)
+            if (!permit || generation(permit) !== expected || !coordinator.isRunning(sessionID)) return false
+            const cancelled = yield* db
+              .transaction(
+                () =>
+                  Effect.gen(function* () {
+                    if (!(yield* ownership.controllable(permit)) || !coordinator.isRunning(sessionID)) return false
+                    if (!(yield* ownership.cancel(permit))) return false
+                    yield* SessionStore.retireWakes(db, sessionID)
+                    return true
+                  }),
+                { behavior: "immediate" },
+              )
+              .pipe(Effect.orDie)
+            if (!cancelled) return false
+            // Admission also fences the coordinator's handoff to a successor.
+            ManagedCommand.revoke(sessionID)
+            yield* coordinator.interrupt(sessionID, "user")
+            yield* queue.stop(sessionID)
+            yield* cancelDescendants(sessionID)
+            return true
+          }).pipe(Effect.uninterruptible),
+        ),
       isActive: coordinator.isActive,
       steer: (sessionID, seq) => {
         const permit = permits.get(sessionID)
@@ -1685,6 +1720,8 @@ export const noop = () =>
     notify: () => Effect.succeed(false),
     recoverChild: () => Effect.succeed(false),
     active: Effect.succeed(new Set()),
+    controlGeneration: () => Effect.succeed(undefined),
+    controlCancel: () => Effect.succeed(false),
     isActive: () => Effect.succeed(false),
     withAdmission: (_sessionID, admit) => Effect.suspend(() => admit(false)),
     resume: () => Effect.void,

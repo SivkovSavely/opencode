@@ -51,7 +51,7 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 
 ## F040
 
-**Independent session control and watches**. **Disposition: provisional, missing orchestration contract; reuse native admission.**
+**Independent session control and watches**. **Disposition: T10 root control implemented; T11 watches pending.**
 
 `report/features/F040.md`: V1 `ce53a251a1`, `5e6aa4523c`, `66077a33e3`, `9967ef5c3d`; `O/tool/{registry,session-access,session-control,session-watch}.ts`, `O/session/{tools,control,watch}.ts`, `S/watch-store.ts`. Not part of original child recovery.
 
@@ -60,7 +60,7 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 - **F040-R18-R26:** `session_watch` observes current or future execution, not historical replay. Destination defaults to caller; completed/failed/cancelled by default, idle optional; once/auto, persistent limit 32 (1-128), record never enqueues. Reject self-edge and auto cycles; 64 per owner/4096 total. Fence terminal results, including direct shell exit versus queued continuation. `session_watch_manage` lists/inspects/cancels owned watches; revoke pending not accepted work. Recheck durable scope and deny rules before wake.
 - **F040-R27-R31:** Page past blocked destinations; acceptance of bounded synthetic data is not delivery or permission to resume. Never infer provenance from ID/text. Audit orphan claims once per destination; mark missing accepted work uncertain. Across two replays prove one effect per eligible input, no recreation from creation alone.
 
-**V2 and proof.** Upstream `S/{prompt,inbox,run-coordinator}.ts` admits then wakes; same-type first-wins is not strict submission matching. Fork `server/src/handlers/queue.ts` and `S/{queue-store,queue-runtime,child}.ts` add receipts and child notices, not independent subscriptions. `server/test/queue.test.ts` and `core/test/{session-queue-runtime,session-child-recovery}.test.ts` are adjacent only. Require F006/F009/F024/F044; gate against F010/F041/F042 and validate F021/F031/F035/F036. A public tool could present authorized operations; Core must atomically own journal, result and outbox even with no plugin loaded. Decide exposure and collision handling before enabling wakes.
+**V2 and proof.** The built-in `tool/plugin/session-control.ts` authorizes each operation in the caller and resolves the target Location. Core `S/control.ts` journals creation and admission in their native transactions; inbox first-wins alone cannot identify conflicting submissions. Cancellation checks the captured execution, owner and fence. `core/test/{tool-session-control,session-control,session-execution}.test.ts` exercise changed grants, cross-directory creation, tracked delivery modes, controller Stop, lost acknowledgement, timeout evidence and replacement refusal. Synthetic runner evidence covers admission, not provider consumption. Migration consistency and 123 database compatibility cases passed. Focused source typecheck passed; package declarations remain non-green.
 
 ## F041
 

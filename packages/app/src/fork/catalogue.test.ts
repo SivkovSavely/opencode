@@ -14,6 +14,10 @@ test("guide IDs are unique, cover surviving features and have complete English c
     if (i !== 19 && i !== 27) expect(ids).toContain(`F${String(i).padStart(3, "0")}`)
   }
 
+  expect(ids).toContain("F040")
+  expect(copy["fork.F040.usage"]).toContain("session_control")
+  expect(copy["fork.F040.usage"]).toContain("requestID")
+
   expect(catalogue.find((entry) => entry.ids.some((id) => id === "F007"))?.ids[0]).toBe("F006")
 
   const keys = catalogue.flatMap((entry) =>

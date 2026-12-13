@@ -1545,6 +1545,59 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("root control cancels only the captured active generation, never its replacement or cleanup", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = Session.ID.make("ses_control_cancel")
+      yield* seedSessions(database, [sessionID])
+      const first = yield* Deferred.make<void>()
+      const finish = yield* Deferred.make<void>()
+      const second = yield* Deferred.make<void>()
+      const cleanup = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, () =>
+        Effect.gen(function* () {
+          if (yield* Deferred.succeed(first, undefined)) return yield* Deferred.await(finish)
+          yield* Deferred.succeed(second, undefined)
+          yield* Effect.never.pipe(Effect.ensuring(Deferred.await(cleanup)))
+        }),
+      )
+      yield* Effect.addFinalizer(() => Deferred.succeed(cleanup, undefined).pipe(Effect.asVoid))
+      const execution = Context.get(context, SessionExecution.Service)
+      expect(yield* execution.controlGeneration(sessionID)).toBeUndefined()
+      expect(yield* execution.controlCancel(sessionID, "idle")).toBeFalse()
+      yield* execution.resume(sessionID).pipe(Effect.forkScoped)
+      yield* Deferred.await(first)
+      const old = yield* execution.controlGeneration(sessionID)
+      if (!old) throw new Error("Missing initial generation")
+      yield* Deferred.succeed(finish, undefined)
+      yield* execution.awaitIdle(sessionID)
+      yield* execution.resume(sessionID).pipe(Effect.forkScoped)
+      yield* Deferred.await(second)
+      const current = yield* execution.controlGeneration(sessionID)
+      if (!current) throw new Error("Missing replacement generation")
+      expect(current).not.toBe(old)
+      expect(yield* execution.controlCancel(sessionID, old)).toBeFalse()
+      expect(yield* execution.controlGeneration(sessionID)).toBe(current)
+      yield* database.db.update(SessionTable).set({ time_archived: 1 }).where(eq(SessionTable.id, sessionID))
+      expect(yield* execution.controlGeneration(sessionID)).toBeUndefined()
+      expect(yield* execution.controlCancel(sessionID, current)).toBeFalse()
+      yield* database.db.update(SessionTable).set({ time_archived: null }).where(eq(SessionTable.id, sessionID))
+      expect(yield* execution.controlCancel(sessionID, current)).toBeTrue()
+      expect(yield* execution.isActive(sessionID)).toBeTrue()
+      expect(yield* execution.controlGeneration(sessionID)).toBeUndefined()
+      expect(yield* execution.controlCancel(sessionID, current)).toBeFalse()
+      yield* Deferred.succeed(cleanup, undefined)
+      yield* execution.awaitIdle(sessionID)
+      expect(yield* execution.controlCancel(sessionID, current)).toBeFalse()
+      expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({
+        state: "cancelled",
+        desired_active: false,
+      })
+    }),
+  )
+
   it.effect("reports an idle interrupt as a no-op", () =>
     Effect.gen(function* () {
       const sessionID = Session.ID.make("ses_idle_cancel")

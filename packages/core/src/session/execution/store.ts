@@ -360,6 +360,14 @@ export const make = Effect.fn("SessionExecutionStore.make")(function* (db: Datab
         .all()
         .pipe(Effect.orDie),
     valid: (permit: Permit) => valid(permit, false),
+    controllable: (permit: Permit) =>
+      db
+        .select({ fence: SessionExecutionTable.fence })
+        .from(SessionExecutionTable)
+        .innerJoin(SessionTable, eq(SessionTable.id, SessionExecutionTable.session_id))
+        .where(and(matches(permit), isNull(SessionTable.parent_id), isNull(SessionTable.time_archived)))
+        .get()
+        .pipe(Effect.orDie, Effect.map((row) => row !== undefined)),
     settlementValid: (permit: Permit) => valid(permit, true),
     unclaimed: (sessionID: SessionSchema.ID) =>
       db

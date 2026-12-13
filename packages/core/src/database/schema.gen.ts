@@ -59,6 +59,18 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_control_request\` (
+          \`caller_id\` text NOT NULL,
+          \`request_id\` text NOT NULL,
+          \`submission\` text NOT NULL,
+          \`session_id\` text NOT NULL,
+          \`message_id\` text,
+          \`generation\` text,
+          \`cancelled\` integer,
+          CONSTRAINT \`session_control_request_pk\` PRIMARY KEY(\`caller_id\`, \`request_id\`)
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`managed_task_claim\` (
           \`session_id\` text PRIMARY KEY,
           \`id\` text NOT NULL UNIQUE,

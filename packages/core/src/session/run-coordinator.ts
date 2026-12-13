@@ -13,6 +13,8 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly draining: Effect.Effect<ReadonlySet<Key>>
   /** Checks ownership for one key, including cleanup and terminal settlement. */
   readonly isActive: (key: Key) => Effect.Effect<boolean>
+  /** Excludes startup, interruption cleanup and terminal settlement. */
+  readonly isRunning: (key: Key) => boolean
   /** Short admission only: no execution joins, preparation, queue operations or wake inside. */
   readonly withAdmission: <A, E2, R>(
     key: Key,
@@ -286,6 +288,10 @@ export const make = <Key, E, Reason = never>(options: {
       active: Effect.sync(() => new Set(executions.keys())),
       draining,
       isActive,
+      isRunning: (key) => {
+        const execution = executions.get(key)
+        return !!execution?.started && !!execution.owner && !execution.stopping
+      },
       withAdmission: (key, admit) => admission.withLock(key)(Effect.suspend(() => admit(executions.has(key)))),
       withStarted: (key, admit) =>
         Effect.gen(function* () {

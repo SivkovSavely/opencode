@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "3b653a9e-f5c3-4474-ac7e-ee3541c66bec",
-  "prevIds": ["e91c71cd-718f-4ab8-b3d9-8ff190e66ec0"],
+  "id": "98b7a139-ccbf-4049-a4c5-d26be18a6bfb",
+  "prevIds": ["3b653a9e-f5c3-4474-ac7e-ee3541c66bec"],
   "ddl": [
     {
       "name": "event_import_receipt",
@@ -26,6 +26,10 @@
     },
     {
       "name": "managed_command",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_control_request",
       "entityType": "tables"
     },
     {
@@ -529,6 +533,76 @@
       "name": "evidence",
       "entityType": "columns",
       "table": "managed_command"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "caller_id",
+      "entityType": "columns",
+      "table": "session_control_request"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request_id",
+      "entityType": "columns",
+      "table": "session_control_request"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "submission",
+      "entityType": "columns",
+      "table": "session_control_request"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_control_request"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "message_id",
+      "entityType": "columns",
+      "table": "session_control_request"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "session_control_request"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "cancelled",
+      "entityType": "columns",
+      "table": "session_control_request"
     },
     {
       "type": "text",
@@ -5459,6 +5533,13 @@
       "name": "fk_worktree_project_id_project_id_fk",
       "entityType": "fks",
       "table": "worktree"
+    },
+    {
+      "columns": ["caller_id", "request_id"],
+      "nameExplicit": false,
+      "name": "session_control_request_pk",
+      "entityType": "pks",
+      "table": "session_control_request"
     },
     {
       "columns": ["root_id", "session_id"],

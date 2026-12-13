@@ -151,7 +151,11 @@ export interface Interface {
     },
     InvalidListCursorError
   >
-  readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError | RuntimeDrainingError>
+  readonly create: (
+    input: CreateInput,
+    /** SQL-only receipt committed with a new root, never on adoption. */
+    commit?: Effect.Effect<void>,
+  ) => Effect.Effect<SessionSchema.Info, NotFoundError | RuntimeDrainingError>
   readonly fork: (
     input: ForkInput,
   ) => Effect.Effect<SessionSchema.Info, NotFoundError | MessageNotFoundError | ForkEmptyError>
@@ -345,7 +349,7 @@ const layer = Layer.effect(
       Object.hasOwn(SessionEvent.Durable.cases, item.type)
 
     const result = Service.of({
-      create: Effect.fn("Session.create")(function* (input) {
+      create: Effect.fn("Session.create")(function* (input, commit) {
         const sessionID = input.id ?? SessionSchema.ID.create()
         yield* SessionRetirement.assertOpen(db, sessionID)
         if (input.parentID) yield* SessionRetirement.assertOpen(db, input.parentID)
@@ -394,6 +398,7 @@ const layer = Layer.effect(
                 SessionRetirement.assertOpen(db, input.parentID ?? sessionID).pipe(
                   Effect.orDie,
                   Effect.andThen(input.parentID ? Effect.void : RetirementCoverage.created(db, sessionID)),
+                  Effect.andThen(commit ?? Effect.void),
                   Effect.andThen(
                     profile.enabled
                       ? ManagedAccess.classify(db, sessionID, {

@@ -55,6 +55,7 @@ import { Integration } from "../integration.js"
 import { Job } from "../job.js"
 import { KV } from "../kv.js"
 import { Location } from "../location.js"
+import { LocationServiceMap } from "../location-service-map.js"
 import { Machines } from "../machine/machines.js"
 import { ModelsDev } from "../models-dev.js"
 import { Mcp } from "../mcp/index.js"
@@ -102,6 +103,7 @@ import { ScheduleTools } from "../tool/plugin/schedule.js"
 import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
 import { CancelTool } from "../tool/plugin/cancel.js"
 import { SessionSearchTools } from "../tool/plugin/session-search.js"
+import { SessionControlTool } from "../tool/plugin/session-control.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
@@ -184,6 +186,7 @@ const nodes = [
   KV.node,
   aiClient,
   Location.node,
+  LocationServiceMap.node,
   Machines.node,
   ModelsDev.node,
   Mcp.node,
@@ -272,6 +275,7 @@ const pre = [
   MachineTools.Plugin,
   SessionInterruptTool.Plugin,
   SessionSearchTools.Plugin,
+  SessionControlTool.Plugin,
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,
