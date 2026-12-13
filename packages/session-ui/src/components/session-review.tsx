@@ -211,7 +211,8 @@ export const SessionReview = (props: SessionReviewProps) => {
   const anchors = new Map<string, HTMLElement>()
   const nodes = new Map<string, HTMLDivElement>()
 
-  const files = createMemo(() => props.diffs.map((diff) => diff.file!))
+  const aggregate = createMemo(() => props.diffs.some((diff) => diff.experimental?.aggregate))
+  const files = createMemo(() => props.diffs.filter((diff) => !diff.experimental?.aggregate).map((diff) => diff.file!))
 
   let reviewCurrent = createSessionReviewState(
     untrack(files),
@@ -269,7 +270,7 @@ export const SessionReview = (props: SessionReviewProps) => {
   const itemsMap = createMemo(() =>
     Object.fromEntries(
       props.diffs
-        .filter((diff): diff is ReviewDiff => diff.file !== undefined)
+        .filter((diff): diff is ReviewDiff => diff.file !== undefined && !diff.experimental?.aggregate)
         .map((diff) => [diff.file, { ...normalize(diff), preloaded: diff.preloaded }]),
     ),
   )
@@ -325,7 +326,10 @@ export const SessionReview = (props: SessionReviewProps) => {
       files().filter((file) => {
         const diff = itemsMap()[file]
 
-        return diff !== undefined && (!!diff.patchSkipped?.length || diff.additions !== 0 || diff.deletions !== 0)
+        return (
+          diff !== undefined &&
+          (!!diff.experimental?.patchSkipped?.length || diff.additions !== 0 || diff.deletions !== 0)
+        )
       }),
     )
   }
@@ -350,7 +354,9 @@ export const SessionReview = (props: SessionReviewProps) => {
       if (!hasDiffs()) return true
       const diff = itemsMap()[target.file]
 
-      return diff !== undefined && !diff.patchSkipped?.length && (diff.additions !== 0 || diff.deletions !== 0)
+      return (
+        diff !== undefined && !diff.experimental?.patchSkipped?.length && (diff.additions !== 0 || diff.deletions !== 0)
+      )
     },
     root: () => scroll,
     findComment: (file, commentId) => {
@@ -452,14 +458,19 @@ export const SessionReview = (props: SessionReviewProps) => {
             dispatchReview(MEASURE_REQUESTED_EVENT)
           }}
         >
-          <Show when={hasDiffs()} fallback={props.empty}>
+          <Show when={aggregate()}>
+            <div role="status" class="p-4 text-12-regular text-text-weak">
+              {i18n.t("ui.sessionReview.patchSkipped.aggregate")}
+            </div>
+          </Show>
+          <Show when={hasDiffs()} fallback={!aggregate() && props.empty}>
             <div data-slot="session-review-list" class="pb-6">
               <Accordion multiple value={open()} onChange={handleChange}>
                 <For each={files()}>
                   {(file) => {
                     const diff = () => itemsMap()[file]
 
-                    const skipped = () => !!diff().patchSkipped?.length
+                    const skipped = () => !!diff().experimental?.patchSkipped?.length
                     const diffCanRender = () => diff().additions !== 0 || diff().deletions !== 0
                     const canExpand = () => skipped() || diffCanRender()
 
@@ -659,7 +670,7 @@ export const SessionReview = (props: SessionReviewProps) => {
                             <Show when={expanded()}>
                               <Switch>
                                 <Match when={skipped()}>
-                                  <PatchSkipped reasons={diff().patchSkipped} />
+                                  <PatchSkipped diff={diff()} />
                                 </Match>
                                 <Match when={body() === "placeholder"}>
                                   <div

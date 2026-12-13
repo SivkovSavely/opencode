@@ -13,6 +13,7 @@ const FILE_TREE_STATUS_WIDTH = 1
 export type DiffViewerFileTreeProps = {
   readonly width: number
   readonly files: readonly FileTreeItem[]
+  readonly incomplete?: boolean
   readonly loading: boolean
   readonly error: unknown
   readonly layout?: "tree" | "list"
@@ -104,7 +105,7 @@ export function DiffViewerFileTree(props: DiffViewerFileTreeProps) {
             </Show>
           </box>
           <text id="diff-review-count" fg={theme.text.muted} wrapMode="none" flexShrink={0}>
-            {reviewedCount()}/{props.files.length}
+            {reviewedCount()}/{props.incomplete ? "?" : props.files.length}
             {props.source ? "" : " reviewed"}
           </text>
         </box>

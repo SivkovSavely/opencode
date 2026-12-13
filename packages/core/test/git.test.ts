@@ -271,27 +271,27 @@ describe("Git trees", () => {
         git.tree.diff({ repository, from: before, to: after, context: VcsPatch.PATCH_CONTEXT_LINES }),
       )
       expect(diffs.map((entry) => [entry.file, entry.status, entry.additions, entry.deletions])).toEqual([
-        ["added.txt", "added", 1, 0],
-        ["deleted.txt", "deleted", 0, 1],
+        ["added.txt", "added", 0, 0],
+        ["deleted.txt", "deleted", 0, 0],
         ["exact.txt", "added", 1, 0],
-        ["grown.txt", "modified", 1, 1],
-        ["shrunk.txt", "modified", 1, 1],
-        ["utf-above.txt", "added", 1, 0],
+        ["grown.txt", "modified", 0, 0],
+        ["shrunk.txt", "modified", 0, 0],
+        ["utf-above.txt", "added", 0, 0],
         ["z-normal.txt", "modified", 1, 1],
       ])
       const skipped = ["added.txt", "deleted.txt", "grown.txt", "shrunk.txt", "utf-above.txt"]
       skipped.forEach((file) => expect(diffs.find((entry) => entry.file === file)?.patch.length).toBe(0))
       skipped.forEach((file) =>
         expect(diffs.find((entry) => entry.file === file)).toMatchObject({
-          experimental: { patchSkipped: ["size"] },
+          experimental: { patchSkipped: ["size"], countsUnknown: true },
         }),
       )
       expect(diffs.find((entry) => entry.file === "exact.txt")?.patch.length).toBeGreaterThan(limit / 2)
       expect(diffs.find((entry) => entry.file === "z-normal.txt")?.patch).toContain("-before\n+after\n")
       const commands = (yield* Effect.promise(() => fs.readFile(trace, "utf8")))
         .split("\n")
-        .filter((line) => line.includes("--unified="))
-      expect(commands.length).toBeGreaterThan(0)
+        .filter((line) => line.includes("--unified=") || line.includes("--numstat"))
+      expect(commands.some((line) => line.includes("--numstat") && line.includes("exact.txt"))).toBe(true)
       skipped.forEach((file) => expect(commands.some((command) => command.includes(file))).toBe(false))
       const reverse = yield* git.tree.diff({
         repository,
@@ -301,8 +301,8 @@ describe("Git trees", () => {
       })
       expect(reverse.map((entry) => [entry.file, entry.status, entry.additions, entry.deletions])).toEqual([
         ["exact.txt", "deleted", 0, 1],
-        ["grown.txt", "modified", 1, 1],
-        ["shrunk.txt", "modified", 1, 1],
+        ["grown.txt", "modified", 0, 0],
+        ["shrunk.txt", "modified", 0, 0],
       ])
       expect(reverse[0]?.patch.length).toBeGreaterThan(limit / 2)
       expect(reverse[1]?.patch.length).toBe(0)
@@ -359,6 +359,39 @@ describe("Git trees", () => {
     }),
   )
 
+  it.live("batches file-directory transitions without excluding eligible children", () =>
+    Effect.gen(function* () {
+      const root = yield* tmpdirScoped()
+      yield* Effect.promise(() => initRepo(root.path))
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) throw new Error("Repository not found")
+      const names = Array.from({ length: 32 }, (_, i) => `item[${i}]`)
+      yield* Effect.promise(() => Promise.all(names.map((name) => Bun.write(path.join(root.path, name), "old\n"))))
+      const from = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+      yield* Effect.promise(() =>
+        Promise.all(
+          names.map(async (name) => {
+            await fs.rm(path.join(root.path, name))
+            await Bun.write(path.join(root.path, name, "child"), "new\n")
+          }),
+        ),
+      )
+      const to = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+      const trace = path.join(repository.gitDirectory, "trace")
+      const diffs = yield* withEnv({ GIT_TRACE: trace }, () => git.tree.diff({ repository, from, to }))
+      expect(diffs).toHaveLength(names.length * 2)
+      for (const diff of diffs) {
+        const child = diff.file.endsWith("/child")
+        expect([diff.additions, diff.deletions]).toEqual(child ? [1, 0] : [0, 1])
+        expect(diff.patch).toContain(child ? "+new\n" : "-old\n")
+      }
+      const commands = yield* Effect.promise(() => fs.readFile(trace, "utf8"))
+      expect(commands.match(/--numstat/g)?.length).toBeLessThanOrEqual(2)
+      expect(commands.match(/--unified=/g)?.length).toBeLessThanOrEqual(2)
+    }),
+  )
+
   it.live("guards tree full-diff descendants across file-directory replacements", () =>
     Effect.gen(function* () {
       const root = yield* Effect.acquireRelease(
@@ -389,11 +422,11 @@ describe("Git trees", () => {
       const diffs = yield* withEnv({ GIT_TRACE: trace }, () => git.tree.diff({ repository, from: before, to: after }))
       expect(diffs.map((entry) => [entry.file, entry.status, entry.additions, entry.deletions])).toEqual([
         ["collapsed", "added", 1, 0],
-        ["collapsed/large.txt", "deleted", 0, 1],
+        ["collapsed/large.txt", "deleted", 0, 0],
         ["collapsed/small.txt", "deleted", 0, 1],
         ["expanded", "deleted", 0, 1],
         ["expanded/[small] caf\u00e9.txt", "added", 1, 0],
-        ["expanded/large.txt", "added", 1, 0],
+        ["expanded/large.txt", "added", 0, 0],
       ])
       expect(diffs[0]?.patch).toContain("+after\n")
       expect(diffs[1]?.patch.length).toBe(0)
@@ -437,7 +470,7 @@ describe("Git trees", () => {
         git.tree.diff({ repository, from: before, to: after }),
       )
       expect(diffs.map((entry) => [entry.file, entry.status, entry.additions, entry.deletions])).toEqual([
-        ["README.txt", "added", 1, 0],
+        ["README.txt", "added", 0, 0],
         ["readme.txt", "added", 1, 0],
       ])
       expect(diffs[0]?.patch.length).toBe(0)
@@ -445,7 +478,7 @@ describe("Git trees", () => {
     }),
   )
 
-  it.live("tree full-diff keeps gitlink parents while excluding guarded descendants", () =>
+  it.live("tree full-diff skips gitlink parents while retaining eligible descendants", () =>
     Effect.gen(function* () {
       const root = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
@@ -482,17 +515,17 @@ describe("Git trees", () => {
       const trace = path.join(repository.gitDirectory, "patch-trace")
       const diffs = yield* withEnv({ GIT_TRACE: trace }, () => git.tree.diff({ repository, from: before, to: after }))
       expect(diffs.map((entry) => [entry.file, entry.status, entry.additions, entry.deletions])).toEqual([
-        ["collapsed[link]", "added", 1, 0],
-        ["collapsed[link]/large.txt", "deleted", 0, 1],
+        ["collapsed[link]", "added", 0, 0],
+        ["collapsed[link]/large.txt", "deleted", 0, 0],
         ["collapsed[link]/small.txt", "deleted", 0, 1],
-        ["expanded[link]", "deleted", 0, 1],
-        ["expanded[link]/large.txt", "added", 1, 0],
+        ["expanded[link]", "deleted", 0, 0],
+        ["expanded[link]/large.txt", "added", 0, 0],
         ["expanded[link]/small.txt", "added", 1, 0],
       ])
-      expect(diffs[0]?.patch).toContain(`+Subproject commit ${"c".repeat(40)}`)
+      expect(diffs[0]).toMatchObject({ patch: "", experimental: { countsUnknown: true } })
       expect(diffs[1]?.patch.length).toBe(0)
       expect(diffs[2]?.patch).toContain("-small\n")
-      expect(diffs[3]?.patch).toContain(`-Subproject commit ${"c".repeat(40)}`)
+      expect(diffs[3]).toMatchObject({ patch: "", experimental: { countsUnknown: true } })
       expect(diffs[4]?.patch.length).toBe(0)
       expect(diffs[5]?.patch).toContain("+small\n")
       expect(
@@ -522,11 +555,79 @@ describe("Git trees", () => {
       const after = yield* indexTree(repository)
       const diffs = yield* git.tree.diff({ repository, from: before, to: after })
       expect(diffs.map((entry) => [entry.file, entry.status, entry.additions, entry.deletions])).toEqual([
-        ["submodule", "added", 1, 0],
+        ["submodule", "added", 0, 0],
         ["symbolic-link", "added", 1, 0],
       ])
-      expect(diffs[0]?.patch).toContain(`+Subproject commit ${"c".repeat(40)}`)
+      expect(diffs[0]).toMatchObject({ patch: "", experimental: { countsUnknown: true } })
       expect(diffs[1]?.patch).toContain("+target.txt")
+    }),
+  )
+
+  it.live("shares the statistics input limit across replacement groups and admits equality", () =>
+    Effect.gen(function* () {
+      const root = yield* tmpdirScoped()
+      yield* Effect.promise(() => initRepo(root.path))
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) throw new Error("Repository not found")
+      const files = ["a", "b", "z"]
+      const capture = (char: string) =>
+        Effect.gen(function* () {
+          const text = char.repeat(2 * 1024 * 1024 - 1) + "\n"
+          yield* Effect.promise(() => Promise.all(files.map((file) => Bun.write(path.join(root.path, file), text))))
+          return yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+        })
+      const from = yield* capture("x")
+      const to = yield* capture("y")
+      const missing = Array.from({ length: 1500 }, (_, i) => `missing-${i}-${"x".repeat(90)}`)
+      const paths = [...files, ...missing].map((file) => RelativePath.make(file))
+      const trace = path.join(repository.gitDirectory, "trace")
+      const diffs = yield* withEnv({ GIT_TRACE: trace }, () => git.tree.diff({ repository, from, to, paths }))
+      expect(diffs.map((item) => [item.file, item.additions, item.deletions])).toEqual([
+        ["a", 1, 1],
+        ["b", 1, 1],
+        ["z", 0, 0],
+      ])
+      expect(diffs[0]?.patch).toContain("+yyy")
+      expect(diffs[1]?.experimental).toEqual({ patchSkipped: ["budget"] })
+      expect(diffs[2]?.experimental).toEqual({ patchSkipped: ["budget"], countsUnknown: true })
+      const commands = yield* Effect.promise(() => fs.readFile(trace, "utf8"))
+      expect(commands.match(/--raw/g)?.length).toBeGreaterThan(1)
+      expect(commands.match(/--numstat/g)).toHaveLength(1)
+      expect(commands.match(/--unified=/g)).toHaveLength(1)
+      expect(commands).not.toContain(":(literal)z")
+    }),
+  )
+
+  it.live("charges JSON escapes and empty quotes and excludes ignored paths before statistics", () =>
+    Effect.gen(function* () {
+      const root = yield* tmpdirScoped()
+      yield* Effect.promise(() => initRepo(root.path))
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) throw new Error("Repository not found")
+      const from = yield* indexTree(repository)
+      yield* Effect.promise(async () => {
+        await Bun.write(path.join(root.path, "a.txt"), '"\\\t'.repeat(100) + "\n")
+        await Bun.write(path.join(root.path, "ignored"), "hidden\n")
+        await Bun.write(path.join(root.path, "z.bin"), new Uint8Array([0, 1]))
+        await $`git add .`.cwd(root.path).quiet()
+        await Bun.write(path.join(repository.gitDirectory, "info", "exclude"), "ignored\n")
+      })
+      const input = { repository, ignores: repository, from, to: yield* indexTree(repository) }
+      const trace = path.join(repository.gitDirectory, "trace")
+      const diffs = yield* withEnv({ GIT_TRACE: trace }, () => git.tree.diff(input))
+      expect(diffs.map((item) => item.file)).toEqual(["a.txt", "z.bin"])
+      const commands = yield* Effect.promise(() => fs.readFile(trace, "utf8"))
+      expect(commands).toContain("--numstat")
+      expect(commands).not.toContain("ignored")
+      const limit = diffs.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item.patch)), 0)
+      expect(yield* git.tree.diff({ ...input, maxTotalPatchBytes: limit })).toEqual(diffs)
+      expect((yield* git.tree.diff({ ...input, maxTotalPatchBytes: limit - 1 }))[0]).toEqual({
+        ...diffs[0],
+        patch: "",
+        experimental: { patchSkipped: ["budget"] },
+      })
     }),
   )
 
@@ -557,17 +658,18 @@ describe("Git trees", () => {
       expect(diffs.map((item) => [item.file, item.status, item.additions, item.deletions])).toEqual([
         ["a-caf\u00e9.txt", "added", 1, 0],
         ["a-small.txt", "added", 1, 0],
-        ...largeFiles.map((file) => [file, "added", 1, 0]),
+        ...largeFiles.map((file, i) => [file, "added", i < 3 ? 1 : 0, 0]),
         ["b-lines.txt", "added", lines, 0],
         ["c-binary.bin", "added", 0, 0],
       ])
       // Patch headers are not NUL-delimited; a quoted (octal-escaped) header would orphan this chunk.
       expect(diffs[0]?.patch).toContain("+caf\u00e9\n")
       expect(diffs[1]?.patch).toContain("+small\n")
-      expect(diffs.slice(2, 6).every((entry) => entry.patch.startsWith("diff --git "))).toBe(true)
-      expect(diffs[6]?.patch).toBe(VcsPatch.emptyPatch(largeFiles[4]!))
-      expect(diffs[7]?.patch).toBe(VcsPatch.emptyPatch(largeFiles[5]!))
-      expect(diffs[8]?.patch).toBe(VcsPatch.emptyPatch("b-lines.txt"))
+      expect(diffs.slice(2, 5).every((entry) => entry.patch.startsWith("diff --git "))).toBe(true)
+      for (const entry of diffs.slice(5, 8))
+        expect(entry).toMatchObject({ patch: "", experimental: { patchSkipped: ["budget"], countsUnknown: true } })
+      expect(diffs[8]?.patch).toContain("+xxx")
+      expect(diffs[9]?.experimental).toBeUndefined()
       expect(diffs[9]?.patch).toBe("")
       // Without the large files, only the caller's smaller budget can truncate b-lines.txt.
       const capped = yield* git.tree.diff({
@@ -575,7 +677,12 @@ describe("Git trees", () => {
         paths: ["a-caf\u00e9.txt", "a-small.txt", "b-lines.txt", "c-binary.bin"].map((file) => RelativePath.make(file)),
         maxTotalPatchBytes: patchLimit,
       })
-      expect(capped).toEqual(diffs.filter((item) => !largeFiles.includes(item.file)))
+      expect(capped).toEqual([
+        diffs[0],
+        diffs[1],
+        { ...diffs[8], patch: "", experimental: { patchSkipped: ["budget"] } },
+        diffs[9],
+      ])
       expect(yield* git.tree.diff({ ...input, paths: [] })).toEqual([])
     }),
   )
@@ -690,57 +797,61 @@ describe("Git trees", () => {
     }),
   )
 
-  it.live("reports both skip causes and native failed or interrupted diff endings without completion claims", () =>
-    Effect.gen(function* () {
-      const root = yield* Effect.acquireRelease(
-        Effect.promise(() => tmpdir()),
-        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
-      )
-      yield* Effect.promise(() => initRepo(root.path))
-      const git = yield* Git.Service
-      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
-      if (!repository) return yield* Effect.die("Missing repository")
-      const before = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
-      yield* Effect.promise(() => Bun.write(path.join(root.path, "both.txt"), ("x".repeat(110) + "\n").repeat(20_001)))
-      const after = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
-      HangDiagnostics.diagnostics.sample()
-      expect(yield* git.tree.diff({ repository, from: before, to: after })).toEqual([
-        {
-          file: "both.txt",
-          status: "added",
-          additions: 20_001,
-          deletions: 0,
-          patch: "",
-          experimental: { patchSkipped: ["size", "churn"] },
-        },
-      ])
-      const skipped = HangDiagnostics.diagnostics.sample()
-      if (HangDiagnostics.diagnostics.enabled)
-        expect(skipped.markers.at(-1)).toMatchObject({
-          kind: "diff.end",
-          outcome: "completed",
-          files: 1,
-          skippedFiles: 1,
-          skippedBytes: 111 * 20_001,
-        })
-      expect(
-        Exit.isFailure(
-          yield* git.tree.diff({ repository, from: Git.TreeID.make("f".repeat(40)), to: after }).pipe(Effect.exit),
-        ),
-      ).toBe(true)
-      const failed = HangDiagnostics.diagnostics.sample()
-      if (HangDiagnostics.diagnostics.enabled)
-        expect(failed.markers.at(-1)).toMatchObject({ kind: "diff.end", outcome: "failed" })
-      const work = yield* git.tree
-        .diff({ repository, from: before, to: after })
-        .pipe(Effect.forkChild({ startImmediately: true }))
-      yield* Fiber.interrupt(work)
-      expect(Exit.isFailure(yield* Fiber.await(work))).toBe(true)
-      const aborted = HangDiagnostics.diagnostics.sample()
-      if (HangDiagnostics.diagnostics.enabled)
-        expect(aborted.markers.at(-1)).toMatchObject({ kind: "diff.end", outcome: "aborted" })
-      expect(aborted.diffs.active).toBe(0)
-    }),
+  it.live(
+    "reports only known skip causes and native failed or interrupted diff endings without completion claims",
+    () =>
+      Effect.gen(function* () {
+        const root = yield* Effect.acquireRelease(
+          Effect.promise(() => tmpdir()),
+          (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+        )
+        yield* Effect.promise(() => initRepo(root.path))
+        const git = yield* Git.Service
+        const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+        if (!repository) return yield* Effect.die("Missing repository")
+        const before = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+        yield* Effect.promise(() =>
+          Bun.write(path.join(root.path, "both.txt"), ("x".repeat(110) + "\n").repeat(20_001)),
+        )
+        const after = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+        HangDiagnostics.diagnostics.sample()
+        expect(yield* git.tree.diff({ repository, from: before, to: after })).toEqual([
+          {
+            file: "both.txt",
+            status: "added",
+            additions: 0,
+            deletions: 0,
+            patch: "",
+            experimental: { patchSkipped: ["size"], countsUnknown: true },
+          },
+        ])
+        const skipped = HangDiagnostics.diagnostics.sample()
+        if (HangDiagnostics.diagnostics.enabled)
+          expect(skipped.markers.at(-1)).toMatchObject({
+            kind: "diff.end",
+            outcome: "completed",
+            files: 1,
+            skippedFiles: 1,
+            skippedBytes: 111 * 20_001,
+          })
+        expect(
+          Exit.isFailure(
+            yield* git.tree.diff({ repository, from: Git.TreeID.make("f".repeat(40)), to: after }).pipe(Effect.exit),
+          ),
+        ).toBe(true)
+        const failed = HangDiagnostics.diagnostics.sample()
+        if (HangDiagnostics.diagnostics.enabled)
+          expect(failed.markers.at(-1)).toMatchObject({ kind: "diff.end", outcome: "failed" })
+        const work = yield* git.tree
+          .diff({ repository, from: before, to: after })
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Fiber.interrupt(work)
+        expect(Exit.isFailure(yield* Fiber.await(work))).toBe(true)
+        const aborted = HangDiagnostics.diagnostics.sample()
+        if (HangDiagnostics.diagnostics.enabled)
+          expect(aborted.markers.at(-1)).toMatchObject({ kind: "diff.end", outcome: "aborted" })
+        expect(aborted.diffs.active).toBe(0)
+      }),
   )
 
   it.live("captures, compares, previews, and restores scoped trees", () =>

@@ -2,7 +2,7 @@ export * as Git from "./git.js"
 
 import os from "os"
 import path from "path"
-import { Cause, Context, Deferred, Effect, Exit, Layer, Option, Schedule, Schema } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Layer, Option, Schedule, Schema, Semaphore } from "effect"
 import { ChildProcess } from "effect/process"
 import { AbsolutePath, RelativePath } from "./schema.js"
 import { FSUtil } from "@opencode/util/fs-util"
@@ -51,6 +51,22 @@ const temporaryIndexPrefix = "index.opencode-"
 const argumentBudget = process.platform === "win32" ? 24_000 : 128 * 1024
 const maximumFullDiffFileBytes = 2 * 1024 * 1024
 const maximumFullDiffChurn = 20_000
+const diffJobs = Semaphore.makeUnsafe(2)
+const diffBytes = 8 * 1024 * 1024
+const diffLimits = { maxOutputBytes: 4 * 1024 * 1024, maxErrorBytes: 8192, timeout: 15_000 }
+
+function diffBudget(limit = diffBytes) {
+  return {
+    seen: new Set<string>(),
+    files: 20_000,
+    stats: diffBytes,
+    detail: diffBytes,
+    output: Math.min(limit, diffBytes),
+    aggregate: false,
+    additions: 0,
+    deletions: 0,
+  }
+}
 const looseObjectLimit = 2048
 const packCountLimit = 16
 
@@ -174,6 +190,7 @@ export interface Interface {
     }) => Effect.Effect<readonly RelativePath[], OperationError>
     readonly diff: (input: {
       repository: Repository
+      ignores?: Repository
       from: TreeID
       to: TreeID
       context?: number
@@ -421,7 +438,12 @@ const layer = Layer.effect(
             env: options?.index ? { ...options.env, GIT_INDEX_FILE: options.index } : options?.env,
             extendEnv: true,
           }),
-          { stdin: options?.stdin, maxOutputBytes: options?.maxOutputBytes },
+          {
+            stdin: options?.stdin,
+            maxOutputBytes: options?.maxOutputBytes,
+            maxErrorBytes: options?.maxErrorBytes,
+            timeout: options?.timeout,
+          },
         )
         .pipe(Effect.mapError(spawnFailure(operationName, repository.worktree)))
 
@@ -625,16 +647,17 @@ const layer = Layer.effect(
     const ignored = Effect.fn("Git.index.ignored")(function* (input: {
       repository: Repository
       paths: readonly RelativePath[]
+      bounded?: boolean
     }) {
       if (!input.paths.length) return new Set<RelativePath>()
       const result = yield* repositoryRun(
         "list_files",
         input.repository,
         ["check-ignore", "--no-index", "--stdin", "-z"],
-        { stdin: input.paths.join("\0") + "\0" },
+        { stdin: input.paths.join("\0") + "\0", ...(input.bounded && diffLimits) },
       )
       // Exit 1: none of the paths are ignored.
-      if (result.exitCode !== 0 && result.exitCode !== 1)
+      if (result.stdoutTruncated || (result.exitCode !== 0 && result.exitCode !== 1))
         return yield* new OperationError({
           operation: "list_files",
           directory: input.repository.worktree,
@@ -986,6 +1009,7 @@ const layer = Layer.effect(
 
     const treeDiff = Effect.fn("Git.tree.diff")(function* (input: {
       repository: Repository
+      ignores?: Repository
       from: TreeID
       to: TreeID
       context?: number
@@ -1006,11 +1030,26 @@ const layer = Layer.effect(
             if (input.paths?.length === 0) return []
             const groups = input.paths ? pathGroups(input.paths) : [undefined]
             const diffs: FileDiff.Info[] = []
-            let patchBudget = input.maxTotalPatchBytes ?? VcsPatch.MAX_TOTAL_PATCH_BYTES
+            const budget = diffBudget(input.maxTotalPatchBytes)
             for (const paths of groups) {
-              const group = yield* diffGroup({ ...input, paths }, patchBudget, diagnostic)
-              diffs.push(...group.diffs)
-              patchBudget = group.truncated ? 0 : patchBudget - group.patchBytes
+              yield* diffGroup({ ...input, paths }, budget, diffs, diagnostic)
+            }
+            if (budget.aggregate)
+              diffs.push({
+                file: "",
+                status: "modified",
+                patch: "",
+                additions: budget.additions,
+                deletions: budget.deletions,
+                experimental: { aggregate: true, countsUnknown: true, patchSkipped: ["budget"] },
+              })
+            // Only now is the number of empty strings (including the aggregate) known.
+            let remaining = Math.min(input.maxTotalPatchBytes ?? diffBytes, diffBytes) - 2 * diffs.length
+            for (const [index, entry] of diffs.entries()) {
+              if (!entry.patch) continue
+              const cost = Buffer.byteLength(JSON.stringify(entry.patch)) - 2
+              if (cost <= remaining) remaining -= cost
+              else diffs[index] = { ...entry, patch: "", experimental: { patchSkipped: ["budget"] } }
             }
             return diffs
           }),
@@ -1020,32 +1059,38 @@ const layer = Layer.effect(
               Exit.isSuccess(exit) ? "completed" : Cause.hasInterruptsOnly(exit.cause) ? "aborted" : "failed",
             ),
           ),
-      )
+      ).pipe(diffJobs.withPermits(1), (job) => locked(input.repository, job))
     })
 
     const diffGroup = Effect.fnUntraced(function* (
-      input: { repository: Repository; from: TreeID; to: TreeID; context?: number; paths?: readonly RelativePath[] },
-      patchBudget: number,
+      input: {
+        repository: Repository
+        ignores?: Repository
+        from: TreeID
+        to: TreeID
+        context?: number
+        paths?: readonly RelativePath[]
+      },
+      budget: ReturnType<typeof diffBudget>,
+      diffs: FileDiff.Info[],
       diagnostic: ReturnType<typeof HangDiagnostics.diagnostics.diffStart>,
     ) {
       const started = diagnostic ? performance.now() : 0
-      const args = ["--no-renames", input.from, input.to, "--", ...(input.paths ?? [])]
-      const [names, numbers] = yield* Effect.all(
-        [
-          repositoryOperation("diff", input.repository, [
-            "--literal-pathspecs",
-            "diff",
-            "--raw",
-            "--no-abbrev",
-            "-z",
-            ...args,
-          ]),
-          repositoryOperation("diff", input.repository, ["--literal-pathspecs", "diff", "--numstat", "-z", ...args]),
-        ],
-        { concurrency: 2 },
+      const args = ["--no-renames", "--no-ext-diff", "--no-textconv", input.from, input.to, "--"]
+      const env = { GIT_ICASE_PATHSPECS: "0", GIT_GLOB_PATHSPECS: "0", GIT_NOGLOB_PATHSPECS: "0" }
+      const names = yield* repositoryOperation(
+        "diff",
+        input.repository,
+        ["--literal-pathspecs", "diff", "--raw", "--no-abbrev", "-z", ...args, ...(input.paths ?? [])],
+        { ...diffLimits, env },
       )
+      // An incomplete list cannot establish whether a literal file also selects descendants.
+      if (names.truncated) {
+        budget.aggregate = true
+        return
+      }
       const statuses = nuls(names.text)
-      const files = statuses.flatMap((metadata, index) => {
+      const changed = statuses.flatMap((metadata, index) => {
         const file = statuses[index + 1]
         if (index % 2 !== 0 || !file) return []
         const [beforeMode, afterMode, before, after, code] = metadata.split(" ")
@@ -1054,77 +1099,118 @@ const layer = Layer.effect(
           {
             file: RelativePath.make(file),
             status: code.startsWith("A") ? "added" : code.startsWith("D") ? "deleted" : "modified",
-            blobs: [...(beforeMode === ":160000" ? [] : [before]), ...(afterMode === "160000" ? [] : [after])].filter(
-              (object) => !/^0+$/.test(object),
-            ),
+            gitlink: beforeMode === ":160000" || afterMode === "160000",
+            blobs: [before, after].filter((object) => !/^0+$/.test(object)),
           } as const,
         ]
       })
-      const stats = new Map(
-        nuls(numbers.text).flatMap((line) => {
+      const excluded = input.ignores
+        ? yield* ignored({ repository: input.ignores, paths: changed.map((entry) => entry.file), bounded: true })
+        : undefined
+      const files = changed.filter(({ file }) => {
+        if (excluded?.has(file) || budget.seen.has(file)) return false
+        budget.seen.add(file)
+        return true
+      })
+      const objects = [...new Set(files.flatMap((entry) => (entry.gitlink ? [] : entry.blobs)))]
+      const sizes = new Map<string, number>()
+      if (objects.length) {
+        const check = yield* repositoryOperation(
+          "diff",
+          input.repository,
+          ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+          {
+            ...diffLimits,
+            stdin: objects.join("\n") + "\n",
+          },
+        )
+        for (const line of check.text.split("\n").slice(0, -1)) {
+          const [object, type, size] = line.split(" ")
+          if (object && type === "blob" && size && Number.isSafeInteger(Number(size))) sizes.set(object, Number(size))
+        }
+      }
+      const skipped = new Map<string, ["size" | "churn" | "budget"]>()
+      const eligible: RelativePath[] = []
+      const bytes = (entry: (typeof files)[number]) => entry.blobs.reduce((sum, id) => sum + (sizes.get(id) ?? 0), 0)
+      for (const entry of files) {
+        if (entry.blobs.some((id) => (sizes.get(id) ?? 0) > maximumFullDiffFileBytes)) skipped.set(entry.file, ["size"])
+        else if (
+          entry.gitlink ||
+          entry.blobs.some((id) => !sizes.has(id)) ||
+          !budget.files ||
+          bytes(entry) > budget.stats
+        )
+          skipped.set(entry.file, ["budget"])
+        else {
+          budget.files--
+          budget.stats -= bytes(entry)
+          eligible.push(entry.file)
+        }
+      }
+      // Include ignored descendants here: a literal file can be a directory on the other side.
+      const parents = new Set<string>()
+      for (const { file } of changed) {
+        for (let i = file.indexOf("/"); i >= 0; i = file.indexOf("/", i + 1)) parents.add(file.slice(0, i))
+      }
+      const specs = (file: RelativePath) =>
+        parents.has(file)
+          ? [literalPathspec(file), `:(exclude,glob)${file.replace(/[?*[\]\\]/g, "\\$&")}/**`]
+          : [literalPathspec(file)]
+      // Exclusions apply to the entire command. Transition parents cannot nest in a
+      // two-tree diff, so batch them together, separately from eligible descendants.
+      const groups = (paths: RelativePath[]) => [
+        ...pathGroups(
+          paths.filter((file) => parents.has(file)),
+          specs,
+        ),
+        ...pathGroups(
+          paths.filter((file) => !parents.has(file)),
+          specs,
+        ),
+      ]
+      const stats = new Map<string, { binary: boolean; additions: number; deletions: number }>()
+      for (const paths of groups(eligible)) {
+        const numbers = yield* repositoryOperation(
+          "diff",
+          input.repository,
+          ["--no-literal-pathspecs", "diff", "--numstat", "-z", ...args, ...paths.flatMap(specs)],
+          { ...diffLimits, env },
+        )
+        for (const line of numbers.text.split("\0").slice(0, -1)) {
           const [additions, deletions, ...file] = line.split("\t")
-          if (!additions || !deletions || file.length === 0) return []
-          return [
-            [
-              file.join("\t"),
-              additions === "-" || deletions === "-"
-                ? { binary: true, additions: 0, deletions: 0 }
-                : { binary: false, additions: Number(additions), deletions: Number(deletions) },
-            ] as const,
-          ]
-        }),
-      )
-      const objects = [...new Set(files.flatMap((entry) => entry.blobs))]
-      const sizes = new Map(
-        objects.length === 0
-          ? []
-          : (yield* repositoryOperation(
-              "diff",
-              input.repository,
-              ["cat-file", "--batch-check=%(objectname) %(objectsize)"],
-              {
-                stdin: objects.join("\n") + "\n",
-              },
-            )).text
-              .trim()
-              .split("\n")
-              .map((line) => {
-                const [object, size] = line.split(" ")
-                return [object, Number(size)] as const
-              }),
-      )
-      const skipped = new Map(
-        files.flatMap((entry) => {
-          const stat = stats.get(entry.file)
-          const large = entry.blobs.some((object) => (sizes.get(object) ?? 0) > maximumFullDiffFileBytes)
-          const churn = (stat?.additions ?? 0) + (stat?.deletions ?? 0) > maximumFullDiffChurn
-          const reasons: ["size" | "churn", ...("size" | "churn")[]] | undefined = large
-            ? churn
-              ? ["size", "churn"]
-              : ["size"]
-            : churn
-              ? ["churn"]
-              : undefined
-          return reasons ? [[entry.file, reasons] as const] : []
-        }),
-      )
-      // A file on one side can be a directory on the other. Isolate its patch so a
-      // recursive literal pathspec cannot pull a skipped descendant back into Git's patch work.
-      const parents = new Set(
-        files.flatMap((entry) => {
-          const parts = entry.file.split("/")
-          return parts.slice(1).map((_, index) => parts.slice(0, index + 1).join("/"))
-        }),
-      )
+          if (!additions || !deletions || file.length === 0) continue
+          stats.set(
+            file.join("\t"),
+            additions === "-" || deletions === "-"
+              ? { binary: true, additions: 0, deletions: 0 }
+              : { binary: false, additions: Number(additions), deletions: Number(deletions) },
+          )
+        }
+      }
+      const named = files.filter((entry) => entry.file.length <= 4096).slice(0, 200 - diffs.length)
+      const visible = new Set(named)
+      const details: RelativePath[] = []
+      for (const entry of files) {
+        const stat = stats.get(entry.file)
+        if (!visible.has(entry)) {
+          budget.aggregate = true
+          budget.additions += stat?.additions ?? 0
+          budget.deletions += stat?.deletions ?? 0
+          continue
+        }
+        if (skipped.has(entry.file) || stat?.binary) continue
+        if (!stat || bytes(entry) > budget.detail) skipped.set(entry.file, ["budget"])
+        else if (stat.additions + stat.deletions > maximumFullDiffChurn) skipped.set(entry.file, ["churn"])
+        else {
+          budget.detail -= bytes(entry)
+          details.push(entry.file)
+        }
+      }
       const patches = new Map<string, string>()
       let patchBytes = 0
-      let truncated = patchBudget <= 0
-      for (const paths of pathGroups(
-        files.filter((entry) => !skipped.has(entry.file)).map((entry) => entry.file),
-        parents,
-        literalPathspec("").length + 3,
-      )) {
-        if (truncated || patchBytes >= patchBudget) break
+      let truncated = false
+      for (const paths of groups(details)) {
+        if (budget.output <= 0) break
         // Patch headers have no -z form: unquoted paths keep chunksByFile matching non-ASCII names.
         const patch = yield* repositoryOperation(
           "diff",
@@ -1134,23 +1220,18 @@ const layer = Layer.effect(
             "-c",
             "core.quotepath=false",
             "diff",
-            "--no-renames",
-            "--no-ext-diff",
             `--unified=${input.context ?? 3}`,
-            input.from,
-            input.to,
-            "--",
-            ...paths.map(literalPathspec),
-            ...(paths.length === 1 && parents.has(paths[0]!)
-              ? [`:(exclude,glob)${paths[0]!.replace(/[?*[\]\\]/g, "\\$&")}/**`]
-              : []),
+            ...args,
+            ...paths.flatMap(specs),
           ],
-          { env: { GIT_ICASE_PATHSPECS: "0" }, maxOutputBytes: patchBudget - patchBytes },
-        )
+          { ...diffLimits, env, maxOutputBytes: budget.output, timeout: 1000 },
+        ).pipe(Effect.orElseSucceed(() => ({ text: "", truncated: true })))
         VcsPatch.chunksByFile(patch, (index) => paths[index]).forEach((chunk, file) => patches.set(file, chunk))
+        budget.output -= Buffer.byteLength(patch.text)
         patchBytes += Buffer.byteLength(patch.text)
-        truncated = patch.truncated
+        truncated ||= patch.truncated
       }
+      for (const file of details) if (!patches.has(file)) skipped.set(file, ["budget"])
       if (diagnostic) {
         const durationMs = performance.now() - started
         diagnostic.batch({
@@ -1173,24 +1254,19 @@ const layer = Layer.effect(
           }),
         )
       }
-      return {
-        diffs: files.map((entry) => {
-          const stat = stats.get(entry.file)
-          const reasons = skipped.get(entry.file)
-          return {
-            file: entry.file,
-            status: entry.status,
-            additions: stat?.additions ?? 0,
-            deletions: stat?.deletions ?? 0,
-            ...(reasons ? { experimental: { patchSkipped: reasons } } : {}),
-            patch:
-              stat?.binary || skipped.has(entry.file)
-                ? ""
-                : (patches.get(entry.file) ?? VcsPatch.emptyPatch(entry.file)),
-          } satisfies FileDiff.Info
-        }),
-        patchBytes,
-        truncated,
+      for (const entry of named) {
+        const stat = stats.get(entry.file)
+        const reasons = skipped.get(entry.file)
+        diffs.push({
+          file: entry.file,
+          status: entry.status,
+          additions: stat?.additions ?? 0,
+          deletions: stat?.deletions ?? 0,
+          ...(reasons
+            ? { experimental: { patchSkipped: reasons, ...(!stat && { countsUnknown: true as const }) } }
+            : {}),
+          patch: patches.get(entry.file) ?? "",
+        })
       }
     })
 
@@ -1601,6 +1677,8 @@ interface RepositoryOptions {
   readonly stdin?: string | Uint8Array
   readonly env?: Record<string, string>
   readonly maxOutputBytes?: number
+  readonly maxErrorBytes?: number
+  readonly timeout?: number
   readonly index?: string
 }
 
@@ -1697,19 +1775,14 @@ function packIndexObjectIDs(bytes: Uint8Array) {
  * order one call prints them. Each path is counted with room for the quotes Windows
  * adds around spaces.
  */
-function pathGroups(paths: readonly RelativePath[], isolated?: ReadonlySet<string>, overhead = 3) {
+function pathGroups(paths: readonly RelativePath[], specs: (file: RelativePath) => string[] = (file) => [file]) {
   return paths
     .toSorted((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)))
     .reduce<{ groups: RelativePath[][]; length: number }>(
       (state, file) => {
-        const cost = file.length + overhead
+        const cost = specs(file).reduce((sum, arg) => sum + arg.length + 3, 0)
         const current = state.groups.at(-1)
-        if (
-          current &&
-          !isolated?.has(file) &&
-          !isolated?.has(current.at(-1)!) &&
-          state.length + cost <= argumentBudget
-        ) {
+        if (current && state.length + cost <= argumentBudget) {
           current.push(file)
           return { groups: state.groups, length: state.length + cost }
         }

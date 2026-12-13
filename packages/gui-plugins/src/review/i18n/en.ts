@@ -21,6 +21,7 @@ export default {
   "settings.wrapLines.title": "Wrap lines",
   "settings.wrapLines.description": "Wrap long lines in mobile diffs instead of scrolling horizontally",
   "sidebar.noChanges": "No changed files. Use Open file to browse the workspace.",
+  "sidebar.incomplete": "Changes omitted. File and line totals are incomplete.",
   "sidebar.unavailable": "The file list is unavailable.",
   "comment.send": "Send comment",
   "comment.steer": "Steer comment",

@@ -176,11 +176,17 @@ const setup: Plugin.Setup<typeof Review> = (ctx) => {
     return session ? (modelFor(session)?.count() ?? 0) : 0
   }
 
+  const incomplete = () => {
+    const session = sessions.current()
+
+    return session && modelFor(session)?.aggregate()
+  }
+
   // One tab object for every session, so a session switch never renders its trigger again.
   const tab: BuiltinPanelTab = {
     id: TAB,
     get title() {
-      return count() > 0 ? ctx.plural("tab.count", count()) : ctx.t("tab.title")
+      return count() > 0 && !incomplete() ? ctx.plural("tab.count", count()) : ctx.t("tab.title")
     },
     // The same icon as the empty changes view.
     label: () => (
@@ -310,7 +316,7 @@ const setup: Plugin.Setup<typeof Review> = (ctx) => {
       id: "open",
       title: ctx.t("tab.title"),
       opened: layout.state(KEY, session) !== "closed",
-      description: count() > 0 ? ctx.plural("menu.count", count()) : undefined,
+      description: count() > 0 && !incomplete() ? ctx.plural("menu.count", count()) : undefined,
       icon: "review",
       keybind: "review.open",
       order: 10,

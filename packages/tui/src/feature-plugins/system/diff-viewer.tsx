@@ -329,7 +329,8 @@ export function DiffViewerContent(props: {
   const dialog = props.context.ui.dialog
   const theme = useTheme()
   const currentSyntax = useThemes().currentSyntax
-  const files = () => props.files
+  const aggregate = createMemo(() => props.files.some((file) => file.experimental?.aggregate))
+  const files = createMemo(() => props.files.filter((file) => !file.experimental?.aggregate))
   const docked = () => props.panel?.presentation === "panel"
   const width = () => props.panel?.width ?? dimensions().width
   // Docked panels and narrow full screens share the compact layout: no file tree, flush cards, and a footer.
@@ -899,9 +900,12 @@ export function DiffViewerContent(props: {
             </Show>
           </box>
           <text id="diff-review-count" fg={theme.text.muted} flexShrink={0} wrapMode="none">
-            {files().filter((file) => reviewedFileNames().has(file.file)).length}/{files().length}
+            {files().filter((file) => reviewedFileNames().has(file.file)).length}/{aggregate() ? "?" : files().length}
           </text>
         </box>
+      </Show>
+      <Show when={aggregate() && !props.loading && !props.error}>
+        <text fg={theme.text.muted}>Changes omitted by the snapshot budget. File and line totals incomplete.</text>
       </Show>
       <box flexGrow={1} minHeight={0}>
         <Switch>
@@ -928,7 +932,9 @@ export function DiffViewerContent(props: {
           </Match>
           <Match when={!props.loading && files().length === 0}>
             <box flexGrow={1} padding={2} paddingTop={compact() ? 1 : 2}>
-              <text fg={theme.text.muted}>No changes to show</text>
+              <Show when={!aggregate()}>
+                <text fg={theme.text.muted}>No changes to show</text>
+              </Show>
             </box>
           </Match>
           <Match when={!props.loading}>
@@ -936,6 +942,7 @@ export function DiffViewerContent(props: {
               <Show when={showFileTree()}>
                 <DiffViewerFileTree
                   files={files()}
+                  incomplete={aggregate()}
                   loading={props.loading ?? false}
                   error={props.error}
                   width={fileTreeWidth()}
@@ -992,9 +999,12 @@ export function DiffViewerContent(props: {
                       const reviewed = () => reviewedFileNames().has(entry.file.file)
                       const background = () =>
                         reviewed() ? theme.background.raised.high : theme.diff.background.context
-                      const image = () => isDiffImageFile(entry.file.file)
+                      const image = () =>
+                        !entry.file.experimental?.patchSkipped?.length && isDiffImageFile(entry.file.file)
+                      const count = (value: number) =>
+                        entry.file.experimental?.countsUnknown ? (value ? `≥${value}` : "?") : String(value)
                       const countsWidth = () =>
-                        (image() ? 6 : String(entry.file.additions).length + String(entry.file.deletions).length + 5) +
+                        (image() ? 6 : count(entry.file.additions).length + count(entry.file.deletions).length + 5) +
                         (reviewed() ? 2 : 0)
                       return (
                         <box ref={(element: BoxRenderable) => registerPatchNode(entry.fileIndex, element)}>
@@ -1045,10 +1055,10 @@ export function DiffViewerContent(props: {
                               </Show>
                               <Show when={!image()} fallback={<text fg={theme.text.muted}>Image</text>}>
                                 <text flexShrink={0} fg={reviewed() ? theme.text.muted : theme.diff.text.added}>
-                                  +{entry.file.additions}
+                                  +{count(entry.file.additions)}
                                 </text>
                                 <text flexShrink={0} fg={reviewed() ? theme.text.muted : theme.diff.text.removed}>
-                                  -{entry.file.deletions}
+                                  -{count(entry.file.deletions)}
                                 </text>
                               </Show>
                               <Show when={reviewed()}>
@@ -1086,7 +1096,10 @@ export function DiffViewerContent(props: {
                                     paddingBottom={1}
                                   >
                                     <text fg={theme.text.muted}>
-                                      {`Patch omitted by the safety limit (${entry.file.experimental?.patchSkipped?.join(", ")}).\nThe file is changed; its status and counts are retained.`}
+                                      {`Patch omitted by the safety limit (${entry.file.experimental?.patchSkipped?.join(", ")}).\n`}
+                                      {entry.file.experimental?.countsUnknown
+                                        ? "Line counts are unknown or lower bounds."
+                                        : "The file is changed; its status and counts are retained."}
                                     </text>
                                   </box>
                                 </Match>

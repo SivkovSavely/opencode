@@ -78,7 +78,11 @@ export type FileDiffInfo = {
   deletions: number
   status: "added" | "deleted" | "modified"
   more?: true
-  experimental?: { patchSkipped?: ["size" | "churn", ...Array<"size" | "churn">] }
+  experimental?: {
+    patchSkipped?: ["size" | "churn" | "budget", ...Array<"size" | "churn" | "budget">]
+    countsUnknown?: true
+    aggregate?: true
+  }
 }
 
 export type SessionsCursor = string
@@ -857,6 +861,7 @@ export type SessionRevert = {
   partID?: string
   snapshot?: SnapshotID
   files?: Array<FileDiffInfo>
+  restorePaths?: Array<RelativePath>
 }
 
 export type GenerateImageOutput2 = { type: "image"; data: PromptBase64; mime: string; name?: string }
@@ -5325,8 +5330,13 @@ export type ExperimentalSessionImportInput = {
         readonly deletions: number
         readonly status: "added" | "deleted" | "modified"
         readonly more?: true
-        readonly experimental?: { readonly patchSkipped?: readonly ["size" | "churn", ...Array<"size" | "churn">] }
+        readonly experimental?: {
+          readonly patchSkipped?: readonly ["size" | "churn" | "budget", ...Array<"size" | "churn" | "budget">]
+          readonly countsUnknown?: true
+          readonly aggregate?: true
+        }
       }>
+      readonly restorePaths?: ReadonlyArray<string>
     }
     readonly location: { readonly directory: string }
   }

@@ -73,6 +73,7 @@ type ReviewPanelProps = {
   empty?: JSX.Element
   /** Renderable diffs and their change kinds, computed once by the review model. */
   diffs: FileDiffInfo[]
+  aggregate?: FileDiffInfo
   kinds: ReturnType<typeof reviewDiffKinds>
   /** Labels for opened untracked folders in the change tree. */
   folderLabels?: ReadonlyMap<string, string>
@@ -114,6 +115,7 @@ export default function ReviewPanelContent(props: {
       title={<ReviewTitle review={props.review} />}
       empty={<ReviewPanelEmpty review={props.review} />}
       diffs={props.review.renderable()}
+      aggregate={props.review.aggregate()}
       kinds={props.review.kinds()}
       folderLabels={props.review.folderLabels()}
       status={props.review.diff().status}
@@ -159,6 +161,7 @@ function ReviewPanel(props: ReviewPanelProps) {
   )
 
   const diffs = () => props.diffs
+  const stats = () => <DiffChanges changes={props.aggregate ? [...diffs(), props.aggregate] : diffs()} />
 
   const searching = createMemo(() => props.state.filter().trim().length > 0)
 
@@ -316,8 +319,16 @@ function ReviewPanel(props: ReviewPanelProps) {
   return (
     <SessionReviewV2
       title={props.title}
-      stats={<DiffChanges changes={diffs()} />}
-      empty={props.empty}
+      stats={stats()}
+      empty={
+        props.aggregate ? (
+          <div role="status" class="p-4 text-text-weak">
+            {ctx.t("sidebar.incomplete")}
+          </div>
+        ) : (
+          props.empty
+        )
+      }
       sidebarOpen={props.state.sidebar.opened()}
       sidebarSide={props.state.sidebar.side()}
       onSidebarSideChange={props.state.sidebar.move}
@@ -329,6 +340,8 @@ function ReviewPanel(props: ReviewPanelProps) {
         // Always mounted: the sidebar header hosts the changes-mode dropdown,
         // which must stay reachable when the current mode has zero diffs.
         <ReviewPanelSidebar
+          incomplete={!!props.aggregate}
+          stats={stats()}
           screen={props.screen}
           session={props.session}
           title={props.title}
@@ -386,6 +399,8 @@ function ReviewPanel(props: ReviewPanelProps) {
 }
 
 function ReviewPanelSidebar(props: {
+  incomplete: boolean
+  stats: JSX.Element
   screen: SessionScreen
   session: MountedSession
   title?: JSX.Element
@@ -437,7 +452,7 @@ function ReviewPanelSidebar(props: {
       transition={props.state.sidebar.transition()}
       side={props.state.sidebar.side()}
       title={props.title}
-      stats={<DiffChanges changes={props.diffs} />}
+      stats={props.stats}
       actions={props.actions}
       filter={props.state.filter()}
       onFilterChange={props.state.setFilter}
@@ -447,6 +462,11 @@ function ReviewPanelSidebar(props: {
       minWidth={SESSION_REVIEW_V2_SIDEBAR_WIDTH_MIN}
       maxWidth={SESSION_REVIEW_V2_SIDEBAR_WIDTH_MAX}
     >
+      <Show when={props.incomplete}>
+        <div role="status" class="px-2 py-2 text-12-regular text-text-weak">
+          {ctx.t("sidebar.incomplete")}
+        </div>
+      </Show>
       <Switch>
         <Match when={props.status === "loading"}>
           <div class="px-2 py-2 text-12-regular text-text-weak">
@@ -461,10 +481,16 @@ function ReviewPanelSidebar(props: {
           <div class="px-2 py-2 text-12-regular text-text-weak">{ctx.t("load.failed")}</div>
         </Match>
         <Match when={!props.diffs.length}>
-          <div role="status" class="px-2 py-2 text-12-regular text-text-weak">{ctx.t("sidebar.noChanges")}</div>
+          <Show when={!props.incomplete}>
+            <div role="status" class="px-2 py-2 text-12-regular text-text-weak">
+              {ctx.t("sidebar.noChanges")}
+            </div>
+          </Show>
         </Match>
         <Match when={!views()}>
-          <div role="status" class="px-2 py-2 text-12-regular text-text-weak">{ctx.t("sidebar.unavailable")}</div>
+          <div role="status" class="px-2 py-2 text-12-regular text-text-weak">
+            {ctx.t("sidebar.unavailable")}
+          </div>
         </Match>
         <Match when={true}>
           <Show

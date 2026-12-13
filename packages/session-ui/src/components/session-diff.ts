@@ -24,7 +24,7 @@ export type ViewDiff = {
   deletions: number
   status?: "added" | "deleted" | "modified"
   fileDiff: FileDiffMetadata
-  patchSkipped?: NonNullable<FileDiffInfo["experimental"]>["patchSkipped"]
+  experimental?: FileDiffInfo["experimental"]
 }
 
 const diffCacheLimit = 16
@@ -47,7 +47,7 @@ export function normalize(diff: ReviewDiff, context?: number): ViewDiff {
     additions: diff.additions,
     deletions: diff.deletions,
     status: diff.status,
-    patchSkipped: diff.experimental?.patchSkipped,
+    experimental: diff.experimental,
     fileDiff: resolveFileDiff(diff, context),
   }
 }

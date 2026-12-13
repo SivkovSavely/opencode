@@ -1,5 +1,29 @@
 import { describe, expect, test } from "bun:test"
-import { expandReviewFolders, reviewDiffDirectory, reviewDiffNeedsLoad, sortReviewPaths } from "./kinds"
+import type { FileDiffInfo } from "@opencode/client/promise"
+import {
+  expandReviewFolders,
+  filterRenderableDiff,
+  reviewDiffDirectory,
+  reviewDiffNeedsLoad,
+  sortReviewPaths,
+} from "./kinds"
+
+test("budget warnings keep named files selectable without loading details", () => {
+  const named: FileDiffInfo = {
+    file: "large.ts",
+    additions: 3,
+    deletions: 0,
+    status: "modified",
+    patch: "",
+    experimental: { patchSkipped: ["budget"], countsUnknown: true },
+  }
+
+  const aggregate: FileDiffInfo = { ...named, file: "", experimental: { ...named.experimental, aggregate: true } }
+
+  expect([aggregate, named].filter(filterRenderableDiff)).toEqual([named])
+  expect(reviewDiffNeedsLoad(named)).toBe(false)
+  expect(reviewDiffNeedsLoad(aggregate)).toBe(false)
+})
 
 describe("reviewDiffNeedsLoad", () => {
   test("loads changed files whose aggregate patch has no hunks", () => {

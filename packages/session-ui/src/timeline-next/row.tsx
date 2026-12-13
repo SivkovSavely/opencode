@@ -1208,7 +1208,9 @@ export function createNextTimelineRowRenderer(input: {
     }
 
     const failed = () => state()?.status === "failed"
-    const paths = () => diffs()?.map((diff) => diff.file) ?? props.row.files
+    const named = createMemo(() => diffs()?.filter((diff) => !diff.experimental?.aggregate))
+    const aggregate = () => diffs()?.some((diff) => diff.experimental?.aggregate)
+    const paths = () => named()?.map((diff) => diff.file) ?? props.row.files
     const showAllKey = () => `turn-diff:${props.row.messageID}`
     const showAll = () => input.disclosure.value(showAllKey()) === true
     const limit = <T,>(items: readonly T[]) => (showAll() ? items : items.slice(0, turnDiffFileLimit))
@@ -1219,57 +1221,63 @@ export function createNextTimelineRowRenderer(input: {
     createEffect(() => data.turnDiff?.load(turn()))
 
     return (
-      <Show when={data.turnDiff && paths().length > 0}>
+      <Show when={data.turnDiff && (paths().length > 0 || aggregate())}>
         <div data-slot="session-turn-diffs" class="flex flex-col gap-2">
-          <div class="flex h-6 min-w-0 items-center gap-2">
-            <span class="shrink-0 text-14-medium text-v2-text-text-base tabular-nums">
-              {i18n.plural("ui.sessionTurn.diffs.changed", paths().length)}
-            </span>
-            <DiffChanges changes={[...(diffs() ?? [])]} />
-            <Show when={failed()}>
-              <span
-                data-slot="session-turn-diffs-error"
-                class="min-w-0 truncate text-13-regular leading-text-compact text-v2-text-text-faint"
-              >
-                {i18n.t("ui.sessionTurn.diffs.failed")}
+          <Show when={aggregate()}>
+            <div role="status">{i18n.t("ui.sessionReview.patchSkipped.aggregate")}</div>
+          </Show>
+          <Show when={paths().length > 0}>
+            <div class="flex h-6 min-w-0 items-center gap-2">
+              <span class="shrink-0 text-14-medium text-v2-text-text-base tabular-nums">
+                {aggregate() && "≥"}
+                {i18n.plural("ui.sessionTurn.diffs.changed", paths().length)}
               </span>
-            </Show>
-            <Show when={failed() || overflow()}>
-              <div class="ms-auto flex shrink-0 items-center gap-3">
-                <Show when={failed()}>
-                  <button
-                    type="button"
-                    data-slot="session-turn-diffs-retry"
-                    class="text-14-regular text-v2-text-text-accent"
-                    onClick={() => data.turnDiff?.load(turn())}
-                  >
-                    {i18n.t("ui.sessionTurn.diffs.retry")}
-                  </button>
-                </Show>
-                <Show when={overflow()}>
-                  <button
-                    type="button"
-                    class="text-14-regular text-v2-text-text-accent"
-                    onClick={() => input.disclosure.set(showAllKey(), !showAll())}
-                  >
-                    {showAll() ? i18n.t("ui.sessionTurn.diffs.showLess") : i18n.t("ui.sessionTurn.diffs.showAll")}
-                  </button>
-                </Show>
-              </div>
-            </Show>
-          </div>
-          <PatchTool
-            tool="patch"
-            input={{}}
-            metadata={{ files: limit(diffs() ?? []) }}
-            pendingFiles={diffs() ? undefined : limit(props.row.files)}
-            status="completed"
-            fileOpen={(path: string) => input.disclosure.value(fileKey(path))}
-            onFileOpenChange={(path: string, open: boolean) => input.disclosure.set(fileKey(path), open)}
-            deferContent
-            virtualizeDiff={false}
-            onContentRendered={props.onSizeChange}
-          />
+              <DiffChanges changes={[...(diffs() ?? [])]} />
+              <Show when={failed()}>
+                <span
+                  data-slot="session-turn-diffs-error"
+                  class="min-w-0 truncate text-13-regular leading-text-compact text-v2-text-text-faint"
+                >
+                  {i18n.t("ui.sessionTurn.diffs.failed")}
+                </span>
+              </Show>
+              <Show when={failed() || overflow()}>
+                <div class="ms-auto flex shrink-0 items-center gap-3">
+                  <Show when={failed()}>
+                    <button
+                      type="button"
+                      data-slot="session-turn-diffs-retry"
+                      class="text-14-regular text-v2-text-text-accent"
+                      onClick={() => data.turnDiff?.load(turn())}
+                    >
+                      {i18n.t("ui.sessionTurn.diffs.retry")}
+                    </button>
+                  </Show>
+                  <Show when={overflow()}>
+                    <button
+                      type="button"
+                      class="text-14-regular text-v2-text-text-accent"
+                      onClick={() => input.disclosure.set(showAllKey(), !showAll())}
+                    >
+                      {showAll() ? i18n.t("ui.sessionTurn.diffs.showLess") : i18n.t("ui.sessionTurn.diffs.showAll")}
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+            </div>
+            <PatchTool
+              tool="patch"
+              input={{}}
+              metadata={{ files: limit(named() ?? []) }}
+              pendingFiles={diffs() ? undefined : limit(props.row.files)}
+              status="completed"
+              fileOpen={(path: string) => input.disclosure.value(fileKey(path))}
+              onFileOpenChange={(path: string, open: boolean) => input.disclosure.set(fileKey(path), open)}
+              deferContent
+              virtualizeDiff={false}
+              onContentRendered={props.onSizeChange}
+            />
+          </Show>
         </div>
       </Show>
     )

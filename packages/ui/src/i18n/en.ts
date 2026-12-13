@@ -28,6 +28,9 @@ const source = {
   "ui.sessionReview.largeDiff.meta": "Limit: {{limit}} changed lines. Current: {{current}} changed lines.",
   "ui.sessionReview.largeDiff.renderAnyway": "Render anyway",
   "ui.sessionReview.patchSkipped.title": "Patch omitted by the safety limit",
+  "ui.sessionReview.patchSkipped.budget": "The snapshot exceeded its display budget.",
+  "ui.sessionReview.patchSkipped.unknown": "Line counts are unknown or lower bounds.",
+  "ui.sessionReview.patchSkipped.aggregate": "Changes omitted. File and line totals are incomplete.",
   "ui.sessionReview.patchSkipped.size": "At least one side of the file exceeds 2 MiB.",
   "ui.sessionReview.patchSkipped.churn": "The file has more than 20,000 changed lines.",
   "ui.sessionReview.patchSkipped.changed":

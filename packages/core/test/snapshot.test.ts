@@ -80,7 +80,7 @@ describe.concurrent("Snapshot", () => {
     ),
   )
 
-  testEffect(Layer.empty).live("guards snapshot full-diff patches without losing counts or restore data", () =>
+  testEffect(Layer.empty).live("guards snapshot full-diff patches without losing known counts or restore data", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
       (tmp) =>
@@ -107,10 +107,10 @@ describe.concurrent("Snapshot", () => {
             if (!after) return
             const diffs = yield* snapshot.diff({ from: before, to: after })
             expect(diffs.map((entry) => [entry.file, entry.additions, entry.deletions])).toEqual([
-              ["large.txt", 1, 1],
+              ["large.txt", 0, 0],
               ["normal.txt", 1, 1],
             ])
-            expect(diffs[0]?.patch.length).toBe(0)
+            expect(diffs[0]).toMatchObject({ patch: "", experimental: { countsUnknown: true } })
             expect(diffs[1]?.patch).toContain("-before\n+after\n")
             const files = yield* snapshot.files({ from: before, to: after })
             yield* snapshot.restore({ files: new Map(files.map((file) => [file, before])) })
@@ -377,11 +377,24 @@ describe.concurrent("Snapshot", () => {
             to: second,
             paths: names.map((name) => RelativePath.make(name)),
           })
-          expect(diffs.map((diff) => diff.file).toSorted()).toEqual(names.toSorted())
+          expect(diffs).toHaveLength(201)
+          expect(diffs.slice(0, 200).map((diff) => diff.file)).toEqual(names.toSorted().slice(0, 200))
+          expect(diffs[200]).toEqual({
+            file: "",
+            status: "modified",
+            patch: "",
+            additions: 100,
+            deletions: 100,
+            experimental: { patchSkipped: ["budget"], aggregate: true, countsUnknown: true },
+          })
           expect(
-            diffs.every((diff) => diff.additions === 1 && diff.deletions === 1 && diff.patch.includes("+two")),
+            diffs
+              .slice(0, 200)
+              .every((diff) => diff.additions === 1 && diff.deletions === 1 && diff.patch.includes("+two")),
           ).toBe(true)
-          yield* snapshot.restore({ files: new Map(names.map((name) => [RelativePath.make(name), first])) })
+          const files = yield* snapshot.files({ from: first, to: second })
+          expect(files.toSorted()).toEqual(names.toSorted())
+          yield* snapshot.restore({ files: new Map(files.map((name) => [name, first])) })
           const contents = yield* Effect.forEach(names, (name) => read(path.join(project, name)))
           expect(new Set(contents)).toEqual(new Set(["one\n"]))
         }).pipe(Effect.provide(snapshotLayer(tmp.path, project)))

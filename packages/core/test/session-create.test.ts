@@ -1590,6 +1590,41 @@ describe("SessionTransfer", () => {
     }),
   )
 
+  it.effect("bounds historical revert exports without rewriting legacy files or leaking undo paths", () =>
+    Effect.gen(function* () {
+      const session = yield* Session.Service
+      const transfer = yield* SessionTransfer.Service
+      const { db } = yield* Database.Service
+      const sessionID = (yield* session.create({ location })).id
+      const files = Array.from({ length: 202 }, (_, i) => ({
+        path: `private-${i}`,
+        status: "added" as const,
+        patch: "+content",
+        additions: 1,
+        deletions: 0,
+      }))
+      const revert = { messageID: SessionMessage.ID.create(), files }
+      yield* db.update(SessionTable).set({ revert }).where(eq(SessionTable.id, sessionID))
+      const view = (yield* transfer.export({ sessionID })).info.revert
+      expect(view?.files).toHaveLength(1)
+      expect(view?.files?.[0]).toEqual({
+        file: "",
+        patch: "",
+        status: "modified",
+        additions: 202,
+        deletions: 0,
+        experimental: { patchSkipped: ["budget"], countsUnknown: true, aggregate: true },
+      })
+      expect(view?.restorePaths).toEqual(files.map((file) => file.path))
+      const sanitized = (yield* transfer.export({ sessionID, sanitize: true })).info.revert
+      expect(sanitized?.files).toEqual(view?.files)
+      expect(JSON.stringify(sanitized)).not.toContain("private-")
+      expect((yield* db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get())?.revert).toEqual(
+        revert,
+      )
+    }),
+  )
+
   it.effect("imports projected messages and reserves their aggregate sequence", () =>
     Effect.gen(function* () {
       const session = yield* Session.Service

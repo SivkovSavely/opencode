@@ -224,6 +224,13 @@ export const catalogue = [
     area: "diagnostics",
   },
   {
+    ids: ["F059"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "Desktop", "TUI", "API", "Backend"],
+    area: "storage",
+  },
+  {
     ids: ["F026", "F034"],
     change: "altered",
     implementation: "source",
@@ -491,9 +498,16 @@ export const copy = {
   "fork.F022.title": "Diagnose hangs and oversized diffs",
   "fork.F022.upstream": "v2.5.1 handles SQLite transactions and snapshot diffs without the fork's process-wide contention sampler.",
   "fork.F022.change":
-    "Web records local timing summaries by default. A silent visible tab suggests a stall, not necessarily a crash. Startup breadcrumbs help distinguish slow recovery from a frozen interface. Optional server samples track event backlog, memory and SQLite waits. Patches over 2 MiB on either side or 20,000 changed lines are omitted even with sampling off.",
+    "Web records local timing summaries by default. A silent visible tab suggests a stall, not necessarily a crash. Startup breadcrumbs help distinguish slow recovery from a frozen interface. Optional server samples track event backlog, memory and SQLite waits. Snapshot diff limits apply even with sampling off. Skipped files may have unknown line counts.",
   "fork.F022.usage":
     "In Web, open Settings → About to refresh, disable or clear diagnostics. Disabling keeps history. For local server logs, set OPENCODE_HANG_DIAGNOSTICS=1 for sampling, OPENCODE_STARTUP_RECOVERY_DIAGNOSTICS=1 for scan details or OPENCODE_SQLITE_EXECUTION_DIAGNOSTICS=1 for redacted statement timings (not Windows). SQL tracing can slow queries. Use Git to inspect omitted patches.",
+
+  "fork.F059.title": "Read incomplete snapshot diffs",
+  "fork.F059.upstream": "v2.5.1 computes session diffs from snapshots and limits how much patch text it returns.",
+  "fork.F059.change":
+    "The fork skips line counting when either version of a file exceeds 2 MiB or the counting budget runs out. More than 20,000 changed lines also suppresses the patch but keeps the counts. Large historical diffs can appear as a single warning. Display limits do not remove restore data.",
+  "fork.F059.usage":
+    "In Review, a missing patch does not mean the file is unchanged. Check its status and continue to the next file. A question mark means unknown, and ≥ marks a lower bound. An omission warning without a filename means both file and line totals are incomplete.",
 
   "fork.F026.title": "Check SQLite compatibility and import older events",
   "fork.F026.upstream": "v2.5.1 uses JSON text for native events and applies migrations during database initialization.",

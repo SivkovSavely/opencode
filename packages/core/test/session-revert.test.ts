@@ -53,19 +53,21 @@ const it = testEffect(
 
 describe("Session.revert files", () => {
   it.live(
-    "undoes and restores a file rename without losing either path",
+    "undoes and restores a file rename and a recorded edit ignored after the step",
     () =>
       Effect.gen(function* () {
         const tmp = yield* tmpdirScoped()
         const directory = path.join(tmp.path, "project")
         const original = path.join(directory, "old name.txt")
         const renamed = path.join(directory, "new name.txt")
+        const edited = path.join(directory, "later-ignored.txt")
         yield* Effect.promise(async () => {
           await fs.mkdir(directory)
           await Bun.write(original, "Preserve this content.\n")
           await Bun.write(path.join(directory, "unrelated.txt"), "Unrelated content.\n")
           await $`git init -q`.cwd(directory).quiet()
           await $`git -c core.fsmonitor=false add .`.cwd(directory).quiet()
+          await Bun.write(edited, "Before the step\n")
         })
 
         const session = yield* Session.Service
@@ -91,6 +93,7 @@ describe("Session.revert files", () => {
             started: 0,
           })
           yield* Effect.promise(() => fs.rename(original, renamed))
+          yield* Effect.promise(() => Bun.write(edited, "Recorded edit\n"))
           const after = yield* snapshot.capture()
           if (!after) throw new Error("Renamed snapshot missing")
           yield* bus.publish(SessionEvent.Step.Ended, {
@@ -104,7 +107,9 @@ describe("Session.revert files", () => {
           })
 
           yield* Effect.promise(() => Bun.write(path.join(directory, "unrelated.txt"), "Keep this later edit.\n"))
+          yield* Effect.promise(() => Bun.write(path.join(directory, ".gitignore"), "later-ignored.txt\n"))
           const reverted = yield* session.revert.stage({ sessionID: created.id, messageID: prompt.id })
+          expect(yield* Effect.promise(() => Bun.file(edited).text())).toBe("Before the step\n")
           expect({
             original: yield* Effect.promise(() => Bun.file(original).exists()),
             renamed: yield* Effect.promise(() => Bun.file(renamed).exists()),
@@ -119,6 +124,7 @@ describe("Session.revert files", () => {
           )
 
           yield* session.revert.clear(created.id)
+          expect(yield* Effect.promise(() => Bun.file(edited).text())).toBe("Recorded edit\n")
           expect(yield* Effect.promise(() => Bun.file(original).exists())).toBe(false)
           expect(yield* Effect.promise(() => Bun.file(renamed).text())).toBe("Preserve this content.\n")
           expect(yield* Effect.promise(() => Bun.file(path.join(directory, "unrelated.txt")).text())).toBe(

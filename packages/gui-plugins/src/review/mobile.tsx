@@ -70,7 +70,7 @@ function SessionReviewTab(props: {
           "!px-2 !h-10 !pb-0 relative before:pointer-events-none before:absolute before:inset-x-0 before:bottom-0 before:h-px before:bg-v2-border-border-base before:content-['']",
         container: "!px-0",
       }}
-      diffs={review.diffs()}
+      diffs={review.aggregate() ? [...review.diffs(), review.aggregate()!] : review.diffs()}
       diffStyle="unified"
       changeSummary
       overflow={props.overflow}

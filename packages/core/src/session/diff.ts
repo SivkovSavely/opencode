@@ -2,6 +2,7 @@ export * as SessionDiff from "./diff.js"
 
 import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm"
 import { Context, Effect, Schema } from "effect"
+import type { FileDiff } from "@opencode/schema/file-diff"
 import { Location } from "@opencode/schema/location"
 import { Database } from "../database/database.js"
 import { LocationServiceMap } from "../location-service-map.js"
@@ -11,6 +12,49 @@ import { MessageNotFoundError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionMessageTable } from "./sql.js"
+
+export function view(files: readonly FileDiff.Info[]): readonly FileDiff.Info[] {
+  if (fits(files)) return files
+  return [
+    {
+      file: "",
+      patch: "",
+      status: "modified",
+      additions: files.reduce((total, file) => total + file.additions, 0),
+      deletions: files.reduce((total, file) => total + file.deletions, 0),
+      experimental: { patchSkipped: ["budget"], countsUnknown: true, aggregate: true },
+    },
+  ]
+}
+
+function fits(files: readonly FileDiff.Info[]) {
+  if (files.length > 201) return false
+  let names = 0
+  let aggregates = 0
+  let patches = 8 * 1024 * 1024
+  let bytes = 16 * 1024 * 1024 - 2 - Math.max(0, files.length - 1)
+  for (const file of files) {
+    if (file.file) names++
+    else aggregates++
+    if (file.file.length > 4096 || names > 200 || aggregates > 1) return false
+    if (file.patch.length + 2 > patches) return false
+    bytes -= Buffer.byteLength(JSON.stringify({ ...file, patch: "" }))
+    if (bytes < 0) return false
+    patches -= 2
+    // Measure escaped content in bounded chunks without splitting UTF-16 pairs.
+    for (let start = 0; start < file.patch.length; ) {
+      let end = Math.min(start + 65536, file.patch.length)
+      const last = file.patch.charCodeAt(end - 1)
+      if (end < file.patch.length && last >= 0xd800 && last <= 0xdbff) end--
+      const size = Buffer.byteLength(JSON.stringify(file.patch.slice(start, end))) - 2
+      patches -= size
+      bytes -= size
+      if (patches < 0 || bytes < 0) return false
+      start = end
+    }
+  }
+  return true
+}
 
 export class TurnRangeError extends Schema.TaggedError<TurnRangeError>()("Session.TurnRangeError", {
   sessionID: SessionSchema.ID,
@@ -140,10 +184,12 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
     const running = input.active && final.completed === null
     const to = running ? ((yield* snapshot.capture()) ?? recorded) : recorded
     if (!to) return []
-    return yield* snapshot.diff({
-      from: Snapshot.ID.make(from),
-      to: Snapshot.ID.make(to),
-      context: input.context ?? PATCH_CONTEXT_LINES,
-    })
+    return view(
+      yield* snapshot.diff({
+        from: Snapshot.ID.make(from),
+        to: Snapshot.ID.make(to),
+        context: input.context ?? PATCH_CONTEXT_LINES,
+      }),
+    )
   }).pipe(Effect.provide(locations.get(location)))
 })

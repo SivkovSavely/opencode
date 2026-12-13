@@ -3,12 +3,26 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { AbsolutePath, RelativePath } from "../schema.js"
 import { SessionCwdStore } from "./cwd-store.js"
+import { SessionDiff } from "./diff.js"
 import { SessionSchema } from "./schema.js"
 import type { SessionTable } from "./sql.js"
 import { PersistedRevert } from "@opencode/schema/session-revert"
 import { Money } from "@opencode/schema/money"
 
 const decodeRevert = Schema.decodeUnknownSync(PersistedRevert)
+
+function historical(value: NonNullable<typeof SessionTable.$inferSelect.revert>) {
+  const revert = decodeRevert(value)
+  if (!revert.files) return revert
+  const files = SessionDiff.view(revert.files)
+  if (files === revert.files) return revert
+  return {
+    ...revert,
+    files,
+    restorePaths:
+      revert.restorePaths ?? revert.files.filter((file) => file.file).map((file) => RelativePath.make(file.file)),
+  }
+}
 
 export function fromRow(row: typeof SessionTable.$inferSelect): SessionSchema.Info {
   return SessionSchema.Info.make({
@@ -49,7 +63,7 @@ export function fromRow(row: typeof SessionTable.$inferSelect): SessionSchema.In
     subpath: row.path ? RelativePath.make(row.path) : undefined,
     metadata: SessionCwdStore.readStored(row.metadata).metadata,
     permissions: row.permission ?? undefined,
-    revert: row.revert ? decodeRevert(row.revert) : undefined,
+    revert: row.revert ? historical(row.revert) : undefined,
     outcome: row.idle_outcome ?? undefined,
     time: {
       created: DateTime.makeUnsafe(row.time_created),

@@ -1029,6 +1029,56 @@ describe("Bus", () => {
     }),
   )
 
+  it.effect("historical transport counts the whole UTF-8 event without changing exact replay", () =>
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      const aggregateID = Session.ID.create()
+      const id = Event.ID.create()
+      const base = {
+        id,
+        created: 0,
+        type: DurableMessage.type,
+        durable: { aggregateID, seq: 0, version: 1 },
+        data: durableData(aggregateID, "\u20ac"),
+      }
+      const title = base.data.title + "x".repeat(16 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(base)))
+      const event = {
+        id,
+        aggregateID,
+        created: 0,
+        type: Bus.versionedType(DurableMessage.type, 1),
+        seq: 0,
+        data: durableData(aggregateID, title),
+      }
+      yield* bus.replay(event)
+      const items = yield* bus.log({ aggregateID }).pipe(Stream.runCollect)
+      expect(Array.from(items)[0]).toEqual({ ...base, data: event.data })
+
+      const over = { ...event, id: Event.ID.create(), seq: 1, data: durableData(aggregateID, title + "!") }
+      yield* bus.replay(over)
+      const exit = yield* bus.log({ aggregateID, after: 0 }).pipe(Stream.runDrain, Effect.exit)
+      expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain("16 MiB")
+      yield* bus.replay(over)
+    }),
+  )
+
+  it.effect("historical transport refuses oversized TEXT before parsing or skipping unknown types", () =>
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const aggregateID = Session.ID.create()
+      yield* bus.publish(DurableMessage, durableData(aggregateID, "small"))
+      yield* db
+        .update(EventTable)
+        .set({ type: "unknown.1", data: sql`printf('%*s', 16777217, 'x')` })
+        .where(eq(EventTable.aggregate_id, aggregateID))
+        .run()
+        .pipe(Effect.orDie)
+      const exit = yield* bus.log({ aggregateID, follow: true }).pipe(Stream.runHead, Effect.exit)
+      expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain("16 MiB")
+    }),
+  )
+
   it.effect("replay inserts external event rows", () =>
     Effect.gen(function* () {
       const bus = yield* Bus.Service

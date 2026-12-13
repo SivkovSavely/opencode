@@ -12,8 +12,12 @@ export const Info = Schema.Struct({
   /** Marks the entry a folder listing adds for itself when it stopped before showing or checking every entry. */
   more: Schema.Literal(true).pipe(optional),
   experimental: Schema.Struct({
-    /** Experimental: patch omitted by the input safety guard, not an unchanged file. */
-    patchSkipped: Schema.NonEmptyArray(Schema.Literals(["size", "churn"])).pipe(optional),
+    /** A guard omitted the patch; the file is not unchanged. */
+    patchSkipped: Schema.NonEmptyArray(Schema.Literals(["size", "churn", "budget"])).pipe(optional),
+    /** Line counts are unknown or lower bounds, not exact totals. */
+    countsUnknown: Schema.Literal(true).pipe(optional),
+    /** Unnamed budget omission with empty file and patch, not a path to restore. */
+    aggregate: Schema.Literal(true).pipe(optional),
   }).pipe(optional),
 }).annotate({ identifier: "FileDiff.Info" })
 export interface Info extends Schema.Schema.Type<typeof Info> {}

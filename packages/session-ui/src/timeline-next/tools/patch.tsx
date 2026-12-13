@@ -7,6 +7,7 @@ import { getFilename } from "@opencode/util/path"
 import { batch, createMemo, createUniqueId, For, Index, Match, Show, Switch, type JSX } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import { patchFileGroups } from "../../components/apply-patch-file"
+import { PatchSkipped } from "../../components/patch-skipped"
 import { createDisclosure } from "../../components/disclosure"
 import { displayDirectory, FileAccordionGroup, FileTool, type ToolProps } from "../../tools/tool-renderer"
 
@@ -57,15 +58,17 @@ export function PatchTool(props: ToolProps) {
                 <For each={file().views}>
                   {(view) => (
                     <div data-component="apply-patch-file-diff">
-                      <Dynamic
-                        component={fileComponent}
-                        mode="diff"
-                        virtualize={props.virtualizeDiff}
-                        fileDiff={view.fileDiff}
-                        hunkSeparators={view.fileDiff.isPartial ? "simple" : "line-info-basic"}
-                        onRendered={props.onContentRendered}
-                        lineHoverHighlight="disabled"
-                      />
+                      <Show when={!view.experimental?.patchSkipped?.length} fallback={<PatchSkipped diff={view} />}>
+                        <Dynamic
+                          component={fileComponent}
+                          mode="diff"
+                          virtualize={props.virtualizeDiff}
+                          fileDiff={view.fileDiff}
+                          hunkSeparators={view.fileDiff.isPartial ? "simple" : "line-info-basic"}
+                          onRendered={props.onContentRendered}
+                          lineHoverHighlight="disabled"
+                        />
+                      </Show>
                     </div>
                   )}
                 </For>
@@ -101,7 +104,12 @@ export function PatchTool(props: ToolProps) {
                             <DiffChanges
                               appearance="standard"
                               markEmpty
-                              changes={{ additions: file().additions, deletions: file().deletions }}
+                              changes={{
+                                additions: file().additions,
+                                deletions: file().deletions,
+                                experimental: file().views.find((view) => view.experimental?.countsUnknown)
+                                  ?.experimental,
+                              }}
                             />
                           </Match>
                         </Switch>

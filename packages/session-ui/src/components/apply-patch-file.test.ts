@@ -2,6 +2,26 @@ import { describe, expect, test } from "bun:test"
 import { createTwoFilesPatch } from "diff"
 import { patchFile, patchFileGroups, patchFiles } from "./apply-patch-file"
 import { text } from "./session-diff"
+import type { FileDiffInfo } from "@opencode/client/promise"
+
+test("turn groups keep zero-count warnings but never expose an aggregate path", () => {
+  const file: FileDiffInfo = {
+    file: "large.ts",
+    patch: "",
+    status: "modified",
+    additions: 0,
+    deletions: 0,
+    experimental: { patchSkipped: ["budget"], countsUnknown: true },
+  }
+
+  const groups = patchFileGroups([
+    file,
+    { ...file, file: "", additions: 5, experimental: { ...file.experimental, aggregate: true } },
+  ])
+
+  expect(groups.map((group) => group.path)).toEqual(["large.ts"])
+  expect(groups[0]?.views[0]?.experimental).toEqual(file.experimental)
+})
 
 describe("apply patch files", () => {
   test("parses current file diffs", () => {

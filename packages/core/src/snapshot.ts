@@ -27,6 +27,11 @@ export interface CompareInput {
   readonly to: ID
 }
 
+export interface FilesInput extends CompareInput {
+  /** Undo checks already recorded paths, regardless of later changes to ignore rules. */
+  readonly forRestore?: boolean
+}
+
 export interface DiffInput extends CompareInput {
   readonly context?: number
   readonly paths?: readonly RelativePath[]
@@ -53,7 +58,7 @@ export interface Interface extends State.Transformable<Editor> {
    * List project-relative paths changed between two captured trees without
    * loading file contents or generating patches.
    */
-  readonly files: (input: CompareInput) => Effect.Effect<readonly RelativePath[], Error>
+  readonly files: (input: FilesInput) => Effect.Effect<readonly RelativePath[], Error>
 
   /**
    * Generate structured per-file diffs between two captured trees. `context`
@@ -180,12 +185,12 @@ const layer = Layer.effect(
         .pipe(Effect.mapError((cause) => failure(operation, cause)))
     })
 
-    const files = Effect.fn("Snapshot.files")(function* (input: CompareInput) {
+    const files = Effect.fn("Snapshot.files")(function* (input: FilesInput) {
       const compared = yield* comparison("files", input)
       const changed = yield* git.tree
         .files({ repository: compared.repository, from: compared.from, to: compared.to })
         .pipe(Effect.mapError((cause) => failure("files", cause)))
-      if (changed.length === 0) return []
+      if (input.forRestore || changed.length === 0) return changed
       const skipped = yield* ignored("files", compared.source, changed)
       return changed.filter((file) => !skipped.has(file))
     })
@@ -193,20 +198,16 @@ const layer = Layer.effect(
     const diff = Effect.fn("Snapshot.diff")(function* (input: DiffInput) {
       if (input.paths?.length === 0) return []
       const compared = yield* comparison("diff", input)
-      // Only an explicit selection becomes a pathspec; ignored paths are dropped from the result instead.
-      const diffs = yield* git.tree
+      return yield* git.tree
         .diff({
           repository: compared.repository,
+          ignores: compared.source,
           from: compared.from,
           to: compared.to,
           context: input.context,
           paths: input.paths,
         })
         .pipe(Effect.mapError((cause) => failure("diff", cause)))
-      if (diffs.length === 0) return []
-      const paths = diffs.map((file) => RelativePath.make(file.file))
-      const skipped = yield* ignored("diff", compared.source, paths)
-      return diffs.filter((_, index) => !skipped.has(paths[index]!))
     })
 
     const plan = Effect.fnUntraced(function* (worktree: AbsolutePath, input: RestoreInput) {

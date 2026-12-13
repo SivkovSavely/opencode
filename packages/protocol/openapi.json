@@ -26319,14 +26319,22 @@
                 "prefixItems": [
                   {
                     "type": "string",
-                    "enum": ["size", "churn"]
+                    "enum": ["size", "churn", "budget"]
                   }
                 ],
                 "minItems": 1,
                 "items": {
                   "type": "string",
-                  "enum": ["size", "churn"]
+                  "enum": ["size", "churn", "budget"]
                 }
+              },
+              "countsUnknown": {
+                "type": "boolean",
+                "enum": [true]
+              },
+              "aggregate": {
+                "type": "boolean",
+                "enum": [true]
               }
             },
             "additionalProperties": false
@@ -35330,6 +35338,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/FileDiff.Info"
+            }
+          },
+          "restorePaths": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelativePath"
             }
           }
         },

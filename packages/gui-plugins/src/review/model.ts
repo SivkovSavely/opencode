@@ -444,11 +444,14 @@ export function createReviewModel(input: {
 
   const noRows: readonly FileDiffInfo[] = []
 
-  const rows = () => {
+  const summary = () => {
     const current = diffView()
 
     return current.status === "ready" ? current.rows : noRows
   }
+
+  const aggregate = createMemo(() => summary().find((diff) => diff.experimental?.aggregate))
+  const rows = createMemo(() => (aggregate() ? summary().filter(filterRenderableDiff) : summary()))
 
   // Git lists an untracked folder as one row. Once the change tree opens it, the folder lists its entries one level
   // deep; they stay loaded while it is closed again, until the changes' source changes or the folder goes away.
@@ -588,7 +591,7 @@ export function createReviewModel(input: {
 
   // What `git status` lists: an untracked folder counts once, opened or not.
   const count = () => rows().length
-  const hasChanges = () => count() > 0
+  const hasChanges = () => count() > 0 || !!aggregate()
 
   const ready = changes.ready
 
@@ -1039,6 +1042,7 @@ export function createReviewModel(input: {
       return current.status === "ready" ? current.version : 0
     },
     diffs,
+    aggregate,
     folderLabels,
     renderable,
     kinds,

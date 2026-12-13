@@ -51,6 +51,7 @@ import { IconButton } from "@opencode/ui/icon-button"
 import { TextShimmer } from "@opencode/ui/text-shimmer"
 import { AnimatedNumber } from "@opencode/ui/animated-number"
 import { changedFileDiff, patchFileGroups } from "../components/apply-patch-file"
+import { PatchSkipped } from "../components/patch-skipped"
 import { animate } from "@kitlangton/solid-motion"
 import { SessionProgressIndicatorV2 } from "../v2/components/session-progress-indicator-v2"
 import type {
@@ -381,9 +382,10 @@ export function createOwnedTools() {
 }
 
 export function toolTranscriptTargets(tools: readonly NavigableTool[]) {
-  return tools
-    .flatMap((tool) => (tool.ownerMessageID ? [JSON.stringify([tool.ownerMessageID, tool.id])] : []))
-    .join("\n") || undefined
+  return (
+    tools.flatMap((tool) => (tool.ownerMessageID ? [JSON.stringify([tool.ownerMessageID, tool.id])] : [])).join("\n") ||
+    undefined
+  )
 }
 
 export type ContextGroupPart =
@@ -881,14 +883,16 @@ export function CurrentReadToolGroup(props: {
       const name = getFilename(input.path ?? "")
 
       return name
-        ? [{
-            id: tool.id,
-            ownerMessageID: tool.ownerMessageID,
-            path: input.path ?? "",
-            name,
-            args: readArgs(input),
-            timestamp: props.inspect ? toolTimestamp(tool, i18n.locale()) : "",
-          }]
+        ? [
+            {
+              id: tool.id,
+              ownerMessageID: tool.ownerMessageID,
+              path: input.path ?? "",
+              name,
+              args: readArgs(input),
+              timestamp: props.inspect ? toolTimestamp(tool, i18n.locale()) : "",
+            },
+          ]
         : []
     })
 
@@ -932,17 +936,20 @@ export function CurrentReadToolGroup(props: {
     props.onSizeChange?.()
   }
 
-  const controls = () => expandable() ? {
-    role: "button" as const,
-    tabIndex: 0,
-    "aria-expanded": open(),
-    onClick: toggle,
-    onKeyDown: (event: KeyboardEvent) => {
-      if (event.key !== "Enter" && event.key !== " ") return
-      event.preventDefault()
-      toggle()
-    },
-  } : {}
+  const controls = () =>
+    expandable()
+      ? {
+          role: "button" as const,
+          tabIndex: 0,
+          "aria-expanded": open(),
+          onClick: toggle,
+          onKeyDown: (event: KeyboardEvent) => {
+            if (event.key !== "Enter" && event.key !== " ") return
+            event.preventDefault()
+            toggle()
+          },
+        }
+      : {}
 
   return (
     <div
@@ -1004,9 +1011,7 @@ export function CurrentReadToolGroup(props: {
       <Show when={props.inspect && open()}>
         <RawToolList
           tools={props.tools}
-          timestamp={(tool) =>
-            files().some((file) => file.id === tool.id) ? "" : toolTimestamp(tool, i18n.locale())
-          }
+          timestamp={(tool) => (files().some((file) => file.id === tool.id) ? "" : toolTimestamp(tool, i18n.locale()))}
         />
       </Show>
     </div>
@@ -1135,7 +1140,11 @@ export function CurrentFileToolGroup(props: {
         virtualizeDiff={false}
         onContentRendered={props.onSizeChange}
         fileTimestamps={(path) => {
-          const owners = new Set(files().filter((file) => file.value.file === path).map((file) => file.toolID))
+          const owners = new Set(
+            files()
+              .filter((file) => file.value.file === path)
+              .map((file) => file.toolID),
+          )
 
           return props.tools
             .filter((tool) => owners.has(tool.id))
@@ -1174,8 +1183,14 @@ function RawToolList(props: {
               status={tool().state.status}
               defer
               trigger={{
-                title: toolTitle({ tool: tool().name, provider: toolMetadata(currentToolMetadata(tool())).provider }, i18n),
-                subtitle: input().path ?? (tool().name === "skill" ? currentSkillName(tool()) : input().name) ?? input().pattern,
+                title: toolTitle(
+                  { tool: tool().name, provider: toolMetadata(currentToolMetadata(tool())).provider },
+                  i18n,
+                ),
+                subtitle:
+                  input().path ??
+                  (tool().name === "skill" ? currentSkillName(tool()) : input().name) ??
+                  input().pattern,
               }}
               rawDetails={() => <RawToolDetails tool={tool()} />}
             />
@@ -1480,6 +1495,7 @@ export function samePatchFile(a: FileDiffInfo, b: FileDiffInfo) {
     a === b ||
     (a.file === b.file &&
       a.patch === b.patch &&
+      a.experimental === b.experimental &&
       a.additions === b.additions &&
       a.deletions === b.deletions &&
       a.status === b.status)
@@ -2117,22 +2133,19 @@ function createRawAction(props: ToolProps, i18n: UiI18n) {
   const id = createUniqueId()
 
   return {
-    button: () => props.rawDetails && (
-      <IconButton
-        icon={<Icon name="code-lines" size="small" />}
-        size="small"
-        variant="ghost"
-        aria-label={i18n.t("ui.tool.rawDetails.details")}
-        aria-expanded={open()}
-        aria-controls={open() ? id : undefined}
-        onClick={() => setOpen((value) => !value)}
-      />
-    ),
-    panel: () => (
-      <Show when={open() && props.rawDetails}>
-        {(details) => <div id={id}>{details()()}</div>}
-      </Show>
-    ),
+    button: () =>
+      props.rawDetails && (
+        <IconButton
+          icon={<Icon name="code-lines" size="small" />}
+          size="small"
+          variant="ghost"
+          aria-label={i18n.t("ui.tool.rawDetails.details")}
+          aria-expanded={open()}
+          aria-controls={open() ? id : undefined}
+          onClick={() => setOpen((value) => !value)}
+        />
+      ),
+    panel: () => <Show when={open() && props.rawDetails}>{(details) => <div id={id}>{details()()}</div>}</Show>,
   }
 }
 
@@ -3122,7 +3135,12 @@ ToolRegistry.register({
                             <Match when={true}>
                               <DiffChanges
                                 appearance="standard"
-                                changes={{ additions: file().additions, deletions: file().deletions }}
+                                changes={{
+                                  additions: file().additions,
+                                  deletions: file().deletions,
+                                  experimental: file().views.find((view) => view.experimental?.countsUnknown)
+                                    ?.experimental,
+                                }}
                               />
                             </Match>
                           </Switch>
@@ -3135,14 +3153,19 @@ ToolRegistry.register({
                       <For each={file().views}>
                         {(view) => (
                           <div data-component="apply-patch-file-diff">
-                            <Dynamic
-                              component={fileComponent}
-                              mode="diff"
-                              virtualize={props.virtualizeDiff}
-                              fileDiff={view.fileDiff}
-                              hunkSeparators={view.fileDiff.isPartial ? "simple" : "line-info-basic"}
-                              onRendered={props.onContentRendered}
-                            />
+                            <Show
+                              when={!view.experimental?.patchSkipped?.length}
+                              fallback={<PatchSkipped diff={view} />}
+                            >
+                              <Dynamic
+                                component={fileComponent}
+                                mode="diff"
+                                virtualize={props.virtualizeDiff}
+                                fileDiff={view.fileDiff}
+                                hunkSeparators={view.fileDiff.isPartial ? "simple" : "line-info-basic"}
+                                onRendered={props.onContentRendered}
+                              />
+                            </Show>
                           </div>
                         )}
                       </For>

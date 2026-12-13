@@ -996,6 +996,97 @@ describe("SessionPrompt preparation", () => {
 })
 
 describe("SessionRevert operations", () => {
+  for (const scenario of ["aggregate", "diff timeout", "missing capture", "lookup failure"]) {
+    it.live(`keeps exact scoped undo on clear and restage: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const changed = RelativePath.make("hidden")
+        const original = Snapshot.ID.make("original")
+        const restored: ReadonlyMap<RelativePath, Snapshot.ID>[] = []
+        const fixture = yield* setup({
+          snapshot: () =>
+            Layer.mock(Snapshot.Service, {
+              capture: () =>
+                Effect.succeed(
+                  !restored.length ? original : scenario === "missing capture" ? undefined : Snapshot.ID.make("after"),
+                ),
+              files: () =>
+                scenario === "lookup failure"
+                  ? Effect.fail(new Snapshot.Error({ operation: "files", message: "lookup failed" }))
+                  : Effect.succeed([changed, RelativePath.make("unrelated")]),
+              diff: ({ paths }: Snapshot.DiffInput) =>
+                scenario === "diff timeout" && paths?.length
+                  ? Effect.fail(new Snapshot.Error({ operation: "diff", message: "timeout" }))
+                  : Effect.succeed(
+                      paths?.length && scenario !== "missing capture"
+                        ? [
+                            {
+                              file: "",
+                              patch: "",
+                              status: "modified",
+                              additions: 0,
+                              deletions: 0,
+                              experimental: { patchSkipped: ["budget"], countsUnknown: true, aggregate: true },
+                            },
+                          ]
+                        : [],
+                    ),
+              restore: ({ files }: Snapshot.RestoreInput) =>
+                Effect.sync(() => {
+                  restored.push(files)
+                }),
+            }),
+        })
+        const handle = fixture.sessions.forSession(sessionID)
+        const boundary = yield* handle.synthetic({ text: "Boundary", resume: false })
+        yield* SessionInbox.promote(fixture.db, fixture.bus, sessionID, "steer")
+        const assistantMessageID = SessionMessage.ID.create()
+        yield* fixture.bus.publish(SessionEvent.Step.Started, {
+          sessionID,
+          assistantMessageID,
+          agent: Agent.ID.make("build"),
+          model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test-provider") },
+          started: 0,
+          snapshot: Snapshot.ID.make("before"),
+        })
+        yield* fixture.bus.publish(SessionEvent.Step.Ended, {
+          sessionID,
+          assistantMessageID,
+          finish: "stop",
+          cost: Money.USD.zero,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          snapshot: original,
+          files: [changed, RelativePath.make("unchanged")],
+        })
+        const provide = Effect.provideService(Instance.Service, fixture.instances)
+        for (const action of ["clear", "restage"]) {
+          restored.length = 0
+          const stage = SessionRevert.stage({ session: yield* handle.get(), messageID: boundary.id }).pipe(provide)
+          if (scenario === "lookup failure") {
+            expect(yield* stage.pipe(Effect.flip)).toMatchObject({ operation: "files" })
+            expect(restored).toEqual([])
+            return
+          }
+          yield* stage
+          const session = yield* handle.get()
+          expect(session.revert?.files).toEqual([
+            {
+              file: "",
+              patch: "",
+              status: "modified",
+              additions: 0,
+              deletions: 0,
+              experimental: { patchSkipped: ["budget"], countsUnknown: true, aggregate: true },
+            },
+          ])
+          expect(session.revert?.restorePaths).toEqual([changed])
+          if (action === "clear") yield* SessionRevert.clear(session).pipe(provide)
+          else yield* SessionRevert.stage({ session, messageID: boundary.id, files: false }).pipe(provide)
+          expect(restored.at(-1)).toEqual(new Map([[changed, original]]))
+        }
+      }),
+    )
+  }
+
   it.live("captures snapshots when staging and restores them when clearing", () =>
     Effect.gen(function* () {
       const calls: string[] = []

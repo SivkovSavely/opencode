@@ -363,4 +363,22 @@ describe("contract hygiene", () => {
       files: [{ file: "src/index.ts", status: "modified", additions: 1, deletions: 0, patch: "@@" }],
     })
   })
+
+  test("persisted revert preserves exact restore paths alongside an unnamed budget aggregate", () => {
+    const input = {
+      messageID: "msg_budget",
+      restorePaths: ["src/a b.ts", "src/[literal]\n.ts"],
+      files: [
+        {
+          file: "",
+          status: "modified",
+          patch: "",
+          additions: 3,
+          deletions: 0,
+          experimental: { patchSkipped: ["budget"], countsUnknown: true, aggregate: true },
+        },
+      ],
+    } as const
+    expect(Schema.encodeSync(PersistedRevert)(Schema.decodeUnknownSync(PersistedRevert)(input))).toEqual(input)
+  })
 })

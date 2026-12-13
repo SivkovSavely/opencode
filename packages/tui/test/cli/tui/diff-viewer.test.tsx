@@ -69,6 +69,55 @@ test.each([80, 160])("explains safety-skipped patches without claiming unchanged
   }
 })
 
+const omitted = {
+  file: "",
+  status: "modified",
+  additions: 0,
+  deletions: 0,
+  patch: "",
+  experimental: { patchSkipped: ["budget"], aggregate: true, countsUnknown: true },
+}
+
+test("aggregate alone warns instead of presenting a file or an empty diff", async () => {
+  const viewer = await renderDiffViewer([omitted], { width: 80, height: 24 })
+  try {
+    const frame = viewer.app.captureCharFrame()
+    expect(frame).toContain("File and line totals incomplete")
+    expect(frame).not.toContain("No changes to show")
+    expect(frame).not.toContain("0/1")
+    expect(frame).not.toContain("+0")
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
+test("budget-skipped images never read content and next file skips the aggregate", async () => {
+  const viewer = await renderDiffViewer(
+    [
+      omitted,
+      { ...omitted, file: "a.png", additions: 4, experimental: { patchSkipped: ["budget"], countsUnknown: true } },
+      { file: "b.ts", additions: 1, deletions: 0, status: "added", patch: "@@ -0,0 +1 @@\n+ordinary\n" },
+    ],
+    { single: true, width: 160, height: 24 },
+  )
+  try {
+    const frame = viewer.app.captureCharFrame()
+    expect(viewer.app.renderer.root.findDescendantById("diff-tree-top-edge")).toBeDefined()
+    const count = viewer.app.renderer.root.findDescendantById("diff-review-count")!
+    expect(frame.split("\n")[count.y]).toContain("0/?")
+    expect(frame).toContain("budget")
+    expect(frame).toContain("+≥4")
+    expect(frame).toContain("-?")
+    expect(frame).not.toContain("counts are retained")
+    viewer.commands.get("diff.next_file")!.run()
+    await viewer.app.flush()
+    expect(viewer.app.captureCharFrame()).toContain("ordinary")
+    expect(viewer.imageReadInput()).toBeUndefined()
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
 test("closing the diff viewer returns to the route it opened from", async () => {
   const viewer = await renderDiffViewer([])
   try {
@@ -386,38 +435,35 @@ test.each([50, 160])(
   },
 )
 
-test.each([50, 160])(
-  "long comparison bases cannot hide the source or review count at %i columns",
-  async (width) => {
-    const viewer = await renderDiffViewer(hunkDiff, {
-      width,
-      source: "committed",
-      base: { ...baseFixture, name: "release/very-long-comparison-branch-name-that-does-not-fit-in-the-header" },
-    })
-    try {
-      const header = viewer.app.renderer.root.findDescendantById("diff-source-header")!
-      const count = viewer.app.renderer.root.findDescendantById("diff-review-count")!
-      const y = header.y + header.height - 1
-      const row = viewer.app.captureCharFrame().split("\n")[y]
-      expect(header.height).toBe(1)
-      expect(row).toContain("Committed · vs")
-      expect(row).toContain("0/1")
-      expect(row).not.toContain("release/very-long-comparison-branch-name-that-does-not-fit-in-the-header")
-      expect(count.y).toBe(y)
-      expect(count.x + count.width).toBeLessThanOrEqual(header.x + header.width)
-      const hint = viewer.app.renderer.root.findDescendantById("diff-help-shortcut")!
-      const scroll = findScrollBox(viewer.app.renderer.root)!
-      if (width < 88) {
-        // The compact layout moves help from the header row into its footer.
-        expect(hint.y).toBe(viewer.app.renderer.root.findDescendantById("diff-footer")!.y)
-        expect(hint.y).toBeGreaterThanOrEqual(scroll.viewport.y + scroll.viewport.height)
-        expect(scroll.viewport.y).toBeGreaterThan(y)
-      }
-    } finally {
-      viewer.app.renderer.destroy()
+test.each([50, 160])("long comparison bases cannot hide the source or review count at %i columns", async (width) => {
+  const viewer = await renderDiffViewer(hunkDiff, {
+    width,
+    source: "committed",
+    base: { ...baseFixture, name: "release/very-long-comparison-branch-name-that-does-not-fit-in-the-header" },
+  })
+  try {
+    const header = viewer.app.renderer.root.findDescendantById("diff-source-header")!
+    const count = viewer.app.renderer.root.findDescendantById("diff-review-count")!
+    const y = header.y + header.height - 1
+    const row = viewer.app.captureCharFrame().split("\n")[y]
+    expect(header.height).toBe(1)
+    expect(row).toContain("Committed · vs")
+    expect(row).toContain("0/1")
+    expect(row).not.toContain("release/very-long-comparison-branch-name-that-does-not-fit-in-the-header")
+    expect(count.y).toBe(y)
+    expect(count.x + count.width).toBeLessThanOrEqual(header.x + header.width)
+    const hint = viewer.app.renderer.root.findDescendantById("diff-help-shortcut")!
+    const scroll = findScrollBox(viewer.app.renderer.root)!
+    if (width < 88) {
+      // The compact layout moves help from the header row into its footer.
+      expect(hint.y).toBe(viewer.app.renderer.root.findDescendantById("diff-footer")!.y)
+      expect(hint.y).toBeGreaterThanOrEqual(scroll.viewport.y + scroll.viewport.height)
+      expect(scroll.viewport.y).toBeGreaterThan(y)
     }
-  },
-)
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
 
 test("opening the source chooser from initial Uncommitted does not resolve a branch base", async () => {
   const viewer = await renderDiffViewer(hunkDiff, { source: "working", height: 30 })

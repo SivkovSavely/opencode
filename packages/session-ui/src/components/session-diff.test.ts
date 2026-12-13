@@ -6,6 +6,22 @@ import { completePatchContents, normalize, resolveFileDiff, text } from "./sessi
 const header = "diff --git a/a.ts b/a.ts\nindex 1a2b3c4..5d6e7f8 100644\n--- a/a.ts\n+++ b/a.ts\n"
 
 describe("session diff", () => {
+  test("keeps partial counts without reconstructing a budget-skipped patch", () => {
+    const view = normalize({
+      file: "large.ts",
+      status: "added",
+      additions: 5,
+      deletions: 0,
+      experimental: { patchSkipped: ["budget"], countsUnknown: true },
+      after: "not a fallback",
+    })
+
+    expect(view.experimental?.countsUnknown).toBe(true)
+    expect(view.additions).toBe(5)
+    expect(view.status).toBe("added")
+    expect(view.fileDiff.hunks).toEqual([])
+  })
+
   test.each([undefined, `${header}@@ -1 +1 @@\n-old\n+new\n`])(
     "does not recover an omitted diff from contents or a supplied patch",
     (patch) => {

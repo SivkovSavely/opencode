@@ -84,6 +84,8 @@ const requireAggregateID = (type: string, aggregate: string, data: unknown) => {
 const decodeStoredData = (definition: Event.DurableDefinition, data: unknown) =>
   Schema.decodeUnknownSync(definition.data)(SessionLegacy.event(definition.type, data))
 
+const transportBytes = 16 * 1024 * 1024
+
 const decodeSerializedEvent = (event: SerializedEvent): Event.Payload => {
   const definition = Durable.get(event.type)
   if (!definition?.durable) {
@@ -922,7 +924,15 @@ export function configured(options?: Options) {
             Effect.andThen(
               Effect.suspend(() => {
                 const query = db
-                  .select()
+                  .select({
+                    id: EventTable.id,
+                    created: EventTable.created,
+                    type: EventTable.type,
+                    seq: EventTable.seq,
+                    // Bound native TEXT before the driver materializes or parses it. Keep the row to fail the read.
+                    data: sql<string | null>`case when length(cast(${EventTable.data} as blob)) <= ${transportBytes}
+                      then ${EventTable.data} end`,
+                  })
                   .from(EventTable)
                   .where(
                     and(
@@ -942,17 +952,13 @@ export function configured(options?: Options) {
             Effect.map((rows) => ({
               seq: rows.at(-1)?.seq,
               events: rows.flatMap((event) => {
+                if (event.data === null) throw new Error("Historical event TEXT exceeds 16 MiB")
+                const data = EventTable.data.mapFromDriverValue(event.data)
                 if (!Durable.get(event.type)?.durable) return []
-                return [
-                  decodeSerializedEvent({
-                    id: event.id,
-                    created: event.created,
-                    aggregateID: event.aggregate_id,
-                    seq: event.seq,
-                    type: event.type,
-                    data: event.data,
-                  }),
-                ]
+                const payload = decodeSerializedEvent({ ...event, aggregateID, data })
+                if (Buffer.byteLength(JSON.stringify(payload)) > transportBytes)
+                  throw new Error("Decoded historical event exceeds 16 MiB")
+                return [payload]
               }),
             })),
           )

@@ -32,6 +32,17 @@ export function changedFileDiff(value: unknown): value is FileDiffInfo {
 
   if (value.status !== "added" && value.status !== "deleted" && value.status !== "modified") return false
 
+  if ("experimental" in value && value.experimental && typeof value.experimental === "object") {
+    if ("aggregate" in value.experimental && value.experimental.aggregate) return false
+
+    if (
+      "patchSkipped" in value.experimental &&
+      Array.isArray(value.experimental.patchSkipped) &&
+      value.experimental.patchSkipped.length
+    )
+      return true
+  }
+
   return value.additions > 0 || value.deletions > 0
 }
 
@@ -48,7 +59,7 @@ export function patchFile(value: unknown, context?: number): ApplyPatchFile | un
     get view() {
       return (view ??= normalize(value, context))
     },
-    contents: completePatchContents(value.patch),
+    contents: value.experimental?.patchSkipped?.length ? undefined : completePatchContents(value.patch),
   }
 }
 

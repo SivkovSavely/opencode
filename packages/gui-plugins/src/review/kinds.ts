@@ -14,7 +14,7 @@ export function normalizePath(value: string) {
 
 export function filterRenderableDiff(value: FileDiffInfo): value is RenderDiff {
   // The server types `file` as a string; a malformed payload still must not reach the renderer.
-  return Predicate.isString(value.file)
+  return Predicate.isString(value.file) && !value.experimental?.aggregate
 }
 
 export function reviewDiffNeedsLoad(diff: RenderDiff) {

@@ -116,7 +116,7 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
   }))
 
   const diffCanRender = createMemo(() => view().additions !== 0 || view().deletions !== 0)
-  const skipped = () => !!view().patchSkipped?.length
+  const skipped = () => !!view().experimental?.patchSkipped?.length
   const mediaKind = createMemo(() => mediaKindFromPath(props.file))
   const comments = createMemo(() => (props.comments ?? []).filter((comment) => comment.file === props.file))
   const commentedLines = createMemo(() => comments().map((comment) => comment.selection))
@@ -224,21 +224,23 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
 
   return (
     <>
-      <div data-slot="session-review-v2-file-header">
-        <div data-slot="session-review-v2-file-title">
-          <div data-slot="session-review-v2-file-status" data-type={statusType(view().status)}>
-            {statusLabel(view().status)}
+      <Show when={!view().experimental?.aggregate}>
+        <div data-slot="session-review-v2-file-header">
+          <div data-slot="session-review-v2-file-title">
+            <div data-slot="session-review-v2-file-status" data-type={statusType(view().status)}>
+              {statusLabel(view().status)}
+            </div>
+            <FileIcon node={{ path: props.file, type: "file" }} />
+            <span data-slot="session-review-v2-file-name">{getFilename(props.file)}</span>
+            <Show when={props.file.includes("/")}>
+              <span data-slot="session-review-v2-file-path">{getDirectory(props.file)}</span>
+            </Show>
           </div>
-          <FileIcon node={{ path: props.file, type: "file" }} />
-          <span data-slot="session-review-v2-file-name">{getFilename(props.file)}</span>
-          <Show when={props.file.includes("/")}>
-            <span data-slot="session-review-v2-file-path">{getDirectory(props.file)}</span>
-          </Show>
+          <div data-slot="session-review-v2-file-diff">
+            <DiffChanges changes={view()} />
+          </div>
         </div>
-        <div data-slot="session-review-v2-file-diff">
-          <DiffChanges changes={view()} />
-        </div>
-      </div>
+      </Show>
       <div
         ref={(el) => {
           scrollRef = el
@@ -252,8 +254,11 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
             </div>
           }
         >
+          <Match when={view().experimental?.aggregate}>
+            <div role="status">{i18n.t("ui.sessionReview.patchSkipped.aggregate")}</div>
+          </Match>
           <Match when={skipped()}>
-            <PatchSkipped reasons={view().patchSkipped} />
+            <PatchSkipped diff={view()} />
           </Match>
           <Match when={placeholder()}>
             <div data-slot="session-review-v2-empty">{placeholder()}</div>
