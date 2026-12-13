@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test"
-import { accountSection, FREE_GROUP_KEY, pickerSections, signInAccounts, splitFreeModels } from "./picker-sections"
+import {
+  accountSection,
+  FREE_GROUP_KEY,
+  pickerProviderID,
+  pickerSections,
+  signInAccounts,
+  splitFreeModels,
+} from "./picker-sections"
 
 const provider = (id: string, name: string, integrationID = id) => ({ id, name, integrationID })
 
@@ -57,7 +64,7 @@ test("lists every provider as its own section in the catalog's order, and the fr
   expect(list[4]).toEqual({ key: "free", list: "free", items: [pickle] })
 })
 
-test("a favorite free model leaves the Free group, which stays last while searching", () => {
+test("a favorite free model leaves Free even while searching; unstarred Free remains last", () => {
   expect(sections({ favorites: [pickle] }).map((section) => section.key)).toEqual([
     "favorite",
     "opencode-go",
@@ -66,12 +73,54 @@ test("a favorite free model leaves the Free group, which stays last while search
     "console-google",
   ])
   expect(sections({ favorites: [pickle], searching: true }).map((section) => section.key)).toEqual([
+    "favorite",
     "opencode-go",
     "opencode",
     "anthropic",
     "console-google",
-    "free",
   ])
+  expect(sections({ searching: true }).at(-1)?.items).toEqual([pickle])
+})
+
+test("search lists matching stars once in preference order and returns Recent to its provider", () => {
+  const other = model(anthropic, kimi.id)
+
+  const list = sections({
+    groups: [groups[0], { category: "anthropic", items: [other, sonnet] }],
+    favorites: [sonnet, opus, kimi, sonnet],
+    recent: [other, kimi],
+    searching: true,
+  })
+
+  expect(list.map((section) => [section.key, section.items])).toEqual([
+    ["favorite", [sonnet, kimi]],
+    ["anthropic", [other]],
+  ])
+})
+
+test("collapsing a list or a same-named provider leaves every other section open", () => {
+  const custom = ["favorite", "recent", "free", "provider:favorite"].map((category) => ({
+    category,
+    items: [model(provider(category, category), "chat")],
+  }))
+
+  const input = { groups: [...groups, ...custom], favorites: [kimi], recent: [sonnet], searching: false }
+  const open = pickerSections(input)
+
+  expect(open.filter((section) => !section.list).map((section) => pickerProviderID(section.key))).toEqual([
+    "opencode",
+    "console-google",
+    "favorite",
+    "recent",
+    "free",
+    "provider:favorite",
+  ])
+
+  for (const section of open) {
+    const closed = pickerSections({ ...input, collapsed: (key) => key === section.key })
+
+    expect(closed.filter((entry) => !entry.items.length)).toEqual([{ ...section, items: [] }])
+  }
 })
 
 test("the free group keeps OpenCode's key only when OpenCode has no paid models listed", () => {
@@ -84,6 +133,20 @@ test("the free group keeps OpenCode's key only when OpenCode has no paid models 
     groups: [{ category: "anthropic", items: [sonnet] }],
     free: undefined,
   })
+})
+
+test("collapsed sections keep their headings but contribute no keyboard options until search", () => {
+  const input = { groups, favorites: [kimi], recent: [], collapsed: (id: string) => id !== "anthropic" }
+  const closed = pickerSections({ ...input, searching: false })
+  expect(closed.map((section) => section.key)).toEqual(["favorite", "opencode", "anthropic", "console-google", "free"])
+  expect(closed.flatMap((section) => section.items)).toEqual([sonnet])
+  expect(pickerSections({ ...input, searching: true }).flatMap((section) => section.items)).toEqual([
+    kimi,
+    opus,
+    sonnet,
+    gemini,
+    pickle,
+  ])
 })
 
 test("omits hidden models from Favorites and Recent when they are absent from visible groups", () => {

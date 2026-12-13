@@ -4,6 +4,7 @@ import {
   batch,
   type Component,
   createEffect,
+  createMemo,
   createSignal,
   For,
   type JSX,
@@ -17,7 +18,6 @@ import { Persistence } from "@/runtime/persistence/schema"
 import { useLanguage } from "@/runtime/i18n/language"
 import { isFreeModel, useModels } from "@/providers/models/models"
 import { useServerSDK } from "@/runtime/server/client"
-import { popularProviders } from "@/providers/catalog/providers"
 import { Persist, persisted } from "@/runtime/persistence/storage"
 import { SettingsList } from "@/settings/list"
 import { SettingsRow } from "@/settings/row"
@@ -66,27 +66,16 @@ export const SettingsModels: Component<{
 
   const list = useFilteredList<ModelItem>({
     items: (_filter) => models.listed(),
-    key: (x) => `${x.provider.id}:${x.id}`,
+    key: (x) => JSON.stringify([x.provider.id, x.id]),
     filterKeys: ["provider.name", "name", "id"],
     sortBy: (a, b) => a.name.localeCompare(b.name),
     groupBy: (x) => x.provider.id,
-    sortGroupsBy: (a, b) => {
-      const aIndex = popularProviders.indexOf(a.category)
-      const bIndex = popularProviders.indexOf(b.category)
-      const aPopular = aIndex >= 0
-      const bPopular = bIndex >= 0
+  })
 
-      if (aPopular && !bPopular) return -1
+  const groups = createMemo(() => {
+    const index = new Map(list.grouped.latest.map((group) => [group.category, group]))
 
-      if (!aPopular && bPopular) return 1
-
-      if (aPopular && bPopular) return aIndex - bIndex
-
-      const aName = a.items[0].provider.name
-      const bName = b.items[0].provider.name
-
-      return aName.localeCompare(bName)
-    },
+    return models.order([...index.keys()]).map((id) => index.get(id)!)
   })
 
   const searching = () => list.filter().length > 0
@@ -200,7 +189,7 @@ export const SettingsModels: Component<{
     dispatch({
       type: "catalog.synced",
       hasFilter: !!list.filter(),
-      inCatalog: list.grouped.latest.some((group) => group.category === provider),
+      inCatalog: models.ready() && groups().some((group) => group.category === provider),
       sectionReady: !!sections.get(provider)?.isConnected,
     })
   })
@@ -237,7 +226,7 @@ export const SettingsModels: Component<{
           <TitleModelPreference directory={props.directory} />
         </Show>
         <Show
-          when={!list.grouped.loading}
+          when={models.ready() && !list.grouped.loading}
           fallback={
             <div class="settings-models-status">
               {language.t("common.loading")}
@@ -259,7 +248,7 @@ export const SettingsModels: Component<{
             }
           >
             <ProviderModelSections
-              groups={list.grouped.latest}
+              groups={groups()}
               expanded={expanded}
               disabled={searching()}
               onExpandedChange={(key, value) => setStore("collapsed", key, !value)}

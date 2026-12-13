@@ -55,22 +55,37 @@ export const ServerState = Persistence.struct({
   projectListVersion: Schema.optional(Persistence.record(Schema.Number)),
 })
 
-export const ModelState = Persistence.struct({
+// Keep fields written by other versions when editing this shared record.
+function modelRecord<const Fields extends Schema.Struct.Fields>(fields: Fields) {
+  return Schema.StructWithRest(Persistence.struct(fields), [Schema.Record(Schema.String, Schema.Unknown)])
+}
+
+const pair = modelRecord({ providerID: Schema.String, modelID: Schema.String })
+
+export const ModelState = modelRecord({
   user: Persistence.array(
-    Persistence.struct({
+    modelRecord({
       providerID: Schema.String,
       modelID: Schema.String,
       visibility: Schema.Literals(["show", "hide"]),
       favorite: Schema.optional(Schema.Boolean),
     }),
   ),
-  recent: Persistence.array(Persistence.struct({ providerID: Schema.String, modelID: Schema.String })),
-  favorite: Persistence.array(Persistence.struct({ providerID: Schema.String, modelID: Schema.String })),
-  variant: Schema.Record(
-    Schema.String,
-    Schema.mutableKey(
-      Schema.UndefinedOr(Schema.String).pipe(Schema.catchDecoding(() => Effect.succeed(Option.none()))),
+  recent: Persistence.array(pair),
+  favorite: Persistence.array(pair),
+  providerOrder: Persistence.array(Schema.String),
+  collapsedProviders: Persistence.fallback(
+    modelRecord({ manage: Persistence.array(Schema.String), selector: Persistence.array(Schema.String) }),
+    () => ({ manage: [], selector: [] }),
+  ),
+  variant: Persistence.fallback(
+    Schema.Record(
+      Schema.String,
+      Schema.mutableKey(
+        Schema.UndefinedOr(Schema.String).pipe(Schema.catchDecoding(() => Effect.succeed(Option.none()))),
+      ),
     ),
+    () => ({}),
   ),
   /** The speed last chosen for each model; a model without an entry runs at its standard speed. */
   speed: Persistence.optional(

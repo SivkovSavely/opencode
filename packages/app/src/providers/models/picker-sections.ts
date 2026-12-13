@@ -33,14 +33,21 @@ export function splitFreeModels<M extends Parameters<typeof isFreeModel>[0]>(gro
 /** `list`: the section is Favorites, Recent or Free instead of a provider. */
 export type PickerSection<M> = {
   key: string
+  provider?: M
   list?: "favorite" | "recent" | "free"
   items: readonly M[]
 }
 
-const modelKey = (model: Model) => `${model.provider.id}:${model.id}`
+export const modelKey = (model: Model) => `${encodeURIComponent(model.provider.id)}:${model.id}`
+
+// Keep existing collapse keys except where a provider would alias a list or another escaped ID.
+const providerKey = (id: string) =>
+  id.startsWith("provider:") || id === "favorite" || id === "recent" || id === "free" ? `provider:${id}` : id
+
+export const pickerProviderID = (key: string) => key.replace(/^provider:/, "")
 
 /**
- * The model picker's sections in display order. Favorites and Recent lead until a search narrows the list, and their
+ * The model picker's sections in display order. Favorites always lead, Recent only outside search, and their
  * models leave their provider. Every provider lists as its own section, and free models leave their provider for a
  * group of their own, always last.
  */
@@ -50,28 +57,29 @@ export function pickerSections<M extends Model>(input: {
   favorites: readonly M[]
   recent: readonly M[]
   searching: boolean
+  collapsed?: (key: string) => boolean
 }): PickerSection<M>[] {
-  const available = input.searching ? undefined : new Set(input.groups.flatMap((group) => group.items.map(modelKey)))
+  const available = new Set(input.groups.flatMap((group) => group.items.map(modelKey)))
+  const take = (item: M) => available.delete(modelKey(item))
+  const favorites = input.favorites.filter(take)
+  const recent = input.searching ? [] : input.recent.filter(take)
 
-  const favorites = available ? input.favorites.filter((item) => available.has(modelKey(item))) : []
-  const favored = new Set(favorites.map(modelKey))
+  const split = splitFreeModels(input.groups.map((group) => ({ ...group, items: group.items.filter(take) })))
 
-  const recent = available
-    ? input.recent.filter((item) => available.has(modelKey(item)) && !favored.has(modelKey(item)))
-    : []
-
-  const listed = new Set([...favored, ...recent.map(modelKey)])
-
-  const split = splitFreeModels(
-    input.groups.map((group) => ({ ...group, items: group.items.filter((item) => !listed.has(modelKey(item))) })),
-  )
-
-  return [
+  const sections: PickerSection<M>[] = [
     ...(favorites.length > 0 ? [{ key: "favorite", list: "favorite" as const, items: favorites }] : []),
     ...(recent.length > 0 ? [{ key: "recent", list: "recent" as const, items: recent }] : []),
-    ...split.groups.map((group) => ({ key: group.category, items: group.items })),
+    ...split.groups.map((group) => ({
+      key: providerKey(group.category),
+      provider: group.items[0],
+      items: group.items,
+    })),
     ...(split.free ? [{ key: "free", list: "free" as const, items: split.free.items }] : []),
   ]
+
+  if (input.searching) return sections
+
+  return sections.map((section) => (input.collapsed?.(section.key) ? { ...section, items: [] } : section))
 }
 
 /**

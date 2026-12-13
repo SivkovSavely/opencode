@@ -1,10 +1,136 @@
-import { expect, test } from "@playwright/test"
+import { expect, type Page, test } from "@playwright/test"
 import { project, provider, sessionHref } from "../utils/app"
+import { holdModelEvents, modelCatalog } from "../utils/model-catalog"
 import { mockOpenCodeServer } from "../utils/mock-server"
 import { expectAppVisible } from "../utils/waits"
 import { openSession } from "../utils/workspace"
 
 const directory = "C:/OpenCode/NewProject"
+
+async function catalog(page: Page, manage = false) {
+  const control = page.locator('[data-action="composer-model"]')
+  await expect(control).toContainText("Atlas Chat")
+  await control.click()
+  const search = page.getByPlaceholder("Search models", { exact: true })
+  await expect(search).toBeFocused()
+
+  if (manage) await page.getByRole("button", { name: "Manage models", exact: true }).click()
+
+  const dialog = manage ? page.locator('[data-slot="manage-models-scroll"]') : page.getByRole("dialog")
+  const groups = dialog.locator("button[aria-expanded]").filter({ hasText: /^(Atlas|Birch|Cedar|Free)$/ })
+  await expect(groups.filter({ hasText: "Cedar" })).toBeEnabled()
+
+  return {
+    groups,
+    control,
+    search,
+    group: (name: string) => groups.filter({ hasText: name }),
+    handle: (name: string) => dialog.getByRole("button", { name: new RegExp(`reorder.*${name}`, "i") }),
+  }
+}
+
+test("F046 merges delayed tab edits without coupling Manage and picker collapse across two reloads", async ({ page, context }) => {
+  const peer = await context.newPage()
+  await openSession(page, { name: "Catalog", provider: modelCatalog() })
+  await openSession(peer, { name: "Catalog", provider: modelCatalog() })
+  const manage = await catalog(page, true)
+  const picker = await catalog(peer)
+  const delayed = await holdModelEvents(peer)
+  await manage.group("Birch").click()
+  await expect(manage.group("Birch")).toHaveAttribute("aria-expanded", "false")
+  await expect.poll(delayed.count).toBeGreaterThan(0)
+  const reverse = await holdModelEvents(page)
+  await picker.group("Cedar").click()
+  await expect(picker.group("Cedar")).toHaveAttribute("aria-expanded", "false")
+  await expect.poll(reverse.count).toBeGreaterThan(0)
+  await delayed.release()
+  await reverse.release()
+
+  await manage.handle("Cedar").press("ArrowUp")
+  await expect(picker.groups).toHaveText(["Atlas", "Cedar", "Birch"])
+
+  for (const tab of [peer, page]) {
+    await tab.reload()
+    const view = await catalog(tab, tab === page)
+    await expect(view.groups).toHaveText(["Atlas", "Cedar", "Birch"])
+    await expect(view.group("Birch")).toHaveAttribute("aria-expanded", String(tab === peer))
+    await expect(view.group("Cedar")).toHaveAttribute("aria-expanded", String(tab === page))
+  }
+})
+
+test("F046 picker reorders a custom provider and keeps its handle focused", async ({ page, context }) => {
+  const peer = await context.newPage()
+  const names = ["Atlas", "Birch", "Cedar", "Free"]
+  await openSession(page, { name: "Catalog", provider: modelCatalog(names) })
+  await openSession(peer, { name: "Catalog", provider: modelCatalog(names) })
+  const picker = await catalog(page)
+  const manage = await catalog(peer, true)
+  await expect(picker.groups).toHaveText(names)
+  await manage.handle("Cedar").press("ArrowUp")
+  await expect(manage.groups).toHaveText(["Atlas", "Cedar", "Birch", "Free"])
+  await expect(picker.groups).toHaveText(["Atlas", "Cedar", "Birch", "Free"])
+  await picker.handle("Free").press("ArrowUp")
+  await expect(picker.groups).toHaveText(["Atlas", "Cedar", "Free", "Birch"])
+  await expect(picker.handle("Free")).toBeFocused()
+  await expect(manage.groups).toHaveText(["Atlas", "Cedar", "Free", "Birch"])
+})
+
+test("F046 Manage moves only present providers and retains the missing slot on reconnect", async ({ page, context }) => {
+  await openSession(page, { name: "Catalog", provider: modelCatalog() })
+  const full = await catalog(page, true)
+  await expect(full.groups).toHaveText(["Atlas", "Birch", "Cedar"])
+  await full.handle("Birch").press("ArrowDown")
+  await expect(full.groups).toHaveText(["Atlas", "Cedar", "Birch"])
+  await expect(full.handle("Birch")).toBeFocused()
+  await page.keyboard.press("ArrowDown")
+  await expect(full.groups).toHaveText(["Atlas", "Cedar", "Birch"])
+  await page.keyboard.press("ArrowUp")
+  await expect(full.groups).toHaveText(["Atlas", "Birch", "Cedar"])
+
+  const peer = await context.newPage()
+  await openSession(peer, { name: "Catalog", provider: modelCatalog(["Atlas", "Cedar"]) })
+  const partial = await catalog(peer, true)
+  await expect(partial.groups).toHaveText(["Atlas", "Cedar"])
+  await partial.handle("Cedar").press("ArrowUp")
+  await expect(partial.groups).toHaveText(["Cedar", "Atlas"])
+  await expect(full.groups).toHaveText(["Cedar", "Birch", "Atlas"])
+  await page.reload()
+  await expect((await catalog(page)).groups).toHaveText(["Cedar", "Birch", "Atlas"])
+})
+
+test("F046 picker restores collapse after search and submits the rendered provider's exact model", async ({ page }) => {
+  const prompts: unknown[] = []
+
+  const { editor } = await openSession(page, {
+    name: "Catalog",
+    provider: modelCatalog(),
+    onPrompt: ({ body }) => prompts.push(body),
+  })
+
+  await editor.fill("keep this draft")
+  const picker = await catalog(page)
+  const names = page.locator('[data-slot="model-dialog-name"]')
+  await picker.group("Birch").click()
+  await expect(names).toHaveText(["Atlas Chat", "Cedar Chat"])
+  await picker.search.fill("  bIrCh  ")
+  await expect(names).toHaveText(["Birch Chat"])
+  await picker.search.clear()
+  await expect(names).toHaveText(["Atlas Chat", "Cedar Chat"])
+  await expect(picker.group("Birch")).toHaveAttribute("aria-expanded", "false")
+  await picker.search.press("ArrowUp")
+  await picker.search.press("Enter")
+  await expect(picker.control).toContainText("Cedar Chat")
+  await expect(editor).toHaveText("keep this draft")
+  expect(prompts).toEqual([])
+  await editor.press("Enter")
+  await expect.poll(() => prompts).toMatchObject([
+    {
+      text: "keep this draft",
+      selection: { model: { providerID: "cedar", id: "shared" } },
+      metadata: { model: { providerID: "cedar", modelID: "shared" } },
+    },
+  ])
+})
 
 test("creates a session in a new project and selects its model", async ({ page }) => {
   // An empty draft must remain usable when the file viewer is unavailable.

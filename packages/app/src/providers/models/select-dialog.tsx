@@ -18,9 +18,9 @@ import {
 } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLocal, type ModelSelection } from "@/providers/models/selection"
-import { isFreeModel } from "@/providers/models/models"
+import { isFreeModel, useModels } from "@/providers/models/models"
+import { createManageDrag } from "./manage-drag"
 import { useDialog } from "@opencode/ui/context/dialog"
-import { popularProviders } from "@/providers/catalog/providers"
 import { Button } from "@opencode/ui/button"
 import { Badge } from "@opencode/ui/badge"
 import { Dialog, DialogBody, DialogTitle } from "@opencode/ui/dialog"
@@ -63,12 +63,19 @@ import { createEventListener } from "@solid-primitives/event-listener"
 import { createResizeObserver } from "@solid-primitives/resize-observer"
 import { matchesModelSearch } from "./search"
 import { SettingsList } from "@/settings/list"
-import { ProviderModelIcon, ProviderModelSections } from "@/providers/models/provider-group"
+import { PickerDisclosure, ProviderModelIcon } from "@/providers/models/provider-group"
 import { useIntegrations } from "@/providers/catalog/integrations"
 import { CONSOLE_INTEGRATION } from "@/providers/connect/dialog-machine"
 import { providerAccounts } from "@/settings/providers/accounts"
 import { useProviderAccountActions } from "@/settings/providers/account-actions"
-import { accountSection, pickerSections, signInAccounts, splitFreeModels, type PickerSection } from "./picker-sections"
+import {
+  accountSection,
+  modelKey,
+  pickerProviderID,
+  pickerSections,
+  signInAccounts,
+  type PickerSection,
+} from "./picker-sections"
 import { WorkspaceHeader } from "./picker-header"
 import "@/settings/settings.css"
 import "@/shell/commands/dialog.css"
@@ -86,21 +93,61 @@ type ModelItem = ReturnType<ModelState["list"]>[number]
 
 const favoriteKeybind = parseKeybind("mod+f")
 
-const modelKey = (model: ModelItem) => `${model.provider.id}:${model.id}`
+function createPicker(controller: ReturnType<typeof createModelSelectorController>, query: () => string) {
+  const models = useModels()
+  const language = useLanguage()
+  const searching = () => /[\p{Letter}\p{Number}]/u.test(query())
 
-const sortModelGroups = (a: { category: string; items: ModelItem[] }, b: { category: string; items: ModelItem[] }) => {
-  const aIndex = popularProviders.indexOf(a.category)
-  const bIndex = popularProviders.indexOf(b.category)
-  const aPopular = aIndex >= 0
-  const bPopular = bIndex >= 0
+  const sections = createMemo(() => {
+    const groups = Map.groupBy(controller.models(query()), (item) => item.provider.id)
 
-  if (aPopular && !bPopular) return -1
+    return pickerSections({
+      groups: models.order([...groups.keys()]).map((category) => ({ category, items: groups.get(category)! })),
+      favorites: controller.favorites(),
+      recent: controller.recent(),
+      searching: searching(),
+      collapsed: (id) => models.collapsed("picker", id),
+    })
+  })
 
-  if (!aPopular && bPopular) return 1
+  const drag = createManageDrag(
+    () => (searching() ? [] : sections().flatMap((section) => (section.list ? [] : [section.key]))),
+    (move) => models.reorder(() => move()?.map(pickerProviderID)),
+  )
 
-  if (aPopular && bPopular) return aIndex - bIndex
+  const labels = createMemo(() => {
+    const providers = new Map(controller.all().map((item) => [item.provider.id, item.provider.name]))
+    const names = Map.groupBy(providers, ([, name]) => name)
 
-  return a.items[0].provider.name.localeCompare(b.items[0].provider.name)
+    return new Map([...providers].map(([id, name]) => [id, names.get(name)!.length > 1 ? `${name} (${id})` : name]))
+  })
+
+  const label = (item: ModelItem) => labels().get(item.provider.id) ?? item.provider.name
+
+  const title = (section: PickerSection<ModelItem>) =>
+    section.list ? language.t(listTitles[section.list]) : label(section.provider!)
+
+  function Disclosure(props: { section: PickerSection<ModelItem> }) {
+    return (
+      <PickerDisclosure
+        id={props.section.key}
+        name={title(props.section)}
+        expanded={props.section.items.length > 0}
+        disabled={searching()}
+        drag={props.section.list ? undefined : drag}
+        toggle={(id, shift) => {
+          if (searching()) return
+          models.collapse(
+            "picker",
+            shift ? sections().map((section) => section.key) : [id],
+            !models.collapsed("picker", id),
+          )
+        }}
+      />
+    )
+  }
+
+  return { sections, drag, Disclosure, label, title }
 }
 
 const ModelList: Component<{
@@ -122,28 +169,22 @@ const ModelList: Component<{
   const [store, setStore] = createStore<{
     search: string
     active: string
-    collapsed: Record<string, boolean>
   }>({
     search: "",
     active: "",
-    collapsed: {},
   })
 
-  const models = createMemo(() => controller.models(store.search))
-  const modelGroups = createMemo(() => controller.groups(models()))
-  const expanded = (provider: string) => store.search.length > 0 || !store.collapsed[provider]
-
-  // Rows in display order: ProviderModelSections lists the free models last.
-  const visibleModels = () => {
-    const split = splitFreeModels(modelGroups())
-
-    return [
-      ...split.groups.flatMap((group) => (expanded(group.category) ? group.items : [])),
-      ...(split.free && expanded(split.free.category) ? split.free.items : []),
-    ]
-  }
+  const picker = createPicker(controller, () => store.search)
+  const visibleModels = createMemo(() => picker.sections().flatMap((section) => section.items))
 
   let scrollRef: HTMLDivElement | undefined
+
+  createEffect(
+    on(visibleModels, (items) => {
+      if (items.some((item) => modelKey(item) === store.active)) return
+      setStore("active", items.length ? modelKey(items[0]) : "")
+    }),
+  )
 
   const setSearch = (value: string) => {
     setStore("search", value)
@@ -182,7 +223,7 @@ const ModelList: Component<{
     if (item) controller.select(item)
   }
 
-  function ModelRows(props: { items: ModelItem[]; mobile?: boolean }) {
+  function ModelRows(props: { items: readonly ModelItem[]; mobile?: boolean; mixed: boolean }) {
     return (
       <SettingsList variant="catalog">
         <For each={props.items}>
@@ -195,7 +236,6 @@ const ModelList: Component<{
               class="-mx-4 w-[calc(100%+32px)] px-4 text-start first:rounded-t-lg last:rounded-b-lg hover:bg-v2-overlay-simple-overlay-hover focus-visible:-outline-offset-2"
               classList={{ "bg-v2-overlay-simple-overlay-hover": store.active === modelKey(item) }}
               onMouseEnter={() => setStore("active", modelKey(item))}
-              onMouseLeave={() => setStore("active", "")}
               onClick={() => controller.select(item)}
             >
               <div data-slot="settings-row-copy">
@@ -209,6 +249,9 @@ const ModelList: Component<{
                   >
                     <span class="min-w-0 truncate">{item.name}</span>
                   </Tooltip>
+                  <Show when={props.mixed}>
+                    <bdi class="truncate">{picker.label(item)}</bdi>
+                  </Show>
                   <Show when={isFreeModel(item)}>
                     <Badge class="shrink-0">{language.t("model.tag.free")}</Badge>
                   </Show>
@@ -246,7 +289,7 @@ const ModelList: Component<{
           autocapitalize="off"
           onInput={(event) => setSearch(event.currentTarget.value)}
           onKeyDown={(event) => {
-            if (event.altKey || event.metaKey) return
+            if (event.isComposing || event.keyCode === 229 || event.altKey || event.metaKey) return
 
             if (event.key === "ArrowDown") {
               event.preventDefault()
@@ -276,21 +319,30 @@ const ModelList: Component<{
       </div>
       <div class="relative min-h-0" classList={{ "flex-1": !props.mobile }}>
         <div
-          ref={(element) => (scrollRef = element)}
+          data-scrollable
+          ref={(element) => {
+            scrollRef = element
+            picker.drag.ref(element)
+          }}
           class="settings-panel settings-models pt-1 pb-4"
           classList={{ "h-full px-4": !props.mobile, "max-h-[min(360px,40dvh)]": props.mobile }}
         >
           <Show
-            when={models().length > 0}
+            when={picker.sections().length > 0}
             fallback={<div class="settings-models-status">{language.t("dialog.model.empty")}</div>}
           >
-            <ProviderModelSections
-              groups={modelGroups()}
-              expanded={expanded}
-              disabled={store.search.length > 0}
-              onExpandedChange={(key, value) => setStore("collapsed", key, !value)}
-              rows={(items) => <ModelRows items={items} mobile={props.mobile} />}
-            />
+            <For each={picker.sections()}>
+              {(section) => (
+                <section class="settings-section" data-provider={section.list ? undefined : section.key}>
+                  <h3 class="settings-models-group-header">
+                    <picker.Disclosure section={section} />
+                  </h3>
+                  <Show when={section.items.length}>
+                    <ModelRows items={section.items} mobile={props.mobile} mixed={!!section.list} />
+                  </Show>
+                </section>
+              )}
+            </For>
           </Show>
         </div>
       </div>
@@ -318,7 +370,7 @@ export function ModelSelectorDrawer(props: {
     onSelect: () => props.onClose?.(),
   })
 
-  const chatgptPlan = createChatgptPlan(controller.current)
+  const chatgptPlan = createChatgptPlan(controller.provider)
 
   const manage = async () => {
     const { DialogManageModels } = await import("./manage")
@@ -485,6 +537,7 @@ function createModelSelectorController(input: {
 
   return {
     all: () => model.list().filter(inProvider),
+    provider: () => model.current()?.provider.id,
     models: (search: string) => {
       const query = search.trim()
 
@@ -492,10 +545,6 @@ function createModelSelectorController(input: {
 
       return allModels().filter((item) => matchesModelSearch(query, [item.name, item.id, item.provider.name]))
     },
-    groups: (models: ModelItem[]) =>
-      [...Map.groupBy(models, (item) => item.provider.id)]
-        .map(([category, items]) => ({ category, items }))
-        .sort(sortModelGroups),
     current: () => {
       const value = model.standard?.() ?? model.current()
 
@@ -539,7 +588,7 @@ function createChatgptPlan(current: () => string | undefined) {
   const location = useWorkspaceLocation()
 
   return () => {
-    if (!current()?.startsWith("openai:")) return false
+    if (current() !== "openai") return false
 
     const connection = data.location.integration
       .list(location().ref)
@@ -592,7 +641,7 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
   const currentKey = createMemo(() => controller.current())
   const isSelected = createSelector(currentKey)
 
-  const chatgptPlan = createChatgptPlan(controller.current)
+  const chatgptPlan = createChatgptPlan(controller.provider)
   const usage = createModelUsage({ refresh: true })
 
   const accounts = createMemo(() =>
@@ -618,16 +667,62 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
   let timer: ReturnType<typeof setTimeout> | undefined
   let pointer: { x: number; y: number } | undefined
 
-  const sections = createMemo(() =>
-    pickerSections({
-      groups: controller.groups(controller.models(query.search)),
-      favorites: controller.favorites(),
-      recent: controller.recent(),
-      searching: query.search.trim().length > 0,
-    }),
-  )
+  const picker = createPicker(controller, () => query.search)
+  const sections = picker.sections
+  createEffect(() => {
+    const viewport = scroller?.querySelector<HTMLElement>('[data-slot="search-list-scroll"]')
+
+    if (viewport) picker.drag.ref(viewport)
+  })
 
   const headed = createMemo(() => (accounts().length > 0 ? accountSection(sections()) : undefined))
+
+  // SearchList only knows selectable rows. Place consecutive closed headers just before the
+  // next option, or after the last one, without inventing options for keyboard navigation.
+  const headers = createMemo(() => {
+    const before = new Map<string, PickerSection<ModelItem>[]>()
+    const pending: PickerSection<ModelItem>[] = []
+
+    for (const section of sections()) {
+      pending.push(section)
+
+      if (section.items.length) before.set(modelKey(section.items[0]), pending.splice(0))
+    }
+
+    return { before, trailing: pending }
+  })
+
+  function Headers(props: { items?: PickerSection<ModelItem>[] }) {
+    return (
+      <For each={props.items}>
+        {(section) => (
+          <div data-slot="search-list-header" data-provider={section.list ? undefined : section.key}>
+            <span data-slot="model-dialog-header-label" class="flex min-w-0 flex-1 flex-col">
+              <Show when={!section.list && section.key === headed()} fallback={<picker.Disclosure section={section} />}>
+                <WorkspaceHeader
+                  provider={picker.title(section)}
+                  disclosure={<picker.Disclosure section={section} />}
+                  accounts={accounts()}
+                  go={go()}
+                  usage={goUsage()}
+                  onActivate={(account) =>
+                    void accountActions.activate({
+                      integrationID: CONSOLE_INTEGRATION,
+                      provider: section.provider!.provider.name,
+                      account,
+                    })
+                  }
+                  onAdd={() => void connectOpenCode(false)}
+                  onManage={() => void connectOpenCode(true)}
+                  onViewUsage={() => void dialog.show(() => <DialogUsage location={location().ref} />)}
+                />
+              </Show>
+            </span>
+          </div>
+        )}
+      </For>
+    )
+  }
 
   // A row that still shows the same model in the same section keeps its object, so a narrower search re-renders none of
   // the rows that stay.
@@ -836,7 +931,7 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
     // At the top, before any scroll has faded a label, the first header is the stuck one and nothing is faded. Marking
     // it needs no layout read, so opening the dialog or changing its rows does not measure every header.
     if (!headerMetrics && !headersDirty && viewport.scrollTop === 0) {
-      const first = viewport.querySelector<HTMLElement>('[data-slot="search-list-header"]')
+      const first = viewport.querySelector<HTMLElement>('[data-slot="search-list-header"]:not([id])')
 
       // A header keeps its element while sections come and go above it, such as Favorites.
       viewport
@@ -848,21 +943,23 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
     }
 
     if (!headerMetrics) {
-      headerMetrics = [...viewport.querySelectorAll<HTMLElement>('[data-slot="search-list-header"]')].map((header) => {
-        const label = header.querySelector<HTMLElement>('[data-slot="model-dialog-header-label"]') ?? undefined
+      headerMetrics = [...viewport.querySelectorAll<HTMLElement>('[data-slot="search-list-header"]:not([id])')].map(
+        (header) => {
+          const label = header.querySelector<HTMLElement>('[data-slot="model-dialog-header-label"]') ?? undefined
 
-        return {
-          header,
-          label,
-          labelTop: label?.offsetTop ?? 0,
-          labelHeight: label?.offsetHeight ?? 0,
-          headerHeight: header.offsetHeight,
-          firstRow: header.nextElementSibling,
-          opacity: label?.style.opacity || "1",
-          stuck: header.hasAttribute("data-stuck"),
-          fade: header.style.getPropertyValue("--model-dialog-header-fade") || "0",
-        }
-      })
+          return {
+            header,
+            label,
+            labelTop: label?.offsetTop ?? 0,
+            labelHeight: label?.offsetHeight ?? 0,
+            headerHeight: header.offsetHeight,
+            firstRow: header.nextElementSibling,
+            opacity: label?.style.opacity || "1",
+            stuck: header.hasAttribute("data-stuck"),
+            fade: header.style.getPropertyValue("--model-dialog-header-fade") || "0",
+          }
+        },
+      )
     }
 
     const origin = viewport.getBoundingClientRect().top
@@ -1009,6 +1106,8 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
       return
     }
 
+    if (target instanceof Element && target.matches("[data-picker-handle], [data-picker-disclosure]")) return
+
     if (inDialog(target) && target !== field() && !searchButton(target)) field()?.focus({ preventScroll: true })
   })
 
@@ -1016,6 +1115,7 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
   createEventListener(window, "resize", () => dispatch({ type: "dismissed" }))
 
   const onKeyDown = (event: KeyboardEvent, active: ModelRow | undefined) => {
+    if (event.keyCode === 229) return event.preventDefault()
     const item = flyoutItem()
     const index = menuKeys()
 
@@ -1095,6 +1195,7 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
         // the controls among them, such as the OpenCode account menu.
         tabIndex={-1}
         data-option-key={row.model.id}
+        data-provider={row.model.list ? undefined : row.model.section}
         aria-current={selected() ? "true" : undefined}
         onMouseMove={(event) => {
           // A still cursor must not take the highlight while the arrow keys scroll rows beneath it.
@@ -1132,7 +1233,7 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
           </span>
           {/* Favorites and Recent mix providers, so their rows name one. */}
           <Show when={row.model.list === "favorite" || row.model.list === "recent"}>
-            <span class="min-w-0 shrink-[999] truncate text-v2-text-text-faint">{item().provider.name}</span>
+            <bdi class="min-w-0 shrink-[999] truncate text-v2-text-text-faint">{picker.label(item())}</bdi>
           </Show>
           {/* The Free group's header already says so. */}
           <Show when={isFreeModel(item()) && row.model.list !== "free"}>
@@ -1221,43 +1322,27 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
             items={rows()}
             key={(row) => row.id}
             section={(row) => row.section}
-            header={(row) => (
-              <span data-slot="model-dialog-header-label" class="flex min-w-0 flex-1 flex-col">
-                {/* OpenCode's or Go's first section carries the signed-in account and its Go usage. */}
-                <Show
-                  when={!row.list && row.section === headed()}
-                  fallback={
-                    <span data-slot="model-dialog-header-line" class="flex min-w-0 items-center gap-1.5">
-                      <span class="min-w-0 truncate">
-                        {row.list ? language.t(listTitles[row.list]) : row.item.provider.name}
-                      </span>
-                    </span>
-                  }
-                >
-                  <WorkspaceHeader
-                    provider={row.item.provider.name}
-                    accounts={accounts()}
-                    go={go()}
-                    usage={goUsage()}
-                    onActivate={(account) =>
-                      void accountActions.activate({
-                        integrationID: CONSOLE_INTEGRATION,
-                        provider: row.item.provider.name,
-                        account,
-                      })
-                    }
-                    onAdd={() => void connectOpenCode(false)}
-                    onManage={() => void connectOpenCode(true)}
-                    onViewUsage={() => void dialog.show(() => <DialogUsage location={location().ref} />)}
-                  />
-                </Show>
-              </span>
-            )}
-            empty={language.t("dialog.model.empty")}
+            class="[&_[data-slot=search-list-header][id]]:!hidden"
+            header={(row) => (row.list ? language.t(listTitles[row.list]) : picker.label(row.item))}
+            empty={
+              <Show when={sections().length} fallback={language.t("dialog.model.empty")}>
+                <div class="w-full">
+                  <Headers items={headers().trailing} />
+                </div>
+              </Show>
+            }
             onSelect={(row) => controller.select(row.item)}
             onKeyDown={onKeyDown}
           >
-            {(row, attrs) => <Row model={row()} attrs={attrs} />}
+            {(row, attrs) => (
+              <>
+                <Headers items={headers().before.get(row().id)} />
+                <Row model={row()} attrs={attrs} />
+                <Show when={row() === rows().at(-1)}>
+                  <Headers items={headers().trailing} />
+                </Show>
+              </>
+            )}
           </SearchList>
         </div>
         <Show when={chatgptPlan()}>

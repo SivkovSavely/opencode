@@ -8,6 +8,7 @@ import { OpenCodeLogo } from "@/providers/opencode-logo"
 import { providerIconID } from "@/providers/provider-icon"
 import { useLanguage } from "@/runtime/i18n/language"
 import { splitFreeModels } from "@/providers/models/picker-sections"
+import type { createManageDrag } from "./manage-drag"
 import customManagedProvider from "@/providers/custom-managed-provider.svg"
 import "@/settings/settings.css"
 
@@ -16,6 +17,72 @@ type ModelProvider = { id: string; canonical?: string; name: string }
 type ModelItem = { provider: ModelProvider; cost?: { input: number } }
 
 type ModelGroup<T> = { category: string; items: T[] }
+
+export function PickerDisclosure(props: {
+  id: string
+  name: string
+  expanded: boolean
+  disabled: boolean
+  drag?: ReturnType<typeof createManageDrag>
+  toggle: (id: string, shift: boolean) => void
+}) {
+  const language = useLanguage()
+
+  return (
+    <span class="flex min-w-0 items-center gap-1" data-provider={props.drag && props.id}>
+      <Show when={props.drag} keyed>
+        {(drag) => (
+          <button
+            type="button"
+            data-picker-handle={props.id}
+            class="size-5 shrink-0 cursor-grab touch-none rounded-sm focus-visible:-outline-offset-2"
+            classList={{ "bg-v2-overlay-simple-overlay-hover": drag.target() === props.id }}
+            disabled={props.disabled}
+            aria-label={language.t("dialog.model.provider.reorder", { provider: props.name })}
+            onPointerDown={(event) => drag.press(props.id, event)}
+            onPointerMove={drag.move}
+            onPointerUp={drag.release}
+            onLostPointerCapture={drag.lost}
+            onPointerCancel={drag.lost}
+            onKeyDown={(event) => {
+              if (event.isComposing || props.disabled) return
+              const root = event.currentTarget.closest('[data-slot="search-list-scroll"], [data-scrollable]')
+              drag.step(props.id, event)
+
+              if (!event.defaultPrevented) return
+              queueMicrotask(() => {
+                const handle = root?.querySelector<HTMLElement>(`[data-picker-handle="${CSS.escape(props.id)}"]`)
+                handle?.focus({ preventScroll: true })
+                handle?.scrollIntoView({ block: "nearest", inline: "nearest" })
+              })
+            }}
+          >
+            <Icon name="outline-dots" />
+          </button>
+        )}
+      </Show>
+      <button
+        type="button"
+        class="flex h-5 min-w-0 items-center gap-1 rounded-sm focus-visible:-outline-offset-2"
+        aria-expanded={props.expanded}
+        disabled={props.disabled}
+        data-picker-disclosure={props.id}
+        onClick={(event) => {
+          const root = event.currentTarget.closest('[data-slot="search-list-scroll"], [data-scrollable]')
+          props.toggle(props.id, event.shiftKey)
+
+          if (event.detail !== 0) return
+          queueMicrotask(() =>
+            root?.querySelector<HTMLElement>(`[data-picker-disclosure="${CSS.escape(props.id)}"]`)?.focus(),
+          )
+        }}
+      >
+        <bdi class="truncate">{props.name}</bdi>
+        <Icon name="chevron-down" classList={{ "-rotate-90 rtl:rotate-90": !props.expanded }} />
+      </button>
+    </span>
+  )
+}
 
 function CustomManagedProviderIcon(props: { class?: string }) {
   return <img data-component="custom-managed-provider-icon" src={customManagedProvider} alt="" class={props.class} />

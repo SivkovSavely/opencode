@@ -28,7 +28,7 @@
 
 ## F046
 
-**Web model favorites, provider order and independent collapse** · **Partial: reuse native favorites; ordered, synchronized layouts and Manage interactions outstanding.**
+**Web model favorites, provider order and independent collapse** · **Implemented (T26).** Native global preferences retain missing slots and speeds. Manage and picker refresh before computing moves; Settings shares order. Synthetic sections have separate keys. Four production Chromium cases passed, including delayed storage, reload, keyboard reorder and exact submission. Final review's deferred picker callback defect reproduced and fixed (58 focused tests, four browser cases; no further review). Changed lint passed. Declaration checks remain non-green; no performance or exhaustive touch qualification.
 
 - **V1:** `84158dc616`, adjacent `020ddf651c`; repo `specs/web-model-catalog.md`, `app/src/{context/models.tsx,utils/model-catalog.ts,components/dialog-{manage-models,select-model}.tsx}`. F046-R01 through F046-R18.
 - **State:** one global `opencode.global.dat:model` writer, legacy `model.v1`; preserve user visibility, inert old favorite flags, recent (five), variants and unknowns. Empty favorites/order and independent Manage/selector collapsed arrays by default. Share preferences, never borrow another directory's rows while loading. Wait for readiness, refresh from current storage before edits and on matching Web events. Delayed events are not atomic multiwriter, quota or clear recovery. Reorder present IDs only, preserving absent slots; deduplicate saved order then popular/name/ID fallback. Settings shares order, not collapse.

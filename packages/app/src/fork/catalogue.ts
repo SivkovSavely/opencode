@@ -49,6 +49,13 @@ export const catalogue = [
     area: "models",
   },
   {
+    ids: ["F046"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "Desktop"],
+    area: "models",
+  },
+  {
     ids: ["F006", "F007", "F008"],
     change: "altered",
     implementation: "mixed",
@@ -296,6 +303,12 @@ export const copy = {
     "The built-in models tool checks model_catalog permission before listing. Its catalog search ranks configured models without calling them. The CLI can override a suffix or clear a named variant. An unavailable agent model now fails at launch rather than silently using another model.",
   "fork.F045.usage":
     'Ask the agent to call tools.opencode.models({ catalog: {} }) for provider counts, or use { catalog: { query: "fast", variant: "high" } } for ranked matches. Provider and variant filters are case-sensitive. Try opencode run --model provider/model --variant high "Explain this project" with a supported model. Use --variant default to clear effort.',
+  "fork.F046.title": "Organize model favorites and providers",
+  "fork.F046.upstream": "v2.5.1 already lets you favorite models in the picker and manage their visibility.",
+  "fork.F046.change":
+    "Manage Models, the picker and Settings share provider order. Manage Models and the picker remember collapsed groups separately. Web tabs in the same browser profile share these preferences for the same site. Organizing models leaves your selection and Default variant unchanged.",
+  "fork.F046.usage":
+    "In Manage Models, star a model under its provider. Hidden or unavailable favorites stay out of the picker. The provider switch affects all its models, even those filtered out by search. Clear search to restore collapsed groups, then drag a provider handle or focus it and press Up or Down to reorder.",
   "fork.F036.title": "Inline prompt controls and session choices",
   "fork.F036.upstream":
     "v2.5.1 has model pickers and Skill mentions. Typing a model or variant label in a prompt does not change the selection.",

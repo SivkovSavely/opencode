@@ -1,6 +1,7 @@
-import { type Accessor, createMemo } from "solid-js"
+import { createMemo } from "solid-js"
 import { createSimpleContext } from "@opencode/ui/context"
-import { useProviders } from "@/providers/catalog/providers"
+import { popularProviders, useProviders } from "@/providers/catalog/providers"
+import { type createGlobalModels, modelKey } from "@/runtime/server/models"
 import { useGlobal } from "@/runtime/server/runtime"
 import type { Speed } from "./presets"
 
@@ -13,9 +14,12 @@ const RECENT_LIMIT = 5
 // luxon's diffNow().as("months") used an average month; keep the same window.
 const sixMonths = 6 * 30.436875 * 24 * 60 * 60 * 1000
 
-function modelKey(model: ModelKey) {
-  return `${model.providerID}:${model.modelID}`
-}
+type Surface = "manage" | "picker"
+
+const surfaceKey = (surface: Surface) => (surface === "picker" ? "selector" : "manage")
+
+const groupKey = (surface: Surface, id: string) =>
+  surface === "picker" && id === "favorite" ? "favorites" : `provider:${id}`
 
 export const isFreeModel = (model: { provider: { id: string }; cost?: { input: number } }) =>
   model.provider.id === "opencode" && (!model.cost || model.cost.input === 0)
@@ -47,14 +51,15 @@ export function uniqueModels(models: ModelKey[]) {
   })
 }
 
-const createModelsController = (directory: Accessor<string | undefined>) => {
-  const providers = useProviders(() => directory())
-  const models = useGlobal().models
+export function createModelsController(
+  models: ReturnType<typeof createGlobalModels>,
+  connected: ReturnType<typeof useProviders>["connected"],
+  name: (id: string) => string,
+) {
   const store = models.store
-  const setStore = models.set
 
   const available = createMemo(() =>
-    providers.connected().flatMap((p) =>
+    connected().flatMap((p) =>
       Object.values(p.models).map((m) => ({
         ...m,
         provider: p,
@@ -99,7 +104,7 @@ const createModelsController = (directory: Accessor<string | undefined>) => {
   const visibility = createMemo(() => {
     const map = new Map<string, Visibility>()
 
-    for (const item of store.user) map.set(`${item.providerID}:${item.modelID}`, item.visibility)
+    for (const item of store.user) map.set(modelKey(item), item.visibility)
 
     return map
   })
@@ -199,26 +204,8 @@ const createModelsController = (directory: Accessor<string | undefined>) => {
     remember: (key: ModelKey, value: string | undefined) => {
       const name = variantKey(standard(key))
 
-      if (!store.speed) {
-        setStore("speed", { [name]: value })
-
-        return
-      }
-
-      setStore("speed", name, value)
+      models.edit((set) => set("speed", { [name]: value }))
     },
-  }
-
-  function update(model: ModelKey, state: Visibility) {
-    const index = store.user.findIndex((x) => x.modelID === model.modelID && x.providerID === model.providerID)
-
-    if (index >= 0) {
-      setStore("user", index, (current) => ({ ...current, visibility: state }))
-
-      return
-    }
-
-    setStore("user", store.user.length, { ...model, visibility: state })
   }
 
   const visible = (model: ModelKey) => {
@@ -235,29 +222,45 @@ const createModelsController = (directory: Accessor<string | undefined>) => {
     return !Number.isFinite(release().get(key) ?? NaN)
   }
 
-  const setVisibility = (model: ModelKey, state: boolean) => {
-    update(model, state ? "show" : "hide")
+  const setVisibility = (model: ModelKey | ModelKey[], state: boolean) => {
+    const items = Array.isArray(model) ? model : [model]
+    models.edit((set) => {
+      const visibility = state ? "show" : "hide"
+      const seen = new Map(store.user.map((item, index) => [modelKey(item), index]))
+
+      for (const item of items) {
+        const key = modelKey(item)
+        const index = seen.get(key)
+
+        if (index !== undefined) {
+          set("user", index, "visibility", visibility)
+          continue
+        }
+
+        seen.set(key, store.user.length)
+        set("user", store.user.length, { ...item, visibility })
+      }
+    })
   }
 
   const push = (model: ModelKey) => {
-    const uniq = uniqueModels([model, ...store.recent])
-
-    if (uniq.length > RECENT_LIMIT) uniq.pop()
-    setStore("recent", uniq)
+    models.edit((set) => set("recent", uniqueModels([model, ...store.recent]).slice(0, RECENT_LIMIT)))
   }
 
   // Newest favorite first, as in the TUI.
   const toggleFavorite = (model: ModelKey) => {
-    const key = modelKey(standard(model))
-    // An entry saved for the model at another speed is the same favorite.
-    const rest = store.favorite.filter((item) => modelKey(standard(item)) !== key)
+    models.edit((setStore) => {
+      const key = modelKey(standard(model))
+      // An entry saved for the model at another speed is the same favorite.
+      const rest = store.favorite.filter((item) => modelKey(standard(item)) !== key)
 
-    setStore(
-      "favorite",
-      rest.length === store.favorite.length
-        ? [{ providerID: model.providerID, modelID: model.modelID }, ...rest]
-        : rest,
-    )
+      setStore(
+        "favorite",
+        rest.length === store.favorite.length
+          ? [{ providerID: model.providerID, modelID: model.modelID }, ...rest]
+          : rest,
+      )
+    })
   }
 
   const variantKey = (model: ModelKey) => `${model.providerID}/${model.modelID}`
@@ -277,17 +280,60 @@ const createModelsController = (directory: Accessor<string | undefined>) => {
   const setVariant = (model: ModelKey, value: string | undefined) => {
     const key = variantKey(standard(model))
 
-    if (!store.variant) {
-      setStore("variant", { [key]: value ?? "default" })
-
-      return
-    }
-
-    setStore("variant", key, value ?? "default")
+    models.edit((set) => set("variant", key, value ?? "default"))
   }
 
   return {
     ready: models.ready,
+    order(ids: string[]) {
+      const remaining = new Set(ids)
+      const saved = store.providerOrder.filter((id) => remaining.delete(id))
+
+      const rank = (id: string) => {
+        const index = popularProviders.indexOf(id)
+
+        return index < 0 ? popularProviders.length : index
+      }
+
+      return [
+        ...saved,
+        ...[...remaining].sort((a, b) => rank(a) - rank(b) || name(a).localeCompare(name(b)) || (a < b ? -1 : 1)),
+      ]
+    },
+    reorder(input: string[] | (() => string[] | undefined)) {
+      models.edit((set) => {
+        // Relative moves must read the present order after refreshing delayed tab writes.
+        const ids = Array.isArray(input) ? input : input()
+
+        if (!ids) return
+        const present = new Set(ids)
+        const order = [...present]
+        const slots = new Set([...store.providerOrder, ...order])
+        let index = 0
+        set(
+          "providerOrder",
+          [...slots].map((id) => (present.has(id) ? order[index++] : id)),
+        )
+      })
+    },
+    collapsed(surface: Surface, id: string) {
+      return store.collapsedProviders[surfaceKey(surface)].includes(groupKey(surface, id))
+    },
+    collapse(surface: Surface, ids: string[], value: boolean) {
+      const key = surfaceKey(surface)
+      models.edit((set) => {
+        const groups = new Set(store.collapsedProviders[key])
+
+        for (const id of ids) {
+          const group = groupKey(surface, id)
+
+          if (value) groups.add(group)
+          else groups.delete(group)
+        }
+
+        set("collapsedProviders", key, [...groups])
+      })
+    },
     list,
     /** The models offered as entries: every model but the ones that are another model's speed. */
     listed,
@@ -315,6 +361,8 @@ export const { use: useModels, provider: ModelsProvider } = createSimpleContext(
   name: "Models",
   gate: false,
   init: (props: { directory?: string } = {}) => {
-    return createModelsController(() => props.directory)
+    const providers = useProviders(() => props.directory)
+
+    return createModelsController(useGlobal().models, providers.connected, (id) => providers.all().get(id)?.name ?? id)
   },
 })

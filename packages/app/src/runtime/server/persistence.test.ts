@@ -88,16 +88,19 @@ describe("server persistence schema", () => {
 
 describe("model persistence schema", () => {
   test("defaults missing state and keeps valid entries beside malformed entries", () => {
+    const layout = { providerOrder: [], collapsedProviders: { manage: [], selector: [] } }
+
     const decode = Schema.decodeUnknownSync(
-      Persistence.withInitial(ModelState, { user: [], recent: [], favorite: [], variant: {} }),
+      Persistence.withInitial(ModelState, { user: [], recent: [], favorite: [], variant: {}, ...layout }),
     )
 
-    expect(decode({})).toEqual({ user: [], recent: [], favorite: [], variant: {} })
+    expect(decode({})).toEqual({ user: [], recent: [], favorite: [], variant: {}, ...layout })
     expect(decode({ user: null, recent: 1, favorite: "x", variant: [] })).toEqual({
       user: [],
       recent: [],
       favorite: [],
       variant: {},
+      ...layout,
     })
 
     const state = decode({
@@ -110,6 +113,9 @@ describe("model persistence schema", () => {
       recent: [false, { providerID: "provider", modelID: "model" }, { providerID: "missing-model" }],
       favorite: [{ providerID: "provider", modelID: "model" }, { modelID: "missing-provider" }],
       variant: { model: "high" },
+      providerOrder: ["p", null, "q"],
+      collapsedProviders: { selector: ["favorites", false] },
+      future: { enabled: true },
     })
 
     expect(state).toEqual({
@@ -120,6 +126,9 @@ describe("model persistence schema", () => {
       recent: [{ providerID: "provider", modelID: "model" }],
       favorite: [{ providerID: "provider", modelID: "model" }],
       variant: { model: "high" },
+      providerOrder: ["p", "q"],
+      collapsedProviders: { manage: [], selector: ["favorites"] },
+      future: { enabled: true },
     })
     expect(Schema.encodeSync(ModelState)(state)).toEqual(state)
   })

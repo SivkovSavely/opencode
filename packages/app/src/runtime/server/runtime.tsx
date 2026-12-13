@@ -5,7 +5,6 @@ import {
   createComputed,
   createEffect,
   createMemo,
-  createResource,
   createRoot,
   createSignal,
   getOwner,
@@ -37,9 +36,9 @@ import { createNotificationCoordinator } from "@/shell/notifications/coordinator
 import { useCurrentRoute } from "@/shell/state/layout"
 import { createSessionPreferences } from "@/shell/state/session-preferences"
 import { useTabs } from "@/shell/tabs/tabs"
-import { Persist, persisted } from "@/runtime/persistence/storage"
+import { usePlatform } from "@/runtime/platform/platform"
 import { createDesktopData } from "./data"
-import { ModelState } from "./persistence"
+import { createGlobalModels } from "./models"
 import { useLanguage } from "@/runtime/i18n/language"
 import { showToast } from "@/shell/notifications/toast"
 import { formatServerError } from "./errors"
@@ -57,7 +56,7 @@ export const { use: useGlobal, provider: GlobalProvider } = createSimpleContext(
   name: "Global",
   init: () => {
     const server = useServers()
-    const models = createGlobalModels()
+    const models = createGlobalModels(usePlatform())
     const sessionPreferences = createSessionPreferences()
     const notificationCoordinator = createNotificationCoordinator()
     const owner = getOwner()
@@ -149,60 +148,6 @@ export const { use: useGlobal, provider: GlobalProvider } = createSimpleContext(
     }
   },
 })
-
-function createGlobalModels() {
-  const [store, setStore, _, ready] = persisted(Persist.global("model"), ModelState, {
-    user: [],
-    recent: [],
-    favorite: [],
-    variant: {},
-  })
-
-  // Suspend readers only until persisted state loads. Refetching on every change would put the
-  // session route into its Suspense fallback, detaching the screen and resetting the timeline scroll.
-  const [loaded] = createResource(async () => {
-    await ready.promise
-
-    return true
-  })
-
-  return {
-    store,
-    set: setStore,
-    ready,
-    recent: () => {
-      loaded()
-
-      return store.recent
-    },
-    favorite: () => {
-      loaded()
-
-      return store.favorite
-    },
-    // Marks models visible in the picker regardless of the "latest per family" default.
-    show(models: ReadonlyArray<{ providerID: string; modelID: string }>) {
-      const seen = new Map(store.user.map((item, index) => [`${item.providerID}:${item.modelID}`, index]))
-      batch(() => {
-        for (const model of models) {
-          const index = seen.get(`${model.providerID}:${model.modelID}`)
-
-          if (index !== undefined) {
-            setStore("user", index, "visibility", "show")
-            continue
-          }
-
-          seen.set(`${model.providerID}:${model.modelID}`, store.user.length)
-          setStore("user", store.user.length, {
-            providerID: model.providerID,
-            modelID: model.modelID,
-            visibility: "show",
-          })
-        }
-      })
-    },
-  }
-}
 
 function createServerController(
   conn: ServerConnection.Any,
