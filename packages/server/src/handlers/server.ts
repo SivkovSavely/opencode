@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto"
 import { hostname } from "node:os"
 import { Duration, Effect } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
+import { Database } from "@opencode/core/database/database"
+import { HistoricalFence } from "@opencode/core/historical-fence"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { ForbiddenError, UnauthorizedError } from "@opencode/protocol/errors"
 import { Api } from "../api"
@@ -14,6 +17,16 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
   Effect.gen(function* () {
     const pairing = yield* ServerPairing.Service
     const auth = yield* ServerAuth.Config
+    // The native server has one account per store. Keep its maintenance identity private.
+    const database = yield* Database.Service
+    const experimental = ServerAuth.required(auth)
+      ? {
+          draftOwner: createHash("sha256")
+            .update("opencode:draft-owner:v1:")
+            .update(yield* HistoricalFence.identity(database.db))
+            .digest("hex"),
+        }
+      : undefined
     const denied = yield* RemoteAccess.make
     const allowed = Effect.gen(function* () {
       const message = yield* denied
@@ -30,6 +43,7 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             hostname: hostname() || undefined,
             urls: info.urls(),
             paths: info.paths,
+            ...(experimental && { experimental }),
             capabilities: { persistentPty: PersistentPty.available },
           }
         }),

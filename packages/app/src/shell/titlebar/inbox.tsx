@@ -300,7 +300,7 @@ export function SidebarInbox() {
 
   // The inbox lists sessions, not tabs, so drafts get their own group: the open one and every other still holding
   // something, newest first. Without it a draft left for a session can't be reached again.
-  const draftComposer = (tab: DraftTab) => tabs.state(tab, "prompt", () => createDraftComposerState(tab.draftID))
+  const draftComposer = (tab: DraftTab) => tabs.state(tab, "prompt", (ns) => createDraftComposerState(tab.draftID, undefined, ns))
 
   const draftText = (tab: DraftTab) =>
     draftComposer(tab)

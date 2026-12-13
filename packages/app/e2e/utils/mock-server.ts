@@ -65,6 +65,7 @@ export interface MockServerConfig {
   basePath?: string
   // The machine name `/api/info` reports; omitted like a server that predates it.
   hostname?: string
+  draftOwner?: () => string | undefined
   provider: Resolvable<MockProviderCatalog>
   integrations?: Resolvable<unknown[]>
   // Runs on POST /api/credential/:id/activate; the fixture swaps its integrations and catalog to the new account.
@@ -142,6 +143,7 @@ export interface MockServerConfig {
   beforeSessionResponse?: (sessionID: string) => Promise<void>
   events?: () => OpenCodeEvent[]
   eventRetry?: number
+  bootstrapUnavailable?: () => boolean
   // Idle event streams send a comment every 15 s like the real server. Set false only to test the client's stall watchdog.
   keepalive?: boolean
   permissions?: unknown[] | (() => unknown[])
@@ -438,6 +440,14 @@ export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
         status: 401,
         headers: corsHeaders,
         json: Schema.encodeSync(MockUnauthorized)(new MockUnauthorized({ message: "Authentication required" })),
+      })
+    }
+
+    if (url.pathname === "/api/location" && !url.search && config.bootstrapUnavailable?.()) {
+      return route.fulfill({
+        status: 503,
+        headers: corsHeaders,
+        json: Schema.encodeSync(MockServiceUnavailable)(new MockServiceUnavailable({ message: "Bootstrap unavailable" })),
       })
     }
 
@@ -1084,6 +1094,7 @@ function mockHandlers(
             version: "2.0.0",
             pid: 1,
             hostname: config.hostname,
+            experimental: config.draftOwner ? { draftOwner: config.draftOwner() } : undefined,
             urls: config.server ? [config.server] : [],
             paths: { tmp: "/tmp/opencode" },
             capabilities:

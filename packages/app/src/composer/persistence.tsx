@@ -1,9 +1,9 @@
 import { base64Encode } from "@opencode/util/encode"
 import { createSimpleContext } from "@opencode/ui/context"
 import { useParams, useSearchParams } from "@solidjs/router"
-import { createMemo, createResource, createRoot, getOwner, onCleanup } from "solid-js"
+import { createMemo, createResource, createRoot, getOwner, onCleanup, Show, type ParentProps } from "solid-js"
 import { requireServerKey } from "@/shell/routes/session"
-import { ServerConnection } from "@/runtime/server/registry"
+import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { useServerSDK } from "@/runtime/server/client"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { useTabs, type Tab } from "@/shell/tabs/tabs"
@@ -49,10 +49,20 @@ type ComposerCacheEntry = {
 export const createTabComposerState = (
   tabs: ReturnType<typeof useTabs>,
   tab: Tab,
-  ...args: Parameters<typeof createComposerState>
-) => tabs.state(tab, "prompt", () => createComposerState(...args))
+  server: ServerScope,
+  scope: PromptScope,
+) => tabs.state(tab, "prompt", (ns) => createComposerState(server, scope, undefined, undefined, ns))
 
-export const { use: useComposerState, provider: ComposerPersistenceProvider } = createSimpleContext({
+export function ComposerPersistenceProvider(props: ParentProps) {
+  const servers = useServers()
+  const sdk = useServerSDK()
+
+  return <Show keyed when={servers.drafts.namespace(ServerConnection.key(sdk.server))}>
+    {(_namespace) => <ComposerProvider>{props.children}</ComposerProvider>}
+  </Show>
+}
+
+export const { use: useComposerState, provider: ComposerProvider } = createSimpleContext({
   name: "ComposerState",
   gate: false,
   init: () => {
@@ -60,6 +70,7 @@ export const { use: useComposerState, provider: ComposerPersistenceProvider } = 
     const sdk = useWorkspaceLocation()
     const [search] = useSearchParams<{ draftId?: string }>()
     const serverSDK = useServerSDK()
+    const servers = useServers()
     const tabs = useTabs()
     const cache = new Map<string, ComposerCacheEntry>()
 
@@ -94,7 +105,8 @@ export const { use: useComposerState, provider: ComposerPersistenceProvider } = 
 
       if (current) return createTabComposerState(tabs, current, target?.scope ?? serverSDK.scope, scope)
 
-      const key = target ? `${target.scope}:${scopeKey(scope)}` : scopeKey(scope)
+      const ns = servers.drafts.namespace(target?.server ?? serverKey()) ?? "pending:preview"
+      const key = JSON.stringify([ns, target?.scope, scopeKey(scope)])
       const existing = cache.get(key)
 
       if (existing) {
@@ -106,7 +118,7 @@ export const { use: useComposerState, provider: ComposerPersistenceProvider } = 
 
       const entry = createRoot(
         (dispose) => ({
-          value: createComposerState(target?.scope ?? serverSDK.scope, scope),
+          value: createComposerState(target?.scope ?? serverSDK.scope, scope, undefined, undefined, ns),
           dispose,
         }),
         owner,

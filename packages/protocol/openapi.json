@@ -33402,6 +33402,29 @@
             "required": ["tmp"],
             "additionalProperties": false
           },
+          "experimental": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "draftOwner": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "capabilities": {
             "anyOf": [
               {

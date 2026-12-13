@@ -141,6 +141,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
     const navigate = useNavigate()
     const location = useLocation()
     const memory = createTabMemory(getOwner())
+    const namespace = (tab: Tab) => servers.drafts.namespace(tab.server) ?? "pending:preview"
     const currentRoute = useCurrentRoute()
 
     const [hydration, setHydration] = createSignal(
@@ -207,9 +208,11 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       })
     }
 
-    const removeDraftPersisted = (draftID: string) => {
+    const removeDraftPersisted = (draft: DraftTab) => {
+      const ns = namespace(draft)
+
       for (const key of draftPersistedKeys()) {
-        const target = Persist.draft(draftID, key)
+        const target = Persist.draft(draft.draftID, key === "prompt" && ns ? `prompt:${ns}` : key)
         removePersisted(key === "prompt" ? Persist.prompt(target) : target, platform)
       }
     }
@@ -282,7 +285,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       }
 
       if (effect.type === "composer.recover") {
-        const original = memory.get<ComposerState>(tabKey(effect.draft), "prompt")
+        const original = memory.get<ComposerState>(tabKey(effect.draft), "prompt", namespace(effect.draft))
 
         if (!original || !promptLength(effect.composer.current())) return
         // Nothing was submitted: recover both inputs in the original draft.
@@ -320,7 +323,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       }
 
       memory.remove(tabKey(effect.draft))
-      removeDraftPersisted(effect.draft.draftID)
+      removeDraftPersisted(effect.draft)
     }
 
     onCleanup(memory.dispose)
@@ -432,7 +435,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       removeInfo(key)
       removeRegions(key)
 
-      if (tab.type === "draft") removeDraftPersisted(tab.draftID)
+      if (tab.type === "draft") removeDraftPersisted(tab)
     }
 
     const preview = createSessionPreview({
@@ -639,7 +642,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       ) {
         const draftID = draft.draftID ?? uuid()
         const tab = { ...draft, type: "draft" as const, draftID }
-        memory.ensure(tabKey(tab), "prompt", () => createDraftComposerState(draftID, { prompt, model }))
+        memory.ensure(tabKey(tab), "prompt", (ns) => createDraftComposerState(draftID, { prompt, model }, ns), namespace(tab))
 
         if (options?.selection) {
           memory.ensure(tabKey(tab), "initial-selection", () => ({ range: options.selection }))
@@ -728,7 +731,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
             await ready
 
             if (!dispatchPromotion({ type: "complete.start", key, attempt, target })) return
-            await memory.get<ComposerState>(key, "prompt")?.ready.promise
+            await memory.get<ComposerState>(key, "prompt", namespace(next))?.ready.promise
             await commitPromotion(() => ({ type: "complete.settled", key, attempt }))
           },
           async rollback(worktree?: string) {
@@ -818,7 +821,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       removeServer(key: ServerConnection.Key) {
         updateClosed((stack) => stack.filter((entry) => entry.tab.server !== key))
         dispatchPromotion({ type: "abandon.server", server: key })
-        const drafts = store.flatMap((tab) => (tab.type === "draft" && tab.server === key ? [tab.draftID] : []))
+        const drafts = store.flatMap((tab) => (tab.type === "draft" && tab.server === key ? [tab] : []))
         const removed = store.filter((tab) => tab.server === key).map(tabKey)
         setStore((tabs) => tabs.filter((tab) => tab.server !== key))
 
@@ -830,7 +833,7 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
 
         if (removed.some((key) => key === recentKey())) setRecentKey(undefined)
 
-        for (const draftID of drafts) removeDraftPersisted(draftID)
+        for (const draft of drafts) removeDraftPersisted(draft)
       },
       /** Lets a sidebar choose the next session when the shown one is archived or deleted, until the returned cleanup. */
       setRemovedSessionSuccessor(successor: (input: SessionTabsRemovedDetail) => boolean) {
@@ -1046,11 +1049,11 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
           if (!store.some((item) => tabKey(item) === key)) disposeTab(tab)
         }
       },
-      state<T>(tab: Tab, name: string, init: () => T) {
-        return memory.ensure(tabKey(tab), name, init)
+      state<T>(tab: Tab, name: string, init: (namespace?: string) => T) {
+        return memory.ensure(tabKey(tab), name, init, name === "prompt" ? namespace(tab) : undefined)
       },
       stateValue<T>(tab: Tab, name: string) {
-        return memory.get<T>(tabKey(tab), name)
+        return memory.get<T>(tabKey(tab), name, name === "prompt" ? namespace(tab) : undefined)
       },
       region(tab: Tab | undefined, region: TabRegion, fallback = false) {
         if (!tab) return fallback

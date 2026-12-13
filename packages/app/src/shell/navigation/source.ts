@@ -283,7 +283,7 @@ function sessionStatus(
 }
 
 function draftComposer(tabs: Tabs, tab: DraftTab) {
-  return tabs.state(tab, "prompt", () => createDraftComposerState(tab.draftID))
+  return tabs.state(tab, "prompt", (ns) => createDraftComposerState(tab.draftID, undefined, ns))
 }
 
 function draftText(tabs: Tabs, tab: DraftTab) {

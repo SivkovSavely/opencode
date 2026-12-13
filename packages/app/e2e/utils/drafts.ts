@@ -20,7 +20,9 @@ export async function readSessionDraftText(page: Page, sessionID: string) {
         request.onerror = () => reject(request.error)
       })
 
-      const key = keys.find((key) => String(key).endsWith(`:session:${sessionID}:prompt`))
+      // The timeline fixture uses the passwordless app origin without a reported draft owner.
+      const namespace = JSON.stringify([location.origin, null, "anonymous"])
+      const key = keys.find((key) => String(key).endsWith(`:session:${sessionID}:prompt:${namespace}`))
 
       if (key === undefined) return null
 

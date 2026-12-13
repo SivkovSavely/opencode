@@ -99,7 +99,10 @@ export const { use: useGlobal, provider: GlobalProvider } = createSimpleContext(
 
     const serverHealth = useServerHealth(
       () => server.list,
-      (probe) => dispatch({ type: "health.reported", key: probe.key, auth: probe.auth, result: probe.result }),
+      (probe) => {
+        server.drafts.report(probe)
+        dispatch({ type: "health.reported", key: probe.key, auth: probe.auth, result: probe.result })
+      },
     )
 
     // Runs during updates, so listed servers have a controller before anything reads them, including on first render.

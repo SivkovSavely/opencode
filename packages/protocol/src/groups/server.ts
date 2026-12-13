@@ -12,6 +12,11 @@ export const ServerInfo = Schema.Struct({
   paths: Schema.Struct({
     tmp: Schema.String,
   }),
+  experimental: Schema.optional(
+    Schema.Struct({
+      draftOwner: Schema.optional(Schema.String),
+    }),
+  ),
   // Optional at every level so clients still decode servers that predate a capability.
   capabilities: Schema.optional(
     Schema.Struct({

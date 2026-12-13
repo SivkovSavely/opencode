@@ -6,7 +6,7 @@ export const SERVER_HEALTH_POLL_MS = 10_000
 
 /** The answer of one `/api/info` probe. */
 export type ServerProbeResult =
-  | { readonly type: "healthy"; readonly version?: string; readonly hostname?: string }
+  | { readonly type: "healthy"; readonly version?: string; readonly hostname?: string; readonly draftOwner?: string }
   | { readonly type: "unauthorized" }
   | { readonly type: "unreachable" }
 
@@ -64,6 +64,8 @@ type RetryWaiter = {
 }
 
 export type ServerHealthState = {
+  /** Removed slots can still answer after the same server key returns. */
+  readonly retired: number
   readonly entries: ReadonlyMap<ServerConnection.Key, ServerHealthSlot>
   readonly waiters: readonly RetryWaiter[]
 }
@@ -105,7 +107,7 @@ export type ServerHealthTransition = {
 }
 
 export function createServerHealthState(): ServerHealthState {
-  return { entries: new Map(), waiters: [] }
+  return { retired: 0, entries: new Map(), waiters: [] }
 }
 
 export function transitionServerHealth(state: ServerHealthState, event: ServerHealthEvent): ServerHealthTransition {
@@ -201,7 +203,7 @@ function synced(state: ServerHealthState, servers: readonly ServerHealthInput[])
   const steps = servers.map((input) => {
     const slot = state.entries.get(input.key)
 
-    return { key: input.key, slot, next: listed(slot, input) }
+    return { key: input.key, slot, next: listed(slot, input, state.retired) }
   })
 
   const entries =
@@ -218,12 +220,12 @@ function synced(state: ServerHealthState, servers: readonly ServerHealthInput[])
   )
 }
 
-function listed(slot: ServerHealthSlot | undefined, input: ServerHealthInput): ServerHealthSlot {
+function listed(slot: ServerHealthSlot | undefined, input: ServerHealthInput, retired: number): ServerHealthSlot {
   if (input.type === "staged") {
     if (slot?.type === "staged" && slot.stage === input.stage) return slot
 
     // The probe in flight, if any, keeps its attempt and so can never land.
-    return { type: "staged", stage: input.stage, attempt: slot?.attempt ?? 0 }
+    return { type: "staged", stage: input.stage, attempt: slot?.attempt ?? retired }
   }
 
   const auth = endpointCredentials(input.http)
@@ -233,7 +235,7 @@ function listed(slot: ServerHealthSlot | undefined, input: ServerHealthInput): S
     return {
       type: "checking",
       endpoint: { http: input.http, auth, managed: input.managed },
-      attempt: (slot?.attempt ?? 0) + 1,
+      attempt: (slot?.attempt ?? retired) + 1,
     }
 
   if (slot.endpoint.managed === input.managed) return slot
@@ -252,7 +254,7 @@ function polled(state: ServerHealthState): ServerHealthTransition {
   const entries = new Map(state.entries)
   due.forEach((item) => entries.set(item.key, item.next))
 
-  return { state: { entries, waiters: state.waiters }, effects: due.map((item) => probe(item.key, item.next)) }
+  return { state: { ...state, entries }, effects: due.map((item) => probe(item.key, item.next)) }
 }
 
 // A retry replaces any probe in flight, so one that hangs cannot hold the caller.
@@ -275,6 +277,7 @@ function retried(state: ServerHealthState, resolve: () => void): ServerHealthTra
 
   return {
     state: {
+      retired: state.retired,
       entries,
       waiters: [
         ...state.waiters,
@@ -324,7 +327,12 @@ function settle(
     return targets.length === waiter.targets.size ? waiter : { resolve: waiter.resolve, targets: new Map(targets) }
   })
 
-  const next = { entries, waiters: remaining.filter((waiter) => waiter.targets.size > 0) }
+  const retired = [...state.entries].reduce(
+    (max, [key, slot]) => (entries.has(key) ? max : Math.max(max, slot.attempt)),
+    state.retired,
+  )
+
+  const next = { retired, entries, waiters: remaining.filter((waiter) => waiter.targets.size > 0) }
 
   return {
     state: next,

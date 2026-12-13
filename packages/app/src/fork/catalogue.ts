@@ -362,7 +362,7 @@ export const copy = {
   "fork.F010.change":
     "Draining stops new execution while allowing inbox storage. Current work can park at safe checkpoints instead of being cancelled. After restart the server staggers recovery so a backlog does not start all at once. On reconnect the Web tab refreshes history, status and models, and can retry a lost submission with the same item ID.",
   "fork.F010.usage":
-    "Choose Restart server when safe or Shut down server when safe from the command palette. Confirm the named server, not just the session. Restart needs a supported supervisor. Acceptance is not completion: a held tool or question can delay shutdown indefinitely. Offline drafts remain editable but Send waits for reconnection.",
+    "Choose Restart server when safe or Shut down server when safe from the command palette. Confirm the named server. Restart needs a supported supervisor and a held tool can delay shutdown. Offline drafts remain editable but Send waits for reconnection. After a password change, Web restores drafts and attachments only when the server confirms the same account. Older servers without that confirmation start a separate draft.",
 
   "fork.F013.title": "Enable MCP servers per session",
   "fork.F013.upstream": "v2.5.1 manages MCP connections at the location level and looks up OAuth credentials by registration.",

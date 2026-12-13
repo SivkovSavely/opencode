@@ -30,6 +30,16 @@ function abortFromInput(input: RequestInfo | URL, init?: RequestInit) {
 }
 
 describe("checkServerHealth", () => {
+  test("reads the native draft owner from the authenticated info response", async () => {
+    const fetch = fakeFetch(async () => Response.json({
+      version: "2.5.1", pid: 1, urls: [], paths: { tmp: "/tmp" }, experimental: { draftOwner: "store-A" },
+    }))
+
+    expect(await checkServerHealth({ ...server, password: "replacement" }, fetch)).toMatchObject({
+      type: "healthy", draftOwner: "store-A",
+    })
+  })
+
   test.each([undefined, "secret"])("reads /api/info authenticating with only the password (%s)", async (password) => {
     const requests: { path: string; authorization: string | null }[] = []
 

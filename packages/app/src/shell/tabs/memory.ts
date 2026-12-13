@@ -18,18 +18,24 @@ export function createTabMemory(owner: Owner | null) {
   }
 
   return {
-    get<T>(key: string, name: string) {
-      return entries.get(key)?.get(name)?.value as T | undefined
+    get<T>(key: string, name: string, namespace?: string) {
+      // SAFETY: the tab feature owns the value type for its named slot across reads and writes.
+      return entries.get(key)?.get(namespace ? `${name}:${namespace}` : name)?.value as T | undefined
     },
-    ensure<T>(key: string, name: string, init: () => T) {
+    ensure<T>(key: string, name: string, init: (namespace?: string) => T, namespace?: string) {
+      const slot = namespace ? `${name}:${namespace}` : name
       const state = entries.get(key) ?? new Map<string, Entry>()
 
       if (!entries.has(key)) entries.set(key, state)
-      const existing = state.get(name)
+      const existing = state.get(slot)
 
-      if (existing) return existing.value as T
-      const entry = createRoot((dispose) => ({ value: init(), dispose }), owner)
-      state.set(name, entry)
+      if (existing) {
+        // SAFETY: each named slot is initialized by the same feature with the same value type.
+        return existing.value as T
+      }
+
+      const entry = createRoot((dispose) => ({ value: init(namespace), dispose }), owner)
+      state.set(slot, entry)
 
       return entry.value
     },

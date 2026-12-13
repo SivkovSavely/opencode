@@ -1,5 +1,6 @@
 import { expect } from "bun:test"
-import { Context, Effect, Layer, Option } from "effect"
+import { Context, Effect, Layer, Option, Schema } from "effect"
+import { ServerInfo } from "@opencode/protocol/groups/server"
 import { HttpEffect, HttpRouter, HttpServer, HttpServerRequest } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -14,12 +15,12 @@ const token = ServerAuth.issueSession({ password: Option.some("secret"), usernam
 const session = `Basic ${btoa(`opencode:${token}`)}`
 const cookie = `${ServerAuth.sessionCookieName("127.0.0.1:4096")}=${token}`
 
-const routes = Effect.fnUntraced(function* (content: string) {
+const routes = Effect.fnUntraced(function* (content: string, password = "secret", path = ":memory:") {
   const tmp = yield* tmpdirScoped("opencode-remote-access-")
   const context = yield* Layer.build(
     createRoutes({
-      password: "secret",
-      database: { path: ":memory:" },
+      password,
+      database: { path },
       models: { fetch: false },
       fs: { filewatcher: false },
       config: { directory: tmp.path, project: false, content },
@@ -50,6 +51,31 @@ const routes = Effect.fnUntraced(function* (content: string) {
       return { status: response.status, body: await response.json() }
     })
 })
+
+it.live("authenticated draft owner survives credential rotation but differs across stores", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped("opencode-draft-owner-")
+    const info = Effect.fnUntraced(function* (store: string, secret: string) {
+      const request = yield* routes("{}", secret, `${tmp.path}/${store}.db`)
+      if (secret === "rotated") {
+        expect((yield* request("/api/info")).status).toBe(401)
+        expect((yield* request("/api/info", { authorization: password })).status).toBe(401)
+      }
+      const authorization = secret ? `Basic ${btoa(`opencode:${secret}`)}` : undefined
+      const response = yield* request("/api/info", { authorization })
+      expect(response.status).toBe(200)
+      return Schema.decodeUnknownSync(ServerInfo)(response.body).experimental?.draftOwner
+    }, Effect.scoped)
+
+    const first = yield* info("a", "secret")
+    expect(first).toMatch(/^[a-f0-9]{64}$/)
+    expect(yield* info("a", "rotated")).toBe(first)
+    const other = yield* info("b", "rotated")
+    expect(other).toMatch(/^[a-f0-9]{64}$/)
+    expect(other).not.toBe(first)
+    expect(yield* info("a", "")).toBeUndefined()
+  }),
+)
 
 it.live("experimental.server.pair deny refuses pairing, paired devices and other machines", () =>
   Effect.gen(function* () {

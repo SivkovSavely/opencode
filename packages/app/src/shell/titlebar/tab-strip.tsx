@@ -878,7 +878,7 @@ export function TitlebarTabStrip(props: {
 
     const preview = createMemo(() => {
       if (active()) return
-      const composer = appTabs.state(tab, "prompt", () => createDraftComposerState(tab.draftID))
+      const composer = appTabs.state(tab, "prompt", (ns) => createDraftComposerState(tab.draftID, undefined, ns))
 
       return composer.ready() ? draftTitle(composer.current()) : undefined
     })

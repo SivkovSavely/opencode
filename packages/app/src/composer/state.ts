@@ -247,8 +247,12 @@ function createPersistedComposer(
   target: ReturnType<typeof composerTarget>,
   initial?: InitialPrompt,
   platform?: Platform,
+  namespace?: string,
 ) {
-  const [store, setStore, _, ready, flush] = persisted(target, ComposerStore, initialComposerStore(initial), platform)
+  if (namespace?.startsWith("pending:")) return createMemoryComposerState(initial)
+
+  const scoped = namespace ? { ...target, key: `${target.key}:${namespace}`, previousKey: undefined } : target
+  const [store, setStore, _, ready, flush] = persisted(scoped, ComposerStore, initialComposerStore(initial), platform)
 
   return { ready, ...createComposerStateValue(store, setStore, flush) }
 }
@@ -258,12 +262,13 @@ export function createComposerState(
   scope: PromptScope,
   initial?: InitialPrompt,
   platform?: Platform,
+  namespace?: string,
 ) {
-  return createPersistedComposer(composerTarget(serverScope, scope), initial, platform)
+  return createPersistedComposer(composerTarget(serverScope, scope), initial, platform, namespace)
 }
 
-export function createDraftComposerState(draftID: string, initial?: InitialPrompt) {
-  return createPersistedComposer(Persist.prompt(Persist.draft(draftID, "prompt")), initial)
+export function createDraftComposerState(draftID: string, initial?: InitialPrompt, namespace?: string) {
+  return createPersistedComposer(Persist.prompt(Persist.draft(draftID, "prompt")), initial, undefined, namespace)
 }
 
 export type ComposerState = ReturnType<typeof createComposerState>

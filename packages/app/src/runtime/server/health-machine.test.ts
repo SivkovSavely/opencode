@@ -77,6 +77,14 @@ test("a slow server's answer never reverts a faster server's newer answer", () =
   expect(health(end.state, "slow")).toEqual({ type: "unreachable" })
 })
 
+test("a removed server's late rejection cannot reject replacement credentials at the same address", () => {
+  const replacement = replay([synced(endpoint("s", "old")), synced(), synced(endpoint("s", "new"))])
+  const late = transitionServerHealth(replacement.state, answered("s", 1, { type: "unauthorized" }))
+  expect(notified(late.effects)).toEqual([])
+  const current = transitionServerHealth(late.state, answered("s", 2, { type: "healthy" }))
+  expect(health(current.state, "s")).toEqual({ type: "healthy" })
+})
+
 test("a probe that a retry replaced never reaches the listener", () => {
   const retried = replay([synced(endpoint("s", "pw1")), { type: "retry.requested", resolve: () => {} }])
   const current = transitionServerHealth(retried.state, answered("s", 2, { type: "healthy" }))

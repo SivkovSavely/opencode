@@ -50,7 +50,7 @@
 
 ## F020
 
-**Web recovery and draft continuity** | Compare first; retain native HTTP/SSE with fork recovery, no second transport.
+**Web recovery and draft continuity** | T22 complete. Native HTTP/SSE with authenticated single-account store identity via `info.experimental.draftOwner`; unchanged ownerless connections retain durable drafts, but changing credentials without proof isolates them. Editing waits for verification. Isolated checks: 79 App units, two Server cases, 40 repeated Chromium recovery cases and five final production browser cases including durable reload. Second review passed after pending-editor and ownerless persistence fixes. App declaration baseline remains non-green.
 
 [Original](F017-F023.md#f020) P-01..14, A-01..34, D-01..09; [reconnect guide](../web-reconnect.md). V1 `67a1a41a38`: `utils/server-protocol.ts`, `context/server-sdk.tsx`, `app.tsx`. Share F050/F053; validate F007/F052 with F006 admission identity.
 

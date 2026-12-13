@@ -231,6 +231,7 @@ async function setup(
     replies,
     sessionGets,
     transport: servers[SERVER]!.transport,
+    remote: servers[REMOTE_SERVER]!.transport,
     listed,
     enableAutoAccept: () => enableAutoAccept(page),
   }
@@ -330,6 +331,153 @@ test("a remote session whose server signed the app out asks to sign in again, th
 
 // How often the app checks each server's health.
 const SERVER_HEALTH_POLL_MS = 10_000
+
+test("F020 offline editing and a single bootstrap retry stay scoped to the disconnected server", async ({ page }) => {
+  const outage = { active: false }
+
+  const view = await setup(page, {
+    tabs: [sessionA.id, { session: sessionB.id, server: REMOTE_SERVER }],
+    a: { eventRetry: 10_000, bootstrapUnavailable: () => outage.active, sessionStatus: {} },
+    b: { sessionStatus: {} },
+  })
+
+  await page.clock.install()
+  await page.goto(sessionHref(sessionA.id))
+  await expectSessionTitle(page, sessionA.title)
+  const editor = page.locator('[data-component="composer-editor"]')
+  const send = page.locator('[data-action="composer-submit"]')
+  await editor.fill("A before outage")
+  await expect(send).toBeEnabled()
+  const posts: string[] = []
+  const reads: string[] = []
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname.startsWith("/api/session")) {
+      posts.push(request.url())
+    }
+
+    if (request.url() === `${SERVER}/api/location`) reads.push(request.url())
+  })
+  outage.active = true
+  await view.transport.disconnect()
+  await expect(send).toBeDisabled()
+  await editor.fill("A offline")
+  await editor.press("Enter")
+  await expect(editor).toHaveText("A offline")
+  await page.locator(`[data-titlebar-tab-slot]:has(a[href="${sessionHref(sessionB.id, REMOTE_SERVER)}"])`).click()
+  await expectSessionTitle(page, sessionB.title)
+  await expect(editor).toHaveText("")
+  await editor.fill("B online")
+  await expect(send).toBeEnabled()
+  await page.locator(`[data-titlebar-tab-slot]:has(a[href="${sessionHref(sessionA.id)}"])`).click()
+  await expect(editor).toHaveText("A offline")
+  await page.clock.fastForward(10_000)
+  const toast = page.locator('[data-testid^="toast-v2-"]').filter({ hasText: `Failed to reload ${SERVER}` })
+  await expect(toast).toContainText("503")
+  // The client retries transient GET failures before offering manual recovery.
+  const before = reads.length
+  expect(before).toBeGreaterThan(0)
+  outage.active = false
+  const recovered = page.waitForResponse((r) => r.url() === `${SERVER}/api/location` && r.ok())
+  await toast.getByRole("button", { name: "Try again", exact: true }).click()
+  await recovered
+  await expect(toast).toHaveCount(0)
+  await expect(send).toBeEnabled()
+  await expect(editor).toHaveText("A offline")
+  expect(reads).toHaveLength(before + 1)
+  expect(await view.transport.connections()).toHaveLength(2)
+  expect(posts).toEqual([])
+})
+
+for (const scenario of [
+  { name: "restore the same account's draft", before: "owner-a", after: "owner-a", restore: true },
+  { name: "isolate a different account's draft", before: "owner-a", after: "owner-b", restore: false },
+  { name: "isolate an unverified draft", before: undefined, after: undefined, restore: false },
+]) {
+  test(`F020 replacement credentials survive a late rejection and ${scenario.name}`, async ({ page }) => {
+    const { editor, file } = await replaceCredentials(page, scenario.before, scenario.after)
+
+    if (scenario.restore) {
+      await expect(editor).toHaveText("Private unsent draft")
+      await expect(file).toBeVisible()
+
+      return
+    }
+
+    await expect(editor).toHaveText("")
+    await expect(file).toHaveCount(0)
+  })
+}
+
+async function replaceCredentials(page: Page, before: string | undefined, after: string | undefined) {
+  const account = { password: "original", owner: before }
+  const writes: { path: string; directory: string; body: string }[] = []
+
+  const view = await setup(page, {
+    tabs: [sessionA.id, { session: sessionB.id, server: REMOTE_SERVER }],
+    b: {
+      password: () => account.password,
+      draftOwner: () => account.owner,
+      sessionStatus: {},
+      onFileWrite: (write) => void writes.push(write),
+    },
+  })
+
+  await seed(page, {
+    storage: {
+      "opencode.global.dat:server": {
+        list: [{ type: "http", displayName: "Remote", http: { url: REMOTE_SERVER, password: account.password } }],
+      },
+    },
+  })
+  await page.clock.install()
+  await page.goto(sessionHref(sessionB.id, REMOTE_SERVER))
+  await expectSessionTitle(page, sessionB.title)
+  const editor = page.locator('[data-component="composer-editor"]')
+  const attachments = page.locator('[data-component="composer-attachments"]')
+  await editor.fill("Private unsent draft")
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "private.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("private attachment"),
+  })
+  const file = attachments.filter({ hasText: "private.txt" })
+
+  await expect.poll(() => writes).toEqual([
+    { path: expect.stringMatching(/\/uploads\/[^/]+\/private\.txt$/), directory: directoryB, body: "private attachment" },
+  ])
+  await expect(page.locator('[data-component="upload-progress"]')).toHaveCount(0)
+  await expect(file).toBeVisible()
+  await page.getByRole("button", { name: "Home", exact: true }).click()
+  const remote = page.locator("[data-home-row]").filter({ hasText: "Remote" })
+  await remote.getByRole("button", { name: "More options", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "Edit server" })
+  await dialog.getByPlaceholder("password").fill("replacement")
+
+  const old = await holdRoute(
+    page,
+    (url) => account.password === "original" && url.href === `${REMOTE_SERVER}/api/info`,
+    { method: "GET" },
+  )
+
+  await page.clock.fastForward(SERVER_HEALTH_POLL_MS)
+  const probe = await old.arrived
+  account.password = "replacement"
+  account.owner = after
+  const bootstrap = page.waitForResponse((r) => r.url() === `${REMOTE_SERVER}/api/location` && r.status() === 200)
+  await dialog.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  await page.locator(`[data-titlebar-tab-slot]:has(a[href="${sessionHref(sessionB.id, REMOTE_SERVER)}"])`).click()
+  await bootstrap
+  await expectSessionTitle(page, sessionB.title)
+  const rejected = page.waitForResponse((r) => r.request() === probe)
+  old.release()
+  expect((await rejected).status()).toBe(401)
+  await expect(editor).toBeEditable()
+  expect((await view.remote.connections()).filter((c) => !c.endedBy)).toHaveLength(1)
+
+  return { editor, file }
+}
 
 // The inbox shows what it has once this long passes, even while a server still has not answered.
 const INBOX_SETTLE_TIMEOUT_MS = 10_000

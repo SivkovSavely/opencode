@@ -21,7 +21,9 @@ import {
 } from "./tabs"
 import { Schema } from "effect"
 import { TabStorage } from "./schema"
-import { ServerConnection } from "@/runtime/server/registry"
+import { createDraftOwners, ServerConnection } from "@/runtime/server/registry"
+import { endpointCredentials } from "@/runtime/server/machine"
+import { createStore } from "solid-js/store"
 import { Persistence } from "@/runtime/persistence/schema"
 
 const server = ServerConnection.Key.make("local\nhttp://localhost:4096")
@@ -156,6 +158,78 @@ test("a tab owns the route that shows it, including its child session, whichever
 })
 
 describe("tab memory", () => {
+  test("the composer has no writable namespace until the current credentials are checked", () => {
+    createRoot((dispose) => {
+      const [http, setHttp] = createStore({ url: "https://example.test", password: "first" })
+      const key = ServerConnection.Key.make(http.url)
+      const owners = createDraftOwners(() => [{ type: "http", http }])
+      expect(owners.namespace(key)).toBeUndefined()
+      owners.report({ key, auth: endpointCredentials(http), result: { type: "healthy", draftOwner: "A" } })
+      expect(owners.namespace(key)).toBeTruthy()
+      setHttp("password", "replacement")
+      expect(owners.namespace(key)).toBeUndefined()
+      dispose()
+    })
+  })
+
+  test.each([undefined, "older-password"])("ownerless connection restores its own durable draft (%s)", (password) => {
+    createRoot((dispose) => {
+      const http = { url: "https://example.test", password }
+      const key = ServerConnection.Key.make(http.url)
+
+      const load = (draftID = "saved") => {
+        const owners = createDraftOwners(() => [{ type: "http", http, draftID }])
+        owners.report({ key, auth: endpointCredentials(http), result: { type: "healthy" } })
+
+        return owners.namespace(key)
+      }
+
+      const first = load()
+      expect(first).toBeTruthy()
+      expect(first).not.toContain("older-password")
+      expect(load()).toBe(first)
+      expect(load("replacement")).not.toBe(first)
+      dispose()
+    })
+  })
+
+  test("only matching proof restores a prompt and attachment after credential replacement", () => {
+    createRoot((dispose) => {
+      const [http, setHttp] = createStore({ url: "https://example.test", password: "original" })
+      const key = ServerConnection.Key.make(http.url)
+      const owners = createDraftOwners(() => [{ type: "http", http }])
+      const memory = createTabMemory(getOwner())
+      const draft = { text: "private", files: ["private.txt"] }
+      const preview = () => memory.get("tab", "prompt", owners.namespace(key))
+
+      const prove = (draftOwner?: string, auth = endpointCredentials(http)) =>
+        owners.report({ key, auth, result: { type: "healthy", draftOwner } })
+
+      const old = endpointCredentials(http)
+      prove("store-A")
+
+      memory.ensure("tab", "prompt", () => draft, owners.namespace(key))
+      setHttp("password", "replacement")
+      expect(preview()).toBeUndefined()
+      prove("store-A", old)
+      expect(preview()).toBeUndefined()
+      prove()
+      expect(preview()).toBeUndefined()
+      prove("store-A")
+      expect(preview()).toEqual(draft)
+      owners.report({ key, auth: endpointCredentials(http), result: { type: "unreachable" } })
+      expect(preview()).toEqual(draft)
+      prove("store-B")
+      expect(preview()).toBeUndefined()
+      prove("store-A")
+      expect(preview()).toEqual(draft)
+      prove()
+      expect(preview()).toBeUndefined()
+      memory.dispose()
+      dispose()
+    })
+  })
+
   test("keeps state until its tab is removed", () => {
     createRoot((dispose) => {
       const memory = createTabMemory(getOwner())

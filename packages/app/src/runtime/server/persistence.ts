@@ -12,6 +12,7 @@ export const ServerHttp = Persistence.struct({
   type: Schema.Literal("http"),
   http: ServerHttpBase,
   authToken: Schema.optional(Schema.Boolean),
+  draftID: Schema.optional(Schema.String),
   displayName: Schema.optional(Schema.String),
   label: Schema.optional(Schema.String),
 })

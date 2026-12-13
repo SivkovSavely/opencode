@@ -1,6 +1,9 @@
 import { createSimpleContext } from "@opencode/ui/context"
+import { uuid } from "@opencode/util/uuid"
 import { useLanguage } from "@/runtime/i18n/language"
-import { batch, createMemo, getOwner, runWithOwner } from "solid-js"
+import { batch, createComputed, createMemo, createSignal, getOwner, runWithOwner, untrack } from "solid-js"
+import { serverCredentials } from "./machine"
+import type { ServerProbe } from "./health-machine"
 import { reconcile, type SetStoreFunction, type Store } from "solid-js/store"
 import { Persist, persisted } from "@/runtime/persistence/storage"
 import { ServerScope } from "@/runtime/server/scope"
@@ -301,6 +304,44 @@ export namespace ServerConnection {
   }
 }
 
+export function createDraftOwners(servers: () => ServerConnection.Any[]) {
+  type Entry = { auth?: string; fallback: string; value: ReturnType<typeof createSignal<string | undefined>> }
+
+  const entries = createMemo((previous: Map<ServerConnection.Key, Entry>) => {
+    return new Map(servers().map((conn) => {
+      const key = ServerConnection.key(conn)
+      const auth = serverCredentials(conn).auth
+      const current = previous.get(key)
+
+      if (current && current.auth === auth) return [key, current] as const
+
+      // Only a saved credential generation or an unchanged passwordless origin is durable without proof.
+      const saved = conn.type === "http" ? conn.draftID : undefined
+      const id = saved ?? (conn.type === "http" && !conn.http.password ? "anonymous" : uuid())
+      const fallback = JSON.stringify([key, null, id])
+
+      return [key, { auth, fallback, value: createSignal<string | undefined>(undefined) }] as const
+    }))
+  }, new Map())
+
+  return {
+    namespace(key: ServerConnection.Key) {
+      return entries().get(key)?.value[0]()
+    },
+    report(probe: ServerProbe) {
+      const entry = untrack(entries).get(probe.key)
+
+      if (!entry || entry.auth !== probe.auth || probe.result.type === "unreachable") return
+
+      if (probe.result.type === "unauthorized") return entry.value[1](undefined)
+
+      const owner = probe.result.draftOwner
+
+      entry.value[1](owner?.trim() ? JSON.stringify([probe.key, owner]) : entry.fallback)
+    },
+  }
+}
+
 export const { use: useServers, provider: ServersProvider } = createSimpleContext({
   name: "Server",
   gate: true,
@@ -319,6 +360,15 @@ export const { use: useServers, provider: ServersProvider } = createSimpleContex
 
     const language = useLanguage()
     const platform = usePlatform()
+
+    // Older saved servers predate credential generations. Assign once, before the first probe.
+    createComputed(() => {
+      if (!hydrated()) return
+
+      store.list.forEach((conn, index) => {
+        if (!conn.draftID) setStore("list", index, "draftID", uuid())
+      })
+    })
 
     const allServers = createMemo((): Array<ServerConnection.Any> => {
       return resolveServerList({ stored: store.list, props: props.servers })
@@ -339,7 +389,9 @@ export const { use: useServers, provider: ServersProvider } = createSimpleContex
       const url_ = normalizeServerUrl(input.http.url)
 
       if (!url_) return
-      const conn: ServerConnection.Http = { ...input, authToken: undefined, http: { ...input.http, url: url_ } }
+      const previous = store.list.find((item) => item.http.url === url_)
+      const draftID = previous && previous.http.password === input.http.password ? previous.draftID : uuid()
+      const conn: ServerConnection.Http = { ...input, draftID, authToken: undefined, http: { ...input.http, url: url_ } }
 
       return batch(() => {
         const existing = store.list.findIndex((x) => x.http.url === url_)
@@ -414,6 +466,7 @@ export const { use: useServers, provider: ServersProvider } = createSimpleContex
       )
 
     return {
+      drafts: createDraftOwners(allServers),
       get list() {
         return allServers()
       },

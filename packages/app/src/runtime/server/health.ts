@@ -126,7 +126,7 @@ export async function checkServerHealth(
     })
       .server.info({ signal })
       .then((status) => ({
-        data: { type: "healthy" as const, version: status.version, hostname: status.hostname },
+        data: { type: "healthy" as const, version: status.version, hostname: status.hostname, draftOwner: status.experimental?.draftOwner },
       }))
       .catch((error) => ({ error }))
 
@@ -164,7 +164,10 @@ export function useCheckServerHealth() {
 }
 
 export const useServerHealth = (servers: Accessor<ServerConnection.Any[]>, onProbe?: (probe: ServerProbe) => void) => {
-  return createServerHealth(servers, useCheckServerHealth(), onProbe)
+  // A new listing must not inherit a cached proof from the previous server at this address.
+  const fetcher = usePlatform().fetch ?? globalThis.fetch
+
+  return createServerHealth(servers, (http) => checkServerHealth(http, fetcher), onProbe)
 }
 
 export function createServerHealth(
