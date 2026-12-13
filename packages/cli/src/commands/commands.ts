@@ -71,6 +71,34 @@ const LoginParams = {
   ),
 }
 
+const json = Flag.Boolean("json").pipe(Flag.withDescription("Output JSON"), Flag.withDefault(false))
+const openai = Spec.make("openai", {
+  description: "manage ChatGPT Codex usage and reset credits with local credentials only",
+  commands: [
+    Spec.make("usage", { description: "show ChatGPT Codex usage", params: { json } }),
+    Spec.make("reset", {
+      description: "manage banked Codex reset credits",
+      commands: [
+        Spec.make("list", { description: "list banked Codex reset credits", params: { json } }),
+        Spec.make("redeem", {
+          description: "preview or redeem a banked Codex reset credit",
+          params: {
+            creditID: Flag.String("credit-id").pipe(Flag.withDescription("Credit ID to redeem"), Flag.optional),
+            dryRun: Flag.Boolean("dry-run").pipe(
+              Flag.withDescription("Preview without redeeming"),
+              Flag.withDefault(false),
+            ),
+            yes: Flag.Boolean("yes").pipe(
+              Flag.withDescription("Confirm without an interactive prompt"),
+              Flag.withDefault(false),
+            ),
+          },
+        }),
+      ],
+    }),
+  ],
+})
+
 const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME : "opencode", {
   description: "OpenCode command line interface",
   params: {
@@ -171,10 +199,16 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         }),
       ],
     }),
+    Spec.make("provider", {
+      aliases: ["providers"],
+      description: "manage local provider allowances",
+      commands: [openai],
+    }),
     Spec.make("auth", {
       description: "manage integrations and credentials",
       globalFlags: ServerFlags,
       commands: [
+        openai,
         Spec.make("list", {
           description: "list integrations and credentials",
           params: {

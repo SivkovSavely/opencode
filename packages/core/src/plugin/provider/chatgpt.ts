@@ -371,7 +371,9 @@ function exchange(code: string, clientID: string, redirect: string, pkce: OauthL
   })
 }
 
-export function refresh(value: Credential.OAuth, app: App.Info, url = tokenURL) {
+type Transport = (url: string, init: RequestInit) => Promise<Response>
+
+export function refresh(value: Credential.OAuth, app: App.Info, url = tokenURL, transport?: Transport) {
   return Effect.gen(function* () {
     const metadata = Option.getOrUndefined(decodeMetadata(value.metadata))
     if (!metadata)
@@ -389,6 +391,7 @@ export function refresh(value: Credential.OAuth, app: App.Info, url = tokenURL) 
         }).toString(),
       },
       "This ChatGPT sign-in has expired or was revoked. Connect again.",
+      transport,
     )
     return credential(tokens, metadata)
   })
@@ -447,10 +450,10 @@ export function verifyIDToken(
 class SignInExpired extends Error {}
 
 // `rejected` replaces the error when OpenAI answers invalid_grant, which means different things per grant type.
-function request<A>(url: string, init: RequestInit, rejected?: string) {
+function request<A>(url: string, init: RequestInit, rejected?: string, transport: Transport = fetch) {
   return Effect.tryPromise({
     try: async (signal) => {
-      const response = await fetch(url, { ...init, signal })
+      const response = await transport(url, { ...init, signal })
       if (response.ok) return response.json() as Promise<A>
       if (rejected && Option.isSome(decodeInvalidGrant(await response.text()))) throw new SignInExpired(rejected)
       throw new Error(`Request failed: ${response.status}`)

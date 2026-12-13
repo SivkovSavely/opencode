@@ -19,6 +19,8 @@ test("guide IDs are unique, cover surviving features and have complete English c
     area: "models",
     surfaces: ["Web", "Desktop"],
   })
+  expect(catalogue.find((entry) => entry.ids[0] === "F047")?.surfaces).toEqual(["CLI"])
+  expect(copy["fork.F047.usage"]).toContain("opencode provider openai reset redeem --dry-run")
   expect(catalogue.find((entry) => entry.ids[0] === "F051")).toMatchObject({
     area: "models",
     implementation: "mixed",

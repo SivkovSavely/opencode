@@ -56,6 +56,13 @@ export const catalogue = [
     area: "models",
   },
   {
+    ids: ["F047"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["CLI"],
+    area: "models",
+  },
+  {
     ids: ["F006", "F007", "F008"],
     change: "altered",
     implementation: "mixed",
@@ -344,6 +351,13 @@ export const copy = {
     "Manage Models, the picker and Settings share provider order. Manage Models and the picker remember collapsed groups separately. Web tabs in the same browser profile share these preferences for the same site. Organizing models leaves your selection and Default variant unchanged.",
   "fork.F046.usage":
     "In Manage Models, star a model under its provider. Hidden or unavailable favorites stay out of the picker. The provider switch affects all its models, even those filtered out by search. Clear search to restore collapsed groups, then drag a provider handle or focus it and press Up or Down to reorder.",
+  "fork.F047.title": "Check Codex usage and preview a banked reset",
+  "fork.F047.upstream": "v2.5.1 supports OpenAI sign-in but has no CLI commands for managing banked Codex resets.",
+  "fork.F047.change":
+    "Use the local CLI on the machine that holds your OpenAI OAuth credentials. Spending a reset requires explicit confirmation or --yes. If the outcome is uncertain, do not start a new redemption. Resolve the pending attempt on the same account with the original credit ID and request UUID. The CLI never retries automatically.",
+  "fork.F047.usage":
+    "Check your allowance: opencode provider openai usage\nList banked credits: opencode provider openai reset list\nPreview the account, credit and expiry: opencode provider openai reset redeem --dry-run\nDry run never spends a credit, even with --yes.",
+
   "fork.F036.title": "Inline prompt controls and session choices",
   "fork.F036.upstream":
     "v2.5.1 has model pickers and Skill mentions. Typing a model or variant label in a prompt does not change the selection.",
