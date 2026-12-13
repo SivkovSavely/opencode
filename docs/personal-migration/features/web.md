@@ -107,6 +107,8 @@ V1 `c64f0255db`, `5fa28f7e5b`: `context/settings.tsx`, `components/prompt-input/
 
 **Copy local Markdown paths** | Q10 replaces primary open only for ordinary local Markdown paths. Preserve native citations, external links and unrelated opens.
 
+**T32 implemented.** Shared renderer sanitation and gesture handling use the Web host's scoped clipboard action, not a global link handler. R01–08: 170 focused unit checks, Session UI and App no-emit checks passed. Four production Chromium cases passed ten times each before the final parser corrections (single-slash citations, encoded authorities and POSIX backslashes), covered by units. Second review clean. No physical Desktop qualification.
+
 V1 `0c52a3fb8f`: `session-ui/src/components/{markdown-link.ts,markdown-cache.tsx,markdown.tsx}`. Share F015 directory identity; validate F033 output. Not global interception of bare code, file previews, desktop or external navigation.
 
 - **F055-R01, F055-R02, F055-R03:** Primary click or focused Enter on an ordinary local path anchor copies once against rendering session directory, not current tab. Strip real query/fragment before decoding once, preserve escaped delimiters. Normalize parents, POSIX/drive roots and local file URLs. Relative path needs absolute base. No request, navigation or nested code activation.

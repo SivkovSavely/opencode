@@ -9,7 +9,7 @@ import {
   type MarkdownCacheEvent,
 } from "./markdown-cache-machine"
 import { abortParseMarkdown, markdownWorkerDisposed, startParseMarkdown } from "./markdown-worker"
-import { localImagePath, localLinkPath } from "./markdown-image"
+import { localImagePath, localLink } from "./markdown-image"
 import type { MarkdownHTML } from "./markdown-worker-protocol"
 
 export type { MarkdownCacheEntry } from "./markdown-cache-machine"
@@ -49,7 +49,7 @@ const renderedFragments = new Map<string, Node>()
 
 if (typeof window !== "undefined" && purifier.isSupported) {
   const appLinks = new WeakMap<HTMLAnchorElement, string>()
-  const files = new WeakMap<HTMLAnchorElement, string>()
+  const files = new WeakMap<HTMLAnchorElement, NonNullable<ReturnType<typeof localLink>>>()
   const images = new WeakMap<HTMLImageElement, string>()
 
   const prose = new Set(
@@ -202,7 +202,9 @@ if (typeof window !== "undefined" && purifier.isSupported) {
     if (node instanceof HTMLAnchorElement) {
       // Local file links never navigate the document; the host decides how to open them.
       const href = node.getAttribute("href") ?? ""
-      const path = localLinkPath(href)
+      const path = localLink(href)
+
+      if (path === null) return node.removeAttribute("href")
 
       const protocol = URL.parse(href)?.protocol
 
@@ -258,7 +260,9 @@ if (typeof window !== "undefined" && purifier.isSupported) {
     const file = files.get(node)
 
     if (file) {
-      node.dataset.localLink = file
+      node.dataset.localLink = file.path
+
+      if (file.copy) node.dataset.copyPath = ""
       node.setAttribute("role", "link")
       node.tabIndex = 0
     }

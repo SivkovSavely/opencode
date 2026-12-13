@@ -157,28 +157,45 @@ export function localImagePath(source: string) {
  * query-only hrefs stay in-page; mailto and other schemes stay external. Line-range fragments
  * such as `#L42` and `#L42-L58` stay attached so the file viewer can select the target lines.
  */
-export function localLinkPath(href: string) {
+export function localLink(href: string) {
   const value = href.trim()
 
   if (!value || value.startsWith("#") || value.startsWith("?")) return
 
   const hashIndex = value.indexOf("#")
   const hash = hashIndex === -1 ? "" : value.slice(hashIndex)
-  const target = (value.split(/[?#]/, 1)[0] ?? "").replace(/\\|%5c/gi, "/")
+  const target = value.split(/[?#]/, 1)[0] ?? ""
+  const file = /^file:/i.test(target)
+
+  // Only literal slashes delimit an authority. An encoded slash must not turn a host into a local path.
+  if (file && !/^file:(?:\/(?!\/)|\/\/(?:localhost)?\/)/i.test(target)) return null
   // `app.tsx:42` is a file and line, not a URL scheme. The `.` or `/` keeps `tel:5551234` external.
   const cited = parsePathLineSuffix(target)
-  const line = cited.path !== target && /[./]/.test(cited.path) ? cited : undefined
-  const base = localImagePath(line?.path ?? target)
+  const line = cited.path !== target && /[./\\]|%2f|%5c/i.test(cited.path) ? cited : undefined
+  const source = line?.path ?? target
+  const machine = !file && isMachinePath(source.replace(/%5c|%2f/gi, "/"))
 
-  if (!base) return
+  if (!file && !machine && /^[a-z][a-z\d+.-]*:/i.test(source) && !/^[a-z]:(?:[/\\]|%5c|%2f)/i.test(source)) return
+
+  // Invalid local targets must lose href too. URL parsing would erase controls and parents before validation.
+  if (/[\x00-\x1f\x7f-\x9f]/.test(href)) return null
+
+  const decoded = decodePath(file ? source.replace(/^file:(?:\/\/(?:localhost)?)?/i, "") : source)
+
+  if (!decoded || /^[\\/]{2}|[\x80-\x9f]/.test(decoded)) return null
+  const path = file ? decoded.replace(/^\/([a-z]:[/\\])/i, "$1") : decoded
+  const windows = /^[a-z]:[/\\]/i.test(path) || (machine && /^[^:]+:[a-z]:[/\\]/i.test(path))
+  const base = windows || (line && !path.startsWith("/") && !machine) ? path.replaceAll("\\", "/") : path
 
   if (line?.selection) {
     const range = line.selection.end === line.selection.start ? "" : `-L${line.selection.end}`
 
-    return `${base}#L${line.selection.start}${range}`
+    return { path: `${base}#L${line.selection.start}${range}`, copy: false }
   }
 
-  return `${base}${isLineRangeHash(hash) ? hash : ""}`
+  if (isLineRangeHash(hash)) return { path: base + hash, copy: false }
+
+  return { path: base, copy: !machine }
 }
 
 function decodePath(value: string) {

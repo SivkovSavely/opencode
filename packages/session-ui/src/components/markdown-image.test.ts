@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, jest, test } from "bu
 import {
   createMarkdownImages,
   localImagePath,
-  localLinkPath,
+  localLink,
   mediaFolderPath,
   mediaMentionPath,
   mediaMentions,
@@ -11,6 +11,7 @@ import {
 
 test.each([
   ["./out/report.html", "./out/report.html"],
+  ["D:%2Fsrc%2Fname%23L4%3Fx%2520?query#anchor", "D:/src/name#L4?x%20"],
   ["docs/guide.md#usage", "docs/guide.md"],
   ["src/app.ts#L42", "src/app.ts#L42"],
   ["src/app.ts#L42-L58", "src/app.ts#L42-L58"],
@@ -25,13 +26,32 @@ test.each([
   ["lnx:/home/me/src/app.ts:42", "lnx:/home/me/src/app.ts#L42"],
   ["win:C:\\Users\\me\\a%20b.png", "win:C:/Users/me/a b.png"],
 ])("recognizes local link %s", (href, path) => {
-  expect(localLinkPath(href)).toBe(path)
+  expect(localLink(href)?.path).toBe(path)
 })
+
+test.each([
+  "file:relative",
+  "file://%2Fserver/share",
+  "file://%5Cserver/share",
+  "file://localhost%2Fserver/share",
+  "file:///%2Fserver/share",
+  "a%C2%80",
+  "bad\t",
+  "file:///x%0a/../a",
+  "%2F%5Cshare",
+  "bad%",
+  "file://host/a",
+  "\\\\host\\x",
+  "//host/share",
+  "%2f%2fhost",
+  "file:////host",
+  "bad%00",
+])("rejects unsafe local link %s", (href) => expect(localLink(href)).toBeNull())
 
 test.each(["#section", "?query", "https://example.com/report.html", "mailto:dev@example.com", "tel:5551234", "", "  "])(
   "keeps non-local link %s",
   (href) => {
-    expect(localLinkPath(href)).toBeUndefined()
+    expect(localLink(href)).toBeUndefined()
   },
 )
 

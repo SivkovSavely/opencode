@@ -205,6 +205,7 @@
 
   a[data-local-link] {
     cursor: pointer;
+    overflow-wrap: anywhere;
   }
 
   a[data-app-link][role="link"][tabindex="0"] {

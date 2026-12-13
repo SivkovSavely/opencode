@@ -25,6 +25,7 @@ test("guide IDs are unique, cover surviving features and have complete English c
     area: "composer",
     surfaces: ["Web", "Desktop"],
   })
+  expect(catalogue.find((entry) => entry.ids[0] === "F055")?.surfaces).toEqual(["Web"])
   expect(catalogue.find((entry) => entry.ids[0] === "F057")).toMatchObject({
     area: "sessions",
     change: "altered",

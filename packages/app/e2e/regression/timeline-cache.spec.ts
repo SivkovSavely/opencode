@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test"
 import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
 import { timelinePresets } from "@opencode/session-ui/timeline/detail"
-import { expected, messages } from "../utils/markdown-sessions"
+import { expected, messages, openMarkdownPaths } from "../utils/markdown-sessions"
 import { expectPath, holdRoute, seed, sessionHref, type SeedInput } from "../utils/app"
 import type { MockServerConfig } from "../utils/mock-server"
 import { fixture, installTimelineSettings, mockStressTimeline } from "../utils/session-fixture"
@@ -97,6 +97,72 @@ test("paints cold and warm session tabs at the latest message", async ({ page })
   expect(Math.abs(warmPaint.bottomError ?? Infinity)).toBeLessThanOrEqual(1)
   await expectAtTail(page, fixture.expected.targetMessageIDs.at(-1)!)
   expect(await warm.stop()).toBe(0)
+})
+
+test("F055 identical Markdown copies once per click or Enter against the owning session", async ({ page }) => {
+  const paths = await openMarkdownPaths(page)
+  const local = paths.link("Local source")
+  const north = "C:/OpenCode/North/lib/a#b%20.ts"
+  const south = "C:/OpenCode/South/lib/a#b%20.ts"
+  await local.click()
+  await expect.poll(paths.read).toBe(north)
+  await expectPath(page, sessionHref("ses_paths_North"))
+  await tab(page, "ses_paths_South").click()
+  await expectPath(page, sessionHref("ses_paths_South"))
+  await expect(page.locator('[data-timeline-part-id="msg_reply_ses_paths_South:text:0"]')).toBeInViewport()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await local.focus()
+  await expect(local).toBeFocused()
+  await local.press("Enter")
+  await expect.poll(paths.read).toBe(south)
+  expect(await paths.writes()).toEqual([north, south])
+  expect(paths.reads).toEqual([])
+  await expectPath(page, sessionHref("ses_paths_South"))
+})
+
+test("F055 selection, repeated Enter and middle click leave the clipboard alone", async ({ page }) => {
+  const paths = await openMarkdownPaths(page)
+  const local = paths.link("Local source")
+  await local.focus()
+  await local.dispatchEvent("keydown", { key: "Enter", repeat: true })
+  await local.click({ button: "middle" })
+  await local.evaluate((link) => window.getSelection()?.selectAllChildren(link))
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("Local source")
+  await local.dispatchEvent("click", { button: 0 })
+  expect(await paths.writes()).toEqual([])
+  expect(await paths.read()).toBe("original clipboard")
+  expect(paths.reads).toEqual([])
+})
+
+test("F055 clipboard denial reports failure only after settlement without opening the file", async ({ page }) => {
+  const paths = await openMarkdownPaths(page)
+  await paths.hold()
+  await paths.link("Local source").click()
+  await expect.poll(paths.writes).toEqual(["C:/OpenCode/North/lib/a#b%20.ts"])
+  const failure = page.getByText("Couldn't copy the path to the clipboard", { exact: true })
+  await expect(failure).toHaveCount(0)
+  await expect(page.getByText("Copied", { exact: true })).toHaveCount(0)
+  await paths.reject()
+  await expect(failure).toBeVisible()
+  expect(await paths.read()).toBe("original clipboard")
+  expect(paths.reads).toEqual([])
+  await expectPath(page, sessionHref("ses_paths_North"))
+})
+
+test("F055 external links and native line citations open without copying", async ({ page, context }) => {
+  const paths = await openMarkdownPaths(page)
+  await context.route("https://docs.invalid/**", (route) => route.fulfill({ contentType: "text/html", body: "Guide" }))
+  const opened = context.waitForEvent("page")
+  await paths.link("External docs").click()
+  const external = await opened
+  await expect(external).toHaveURL("https://docs.invalid/guide")
+  expect(await external.evaluate(() => window.opener === null)).toBe(true)
+  await external.close()
+  await page.bringToFront()
+  await paths.link("Line reference").click()
+  await expect.poll(() => paths.reads).toContain("src/reference.ts")
+  expect(await paths.writes()).toEqual([])
+  expect(await paths.read()).toBe("original clipboard")
 })
 
 test("reloads a transcript only after inline file links have their final styling", async ({ page }) => {

@@ -1,5 +1,70 @@
 import type { SessionMessageInfo } from "@opencode/client/promise"
+import type { Page } from "@playwright/test"
 import { fixture } from "./session-fixture"
+import { openSession } from "./workspace"
+
+export async function openMarkdownPaths(page: Page) {
+  const reads: string[] = []
+
+  const sessions = ["North", "South"].map((title) => ({
+    id: `ses_paths_${title}`,
+    title,
+    directory: `C:/OpenCode/${title}`,
+  }))
+
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  await openSession(page, {
+    name: "North",
+    sessions,
+    fileContent: (path) => {
+      reads.push(path)
+
+      return "first line\ncited line\n"
+    },
+    pageMessages: (id) => ({
+      items: [
+        { id: `msg_request_${id}`, type: "user", text: "Show paths", time: { created: 1 } },
+        {
+          id: `msg_reply_${id}`,
+          type: "assistant",
+          agent: "build",
+          model: { id: "test", providerID: "opencode" },
+          time: { created: 2, completed: 3 },
+          content: [
+            {
+              type: "text",
+              text: "[Local source](./src/../lib/a%23b%2520.ts?view=1#notes) [Line reference](src/reference.ts#L2) [External docs](https://docs.invalid/guide)",
+            },
+          ],
+        },
+      ],
+    }),
+  })
+
+  const clipboard = await page.evaluateHandle(async () => {
+    const write = navigator.clipboard.writeText.bind(navigator.clipboard)
+    await write("original clipboard")
+    const writes: string[] = []
+    const denial = Promise.withResolvers<void>()
+    const state = { writes, denial, deny: false }
+    navigator.clipboard.writeText = (text) => {
+      writes.push(text)
+
+      return state.deny ? denial.promise : write(text)
+    }
+
+    return state
+  })
+
+  return {
+    reads,
+    link: (name: string) => page.locator('[data-component="markdown"] a:visible').filter({ hasText: name }),
+    read: () => page.evaluate(() => navigator.clipboard.readText()),
+    writes: () => clipboard.evaluate((state) => state.writes),
+    hold: () => clipboard.evaluate((state) => (state.deny = true)),
+    reject: () => clipboard.evaluate((state) => state.denial.reject(new DOMException("Denied", "NotAllowedError"))),
+  }
+}
 
 // Two long sessions (source, target) of 200 exchanges each, ending in formatted markdown answers.
 const exchanges = 200

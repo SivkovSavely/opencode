@@ -161,6 +161,21 @@ export function PluginLinks(props: ParentProps<{ session: MountedSession; active
   const host = usePluginHost()
   const markdown = useMarkdown()
   const desktop = usePlatform().platform === "desktop"
+  const language = useLanguage()
+
+  const pathCopy = createMemo(() => {
+    if (desktop) return
+    const owner = props.session
+    const active = props.active !== false
+
+    return {
+      directory: owner.directory,
+      report(copied: boolean) {
+        if (!active || props.active === false || props.session !== owner) return
+        showToast({ title: language.t(copied ? "common.copied" : "session.path.copyFailed") })
+      },
+    }
+  })
 
   // Checks untracked: markdown calls this inside its render effect, which must not follow the routed session.
   const localFileExists = createLinkCheck(
@@ -171,6 +186,7 @@ export function PluginLinks(props: ParentProps<{ session: MountedSession; active
   const Links = (inner: ParentProps<{ codeBlocks: MarkdownCodeBlocks | false }>) => (
     <MarkdownProvider
       appLinks={desktop}
+      pathCopy={pathCopy()}
       readImage={markdown?.readImage}
       openLocalFile={(href) => void host.links.open({ href, session: props.session })}
       localFileExists={localFileExists}

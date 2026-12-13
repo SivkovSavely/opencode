@@ -1217,6 +1217,7 @@ export const dict = {
   "session.header.reveal.fileExplorer": "Reveal in File Explorer",
   "session.header.reveal.containingFolder": "Open containing folder",
   "session.location.copyPath": "Copy path",
+  "session.path.copyFailed": "Couldn't copy the path to the clipboard",
   "session.location.copyBranch": "Copy branch name",
   "session.location.noBranch": "No branch",
 

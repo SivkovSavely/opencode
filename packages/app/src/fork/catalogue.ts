@@ -119,6 +119,13 @@ export const catalogue = [
     area: "composer",
   },
   {
+    ids: ["F055"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web"],
+    area: "sessions",
+  },
+  {
     ids: ["F057"],
     change: "altered",
     implementation: "source",
@@ -401,6 +408,13 @@ export const copy = {
     "This client remembers one height for new drafts and another for sessions. After the first send, the composer uses the session height. A smaller panel limits the visible height without overwriting your preference.",
   "fork.F054.usage":
     "Drag the top handle. A draft grows around its center, while a session grows upward. Focus the handle and use Up or Down for 16-pixel steps, Home for the minimum or End for the maximum. Press Enter or double-click the handle to restore automatic sizing for that category only.",
+
+  "fork.F055.title": "Copy local paths from Markdown links",
+  "fork.F055.upstream": "v2.5.1 opens local file links from Markdown instead of copying their paths.",
+  "fork.F055.change":
+    "In Web, ordinary local Markdown links copy the absolute path. Web resolves relative paths using the directory of the session containing the link, not the active tab. Citations, external links and file previews keep their usual actions. Desktop is unchanged.",
+  "fork.F055.usage":
+    "Click a link or focus it and press Enter. In a session rooted at /project, a link to src/main.ts copies /project/src/main.ts. If the clipboard write fails, Web reports the error without opening the file.",
 
   "fork.F057.title": "Pause and resume following the transcript",
   "fork.F057.upstream":
