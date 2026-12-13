@@ -23,6 +23,7 @@ export default function NewSessionPage(props: { draftId: string }) {
   )
 
   const workspace = createNewSessionWorkspaceController({
+    draftID: props.draftId,
     selectedWorktree: () => draftTab()?.worktree,
     selectedBranch: () => draftTab()?.branch,
     setSelectedWorktree: (worktree) => {
@@ -58,7 +59,19 @@ export default function NewSessionPage(props: { draftId: string }) {
     start,
   })
 
-  const model = createComposerModel(composer.adapter)
+  const model = createComposerModel({
+    ...composer.adapter,
+    capture: () => {
+      if (!workspace.selection.reconfirm()) return composer.adapter.capture?.() ?? composer.adapter.start
+
+      return async () => {
+        location({ project: project.selected() })
+
+        return undefined
+      }
+    },
+  })
+
   useComposerCommands({ model: composer.model })
 
   const project = createPromptProjectController({ controls: composer.project })

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { transitionDestination } from "./destination-machine"
 import {
   cycleNewSessionWorktree,
   resolveNewSessionBranch,
@@ -7,6 +8,20 @@ import {
 } from "./controller"
 
 describe("new session workspace selection", () => {
+  test("an explicit checkout at the inherited path needs confirmation even if its owner returns", () => {
+    const directory = "/linked"
+    const owner = { scope: "local", project: "original", root: "/repo" }
+    const refresh = { type: "refresh", directory, source: directory, owner, inventory: [{ directory }] } as const
+    const inherited = transitionDestination({ type: "default" }, { ...refresh, inventory: [] })
+    expect(inherited.type).toBe("default")
+    const choice = transitionDestination(inherited, { type: "choose", directory })
+    const selected = transitionDestination(choice, refresh)
+    const changed = transitionDestination(selected, { ...refresh, owner: { ...owner, project: "replacement" } })
+    expect(changed.type).toBe("reconfirm")
+    expect(transitionDestination(changed, refresh).type).toBe("reconfirm")
+    expect(transitionDestination(changed, { type: "choose", directory }).type).toBe("selected")
+  })
+
   test.each([
     {
       name: "the explicitly requested draft directory without a workspace bar",

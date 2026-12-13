@@ -262,6 +262,7 @@ function NewSessionLocation(props: {
   onCleanup(() => dispatchCheckout({ type: "disposed" }))
 
   const label = () => {
+    if (props.workspace.selection.reconfirm()) return language.t("session.new.workspace.reconfirm")
     const checkout = props.workspace.bar.checkout()
 
     return checkout && (checkout.branch || language.t("session.location.noBranch"))

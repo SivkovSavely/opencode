@@ -18,6 +18,7 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Location } from "@opencode/schema/location"
+import { Model } from "@opencode/schema/model"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -97,7 +98,8 @@ it.live(
           aiClient.replace(TestAI.layer(llm)),
           SessionRunnerModel.node.replace(
             Layer.succeed(SessionRunnerModel.Service, {
-              select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+              select: () =>
+                Effect.succeed({ info: Model.Info.default(model.ref.providerID, model.ref.id), variant: model.ref.variant }),
               resolve: () => Effect.succeed(model),
             }),
           ),

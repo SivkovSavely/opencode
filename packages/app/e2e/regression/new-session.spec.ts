@@ -1293,7 +1293,7 @@ for (const mode of ["prompt", "command", "shell"] as const) {
   })
 }
 
-test("the workspace selector recovers after inventory removal and submits to Local", async ({ page }) => {
+test("the workspace selector requires reconfirmation after inventory removal and accepts explicit Local", async ({ page }) => {
   const root = "C:/OpenCode/InventoryRecovery"
   const removed = `${root}/.worktrees/removed`
   const added = `${root}/.worktrees/added`
@@ -1326,6 +1326,7 @@ test("the workspace selector recovers after inventory removal and submits to Loc
   await checkoutOption(page, removed).click()
   await expect(path).toHaveText(removed)
   await expect(screen.getByText("branch-removed", { exact: true })).toBeVisible()
+  await view.editor.fill("Use Local after inventory recovery")
 
   const cached = page.waitForResponse(
     (response) => response.url() === inventoryURL && response.request().method() === "GET",
@@ -1355,7 +1356,13 @@ test("the workspace selector recovers after inventory removal and submits to Loc
     refresh.release()
   }
 
-  await expect(newSessionWorktree(page)).toHaveText("main")
+  await expect(newSessionWorktree(page)).toHaveText("Choose destination again")
+  await expect(path).toHaveText(removed)
+  await submit(page).click()
+  await expect(checkoutOption(page, added)).toBeVisible()
+  await expect(checkoutOption(page, removed)).toHaveCount(0)
+  expect(locations).toEqual([])
+  await checkoutOption(page, root).click()
   await expect(path).toHaveText(root)
   await expect(screen.getByText("main", { exact: true })).toBeVisible()
 
@@ -1378,7 +1385,7 @@ test("the workspace selector recovers after inventory removal and submits to Loc
   await checkoutOption(page, root).click()
   await expect(newSessionWorktree(page)).toHaveText("main")
   await expect(view.editor).toBeEditable()
-  await view.editor.fill("Use Local after inventory recovery")
+  await expect(view.editor).toHaveJSProperty("innerText", "Use Local after inventory recovery")
   await submit(page).click()
   await expect.poll(() => locations).toEqual([{ directory: root }])
   await expect.poll(() => prompts).toEqual(["Use Local after inventory recovery"])

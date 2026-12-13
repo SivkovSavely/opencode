@@ -5,6 +5,51 @@ import { createRoot } from "solid-js"
 import { createWorktree } from "./create"
 
 describe("worktree creation", () => {
+  test.each(["linked", "owner changed", "source returned"])("F015 New from a linked folder: %s", async (scenario) => {
+    const source = { id: "proj_linked", directory: "/linked", canonical: "/primary" }
+    const requests: Request[] = []
+
+    const api = OpenCode.make({
+      baseUrl: "http://fixture.invalid",
+      fetch: Object.assign(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init)
+          requests.push(request)
+
+          if (request.method === "POST")
+            return Response.json({ directory: scenario === "source returned" ? "/linked" : "/actual" })
+
+          const directory = new URL(request.url).searchParams.get("location[directory]")
+          const canonical = scenario === "owner changed" ? "/clone" : source.canonical
+
+          return Response.json({ directory, project: { ...source, directory, canonical } })
+        },
+        { preconnect() {} },
+      ),
+    })
+
+    await createRoot(async (dispose) => {
+      const data = createData({
+        api: () => api,
+        directory: "/linked/sub",
+        event: { on: () => () => {}, listen: () => () => {} },
+      })
+
+      try {
+        const result = createWorktree({ api, data, directory: "/linked/sub", project: source })
+
+        if (scenario === "linked") expect(await result).toBe("/actual")
+        else await expect(result).rejects.toBeDefined()
+        expect(requests.some((item) => item.method === "DELETE")).toBe(false)
+        expect(await requests.find((item) => item.method === "POST")?.json()).toEqual({
+          projectID: source.id,
+          from: "/linked",
+        })
+      } finally {
+        dispose()
+      }
+    })
+  })
   test("F015 waits for destination bootstrap after the checkout response", async () => {
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
@@ -20,7 +65,7 @@ describe("worktree creation", () => {
           entered.resolve()
           await release.promise
 
-          return Response.json({ directory: "/ready", project })
+          return Response.json({ directory: "/ready", project: { ...project, directory: "/ready" } })
         },
         { preconnect() {} },
       ),
@@ -81,7 +126,7 @@ describe("worktree creation", () => {
                 : new Response(null, { status: 204 })
 
             return failure === "cancel"
-              ? Response.json({ directory: "/owned-created", project })
+              ? Response.json({ directory: "/owned-created", project: { ...project, directory: "/owned-created" } })
               : Response.json({ message: "bootstrap failed" }, { status: 500 })
           },
           { preconnect() {} },
@@ -155,7 +200,9 @@ describe("worktree creation", () => {
 
           if (request.method === "POST") return Response.json({ directory: "/created" })
 
-          return Response.json({ directory: new URL(request.url).searchParams.get("location[directory]"), project })
+          const directory = new URL(request.url).searchParams.get("location[directory]")
+
+          return Response.json({ directory, project: directory === "/created" ? { ...project, directory } : project })
         },
         { preconnect() {} },
       ),
@@ -189,7 +236,10 @@ describe("worktree creation", () => {
             request.method === "GET" ? [new URL(request.url).searchParams.get("location[directory]")] : [],
           ),
         ).toEqual(input.cached ? ["/created"] : [input.directory, "/created"])
-        expect(data.location.info({ directory: "/created" })).toEqual({ directory: "/created", project })
+        expect(data.location.info({ directory: "/created" })).toEqual({
+          directory: "/created",
+          project: { ...project, directory: "/created" },
+        })
         const count = requests.length
         await data.location.syncInfo({ directory: "/created" })
         expect(requests).toHaveLength(count)

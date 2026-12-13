@@ -325,7 +325,7 @@ describe.concurrent("Worktree", () => {
     }),
   )
 
-  it.live("rolls back a worktree when the start command fails", () =>
+  it.live("preserves failed startup output until explicit worktree removal", () =>
     Effect.gen(function* () {
       const input = yield* setup()
       const worktree = yield* fixtureWorktree()
@@ -334,12 +334,18 @@ describe.concurrent("Worktree", () => {
       const parent = abs(path.join(temp, path.basename(input.root.path) + "-worktree-setup-failed"))
       const target = abs(path.join(parent, "worktree"))
       yield* Effect.addFinalizer(() => Effect.promise(() => fs.rm(parent, { recursive: true, force: true })))
-      yield* projects.update({ projectID: input.projectID, commands: { start: "exit 23" } })
+      yield* projects.update({
+        projectID: input.projectID,
+        commands: { start: `bun -e "await Bun.write('setup.log', 'partial'); process.exit(23)"` },
+      })
       const before = yield* worktree.list()
 
       const error = yield* worktree.create({ directory: parent, name: "worktree" }).pipe(Effect.flip)
 
       expect(error).toBeInstanceOf(AppProcess.AppProcessError)
+      expect(error).toMatchObject({ exitCode: 23 })
+      expect(yield* Effect.promise(() => Bun.file(path.join(target, "setup.log")).text())).toBe("partial")
+      yield* worktree.remove({ directory: target, force: true })
       expect(yield* worktree.list()).toEqual(before)
       expect(yield* Effect.promise(() => fs.stat(target).then(() => true, () => false))).toBe(false)
     }),
@@ -449,6 +455,156 @@ describe.concurrent("Worktree", () => {
         created.directory,
         created.directory,
       ])
+    }),
+  )
+
+  for (const replacement of ["clone", "foreign link", "symlink", "copied registration", "clone after primary loss"]) {
+    it.live(`F015 rejects a managed checkout replaced by a ${replacement}`, () =>
+      Effect.gen(function* () {
+        const input = yield* setup()
+        const trees = yield* fixtureWorktree()
+        const parent = abs((yield* tmpdirScoped()).path)
+        const { directory } = yield* trees.create({ directory: parent, name: "managed" })
+        const foreign = path.join(parent, "foreign")
+        yield* Effect.promise(async () => {
+          const saved = path.join(parent, "saved")
+          await $`git worktree move ${directory} ${saved}`.cwd(input.sourceDirectory).quiet()
+          if (replacement === "symlink") return fs.symlink(input.sourceDirectory, directory, "junction")
+          if (replacement === "copied registration") {
+            await fs.mkdir(directory)
+            return fs.copyFile(path.join(saved, ".git"), path.join(directory, ".git"))
+          }
+          if (replacement.startsWith("clone")) {
+            await $`git clone --no-hardlinks ${input.sourceDirectory} ${directory}`.quiet()
+            if (replacement === "clone after primary loss") await fs.rm(input.sourceDirectory, { recursive: true })
+            return
+          }
+          await $`git clone --no-hardlinks ${input.sourceDirectory} ${foreign}`.quiet()
+          await $`git worktree add --detach ${directory} HEAD`.cwd(foreign).quiet()
+        })
+        const create = yield* Effect.exit(trees.create({ from: directory, directory: parent, name: "child" }))
+        const remove = yield* Effect.exit(trees.remove({ directory, force: true }))
+        expect([Exit.isFailure(create), Exit.isFailure(remove)]).toEqual([true, true])
+        expect(yield* Effect.promise(() => fs.readdir(parent))).not.toContain("child")
+        expect(yield* Effect.promise(() => fs.readdir(directory))).toContain(".git")
+        expect(yield* stored(input.projectID)).toContainEqual({ directory, strategy: "git" })
+      }),
+    )
+  }
+
+  it.live("F015 upgrades legacy managed links only from the trusted primary", () =>
+    Effect.gen(function* () {
+      const input = yield* setup()
+      const trees = yield* fixtureWorktree()
+      const parent = abs((yield* tmpdirScoped()).path)
+      const clone = abs(path.join(parent, "clone"))
+      const source = abs(path.join(parent, "source"))
+      const direct = abs(path.join(parent, "direct"))
+      const swapped = abs(path.join(parent, "swapped"))
+      yield* Effect.promise(async () => {
+        await $`git clone --no-hardlinks ${input.sourceDirectory} ${clone}`.quiet()
+        await $`git worktree add --detach ${source} HEAD`.cwd(input.sourceDirectory).quiet()
+        await $`git worktree add --detach ${direct} HEAD`.cwd(input.sourceDirectory).quiet()
+        await $`git worktree add --detach ${swapped} HEAD`.cwd(clone).quiet()
+      })
+      yield* input.db
+        .insert(WorktreeTable)
+        .values([
+          { project_id: input.projectID, directory: clone },
+          ...[source, direct, swapped].map((directory) => ({
+            project_id: input.projectID,
+            directory,
+            strategy: Worktree.StrategyID.make("git"),
+          })),
+        ])
+        .run()
+        .pipe(Effect.orDie)
+
+      expect(yield* trees.create({ from: swapped, directory: parent, name: "wrong" }).pipe(Effect.flip)).toBeInstanceOf(
+        Worktree.InvalidDirectoryError,
+      )
+      expect(yield* trees.remove({ directory: swapped, force: true }).pipe(Effect.flip)).toBeInstanceOf(
+        Worktree.InvalidDirectoryError,
+      )
+      const child = yield* trees.create({ from: source, directory: parent, name: "child" })
+      yield* trees.remove({ directory: direct, force: false })
+      expect(yield* Effect.promise(() => fs.readdir(parent))).not.toContain("direct")
+      expect(yield* Effect.promise(() => fs.readdir(swapped))).toContain(".git")
+      yield* trees.remove({ directory: child.directory, force: false })
+      // The upgraded link retains its original owner even if the project's primary changes.
+      yield* input.db
+        .update(ProjectTable)
+        .set({ worktree: clone })
+        .where(eq(ProjectTable.id, input.projectID))
+        .run()
+        .pipe(Effect.orDie)
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const context = yield* Layer.build(worktreeLayer(clone, input.projectID, database, bus, parent))
+      yield* Context.get(context, Worktree.Service).remove(
+        { projectID: input.projectID, directory: source, force: false },
+        Context.get(context, WorktreeStrategies.Service),
+      )
+      expect(yield* Effect.promise(() => fs.readdir(parent))).not.toContain("source")
+    }),
+  )
+
+  it.live("F015 refuses an owner swap between registered clones of the same project", () =>
+    Effect.gen(function* () {
+      const input = yield* setup()
+      const trees = yield* fixtureWorktree()
+      const parent = abs((yield* tmpdirScoped()).path)
+      const clone = abs(path.join(parent, "clone"))
+      const saved = path.join(parent, "saved")
+      yield* Effect.promise(() => $`git clone --no-hardlinks ${input.sourceDirectory} ${clone}`.quiet())
+      yield* input.db.insert(WorktreeTable).values({ project_id: input.projectID, directory: clone }).run().pipe(Effect.orDie)
+      const { directory } = yield* trees.create({ directory: parent, name: "managed" })
+      yield* Effect.promise(async () => {
+        await $`git worktree move ${directory} ${saved}`.cwd(input.sourceDirectory).quiet()
+        await $`git worktree add --detach ${directory} HEAD`.cwd(clone).quiet()
+        await Bun.write(path.join(directory, "notes"), "keep")
+      })
+      yield* trees.refresh()
+      const create = yield* Effect.exit(trees.create({ from: directory, directory: parent, name: "child" }))
+      const remove = yield* Effect.exit(trees.remove({ directory, force: true }))
+      expect([Exit.isFailure(create), Exit.isFailure(remove)]).toEqual([true, true])
+      expect(yield* Effect.promise(() => fs.readdir(parent))).not.toContain("child")
+      expect(yield* Effect.promise(() => Bun.file(path.join(directory, "notes")).text())).toBe("keep")
+      expect(yield* trees.list()).toContainEqual({ directory, strategy: Worktree.StrategyID.make("git") })
+
+      yield* Effect.promise(async () => {
+        await $`git worktree move ${directory} ${path.join(parent, "external")}`.cwd(clone).quiet()
+        await $`git worktree move ${saved} ${directory}`.cwd(input.sourceDirectory).quiet()
+      })
+      yield* trees.remove({ directory, force: false })
+      const next = yield* trees.create({ from: clone, directory: parent, name: "managed" })
+      expect(next.directory).toBe(directory)
+      const child = yield* trees.create({ from: next.directory, directory: parent, name: "child" })
+      yield* trees.remove({ directory: child.directory, force: false })
+      yield* trees.remove({ directory, force: false })
+    }),
+  )
+
+  it.live("F015 uses advanced committed linked HEAD unless a branch overrides it", () =>
+    Effect.gen(function* () {
+      const input = yield* setup()
+      const trees = yield* fixtureWorktree()
+      const directory = abs((yield* tmpdirScoped()).path)
+      const source = yield* trees.create({ directory, name: "source" })
+      yield* Effect.promise(async () => {
+        await $`git branch preview`.cwd(input.sourceDirectory).quiet()
+        await $`git worktree repair --relative-paths ${source.directory}`.cwd(input.sourceDirectory).quiet()
+        await Bun.write(path.join(source.directory, "file"), "committed")
+        await $`git add file`.cwd(source.directory).quiet()
+        await $`git commit -m advance`.cwd(source.directory).quiet()
+        await Bun.write(path.join(source.directory, "file"), "dirty")
+      })
+      const current = yield* trees.create({ directory, from: source.directory, name: "current" })
+      const preview = yield* trees.create({ directory, from: source.directory, name: "explicit", branch: "preview" })
+      expect(yield* Effect.promise(() => Bun.file(path.join(current.directory, "file")).text())).toBe("committed")
+      expect(yield* Effect.promise(() => $`git rev-parse HEAD`.cwd(preview.directory).text())).toBe(
+        yield* Effect.promise(() => $`git rev-parse HEAD`.cwd(input.sourceDirectory).text()),
+      )
     }),
   )
 

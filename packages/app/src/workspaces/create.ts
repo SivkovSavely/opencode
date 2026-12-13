@@ -1,6 +1,24 @@
 import type { LocationGetOutput, OpenCodeClient } from "@opencode/client/promise"
 import type { Data } from "@opencode/client/solid"
 
+export class PlacementError extends Error {}
+
+export function verifyPlacement(
+  location: LocationGetOutput | undefined,
+  directory: string,
+  project: LocationGetOutput["project"],
+  root = directory,
+) {
+  if (
+    !location ||
+    location.directory !== directory ||
+    location.project.id !== project.id ||
+    location.project.canonical !== project.canonical ||
+    location.project.directory !== root
+  )
+    throw new PlacementError(directory)
+}
+
 export class WorktreeCleanupError extends Error {
   constructor(
     readonly directory: string,
@@ -25,9 +43,12 @@ export async function createWorktree(input: {
 
   const created = await input.api.worktree.create({
     projectID: project.id,
-    from: project.canonical,
+    from: input.branch ? project.canonical : project.directory,
     branch: input.branch,
   })
+
+  if (!created.directory || [input.directory, project.directory, project.canonical].includes(created.directory))
+    throw new PlacementError(created.directory)
 
   // Populate the client cache before the destination session mounts.
   await input.data.location.syncInfo({ directory: created.directory }).catch(async (cause) => {
@@ -38,6 +59,9 @@ export async function createWorktree(input: {
       })
     throw cause
   })
+
+  // A different checkout at the returned path is not ours to clean up.
+  verifyPlacement(input.data.location.info({ directory: created.directory }), created.directory, project)
 
   if (input.signal?.aborted) {
     await input.api.worktree

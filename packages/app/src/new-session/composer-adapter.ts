@@ -1,6 +1,8 @@
 import { Predicate } from "effect"
 import { base64Encode } from "@opencode/util/encode"
 import { Session } from "@opencode/schema/session"
+import type { LocationGetOutput } from "@opencode/client/promise"
+import type { Data } from "@opencode/client/solid"
 import { createEffect, createMemo, createSignal, onCleanup, startTransition, untrack } from "solid-js"
 import type { ComposerSession, NewSessionComposerAdapter } from "@/composer/adapter"
 import { serializePrompt } from "@/composer/prompt-parts"
@@ -12,7 +14,7 @@ import { useLocal } from "@/providers/models/selection"
 import { useData, useServer } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
 import { useTabs } from "@/shell/tabs/tabs"
-import { createWorktree, WorktreeCleanupError } from "@/workspaces/create"
+import { createWorktree, PlacementError, verifyPlacement, WorktreeCleanupError } from "@/workspaces/create"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { showToast } from "@/shell/notifications/toast"
 import type { DraftMcpControls } from "./mcp"
@@ -32,7 +34,9 @@ const PHASES = { "worktree.create": "worktree", "mcp.prepare": "mcp", "session.c
 type PreparedSession = {
   destination: string
   api: ReturnType<typeof useServerSDK>["api"]
-  id?: Session.ID
+  id: Session.ID
+  project?: LocationGetOutput["project"]
+  status: "reserved" | "dispatched" | "ambiguous" | "acknowledged"
   directory?: string
 }
 
@@ -55,9 +59,20 @@ export function createNewSessionStartStore() {
   }
 
   const dispatch = (event: NewSessionStartEvent) => {
-    const result = transitionNewSessionStart(untrack(state), event)
+    const current = untrack(state)
+    const result = transitionNewSessionStart(current, event)
 
-    if (result.state !== untrack(state)) commit(result)
+    if (result.state === current) return
+
+    if (
+      (event.type === "cancel" || event.type === "timed-out") &&
+      isNewSessionStartActive(current) &&
+      prepared?.id === current.sessionID &&
+      (prepared.status === "reserved" || (event.type === "cancel" && prepared.status === "dispatched"))
+    )
+      prepared = { ...prepared, id: Session.ID.create(), status: "reserved" }
+
+    commit(result)
   }
 
   onCleanup(() => dispatch({ type: "dispose" }))
@@ -66,10 +81,51 @@ export function createNewSessionStartStore() {
     view: createMemo(() => viewNewSessionStart(state())),
     dispatch,
     preparation: {
+      async create(
+        record: PreparedSession,
+        session: ReturnType<typeof useData>["session"],
+        input: Parameters<Data["session"]["create"]>[0] & { id: Session.ID; location: { directory: string } },
+        projectID: string,
+        signal: AbortSignal,
+        api: () => PreparedSession["api"],
+      ) {
+        const fresh = record.status === "reserved" && !session.get(input.id)
+        record.directory = input.location.directory
+        record.status = fresh ? "dispatched" : "ambiguous"
+
+        const created = await session.create(input).request
+
+        if (
+          created.id !== input.id ||
+          created.location.directory !== input.location.directory ||
+          created.projectID !== projectID
+        )
+          throw new PlacementError(input.location.directory)
+
+        if (signal.aborted) {
+          if (record.status !== "dispatched" || api() !== record.api) return
+
+          // Retire the ID before DELETE can race a retry. Explicit Stop already replaced it.
+          if (prepared === record) prepared = { ...record, id: Session.ID.create(), status: "reserved" }
+
+          await session.remove(input.id)
+
+          return
+        }
+
+        record.status = "acknowledged"
+      },
       forDestination(destination: string, api: PreparedSession["api"], owned: boolean): PreparedSession {
-        if (!owned) return { destination, api }
-        const record = prepared?.destination === destination && prepared.api === api ? prepared : { destination, api }
-        prepared = record
+        if (owned && prepared?.destination === destination && prepared.api === api) {
+          // Claim the timed-out request before any retry lookup yields to its late response.
+          if (prepared.status === "dispatched") prepared.status = "ambiguous"
+
+          return prepared
+        }
+
+        const record: PreparedSession = { destination, api, id: Session.ID.create(), status: "reserved" }
+
+        if (owned) prepared = record
 
         return record
       },
@@ -130,7 +186,7 @@ export function createNewSessionComposerAdapter(props: {
   }
 
   const destination = (worktree = props.worktree(), branch = props.branch()) =>
-    JSON.stringify([serverSDK.scope, location().ref.directory, props.root(), worktree, branch])
+    JSON.stringify([serverSDK.scope, location().ref.directory, worktree, branch])
 
   createEffect(() => {
     if (ownsPlacement()) props.start.preparation.invalidate(destination(), serverSDK.api)
@@ -139,9 +195,10 @@ export function createNewSessionComposerAdapter(props: {
   const capture = (): NewSessionComposerAdapter["start"] => {
     const api = serverSDK.api
     const scope = serverSDK.scope
-    const currentLocation = location().ref
+    const currentLocation = { ...location().ref }
     const projectDirectory = props.root()
-    const project = location().current?.project ?? data.location.info({ directory: projectDirectory })?.project
+    const source = location().current?.project ?? data.location.info(currentLocation)?.project
+    const project = source && { ...source }
     const worktree = props.worktree()
     const branch = props.branch()
     const mcp = props.mcp.capture()
@@ -153,8 +210,12 @@ export function createNewSessionComposerAdapter(props: {
     const draftSelection = () => JSON.stringify([local.agent.selected(), state.model.current()])
     const selected = draftSelection()
     const requested = destination(worktree, branch)
+
     // Disposed route accessors retain their old values. The live tab must still name this placement.
-    const stillCurrent = () => ownsPlacement() && serverSDK.api === api && destination() === requested
+    const stillCurrent = () =>
+      ownsPlacement() && serverSDK.api === api && destination() === requested && props.root() === projectDirectory
+
+    const stale = () => serverSDK.api !== api || (ownsPlacement() && destination() !== requested)
 
     const createdSession = (id: Session.ID, directory: string): ComposerSession => ({
       id,
@@ -170,23 +231,23 @@ export function createNewSessionComposerAdapter(props: {
     return async (selection, submission, message, options) => {
       const signal = options?.signal
 
-      if (signal?.aborted) return
-      // If metadata was still loading at send, resolve Main on the captured server and route, not the current screen.
-
-      const sourceProject =
-        project ??
-        (worktree === "main" ? (await api.location.get({ location: currentLocation }, { signal })).project : undefined)
-
-      if (signal?.aborted) return
-      // Late results update only this captured record, never the current cache for a different destination.
+      if (signal?.aborted || stale() || !worktree) return
+      // Bind retries to the original owner, not to mutable resolution metadata.
       const owned = stillCurrent()
       const existing = props.start.preparation.forDestination(requested, api, owned)
-      const defer = options?.deferPromotion || !owned
 
-      const directory =
-        existing.directory ?? (worktree === "main" ? (sourceProject?.canonical ?? projectDirectory) : worktree)
+      const sourceProject =
+        existing.project ?? project ?? (await api.location.get({ location: currentLocation }, { signal })).project
 
-      const sessionID = existing.id ?? Session.ID.create()
+      if (signal?.aborted || stale()) return
+
+      existing.project = sourceProject
+
+      const defer = options?.deferPromotion || !owned || !stillCurrent()
+
+      const directory = existing.directory ?? (worktree === "main" ? sourceProject.canonical : worktree)
+
+      const sessionID = existing.id
       const settled = Promise.withResolvers<Started>()
 
       const promote = (id: Session.ID, directory: string, copyDraft: boolean) =>
@@ -242,7 +303,9 @@ export function createNewSessionComposerAdapter(props: {
           type: "start",
           sessionID,
           workspace:
-            directory === "create" ? { type: "new", projectDirectory, branch } : { type: "existing", directory },
+            directory === "create"
+              ? { type: "new", projectDirectory: currentLocation.directory, branch }
+              : { type: "existing", directory },
           mcp,
           toggling: directory !== "create" && props.mcp.toggling(directory),
         },
@@ -291,6 +354,30 @@ export function createNewSessionComposerAdapter(props: {
             }
 
             await pending?.ready
+
+            if (
+              effect.type === "mcp.prepare" ||
+              effect.type === "session.create" ||
+              effect.type === "worktree.create"
+            ) {
+              if (ended.signal.aborted) return
+
+              if (stale()) return cancel()
+
+              const target = effect.type === "worktree.create" ? currentLocation.directory : effect.directory
+              const root = target === currentLocation.directory ? sourceProject.directory : target
+
+              try {
+                const fresh = await api.location.get({ location: { directory: target } }, { signal: ended.signal })
+                verifyPlacement(fresh, target, sourceProject, root)
+              } catch (error) {
+                const type = `${PHASES[effect.type]}.failed` as const
+
+                return props.start.dispatch({ type, attempt, message: errorMessage(language, error) })
+              }
+
+              if (stale()) return cancel()
+            }
 
             if (effect.type === "worktree.create") {
               if (ended.signal.aborted) return
@@ -345,9 +432,13 @@ export function createNewSessionComposerAdapter(props: {
 
                 if (ended.signal.aborted) return
 
-                if (!existing.id) {
-                  try {
-                    await data.session.create({
+                if (stale()) return cancel()
+
+                if (existing.status !== "acknowledged") {
+                  await props.start.preparation.create(
+                    existing,
+                    data.session,
+                    {
                       id: effect.sessionID,
                       agent: selection.agent,
                       model: {
@@ -356,16 +447,16 @@ export function createNewSessionComposerAdapter(props: {
                         variant: selection.variant,
                       },
                       location: { directory: effect.directory },
-                    }).request
-                  } finally {
-                    // A cancelled create can reach the server even when the response fails. Never undo a prepared retry.
-                    if (ended.signal.aborted) void data.session.remove(effect.sessionID).catch(() => undefined)
-                  }
+                    },
+                    sourceProject.id,
+                    ended.signal,
+                    () => serverSDK.api,
+                  )
 
                   if (ended.signal.aborted) return
-                  existing.id = effect.sessionID
-                  existing.directory = effect.directory
                 }
+
+                if (stale()) return cancel()
 
                 props.start.dispatch({ type: "session.created", attempt, deferPromotion: defer })
               } catch (error) {
@@ -413,7 +504,6 @@ export function createNewSessionComposerAdapter(props: {
               existing.destination = JSON.stringify([
                 scope,
                 currentLocation.directory,
-                projectDirectory,
                 effect.worktree.directory,
                 undefined,
               ])
@@ -455,6 +545,8 @@ export function createNewSessionComposerAdapter(props: {
 }
 
 function errorMessage(language: ReturnType<typeof useLanguage>, cause: unknown) {
+  if (cause instanceof PlacementError) return language.t("common.requestFailed")
+
   if (cause instanceof WorktreeCleanupError)
     return language.t("prompt.toast.worktreeCleanupFailed.description", { directory: cause.directory })
 

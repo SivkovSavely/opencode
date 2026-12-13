@@ -1269,6 +1269,7 @@ export const dict = {
   "session.new.project.trigger.tooltip": "Выбрать проект",
   "session.new.starting": "Запуск сессии",
   "session.new.timedOut": "Сервер слишком долго не отвечал. Отправьте снова, чтобы повторить.",
+  "session.new.workspace.reconfirm": "Выберите расположение заново",
   "session.new.workspace.fromBranch": "из {{branch}}",
   "session.new.workspace.branch.search.placeholder": "Поиск веток",
   "session.quote.actions": "Цитировать выделенное",

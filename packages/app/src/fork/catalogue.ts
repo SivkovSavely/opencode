@@ -376,7 +376,7 @@ export const copy = {
   "fork.F015.change":
     "Opening the picker also discovers readable external worktrees by canonical path without granting deletion rights. Session creation waits for checkout, startup commands and workspace initialization so a failed setup cannot silently run on Main.",
   "fork.F015.usage":
-    "After adding a linked worktree with Git, reopen the new-session picker and select its directory. Check the linked default versus explicit Main. If preparation fails, fix the destination and retry. Existing sessions keep their saved placement.",
+    "After adding a linked worktree with Git, reopen the new-session picker and select its directory. If your selection disappears or changes, choose a destination again before sending. Choose Local explicitly to use the primary checkout. A failed startup can leave a checkout for inspection. Existing sessions keep their saved placement.",
 
   "fork.F017.title": "Share open projects and sidebar order",
   "fork.F017.upstream": "v2.5.1 keeps the open project list in client storage.",

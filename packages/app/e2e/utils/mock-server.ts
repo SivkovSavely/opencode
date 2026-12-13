@@ -1896,9 +1896,23 @@ function location(config: MockServerConfig, directory = config.directory) {
   const project = listed ?? projectSeed(config)
   const root = project?.worktree ?? config.directory
 
+  const inventory = Predicate.isFunction(config.worktrees)
+    ? project?.id
+      ? config.worktrees(project.id)
+      : []
+    : (config.worktrees ?? [])
+
+  // Core resolves the checkout containing the requested folder separately from the primary checkout.
+  const checkout = [
+    ...(project?.sandboxes ?? []),
+    ...inventory.filter(Predicate.isObject).map((item) => item.directory).filter(Predicate.isString),
+  ]
+    .filter((path) => directory === path || directory.startsWith(`${path}/`))
+    .sort((a, b) => b.length - a.length)[0]
+
   return {
     directory,
-    project: { id: project?.id, directory: root, canonical: project?.canonical ?? root },
+    project: { id: project?.id, directory: checkout ?? root, canonical: project?.canonical ?? root },
   }
 }
 

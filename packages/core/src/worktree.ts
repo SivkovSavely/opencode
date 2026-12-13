@@ -11,6 +11,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Slug } from "./util/slug.js"
 import { Bus } from "./bus.js"
 import { Database } from "./database/database.js"
+import { KVTable } from "./kv/sql.js"
 import { Location } from "./location.js"
 import type { FileSystem } from "./filesystem.js"
 import { LocationServiceMap } from "./location-service-map.js"
@@ -108,6 +109,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const fs = yield* FSUtil.Service
+    const git = yield* Git.Service
     const database = yield* Database.Service
     const db = database.db
     const bus = yield* Bus.Service
@@ -136,6 +138,8 @@ const layer = Layer.effect(
       if (update) yield* bus.publish(Event.Updated, { projectID })
     })
 
+    const ownerKey = (projectID: Project.ID, directory: AbsolutePath) =>
+      `worktree.git.owner:${JSON.stringify([projectID, directory])}`
     const ops = {
       list: Effect.fnUntraced(function* (projectID: Project.ID) {
         const rows = yield* db
@@ -178,23 +182,89 @@ const layer = Layer.effect(
             Effect.orDie,
             Effect.map((row) => row !== undefined),
           ),
-      remove: (projectID: Project.ID, directory: AbsolutePath, tx?: Transaction) =>
-        (tx ?? db)
+      remove: Effect.fnUntraced(function* (projectID: Project.ID, directory: AbsolutePath, tx: Transaction) {
+        const row = yield* tx
           .delete(WorktreeTable)
           .where(and(eq(WorktreeTable.project_id, projectID), eq(WorktreeTable.directory, directory)))
-          .returning({ directory: WorktreeTable.directory })
+          .returning({ strategy: WorktreeTable.strategy })
           .get()
-          .pipe(
-            Effect.orDie,
-            Effect.map((row) => row !== undefined),
-          ),
+          .pipe(Effect.orDie)
+        if (row?.strategy === "git")
+          yield* tx.delete(KVTable).where(eq(KVTable.key, ownerKey(projectID, directory))).run().pipe(Effect.orDie)
+        return row !== undefined
+      }),
     }
+
+    // Project membership alone cannot distinguish two registered clones after a path swap.
+    const original = Effect.fnUntraced(function* (
+      projectID: Project.ID,
+      directory: AbsolutePath,
+      primary: AbsolutePath,
+      verified?: AbsolutePath,
+    ) {
+      const key = ownerKey(projectID, directory)
+      const read = db
+        .select({ value: KVTable.value })
+        .from(KVTable)
+        .where(eq(KVTable.key, key))
+        .get()
+        .pipe(Effect.orDie)
+      const row = yield* read
+      if (typeof row?.value === "string") return row.value
+      // Pre-T20 rows have no owner. Only a verified link back to the project's primary can establish it.
+      const invalid = new InvalidDirectoryError({ directory })
+      if (row || verified !== primary) return yield* invalid
+      const repo = yield* git.repo.discover(primary)
+      if (
+        repo?.worktree !== primary ||
+        repo.gitDirectory !== path.join(primary, ".git") ||
+        repo.commonDirectory !== repo.gitDirectory
+      )
+        return yield* invalid
+      yield* db.insert(KVTable).values({ key, value: primary }).onConflictDoNothing().run().pipe(Effect.orDie)
+      if ((yield* read)?.value !== primary) return yield* invalid
+      return primary
+    })
 
     const source = Effect.fnUntraced(function* (projectID: Project.ID, sourceDirectory: AbsolutePath) {
       const resolved = yield* canonical(fs, sourceDirectory)
-      if ((yield* ops.find(projectID, resolved)) === undefined)
-        return yield* new SourceDirectoryNotFoundError({ projectID, directory: resolved })
-      return resolved
+      const stored = yield* ops.find(projectID, resolved)
+      if (!stored) return yield* new SourceDirectoryNotFoundError({ projectID, directory: resolved })
+      return stored
+    })
+
+    const owner = Effect.fnUntraced(function* (
+      projectID: Project.ID,
+      primary: AbsolutePath,
+      directory: AbsolutePath,
+      linked: boolean,
+    ) {
+      const invalid = new InvalidDirectoryError({ directory })
+      const repo = yield* git.repo.discover(directory)
+      if (!repo || repo.worktree !== directory || (yield* fs.resolve(directory)) !== directory) return yield* invalid
+      const root = AbsolutePath.make(path.dirname(repo.commonDirectory))
+      if (
+        repo.commonDirectory !== path.join(root, ".git") ||
+        (yield* fs.resolve(repo.gitDirectory)) !== repo.gitDirectory
+      )
+        return yield* invalid
+      // Independently registered clones may also own linked checkouts.
+      if (root !== primary) {
+        const registered = yield* ops.find(projectID, root)
+        if (!registered || registered.strategy) return yield* invalid
+      }
+      if (repo.gitDirectory === repo.commonDirectory) {
+        if (linked || directory !== root) return yield* invalid
+        return root
+      }
+      if (directory === primary || path.dirname(repo.gitDirectory) !== path.join(repo.commonDirectory, "worktrees"))
+        return yield* invalid
+      const backlink = yield* fs
+        .readFileString(path.join(repo.gitDirectory, "gitdir"))
+        .pipe(Effect.mapError(() => invalid))
+      if (path.resolve(repo.gitDirectory, backlink.replace(/\r?\n$/, "")) !== path.join(directory, ".git"))
+        return yield* invalid
+      return root
     })
 
     const getStrategy = Effect.fnUntraced(function* (
@@ -211,8 +281,19 @@ const layer = Layer.effect(
       const settings = yield* load(row.worktree, current)
       const selected = yield* getStrategy(settings.selected, settings.strategies)
       const directory = input.directory ?? settings.directory
-      const sourceDirectory = yield* source(input.projectID, input.from ?? row.worktree)
+      const from = input.from ?? row.worktree
+      const stored = yield* source(input.projectID, from)
+      const sourceDirectory = stored.directory
+      const root =
+        selected.id === "git" ? yield* owner(input.projectID, row.worktree, from, stored.strategy === "git") : undefined
+      if (
+        root &&
+        stored.strategy === "git" &&
+        root !== (yield* original(input.projectID, sourceDirectory, row.worktree, root))
+      )
+        return yield* new InvalidDirectoryError({ directory: sourceDirectory })
       yield* fs.makeDirectory(directory, { recursive: true }).pipe(Effect.orDie)
+      if (root && (yield* fs.resolve(directory)) !== directory) return yield* new InvalidDirectoryError({ directory })
       const name = input.name ?? Slug.create()
       let suffix = 1
       let worktreeDirectory = AbsolutePath.make(path.join(directory, name))
@@ -230,14 +311,30 @@ const layer = Layer.effect(
         })
         .pipe(Effect.mapError((error) => operationError(selected.id, "create", error)))
       const result = { directory: yield* canonical(fs, created.directory) }
-      yield* changed(
-        input.projectID,
-        yield* ops.create(input.projectID, {
-          directory: result.directory,
-          strategy: selected.id,
-          replace: true,
-        }),
-      )
+      const verify = Effect.fnUntraced(function* () {
+        if (!root) return
+        if (
+          result.directory !== worktreeDirectory ||
+          (yield* owner(input.projectID, row.worktree, result.directory, true)) !== root
+        )
+          return yield* new InvalidDirectoryError(result)
+      })
+      yield* verify()
+      const updated = yield* db
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            if (root) {
+              yield* tx
+                .insert(KVTable)
+                .values({ key: ownerKey(input.projectID, result.directory), value: root })
+                .onConflictDoUpdate({ target: KVTable.key, set: { value: root } })
+                .run()
+            }
+            return yield* ops.create(input.projectID, { ...result, strategy: selected.id, replace: true }, tx)
+          }),
+        )
+        .pipe(Effect.orDie)
+      yield* changed(input.projectID, updated)
       const command = row.commands?.start?.trim()
       if (command) {
         const windows = process.platform === "win32"
@@ -254,15 +351,8 @@ const layer = Layer.effect(
               shell: windows,
             }),
           )
-          .pipe(
-            Effect.flatMap(AppProcess.requireSuccess),
-            Effect.tapError(() =>
-              Effect.gen(function* () {
-                yield* selected.remove({ directory: result.directory, force: true }).pipe(Effect.ignore)
-                yield* changed(input.projectID, yield* ops.remove(input.projectID, result.directory))
-              }),
-            ),
-          )
+          .pipe(Effect.flatMap(AppProcess.requireSuccess))
+        yield* verify()
       }
       return result
     }, Effect.scoped)
@@ -273,6 +363,12 @@ const layer = Layer.effect(
       const worktreeDirectory = yield* canonical(fs, input.directory)
       const stored = yield* ops.find(input.projectID, worktreeDirectory)
       if (!stored?.strategy) return yield* new InvalidDirectoryError({ directory: worktreeDirectory })
+      const unregister = Effect.fnUntraced(function* () {
+        const removed = yield* db
+          .transaction((tx) => ops.remove(input.projectID, worktreeDirectory, tx))
+          .pipe(Effect.orDie)
+        yield* changed(input.projectID, removed)
+      })
       // Without the project checkout, or a repository the strategy can still find, git can neither check the worktree
       // for changes nor remove it: like a dirty worktree, only a forced removal deletes the folder and its row.
       const discard = Effect.fnUntraced(function* () {
@@ -284,9 +380,29 @@ const layer = Layer.effect(
         yield* fs
           .remove(worktreeDirectory, { recursive: true, force: true })
           .pipe(Effect.mapError((error) => new Worktree.OperationError({ message: error.message })))
-        yield* changed(input.projectID, yield* ops.remove(input.projectID, worktreeDirectory))
+        yield* unregister()
       })
-      if (!(yield* fs.isDir(row.worktree))) return yield* discard()
+      const missing = !(yield* fs.isDir(row.worktree))
+      if (stored.strategy === "git") {
+        const invalid = new InvalidDirectoryError({ directory: input.directory })
+        if (input.directory !== worktreeDirectory) return yield* invalid
+        const verified = missing ? undefined : yield* owner(input.projectID, row.worktree, worktreeDirectory, true)
+        const root = yield* original(input.projectID, worktreeDirectory, row.worktree, verified)
+        if (missing) {
+          if (root !== row.worktree) return yield* invalid
+          // With no repository, only the orphan's forward pointer remains available.
+          const file = yield* fs
+            .readFileString(path.join(worktreeDirectory, ".git"))
+            .pipe(Effect.mapError(() => invalid))
+          const link = /^gitdir: (.+)\r?\n?$/.exec(file)
+          if (
+            !link ||
+            path.dirname(path.resolve(worktreeDirectory, link[1])) !== path.join(row.worktree, ".git", "worktrees")
+          )
+            return yield* invalid
+        } else if (verified !== root) return yield* invalid
+      }
+      if (missing) return yield* discard()
       const settings = yield* load(row.worktree, current)
       const strategy = yield* getStrategy(stored.strategy, settings.strategies)
       const removed = yield* strategy
@@ -303,7 +419,7 @@ const layer = Layer.effect(
           Effect.mapError((error) => operationError(strategy.id, "remove", error)),
         )
       if (!removed) return yield* discard()
-      yield* changed(input.projectID, yield* ops.remove(input.projectID, worktreeDirectory))
+      yield* unregister()
     }, Effect.scoped)
 
     const refresh = Effect.fn("Worktree.refresh")(function* (
@@ -392,7 +508,15 @@ const layer = Layer.effect(
 export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.global> = Node.makeGlobalNode({
   service: Service,
   layer,
-  deps: [FSUtil.node, Bus.node, Database.node, AppProcess.node, EnvironmentHost.node, LocationServiceMap.node],
+  deps: [
+    FSUtil.node,
+    Git.node,
+    Bus.node,
+    Database.node,
+    AppProcess.node,
+    EnvironmentHost.node,
+    LocationServiceMap.node,
+  ],
 })
 
 function operationError(strategy: StrategyID, operation: string, error: unknown) {

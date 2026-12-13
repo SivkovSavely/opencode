@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createResource, onCleanup } from "solid-js"
+import { createComputed, createEffect, createMemo, createResource, createSignal, onCleanup } from "solid-js"
+import { transitionDestination } from "./destination-machine"
 import { createStore } from "solid-js/store"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { useServerSDK } from "@/runtime/server/client"
@@ -61,6 +62,7 @@ export function cycleNewSessionWorktree(input: { current: string; existing?: str
 }
 
 export function createNewSessionWorkspaceController(input: {
+  draftID?: string
   selectedWorktree: () => string | undefined
   selectedBranch: () => string | undefined
   setSelectedWorktree: (worktree: string | undefined) => void
@@ -152,24 +154,24 @@ export function createNewSessionWorkspaceController(input: {
     }),
   )
 
-  const selected = createMemo(() => {
+  const init = () => createSignal<ReturnType<typeof transitionDestination>>({ type: "default" })
+  const [destination, update] = input.draftID ? tabs.state(tabs.draft(input.draftID), "destination", init) : init()
+
+  const refreshDestination = () => {
     const project = currentProject()
-    const worktree = input.selectedWorktree()
 
-    if (!worktree) return
+    const event = {
+      type: "refresh",
+      directory: input.selectedWorktree(),
+      source: sdk().directory,
+      owner: project && { scope: serverSDK.scope, project: project.id, root: project.worktree },
+      inventory: worktreeInventory(),
+    } as const
 
-    if (sameDirectory(worktree, sdk().directory)) return worktree
+    update((state) => transitionDestination(state, event))
+  }
 
-    if (!project) return
-
-    if (worktree === "main" || worktree === "create" || sameDirectory(project.worktree, worktree)) return worktree
-
-    // A saved choice may only exist in the server inventory. Keep it until the list can confirm it,
-    // otherwise the selector falls back to Local while loading and a submit would target the wrong directory.
-    if (worktreeInventory() === undefined) return worktree
-
-    return worktreeDirectories().some((item) => sameDirectory(item, worktree)) ? worktree : "main"
-  })
+  createComputed(refreshDestination)
 
   const fallback = createMemo(() => {
     const project = currentProject()
@@ -188,7 +190,7 @@ export function createNewSessionWorkspaceController(input: {
     resolveNewSessionWorktree({
       enabled: visible(),
       directory: sdk().directory,
-      selected: selected(),
+      selected: input.selectedWorktree(),
       fallback: fallback(),
     }),
   )
@@ -253,6 +255,8 @@ export function createNewSessionWorkspaceController(input: {
   const select = (worktree: string) => {
     if (worktree !== "create" || value() !== "create") input.setSelectedBranch(undefined)
     input.setSelectedWorktree(worktree)
+    update((state) => transitionDestination(state, { type: "choose", directory: worktree }))
+    refreshDestination()
     remember(worktree)
   }
 
@@ -272,6 +276,7 @@ export function createNewSessionWorkspaceController(input: {
   return {
     selection: {
       value,
+      reconfirm: () => destination().type === "reconfirm",
       workspace: createMemo(() => {
         const project = currentProject()
         const current = value()
