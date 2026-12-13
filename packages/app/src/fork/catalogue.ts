@@ -344,7 +344,7 @@ export const copy = {
   "fork.F002.change":
     "Search persisted public messages, filenames, tool inputs, outputs and errors, including archived and child sessions. A hit opens the matching message or part, even if its history was not loaded.",
   "fork.F002.usage":
-    "Open Search transcripts from the command palette. Enter at least three characters or a bounded regex such as /timeout/iu. Filter by server, model, date or tool status. Check indexing and truncation notices and retry failed pages. Reasoning and attachment contents are excluded.",
+    "Open Search transcripts from the command palette. Enter at least three characters or a bounded regex such as /timeout/iu. Filter by server, model, date or tool status. Indexing progress updates automatically. Choose Search again to refresh incomplete results without losing your place while you read. Reasoning and attachment contents are excluded.",
 
   "fork.F003.title": "Jump to a previous prompt",
   "fork.F003.upstream": "v2.5.1 has a prompt picker with text filtering separate from Find.",

@@ -64,6 +64,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const push = yield* makePush
     const envSecret = yield* makeEnvSecret
     const transcript = yield* TranscriptSearch.make
+    const backfill = yield* TranscriptSearch.makeBackfill(transcript)
     const projectList = yield* ProjectList.Service
     const workspaceDispatch = yield* makeWorkspaceDispatch
     const queue = yield* makeQueue
@@ -124,9 +125,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
         ),
       )
       .handle("transcript.status", () => transcript.status().pipe(Effect.map((data) => ({ data }))))
-      .handle("transcript.backfill", ({ payload }) =>
-        transcript.advance(payload).pipe(Effect.map((data) => ({ data }))),
-      )
+      .handle("transcript.backfill", ({ payload }) => backfill(payload).pipe(Effect.map((data) => ({ data }))))
       .handle("transcript.facets", () => transcript.facets().pipe(Effect.map((data) => ({ data }))))
       .handleRaw("media.get", (ctx) => mediaGet(ctx.params.hash, ctx.request))
       .handle("blob.list", (ctx) => blob.list(ctx.query))

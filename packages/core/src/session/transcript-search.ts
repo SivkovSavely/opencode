@@ -1,6 +1,6 @@
 export * as TranscriptSearch from "./transcript-search.js"
 
-import { Context, Effect, Layer, Schema } from "effect"
+import { Clock, Context, Effect, Fiber, Layer, Schema, Semaphore } from "effect"
 import { sql, type SQL } from "drizzle-orm"
 import { createHash, randomUUID } from "node:crypto"
 import { TranscriptSearch } from "@opencode/schema/transcript-search"
@@ -294,58 +294,68 @@ export const make = Effect.gen(function* () {
           AND b.seq > m.seq AND b.type = 'idle'),9223372036854775807) END)
         AND a.seq < coalesce((SELECT r.seq + CASE WHEN json_extract(s.revert,'$.experimental.boundary') = 'after' THEN 1 ELSE 0 END
           FROM session_message r WHERE r.id = json_extract(s.revert,'$.messageID')),9223372036854775807)))`)
-    if (cursor)
-      filters.push(
-        sort === "newest"
-          ? sql`(${key},m.id,d.id) < (${cursor[1]},${cursor[2]},${cursor[3]})`
-          : sql`(${key},m.id,d.id) > (${cursor[1]},${cursor[2]},${cursor[3]})`,
-      )
     type Row = Omit<
       TranscriptSearch.Hit,
       "excerpt" | "excerptOffset" | "offset" | "matchLength" | "truncated" | "archived"
     > & { body: string; truncated: number; archived: number; sortKey: string | number }
-    const rows = yield* db
-      .all<Row>(
-        sql`${metadata}
+    const hits: TranscriptSearch.Hit[] = []
+    let scanned = 0
+    let truncatedDocuments = 0
+    let nextCursor: string | undefined
+    let after: readonly [string, string | number, string, string] | undefined = cursor
+    const comparison = sql.raw(sort === "newest" ? "<" : ">")
+    // Release the connection between reads. One extra candidate distinguishes an
+    // exhausted page from a continuation, even at the exact scan or hit limit.
+    scan: while (true) {
+      const size = Math.min(32, 500 - scanned)
+      const seek = after
+        ? sql`AND (${key},d.message_id,d.id) ${comparison} (${after[1]},${after[2]},${after[3]})`
+        : sql``
+      const rows = yield* db
+        .all<Row>(
+          sql`${metadata}
       SELECT d.id AS documentID, m.id AS messageID, d.part_id AS partID, s.id AS sessionID,
         s.project_id AS projectID, p.worktree AS projectPath, s.directory, coalesce(s.title,'') AS title,
         m.role, d.category, m.agent, m.providerID, m.modelID, d.tool_name AS toolName, d.tool_status AS toolStatus,
         s.parent_id AS parentID, s.time_archived IS NOT NULL AS archived, d.time_created AS timeCreated,
         d.body,d.truncated,${key} AS sortKey FROM transcript_document d JOIN metadata m ON m.id = d.message_id
         JOIN session_v2 s ON s.id = m.session_id JOIN project p ON p.id = s.project_id
-        WHERE ${sql.join(filters, sql` AND `)} ORDER BY ${key} ${direction},m.id ${direction},d.id ${direction} LIMIT 501`,
-      )
-      .pipe(Effect.orDie)
-    const hits: TranscriptSearch.Hit[] = []
-    let scanned = 0
-    let next: string | undefined
-    let truncatedDocuments = 0
-    for (const row of rows.slice(0, 500)) {
-      scanned++
-      if (row.truncated) truncatedDocuments++
-      next = Buffer.from(JSON.stringify([signature, row.sortKey, row.messageID, row.documentID])).toString("base64url")
-      const match = expression.pattern.exec(row.body)
-      if (!match) continue
-      const { body, sortKey: _, truncated, archived, ...hit } = row
-      hits.push({
-        ...hit,
-        partID: hit.partID ?? undefined,
-        agent: hit.agent ?? undefined,
-        providerID: hit.providerID ?? undefined,
-        modelID: hit.modelID ?? undefined,
-        toolName: hit.toolName ?? undefined,
-        toolStatus: hit.toolStatus ?? undefined,
-        parentID: hit.parentID ?? undefined,
-        archived: Boolean(archived),
-        truncated: Boolean(truncated),
-        offset: match.index,
-        matchLength: match[0].length,
-        excerptOffset: Math.max(0, match.index - 80),
-        excerpt: body.slice(Math.max(0, match.index - 80), match.index + match[0].length + 80),
-      })
-      if (hits.length >= (input.limit ?? 50)) break
+        WHERE ${sql.join(filters, sql` AND `)} ${seek}
+        ORDER BY ${key} ${direction},d.message_id ${direction},d.id ${direction} LIMIT ${size + 1}`,
+        )
+        .pipe(Effect.orDie)
+      for (const [index, row] of rows.entries()) {
+        if (scanned === 500 || hits.length === (input.limit ?? 50)) {
+          nextCursor = Buffer.from(JSON.stringify(after)).toString("base64url")
+          break scan
+        }
+        if (index === size) break
+        scanned++
+        if (row.truncated) truncatedDocuments++
+        after = [signature, row.sortKey, row.messageID, row.documentID]
+        const match = expression.pattern.exec(row.body)
+        if (!match) continue
+        const { body, sortKey: _, truncated, archived, ...hit } = row
+        hits.push({
+          ...hit,
+          partID: hit.partID ?? undefined,
+          agent: hit.agent ?? undefined,
+          providerID: hit.providerID ?? undefined,
+          modelID: hit.modelID ?? undefined,
+          toolName: hit.toolName ?? undefined,
+          toolStatus: hit.toolStatus ?? undefined,
+          parentID: hit.parentID ?? undefined,
+          archived: Boolean(archived),
+          truncated: Boolean(truncated),
+          offset: match.index,
+          matchLength: match[0].length,
+          excerptOffset: Math.max(0, match.index - 80),
+          excerpt: body.slice(Math.max(0, match.index - 80), match.index + match[0].length + 80),
+        })
+      }
+      if (rows.length <= size) break
+      yield* Effect.yieldNow
     }
-    const nextCursor = scanned < rows.length ? next : undefined
     return {
       hits,
       nextCursor,
@@ -421,6 +431,34 @@ export const make = Effect.gen(function* () {
     }
   })
   return { search, status, advance, facets }
+})
+
+// Own continuation in the server scope, not the initiating HTTP request. Keep
+// advance single-batch for offline callers and release SQLite between batches.
+export const makeBackfill = Effect.fn("TranscriptSearch.makeBackfill")(function* (search: Effect.Success<typeof make>) {
+  const scope = yield* Effect.scope
+  const gate = yield* Semaphore.make(1)
+  let running: Fiber.Fiber<void> | undefined
+  return (options?: { rebuild?: boolean }) =>
+    gate.withPermit(
+      Effect.gen(function* () {
+        if (running && !running.pollUnsafe()) {
+          if (!options?.rebuild) return yield* search.status()
+          yield* Fiber.interrupt(running)
+        }
+        const deadline = (yield* Clock.currentTimeMillis) + 25_000
+        const first = yield* search.advance(options)
+        if (first.ready) return first
+        running = yield* Effect.gen(function* () {
+          while (true) {
+            yield* Effect.sleep(10)
+            if ((yield* Clock.currentTimeMillis) >= deadline) return
+            if ((yield* search.advance()).ready) return
+          }
+        }).pipe(Effect.forkIn(scope))
+        return first
+      }),
+    )
 })
 
 // Parse the bounded grammar without executing unrestricted user expressions. Escape

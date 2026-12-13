@@ -39,32 +39,44 @@ export function createTranscriptPagination(
   sort: NonNullable<TranscriptSearch.Request["sort"]>,
   signal: AbortSignal,
   fetch: (key: string, cursor: string | undefined) => Promise<TranscriptSearch.Response>,
+  generation?: (key: string) => string | undefined,
 ) {
   // SAFETY: these assertions only widen empty initial buffers and absent cursor/error values for later pages.
   const servers = keys.map((key) => ({
     key,
     cursor: undefined as string | undefined,
+    generation: undefined as string | undefined,
+    cached: undefined as string | undefined,
     exhausted: false,
     buffer: [] as TranscriptResult[],
     cursors: new Set<string>(),
     error: undefined as unknown,
-    ready: false,
-    started: false,
   }))
 
   const seen = new Set<string>()
   let busy = false
   let truncatedDocuments = 0
   let scanLimited = false
+  let partial = false
+  let retired = false
 
-  return async (limit = 40) => {
+  const stale = () =>
+    retired ||
+    servers.some((server) => {
+      if (!server.cursor) return false
+      const current = generation?.(server.key)
+
+      return current !== undefined && current !== server.cached && current !== server.generation
+    })
+
+  const next = async (limit = 40) => {
     if (busy || signal.aborted) return
     busy = true
     const hits: TranscriptResult[] = []
     const attempts = new Map<string, number>()
 
     try {
-      while (hits.length < limit && !signal.aborted) {
+      while (hits.length < limit && !signal.aborted && !stale()) {
         const missing = servers.filter((server) => !server.exhausted && !server.buffer.length)
 
         if (missing.length) {
@@ -74,15 +86,26 @@ export function createTranscriptPagination(
             missing.map((server) => {
               attempts.set(server.key, (attempts.get(server.key) ?? 0) + 1)
 
+              // The first page may already reflect a backfill that polling hasn't seen yet.
+              if (!server.cursor) server.cached = generation?.(server.key)
+
               return Promise.resolve().then(() => fetch(server.key, server.cursor))
             }),
           )
 
           if (signal.aborted) return
+
+          if (stale()) break
           pages.forEach((page, index) => {
             const server = missing[index]!
 
             if (page.status === "rejected") {
+              if (server.cursor && page.reason?.message === "Invalid cursor or changed search parameters") {
+                retired = true
+
+                return
+              }
+
               server.error = page.reason ?? new Error()
 
               return
@@ -97,9 +120,10 @@ export function createTranscriptPagination(
             }
 
             server.error = undefined
-            server.started = true
-            server.ready = data.status.ready
+            // A ready continuation cannot fill gaps before its cursor.
+            partial ||= !data.status.ready || (!data.complete && !data.nextCursor)
             server.cursor = data.nextCursor
+            server.generation = data.status.generation
 
             if (data.nextCursor) server.cursors.add(data.nextCursor)
             server.exhausted = data.nextCursor === undefined
@@ -125,15 +149,15 @@ export function createTranscriptPagination(
       }
 
       if (signal.aborted) return
+      retired = stale()
 
       return {
         hits,
-        failed: servers.flatMap((server) => (server.error !== undefined ? [server.key] : [])),
-        error: servers.find((server) => server.error !== undefined)?.error,
-        more: servers.some((server) => !server.exhausted || server.buffer.length > 0),
-        complete: servers.every(
-          (server) => server.started && server.exhausted && !server.buffer.length && server.ready,
-        ),
+        failed: retired ? [] : servers.flatMap((server) => (server.error !== undefined ? [server.key] : [])),
+        error: retired ? undefined : servers.find((server) => server.error !== undefined)?.error,
+        more: !retired && servers.some((server) => !server.exhausted || server.buffer.length > 0),
+        partial: partial || retired,
+        complete: !retired && !partial && servers.every((server) => server.exhausted && !server.buffer.length),
         truncatedDocuments,
         scanLimited,
       }
@@ -141,6 +165,8 @@ export function createTranscriptPagination(
       busy = false
     }
   }
+
+  return Object.assign(next, { stale })
 }
 
 export function transcriptQuery(

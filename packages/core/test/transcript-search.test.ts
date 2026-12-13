@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
-import { Effect } from "effect"
+import { Cause, Effect, Exit, Fiber } from "effect"
+import { TestClock } from "effect/testing"
 import { sql } from "drizzle-orm"
 import { Database } from "../src/database/database"
 import { TranscriptSearch } from "../src/session/transcript-search"
@@ -224,6 +225,28 @@ test("durable backfill is bounded, read-only search never advances, older concur
   )
 })
 
+test("server backfill coalesces requests, respects rebuild and stops with its scope", () =>
+  run(
+    Effect.gen(function* () {
+      yield* seed
+      const search = yield* TranscriptSearch.make
+      const stopped = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const backfill = yield* TranscriptSearch.makeBackfill(search)
+          const [first, duplicate] = yield* Effect.all([backfill(), backfill()], { concurrency: 2 })
+          expect(first.ready).toBe(false)
+          expect(duplicate).toEqual(first)
+          const reset = yield* backfill({ rebuild: true })
+          expect(reset.generation).not.toBe(first.generation)
+          return reset
+        }),
+      )
+      yield* TestClock.adjust(30_000)
+      expect(yield* search.status()).toEqual(stopped)
+      expect((yield* search.advance()).ready).toBe(true)
+    }).pipe(Effect.provide(TestClock.layer())),
+  ))
+
 test("Unicode, literal punctuation, independent SQLite character caps and UTF-16 excerpts", () =>
   run(
     Effect.gen(function* () {
@@ -332,6 +355,52 @@ test("stable keyset pagination permits page-size changes, rejects changed query 
       )
     }),
   ))
+
+test("a writer commits during a stale scan and interruption leaves facets and partial pages usable", async () => {
+  await using tmp = await tmpdir()
+  await run(
+    Effect.gen(function* () {
+      const db = yield* seed
+      yield* message(db, "msg_old", 0, "assistant", assistant([tool()]))
+      const search = yield* TranscriptSearch.make
+      yield* db.run(sql`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
+        INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+        SELECT 'msg_'||i,'ses_search','user',i,i,i,json_object('text',${"x".repeat(4096) + "needleX"}) FROM n`)
+      const stale = yield* search
+        .search({ query: "needle[!]$", mode: "regex" })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* message(
+        db,
+        "msg_new",
+        501,
+        "assistant",
+        assistant([{ ...tool(), time: { created: 501, completed: 502 } }]),
+      )
+      yield* Fiber.interrupt(stale)
+      const exit = yield* Fiber.await(stale)
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      const query = { query: "output needle" }
+      const partial = yield* search.search(query)
+      expect(partial.hits.map((hit) => hit.messageID)).toEqual(["msg_new"])
+      const facets = yield* search.facets()
+      expect(facets.tools).toEqual([{ value: "read", lastUsed: 502 }])
+      expect(facets.agents).toEqual([{ value: "retired-agent", lastUsed: 501 }])
+      for (let i = 0; i < 4; i++) yield* search.advance()
+      expect((yield* search.status()).ready).toBe(true)
+      expect(yield* search.facets()).toEqual(facets)
+      expect(partial.status.ready).toBe(false)
+      expect(partial.complete).toBe(false)
+      expect(partial.hits).toHaveLength(1)
+      const fresh = yield* search.search(query)
+      expect(fresh.complete).toBe(true)
+      expect(fresh.hits.map((hit) => [hit.messageID, hit.partID])).toEqual([
+        ["msg_new", "call_reused"],
+        ["msg_old", "call_reused"],
+      ])
+    }),
+    `${tmp.path}/scan.db`,
+  )
+})
 
 test("500 nonmatching candidates yield an empty continuable page and honest truncation counts", () =>
   run(

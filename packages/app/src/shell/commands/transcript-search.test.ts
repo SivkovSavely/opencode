@@ -161,6 +161,73 @@ test("aborted and overlapping generations never publish stale results; incomplet
   expect(await partial()).toMatchObject({ complete: false, more: false })
 })
 
+test("a ready continuation keeps earlier gaps and distinct duplicate-text parts until a fresh search", async () => {
+  const first = hit("first", 1)
+  const second = { ...hit("second", 1), messageID: first.messageID }
+
+  const next = createTranscriptPagination(["a"], "oldest", new AbortController().signal, async (_, cursor) =>
+    cursor ? page([first, second]) : page([first], "older", false),
+  )
+
+  expect((await next(1))?.hits.map((item) => item.hit.partID)).toEqual(["first:text:0"])
+  const last = await next()
+  expect(last?.hits.map((item) => item.hit.partID)).toEqual(["second:text:0"])
+  expect(last).toMatchObject({ complete: false, partial: true, more: false })
+
+  const again = createTranscriptPagination(["a"], "oldest", new AbortController().signal, async () => page([first, second]))
+  expect(await again()).toMatchObject({ complete: true, partial: false })
+})
+
+test("a fresh search can page ahead of cached status until a later generation arrives", async () => {
+  let generation = "A"
+
+  const next = createTranscriptPagination(
+    ["a"],
+    "oldest",
+    new AbortController().signal,
+    async (_, cursor) => ({
+      ...page([hit(cursor ?? "first", 1)], cursor ? "third" : "second"),
+      status: { ready: true, generation: "B", backfillCursor: "part:" },
+    }),
+    () => generation,
+  )
+
+  expect((await next(1))?.hits.map((item) => item.hit.messageID)).toEqual(["first"])
+  expect((await next(1))?.hits.map((item) => item.hit.messageID)).toEqual(["second"])
+  generation = "B"
+  expect(next.stale()).toBe(false)
+  generation = "C"
+  expect(await next(1)).toMatchObject({ hits: [], more: false, partial: true })
+})
+
+test.each(["poll", "rejection"])("a stale cursor detected by %s cannot be retried", async (source) => {
+  const calls: (string | undefined)[] = []
+  let generation = "one"
+
+  const next = createTranscriptPagination(
+    ["a"],
+    "oldest",
+    new AbortController().signal,
+    async (_, cursor) => {
+      calls.push(cursor)
+
+      if (cursor) throw new Error("Invalid cursor or changed search parameters")
+
+      return page([hit("selected", 1)], "old", false)
+    },
+    () => generation,
+  )
+
+  const first = await next(1)
+  expect(first?.more).toBe(true)
+
+  if (source === "poll") generation = "two"
+  expect(await next()).toMatchObject({ hits: [], failed: [], more: false, partial: true, complete: false })
+  await next()
+  expect(calls).toEqual(source === "poll" ? [undefined] : [undefined, "old"])
+  expect(first?.hits[0]?.hit.messageID).toBe("selected")
+})
+
 test("UTF-8 ties preserve distinct origins and historical/configured facet ranking is deterministic", () => {
   expect(
     compareResults(

@@ -997,13 +997,70 @@ test("scrolling cancels held exact-target history and selecting the same hit can
   await expect(target).toBeInViewport()
 })
 
-test("index readiness is honest and completing explicit backfill restarts the query and its cursors", async ({
-  page,
-}) => {
+test("F002 selecting the older duplicate loads history and highlights only its exact part", async ({ page }) => {
+  const sessionID = "ses_duplicate_target"
+  const older = "msg_001_duplicate"
+  const newer = "msg_131_duplicate"
+  const text = "Duplicate needle"
+  const history: string[] = []
+
+  await openSession(page, {
+    name: "TranscriptDuplicates",
+    sessions: [{ id: sessionID }],
+    pageMessages: (_session, _limit, before) => {
+      if (before) {
+        history.push(before)
+
+        return { items: [{ id: older, type: "user", text, time: { created: 1 } }] }
+      }
+
+      return {
+        items: Array.from({ length: 32 }, (_, index) => ({
+          id: index === 31 ? newer : `msg_${100 + index}_prompt`,
+          type: "user" as const,
+          text: index === 31 ? text : `Prompt ${index}`,
+          time: { created: 100 + index },
+        })),
+        cursor: "older",
+      }
+    },
+    transcript: {
+      search: () =>
+        transcriptPage(
+          [newer, older].map((messageID, index) =>
+            transcriptHit({
+              sessionID,
+              messageID,
+              documentID: messageID,
+              partID: `${messageID}:text:0`,
+              timeCreated: index ? 1 : 131,
+              excerpt: text,
+              offset: 10,
+            }),
+          ),
+        ),
+    },
+  })
+  await expect(page.locator(`[data-timeline-part-id="${newer}:text:0"]`)).toBeInViewport()
+  await page.keyboard.press("Control+Shift+f")
+  const dialog = page.getByRole("dialog", { name: "Search transcripts" })
+  const query = dialog.getByRole("combobox", { name: "Search transcript content" })
+  await query.fill("needle")
+  const hits = dialog.getByRole("listbox", { name: "Transcript results" }).getByRole("option")
+  await expect(hits).toHaveCount(2)
+  expect(history).toEqual([])
+  // Both previews are identical; newest-first ordering puts the unloaded owner second.
+  await hits.nth(1).click()
+  await expect(dialog).toBeHidden()
+  const highlighted = page.locator("[data-timeline-part-id].transcript-target-highlight")
+  await expect(highlighted).toHaveAttribute("data-timeline-part-id", `${older}:text:0`)
+  await expect(highlighted).toBeInViewport()
+  expect(history).toEqual(["older"])
+})
+
+test("F002 readiness refresh keeps newer input and reader position until explicit Search again", async ({ page }) => {
   let ready = false
-  let searches = 0
-  let failIndex = false
-  let failedBackfills = 0
+  const searches: string[] = []
   const indexing = Promise.withResolvers<void>()
   const backfill = Promise.withResolvers<void>()
 
@@ -1018,22 +1075,22 @@ test("index readiness is honest and completing explicit backfill restarts the qu
     transcript: {
       status,
       backfill: async () => {
-        if (failIndex) {
-          failedBackfills++
-
-          return { status: 503, body: { message: "backfill unavailable" } }
-        }
-
         indexing.resolve()
         await backfill.promise
 
         return status()
       },
-      search: () => {
-        searches++
+      search: ({ query }) => {
+        searches.push(query)
 
         return {
-          ...transcriptPage([transcriptHit({ title: ready ? "Complete indexed result" : "Partial indexed result" })]),
+          ...transcriptPage(
+            ready
+              ? [transcriptHit({ title: "Complete indexed result" })]
+              : Array.from({ length: 40 }, (_, index) =>
+                  transcriptHit({ documentID: `doc_${index}`, title: `${query} partial ${index}`, timeCreated: 40 - index }),
+                ),
+          ),
           complete: ready,
           status: status(),
         }
@@ -1043,29 +1100,71 @@ test("index readiness is honest and completing explicit backfill restarts the qu
   await page.keyboard.press("Control+Shift+f")
   const dialog = page.getByRole("dialog", { name: "Search transcripts" })
   await indexing.promise
-  await dialog.getByRole("combobox", { name: "Search transcript content" }).fill("needle")
-  await expect(dialog.getByRole("option", { name: /Partial indexed result/ })).toBeVisible()
+  const query = dialog.getByRole("combobox", { name: "Search transcript content" })
+  const results = dialog.getByRole("listbox", { name: "Transcript results" })
+  const selected = results.getByRole("option", { selected: true })
+  await query.fill("older")
+  await expect(selected).toContainText("older partial 0")
+  await query.fill("needle")
+  await expect(selected).toContainText("needle partial 0")
+  await query.press("ArrowUp")
+  await expect(selected).toContainText("needle partial 39")
+  await expect(selected).toBeInViewport()
+  await expect(dialog.getByText(/Indexing persisted history/)).toBeVisible()
   await expect(dialog.getByText("All indexed results loaded.", { exact: true })).toHaveCount(0)
   ready = true
   backfill.resolve()
+  const again = dialog.getByRole("button", { name: "Search again", exact: true })
+  await expect(dialog.getByText(/Index ready\./)).toBeVisible()
+  await expect(dialog.getByText(/These results are incomplete/)).toBeVisible()
+  await expect(again).toBeEnabled()
+  await expect(query).toHaveValue("needle")
+  await expect(selected).toContainText("needle partial 39")
+  await expect(selected).toBeInViewport()
+  await expect(dialog.getByText("All indexed results loaded.", { exact: true })).toHaveCount(0)
+  expect(searches).toEqual(["older", "needle"])
+  await again.click()
   await expect(dialog.getByRole("option", { name: /Complete indexed result/ })).toBeVisible()
-  await expect(dialog.getByRole("option", { name: /Partial indexed result/ })).toHaveCount(0)
-  expect(searches).toBe(2)
-  await page.keyboard.press("Escape")
-  await expect(dialog).toHaveCount(0)
-  ready = false
-  failIndex = true
+  await expect(results.getByRole("option")).toHaveCount(1)
+  expect(searches).toEqual(["older", "needle", "needle"])
+})
+
+test("F002 retrying failed indexing does not rerun an incomplete search", async ({ page }) => {
+  let ready = false
+  let failedBackfills = 0
+  const status = () => ({ ready, generation: "fixture", backfillCursor: ready ? "part:" : "message:pending" })
+
+  await openSession(page, {
+    name: "TranscriptRetry",
+    transcript: {
+      status,
+      backfill: () => {
+        failedBackfills++
+
+        return { status: 503, body: { message: "backfill unavailable" } }
+      },
+      search: () => ({
+        ...transcriptPage([transcriptHit({ title: ready ? "Complete indexed result" : "Partial indexed result" })]),
+        complete: ready,
+        status: status(),
+      }),
+    },
+  })
   await page.keyboard.press("Control+Shift+f")
+  const dialog = page.getByRole("dialog", { name: "Search transcripts" })
   await expect(dialog.getByText(/Index readiness\/backfill failed/)).toBeVisible()
   await dialog.getByRole("combobox", { name: "Search transcript content" }).fill("needle")
   await expect(dialog.getByRole("option", { name: /Partial indexed result/ })).toBeVisible()
   await expect(dialog.getByText("All indexed results loaded.", { exact: true })).toHaveCount(0)
   expect(failedBackfills).toBe(1)
   ready = true
-  failIndex = false
   await dialog.getByRole("button", { name: "Retry indexing", exact: true }).click()
-  await expect(dialog.getByRole("option", { name: /Complete indexed result/ })).toBeVisible()
   await expect(dialog.getByText(/Index readiness\/backfill failed/)).toHaveCount(0)
+  const again = dialog.getByRole("button", { name: "Search again", exact: true })
+  await expect(again).toBeEnabled()
+  await expect(dialog.getByRole("option", { name: /Partial indexed result/ })).toBeVisible()
+  await again.click()
+  await expect(dialog.getByRole("option", { name: /Complete indexed result/ })).toBeVisible()
 })
 
 test("virtualized keyboard selection stays accessible and historical model selections stay server-qualified", async ({

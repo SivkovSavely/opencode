@@ -191,6 +191,7 @@ export function createTranscriptSearch(
   const activeOccurrence = createMemo(() => view().activeOccurrence)
   let inputEl: HTMLInputElement | undefined
   let focusFrame: number | undefined
+  let focusOrigin: Element | null | undefined
   let seekFrame: number | undefined
 
   const searchableParts = (sessionID: string | undefined) =>
@@ -271,13 +272,8 @@ export function createTranscriptSearch(
   function run(effect: TimelineSearchEffect) {
     if (effect.type === "focus-input") {
       cancelFocusFrame()
-      focusFrame = requestAnimationFrame(() => {
-        focusFrame = undefined
-
-        if (!inputEl?.isConnected) return
-        inputEl.focus()
-        inputEl.select()
-      })
+      focusOrigin = document.activeElement
+      scheduleFocus()
 
       return
     }
@@ -358,7 +354,26 @@ export function createTranscriptSearch(
     return { type: "seek.ready", attempt: effect.attempt, top: Math.max(0, top) }
   }
 
+  // Find can open before the first message page mounts the timeline header.
+  function scheduleFocus() {
+    if (focusOrigin === undefined || !inputEl || focusFrame !== undefined) return
+    focusFrame = requestAnimationFrame(() => {
+      focusFrame = undefined
+
+      if (!inputEl?.isConnected) return
+      const active = document.activeElement
+      const origin = focusOrigin
+      focusOrigin = undefined
+
+      if (active !== origin && active !== document.body && active !== inputEl) return
+      inputEl.focus()
+      inputEl.select()
+    })
+  }
+
   function cancelFocusFrame() {
+    focusOrigin = undefined
+
     if (focusFrame !== undefined) cancelAnimationFrame(focusFrame)
     focusFrame = undefined
   }
@@ -404,7 +419,10 @@ export function createTranscriptSearch(
       nextLabel: () => language.t("ui.fileSearch.nextMatch"),
     },
     element: {
-      setInput: (element: HTMLInputElement) => (inputEl = element),
+      setInput(element: HTMLInputElement) {
+        inputEl = element
+        scheduleFocus()
+      },
     },
   }
 }

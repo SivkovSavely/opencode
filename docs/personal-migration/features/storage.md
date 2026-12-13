@@ -6,7 +6,7 @@ Static comparison: personal `bd2e4d88` against upstream `d98c6c1`. Paths below s
 
 ## F002
 
-**Global transcript search and exact navigation** · Partial delta: keep the fork index and reveal path; reconcile Web readiness and verify or add bounded service work.
+**Global transcript search and exact navigation** · T27 implemented. Core yields between keyset batches; Server coalesces bounded backfill; Web polls readiness without replacing incomplete results. Search again refreshes them. Verified 21 Core/Server tests, 50 Web units and 21 production Chromium cases including older duplicates and delayed Find. Two review passes; final cached-generation race corrected red-green without further review. Individual SQLite statement interruption and HTTP disconnect latency not established.
 
 [Original TS-01..19, A01..46, diagnostics A47..50](F001-F008.md#f002), [B14](../PORT-STATUS.md#b14-f002-global-transcript-search). V1 `7e9ed124b4`, `8a454f4135`, then `5b12261ff9` (`core/src/session/transcript-search*.ts`, `opencode/src/server/routes/instance/httpapi/handlers/transcript-search.ts`), `2b13f419d7` (`app/src/components/{dialog-transcript-search.tsx,transcript-search.ts}`), `bf90c968d3` (F034 verifier).
 

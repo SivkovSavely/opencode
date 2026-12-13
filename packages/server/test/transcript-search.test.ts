@@ -15,7 +15,7 @@ test("authenticated native API searches imported persisted history and returns a
     Effect.scoped(
       Effect.gen(function* () {
         const database = yield* Database.Service
-        yield* importTranscriptFixture(database.db, directory.path)
+        yield* importTranscriptFixture(database.db, directory.path, 405)
       }).pipe(
         Effect.provide(Database.layer({ path })),
         Effect.provideService(Global.Service, Global.make({ data: directory.path })),
@@ -65,8 +65,13 @@ test("authenticated native API searches imported persisted history and returns a
         expect(
           (yield* Effect.promise(() => api.experimental.transcript.facets())).agents.map((item) => item.value),
         ).toContain("retired-agent")
-        yield* Effect.promise(() => api.experimental.transcript.backfill({}))
-        yield* Effect.promise(() => api.experimental.transcript.backfill({}))
+        const first = yield* Effect.promise(() => api.experimental.transcript.backfill({}))
+        expect(first.ready).toBe(false)
+        const deadline = Date.now() + 3000
+        while (!(yield* Effect.promise(() => api.experimental.transcript.status())).ready) {
+          if (Date.now() >= deadline) throw new Error("one backfill request did not reach readiness")
+          yield* Effect.sleep(10)
+        }
         const result = yield* Effect.promise(() =>
           api.experimental.transcript.search({ query: "public-output-sentinel" }),
         )

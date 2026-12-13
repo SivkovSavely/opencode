@@ -26,6 +26,8 @@ type Qualified = { server: string; value: string; label: string; lastUsed?: numb
 
 type Filter = "projects" | "models" | "agents" | "tools"
 
+const backfills = new WeakMap<object, number>()
+
 export function DialogTranscriptSearch() {
   const language = useLanguage()
   const dialog = useDialog()
@@ -71,6 +73,7 @@ export function DialogTranscriptSearch() {
     loading: false,
     more: false,
     complete: false,
+    partial: false,
     truncated: 0,
     scanLimited: false,
     active: 0,
@@ -242,7 +245,7 @@ export function DialogTranscriptSearch() {
     const controller = new AbortController()
     const failed = new Set<string>()
     let timer: ReturnType<typeof setTimeout> | undefined
-    setState({ metadataErrors: [], indexErrors: [] })
+    setState({ indexErrors: [], statusesByServer: {} })
 
     const poll = async () => {
       let pending = false
@@ -255,21 +258,22 @@ export function DialogTranscriptSearch() {
             const status = await api.status({ signal: controller.signal })
 
             if (controller.signal.aborted) return
-            const previous = state.statusesByServer[server]?.ready
             setState("statusesByServer", server, status)
 
-            if (status.ready) {
-              if (previous === false) setState("revision", (value) => value + 1)
+            if (status.ready) return
+            const now = Date.now()
+
+            if (now < (backfills.get(ctx.sdk.api) ?? 0)) {
+              pending = true
 
               return
             }
 
+            backfills.set(ctx.sdk.api, now + 30_000)
             const updated = await api.backfill({}, { signal: controller.signal })
 
             if (controller.signal.aborted) return
             setState("statusesByServer", server, updated)
-
-            if (updated.ready) setState("revision", (value) => value + 1)
 
             if (!updated.ready) pending = true
           } catch {
@@ -281,13 +285,22 @@ export function DialogTranscriptSearch() {
         }),
       )
 
-      if (pending && !controller.signal.aborted) timer = setTimeout(() => void poll(), 25)
+      if (pending && !controller.signal.aborted) timer = setTimeout(() => void poll(), 3000)
     }
 
-    connections.forEach(({ server, ctx }) => {
+    void poll()
+    onCleanup(() => {
+      controller.abort()
+      clearTimeout(timer)
+    })
+  })
+
+  createEffect(() => {
+    const controller = new AbortController()
+    setState("metadataErrors", [])
+    selected().forEach(({ server, ctx }) => {
       if (!ctx) {
         setState("facets", server, undefined)
-        setState("statusesByServer", server, undefined)
 
         return
       }
@@ -301,11 +314,7 @@ export function DialogTranscriptSearch() {
           if (!controller.signal.aborted) setState("metadataErrors", (values) => [...values, server])
         })
     })
-    void poll()
-    onCleanup(() => {
-      controller.abort()
-      clearTimeout(timer)
-    })
+    onCleanup(() => controller.abort())
   })
 
   createEffect(() => {
@@ -364,6 +373,7 @@ export function DialogTranscriptSearch() {
       loading: false,
       more: false,
       complete: false,
+      partial: false,
       scanLimited: false,
       truncated: 0,
       active: 0,
@@ -386,7 +396,13 @@ export function DialogTranscriptSearch() {
 
         return item.api.search({ ...item.request, ...query!, cursor }, { signal: controller.signal })
       },
+      (server) => state.statusesByServer[server]?.generation,
     )
+
+    createEffect(() => {
+      if (state.loading || !state.more || !next.stale()) return
+      setState({ more: false, partial: true, failed: [], error: "" })
+    })
 
     more = async () => {
       if (current !== generation || controller.signal.aborted || state.loading) return
@@ -400,6 +416,7 @@ export function DialogTranscriptSearch() {
         error: page.error instanceof Error ? page.error.message : page.error ? String(page.error) : "",
         more: page.more,
         complete: page.complete,
+        partial: page.partial,
         truncated: page.truncatedDocuments,
         scanLimited: page.scanLimited,
       })
@@ -700,9 +717,10 @@ export function DialogTranscriptSearch() {
             {language.t("transcript.invalid")}
           </Show>
           <Show when={state.loading}>{language.t("transcript.loading")}</Show>
-          <Show when={selected().some(({ server, ctx }) => ctx && !state.statusesByServer[server]?.ready)}>
+          <Show when={selected().some(({ server, ctx }) => ctx && !state.statusesByServer[server]?.ready)} fallback={state.partial && language.t("transcript.ready")}>
             {language.t("transcript.indexing")}
           </Show>
+          <Show when={state.partial}>{language.t("transcript.partial")}</Show>
           <Show when={state.complete && !state.results.length}>{language.t("transcript.noResults")}</Show>
           <Show when={state.complete && state.results.length}>{language.t("transcript.complete")}</Show>
           <Show when={state.scanLimited}>{language.t("transcript.scanLimited")}</Show>
@@ -798,6 +816,17 @@ export function DialogTranscriptSearch() {
         <Button variant="ghost" onClick={reset}>
           {language.t("transcript.reset")}
         </Button>
+        <Show when={state.partial}>
+          <Button
+            disabled={state.loading}
+            onClick={() => {
+              field?.focus()
+              setState("revision", (value) => value + 1)
+            }}
+          >
+            {language.t("transcript.again")}
+          </Button>
+        </Show>
         <Button disabled={state.loading || !state.more} onClick={() => void more?.()}>
           {language.t(state.failed.length ? "transcript.retry" : "transcript.more")}
         </Button>
