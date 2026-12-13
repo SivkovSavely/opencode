@@ -128,7 +128,9 @@ V1 `ca8130c0cb`: `session-ui/src/attachment-id.ts`, `app/src/utils/draft-store.t
 
 ## F057
 
-**Transcript reading, follow and navigation intent** | Provisional mixed behavior; resolve native shrink and Jump conflicts before patching.
+**Transcript reading, follow and navigation intent** | T28 implemented in the native App virtualizer, cursor and exact-reveal owners. Passive shrink does not resume following. Jump remains available while paused. Reader input supersedes delayed alignment.
+
+T28 evidence: 122 focused units, App no-emit and changed lint passed. Production Chromium passed 89 mocked timeline/search cases and one disposable import after explicit Search again. Two earlier picker timeouts did not repeat in five isolated runs. Review corrections covered coalesced downward progress, thumb release and full expansion geometry (10 browser repeats); second pass clean. Physical touch momentum not qualified. Package declaration checks still report TS2883.
 
 V1 `0c0c85823b`: `ui/src/hooks/create-auto-scroll.tsx`, `ui/src/components/scroll-view.tsx`, `pages/session/{use-session-hash-scroll.ts,timeline/message-timeline.tsx}`. Share F002 exact reveal and F003 picker; validate F023/F054. Transcript only, not a persisted preference or universal scroll reset.
 

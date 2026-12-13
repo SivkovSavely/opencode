@@ -1,5 +1,5 @@
 import { messageIdFromHash } from "../message-id-from-hash"
-import type { HistorySeekStatus } from "./history-machine"
+import { HISTORY_SEEK_LIMIT, type HistorySeekStatus } from "./history-machine"
 
 // Frames a seek waits for the target prompt's virtualized row to mount once the timeline is on screen.
 export const CURSOR_SEEK_LIMIT = 12
@@ -33,6 +33,7 @@ export type TimelineCursorState =
       readonly status: "pending"
       readonly messageID: string
       readonly endOnMiss: boolean
+      readonly pages: number
       readonly attempt: number
     }
   /**
@@ -253,7 +254,8 @@ export function transitionTimelineCursor(
   }
 
   if (event.type === "scroll.moved") {
-    if (state.status === "pending") return changed({ status: "none", attempt: state.attempt + 1 })
+    if (state.status === "pending" || state.status === "applying")
+      return changed({ status: "none", attempt: state.attempt + 1 }, cancelWork(state))
 
     if (state.status !== "selected" || !hasFreshCursorOrSeek(state)) return unchanged(state)
 
@@ -339,7 +341,7 @@ function hashApplied(
   const messageID = messageIdFromHash(event.hash)
 
   if (messageID)
-    return changed({ status: "pending", messageID, endOnMiss: state.initial && !event.reveal, attempt }, [
+    return changed({ status: "pending", messageID, endOnMiss: state.initial && !event.reveal, attempt, pages: 0 }, [
       FOLLOW_DETACH,
     ])
 
@@ -374,7 +376,11 @@ function targetSynced(
 
   if (event.oldestMessageID !== undefined && state.messageID >= event.oldestMessageID) return missing(state, event.hash)
 
-  if (event.history === "seekable") return changed(state, HISTORY_SEEK)
+  if (event.history === "seekable") {
+    if (state.pages >= HISTORY_SEEK_LIMIT) return missing(state, event.hash)
+
+    return changed({ ...state, pages: state.pages + 1 }, HISTORY_SEEK)
+  }
 
   if (event.history === "loading") return unchanged(state)
 

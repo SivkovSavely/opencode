@@ -25,6 +25,11 @@ test("guide IDs are unique, cover surviving features and have complete English c
     area: "composer",
     surfaces: ["Web", "Desktop"],
   })
+  expect(catalogue.find((entry) => entry.ids[0] === "F057")).toMatchObject({
+    area: "sessions",
+    change: "altered",
+    surfaces: ["Web", "Desktop"],
+  })
   expect(catalogue.find((entry) => entry.ids[0] === "F017")?.surfaces).toContain("Backend")
   expect(catalogue.find((entry) => entry.ids[0] === "F053")?.surfaces).toEqual(["Web", "Desktop"])
   expect(copy["fork.F040.usage"]).toContain("session_control")

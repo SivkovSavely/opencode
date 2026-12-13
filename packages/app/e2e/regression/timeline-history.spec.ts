@@ -23,7 +23,7 @@ import {
   validateTimelineMessages,
 } from "../utils/timeline"
 import { expectSessionTitle } from "../utils/waits"
-import { mockRemoteServer, mockWorkspace, openSession } from "../utils/workspace"
+import { mockRemoteServer, mockWorkspace, openSession, type WorkspaceInput } from "../utils/workspace"
 
 test.use({ serviceWorkers: "block" })
 
@@ -77,7 +77,7 @@ test.describe("jump to message", () => {
     }
   })
 
-  test("reveals an unloaded existing hash and returns to latest through native navigation", async ({ page }) => {
+  async function hashHistory(page: Page, hooks: Pick<WorkspaceInput, "beforeMessagesResponse" | "onMessages"> = {}) {
     const id = "ses_jump_hash"
 
     const messages = Array.from({ length: 50 }, (_, index) =>
@@ -90,14 +90,54 @@ test.describe("jump to message", () => {
     await mockWorkspace(page, {
       name: "JumpHash",
       sessions: [{ id }],
+      ...hooks,
       pageMessages: (_id, _limit, before) =>
         before ? { items: messages.slice(0, 20) } : { items: messages.slice(20), cursor: "older" },
     })
     await page.goto(sessionHref(id) + "#message-msg_hash_0001")
+
+    return id
+  }
+
+  test("reveals an unloaded existing hash and returns to latest through native navigation", async ({ page }) => {
+    const id = await hashHistory(page)
     await expect(page.locator("#message-msg_hash_0001")).toBeInViewport()
     await page.getByRole("button", { name: "Jump to latest", exact: true }).click()
     await expect(page).toHaveURL(sessionHref(id))
     await expect(page.locator("#message-msg_hash_0049")).toBeInViewport()
+  })
+
+  test("F057 a newer hash supersedes a delayed older reveal", async ({ page }) => {
+    const held = Promise.withResolvers<void>()
+    const arrived = Promise.withResolvers<void>()
+    const ended = Promise.withResolvers<void>()
+
+    try {
+      await hashHistory(page, {
+        beforeMessagesResponse: async ({ before }) => {
+          if (!before) return
+          arrived.resolve()
+          await held.promise
+        },
+        onMessages: ({ before, phase }) => {
+          if (before && phase === "end") ended.resolve()
+        },
+      })
+      await arrived.promise
+      await page.evaluate(() => (location.hash = "#message-msg_hash_0032"))
+      const target = page.locator("#message-msg_hash_0032")
+      await expect(target).toBeInViewport()
+      held.resolve()
+      await ended.promise
+      await expect(target).toBeInViewport()
+      await expect(page).toHaveURL(/#message-msg_hash_0032$/)
+      // Move one prompt from the newer destination, not the late page's target.
+      await page.keyboard.press("Control+Alt+BracketRight")
+      await expect(page).toHaveURL(/#message-msg_hash_0033$/)
+      await expect(page.locator("#message-msg_hash_0033")).toBeInViewport()
+    } finally {
+      held.resolve()
+    }
   })
 
   test("does not reveal a reverted tail even while its boundary is unloaded", async ({ page }) => {

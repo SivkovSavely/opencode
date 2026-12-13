@@ -66,7 +66,7 @@ test("remeasures a recent explored context group before the next paint", async (
   // Samples every painted frame after the click until the open group's row holds its measured content, so a
   // stale row height shows up as overlap before the virtualizer catches up.
   const samples = await page.evaluate(
-    ({ contextSelector, following }) =>
+    ({ contextSelector, following, toolCount }) =>
       new Promise<{ frame: number; overlap: number; expanded: string | null; measured: boolean }[]>((resolve) => {
         const context = document.querySelector<HTMLElement>(contextSelector)
         const text = document.querySelector<HTMLElement>(following)
@@ -78,10 +78,15 @@ test("remeasures a recent explored context group before the next paint", async (
 
         if (!scroller || !trigger || !contextRow || !virtualRow || !textRow) throw new Error("missing regression nodes")
         scroller.scrollTop = scroller.scrollHeight
+        const collapsed = virtualRow.getBoundingClientRect().height
         const samples: { frame: number; overlap: number; expanded: string | null; measured: boolean }[] = []
 
         const capture = (frame: number) => {
           const content = context!.querySelector<HTMLElement>('[data-slot="collapsible-content"]')
+          // Nested controls overflow their line boxes, so scrollHeight exceeds the full list height.
+          const box = content?.getBoundingClientRect()
+          const list = content?.querySelector('[data-component="context-tool-group-list"]')
+          const tools = list?.querySelectorAll(':scope > [data-slot="context-tool-group-item"]')
           const allocated = virtualRow.getBoundingClientRect().height
           const inner = virtualRow.firstElementChild?.getBoundingClientRect().height ?? Infinity
           samples.push({
@@ -92,8 +97,16 @@ test("remeasures a recent explored context group before the next paint", async (
             ),
             expanded: trigger.getAttribute("aria-expanded"),
             measured:
-              !!content &&
-              Math.abs(content.getBoundingClientRect().height - content.scrollHeight) <= 1 &&
+              !!box &&
+              !!list &&
+              Math.abs(box.height - list.getBoundingClientRect().height) <= 1 &&
+              tools?.length === toolCount &&
+              Array.from(tools).every((tool) => {
+                const row = tool.getBoundingClientRect()
+
+                return row.height > 0 && row.top >= box.top - 1 && row.bottom <= box.bottom + 1
+              }) &&
+              allocated > collapsed &&
               Math.abs(allocated - inner) <= 1,
           })
         }
@@ -113,7 +126,7 @@ test("remeasures a recent explored context group before the next paint", async (
 
         requestAnimationFrame(() => tick(1))
       }),
-    { contextSelector, following },
+    { contextSelector, following, toolCount: contextTools.length },
   )
 
   expect(samples[0]?.overlap).toBe(0)
@@ -301,9 +314,15 @@ test("keeps a file diff anchored while it expands and collapses", async ({ page 
   await expect.poll(bottom).toBeLessThanOrEqual(1)
   await expect.poll(() => trigger.evaluate((element) => element.getBoundingClientRect().y)).toBeGreaterThan(expandedY)
 
+  // The collapse clamped a paused reader to the end. Only an explicit Jump resumes follow.
+  const clampedY = await trigger.evaluate((element) => element.getBoundingClientRect().y)
   await trigger.click()
   await expect(diff).toBeVisible()
   await expect.poll(measured).toBeLessThanOrEqual(1)
+  await expect
+    .poll(() => trigger.evaluate((element, y) => Math.abs(element.getBoundingClientRect().y - y), clampedY))
+    .toBeLessThanOrEqual(5)
+  await page.getByRole("button", { name: "Jump to latest", exact: true }).click()
   await expect.poll(bottom).toBeLessThanOrEqual(1)
 })
 
@@ -630,7 +649,7 @@ test("keeps a reader scrolled up in place when they submit a prompt", async ({ p
   await expect.poll(fromEnd).toBeLessThanOrEqual(1)
 })
 
-test("takes a reader scrolled up short of the jump button to their submitted prompt", async ({ page }) => {
+test("F057 takes a paused reader near the end to their submitted prompt", async ({ page }) => {
   await setupTimeline(page, {
     reducedMotion: true,
     sessionMessages: [
@@ -651,8 +670,7 @@ test("takes a reader scrolled up short of the jump button to their submitted pro
   for (const text of ["First prompt sent just above the end.", "Second prompt sent right after."]) {
     await page.mouse.wheel(0, -150)
     await expect.poll(fromEnd).toBeGreaterThan(100)
-    // The hidden button only fades out, so its inert wrapper is what says it is not offered.
-    await expect(jump.locator("xpath=..")).toHaveAttribute("inert")
+    await expect(jump.locator("xpath=..")).not.toHaveAttribute("inert")
     await editor.fill(text)
     await editor.press("Enter")
     await expect(editor).toHaveText("")
@@ -1096,6 +1114,105 @@ for (const timeline of [
   { name: "old", newTimeline: false },
   { name: "new", newTimeline: true },
 ]) {
+  async function reading(page: Page, nested = false) {
+    const tail = "Reading the latest response."
+
+    const stream = await setupTimeline(page, {
+      settings: { newTimeline: timeline.newTimeline, shellToolPartsExpanded: true },
+      viewport: { width: 1200, height: 720 },
+      reducedMotion: true,
+      seedHistory: true,
+      messages: [
+        userMessage(),
+        assistantMessage(
+          [
+            ...(nested ? [shell("prt_log", "completed", "Build output line\n".repeat(120))] : []),
+            textPart("prt_reading", tail),
+          ],
+          { completed: false },
+        ),
+      ],
+    })
+
+    const root = page.locator('[data-slot="session-timeline-scroll"] > [data-scrollable]')
+    const gap = () => root.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)
+    const jump = page.getByRole("button", { name: "Jump to latest", exact: true })
+    const anchor = page.getByText(tail, { exact: true })
+    await expect(anchor).toBeInViewport()
+    await expect.poll(() => root.evaluate((el) => el.scrollTop)).toBeGreaterThan(600)
+    await expect.poll(gap).toBeLessThanOrEqual(1)
+    await expect(jump.locator("xpath=..")).toHaveAttribute("inert")
+
+    return {
+      root,
+      gap,
+      jump,
+      anchor,
+      async append() {
+        await stream.send(partUpdated(textPart("prt_reading", `${tail}\n\n${"More detail.\n\n".repeat(30)}Stream end.`)))
+        const end = page.getByText("Stream end.", { exact: true })
+        await expect(end).toBeAttached()
+
+        return end
+      },
+    }
+  }
+
+  test(`F057 a five-pixel upward wheel pauses streamed growth in the ${timeline.name} timeline`, async ({ page }) => {
+    const view = await reading(page)
+    await view.root.hover()
+    await page.mouse.wheel(0, -5)
+    await expect.poll(view.gap).toBeGreaterThanOrEqual(4)
+    expect(await view.gap()).toBeLessThanOrEqual(6)
+    const top = () => view.anchor.evaluate((el) => el.getBoundingClientRect().top)
+    const before = await top()
+    const end = await view.append()
+    await expect.poll(view.gap).toBeGreaterThan(500)
+    await expect.poll(async () => Math.abs((await top()) - before)).toBeLessThanOrEqual(3)
+    await expect(end).not.toBeInViewport()
+    await view.jump.click()
+    await expect(end).toBeInViewport()
+    await expect.poll(view.gap).toBeLessThanOrEqual(3)
+  })
+
+  test(`F057 passive viewport clamp keeps Jump available at the bottom of the ${timeline.name} timeline`, async ({ page }) => {
+    const view = await reading(page)
+    await view.root.hover()
+    await page.mouse.wheel(0, -360)
+    await expect.poll(view.gap).toBeGreaterThan(250)
+    const wrapper = view.jump.locator("xpath=..")
+    await page.setViewportSize({ width: 1200, height: 1160 })
+    await expect.poll(view.gap).toBeLessThanOrEqual(1)
+    await expect.poll(() => view.root.evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
+    await expect(wrapper).not.toHaveAttribute("inert")
+    await page.setViewportSize({ width: 1200, height: 720 })
+    await expect.poll(view.gap).toBeGreaterThan(400)
+    await view.jump.click()
+    await expect.poll(view.gap).toBeLessThanOrEqual(3)
+    await expect(wrapper).toHaveAttribute("inert")
+  })
+
+  test(`F057 fresh shell output follows through resize in the ${timeline.name} timeline`, async ({ page }) => {
+    const view = await reading(page, true)
+    await page.setViewportSize({ width: 1200, height: 640 })
+    await expect(await view.append()).toBeInViewport()
+    await expect.poll(view.gap).toBeLessThanOrEqual(3)
+  })
+
+  test(`F057 nested shell wheel leaves the ${timeline.name} timeline following`, async ({ page }) => {
+    const view = await reading(page, true)
+    const log = page.locator(`[data-timeline-part-id="${renderedPartID("prt_log")}"] [data-scrollable]`)
+    await log.evaluate((el) => (el.scrollTop = 500))
+    await expect(log).toHaveJSProperty("scrollTop", 500)
+    await log.hover()
+    await page.mouse.wheel(0, -120)
+    await expect.poll(() => log.evaluate((el) => el.scrollTop)).toBeLessThan(400)
+    await expect.poll(view.gap).toBeLessThanOrEqual(1)
+    await expect(await view.append()).toBeInViewport()
+    await expect.poll(view.gap).toBeLessThanOrEqual(3)
+    await expect(view.jump.locator("xpath=..")).toHaveAttribute("inert")
+  })
+
   test(`handles a scroll event without a forced style or layout pass in the ${timeline.name} timeline`, async ({
     page,
     browser,

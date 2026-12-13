@@ -6,7 +6,8 @@ import {
   type Range,
   type VirtualItem,
 } from "@tanstack/solid-virtual"
-import { isScrollKeyTarget, scrollKey, scrollKeyOwner, ScrollView } from "@opencode/ui/scroll-view"
+import { isScrollKeyTarget, scrollKey, ScrollView } from "@opencode/ui/scroll-view"
+import { createScrollGesture, scrollKeyOwner } from "./gesture"
 import { Predicate } from "effect"
 import { Timeline, TimelineRow } from "@opencode/session-ui/timeline/projection"
 import { useLanguage } from "@/runtime/i18n/language"
@@ -50,15 +51,7 @@ import { prefersReducedMotion } from "@opencode/ui/motion"
 import { holdLandingWidth } from "@/shell/panel-motion"
 import type { TranscriptTarget } from "../transcript-target"
 import type { TimelineFollow } from "./follow"
-import {
-  CONTACT_LOST_EVENT,
-  defersAdjustments,
-  END_EPSILON,
-  isTouchHeld,
-  MIN_OVERFLOW,
-  needsEndProbe,
-  ZOOM_SLACK,
-} from "./machine"
+import { CONTACT_LOST_EVENT, defersAdjustments, END_EPSILON, isTouchHeld, needsEndProbe, ZOOM_SLACK } from "./machine"
 
 const fallbackItemSize = 60
 
@@ -77,10 +70,6 @@ const nestedTouchStartEvent = { type: "touch.start", nested: true } as const
 const touchEndEvent = { type: "touch.end", scrolling: false } as const
 
 const touchMomentumEvent = { type: "touch.end", scrolling: true } as const
-
-const pointerDownEvent = { type: "pointer.down" } as const
-
-const pointerUpEvent = { type: "pointer.up" } as const
 
 /** A row on screen: its key, the row it draws and where TanStack places it. */
 type MountedRow = { key: string; row: TimelineRow.TimelineRow; item: VirtualItem }
@@ -267,7 +256,6 @@ export function createTimelineVirtualizer(input: Input) {
   let touchTarget: EventTarget | null = null
   // Size compensation deferred during one resize delivery, committed or dropped before the delivery ends.
   let touchAdjustment = 0
-  let maxScroll = 0
   let virtualContent: HTMLDivElement | undefined
   let rowLayer: HTMLDivElement | undefined
   // While a sidebar's spring moves the timeline's edge, rows keep the width they land at, centred on the timeline, so
@@ -285,11 +273,9 @@ export function createTimelineVirtualizer(input: Input) {
       ].find((row) => row.getBoundingClientRect().bottom > top)
     },
   )
-  let scrollTop = 0
-  // Reused for every scroll: the transition only reads it, so a scroll allocates nothing.
-  const scrollEvent = { type: "scroll" as const, scrollTop: 0, previousTop: 0, maxScroll: 0, previousMaxScroll: 0 }
-  const intentEvent = { type: "scroll.intent" as const, upward: false, overflow: false }
-  const touchDragEvent = { type: "touch.drag" as const, overflow: false }
+  const gesture = createScrollGesture(input.follow)
+  let intentTimer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => clearTimeout(intentTimer))
   let reportOffset: ((offset: number, scrolling: boolean) => void) | undefined
   let reportRect: ((rect: { width: number; height: number }) => void) | undefined
   // TanStack corrects the scroll position once for every row it resizes above the view, and each native write forces a
@@ -394,7 +380,12 @@ export function createTimelineVirtualizer(input: Input) {
       setRendering("scrollAdjustment", 0)
 
       const write = () => {
+        const state = input.follow.peek()
+
+        if (state.type === "detached" && (state.downward || state.endPending)) input.follow.dispatch({ type: "detach" })
+
         if (virtualContent) virtualContent.style.height = `${instance.getTotalSize()}px`
+        gesture.correction(options.behavior === "smooth" ? undefined : offset + (options.adjustments ?? 0))
         elementScroll(offset, options, instance)
       }
 
@@ -742,7 +733,9 @@ export function createTimelineVirtualizer(input: Input) {
       setRendering("scrollAdjustment", 0)
 
       if (virtualContent) virtualContent.style.height = `${virtualizer.getTotalSize()}px`
-      elementScroll(Math.max(0, root.scrollTop + adjustment), {}, virtualizer)
+      const top = Math.max(0, root.scrollTop + adjustment)
+      gesture.correction(top)
+      elementScroll(top, {}, virtualizer)
     })
   }
 
@@ -831,7 +824,7 @@ export function createTimelineVirtualizer(input: Input) {
       dispatchIntent(direction < 0)
       // Like the timeline's own PageUp: 80% of a page, measured above the composer that covers its bottom. The scroll
       // event then pins at the end or loads older history near the top, as a wheel scroll does.
-      virtualizer.scrollToOffset(root.scrollTop + direction * (visibleArea()?.clientHeight || root.clientHeight) * 0.8)
+      root.scrollTop += direction * (visibleArea()?.clientHeight || root.clientHeight) * 0.8
     })
   })
 
@@ -1042,34 +1035,56 @@ export function createTimelineVirtualizer(input: Input) {
     // TanStack owns anchoring; browser scroll anchoring would fight its adjustments.
     root.style.overflowAnchor = "none"
     setListRoot(root)
-    scrollTop = root.scrollTop
-    maxScroll = root.scrollHeight - root.clientHeight
+    gesture.sample(root)
 
     if (active()) input.setScrollRef(root)
     viewportObserver?.observe(root)
     dispatchCold(CHECK_REQUESTED)
-    // The scrollbar thumb sits beside the viewport and stops its pointerdown from propagating, so
-    // listen on the ScrollView root in the capture phase: thumb drags are user scrolls too.
-    const scrollView = root.parentElement
-
-    if (!scrollView) return
-    scrollView.addEventListener("pointerdown", handleListPointerDown, { capture: true })
-    onCleanup(() => scrollView.removeEventListener("pointerdown", handleListPointerDown, { capture: true }))
+    // Run before ScrollView's delegated handler, which would otherwise scroll the root first.
+    root.addEventListener("keydown", handleListKeyDown)
+    root.addEventListener("scrollend", handleScrollEnd)
+    onCleanup(() => {
+      root.removeEventListener("keydown", handleListKeyDown)
+      root.removeEventListener("scrollend", handleScrollEnd)
+    })
   }
 
-  // Upward input is the one intent geometry cannot recover: nudging up while still a pixel from
-  // the end must stop following, even though the resulting position still looks like the end.
-  // Only an upward intent reads the scroll range, as content that does not overflow cannot move.
+  function settleIntent() {
+    const root = listRoot()
+
+    if (!active() || !root) return
+    input.follow.dispatch(needsEndProbe(input.follow.peek()) && atReachableEnd(root) ? settledAtEndEvent : settledEvent)
+  }
+
+  function handleScrollEnd(event: Event) {
+    if (event.target === listRoot()) settleIntent()
+  }
+
+  function expireIntent() {
+    clearTimeout(intentTimer)
+    const state = input.follow.peek()
+
+    if (state.type === "detached" && state.downward) intentTimer = setTimeout(settleIntent, 250)
+  }
+
   function dispatchIntent(upward: boolean) {
     const root = listRoot()
-    intentEvent.upward = upward
-    intentEvent.overflow = upward && !!root && root.scrollHeight - root.clientHeight > MIN_OVERFLOW
-    input.follow.dispatch(intentEvent)
+
+    if (!root) return
+    const state = input.follow.peek()
+
+    if (state.type === "anchored" || (state.type === "following" && upward)) virtualizer.scrollToOffset(root.scrollTop)
+    gesture.intent(root, upward)
+    expireIntent()
   }
 
   const handleListWheel = (event: WheelEvent) => {
-    if (!active()) return
-    input.onUserScroll(event.target)
+    const root = listRoot()
+
+    if (!active() || !root || event.defaultPrevented || event.ctrlKey || !event.deltaY) return
+
+    if (scrollKeyOwner(root, event.target, event.deltaY < 0 ? "up" : "down") !== root) return
+    input.onUserScroll(root)
     dispatchIntent(event.deltaY < 0)
   }
 
@@ -1079,14 +1094,14 @@ export function createTimelineVirtualizer(input: Input) {
     const touch = event.touches[0]
 
     if (!active() || !touch) return
-    input.onUserScroll(event.target)
     lastTouchY = touch.clientY
     const root = listRoot()
     const nested = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-scrollable]") : null
 
-    input.follow.dispatch(
-      nested && nested !== root && nested.scrollHeight > nested.clientHeight ? nestedTouchStartEvent : touchStartEvent,
-    )
+    if (!nested || nested === root) input.onUserScroll(root)
+
+    if (!nested || nested === root || input.follow.peek().type !== "anchored")
+      input.follow.dispatch(nested && nested !== root ? nestedTouchStartEvent : touchStartEvent)
     // Native touch events keep their original target, even when streaming or
     // virtualization detaches it. Listen there instead of relying on bubbling.
     touchTarget = event.target
@@ -1107,21 +1122,26 @@ export function createTimelineVirtualizer(input: Input) {
 
     // A retained target can outlive its whole session view. Only the active timeline may change the shared follow
     // state, and only while the finger it started with is still down; release still cleans up below.
-    if (!active() || !isTouchHeld(input.follow.peek())) return
-
-    // Dragging the content downward reveals earlier messages.
-    if (current <= previous) return
     const root = listRoot()
-    touchDragEvent.overflow = !!root && root.scrollHeight - root.clientHeight > MIN_OVERFLOW
-    input.follow.dispatch(touchDragEvent)
+
+    if (!active() || !root || current === previous || event.defaultPrevented) return
+
+    if (scrollKeyOwner(root, event.target, current > previous ? "up" : "down") !== root) return
+    input.onUserScroll(root)
+
+    if (!isTouchHeld(input.follow.peek())) input.follow.dispatch(touchStartEvent)
+    dispatchIntent(current > previous)
   }
 
-  const handleListTouchEnd = () => {
+  const handleListTouchEnd = (event: Event) => {
     clearTouchTarget()
     touchAdjustment = 0
 
     if (!active()) return
-    input.follow.dispatch(virtualizer.isScrolling ? touchMomentumEvent : touchEndEvent)
+    input.follow.dispatch(
+      event.type === "touchcancel" ? CONTACT_LOST_EVENT : virtualizer.isScrolling ? touchMomentumEvent : touchEndEvent,
+    )
+    expireIntent()
 
     if (!virtualizer.isScrolling) flushTouchAdjustment()
   }
@@ -1141,13 +1161,28 @@ export function createTimelineVirtualizer(input: Input) {
   // drag autoscrolls on Windows and Linux.
   const handleListPointerDown = (event: PointerEvent) => {
     if (!active() || event.button === 2) return
+    const root = listRoot()
+
+    if (!root || !(event.target instanceof Element)) return
+    const thumb = visibleArea()?.contains(event.target)
+
+    if (
+      !thumb &&
+      (!root.contains(event.target) ||
+        event.pointerType === "touch" ||
+        event.target.closest("[data-scrollable]") !== root)
+    )
+      return
+
+    if (thumb) virtualizer.scrollToOffset(root.scrollTop)
     input.onUserScroll(event.target, true)
-    input.follow.dispatch(pointerDownEvent)
+    gesture.press(root)
   }
 
-  // A release only ends a pointer gesture, so every view may report it, including one that went inactive mid-press.
-  // On touch devices it also fires beside touchend, which owns the touch gesture.
-  const releasePointer = () => input.follow.dispatch(pointerUpEvent)
+  // Only the active view owns the final offset. Deactivation already reports contact loss.
+  const releasePointer = (event: PointerEvent) => {
+    if (active()) gesture.release(event.type === "pointerup" ? listRoot() : undefined)
+  }
 
   // A window that loses focus or hides mid-press may never see the release, of a pointer or of a finger. Every view may
   // report it, as the window lost all contact.
@@ -1176,28 +1211,28 @@ export function createTimelineVirtualizer(input: Input) {
     document.removeEventListener("visibilitychange", loseHiddenContact)
   })
 
-  const handleListKeyDown = (event: KeyboardEvent & { currentTarget: HTMLDivElement }) => {
+  const handleListKeyDown = (event: KeyboardEvent) => {
+    const root = listRoot()
+
+    if (!active() || !root || event.defaultPrevented) return
     const key = scrollKey(event)
 
     if (!key) return
 
     if (!isScrollKeyTarget(event.target, key)) return
 
-    if (scrollKeyOwner(event.currentTarget, event.target, key) !== event.currentTarget) return
-    input.onUserScroll(event.currentTarget)
+    if (scrollKeyOwner(root, event.target, key) !== root) return event.stopPropagation()
+    input.onUserScroll(root)
+
+    if (key === "end") return input.onResumeScroll("auto")
     dispatchIntent(upwardKeys.has(key))
   }
 
   const handleListScroll = (event: Event & { currentTarget: HTMLDivElement }) => {
     if (!active()) return
     const root = event.currentTarget
-    scrollEvent.previousTop = scrollTop
-    scrollEvent.previousMaxScroll = maxScroll
-    scrollTop = root.scrollTop
-    maxScroll = root.scrollHeight - root.clientHeight
-    scrollEvent.scrollTop = scrollTop
-    scrollEvent.maxScroll = maxScroll
-    input.follow.dispatch(scrollEvent)
+
+    if (gesture.scroll(root)) expireIntent()
     dispatchCold(CHECK_REQUESTED)
     input.onScheduleScrollState(root)
     input.onHistoryScroll()
@@ -1282,7 +1317,11 @@ export function createTimelineVirtualizer(input: Input) {
     }
 
     return (
-      <div ref={setViewRoot} class="relative w-full h-full min-w-0">
+      <div
+        ref={setViewRoot}
+        on:pointerdown={{ capture: true, handleEvent: handleListPointerDown }}
+        class="relative w-full h-full min-w-0"
+      >
         <div
           class="absolute left-1/2 -translate-x-1/2 z-[60] pointer-events-none transition-[opacity,translate]"
           classList={{
@@ -1334,7 +1373,6 @@ export function createTimelineVirtualizer(input: Input) {
           verticalScrollAdjustment={rendering.scrollAdjustment}
           onWheel={handleListWheel}
           onTouchStart={handleListTouchStart}
-          onKeyDown={handleListKeyDown}
           onScroll={handleListScroll}
           onClick={() => {
             // Following would scroll a selection away.

@@ -23,6 +23,8 @@ const scroll = (scrollTop: number, previousTop: number, maxScroll = 1000, previo
 
 const anchor = { key: "assistant-part:tool", partID: "prt_tool" }
 
+const down = { type: "scroll.intent", upward: false, overflow: true } as const
+
 test.each<{ name: string; events: FollowEvent[]; following: boolean }>([
   {
     // Navigating or selecting in a transcript that does not overflow yet used to keep following, so the content
@@ -87,12 +89,60 @@ test.each<{ name: string; events: FollowEvent[]; following: boolean }>([
   },
   {
     name: "resumes by arriving at the end",
-    events: [{ type: "scroll.intent", upward: true, overflow: true }, scroll(400, 500), scroll(1000, 400)],
+    events: [{ type: "scroll.intent", upward: true, overflow: true }, scroll(400, 500), down, scroll(1000, 400)],
     following: true,
   },
   {
-    name: "resumes when the content shrinks to fit",
+    name: "keeps the reader paused when the content shrinks to fit",
     events: [{ type: "detach" }, scroll(0, 300, 0, 300)],
+    following: false,
+  },
+  {
+    name: "a correction landing at the end after a five pixel nudge is not a return",
+    events: [{ ...down, upward: true }, scroll(995, 1000), scroll(1000, 995)],
+    following: false,
+  },
+  {
+    name: "a virtualizer correction during a thumb grab is not thumb movement",
+    events: [{ type: "detach" }, { type: "pointer.down" }, { ...scroll(1000, 900), correction: true }],
+    following: false,
+  },
+  {
+    name: "a new end invalidates a zoom probe without further progress",
+    events: [
+      { type: "detach" },
+      down,
+      scroll(997, 900),
+      scroll(997, 997, 1001, 1000),
+      { type: "scroll.settled", atReachableEnd: true },
+    ],
+    following: false,
+  },
+  {
+    name: "a shrink consumes downward intent before later growth",
+    events: [{ type: "detach" }, down, scroll(400, 400, 800, 1000), scroll(1000, 400, 1000, 800)],
+    following: false,
+  },
+  {
+    name: "settling without progress expires a downward gesture",
+    events: [{ type: "detach" }, down, { type: "scroll.settled", atReachableEnd: false }, scroll(1000, 990)],
+    following: false,
+  },
+  {
+    name: "the old bottom is not the new end",
+    events: [{ type: "detach" }, down, scroll(1000, 995, 1200, 1000)],
+    following: false,
+  },
+  {
+    name: "downward momentum reaches the new end after growth",
+    events: [
+      { type: "detach" },
+      { type: "touch.start", nested: false },
+      down,
+      scroll(1000, 995, 1200, 1000),
+      { type: "touch.end", scrolling: true },
+      scroll(1200, 1000, 1200),
+    ],
     following: true,
   },
   {
@@ -102,13 +152,14 @@ test.each<{ name: string; events: FollowEvent[]; following: boolean }>([
   },
   {
     name: "resumes at a zoomed end once the scroll settles there",
-    events: [{ type: "detach" }, scroll(997, 900), { type: "scroll.settled", atReachableEnd: true }],
+    events: [{ type: "detach" }, down, scroll(997, 900), { type: "scroll.settled", atReachableEnd: true }],
     following: true,
   },
   {
     name: "stays detached when a nudge up cancels a pending zoomed end",
     events: [
       { type: "detach" },
+      down,
       scroll(997, 900),
       scroll(996.8, 997),
       { type: "scroll.settled", atReachableEnd: true },
@@ -156,6 +207,7 @@ test("probes a zoomed end only once the finger lifts", () => {
   const held = replay([
     { type: "touch.start", nested: false },
     { type: "touch.drag", overflow: true },
+    down,
     scroll(997, 900),
   ])
 
@@ -206,17 +258,24 @@ test("losing contact mid-touch ends the touch", () => {
   })
 })
 
-test("losing contact keeps a pending zoomed end and probes it at once", () => {
+test("losing contact cancels a pending zoomed end", () => {
   const held = replay([
     { type: "touch.start", nested: false },
     { type: "touch.drag", overflow: true },
+    down,
     scroll(997, 900),
   ])
 
   const lost = transitionFollow(held, CONTACT_LOST_EVENT)
 
   expect(needsEndProbe(held)).toBe(false)
-  expect(needsEndProbe(lost)).toBe(true)
+  expect(isFollowing(transitionFollow(lost, { type: "scroll.settled", atReachableEnd: true }))).toBe(false)
+})
+
+test("a down gesture supersedes picker dismissal even without movement", () => {
+  expect(
+    isFollowing(replay([{ type: "picker.open", attempt: 1 }, down, { type: "picker.dismissed", attempt: 1 }])),
+  ).toBe(false)
 })
 
 test("losing contact ends touch momentum and a held pointer", () => {

@@ -45,6 +45,22 @@ const clear = (hash: string): TimelineCursorEvent =>
 
 type TargetSynced = Extract<TimelineCursorEvent, { type: "target.synced" }>
 
+test("input before the first frame prevents a late route jump", () => {
+  const queued = transitionTimelineCursor(createTimelineCursorState(), VIEW_READY_EVENT).state
+  const moved = transitionTimelineCursor(queued, SCROLL_MOVED_EVENT).state
+  expect(transitionTimelineCursor(moved, applied(queued, "#message-msg_1")).effects).toEqual([])
+})
+
+test("an advancing history cannot page indefinitely for an absent prompt", () => {
+  const queued = transitionTimelineCursor(createTimelineCursorState(), VIEW_READY_EVENT).state
+  let state = transitionTimelineCursor(queued, applied(queued, "#message-msg_0")).state
+
+  for (let page = 100; page > 0 && pendingCursorMessageID(state); page--)
+    state = transitionTimelineCursor(state, synced(state, { oldestMessageID: `msg_${page}` })).state
+  expect(pendingCursorMessageID(state)).toBeUndefined()
+  expect(freshCursorMessageID(transitionTimelineCursor(state, jump("msg_0")).state)).toBe("msg_0")
+})
+
 const synced = (
   state: TimelineCursorState,
   input: Partial<Omit<TargetSynced, "type" | "messageID">> = {},
@@ -125,7 +141,7 @@ describe("cursor machine", () => {
     const pending = open("#message-msg_0010").state
     const seek = transitionTimelineCursor(pending, synced(pending))
 
-    expect(seek.state).toBe(pending)
+    expect(pendingCursorMessageID(seek.state)).toBe("msg_0010")
     expect(seek.effects).toEqual([{ type: "history.seek" }])
     expectIgnored(pending, synced(pending, { history: "loading" }))
 

@@ -32,7 +32,12 @@ export type FollowState =
   /** Holds the viewport while Jump to message is browsing, until it dismisses or navigation takes over. */
   | { readonly type: "picker"; readonly attempt: number; readonly gesture?: FollowGesture }
   /** Stays where the reader is. `endPending`: a scroll landed within the zoom slack of the end and may have reached it. */
-  | { readonly type: "detached"; readonly gesture?: FollowGesture; readonly endPending: boolean }
+  | {
+      readonly type: "detached"
+      readonly gesture?: FollowGesture
+      readonly endPending: boolean
+      readonly downward?: boolean
+    }
   /** Holds a revealed tool call in place. */
   | { readonly type: "anchored"; readonly anchor: FollowAnchor }
 
@@ -70,6 +75,7 @@ export type FollowEvent =
       readonly previousTop: number
       readonly maxScroll: number
       readonly previousMaxScroll: number
+      readonly correction?: boolean
     }
   /** The scroll came to rest. `atReachableEnd` is probed only when `needsEndProbe` asks for it. */
   | { readonly type: "scroll.settled"; readonly atReachableEnd: boolean }
@@ -116,22 +122,39 @@ export function transitionFollow(state: FollowState, event: FollowEvent): Follow
     return state.type === "following" ? withGesture(state, contact(state.gesture)) : state
   }
 
+  if (event.type === "scroll.intent") {
+    if (state.type === "following" && !(event.upward && event.overflow)) return state
+    const gesture = state.type === "anchored" ? undefined : state.gesture
+    const downward = !event.upward && event.overflow
+
+    if (state.type === "detached" && !state.endPending && !!state.downward === downward) return state
+
+    return detached(gesture, false, downward)
+  }
+
   if (state.type === "anchored") return releaseAnchor(state, event)
 
-  if (event.type === "detach") return state.type === "detached" ? state : detached(state.gesture, false)
+  if (event.type === "detach") return detached(state.gesture, false)
 
   if (event.type === "release") return withGesture(state, contact(state.gesture))
 
-  if (event.type === "scroll.intent")
-    return event.upward && event.overflow && state.type !== "detached" ? detached(state.gesture, false) : state
+  if (event.type === "pointer.down") {
+    if (state.type === "returning") return following("pointer")
 
-  if (event.type === "pointer.down") return touchHeld(state.gesture) ? state : withGesture(state, "pointer")
+    if (state.type === "detached") return detached("pointer", false)
+
+    return touchHeld(state.gesture) ? state : withGesture(state, "pointer")
+  }
 
   if (event.type === "pointer.up") return state.gesture === "pointer" ? withGesture(state, undefined) : state
 
-  if (event.type === "contact.lost") return withGesture(state, undefined)
+  if (event.type === "contact.lost") return state.type === "detached" ? DETACHED : withGesture(state, undefined)
 
-  if (event.type === "touch.start") return withGesture(state, event.nested ? "nested-touch" : "touch")
+  if (event.type === "touch.start") {
+    const gesture = event.nested ? "nested-touch" : "touch"
+
+    return state.type === "detached" ? detached(gesture, false) : withGesture(state, gesture)
+  }
 
   // A nested scrollport owns its drag. If it chains into the timeline, the timeline's own upward scroll detaches.
   if (event.type === "touch.drag")
@@ -214,7 +237,7 @@ export function needsEndProbe(state: FollowState) {
 
 // Only the reader's own input lets an anchored tool go.
 function releaseAnchor(state: FollowState, event: FollowEvent): FollowState {
-  if (event.type === "release" || event.type === "scroll.intent") return DETACHED
+  if (event.type === "release") return DETACHED
 
   if (event.type === "pointer.down") return detached("pointer", false)
 
@@ -223,48 +246,48 @@ function releaseAnchor(state: FollowState, event: FollowEvent): FollowState {
   return state
 }
 
-// Following resumes by arriving at the end, either by scrolling there or by content shrinking under a viewport that
-// was already there. Merely resting near the end is not enough, otherwise a later scroll would overwrite an upward
-// intent expressed a pixel short of the bottom.
+// Geometry alone cannot distinguish a return from a clamp or a measurement correction.
 function scrolled(state: Unanchored, event: Extract<FollowEvent, { type: "scroll" }>): FollowState {
-  const arrived = event.scrollTop > event.previousTop + END_EPSILON || event.maxScroll < event.previousMaxScroll
-  const movedUp = event.scrollTop < event.previousTop - END_EPSILON
+  const invalid = event.correction || event.maxScroll <= MIN_OVERFLOW || event.maxScroll < event.previousMaxScroll
 
-  const atEnd =
-    (event.maxScroll <= MIN_OVERFLOW && event.previousMaxScroll > MIN_OVERFLOW) ||
-    (arrived && event.maxScroll - event.scrollTop <= END_EPSILON)
+  if (state.type !== "detached")
+    return !invalid && state.gesture && event.scrollTop < event.previousTop - END_EPSILON
+      ? detached(state.gesture, false)
+      : state
 
-  // Upward input is the one intent geometry cannot recover: a held pointer or touch moving the view up is the
-  // reader's, while an upward shift without one is the virtualizer compensating a size change.
-  if (state.type !== "detached") return !atEnd && movedUp && state.gesture ? detached(state.gesture, false) : state
+  if (invalid || event.scrollTop < event.previousTop)
+    return state.downward || state.endPending ? detached(state.gesture, false) : state
 
-  if (atEnd) return following(state.gesture)
+  if (!state.downward && state.gesture !== "pointer") return state
 
-  // Probing the zoomed end now would cancel a scroll still in motion, so it waits for the scroll to settle.
-  const endPending =
-    arrived && event.maxScroll - event.scrollTop <= ZOOM_SLACK && !(movedUp && state.gesture)
-      ? true
-      : event.scrollTop < event.previousTop
-        ? false
-        : state.endPending
+  if (event.scrollTop === event.previousTop)
+    return state.endPending && event.maxScroll !== event.previousMaxScroll
+      ? detached(state.gesture, false, state.downward)
+      : state
+  const distance = event.maxScroll - event.scrollTop
 
-  return endPending === state.endPending ? state : detached(state.gesture, endPending)
+  if (distance <= END_EPSILON) return following(state.gesture)
+  const pending = distance <= ZOOM_SLACK
+
+  return pending === state.endPending ? state : detached(state.gesture, pending, state.downward)
 }
 
 function settled(state: Unanchored, atReachableEnd: boolean): FollowState {
   if (touchHeld(state.gesture)) return state
   const gesture = contact(state.gesture)
 
-  if (state.type !== "detached" || !state.endPending) return withGesture(state, gesture)
+  if (state.type !== "detached" || (!state.endPending && !state.downward)) return withGesture(state, gesture)
 
-  return atReachableEnd ? following(gesture) : detached(gesture, false)
+  return state.endPending && atReachableEnd ? following(gesture) : detached(gesture, false)
 }
 
 function following(gesture: FollowGesture | undefined): FollowState {
   return gesture ? { type: "following", gesture } : FOLLOWING
 }
 
-function detached(gesture: FollowGesture | undefined, endPending: boolean): FollowState {
+function detached(gesture: FollowGesture | undefined, endPending: boolean, downward = false): FollowState {
+  if (downward) return { type: "detached", gesture, endPending, downward }
+
   return gesture || endPending ? { type: "detached", gesture, endPending } : DETACHED
 }
 
@@ -273,7 +296,7 @@ function withGesture(state: Unanchored, gesture: FollowGesture | undefined): Fol
 
   if (state.type === "following") return following(gesture)
 
-  if (state.type === "detached") return detached(gesture, state.endPending)
+  if (state.type === "detached") return detached(gesture, state.endPending, state.downward)
 
   return { ...state, gesture }
 }

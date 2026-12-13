@@ -119,6 +119,13 @@ export const catalogue = [
     area: "composer",
   },
   {
+    ids: ["F057"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "Desktop"],
+    area: "sessions",
+  },
+  {
     ids: ["F035"],
     change: "new",
     implementation: "mixed",
@@ -380,6 +387,14 @@ export const copy = {
     "This client remembers one height for new drafts and another for sessions. After the first send, the composer uses the session height. A smaller panel limits the visible height without overwriting your preference.",
   "fork.F054.usage":
     "Drag the top handle. A draft grows around its center, while a session grows upward. Focus the handle and use Up or Down for 16-pixel steps, Home for the minimum or End for the maximum. Press Enter or double-click the handle to restore automatic sizing for that category only.",
+
+  "fork.F057.title": "Pause and resume following the transcript",
+  "fork.F057.upstream":
+    "v2.5.1 resumes following when the transcript shrinks to fit. It shows Jump to latest only when you scroll far enough from the bottom.",
+  "fork.F057.change":
+    "Scroll up even slightly in a long transcript to pause automatic scrolling. If the transcript shrinks or the window grows, following stays paused even when the last message comes into view.",
+  "fork.F057.usage":
+    "To resume, scroll down to the latest message or choose Jump to latest. While paused, the button stays available whenever the transcript can scroll, even at the bottom. With the transcript focused, press End to resume even when everything fits.",
 
   "fork.F035.title": "Schedule recurring prompts in a session",
   "fork.F035.upstream": "v2.5.1 includes automations, not this recurring queue for an existing root session.",

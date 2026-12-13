@@ -2,6 +2,7 @@ import type { SessionMessageInfo } from "@opencode/client/promise"
 import type { Data } from "@opencode/client/solid"
 import { Timeline } from "@opencode/session-ui/timeline/projection"
 import { Option, Schema } from "effect"
+import { HISTORY_SEEK_LIMIT } from "./timeline/history-machine"
 
 const Target = Schema.Struct({
   messageID: Schema.String.check(Schema.isMinLength(1)),
@@ -99,7 +100,8 @@ export async function resolveTranscriptTarget(
 
     const before = history.progress(sessionID)
 
-    if (!before.cursor || visited.has(before.cursor)) return { status: "unavailable" as const }
+    if (!before.cursor || visited.has(before.cursor) || visited.size >= HISTORY_SEEK_LIMIT)
+      return { status: "unavailable" as const }
     visited.add(before.cursor)
     await history.loadMore(sessionID, { signal })
 

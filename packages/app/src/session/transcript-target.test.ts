@@ -142,6 +142,38 @@ test("missing parts get exactly one targeted refresh, never a sibling; explicit 
   }
 })
 
+test("a missing exact target stops even when the server keeps offering distinct older pages", async () => {
+  let pages = 0
+
+  const api = OpenCode.make({
+    baseUrl: "http://fixture.local",
+    fetch: Object.assign(
+      async () => {
+        const id = `msg_${1000 - pages++}`
+
+        return Response.json({ data: [{ ...newer, id }], cursor: pages < 100 ? { next: id } : {} })
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  })
+
+  const setup = createRoot((dispose) => ({
+    data: createData({ api: () => api, directory: "/fixture", event: { on: () => () => {}, listen: () => () => {} } }),
+    dispose,
+  }))
+
+  try {
+    const history = setup.data.session.message
+    await history.sync("session")
+    expect(await resolveTranscriptTarget(history, "session", { messageID: "msg_0" }, () => true)).toEqual({
+      status: "unavailable",
+    })
+    expect(pages).toBeLessThan(100)
+  } finally {
+    setup.dispose()
+  }
+})
+
 test("an obsolete exact target cannot commit a held refresh", async () => {
   const missing = { ...user, experimental: { textParts: [{ id: "prt_first", text: "first", timeCreated: 1 }] } }
   const held = Promise.withResolvers<Response>()

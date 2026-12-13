@@ -294,3 +294,5 @@ function changed(
 function unchanged(state: TimelineHistoryState): TimelineHistoryTransition {
   return { state, effects: NO_EFFECTS }
 }
+
+export const HISTORY_SEEK_LIMIT = 64

@@ -8,7 +8,7 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { useServer } from "@/runtime/server/current"
 import { sessionHref } from "@/shell/routes/session"
 import type { SessionModel } from "../model"
-import { resolveTranscriptTarget, transcriptTarget } from "../transcript-target"
+import { hasTranscriptPart, resolveTranscriptTarget, transcriptTarget } from "../transcript-target"
 import { createTimelineCursor } from "./cursor"
 import { cursorMessageID, freshCursorMessageID, hasFreshCursorOrSeek, SCROLL_MOVED_EVENT } from "./cursor-machine"
 import { createTimelineFollow } from "./follow"
@@ -43,7 +43,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
   const language = useLanguage()
 
   const [state, setState] = createStore<{
-    scroll: { overflow: boolean; jump: boolean }
+    scroll: { overflow: boolean; far: boolean }
     /** The composer region's height; the timeline scrolls on underneath it and fades out at its top. */
     inset: number
     refs: {
@@ -54,7 +54,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
   }>({
     scroll: {
       overflow: false,
-      jump: false,
+      far: false,
     },
     inset: 0,
     refs: {
@@ -70,7 +70,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     if (transcriptSeek) return true
     const current = untrack(cursor.state)
 
-    return current.status === "pending" || hasFreshCursorOrSeek(current)
+    return current.status === "applying" || current.status === "pending" || hasFreshCursorOrSeek(current)
   }
 
   const follow = createTimelineFollow(session.identity.sessionKey, hasCursor)
@@ -97,6 +97,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
   let pickerSelection: AbortController | undefined
   const cancelPickerSelection = () => pickerSelection?.abort()
   let transcriptSeek: AbortController | undefined
+  let transcriptRoute = createRouteRevealState()
   const cancelTranscriptSeek = () => transcriptSeek?.abort()
 
   let scrollStateFrame: (() => void) | undefined
@@ -157,7 +158,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     const distance = max - element.scrollTop
     const overflow = max > 1
 
-    return { overflow, jump: overflow && distance > jumpThreshold(element) }
+    return { overflow, far: overflow && distance > jumpThreshold(element) }
   }
 
   // Reads in the shared frame loop's read phase, before any frame's writes, so a panel resizing the timeline on
@@ -166,17 +167,17 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     scrollStateTarget = element
 
     if (scrollStateFrame !== undefined) return
-    let next: { overflow: boolean; jump: boolean } | undefined
+    let next: typeof state.scroll | undefined
     scrollStateFrame = frameLoop.addMeasured(
       () => {
         const target = scrollStateTarget
         scrollStateTarget = undefined
-        next = target && measureScrollState(target)
+        next = target && target === scroller ? measureScrollState(target) : undefined
       },
       () => {
         scrollStateFrame = undefined
 
-        if (!next || (state.scroll.overflow === next.overflow && state.scroll.jump === next.jump)) return false
+        if (!next || (state.scroll.overflow === next.overflow && state.scroll.far === next.far)) return false
         setState("scroll", next)
 
         return false
@@ -224,9 +225,16 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
       ],
       ([entry, hash, selection, sessionID, root, ready, shown, reveal]) => {
         const target = transcriptTarget(hash)
+        const entryKey = JSON.stringify([session.identity.sessionKey(), entry, selection, hash])
+        transcriptRoute = transitionRouteReveal(transcriptRoute, {
+          type: "route.synced",
+          entryKey,
+          target: target && hash,
+        })
 
         if (
           !target ||
+          !routeRevealTarget(transcriptRoute) ||
           !sessionID ||
           !ready ||
           !shown ||
@@ -242,6 +250,8 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
 
         const current = () =>
           !signal.aborted &&
+          scroller === root &&
+          revealTranscript() === reveal &&
           session.identity.sessionKey() === key &&
           location.key === entry &&
           location.hash === hash &&
@@ -252,7 +262,10 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
         let highlightTimer: ReturnType<typeof setTimeout> | undefined
         let timer: ReturnType<typeof setTimeout> | undefined
 
-        const finish = () => {
+        const finish = (consume = true) => {
+          if (consume && transcriptSeek === controller)
+            transcriptRoute = transitionRouteReveal(transcriptRoute, { type: "reveal.attempted", entryKey })
+
           if (transcriptSeek === controller) transcriptSeek = undefined
           clearTimeout(timer)
 
@@ -295,14 +308,16 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
 
             const seek = () => {
               if (!current()) return finish()
-              const element = reveal(result)
+              const message = session.shared.data.session.message.get(sessionID, result.messageID)
+              const element = root.isConnected && message && hasTranscriptPart(message, result) && reveal(result)
 
-              if (!element) {
+              if (!element || !root.contains(element)) {
                 frame = requestAnimationFrame(seek)
 
                 return
               }
 
+              // Keep the keyed row mounted until the virtualizer observes its new offset.
               cursor.dispatch({ type: "message.select", messageID: result.ownerID, following: false })
               highlight = element
               element.classList.add("transcript-target-highlight")
@@ -316,6 +331,12 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
         )
 
         onCleanup(() => {
+          // A replacement viewport can continue a pending selection, never a completed or cancelled one.
+          if (transcriptSeek === controller) {
+            follow.dispatch({ type: "release" })
+            finish(false)
+          }
+
           controller.abort()
           clearTimeout(highlightTimer)
           highlight?.classList.remove("transcript-target-highlight")
@@ -519,7 +540,7 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
   }
 
   createEffect(
-    on(session.identity.sessionKey, () => setState("scroll", { overflow: false, jump: false }), { defer: true }),
+    on(session.identity.sessionKey, () => setState("scroll", { overflow: false, far: false }), { defer: true }),
   )
   createEffect(
     on(
@@ -552,17 +573,9 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
       const next = Math.round((entry.borderBoxSize[0]?.blockSize ?? 0) * dpr) / dpr
 
       if (next === state.inset) return
-      const delta = next - state.inset
-
-      // Measured before the new inset applies: a shrinking region also keeps a reader whose end it uncovers.
-      const stick = scroller
-        ? follow.following() ||
-          scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 10 + Math.max(0, -delta)
-        : false
-
       setState("inset", next)
 
-      if (stick && follow.peek().type !== "picker" && !hasCursor()) scrollToEnd()
+      if (scroller && follow.peek().type === "following" && !hasCursor()) scrollToEnd()
 
       if (scroller) scheduleScrollState(scroller)
       requestFill()
@@ -635,7 +648,17 @@ export function createSessionTimelineInteraction(session: SessionModel, visible:
     lastUserMessage: timeline.lastUserMessage,
     resource: timeline.resource,
     ready: timeline.ready,
-    scroll: state.scroll,
+    scroll: {
+      get overflow() {
+        return state.scroll.overflow
+      },
+      get far() {
+        return state.scroll.far
+      },
+      get jump() {
+        return state.scroll.overflow && !follow.following()
+      },
+    },
     scroller: () => state.refs.scroller,
     /** The part of the timeline not covered by the composer region. */
     visible: () => state.refs.visible,

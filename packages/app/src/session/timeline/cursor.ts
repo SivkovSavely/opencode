@@ -1,6 +1,6 @@
 import type { SessionMessageUser } from "@opencode/client/promise"
 import { useLocation, useNavigate } from "@solidjs/router"
-import { createEffect, createSignal, on, onCleanup, onMount, untrack, type Accessor } from "solid-js"
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type Accessor } from "solid-js"
 import { transcriptTarget } from "../transcript-target"
 import {
   CLEAR_WITHOUT_HASH_EVENT,
@@ -67,7 +67,7 @@ export function createTimelineCursor(input: {
     if (effect.type === "hash.clear") return navigate(location.pathname + location.search, { replace: true })
 
     if (effect.type === "anchor.scroll") {
-      const target = document.getElementById(effect.id)
+      const target = findElement(effect.id)
 
       if (!target) return input.toEnd()
       input.detach()
@@ -114,20 +114,24 @@ export function createTimelineCursor(input: {
     effect: { attempt: number; messageID: string; behavior: ScrollBehavior },
     glide: boolean,
   ): TimelineCursorEvent {
-    const mounted = glide ? document.getElementById(input.anchor(effect.messageID)) : null
+    const mounted = glide ? findElement(input.anchor(effect.messageID)) : null
 
     if (!mounted) input.revealMessage(effect.messageID)
-    const element = mounted ?? document.getElementById(input.anchor(effect.messageID))
+    const element = mounted ?? findElement(input.anchor(effect.messageID))
 
     if (!element || !scrollToElement(element, effect.behavior)) return { type: "seek.missing", attempt: effect.attempt }
 
     return { type: "seek.landed", attempt: effect.attempt }
   }
 
+  function findElement(id: string) {
+    return input.scroller()?.querySelector<HTMLElement>(`#${CSS.escape(id)}`)
+  }
+
   function scrollToElement(element: HTMLElement, behavior: ScrollBehavior) {
     const root = input.scroller()
 
-    if (!root) return false
+    if (!root?.isConnected || !root.contains(element) || !element.getClientRects().length) return false
     const sticky = root.querySelector("[data-session-title]")
     const inset = sticky instanceof HTMLElement ? sticky.offsetHeight : 0
     const top = element.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - inset
@@ -155,9 +159,21 @@ export function createTimelineCursor(input: {
       { defer: true },
     ),
   )
+  // An older page can move the prompt while the virtualizer still tracks its previous index.
+  createEffect(
+    on(input.oldestMessageID, (oldest, previous) => {
+      if (!oldest || !previous || oldest >= previous || !input.viewReady()) return
+      const state = cursorState()
+
+      if (state.status !== "selected" || !state.fresh || state.seek) return
+
+      if (location.hash === `#${input.anchor(state.messageID)}`) input.revealMessage(state.messageID)
+    }),
+  )
   // Subscribes to the transcript and history only while a target is pending.
+  const pending = createMemo(() => pendingCursorMessageID(cursorState()))
   createEffect(() => {
-    const id = pendingCursorMessageID(cursorState())
+    const id = pending()
 
     if (!id) return
     dispatch({

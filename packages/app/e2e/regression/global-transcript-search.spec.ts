@@ -812,6 +812,15 @@ test("real disposable V1 import, native API and older multipart/tool destination
   const dialog = page.getByRole("dialog", { name: "Search transcripts" })
   const results = dialog.getByRole("listbox", { name: "Transcript results" })
   await dialog.getByRole("combobox", { name: "Search transcript content" }).fill("second sentinel")
+  // The first query can finish before the disposable import has been indexed.
+  const status = dialog.getByRole("status").filter({ hasText: /Index ready\.|All indexed results loaded\./ })
+  await expect(status).toBeVisible()
+
+  if ((await status.innerText()).includes("Index ready.")) {
+    await dialog.getByRole("button", { name: "Search again", exact: true }).click()
+    await expect(status).toContainText("All indexed results loaded.")
+  }
+
   await expect(results.getByRole("option")).toHaveCount(1)
   await results.getByRole("option").click()
   const second = page.locator('[data-timeline-part-id="prt_000000000002aaaaaaaaaaaaaa"]')

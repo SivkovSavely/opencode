@@ -3,7 +3,8 @@ import type { ShellOutputInput } from "@opencode/client/promise"
 import { getFilename, sameDirectory } from "@opencode/util/path"
 import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
-import { isScrollKeyTarget, scrollKey, scrollKeyOwner } from "@opencode/ui/scroll-view"
+import { isScrollKeyTarget, scrollKey } from "@opencode/ui/scroll-view"
+import { scrollKeyOwner } from "../timeline/gesture"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import { useNavigate } from "@solidjs/router"
 import { Match } from "effect"
@@ -408,11 +409,11 @@ export function createActiveSessionRegion(input: {
     state,
     parentID: input.session.data.parentID,
     centered: input.screen.centered,
-    // A reader far enough up to see the jump-to-latest button stays put; anyone closer is taken to the new prompt.
+    // Submit keeps its distance threshold even when Jump is visible near the end.
     onResponseSubmit: () => {
       const scroll = input.timeline.scroll
 
-      if (input.timeline.follow.following() || !(scroll.overflow && scroll.jump)) input.timeline.actions.resume()
+      if (input.timeline.follow.following() || !scroll.far) input.timeline.actions.resume()
     },
     openParent,
     focusPrompt: () => focusPrompt(),
