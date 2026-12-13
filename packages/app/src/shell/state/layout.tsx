@@ -47,7 +47,25 @@ import {
 
 const DEFAULT_SIDEBAR_WIDTH = 344
 
-const DEFAULT_TABS_SIDEBAR_WIDTH = 240
+const DEFAULT_TABS_SIDEBAR_WIDTH = 276
+
+export const tabSidebarBounds = { minimum: 196, maximum: 640 }
+
+export function tabSidebarMax(width: number) {
+  return Math.max(tabSidebarBounds.minimum, Math.min(tabSidebarBounds.maximum, width - 480))
+}
+
+export function tabSidebarKey(event: Pick<KeyboardEvent, "key" | "shiftKey">, rtl: boolean, width: number, max: number) {
+  if (event.key === "Home") return tabSidebarBounds.minimum
+
+  if (event.key === "End") return max
+
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+  const step = event.shiftKey ? 50 : 10
+  const delta = (event.key === "ArrowLeft") === rtl ? step : -step
+
+  return Math.max(tabSidebarBounds.minimum, Math.min(max, width + delta))
+}
 
 const DEFAULT_FILE_TREE_WIDTH = 200
 
@@ -184,7 +202,7 @@ export const layoutSchema = Persistence.struct({
   panelWidths: Schema.optional(Persistence.record(Schema.Finite)),
   // The vertical tabs sidebar's width. `sidebar.width` belonged to the legacy sidebar; layouts still carry its stale
   // value, so it is not reused.
-  tabsSidebarWidth: Schema.optional(Schema.Finite),
+  tabsSidebarWidth: Schema.optional(Schema.Finite.check(Schema.isBetween(tabSidebarBounds))),
   mobileSidebar: Persistence.struct({ opened: Schema.Boolean }),
   sessionTabs: Persistence.record(Persistence.fallback(sessionTabsSchema, () => ({ all: [] }))),
   sessionView: Persistence.record(Persistence.fallback(sessionViewSchema, () => ({ scroll: {} }))),

@@ -1,15 +1,35 @@
 import { Effect, Option, Schema } from "effect"
 import { Persistence } from "@/runtime/persistence/schema"
 import type { ServerConnection } from "@/runtime/server/registry"
-import type { Tab } from "@/shell/tabs/tabs"
+import { comparablePath } from "@opencode/util/path"
+import type { Tab, TabEntry } from "@/shell/tabs/tabs"
+import { TAB_GROUP_COLORS, tabKey } from "@/shell/tabs/schema"
 
 export const TAB_GROUP_MODES = ["none", "server", "project"] as const
 
 export type TabGroupMode = (typeof TAB_GROUP_MODES)[number]
 
-export const TAB_GROUP_COLORS = ["blue", "green", "orange", "purple", "pink", "cyan", "gray"] as const
+export { TAB_GROUP_COLORS }
 
 export type TabGroupColor = (typeof TAB_GROUP_COLORS)[number]
+
+/** Use the opened project resolved for the tab, not its requested draft destination. */
+export function projectGroupKeys(entries: readonly TabEntry[], target: string, worktree: (tab: Tab) => string | undefined) {
+  const seed = entries.find((item) => item.type !== "group" && tabKey(item) === target)
+
+  if (!seed || seed.type === "group") return []
+  const root = worktree(seed)
+
+  if (!root) return []
+  const path = comparablePath(root)
+
+  return entries.flatMap((item) => {
+    if (item.type === "group" || item.server !== seed.server) return []
+    const directory = worktree(item)
+
+    return directory && comparablePath(directory) === path ? [tabKey(item)] : []
+  })
+}
 
 export const AUTO_TAB_GROUP_COLORS = ["blue", "green", "orange", "purple", "cyan", "pink"] as const
 

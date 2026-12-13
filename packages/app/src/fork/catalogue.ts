@@ -168,6 +168,13 @@ export const catalogue = [
     area: "workspaces",
   },
   {
+    ids: ["F052"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "Desktop"],
+    area: "workspaces",
+  },
+  {
     ids: ["F053"],
     change: "altered",
     implementation: "source",
@@ -402,6 +409,13 @@ export const copy = {
     "Clients on the same server share an ordered list of open directories. The first successful merge preserves server order and appends local-only paths. The server stores name, icon and color overrides separately for each directory, so two folders in one repository can look different.",
   "fork.F017.usage":
     "Use Move up or Move down in the sidebar. In Settings → Projects, give the API folder a distinct color. Saving requires server support for directory appearance. Closing a folder removes it from the shared list but keeps its appearance, files, sessions and other clients' tabs.",
+
+  "fork.F052.title": "Size and group session tabs",
+  "fork.F052.upstream": "v2.5.1 lets you reorder tabs and group them automatically by project or server.",
+  "fork.F052.change":
+    "Short tabs keep their natural width. Longer tabs shrink together before the strip scrolls. Named, colored groups persist in each window. Collapsing a group hides its tabs without leaving the active session or draft.",
+  "fork.F052.usage":
+    "Choose top or left tabs and one or two lines in Settings. Drag the divider to resize the left strip. Ctrl-click or Cmd-click tabs, or Shift-click a range, then use the tab menu to group them. Drag a tab into an expanded group or drag the header to move the whole group. Watch the spacing and membership change before you drop. Escape cancels.",
 
   "fork.F053.title": "Name a new worktree per draft",
   "fork.F053.upstream": "v2.5.1 lets you select a new worktree without choosing its name in the draft.",

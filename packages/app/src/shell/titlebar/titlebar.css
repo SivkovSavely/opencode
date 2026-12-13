@@ -41,7 +41,39 @@
     var(--v2-background-bg-layer-02);
 }
 
-/* Keep the strip mounted for tab shortcuts and session metadata while collapsed. */
+[data-tab-content="one-line"] [data-titlebar-tab][data-orientation="vertical"] {
+  height: 28px;
+}
+
+[data-tab-content="one-line"] [data-titlebar-tab][data-orientation="vertical"] [data-slot="tab-link"] {
+  display: flex;
+}
+
+[data-tab-content="one-line"] [data-slot="tab-project"] {
+  display: none;
+}
+
+[data-slot="titlebar-v2"][data-tab-content="two-line"] [data-titlebar-tab] {
+  height: 44px;
+}
+
+[data-tab-content="two-line"] [data-orientation="horizontal"] [data-slot="tab-link"]:has([data-slot="tab-project"]) {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  grid-template-rows: repeat(2, var(--line-height-compact));
+  align-content: center;
+  row-gap: 0;
+}
+
+[data-tab-content="two-line"] [data-orientation="horizontal"] [data-slot="tab-project"] {
+  grid-column: 2;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  line-height: var(--line-height-compact);
+  color: var(--v2-text-text-muted);
+}
+
 [data-slot="mobile-tabs-drawer"] {
   display: flex;
   min-height: 0;

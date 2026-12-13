@@ -274,6 +274,17 @@ export const SettingsGeneral: Component = () => {
         <Show when={!settings.general.newNavigation()}>
           <InterfaceModeSetting />
         </Show>
+        <SettingsRow title={language.t("settings.general.row.tabContent.title")} description="">
+          <Select
+            data-action="settings-tab-content"
+            options={["one-line", "two-line"] as const}
+            current={settings.appearance.tabContent()}
+            label={(value) => language.t(`settings.general.row.tabContent.${value}`)}
+            onSelect={(value) => value && settings.appearance.setTabContent(value)}
+            placement="bottom-end"
+            gutter={6}
+          />
+        </SettingsRow>
         <LanguageSetting />
 
         <WorkspaceDestinationSetting />

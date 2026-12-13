@@ -185,6 +185,7 @@ const appearanceSchema = Persistence.struct({
   terminal: Schema.String,
   // "inbox" is experimental: the vertical layout with a server-wide session inbox in place of tabs.
   tabLayout: Schema.Literals(["horizontal", "vertical", "inbox"]),
+  tabContent: Schema.Literals(["one-line", "two-line"]),
   // Prototype (local/dev desktop builds): tabs at `tabLayout`'s position, or one list of every session.
   navigation: Persistence.optional(Schema.Literals(["tabs", "list"])),
   // Prototype: open tabs grouped by their project or server.
@@ -391,7 +392,15 @@ export const defaultSettings: Settings = {
     questionSubmitKey: "enter",
     enterNewline: false,
   },
-  appearance: { fontSize: 14, mono: "", sans: "", terminal: "", tabLayout: "horizontal", reduceMotion: "system" },
+  appearance: {
+    fontSize: 14,
+    mono: "",
+    sans: "",
+    terminal: "",
+    tabLayout: "horizontal",
+    tabContent: "one-line",
+    reduceMotion: "system",
+  },
   keybinds: {},
   permissions: { autoApprove: false, autoApproveProjects: {} },
   workspaces: { defaultDestination: "last-used", lastUsed: {} },
@@ -690,6 +699,10 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
         tabPosition: createMemo(() => (store.appearance?.tabLayout === "horizontal" ? "horizontal" : "vertical")),
         setTabLayout(value: TabLayout) {
           setStore("appearance", "tabLayout", value)
+        },
+        tabContent: createMemo(() => store.appearance?.tabContent ?? defaultSettings.appearance.tabContent),
+        setTabContent(value: Settings["appearance"]["tabContent"]) {
+          setStore("appearance", "tabContent", value)
         },
         /** The navigation prototype (Experimental → Consolidated): pinned sessions and groups, and Tabs or List. */
         navigationPrototype: createMemo(() => sidebarOrganize() === "consolidated"),

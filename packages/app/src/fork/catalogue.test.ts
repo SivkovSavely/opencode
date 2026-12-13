@@ -15,6 +15,7 @@ test("guide IDs are unique, cover surviving features and have complete English c
   }
 
   expect(ids).toContain("F040")
+  expect(catalogue.find((entry) => entry.ids[0] === "F052")?.surfaces).toEqual(["Web", "Desktop"])
   expect(ids).toContain("F053")
   expect(catalogue.find((entry) => entry.ids[0] === "F017")?.surfaces).toContain("Backend")
   expect(catalogue.find((entry) => entry.ids[0] === "F053")?.surfaces).toEqual(["Web", "Desktop"])

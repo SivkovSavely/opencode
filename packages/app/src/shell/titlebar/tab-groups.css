@@ -6,6 +6,14 @@
      green (Sage) never overpower cool hues (Steel, Teal, Iris).
    ========================================================================== */
 
+[data-group-color="red"] {
+  --group-h: 25;
+}
+
+[data-group-color="yellow"] {
+  --group-h: 95;
+}
+
 [data-group-color="blue"] {
   --group-h: 254;
   --group-c-bg-dark: 0.056;
@@ -90,6 +98,75 @@
 
 [data-group-swatch] {
   background: var(--tab-group-swatch);
+}
+
+[data-strip-key] {
+  position: relative;
+  min-inline-size: 0;
+  flex: none;
+}
+
+[data-titlebar-tab-list][data-orientation="horizontal"] > :is([data-strip-key], [data-titlebar-tab-slot]) {
+  inline-size: var(--strip-width, 28px);
+}
+
+@container (width > 44px) {
+  [data-titlebar-tab-list][data-orientation="horizontal"] [data-titlebar-tab]:not([data-editing="true"]) [data-titlebar-tab-link] {
+    margin-inline-end: 22px;
+  }
+}
+
+[data-strip-flying] {
+  z-index: 3;
+  pointer-events: none;
+}
+
+[data-strip-selected] [data-titlebar-tab] {
+  background: var(--v2-overlay-simple-overlay-pressed);
+  border: 2px solid var(--v2-border-border-strong);
+}
+
+[data-strip-header] {
+  background: var(--tab-group-pill-bg);
+  color: var(--tab-group-pill-fg);
+  border-radius: 6px;
+}
+
+[data-titlebar-tab-list][data-orientation="vertical"] > [data-strip-group] {
+  padding-inline-start: 12px;
+}
+
+[data-strip-header]::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  border-radius: 2px;
+  background: var(--tab-group-rail);
+  z-index: 1;
+}
+
+[data-orientation="vertical"] > [data-strip-header]::after {
+  inset-inline-start: 4px;
+  inset-block-start: calc(100% + var(--strip-gap));
+  inline-size: 2px;
+  block-size: var(--strip-edge, 0px);
+}
+
+[data-orientation="horizontal"] > [data-strip-header]::after {
+  inset-inline-start: calc(100% + var(--strip-gap));
+  inset-block-end: 0;
+  inline-size: var(--strip-edge, 0px);
+  block-size: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-orientation="vertical"] > [data-strip-key] {
+    transition: padding-inline-start 180ms ease-out;
+  }
+
+  [data-strip-header]::after {
+    transition: inline-size 180ms ease-out, block-size 180ms ease-out;
+  }
 }
 
 /* Aligns Search leading icon (x = 8..24px) and placeholder (x = 32px) with Home & New session rows */
@@ -255,6 +332,11 @@
 }
 
 :root[data-motion="reduce"] {
+  [data-orientation="vertical"] > [data-strip-key],
+  [data-strip-header]::after {
+    transition: none;
+  }
+
   [data-tab-group][data-orientation="vertical"] > [data-tab-group-items] {
     animation: none;
   }

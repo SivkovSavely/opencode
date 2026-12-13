@@ -12,7 +12,11 @@ const QueuePreview = lazy(() => import("./queue-preview"))
 
 const ControlsPreview = lazy(() => import("./controls-preview"))
 
+const TabsPreview = lazy(() => import("./tabs-preview"))
+
 const controlsCopy = {
+  "fork.tabs.show": "Try tab groups",
+  "fork.tabs.hide": "Hide tab groups example",
   "fork.controls.show": "Try inline controls",
   "fork.controls.hide": "Hide inline controls example",
 }
@@ -29,6 +33,15 @@ export default function ForkFeatures() {
   const location = useLocation<{ forkBack?: boolean }>()
   const navigate = useNavigate()
   const [filters, setFilters] = createStore({ ...initial })
+
+  const demos: Partial<Record<(typeof catalogue)[number]["ids"][0], {
+    Preview: typeof QueuePreview
+    label: (shown: boolean) => string
+  }>> = {
+    F006: { Preview: QueuePreview, label: (shown) => language.t(shown ? "fork.hideDemo" : "fork.demo") },
+    F036: { Preview: ControlsPreview, label: (shown) => controlsCopy[shown ? "fork.controls.hide" : "fork.controls.show"] },
+    F052: { Preview: TabsPreview, label: (shown) => controlsCopy[shown ? "fork.tabs.hide" : "fork.tabs.show"] },
+  }
 
   const entries = catalogue.map((feature) => ({
     id: feature.ids[0],
@@ -169,17 +182,19 @@ export default function ForkFeatures() {
                           </div>
                         )}
                       </For>
-                      <Show when={entry.id === "F006" || entry.id === "F036"}>
-                        <Button variant="outline" aria-expanded={preview()} onClick={() => setPreview(!preview())}>
-                          {entry.id === "F036"
-                            ? controlsCopy[preview() ? "fork.controls.hide" : "fork.controls.show"]
-                            : language.t(preview() ? "fork.hideDemo" : "fork.demo")}
-                        </Button>
-                        <Show when={preview()}>
-                          <Suspense fallback={<p role="status">{language.t("common.loading")}</p>}>
-                            {entry.id === "F036" ? <ControlsPreview /> : <QueuePreview />}
-                          </Suspense>
-                        </Show>
+                      <Show when={demos[entry.id]} keyed>
+                        {(demo) => (
+                          <>
+                            <Button variant="outline" aria-expanded={preview()} onClick={() => setPreview(!preview())}>
+                              {demo.label(preview())}
+                            </Button>
+                            <Show when={preview()}>
+                              <Suspense fallback={<p role="status">{language.t("common.loading")}</p>}>
+                                <demo.Preview />
+                              </Suspense>
+                            </Show>
+                          </>
+                        )}
                       </Show>
                     </div>
                   </Show>

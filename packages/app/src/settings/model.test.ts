@@ -24,6 +24,24 @@ const decode = Schema.decodeUnknownSync(schema)
 
 const encode = Schema.encodeSync(schema)
 
+test("tab placement and line count restore independently", () => {
+  for (const tabLayout of ["horizontal", "vertical"]) {
+    for (const tabContent of ["one-line", "two-line"]) {
+      const saved = encode(decode({ appearance: { tabLayout, tabContent, fontSize: 17 } }))
+      expect(decode(saved).appearance).toMatchObject({ tabLayout, tabContent, fontSize: 17 })
+    }
+  }
+
+  expect(decode({ appearance: { tabLayout: "bad", tabContent: "two-line" } }).appearance).toMatchObject({
+    tabLayout: "horizontal",
+    tabContent: "two-line",
+  })
+  expect(decode({ appearance: { tabLayout: "vertical", tabContent: 3 } }).appearance).toMatchObject({
+    tabLayout: "vertical",
+    tabContent: "one-line",
+  })
+})
+
 describe("settings timeline detail migration", () => {
   test("migrates saved switches and round trips the current settings", () => {
     const settings = decode({
@@ -122,6 +140,7 @@ describe("settings schema", () => {
         sans: "",
         terminal: "",
         tabLayout: "horizontal",
+        tabContent: "one-line",
         reduceMotion: "system",
       },
       keybinds: {},
@@ -199,6 +218,7 @@ describe("settings schema", () => {
       sans: "",
       terminal: "",
       tabLayout: "vertical",
+      tabContent: "one-line",
       reduceMotion: "system",
     })
     expect(settings.permissions).toEqual({ autoApprove: true, autoApproveProjects: { on: true, off: false } })

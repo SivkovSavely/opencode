@@ -31,7 +31,8 @@ const c = { id: "ses_tab_c", title: "Tab C session" }
 test.use({ serviceWorkers: "block" })
 
 test("recently closed shows ten sessions and searches older closures in close order", async ({ page }) => {
-  const sessions = Array.from({ length: 100 }, (_, index) => ({
+  // Both ten-result searches must fall inside the last 25 closures, not the general session index.
+  const sessions = Array.from({ length: 31 }, (_, index) => ({
     id: `ses_closed_${index}`,
     title: `Closed session ${index}`,
   }))
@@ -59,7 +60,7 @@ test("recently closed shows ten sessions and searches older closures in close or
   const items = menu.getByRole("menuitem")
   const search = menu.getByRole("searchbox", { name: "Search recently closed" })
   await expect(search).toBeFocused()
-  await expect(items).toHaveText(Array.from({ length: 10 }, (_, index) => `CClosed session ${99 - index}`))
+  await expect(items).toHaveText(Array.from({ length: 10 }, (_, index) => `CClosed session ${30 - index}`))
   await search.pressSequentially("SESSION 2")
   await expect(search).toHaveValue("SESSION 2")
   await expect(items).toHaveText(Array.from({ length: 10 }, (_, index) => `CClosed session ${29 - index}`))
@@ -167,26 +168,35 @@ test("recently closed fills remaining slots in Home order without open or duplic
   await expect(items).toHaveText(["OOther session 9"])
 })
 
-test("tab strip keeps draft tabs as wide as session tabs and navigates on mouse down", async ({ page }) => {
+test("tab strip fits draft and session titles naturally and navigates on mouse down", async ({ page }) => {
+  const short = { ...a, title: "Plan" }
+  const long = { ...b, title: "Review the implementation plan" }
+
   const workspace = await mockWorkspace(page, {
     name: "Tabs",
-    sessions: [a, b],
+    sessions: [short, long],
     seed: { tabs: [a.id, { draft: "draft_tab_width", directory: "C:/OpenCode/Tabs" }, b.id] },
   })
 
   await page.goto(sessionHref(a.id))
 
   const tabs = page.locator("[data-titlebar-tab-slot]")
-  await expect(tabs.locator("[data-titlebar-tab-title]")).toHaveText([a.title, "Session", b.title])
+  const titles = tabs.locator("[data-titlebar-tab-title]")
+  await expect(titles).toHaveText([short.title, "New session", long.title])
   await expect
     .poll(() =>
       tabs.evaluateAll((tabs) => {
-        const widths = tabs.map((tab) => tab.getBoundingClientRect().width)
+        const [short, draft, long] = tabs.map((tab) => tab.getBoundingClientRect().width)
 
-        return Math.max(...widths) - Math.min(...widths)
+        return short < draft && draft < long
       }),
     )
-    .toBeLessThan(1)
+    .toBe(true)
+  await expect
+    .poll(() =>
+      titles.evaluateAll((labels) => labels.map((label) => label.clientWidth > 0 && label.scrollWidth <= label.clientWidth)),
+    )
+    .toEqual([true, true, true])
 
   const link = page.locator(`a[data-titlebar-tab-link][href="${sessionHref(b.id, workspace.server)}"]`)
   const box = await link.boundingBox()
@@ -197,6 +207,176 @@ test("tab strip keeps draft tabs as wide as session tabs and navigates on mouse 
   await expectPath(page, sessionHref(b.id))
   await page.mouse.up()
   await expectPath(page, sessionHref(b.id))
+})
+
+for (const tabLayout of ["horizontal", "vertical"]) {
+  test(`F052 ${tabLayout} drag previews sibling motion and group membership before release`, async ({ page }) => {
+    await groupDrag(page, tabLayout)
+  })
+}
+
+test("F052 Escape cancels a group drag without collapsing it on release", async ({ page }) => {
+  const { group, titles } = await planningGroup(page, "vertical")
+  const strip = page.locator("[data-titlebar-tab-list]")
+
+  await group.hover()
+  const box = await group.boundingBox()
+
+  if (!box) throw new Error("Missing group")
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + 8)
+  await expect(strip).toHaveAttribute("data-dragging", "true")
+  await page.keyboard.press("Escape")
+  await expect(strip).not.toHaveAttribute("data-dragging", "true")
+  await expect(titles).toHaveText([a.title, b.title, c.title])
+  await group.hover()
+  await page.mouse.up()
+  await expect(group).toHaveAttribute("aria-expanded", "true")
+  await group.click()
+  await expect(group).toHaveAttribute("aria-expanded", "false")
+})
+
+test("F052 touch hold reorders tabs while a quick swipe scrolls", async ({ page }) => {
+  const sessions = [a, b, c, ...Array.from({ length: 30 }, (_, i) => ({ id: `ses_touch_${i}`, title: `Touch ${i}` }))]
+
+  await page.clock.install()
+  await mockWorkspace(page, {
+    name: "TouchTabs",
+    sessions,
+    seed: { tabs: sessions.map((item) => item.id), settings: { appearance: { tabLayout: "vertical" } } },
+  })
+  await page.goto(sessionHref(a.id))
+  await expectSessionTitle(page, a.title)
+  const scroll = page.locator('[data-slot="vertical-tabs-scroll"]')
+  const labels = scroll.locator("[data-titlebar-tab-title]")
+  const names = sessions.map((item) => item.title)
+
+  await expect(labels).toHaveText(names)
+  const touch = await page.context().newCDPSession(page)
+  const source = await scroll.locator(`[href="${sessionHref(c.id)}"]`).boundingBox()
+  const target = await scroll.locator(`[href="${sessionHref(b.id)}"]`).boundingBox()
+
+  if (!source || !target) throw new Error("Missing touch targets")
+  const x = source.x + source.width / 2
+  const y = source.y + source.height / 2
+
+  await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] })
+  await page.clock.fastForward(300)
+  await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: target.y + 5 }] })
+  await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+  const reordered = [a.title, c.title, b.title, ...names.slice(3)]
+
+  await expect(labels).toHaveText(reordered)
+  await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] })
+  await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y - 70 }] })
+  await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+  await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
+  await expect(labels).toHaveText(reordered)
+})
+
+async function planningGroup(page: Page, tabLayout: string) {
+  await mockWorkspace(page, {
+    name: "GroupDrag",
+    sessions: [a, b, c],
+    seed: { tabs: [a.id, b.id, c.id], settings: { appearance: { tabLayout, sidebarOpen: true } } },
+  })
+  await page.goto(sessionHref(c.id))
+  await expectSessionTitle(page, c.title)
+  const titles = page.locator("[data-titlebar-tab-title]")
+  const sibling = page.locator(`[data-titlebar-tab-link][href="${sessionHref(b.id)}"]`)
+  const source = page.locator(`[data-titlebar-tab-link][href="${sessionHref(c.id)}"]`)
+
+  await expect(titles).toHaveText([a.title, b.title, c.title])
+  await expect(sibling).toBeVisible()
+  await sibling.click({ button: "right" })
+  await page.getByRole("menuitem", { name: "Add to group", exact: true }).hover()
+  await page.getByRole("menuitem", { name: "New group", exact: true }).click()
+  const name = page.getByRole("textbox", { name: "Group name" })
+
+  await name.fill("Planning")
+  await name.press("Enter")
+  const group = page.getByRole("button", { name: /^Planning/ })
+
+  await expect(group).toHaveAccessibleName("Planning 1")
+
+  return { group, titles, source, sibling }
+}
+
+async function groupDrag(page: Page, tabLayout: string) {
+  const { group, titles, source, sibling } = await planningGroup(page, tabLayout)
+
+  await page.reload()
+  await expectSessionTitle(page, c.title)
+  await expect(group).toHaveAccessibleName("Planning 1")
+  await source.hover()
+  const target = await group.boundingBox()
+  const before = await sibling.boundingBox()
+
+  if (!target || !before) throw new Error("Missing group or sibling")
+
+  await page.mouse.down()
+  await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2)
+  const axis = tabLayout === "horizontal" ? "x" : "y"
+  const size = tabLayout === "horizontal" ? before.width : before.height
+
+  await expect
+    .poll(async () => {
+      const current = await sibling.boundingBox()
+
+      return {
+        displaced: !!current && current[axis] > before[axis] + size / 2,
+        joined: await page.getByRole("button", { name: "Planning 2", exact: true }).isVisible(),
+      }
+    })
+    .toEqual({ displaced: true, joined: true })
+  await page.mouse.up()
+  await expect(titles).toHaveText([a.title, c.title, b.title])
+
+  await page.reload()
+  await expectSessionTitle(page, c.title)
+  await expect(group).toHaveAccessibleName("Planning 2")
+  await expect(titles).toHaveText([a.title, c.title, b.title])
+  await group.click()
+  await expect(titles).toHaveText([a.title])
+  await expectPath(page, sessionHref(c.id))
+}
+
+test("F052 the tab separator restores the preferred width and focused draft after mobile layout", async ({ page }) => {
+  await mockWorkspace(page, {
+    name: "ResponsiveTabs",
+    sessions: [a],
+    seed: { tabs: [a.id], settings: { appearance: { tabLayout: "vertical", sidebarOpen: true } } },
+  })
+  await page.goto(sessionHref(a.id))
+  await expectSessionTitle(page, a.title)
+  const separator = page.getByRole("separator", { name: "Resize tab sidebar" })
+  const sidebar = page.locator('[data-slot="vertical-tabs-sidebar"]')
+  const editor = page.locator('[data-component="composer-editor"]')
+
+  await expect(separator).toHaveAttribute("aria-valuenow", "276")
+  await separator.hover()
+  const handle = await separator.boundingBox()
+
+  if (!handle) throw new Error("Missing tab separator")
+
+  await page.mouse.down()
+  await page.mouse.move(handle.x + handle.width / 2 + 144, handle.y + handle.height / 2)
+  await expect(separator).toHaveAttribute("aria-valuenow", "420")
+  await page.mouse.up()
+  await editor.fill("Keep my draft")
+  await expect(editor).toBeFocused()
+  await page.setViewportSize({ width: 800, height: 800 })
+  const available = await sidebar.evaluate((element) => element.parentElement!.clientWidth)
+  await expect(separator).toHaveAttribute("aria-valuenow", String(available - 480))
+  await page.setViewportSize({ width: 767, height: 800 })
+  await expect(separator).toHaveCount(0)
+  await expect(page.locator("[data-titlebar-tab-title]")).toHaveText(a.title)
+  await page.setViewportSize({ width: 1200, height: 800 })
+  await expect(separator).toHaveAttribute("aria-valuenow", "420")
+  await expect.poll(async () => (await sidebar.boundingBox())?.width).toBe(420)
+  await expectPath(page, sessionHref(a.id))
+  await expect(editor).toBeFocused()
+  await expect(editor).toHaveText("Keep my draft")
 })
 
 test("inactive session attention dots share the close control without marking the avatar or active tab", async ({
@@ -308,16 +488,22 @@ for (const [tabLayout, direction, label] of [
 
     const modifier = await page.evaluate(() => (/Mac/.test(navigator.platform) ? "Meta" : "Control"))
 
-    await expect(titles).toHaveText([a.title, "Session", b.title, c.title])
+    await expect(titles).toHaveText([a.title, "New session", b.title, c.title])
     await draft.click({ button: "right" })
-    await expect(menu.getByRole("menuitem")).toHaveText(["Close tab", "Close other tabs", label])
+    await expect(menu.getByRole("menuitem")).toHaveText([
+      "Add to group",
+      "Group tabs by project",
+      "Close tab",
+      "Close other tabs",
+      label,
+    ])
     await menu.getByRole("menuitem", { name: label, exact: true }).click()
-    await expect(titles).toHaveText([a.title, "Session"])
+    await expect(titles).toHaveText([a.title, "New session"])
     await expect(active).toHaveText(a.title)
 
     for (const expected of [
-      [a.title, "Session", b.title],
-      [a.title, "Session", b.title, c.title],
+      [a.title, "New session", b.title],
+      [a.title, "New session", b.title, c.title],
     ]) {
       await page.keyboard.press(`${modifier}+Shift+t`)
       await expect(titles).toHaveText(expected)
@@ -327,15 +513,17 @@ for (const [tabLayout, direction, label] of [
     await expect(active).toHaveText(a.title)
     await tabB.click({ button: "right" })
     await menu.getByRole("menuitem", { name: label, exact: true }).click()
-    await expect(titles).toHaveText([a.title, "Session", b.title])
+    await expect(titles).toHaveText([a.title, "New session", b.title])
     await expect(active).toHaveText(a.title)
     await page.keyboard.press(`${modifier}+Shift+t`)
-    await expect(titles).toHaveText([a.title, "Session", b.title, c.title])
+    await expect(titles).toHaveText([a.title, "New session", b.title, c.title])
 
     await tabB.click({ button: "right" })
     await expect(menu.getByRole("menuitem")).toHaveText([
       "Rename",
       "Regenerate title",
+      "Add to group",
+      "Group tabs by project",
       "Copy",
       "Export…",
       "Close tab",
@@ -789,6 +977,8 @@ test("an unread tab whose run failed shows the failed dot, as the inbox does", a
   await expect(page.getByRole("menu").getByRole("menuitem")).toHaveText([
     "Rename",
     "Regenerate title",
+    "Add to group",
+    "Group tabs by project",
     "Mark as unread",
     "Copy",
     "Export…",
@@ -1107,7 +1297,7 @@ test("vertical tabs resize, scroll, show shortcut hints, and navigate", async ({
   const sidebar = page.locator('[data-slot="vertical-tabs-sidebar"]')
   const tabB = sidebar.locator(`[data-titlebar-tab-link][href="${sessionHref(b.id)}"]`)
   await expect(sidebar.locator("[data-titlebar-tab-slot]")).toHaveCount(26)
-  await expect(sidebar).toHaveCSS("width", "240px")
+  await expect(sidebar).toHaveCSS("width", "276px")
   await expect(page.locator('[data-slot="titlebar-tabs"]')).toHaveCount(0)
 
   // Actions and session rows share one icon lane, and the resize handle fills only the gap after the rows.
@@ -1152,8 +1342,8 @@ test("vertical tabs resize, scroll, show shortcut hints, and navigate", async ({
     await expect(sidebar).toHaveCSS("width", width)
   }
 
-  await resize(-44, "196px")
-  await resize(-40, "156px")
+  await resize(-40, "236px")
+  await resize(-40, "196px")
 
   for (const name of ["Home", "New session"]) {
     const label = sidebar.getByRole("button", { name, exact: true }).getByText(name, { exact: true })
@@ -1163,7 +1353,7 @@ test("vertical tabs resize, scroll, show shortcut hints, and navigate", async ({
       .toBeLessThanOrEqual(1)
   }
 
-  await resize(-200, "136px")
+  await resize(-200, "196px")
   const homeLabel = sidebar.getByRole("button", { name: "Home", exact: true }).getByText("Home", { exact: true })
   await expect
     .poll(() => homeLabel.evaluate((element) => element.scrollWidth - element.clientWidth))

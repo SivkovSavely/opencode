@@ -2,13 +2,29 @@ import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { ServerConnection } from "@/runtime/server/registry"
 import { Persistence } from "@/runtime/persistence/schema"
-import { currentRoute, initialLayout, layoutPersistence, layoutSchema } from "./layout"
+import { currentRoute, initialLayout, layoutPersistence, layoutSchema, tabSidebarKey, tabSidebarMax } from "./layout"
 import { createSignal } from "solid-js"
 import { createSessionKeyReader, ensureSessionKey, pruneSessionKeys, sessionKeyOpen } from "./helpers"
 import { ServerScope, SessionRouteKey, SessionStateKey } from "@/runtime/server/scope"
 
 test.each(["automations", "settings", "connect"] as const)("%s has its own layout route", (type) => {
   expect(currentRoute(`/${type}`, "")).toEqual({ type })
+})
+
+test("tab sidebar keys resize within the available space in either direction", () => {
+  expect([640, 768, 800, 1440].map(tabSidebarMax)).toEqual([196, 288, 320, 640])
+
+  const resize = (key: string, rtl = false, shiftKey = false) =>
+    tabSidebarKey({ key, shiftKey }, rtl, 280, tabSidebarMax(800))
+
+  expect(resize("Home")).toBe(196)
+  expect(resize("End", true)).toBe(320)
+  expect(resize("ArrowRight")).toBe(290)
+  expect(resize("ArrowLeft", true)).toBe(290)
+  expect(resize("ArrowRight", true, true)).toBe(230)
+  expect(resize("ArrowLeft", false, true)).toBe(230)
+  expect(resize("ArrowRight", false, true)).toBe(320)
+  expect(resize("Tab")).toBeUndefined()
 })
 
 describe("layout persistence", () => {
@@ -71,6 +87,14 @@ describe("layout persistence", () => {
     expect(decode(Schema.encodeSync(schema)(value)).tabsSidebarWidth).toBe(320)
     expect(decode({ sidebar: { width: 420 } }).tabsSidebarWidth).toBeUndefined()
     expect(decode({ tabsSidebarWidth: "bad" }).tabsSidebarWidth).toBeUndefined()
+
+    for (const width of [195.9, 640.1, Infinity, NaN]) {
+      expect(decode({ tabsSidebarWidth: width }).tabsSidebarWidth).toBeUndefined()
+    }
+
+    for (const width of [196, 420.5, 640]) {
+      expect(decode({ tabsSidebarWidth: width }).tabsSidebarWidth).toBe(width)
+    }
   })
 
   test("distinguishes an invalid panel field from an invalid review section", () => {

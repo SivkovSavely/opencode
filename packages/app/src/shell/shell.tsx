@@ -2,6 +2,7 @@ import { Title } from "@solidjs/meta"
 import { createEffect, createMemo, Show, Suspense, type ParentProps } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createMediaQuery } from "@solid-primitives/media"
+import { createResizeObserver } from "@solid-primitives/resize-observer"
 import { ResizeHandle } from "@opencode/ui/resize-handle"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { prefersReducedMotion } from "@opencode/ui/motion"
@@ -26,7 +27,7 @@ import {
 import { createPanelMotion, guardClosingFocus, panelOpacity, setPanelResizing } from "@/shell/panel-motion"
 import { createSidebarPeek } from "@/shell/sidebar-peek"
 import { windowDragEnabled } from "@/session/header/drag-area"
-import { useLayout } from "@/shell/state/layout"
+import { tabSidebarBounds, tabSidebarKey, tabSidebarMax, useLayout } from "@/shell/state/layout"
 
 type SidebarPose = { closed: number; peek: number | undefined }
 
@@ -137,23 +138,27 @@ function MainShell(props: ParentProps) {
   const language = useLanguage()
   const dialog = useDialog()
   const layout = useLayout()
-  const mobile = createMediaQuery("(max-width: 767px)")
+  const mobile = createMediaQuery("(width < 768px)")
 
   createTipToasts()
 
   useDeepLinks()
 
   const [state, setState] = createStore<{
+    width: number
     tabsMount: HTMLElement | undefined
     tabsAside: HTMLElement | undefined
     tabsPanel: HTMLElement | undefined
   }>({
+    width: window.innerWidth,
     tabsMount: undefined,
     tabsAside: undefined,
     tabsPanel: undefined,
   })
 
   const verticalTabs = () => preferences.appearance.tabLayout() !== "horizontal" && !mobile()
+  const max = createMemo(() => tabSidebarMax(state.width))
+  const width = createMemo(() => Math.min(layout.tabsSidebar.width(), max()))
 
   const organizedSidebar = () =>
     preferences.appearance.tabLayout() === "vertical" && preferences.general.sidebarOrganize() !== "list"
@@ -213,18 +218,17 @@ function MainShell(props: ParentProps) {
       sidebar.closed = closed
       const aside = state.tabsAside
 
-      if (aside) aside.style.width = `${layout.tabsSidebar.width() * (1 - closed)}px`
+      if (aside) aside.style.width = `${width() * (1 - closed)}px`
 
       // Dims the contents, background included, as they leave and brightens them as they arrive.
       paintSidebarContents()
       paintCollapsedSlots(closed)
     },
     // The contents slide by their own width, which a peek widens past the docked sidebar's.
-    measure: () =>
-      measureSidebarToggles((state.tabsMount?.offsetWidth ?? layout.tabsSidebar.width()) * sidebarHidden()),
+    measure: () => measureSidebarToggles((state.tabsMount?.offsetWidth ?? width()) * sidebarHidden()),
     // A dock from a peek already shows the sidebar, so reduced motion has nothing to fade in.
     element: () => (peek.handedOff() ? undefined : state.tabsPanel),
-    distance: () => layout.tabsSidebar.width(),
+    distance: width,
   })
 
   const peek = createSidebarPeek({
@@ -290,6 +294,7 @@ function MainShell(props: ParentProps) {
 
   return (
     <div
+      ref={(element) => createResizeObserver(element, (rect) => setState("width", rect.width))}
       class="relative bg-v2-background-bg-deep flex-1 min-h-0 min-w-0 flex flex-col select-none [&_input]:select-text [&_textarea]:select-text [&_[contenteditable]]:select-text"
       style={{
         // Mobile panels only need clearance for their outer border.
@@ -326,13 +331,14 @@ function MainShell(props: ParentProps) {
           <aside
             id="vertical-tabs-sidebar"
             data-slot="vertical-tabs-sidebar"
+            data-tab-content={preferences.appearance.tabContent()}
             data-focus-scope
             data-state={preferences.appearance.sidebarOpen() ? "open" : "closed"}
             data-peek={peek.shown() ? "" : undefined}
             style={{
               "--sidebar-peek-width": peek.shown()
-                ? `calc(${layout.tabsSidebar.width()}px + var(--shell-inline-inset, 8px))`
-                : `${layout.tabsSidebar.width()}px`,
+                ? `calc(${width()}px + var(--shell-inline-inset, 8px))`
+                : `${width()}px`,
             }}
             ref={(element) => setState("tabsAside", element)}
             class="relative z-10 h-full min-h-0 shrink-0"
@@ -376,9 +382,28 @@ function MainShell(props: ParentProps) {
             <Show when={preferences.appearance.sidebarOpen()}>
               <ResizeHandle
                 direction="horizontal"
-                size={layout.tabsSidebar.width()}
-                min={136}
-                max={640}
+                role="separator"
+                tabIndex={0}
+                aria-label={language.t("titlebar.resizeTabs")}
+                aria-controls="vertical-tabs-sidebar"
+                aria-orientation="vertical"
+                aria-valuemin={tabSidebarBounds.minimum}
+                aria-valuemax={max()}
+                aria-valuenow={width()}
+                class="touch-none focus-visible:-outline-offset-2 [app-region:no-drag]"
+                size={width()}
+                min={tabSidebarBounds.minimum}
+                max={max()}
+                onKeyDown={(event) => {
+                  if (event.altKey || event.ctrlKey || event.metaKey) return
+                  const rtl = getComputedStyle(event.currentTarget).direction === "rtl"
+                  const next = tabSidebarKey(event, rtl, width(), max())
+
+                  if (next === undefined) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  layout.tabsSidebar.resize(next)
+                }}
                 onResize={layout.tabsSidebar.resize}
                 onDraggingChange={setPanelResizing}
               />

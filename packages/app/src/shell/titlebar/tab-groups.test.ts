@@ -17,6 +17,7 @@ import {
   canonicalizeManualTabOrder,
   DEFAULT_TAB_GROUPS_STATE,
   nextManualGroupColor,
+  projectGroupKeys,
   reconcileManualAssignments,
   rememberAutoGroups,
   type ComputedTabGroup,
@@ -29,6 +30,20 @@ const SERVER_A = ServerConnection.Key.make("http://127.0.0.1:4096")
 const SERVER_B = ServerConnection.Key.make("http://127.0.0.1:4097")
 
 const SERVER_C = ServerConnection.Key.make("http://127.0.0.1:4098")
+
+test("project action only selects ungrouped tabs on the same server and opened worktree", () => {
+  const a = sessionTab(SERVER_A, "a")
+  const b: Tab = { type: "draft", draftID: "b", server: SERVER_A, directory: "/repo/", worktree: "/other" }
+  const grouped = sessionTab(SERVER_A, "grouped")
+
+  const entries = [a, b, sessionTab(SERVER_B, "a"), sessionTab(SERVER_A, "other"), {
+    type: "group" as const, id: "group:g", name: "", color: "red" as const, collapsed: true, tabs: [grouped],
+  }]
+
+  const root = (tab: Tab) => tab.type === "draft" ? tab.directory : tab.sessionId === "other" ? "/other" : "/repo"
+  expect(projectGroupKeys(entries, tabKey(a), root)).toEqual([tabKey(a), tabKey(b)])
+  expect(projectGroupKeys(entries, tabKey(grouped), root)).toEqual([])
+})
 
 function sessionTab(server: ServerConnection.Key, sessionId: string): Tab {
   return { type: "session", server, sessionId }

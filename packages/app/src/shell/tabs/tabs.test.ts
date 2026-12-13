@@ -21,6 +21,7 @@ import {
 } from "./tabs"
 import { Schema } from "effect"
 import { TabStorage } from "./schema"
+import { addTabsToGroup, createGroup, insertUngrouped, moveEntry, removeFromGroups, type TabGroup } from "./groups"
 import { createDraftOwners, ServerConnection } from "@/runtime/server/registry"
 import { endpointCredentials } from "@/runtime/server/machine"
 import { createStore } from "solid-js/store"
@@ -35,6 +36,50 @@ function sessionTab(sessionId: string): SessionTab {
 }
 
 describe("tab migration", () => {
+  test("only fills missing servers from a captured window server", () => {
+    const decode = Schema.decodeUnknownSync(Persistence.withInitial(TabStorage.windowTabs(server), []))
+    expect(decode([{ type: "session", sessionId: "a" }, { ...sessionTab("b"), server: null }])).toEqual([sessionTab("a")])
+  })
+
+  test("menu actions preserve global order and empty blocks; reopen never splits a group", () => {
+    const a = sessionTab("a")
+    const b = sessionTab("b")
+    const c = sessionTab("c")
+    const group: TabGroup = { type: "group", id: "group:g", name: "", collapsed: false, color: "blue", tabs: [] }
+    const old = { ...group, id: "group:old", collapsed: true, tabs: [b] }
+    const keys = new Set([tabKey(c), tabKey(b), tabKey(a)])
+    const grouped = createGroup([a, old, c], group, tabKey(b), keys)
+    const empty = { ...old, tabs: [] }
+    const full = { ...group, tabs: [a, b, c] }
+    expect(grouped).toEqual([empty, full])
+    expect(moveEntry(grouped, { key: group.id, before: old.id })).toEqual([full, empty])
+    expect(moveEntry(grouped, { key: tabKey(a), group: old.id })).toEqual(grouped)
+    const released = removeFromGroups(grouped, keys)
+    expect(released).toEqual([empty, group, a, b, c])
+    expect(addTabsToGroup(released, old.id, keys)).toEqual([{ ...full, id: old.id }, group])
+    expect(insertUngrouped(grouped, sessionTab("d"), 2)).toEqual([empty, full, sessionTab("d")])
+  })
+
+  test("keeps first valid tabs across blocks and releases direct members of broken groups", () => {
+    const a = sessionTab("a")
+    const b = sessionTab("b")
+    const c = sessionTab("c")
+    const group = { type: "group", id: "group:g", name: 7, collapsed: 1, color: "invalid" }
+
+    const restored = decodeTabs([
+      { ...a, server: 1 },
+      { ...group, tabs: [a, { ...group, tabs: [c] }] },
+      { ...group, tabs: [a, b] },
+      { ...group, id: "group:", tabs: [c] },
+      a,
+      { ...group, id: "group:empty", tabs: [c] },
+    ])
+
+    const saved = { ...group, name: "", collapsed: false, color: "gray" }
+    expect(restored).toEqual([{ ...saved, type: "group", color: "gray", tabs: [a] }, b, c, { ...saved, type: "group", color: "gray", id: "group:empty", tabs: [] }])
+    expect(decodeTabs(Schema.encodeSync(TabStorage.Tabs)(restored))).toEqual(restored)
+  })
+
   test("round trips draft MCP choices without changing older drafts", () => {
     const legacy: Tab = { type: "draft", draftID: "legacy-draft", server, directory: "/project" }
 
@@ -298,8 +343,8 @@ describe("closed tab stack", () => {
       [],
     )
 
-    expect(stack).toHaveLength(100)
-    expect(stack[0]?.tab.sessionId).toBe("s5")
+    expect(stack).toHaveLength(25)
+    expect(stack[0]?.tab.sessionId).toBe("s80")
     expect(stack.at(-1)?.tab.sessionId).toBe("s104")
   })
 

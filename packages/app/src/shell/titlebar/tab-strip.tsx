@@ -42,6 +42,11 @@ import { errorMessage } from "@/shell/layout/helpers"
 import { notifySessionTabsRemoved } from "./session-events"
 import type { SessionTabView } from "./tab-load-machine"
 import { createTabStripModel } from "./tab-strip-model"
+import { createStripLayout } from "./tab-strip-layout"
+import { selectTabs, type TabSelection } from "./tab-selection"
+import { useSettings } from "@/settings/model"
+import type { StripMove, StripRow } from "./tab-strip-machine"
+import "./tab-groups.css"
 import { setSidebarUnread } from "@/shell/sidebar-peek"
 import { createSideFocus } from "@/runtime/plugin/closed-tabs"
 import { createEventListener } from "@solid-primitives/event-listener"
@@ -131,7 +136,7 @@ function SessionTabSlot(
       style={props.offsetY ? { transform: `translate3d(0, ${props.offsetY}px, 0)` } : undefined}
       class="relative flex"
       classList={{
-        "w-56 min-w-7 max-w-56 flex-shrink": props.orientation === "horizontal",
+        "w-full min-w-7 shrink-0": props.orientation === "horizontal",
         "w-full shrink-0": props.orientation === "vertical",
         "flex-col": !!props.footer,
       }}
@@ -592,7 +597,7 @@ function DraftTabSlot(
       style={props.offsetY ? { transform: `translate3d(0, ${props.offsetY}px, 0)` } : undefined}
       class="relative flex"
       classList={{
-        "w-56 min-w-7 max-w-56 flex-shrink": props.orientation === "horizontal",
+        "w-full min-w-7 shrink-0": props.orientation === "horizontal",
         "w-full shrink-0": props.orientation === "vertical",
         "flex-col": !!props.footer,
       }}
@@ -626,6 +631,7 @@ export type TabStripSection = {
   /** Open tabs shown in this section, in display order. */
   tabs: Tab[]
   header?: JSX.Element
+  renderHeader?: (count: () => number) => JSX.Element
   footer?: JSX.Element
   /** The header already names the project, so session tabs leave out their project avatar. */
   hideAvatars?: boolean
@@ -635,6 +641,7 @@ export type TabStripSection = {
   groupMeta?: {
     color: string
     collapsed: boolean
+    count?: number
     ungrouped?: boolean
   }
 }
@@ -667,6 +674,9 @@ export function TitlebarTabStrip(props: {
   tabs: Tab[]
   /** Groups the rendered tabs. Tabs in no section stay open but are not shown. Top tabs show no headers or footers. */
   sections?: TabStripSection[]
+  /** Synchronously apply one move to window entries. Missing group means root; missing before means append. */
+  onStripMove?: (move: StripMove) => void
+  groupItems?: (props: { tab: Tab; selection: string[]; clear: () => void }) => JSX.Element
   customVerticalDrag?: CustomVerticalDragBinding
   tabContextMenu?: (tab: Tab) => JSX.Element | undefined
   /** Vertical only: extra content rendered right after a tab row (e.g. its subagent sessions). */
@@ -690,6 +700,7 @@ export function TitlebarTabStrip(props: {
   const global = useGlobal()
   const language = useLanguage()
   const appTabs = useTabs()
+  const settings = useSettings()
   const vertical = () => props.orientation === "vertical"
   const sections = () => props.sections
   const customDrag = () => (vertical() ? props.customVerticalDrag : undefined)
@@ -707,6 +718,95 @@ export function TitlebarTabStrip(props: {
 
   let listRef!: HTMLDivElement
   let scrollRef!: HTMLDivElement
+  const live = () => !!props.onStripMove || (!sections() && !customDrag() && !props.hidden)
+
+  const headers = createMemo(
+    () =>
+      new Map(
+        sections()
+          ?.filter((s) => s.groupMeta && !s.groupMeta.ungrouped)
+          .map((s) => [s.key, s]),
+      ),
+  )
+
+  const rows = createMemo<StripRow[]>(() => {
+    if (!live()) return []
+    const visible = model.visiblePositions()
+    const result: StripRow[] = []
+
+    for (const section of sections() ?? [{ key: "", tabs: model.displayTabs() }]) {
+      const meta = headers().get(section.key)?.groupMeta
+
+      if (meta) result.push({ key: section.key, header: true, collapsed: meta.collapsed })
+
+      if (meta?.collapsed) continue
+
+      for (const tab of section.tabs) {
+        const key = model.keyOf(tab)
+
+        if (visible.has(key)) result.push({ key, group: meta ? section.key : undefined })
+      }
+    }
+
+    return result
+  })
+
+  const version = createMemo(() =>
+    JSON.stringify([
+      vertical(),
+      settings.appearance.tabContent(),
+      rows(),
+      props.tabs.map(model.keyOf),
+      props.onStripMove && appTabs.entries,
+    ]),
+  )
+
+  const [selection, setSelection] = createSignal<TabSelection>({ keys: [] })
+  const clear = () => setSelection({ keys: [] })
+  onMount(() => {
+    function select(event: MouseEvent) {
+      if (!props.groupItems || !(event.target instanceof Element) || event.target.closest('[role="menu"]')) return
+      const row = event.target.closest<HTMLElement>("[data-strip-key]")
+      const key = row?.dataset.stripKey
+
+      if (!key || !listRef.contains(row) || !event.target.closest("[data-titlebar-tab-link]")) return void clear()
+
+      if (event.button !== 0) return
+
+      if (!(event.ctrlKey || event.metaKey || event.shiftKey)) return void clear()
+      event.preventDefault()
+      event.stopPropagation()
+
+      const visible = rows()
+        .filter((item) => !item.header)
+        .map((item) => item.key)
+
+      const active = props.currentTab && model.keyOf(props.currentTab)
+      setSelection(selectTabs(selection(), visible, active, key, event.shiftKey))
+    }
+
+    document.addEventListener("mousedown", select, true)
+    onCleanup(() => document.removeEventListener("mousedown", select, true))
+  })
+  createEventListener(window, "keydown", (event) => {
+    if (event.key === "Escape") clear()
+  })
+
+  const layout = createStripLayout({
+    list: () => listRef,
+    scroll: () => scrollRef,
+    vertical,
+    version,
+    rows,
+    commit(move) {
+      if (props.onStripMove) return props.onStripMove(move)
+      const keys = model.visibleTabIds()
+      const next = keys.filter((key) => key !== move.key)
+      next.splice(move.before ? next.indexOf(move.before) : next.length, 0, move.key)
+      props.onReorder(mergeVisibleTabOrder(props.tabs.map(model.keyOf), keys, next))
+    },
+  })
+
   // Each vertical edge feathers by as much as there is left to scroll past it, so it appears and leaves without a jump.
   const [fade, setFade] = createStore({ top: 0, bottom: 0 })
 
@@ -794,7 +894,13 @@ export function TitlebarTabStrip(props: {
     const id = model.keyOf(tab)
 
     const group = section ? `tab:${section.key}` : undefined
-    const menuExtra = props.tabContextMenu ? () => props.tabContextMenu!(tab) : undefined
+
+    const menuExtra = props.groupItems
+      ? () => props.groupItems!({ tab, selection: selection().keys, clear })
+      : props.tabContextMenu
+        ? () => props.tabContextMenu!(tab)
+        : undefined
+
     let ref!: HTMLDivElement
     const visibleIndex = createMemo(() => model.visiblePositions().get(id) ?? -1)
 
@@ -858,7 +964,7 @@ export function TitlebarTabStrip(props: {
           shortcut={shortcutNumber()}
           muted={vertical() ? props.tabMuted?.(tab) : undefined}
           menuItems={vertical() && props.tabMenu ? () => props.tabMenu?.(tab) : undefined}
-          customDrag={!!customDrag()}
+          customDrag={live() || !!customDrag()}
           dragSource={customDrag()?.isDraggingTab(id)}
           offsetY={customDrag()?.tabTransformY(id)}
           laneShift={customDrag()?.tabLaneShift(id)}
@@ -884,7 +990,7 @@ export function TitlebarTabStrip(props: {
     })
 
     const workspaceName = createMemo(() => {
-      if (!vertical() || tab.worktree !== "create") return
+      if (settings.appearance.tabContent() !== "two-line" || tab.worktree !== "create") return
       const placement = draftPlacement(appTabs, tab)
 
       return placement.ready() ? placement.current(tab)?.name : undefined
@@ -903,7 +1009,7 @@ export function TitlebarTabStrip(props: {
         title={preview() ?? language.t("command.session.new")}
         workspaceName={workspaceName()}
         shortcut={shortcutNumber()}
-        customDrag={!!customDrag()}
+        customDrag={live() || !!customDrag()}
         dragSource={customDrag()?.isDraggingTab(id)}
         offsetY={customDrag()?.tabTransformY(id)}
         laneShift={customDrag()?.tabLaneShift(id)}
@@ -926,84 +1032,119 @@ export function TitlebarTabStrip(props: {
       data-titlebar-tab-list
       data-focus-scope
       data-orientation={vertical() ? "vertical" : "horizontal"}
-      data-dragging={customDrag()?.isDraggingStrip() ? "true" : undefined}
+      data-dragging={customDrag()?.isDraggingStrip() || layout.dragging() ? "true" : undefined}
       class="relative flex w-full min-w-0"
       classList={{ "flex-row items-center": !vertical(), "flex-col items-stretch": vertical() }}
       ref={listRef}
       onPointerDown={(event) => {
+        if (live()) return layout.press(event)
         customDrag()?.onPointerDown(event, listRef, scrollRef)
       }}
     >
-      <Show when={sections()} fallback={<For each={model.displayTabs()}>{(tab) => renderTab(tab)}</For>}>
-        {(list) => (
-          <Key each={list()} by={(section) => section.key}>
-            {(section) => (
-              <Show
-                when={section().groupMeta && !section().groupMeta?.ungrouped ? section().groupMeta : undefined}
-                fallback={
-                  <>
-                    <Show when={model.dividedSections().has(section().key)}>
-                      <div
-                        role="separator"
-                        aria-hidden="true"
-                        data-tab-group-separator
-                        class="shrink-0 bg-v2-border-border-muted"
-                        classList={{ "h-4 w-px": !vertical(), "mx-2 my-2 h-px": vertical() }}
-                      />
-                    </Show>
-                    {vertical() ? section().header : undefined}
-                    <For each={section().tabs}>{(tab) => renderTab(tab, section())}</For>
-                    {vertical() ? section().footer : undefined}
-                  </>
-                }
+      <Show when={live()}>
+        <For each={layout.rows().map((row) => row.key)}>
+          {(key, index) => {
+            const header = () => headers().get(key)
+            const group = () => layout.rows()[index()]?.group
+
+            const count = () => {
+              const original = header()?.groupMeta?.count ?? header()?.tabs.length ?? 0
+
+              return (
+                original +
+                layout.rows().filter((row) => row.group === key).length -
+                rows().filter((row) => row.group === key).length
+              )
+            }
+
+            const tab = model.tabByKey(key)
+
+            return (
+              <div
+                data-strip-key={key}
+                data-strip-selected={selection().keys.includes(key) ? "" : undefined}
+                data-strip-header={header() ? "" : undefined}
+                data-strip-group={group()}
+                data-group-color={(header() ?? headers().get(group() ?? ""))?.groupMeta?.color}
               >
-                {(meta) => {
-                  const groupKey = () => section().key
-                  const railAdj = () => customDrag()?.groupRailAdjustment(groupKey())
+                {tab ? renderTab(tab) : (header()?.renderHeader?.(count) ?? header()?.header)}
+              </div>
+            )
+          }}
+        </For>
+      </Show>
+      <Show when={!live()}>
+        <Show when={sections()} fallback={<For each={model.displayTabs()}>{(tab) => renderTab(tab)}</For>}>
+          {(list) => (
+            <Key each={list()} by={(section) => section.key}>
+              {(section) => (
+                <Show
+                  when={section().groupMeta && !section().groupMeta?.ungrouped ? section().groupMeta : undefined}
+                  fallback={
+                    <>
+                      <Show when={model.dividedSections().has(section().key)}>
+                        <div
+                          role="separator"
+                          aria-hidden="true"
+                          data-tab-group-separator
+                          class="shrink-0 bg-v2-border-border-muted"
+                          classList={{ "h-4 w-px": !vertical(), "mx-2 my-2 h-px": vertical() }}
+                        />
+                      </Show>
+                      {vertical() ? section().header : undefined}
+                      <For each={section().tabs}>{(tab) => renderTab(tab, section())}</For>
+                      {vertical() ? section().footer : undefined}
+                    </>
+                  }
+                >
+                  {(meta) => {
+                    const groupKey = () => section().key
+                    const railAdj = () => customDrag()?.groupRailAdjustment(groupKey())
 
-                  const groupStyle = (): JSX.CSSProperties | undefined => {
-                    const dy = customDrag()?.groupTransformY(groupKey()) ?? 0
-                    const rail = railAdj()
+                    const groupStyle = (): JSX.CSSProperties | undefined => {
+                      const dy = customDrag()?.groupTransformY(groupKey()) ?? 0
+                      const rail = railAdj()
 
-                    if (!dy && !rail) return undefined
-                    const style: JSX.CSSProperties = {}
+                      if (!dy && !rail) return undefined
+                      const style: JSX.CSSProperties = {}
 
-                    if (dy) style.transform = `translate3d(0, ${dy}px, 0)`
+                      if (dy) style.transform = `translate3d(0, ${dy}px, 0)`
 
-                    if (rail) {
-                      style["--group-rail-top"] = `${rail.top}px`
-                      style["--group-rail-bottom"] = `${rail.bottom}px`
+                      if (rail) {
+                        style["--group-rail-top"] = `${rail.top}px`
+                        style["--group-rail-bottom"] = `${rail.bottom}px`
+                      }
+
+                      return style
                     }
 
-                    return style
-                  }
-
-                  return (
-                    <div
-                      data-tab-group
-                      data-group-key={groupKey()}
-                      data-group-color={meta().color}
-                      data-collapsed={meta().collapsed ? "" : undefined}
-                      data-dragging={customDrag()?.isDraggingGroup(groupKey()) ? "true" : undefined}
-                      data-drop-inside={customDrag()?.isDropInsideGroup(groupKey()) ? "true" : undefined}
-                      data-rail-empty={railAdj()?.empty ? "true" : undefined}
-                      data-orientation={vertical() ? "vertical" : "horizontal"}
-                      style={groupStyle()}
-                    >
-                      {section().header}
-                      <Show when={section().tabs.length > 0}>
-                        <div data-tab-group-items data-orientation={vertical() ? "vertical" : "horizontal"}>
-                          <For each={section().tabs}>{(tab) => renderTab(tab, section())}</For>
-                        </div>
-                      </Show>
-                      {section().footer}
-                    </div>
-                  )
-                }}
-              </Show>
-            )}
-          </Key>
-        )}
+                    return (
+                      <div
+                        data-tab-group
+                        data-group-key={groupKey()}
+                        data-group-color={meta().color}
+                        data-collapsed={meta().collapsed ? "" : undefined}
+                        data-dragging={customDrag()?.isDraggingGroup(groupKey()) ? "true" : undefined}
+                        data-drop-inside={customDrag()?.isDropInsideGroup(groupKey()) ? "true" : undefined}
+                        data-rail-empty={railAdj()?.empty ? "true" : undefined}
+                        data-orientation={vertical() ? "vertical" : "horizontal"}
+                        style={groupStyle()}
+                      >
+                        {section().header}
+                        <Show when={section().tabs.length > 0}>
+                          <div data-tab-group-items data-orientation={vertical() ? "vertical" : "horizontal"}>
+                            <For each={section().tabs}>{(tab) => renderTab(tab, section())}</For>
+                          </div>
+                        </Show>
+                        {section().footer}
+                      </div>
+                    )
+                  }}
+                </Show>
+              )}
+            </Key>
+          )}
+        </Show>
       </Show>
     </div>
   )
@@ -1014,10 +1155,11 @@ export function TitlebarTabStrip(props: {
       data-orientation={vertical() ? "vertical" : "horizontal"}
       data-shortcut-hints={hints() ? "" : undefined}
       class="relative min-w-0"
-      classList={{ "min-h-0 overflow-hidden": vertical() }}
+      classList={{ "min-h-0 overflow-hidden": vertical(), "flex-1": !vertical() }}
     >
       <div
         ref={scrollRef}
+        data-scrollable
         data-slot={vertical() ? "vertical-tabs-scroll" : "titlebar-tabs-scroll"}
         class="flex min-w-0 no-scrollbar [app-region:no-drag]"
         classList={{
@@ -1037,7 +1179,7 @@ export function TitlebarTabStrip(props: {
         }}
       >
         {vertical() ? leading()?.content : undefined}
-        <Show when={!customDrag()} fallback={renderList()}>
+        <Show when={!customDrag() && !live()} fallback={renderList()}>
           <DragDropProvider
             sensors={[
               PointerSensor.configure({

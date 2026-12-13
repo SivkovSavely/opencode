@@ -1057,7 +1057,7 @@ export function InboxSessionCard(props: {
             </Show>
             <Show when={props.branch}>
               {(name) => (
-                <Tooltip placement="right" value={name()} class="flex shrink-0">
+                <Tooltip placement="bottom" value={name()} class="flex shrink-0">
                   <Icon name="branch" />
                 </Tooltip>
               )}

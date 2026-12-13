@@ -1,6 +1,7 @@
 export * as TabStorage from "./schema"
 
 import { Schema, SchemaGetter } from "effect"
+import { sessionHref } from "@/shell/routes/session"
 import { ServerKey } from "@/runtime/server/persistence"
 import { Persistence } from "@/runtime/persistence/schema"
 
@@ -33,7 +34,87 @@ const SessionCodec = Session.pipe(
 
 export const Tab = Schema.Union([Session, Draft])
 
-export const Tabs = Persistence.array(Schema.Union([SessionCodec, Draft]))
+export const tabKey = (tab: typeof Tab.Type) =>
+  tab.type === "draft" ? `draft:${tab.draftID}` : `${tab.server}\n${sessionHref(tab.server, tab.sessionId)}`
+
+export const TAB_GROUP_COLORS = ["blue", "green", "orange", "purple", "pink", "cyan", "gray", "red", "yellow"] as const
+
+export const Group = Persistence.struct({
+  type: Schema.Literal("group"),
+  id: Schema.String,
+  name: Schema.String,
+  color: Schema.Literals(TAB_GROUP_COLORS),
+  collapsed: Schema.Boolean,
+  tabs: Schema.mutable(Schema.Array(Tab)),
+})
+
+const Entries = Schema.mutable(Schema.Array(Schema.Union([Tab, Group])))
+
+const StoredTab = Schema.Union([
+  Persistence.struct({ ...Session.fields, server: Schema.optional(ServerKey) }),
+  Persistence.struct({ ...Draft.fields, server: Schema.optional(ServerKey), worktree: Schema.optional(Schema.String) }),
+])
+
+const StoredGroup = Persistence.struct({
+  type: Schema.Literal("group"),
+  id: Persistence.fallback(Schema.String, () => ""),
+  name: Persistence.fallback(Schema.String, () => ""),
+  color: Persistence.fallback(Schema.Literals(TAB_GROUP_COLORS), () => "gray" as const),
+  collapsed: Persistence.fallback(Schema.Boolean, () => false),
+  tabs: Persistence.array(StoredTab),
+})
+
+const StoredEntries = Persistence.array(Schema.Union([StoredTab, StoredGroup]))
+
+function migrate(value: typeof StoredEntries.Type, fallback?: typeof ServerKey.Type): typeof Entries.Type {
+  const keys = new Set<string>()
+  const groups = new Set<string>()
+  const entries: typeof Entries.Type = []
+
+  const member = (raw: typeof StoredTab.Type): (typeof Tab.Type)[] => {
+    const server = raw.server ?? fallback
+
+    if (server === undefined) return []
+    const tab = raw.type === "session" ? withRoute({ ...raw, server }) : { ...raw, server }
+
+    const key = tabKey(tab)
+
+    if (keys.has(key)) return []
+    keys.add(key)
+
+    return [tab]
+  }
+
+  for (const raw of value) {
+    if (raw.type !== "group") {
+      entries.push(...member(raw))
+      continue
+    }
+
+    const tabs = raw.tabs.flatMap(member)
+
+    if (!raw.id.startsWith("group:") || raw.id.length <= 6 || groups.has(raw.id)) {
+      entries.push(...tabs)
+      continue
+    }
+
+    groups.add(raw.id)
+    entries.push({ ...raw, name: raw.name.trim(), tabs })
+  }
+
+  return entries
+}
+
+export function windowTabs(fallback?: typeof ServerKey.Type) {
+  return StoredEntries.pipe(
+    Schema.decodeTo(Schema.toType(Entries), {
+      decode: SchemaGetter.transform((value) => migrate(value, fallback)),
+      encode: SchemaGetter.transform((entries) => entries),
+    }),
+  )
+}
+
+export const Tabs = windowTabs()
 
 export const Recent = Persistence.struct({
   key: Schema.optional(Schema.String),
@@ -72,7 +153,16 @@ export const ClosedTab = Persistence.struct({
   closed: Persistence.optional(Schema.Finite),
 })
 
-export const Closed = Persistence.array(ClosedTab)
+export const CLOSED_TAB_LIMIT = 25
+
+const History = Persistence.array(ClosedTab)
+
+export const Closed = History.pipe(
+  Schema.decodeTo(Schema.toType(History), {
+    decode: SchemaGetter.transform((entries) => entries.slice(-CLOSED_TAB_LIMIT)),
+    encode: SchemaGetter.transform((entries) => entries),
+  }),
+)
 
 /** A tab keeps its route only when it differs from the session, and the route's parent only with the route. */
 function withRoute(tab: typeof Session.Type) {

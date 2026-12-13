@@ -9,7 +9,43 @@ import { ServerState } from "@/runtime/server/persistence"
 import { Persistence } from "@/runtime/persistence/schema"
 import { ModelSelectionSchema } from "@/providers/models/selection"
 import { flushPersisted, persistStore } from "@/runtime/persistence/persist"
-import { persisted } from "@/runtime/persistence/storage"
+import { Persist, persisted } from "@/runtime/persistence/storage"
+import { TabStorage, tabKey } from "@/shell/tabs/schema"
+import { replaceTab, type TabGroup } from "@/shell/tabs/groups"
+
+test("promoting a hidden draft preserves its collapsed slot in only its own window", () => {
+  const server = ServerConnection.Key.make("https://tabs.example")
+  const draft = { type: "draft" as const, server, draftID: "origin", directory: "/project" }
+  const destination = { type: "session" as const, server, sessionId: "destination" }
+
+  const group: TabGroup = {
+    type: "group", id: "group:g", name: "work", color: "yellow", collapsed: true, tabs: [draft],
+  }
+
+  const open = (windowID: string) => persisted(Persist.window("tabs"), TabStorage.Tabs, [], {
+    platform: "desktop",
+    windowID,
+    openExternal() {},
+    async restart() {},
+    async notify() {},
+    async openDirectoryPickerDialog() { return [] },
+  })
+
+  createRoot((dispose) => {
+    try {
+      const [, setA] = open("fixture-a")
+      const [, setB] = open("fixture-b")
+      setA(() => [destination, group])
+      setB(() => [group])
+      setA((items) => replaceTab(items, tabKey(draft), destination))
+      flushPersisted()
+      expect(open("fixture-a")[0]).toEqual([{ ...group, tabs: [destination] }])
+      expect(open("fixture-b")[0]).toEqual([group])
+    } finally {
+      dispose()
+    }
+  })
+})
 
 test("acknowledged migration survives dirty held cache replication, disposal and fresh registry hydration", () => {
   const documents = new Map<string, string>()
@@ -22,6 +58,7 @@ test("acknowledged migration survives dirty held cache replication, disposal and
     hidden: {},
     lastProjectID: {},
     usedProjectIDs: {},
+    closedProjectIDs: {},
     hostnames: {},
     projects: {},
   })

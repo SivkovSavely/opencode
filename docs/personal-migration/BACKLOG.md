@@ -38,7 +38,7 @@ Single work list, not execution authority. Replaces inventory M01-M15 sequencing
 | T21 | F017, F053 | T20 | Complete: directory appearance, labels and verified placement through admission-gated draft promotion. See web.md for review and validation limits. | No execution by label |
 | T22 | F020 | Q9 identity | Complete: verified same-owner draft and attachment continuity, stale reply isolation and scoped offline retry. | Native transport; second review passed |
 | T23 | F056 | Complete | Shared attachment digest and batch paste placement. 116 persistence and 333 composer tests passed; second review clean. | No transport change |
-| T24 | F052 | Q10 | Native tabs: sizing, drag, membership, groups and persisted migration across two windows with hidden active draft. | No duplicate tab store |
+| T24 | F052 | Q10 | Complete: native responsive sizing, live drag, membership and persistent window groups. See F052 for verification limits. | No duplicate tab store |
 | T25 | F018, F054 | T01 for Steer | Composer key arbitration and geometry: completion, IME, multiline paste, binding collisions, keyboard resize and independent heights through navigation. | No second submit path |
 | T26 | F046 | - | Native preference UI: provider order, collapse and favorite sync across windows with unavailable models and Default. | No catalog authority |
 | T27 | F002 R01-31 | Q11 refresh | Core search, packaged worker if needed and App: cancel expensive stale query during write, compare facets, partial readiness and exact older duplicate hit. | No V1 worker architecture mandate |

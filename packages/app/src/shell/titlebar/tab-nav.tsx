@@ -19,6 +19,7 @@ import { Icon } from "@opencode/ui/icon"
 import { Menu } from "@opencode/ui/menu"
 import { useGlobal, useServerCtx } from "@/runtime/server/runtime"
 import { sameDirectory } from "@opencode/util/path"
+import { useSettings } from "@/settings/model"
 import type { DraftTab } from "@/shell/tabs/tabs"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
@@ -118,6 +119,7 @@ export function TabNavItem(
   const [renameState, setRenameState] = createSignal(INITIAL_TAB_RENAME_STATE)
   const editing = () => isTabRenaming(renameState())
   const [titleOverflowing, setTitleOverflowing] = createSignal(false)
+  const settings = useSettings()
   let tabRoot!: HTMLDivElement
   let titleEl!: HTMLSpanElement
   let measureFrame: number | undefined
@@ -593,8 +595,17 @@ export function TabNavItem(
             event.preventDefault()
           }}
         />
-        <Show when={props.orientation === "vertical" && props.session}>
-          {(session) => <TabProject server={props.server} session={session()} />}
+        <Show when={settings.appearance.tabContent() === "two-line"}>
+          <Show
+            when={props.session}
+            fallback={
+              <span data-slot="tab-project" dir="auto">
+                {project() && displayName(project()!)}
+              </span>
+            }
+          >
+            {(session) => <TabProject server={props.server} session={session()} />}
+          </Show>
         </Show>
       </Menu.Context.Trigger>
       <Show when={props.label}>
@@ -843,6 +854,7 @@ export function DraftTabItem(
   const language = useLanguage()
 
   const [menu, setMenu] = createStore({ open: false })
+  const settings = useSettings()
 
   const closeTab = (event: MouseEvent) => {
     event.preventDefault()
@@ -936,7 +948,7 @@ export function DraftTabItem(
           >
             {props.title}
           </span>
-          <Show when={props.orientation === "vertical" && props.draft}>
+          <Show when={settings.appearance.tabContent() === "two-line" && props.draft}>
             {(draft) => <TabProject server={draft().server} draft={draft()} workspaceName={props.workspaceName} />}
           </Show>
         </Menu.Context.Trigger>
