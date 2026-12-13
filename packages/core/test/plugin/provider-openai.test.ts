@@ -1,7 +1,8 @@
 import { Money } from "@opencode/schema/money"
-import { Agent } from "@opencode/schema/agent"
+import { Agent } from "@opencode/core/agent"
 import { Session } from "@opencode/core/session"
-import { LanguageModel } from "@opencode/ai/effect"
+import { ai, LanguageModel } from "@opencode/ai/effect"
+import { compileRequest } from "@opencode/ai/testing"
 import { openai } from "@opencode/ai/providers/openai"
 import { describe, expect } from "bun:test"
 import { DateTime, Effect } from "effect"
@@ -22,6 +23,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { SessionSelection } from "@opencode/core/session/selection"
 import { drain } from "../lib/clock"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
@@ -244,8 +246,17 @@ describe("OpenAIPlugin", () => {
         catalog.update(Provider.ID.openai, (draft) => {
           draft.package = "@opencode/ai/providers/openai"
         })
-        for (const id of ["gpt-5.5", "gpt-6-sol", "gpt-6-sol-fast", "gpt-6-sol-pro", "gpt-7"])
+        for (const id of ["gpt-5.5", "gpt-6-sol", "gpt-6-sol-pro", "gpt-7"])
           catalog.models.update(Provider.ID.openai, Model.ID.make(id), () => {})
+        catalog.models.update(Provider.ID.openai, Model.ID.make("gpt-6-sol-fast"), (model) => {
+          model.modelID = Model.ID.make("gpt-6-sol")
+          model.settings = { serviceTier: "priority" }
+          model.variants = [
+            { id: Model.VariantID.make("xhigh"), settings: { reasoningEffort: "xhigh" } },
+            { id: Model.VariantID.make("normal"), settings: { serviceTier: "default" } },
+            { id: Model.VariantID.make("adaptive"), settings: { serviceTier: "auto" } },
+          ]
+        })
         catalog.models.update(Provider.ID.openai, Model.ID.make("gpt-image-2"), (model) => {
           model.type = "image"
         })
@@ -276,6 +287,35 @@ describe("OpenAIPlugin", () => {
       const images = (yield* models.available(["image"])).filter((model) => model.providerID === Provider.ID.openai)
       expect(images.map((model) => model.id)).toEqual([Model.ID.make("gpt-image-2")])
       expect(required(yield* models.get(Provider.ID.openai, Model.ID.make("gpt-6-sol"))).cost).toEqual([])
+
+      const fast = Model.Ref.make({ providerID: Provider.ID.openai, id: Model.ID.make("gpt-6-sol-fast") })
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) => {
+        editor.update(Agent.defaultID, (agent) => {
+          agent.model = { ...fast, variant: Model.VariantID.make("normal") }
+        })
+      })
+      const sessions = yield* Session.Service
+      const location = yield* Location.Service
+      const session = yield* sessions.create({ location: { directory: location.directory } })
+      const runner = yield* SessionRunnerModel.Service
+      const body = Effect.fn(function* (model: Model.Ref, variant?: Model.VariantID | null) {
+        const choice = required(yield* SessionSelection.capture(session, { model, variant }))
+        const resolved = yield* runner.resolve({ ...session, ...choice }, models.available, {
+          kind: "primary",
+          agent: choice.agent,
+        })
+        return (yield* compileRequest(ai.request({ model: resolved.model, prompt: "Hello" }))).body
+      })
+      expect(yield* body(fast)).toMatchObject({ service_tier: "default" })
+      expect(yield* body(fast, null)).toMatchObject({ service_tier: "priority" })
+      expect(yield* body(fast, Model.VariantID.make("adaptive"))).toMatchObject({ service_tier: "auto" })
+      expect(yield* body(fast, Model.VariantID.make("xhigh"))).toMatchObject({
+        model: "gpt-6-sol",
+        service_tier: "priority",
+        reasoning: { effort: "xhigh" },
+      })
+      expect(yield* body({ ...fast, id: Model.ID.make("gpt-6-sol") })).not.toHaveProperty("service_tier")
 
       lists.current = { "openai-codex": ["gpt-7"] }
       yield* bus.publish(ModelsDev.Event.Refreshed, {})
