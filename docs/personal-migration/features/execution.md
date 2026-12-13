@@ -66,7 +66,9 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 
 ## F041
 
-**Durable handoff of one enrolled queue action**. **Disposition: T12 enrollment and next-step control implemented; T13 guarded recovery remains separate.**
+**Durable handoff of one enrolled queue action**. **Disposition: T12 enrollment and next-step control and T13 guarded recovery implemented; destructive settlement deferred.**
+
+**T13 evidence.** The authenticated recover operation transfers proven dead generations atomically. Core handoff, execution, runner selection, watch delivery and database compatibility suites passed (301 tests), including terminal root exclusion, interrupted Task evidence, successor isolation and gated reconciliation. Server tests cover live-owner refusal, not successful process-death transfer over HTTP. Schema, Protocol, Client and generated checks passed; Core and Server package declarations remain non-green.
 
 **T12 evidence.** The scoped experimental handoff API uses Core `session/handoff.ts` and native child, settlement and startup owners. Server handoff tests cover authentication, historical selection and receipts. Core handoff, execution, child recovery, runner and compatibility suites passed (579 tests). Runner selection tests include loopback HTTP effort change and durable dispatch evidence. AI transport fixtures cover retry and WebSocket validation, not live service compatibility. Schema, Protocol, Client and generation checks passed; Core, Server and AI package declarations remain non-green.
 

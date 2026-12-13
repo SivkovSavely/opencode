@@ -398,6 +398,8 @@ import type {
   ExperimentalHandoffEnrollOutput,
   ExperimentalHandoffControlInput,
   ExperimentalHandoffControlOutput,
+  ExperimentalHandoffRecoverInput,
+  ExperimentalHandoffRecoverOutput,
   ExperimentalHandoffReceiptInput,
   ExperimentalHandoffReceiptOutput,
   ExperimentalRuntimeStatusOutput,
@@ -2643,6 +2645,29 @@ const EndpointExperimentalHandoffControl =
       ),
     )
 
+const EndpointExperimentalHandoffRecover =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffRecoverInput) =>
+    preserveEffect<ExperimentalHandoffRecoverOutput>()(
+      raw["handoff.recover"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+        },
+        payload: {
+          requestID: input["requestID"],
+          expected: input["expected"],
+          recoveryRevision: input["recoveryRevision"],
+          descendantDigest: input["descendantDigest"],
+          mode: input["mode"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const EndpointExperimentalHandoffReceipt =
   (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffReceiptInput) =>
     preserveEffect<ExperimentalHandoffReceiptOutput>()(
@@ -2792,6 +2817,7 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     inspect: EndpointExperimentalHandoffInspect(raw),
     enroll: EndpointExperimentalHandoffEnroll(raw),
     control: EndpointExperimentalHandoffControl(raw),
+    recover: EndpointExperimentalHandoffRecover(raw),
     receipt: EndpointExperimentalHandoffReceipt(raw),
   },
   runtime: {

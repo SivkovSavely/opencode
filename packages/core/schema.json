@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "42cda375-3857-4681-a983-c0eb1d00f0fe",
-  "prevIds": ["ce8a9f85-eaea-47ab-aee8-57a5ed99b093"],
+  "id": "1e167090-9e46-4bca-b44f-43856ba24ea5",
+  "prevIds": ["42cda375-3857-4681-a983-c0eb1d00f0fe"],
   "ddl": [
     {
       "name": "event_import_receipt",
@@ -679,6 +679,16 @@
       "table": "session_handoff_action"
     },
     {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
       "type": "integer",
       "notNull": true,
       "autoincrement": false,
@@ -805,6 +815,16 @@
       "default": null,
       "generated": null,
       "name": "call_id",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "invocation",
       "entityType": "columns",
       "table": "session_handoff_member"
     },

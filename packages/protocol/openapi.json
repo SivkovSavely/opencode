@@ -19490,7 +19490,7 @@
             }
           }
         },
-        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement.",
         "summary": "Inspect current handoff or supply both queueID and userMessageID for history"
       }
     },
@@ -19602,7 +19602,7 @@
             }
           }
         },
-        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement.",
         "summary": "Enroll a delivered root queue prompt",
         "requestBody": {
           "content": {
@@ -19724,13 +19724,142 @@
             }
           }
         },
-        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement.",
         "summary": "Request a model change for the next continuing step",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SessionHandoff.ControlRequest"
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
+    "/api/experimental/handoff/recover": {
+      "post": {
+        "tags": ["persistentPty"],
+        "operationId": "experimental.handoff.recover",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "projectID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Project.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/AbsolutePath"
+            },
+            "required": true
+          },
+          {
+            "name": "workspaceID",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Workspace.ID"
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionHandoff.RecoveryReceipt"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError | RuntimeDrainingError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeDrainingErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement.",
+        "summary": "Claim enrolled work leaves first; omit mode for strict recovery",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionHandoff.RecoveryRequest"
               }
             }
           },
@@ -19855,7 +19984,7 @@
             }
           }
         },
-        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+        "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement.",
         "summary": "Read the latest handoff request receipt"
       }
     },
@@ -35657,20 +35786,36 @@
             "type": "array"
           },
           "recoveryRevision": {
-            "type": "null"
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "interruptedResources": {
             "type": "array"
           },
           "eligibility": {
             "type": "string",
-            "enum": ["not_enrolled", "terminal", "unsupported"]
+            "enum": ["not_enrolled", "terminal", "unsupported", "eligible", "blocked"]
           },
           "descendants": {
             "type": "array"
           },
           "descendantDigest": {
-            "type": "null"
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "candidate": {
             "anyOf": [
@@ -35791,8 +35936,91 @@
           },
           {
             "$ref": "#/components/schemas/SessionHandoff.ControlReceipt"
+          },
+          {
+            "$ref": "#/components/schemas/SessionHandoff.RecoveryReceipt"
           }
         ]
+      },
+      "SessionHandoff.RecoveryReceipt": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "directory": {
+            "type": "string",
+            "minLength": 1
+          },
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["recovery"]
+          },
+          "state": {
+            "type": "string",
+            "enum": ["applied"]
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sessionID": {
+                  "$ref": "#/components/schemas/Session.ID"
+                },
+                "executionID": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "fence": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": ["sessionID", "executionID", "fence"],
+              "additionalProperties": false
+            },
+            "description": "Claimed executions in leaves-first order, not proof of completion."
+          }
+        },
+        "required": ["sessionID", "directory", "requestID", "createdAt", "kind", "state", "members"],
+        "additionalProperties": false
+      },
+      "SessionHandoff.RecoveryRequest": {
+        "type": "object",
+        "properties": {
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          },
+          "recoveryRevision": {
+            "type": "string",
+            "minLength": 1
+          },
+          "descendantDigest": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["same-action/1", "notice-and-continue/1"]
+          }
+        },
+        "required": ["requestID", "expected", "recoveryRevision", "descendantDigest"],
+        "additionalProperties": false
       },
       "SessionHandoff.Selection": {
         "type": "object",

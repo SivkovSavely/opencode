@@ -8,7 +8,8 @@ import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
 import { SessionHandoff } from "./handoff.js"
-import { HandoffMember } from "./handoff.sql.js"
+import { HandoffMember, HandoffRequest } from "./handoff.sql.js"
+import type { RecoveryReceipt, RecoveryRequest } from "@opencode/schema/session-handoff"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -30,6 +31,7 @@ import { SessionExecutionStore } from "./execution/store.js"
 import { RecoveryTrace } from "./execution/recovery-trace.js"
 import { StepFailedError } from "./error.js"
 import { SessionChild } from "./child.js"
+import { SubagentCompletion } from "./subagent-completion.js"
 import { SessionMessage } from "./message.js"
 import { SessionRecovery } from "@opencode/schema/session-recovery"
 import { ExecutionRecovery } from "./execution/recovery.js"
@@ -61,6 +63,10 @@ export interface Interface {
   readonly configureRuntime: (restartSupported: boolean) => Effect.Effect<void>
   readonly requestRuntime: (action: RuntimeLifecycle.Action) => Effect.Effect<RuntimeLifecycle.Status, StepFailedError>
   readonly awaitRuntimeStop: Effect.Effect<void>
+  readonly recoverHandoff: (
+    sessionID: SessionSchema.ID,
+    input: RecoveryRequest,
+  ) => Effect.Effect<RecoveryReceipt, SessionHandoff.Error | RuntimeDrainingError>
   readonly recoveryStatus: (
     scope: SessionRecovery.Scope,
   ) => Effect.Effect<SessionRecovery.Status, ExecutionRecovery.Error | RuntimeDrainingError>
@@ -253,6 +259,7 @@ export const layer = Layer.effect(
     >()
     const pendingStarts = new Map<SessionSchema.ID, SessionExecutionStore.Record>()
     const recovering = new Set<SessionSchema.ID>()
+    const guarded = new Set<SessionExecutionStore.Permit>()
     const completedRecovery = new Set<SessionSchema.ID>()
     const linkedPeriods = new Set<SessionSchema.ID>()
     const linkedStarts = new Map<SessionSchema.ID, SessionMessage.ID>()
@@ -493,7 +500,9 @@ export const layer = Layer.effect(
           ).pipe(Effect.provideService(SessionInbox.Service, inbox)),
         )
       trace?.stage("dependencies")
-      const waiting = yield* children.waiting(sessionID)
+      // The ledger already interrupted Task calls. Ordinary repair could replay a child
+      // or replace the interruption with a later successful result.
+      const waiting = guarded.has(permit) ? [] : yield* children.waiting(sessionID)
       if (recovery || waiting.length > 0) {
         yield* checkCycles(sessionID)
         for (const link of waiting) {
@@ -787,7 +796,10 @@ export const layer = Layer.effect(
                     .transaction(() =>
                       Effect.gen(function* () {
                         yield* ManagedTask.running(managedRuns.get(sessionID), ManagedTask.assertRun(db, sessionID))
-                        if (yield* held(sessionID)) {
+                        const existing = permits.get(sessionID)
+                        if (existing && guarded.has(existing)) {
+                          if (!(yield* ownership.valid(existing))) return
+                        } else if (yield* held(sessionID)) {
                           // Only the original Job may make the first claim. Recheck the live parent
                           // and exact, undelivered prompt in the same writer as ownership.begin.
                           const prompt = initialPrompts.get(sessionID)
@@ -817,7 +829,6 @@ export const layer = Layer.effect(
                           )
                             return
                         }
-                        const existing = permits.get(sessionID)
                         if (existing) yield* claimUserIntent()
                         const permit =
                           existing ?? (yield* ownership.begin(sessionID, recovering.has(sessionID), claimUserIntent))
@@ -991,6 +1002,8 @@ export const layer = Layer.effect(
             }),
             Effect.ensuring(
               Effect.gen(function* () {
+                const permit = permits.get(sessionID)
+                if (permit) guarded.delete(permit)
                 permits.delete(sessionID)
                 retries.delete(sessionID)
                 pendingStarts.delete(sessionID)
@@ -1242,6 +1255,85 @@ export const layer = Layer.effect(
       (id) => phase === "running" && !gates.has(id) && !failedSettlements.has(id),
       (...args) => service.notify(...args),
     ).kick
+    type Transfer = { permit: SessionExecutionStore.Permit; link?: SessionChild.Link }
+    const runHandoff = (batch: Transfer[]) =>
+      Effect.gen(function* () {
+        for (const { permit, link } of batch) {
+          const id = permit.session_id
+          const ran = yield* coordinator.runWhenIdle(
+            id,
+            Effect.gen(function* () {
+              if (permits.has(id) || !(yield* ownership.valid(permit))) return
+              yield* checkpoint
+              return () => {
+                if (link) linkedPeriods.add(id)
+                guarded.add(permit)
+                permits.set(id, permit)
+                recovering.add(id)
+              }
+            }),
+          )
+          const row = yield* ownership.read(id)
+          if (
+            !ran ||
+            row?.state !== "completed" ||
+            row.id !== permit.id ||
+            row.owner !== permit.owner ||
+            row.lineage !== permit.lineage ||
+            row.fence !== permit.fence
+          )
+            return yield* lost()
+          if (
+            link &&
+            (!(yield* children.validate(link, true)) || (yield* children.result(link))?.status !== "completed")
+          )
+            return yield* lost()
+        }
+        // A terminal parent is never a recovery member. Only a committed, exact
+        // background notification may start a new isolated generation.
+        const notices: SessionChild.Link[] = []
+        for (const { link } of batch) {
+          if (link?.mode !== "background") continue
+          yield* checkpoint
+          const result = yield* children.result(link)
+          if (result?.status !== "completed" || !(yield* children.claim(link))) return yield* lost()
+          const delivered = yield* children
+            .deliver(
+              link,
+              (commit) =>
+                inbox.admit({
+                  id: link.notification_id,
+                  sessionID: link.parent_id,
+                  item: {
+                    type: "synthetic",
+                    delivery: "steer",
+                    payload: SessionInbox.SyntheticPayload.make(SubagentCompletion.linkedPayload(link, result)),
+                  },
+                  commit,
+                }),
+              children
+                .result(link)
+                .pipe(Effect.map((current) => current?.status === "completed" && current.output === result.output)),
+            )
+            .pipe(Effect.ensuring(children.release(link)))
+          if (!delivered) return yield* lost()
+          yield* jobs.completeBackground(link.notification_id, link.parent_id)
+          notices.push(link)
+        }
+        for (const link of notices) {
+          yield* checkpoint
+          yield* service.notify(link.parent_id, link.notification_id, children.notificationAncestry(link.parent_id))
+        }
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.gen(function* () {
+            for (const { permit } of batch) {
+              if (permits.get(permit.session_id) !== permit) yield* ownership.settle(permit, "recovery_needed")
+            }
+            yield* Effect.logError("Guarded handoff stopped before batch completion", cause)
+          }),
+        ),
+      )
     const service: Interface = Service.of({
       deliverWatches,
       startupTrace,
@@ -1363,6 +1455,66 @@ export const layer = Layer.effect(
           ),
         ),
       recoveryStatus: recoveryControl.status,
+      recoverHandoff: (sessionID, input) =>
+        Effect.uninterruptible(
+          lifecycleLock.withPermit(
+            Effect.gen(function* () {
+              if (phase !== "running")
+                return yield* new SessionHandoff.Error({ code: "runtime_draining", message: "Runtime is draining" })
+              yield* SessionRetirement.assertOpen(db, sessionID)
+              // Only the writer creating the receipt may schedule it, even after a lost response.
+              const { receipt, batch } = yield* db
+                .transaction(
+                  () =>
+                    Effect.gen(function* () {
+                      const prior = yield* db
+                        .select({ id: HandoffRequest.request_id })
+                        .from(HandoffRequest)
+                        .where(eq(HandoffRequest.request_id, input.requestID))
+                        .get()
+                        .pipe(Effect.orDie)
+                      const receipt = yield* SessionHandoff.recover(sessionID, input).pipe(
+                        Effect.provideService(Database.Service, database),
+                      )
+                      const batch: Transfer[] = []
+                      if (prior) return { receipt, batch }
+                      const members = yield* db
+                        .select()
+                        .from(HandoffMember)
+                        .where(eq(HandoffMember.queue_id, input.expected.queueID))
+                        .pipe(Effect.orDie)
+                      for (const member of receipt.members) {
+                        const id = member.sessionID
+                        const child = members.find((m) => m.child_id === id)
+                        const link = child && (yield* children.read(child.prompt_id))
+                        const row = yield* ownership.read(id)
+                        if (
+                          (id !== sessionID && (!link || link.child_id !== id)) ||
+                          !row ||
+                          row.id !== member.executionID ||
+                          row.fence !== member.fence ||
+                          row.lineage !== ownership.lineage ||
+                          row.state !== "active" ||
+                          !(yield* ownership.valid(row)) ||
+                          permits.has(id) ||
+                          (yield* coordinator.isActive(id))
+                        )
+                          return yield* new SessionHandoff.Error({
+                            code: "conflict",
+                            message: "Handoff ownership changed",
+                          })
+                        batch.push({ permit: row, link })
+                      }
+                      return { receipt, batch }
+                    }),
+                  { behavior: "immediate" },
+                )
+                .pipe(Effect.catchTag("SqlError", Effect.die))
+              if (batch.length) forkRuntime(runHandoff(batch))
+              return receipt
+            }),
+          ),
+        ),
       continueRecovery: (input) =>
         Effect.uninterruptible(
           lifecycleLock.withPermit(
@@ -1416,7 +1568,9 @@ export const layer = Layer.effect(
               yield* admitRuntime(sessionID)
               // Only the head notice for this parent may occupy a startup slot.
               if (notifications)
-                yield* Effect.acquireRelease(notifications.take(1), () => notifications.release(1), { interruptible: true })
+                yield* Effect.acquireRelease(notifications.take(1), () => notifications.release(1), {
+                  interruptible: true,
+                })
               const ran = yield* coordinator
                 .runWhenIdle(
                   sessionID,
@@ -1498,9 +1652,12 @@ export const layer = Layer.effect(
         Effect.forEach(
           [...gates.keys()].filter((id) => !only || (only.has(id) && !recovering.has(id))),
           (sessionID) =>
-            (reason === undefined ? Effect.void : held(sessionID).pipe(
-              Effect.flatMap((blocked) => blocked ? Effect.void : ownership.defer(sessionID, reason)),
-            )).pipe(
+            (reason === undefined
+              ? Effect.void
+              : held(sessionID).pipe(
+                  Effect.flatMap((blocked) => (blocked ? Effect.void : ownership.defer(sessionID, reason))),
+                )
+            ).pipe(
               Effect.ensuring(openGate(sessionID)),
               Effect.catchCause((cause) => Effect.logError("Failed to defer Session recovery", cause)),
             ),
@@ -1660,16 +1817,19 @@ export const layer = Layer.effect(
                 const opening = notices.get(sessionID) ?? openingClaims.get(sessionID)
                 const permit = permits.get(sessionID) ?? opening?.permit
                 if (opening && !permit) opening.stopped = true
-                const cancelled = yield* db.transaction(() =>
-                  Effect.gen(function* () {
-                    if (permit && !(yield* ownership.cancel(permit))) return false
-                    if (active) yield* SessionStore.retireWakes(db, sessionID)
-                    return true
-                  }),
-                ).pipe(Effect.orDie)
+                const cancelled = yield* db
+                  .transaction(() =>
+                    Effect.gen(function* () {
+                      if (permit && !(yield* ownership.cancel(permit))) return false
+                      if (active) yield* SessionStore.retireWakes(db, sessionID)
+                      return true
+                    }),
+                  )
+                  .pipe(Effect.orDie)
                 if (!cancelled) {
                   // A second Stop still supersedes local admissions queued during cleanup or settlement.
-                  if (active && !(yield* coordinator.draining).has(sessionID)) yield* coordinator.interrupt(sessionID, "user")
+                  if (active && !(yield* coordinator.draining).has(sessionID))
+                    yield* coordinator.interrupt(sessionID, "user")
                   return
                 }
                 const interrupted = active ? yield* coordinator.interrupt(sessionID, "user") : false
@@ -1816,6 +1976,7 @@ export const noop = () =>
         new StepFailedError({ error: { type: "runtime.unavailable", message: "Runtime lifecycle is unavailable" } }),
       ),
     awaitRuntimeStop: Effect.never,
+    recoverHandoff: () => Effect.fail(new SessionHandoff.Error({ code: "conflict", message: "Execution is unavailable" })),
     recoveryStatus: () =>
       Effect.fail(new ExecutionRecovery.Error({ code: "conflict", message: "Execution is unavailable" })),
     continueRecovery: () =>

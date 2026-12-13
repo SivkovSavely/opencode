@@ -1,4 +1,5 @@
 import { Session } from "@opencode/core/session"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionHandoff } from "@opencode/core/session/handoff"
 import { ConflictError, ForbiddenError, InvalidRequestError, SessionNotFoundError } from "@opencode/protocol/errors"
 import {
@@ -6,8 +7,10 @@ import {
   type Inspect,
   ControlRequest,
   EnrollRequest,
+  RecoveryRequest,
   type ReceiptRequest,
 } from "@opencode/schema/session-handoff"
+import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 import { Effect, Schema } from "effect"
 import { HttpServerRequest } from "effect/http"
 import { ServerAuth } from "../auth"
@@ -36,6 +39,7 @@ const payload = <A>(schema: Schema.Decoder<A>) =>
 
 export const makeHandoff = Effect.gen(function* () {
   const sessions = yield* Session.Service
+  const execution = yield* SessionExecution.Service
   const auth = yield* ServerAuth.Config
   const authorize = Effect.fnUntraced(function* (scope: Scope) {
     if (!ServerAuth.required(auth)) return yield* new ForbiddenError({ message: "Handoff requires authentication" })
@@ -82,6 +86,14 @@ export const makeHandoff = Effect.gen(function* () {
       yield* authorize(scope)
       const input = yield* payload(ControlRequest)
       return { data: yield* SessionHandoff.control(scope.sessionID, input).pipe(Effect.mapError(failure(scope))) }
+    }),
+    recover: Effect.fnUntraced(function* (scope: Scope) {
+      yield* authorize(scope)
+      const input = yield* payload(RecoveryRequest)
+      const data = yield* execution
+        .recoverHandoff(scope.sessionID, input)
+        .pipe(Effect.mapError((error) => (error instanceof RuntimeDrainingError ? error : failure(scope)(error))))
+      return { data }
     }),
     receipt: Effect.fnUntraced(function* (query: ReceiptRequest) {
       yield* authorize(query)

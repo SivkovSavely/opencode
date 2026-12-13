@@ -4,6 +4,12 @@ import { CurrentDispatch, type DispatchSelection } from "@opencode/ai/internal"
 import { Database } from "@opencode/core/database/database"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
 import { SessionHandoff } from "@opencode/core/session/handoff"
+import { HandoffAction } from "@opencode/core/session/handoff.sql"
+import { SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import { SessionExecutionStore } from "@opencode/core/session/execution/store"
+import { SessionRunner } from "@opencode/core/session/runner/index"
+import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
+import { and, desc, eq } from "drizzle-orm"
 import { Tool } from "@opencode/core/tool"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -86,7 +92,11 @@ const setup = Effect.gen(function* () {
   return { ...(yield* fixture()), client: yield* TestLLM.Test }
 })
 
-const held = Effect.fnUntraced(function* (baseURL?: string, override?: Partial<SessionHandoff.Selection>) {
+const enrolled = Effect.fnUntraced(function* (
+  baseURL?: string,
+  override?: Partial<SessionHandoff.Selection>,
+  structured = false,
+) {
   const { sessions, create } = yield* fixture(baseURL)
   const session = yield* create("build", model)
   if (!session.model) return yield* Effect.die("missing saved model")
@@ -129,7 +139,18 @@ const held = Effect.fnUntraced(function* (baseURL?: string, override?: Partial<S
     { sessionID, projectID: session.projectID, directory: session.location.directory },
     {
       id: "queued",
-      payload: { kind: "prompt", text: "hold", agent: Agent.ID.make("build"), model: session.model },
+      payload: {
+        kind: "prompt",
+        text: "hold",
+        agent: Agent.ID.make("build"),
+        model: session.model,
+        format: structured
+          ? {
+              type: "json_schema",
+              schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+            }
+          : undefined,
+      },
     },
   )
   const run = yield* sessions.resume(sessionID).pipe(Effect.forkScoped)
@@ -137,11 +158,188 @@ const held = Effect.fnUntraced(function* (baseURL?: string, override?: Partial<S
   const { candidate } = yield* SessionHandoff.inspect(sessionID)
   if (!candidate) return yield* Effect.die("missing held tool")
   const { identity } = yield* SessionHandoff.enroll(sessionID, { ...candidate, requestID: "enroll" })
+  return { sessions, session, sessionID, run, release, second, identity }
+})
+
+const held = Effect.fnUntraced(function* (baseURL?: string, override?: Partial<SessionHandoff.Selection>) {
+  const { sessions, session, sessionID, run, release, second, identity } = yield* enrolled(baseURL, override)
   const target = { providerID: model.providerID, modelID: model.id, variant: high, ...override }
   const receipt = yield* SessionHandoff.control(sessionID, { requestID: "change", expected: identity, target })
   expect(receipt.state).toBe("pending")
   return { sessions, session, sessionID, run, release, target, second }
 })
+
+for (const mode of ["same-action/1", "notice-and-continue/1", "strict"] as const) {
+  for (const scenario of mode === "strict" ? ["controlled"] : ["plain", "controlled", "structured"]) {
+    const controlled = scenario === "controlled"
+    const structured = scenario === "structured"
+    it.live(`F041 runner isolates ${mode} from later input (${scenario})`, () =>
+      Effect.gen(function* () {
+        const client = yield* TestLLM.Test
+        yield* client.push(TestLLM.toolCall("held", "hold", {}))
+        const output = (id: string) => TestLLM.toolCall(id, "StructuredOutput", { ok: true })
+        if (structured) yield* client.push(output("original"))
+        const { session, sessionID, run, release, sessions } = yield* controlled
+          ? held()
+          : enrolled(undefined, undefined, structured)
+        const { db } = yield* Database.Service
+        const permit = yield* db
+          .select()
+          .from(SessionExecutionTable)
+          .where(eq(SessionExecutionTable.session_id, sessionID))
+          .get()
+        const action = yield* db.select().from(HandoffAction).get()
+        const part = yield* db.select().from(SessionPartTable).where(eq(SessionPartTable.call_id, "held")).get()
+        if (!permit || !action || !part) return yield* Effect.die("missing fixture")
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(run)
+        // Reconstruct an interrupted action, before the fixture's normal idle transition.
+        yield* db
+          .delete(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "idle")))
+        const last = yield* db.select().from(SessionMessageTable).orderBy(desc(SessionMessageTable.seq)).get()
+        if (!last) return yield* Effect.die("missing history")
+        yield* db.insert(SessionPartTable).values({
+          session_id: sessionID,
+          message_id: last.id,
+          ordinal: 99,
+          call_id: "inspection",
+          type: "tool",
+          data: {
+            type: "tool",
+            name: "read",
+            id: "inspection",
+            time: { created: 1, completed: 2 },
+            state: { status: "completed", input: {}, content: [{ type: "text", text: "old inspection" }] },
+          },
+        })
+        yield* db.update(SessionExecutionTable).set(permit).where(eq(SessionExecutionTable.session_id, sessionID))
+        yield* db.update(HandoffAction).set({
+          finished: false,
+          generation: {
+            owner: permit.owner,
+            fence: permit.fence,
+            evidence: action.evidence,
+            reconciliation:
+              mode === "strict"
+                ? undefined
+                : {
+                    mode,
+                    requestID: "recover",
+                    recoveryRevision: "fixture",
+                    afterSeq: last.seq,
+                    resources: [
+                      {
+                        sessionID,
+                        assistantMessageID: part.message_id,
+                        callID: "held",
+                        tool: "shell",
+                        inputDigest: "fixture",
+                      },
+                    ],
+                  },
+          },
+        })
+        const instances = yield* Instance.Service
+        yield* Tool.Service.use((tools) =>
+          tools.transform((editor) =>
+            editor.add({
+              name: "read",
+              description: "Inspect fixture",
+              options: { codemode: false },
+              input: Schema.Struct({}),
+              output: Schema.String,
+              execute: () => Effect.succeed({ output: "inspected" }),
+            }),
+          ),
+        ).pipe(instances.provide(session))
+        const drain = SessionRunner.Service.use((runner) =>
+          runner.drain({
+            sessionID,
+            execution: {
+              managed: permit,
+              recovery: true,
+              valid: SessionExecutionStore.valid(db, permit),
+              guard: Effect.void,
+              ready: Effect.void,
+              prepare: (e) => e,
+              retain: () => Effect.void,
+              retry: () => Effect.void,
+              progress: Effect.void,
+            },
+          }),
+        ).pipe(instances.provide(session))
+        const laterInput = sessions.prompt({ sessionID, text: "unrelated later input", resume: false })
+        if (!controlled) yield* laterInput
+        const disposition = {
+          recoveryRequestID: "recover",
+          requestID: "record",
+          partID: `${part.message_id}:held`,
+          disposition: "no_remaining_effect",
+          reason: "inspected",
+          evidenceCallIDs: ["inspection"],
+        }
+        const observed: (DispatchSelection | undefined)[] = []
+        const observe = (events: ReturnType<typeof TestLLM.text>) =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const dispatch = yield* CurrentDispatch
+              observed.push(dispatch)
+              if (dispatch?.beforeSend) yield* dispatch.beforeSend
+              return Stream.fromIterable(events)
+            }),
+          )
+        yield* client.push(
+          observe(TestLLM.toolCall("replay", mode === "strict" ? "unavailable" : "hold", {})),
+          TestLLM.toolCall("premature", "recovery_disposition", disposition),
+          ...(structured
+            ? [TestLLM.toolCall("invalid", "StructuredOutput", { ok: "wrong" }), output("valid")]
+            : [observe(TestLLM.text("no remaining effect", "prose"))]),
+        )
+        if (mode === "same-action/1") {
+          expect(yield* Effect.flip(drain)).toMatchObject({ error: { type: "handoff.unresolved" } })
+          yield* client.push(
+            TestLLM.toolCall("inspection", "read", {}),
+            TestLLM.toolCall("verified", "recovery_disposition", disposition),
+            structured ? output("done") : TestLLM.text("done", "done"),
+          )
+        }
+        expect(yield* drain).toMatchObject({ _tag: "Complete" })
+        if (controlled) {
+          expect(observed).toMatchObject([1, 2].map(() => ({ effort: "high", beforeSend: expect.anything() })))
+          const view = yield* SessionHandoff.inspect(sessionID)
+          expect(view.assistants.slice(2).map((a) => a.selection.variant)).toEqual(
+            Array(mode === "same-action/1" ? 6 : 3).fill(high),
+          )
+        }
+        const calls = yield* db.select().from(SessionPartTable)
+        if (structured) {
+          expect(calls.find((c) => c.call_id === "invalid")?.data).toMatchObject({ state: { status: "error" } })
+          expect(calls.find((c) => c.call_id === "valid")?.data).toMatchObject({
+            state: { status: "completed", metadata: { structuredOutput: { ok: true } } },
+          })
+        }
+        for (const id of ["replay", "premature"])
+          expect(calls.find((c) => c.call_id === id)?.data).toMatchObject({ state: { status: "error" } })
+        const requests = (yield* client.requests()).slice(2)
+        expect(requests[0].tools.some((t) => t.name === "StructuredOutput")).toBe(structured)
+        expect(JSON.stringify(requests)).not.toContain("unrelated later input")
+        expect(requests[0].tools.some((t) => t.name === "recovery_disposition")).toBe(mode === "same-action/1")
+        yield* db.update(HandoffAction).set({ finished: true })
+        if (controlled) yield* laterInput
+        yield* SessionRunner.Service.use((runner) =>
+          runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } }),
+        ).pipe(instances.provide(session))
+        const later = (yield* client.requests()).slice(2 + requests.length)
+        expect(later).toHaveLength(1)
+        expect(JSON.stringify(later[0].messages)).toContain("unrelated later input")
+        expect(later[0].tools.map((t) => t.name)).toContain("hold")
+        expect(later[0].tools.map((t) => t.name)).not.toContain("recovery_disposition")
+        expect(later[0].tools.map((t) => t.name)).not.toContain("StructuredOutput")
+      }),
+    )
+  }
+}
 
 for (const [reason, override] of [
   ["missing provider", { providerID: "absent" }],

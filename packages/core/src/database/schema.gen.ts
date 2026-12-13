@@ -77,6 +77,7 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
           \`session_id\` text NOT NULL,
           \`directory\` text NOT NULL,
           \`execution_id\` text NOT NULL,
+          \`generation\` text,
           \`finished\` integer DEFAULT false NOT NULL,
           \`evidence\` text NOT NULL,
           \`baseline\` text NOT NULL,
@@ -94,6 +95,7 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
           \`parent_id\` text NOT NULL,
           \`assistant_id\` text NOT NULL,
           \`call_id\` text NOT NULL,
+          \`invocation\` text,
           \`mode\` text NOT NULL,
           \`notification_id\` text NOT NULL,
           \`classification\` text

@@ -205,12 +205,12 @@ export const catalogue = [
 ] as const
 
 export const copy = {
-  "fork.F041.title": "Change the next step of a queued action",
+  "fork.F041.title": "Change or recover an enrolled queue action",
   "fork.F041.upstream": "Upstream does not offer a control receipt tied to one delivered queue prompt.",
   "fork.F041.change":
     "Enroll an eligible root action while a local tool is running. Request another model for the continuation without changing the current request or saved preference. Application and provider dispatch are recorded separately.",
   "fork.F041.usage":
-    "Use the authenticated experimental handoff API: inspect the session, enroll the returned candidate, then submit control with the current identity and a fresh request ID. Check receipt before retrying. Only verifiable Responses and Chat Completions routes are supported. Enrolled work is held on restart.",
+    "Use the authenticated experimental handoff API: inspect the session, enroll the returned candidate, then submit control with the current identity and a fresh request ID. Check receipt before retrying. Only verifiable Responses and Chat Completions routes are supported. Restart holds enrolled work. Request recover explicitly with fresh inspection evidence after owner death. Recovery is strict unless the server sets OPENCODE_AGENT_RECONCILIATION=1 and you request same-action/1 investigation or notice-and-continue/1. Neither repeats an uncertain shell action.",
   "fork.F044.title": "Choose a model for one delegated task",
   "fork.F044.upstream":
     "In v2.5.1 subagents normally work in the background. A follow-up can keep the child’s previous model.",

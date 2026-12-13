@@ -3521,11 +3521,11 @@ export type ExperimentalHandoffInspectOutput = {
   }>
   readonly assistants: ReadonlyArray<Schema.Json>
   readonly summaries: ReadonlyArray<Schema.Json>
-  readonly recoveryRevision: null
+  readonly recoveryRevision: string | null
   readonly interruptedResources: ReadonlyArray<Schema.Json>
-  readonly eligibility: "not_enrolled" | "terminal" | "unsupported"
+  readonly eligibility: "not_enrolled" | "terminal" | "unsupported" | "eligible" | "blocked"
   readonly descendants: ReadonlyArray<Schema.Json>
-  readonly descendantDigest: null
+  readonly descendantDigest: string | null
   readonly candidate: {
     readonly queueID: string
     readonly userMessageID: string
@@ -3633,6 +3633,42 @@ export type ExperimentalHandoffControlOperation<E = never> = (
   input: ExperimentalHandoffControlInput,
 ) => Effect.Effect<ExperimentalHandoffControlOutput, E>
 
+export type ExperimentalHandoffRecoverInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly requestID: string
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly recoveryRevision: string
+  readonly descendantDigest: string
+  readonly mode?: "same-action/1" | "notice-and-continue/1" | undefined
+}
+export type ExperimentalHandoffRecoverOutput = {
+  readonly sessionID: Session.ID
+  readonly directory: string
+  readonly requestID: string
+  readonly createdAt: number
+  readonly kind: "recovery"
+  readonly state: "applied"
+  readonly members: ReadonlyArray<{
+    readonly sessionID: Session.ID
+    readonly executionID: string
+    readonly fence: number
+  }>
+}
+export type ExperimentalHandoffRecoverOperation<E = never> = (
+  input: ExperimentalHandoffRecoverInput,
+) => Effect.Effect<ExperimentalHandoffRecoverOutput, E>
+
 export type ExperimentalHandoffReceiptInput = {
   readonly sessionID: Session.ID
   readonly projectID: Project.ID
@@ -3693,6 +3729,19 @@ export type ExperimentalHandoffReceiptOutput =
       readonly recoveryFence: null
       readonly interruptedResources: ReadonlyArray<Schema.Json>
       readonly children: ReadonlyArray<Schema.Json>
+    }
+  | {
+      readonly sessionID: Session.ID
+      readonly directory: string
+      readonly requestID: string
+      readonly createdAt: number
+      readonly kind: "recovery"
+      readonly state: "applied"
+      readonly members: ReadonlyArray<{
+        readonly sessionID: Session.ID
+        readonly executionID: string
+        readonly fence: number
+      }>
     }
 export type ExperimentalHandoffReceiptOperation<E = never> = (
   input: ExperimentalHandoffReceiptInput,
@@ -3854,6 +3903,7 @@ export interface ExperimentalApi<E = never> {
     readonly inspect: ExperimentalHandoffInspectOperation<E>
     readonly enroll: ExperimentalHandoffEnrollOperation<E>
     readonly control: ExperimentalHandoffControlOperation<E>
+    readonly recover: ExperimentalHandoffRecoverOperation<E>
     readonly receipt: ExperimentalHandoffReceiptOperation<E>
   }
   readonly runtime: {

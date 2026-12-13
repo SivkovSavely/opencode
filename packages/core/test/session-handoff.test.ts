@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Effect } from "effect"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Project } from "@opencode/schema/project"
@@ -16,9 +16,14 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { SessionQueueStore } from "@opencode/core/session/queue-store"
+import { SessionQueueControlTable, SessionQueueMessageTable } from "@opencode/core/session/queue.sql"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionExecutionStore } from "@opencode/core/session/execution/store"
-import { SessionChildTable, SessionExecutionTable } from "@opencode/core/session/execution/sql"
+import {
+  SessionChildTable,
+  SessionExecutionTable,
+  SessionExecutionToolTable,
+} from "@opencode/core/session/execution/sql"
 import { ExecutionRecovery } from "@opencode/core/session/execution/recovery"
 import { SessionHandoff } from "@opencode/core/session/handoff"
 import { testEffect } from "./lib/effect"
@@ -136,6 +141,318 @@ const familyFor = Effect.fnUntraced(function* <A extends Effect.Success<ReturnTy
   return { ...root, children, child }
 })
 const family = enroll.pipe(Effect.flatMap(familyFor))
+
+const crashed = Effect.gen(function* () {
+  const root = yield* setup()
+  const proc = Bun.spawn(["/bin/cat"], { stdin: "pipe" })
+  const stop = Effect.promise(async () => {
+    proc.stdin.end()
+    await proc.exited
+  })
+  return yield* Effect.gen(function* () {
+    const stat = yield* Effect.promise(() => Bun.file(`/proc/${proc.pid}/stat`).text())
+    const proof = JSON.parse(root.next.permit.process!)
+    proof.identity.pid = proc.pid
+    proof.identity.start = stat.split(" ")[21]
+    const process = JSON.stringify(proof)
+    yield* root.db.update(SessionExecutionTable).set({ process })
+    const { candidate } = yield* SessionHandoff.inspect(sessionID)
+    if (!candidate) return yield* Effect.die("missing candidate")
+    yield* SessionHandoff.enroll(sessionID, { ...candidate, requestID: "original" })
+    expect((yield* SessionHandoff.inspect(sessionID)).eligibility).toBe("blocked")
+    return { ...root, process }
+  }).pipe(Effect.ensuring(stop))
+})
+const request = Effect.gen(function* () {
+  const view = yield* SessionHandoff.inspect(sessionID)
+  if (!view.identity || !view.recoveryRevision || !view.descendantDigest) return yield* Effect.die("missing proof")
+  return {
+    requestID: "transfer",
+    expected: view.identity,
+    recoveryRevision: view.recoveryRevision,
+    descendantDigest: view.descendantDigest,
+  }
+})
+for (const mode of ["same-action/1", "notice-and-continue/1"] as const) {
+  it.live(`reconciliation ${mode} requires exact opt-in and binds interruption to one generation`, () =>
+    Effect.gen(function* () {
+      const { db, next } = yield* crashed
+      const before = process.env.OPENCODE_AGENT_RECONCILIATION
+      yield* Effect.gen(function* () {
+        const name = mode === "same-action/1" ? "shell" : "write"
+        const call = {
+          type: "tool",
+          name,
+          id: "call",
+          time: { created: 2, ran: 2 },
+          state: {
+            status: "running",
+            input: name === "shell" ? { command: "fixture" } : { path: "fixture.txt", content: "fixture" },
+            metadata: { output: "partial" },
+          },
+        } as const
+        yield* db.update(SessionPartTable).set({ data: call })
+        const input = { ...(yield* request), mode }
+        process.env.OPENCODE_AGENT_RECONCILIATION = "true"
+        expect((yield* Effect.flip(SessionHandoff.recover(sessionID, input))).code).toBe("unsupported")
+        process.env.OPENCODE_AGENT_RECONCILIATION = "1"
+        expect((yield* Effect.flip(SessionHandoff.recover(sessionID, yield* request))).code).toBe("recovery_blocked")
+        if (name !== "shell")
+          expect(
+            (yield* Effect.flip(SessionHandoff.recover(sessionID, { ...input, mode: "same-action/1" }))).code,
+          ).toBe("recovery_blocked")
+        yield* db
+          .update(SessionPartTable)
+          .set({ data: { ...call, state: { ...call.state, metadata: { pid: process.pid } } } })
+        expect((yield* Effect.flip(SessionHandoff.recover(sessionID, { ...(yield* request), mode }))).code).toBe(
+          "recovery_blocked",
+        )
+        yield* db.update(SessionPartTable).set({ data: call })
+        const store = yield* SessionExecutionStore.make(db)
+        const raw = JSON.stringify(call.state.input)
+        yield* store.retain(next.permit, next.afterAssistantMessageID, "attempt", "call", {
+          metadata: call.state.metadata,
+          raw,
+        })
+        const stale = yield* request
+        for (const change of [
+          { metadata: { live: true } },
+          { metadata: { background: true } },
+          { metadata: { pid: process.pid } },
+          { raw_input: '{"command":"other"}' },
+          { execution_id: "other" },
+          { fence: 2 },
+          { call_id: "other" },
+        ]) {
+          yield* db.update(SessionExecutionToolTable).set(change)
+          expect((yield* Effect.flip(SessionHandoff.recover(sessionID, { ...(yield* request), mode }))).code).toBe(
+            "recovery_blocked",
+          )
+          yield* db.update(SessionExecutionToolTable).set({
+            metadata: call.state.metadata,
+            raw_input: raw,
+            execution_id: next.permit.id,
+            fence: 1,
+            call_id: "call",
+          })
+        }
+        yield* db.update(SessionExecutionToolTable).set({ attempt_id: "next" })
+        expect((yield* Effect.flip(SessionHandoff.recover(sessionID, { ...stale, mode }))).code).toBe("stale_context")
+        const accepted = { ...(yield* request), mode }
+        const result = yield* SessionHandoff.recover(sessionID, accepted)
+        expect(yield* SessionHandoff.reconciliation(sessionID)).toEqual({ mode, executionID: next.permit.id, fence: 2 })
+        expect(yield* db.select().from(SessionPartTable).get()).toMatchObject({
+          data: {
+            state: {
+              status: "error",
+              metadata: { output: "partial", recoveryRequestID: accepted.requestID, recoveryFence: 2 },
+            },
+          },
+        })
+        delete process.env.OPENCODE_AGENT_RECONCILIATION
+        expect(yield* SessionHandoff.recover(sessionID, accepted)).toEqual(result)
+        yield* db.update(SessionExecutionTable).set({ fence: 3 })
+        expect(yield* SessionHandoff.reconciliation(sessionID)).toBeUndefined()
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (before === undefined) delete process.env.OPENCODE_AGENT_RECONCILIATION
+            else process.env.OPENCODE_AGENT_RECONCILIATION = before
+          }),
+        ),
+      )
+    }),
+  )
+}
+const tree = Effect.gen(function* () {
+  const f = yield* familyFor(yield* crashed)
+  const child = yield* f.child("ses_transfer", "foreground")
+  yield* f.db.update(SessionPartTable).set({
+    data: {
+      type: "tool",
+      name: "subagent",
+      id: "call",
+      time: { created: 2, ran: 2 },
+      state: { status: "running", input: {}, metadata: {} },
+    },
+  })
+  expect(yield* f.children.register(child)).toBeDefined()
+  const store = yield* SessionExecutionStore.make(f.db)
+  const claim = yield* store.begin(child.child_id)
+  if (!claim) return yield* Effect.die("missing child")
+  yield* f.db.insert(SessionMessageTable).values({
+    session_id: child.child_id,
+    id: child.prompt_id,
+    type: "user",
+    seq: 1,
+    data: { text: "task", selection: { agent, model }, time: { created: 1 } },
+  })
+  expect((yield* SessionHandoff.inspect(sessionID)).eligibility).toBe("blocked")
+  yield* f.db.update(SessionExecutionTable).set({ process: f.process })
+  return { ...f, child, claim }
+})
+it.live("Task-only notice refuses before transfer even with a completed child", () =>
+  Effect.gen(function* () {
+    const { db, child } = yield* tree
+    yield* db.insert(SessionMessageTable).values({
+      session_id: child.child_id,
+      id: SessionMessage.ID.create(),
+      seq: 2,
+      type: "assistant",
+      data: { agent, model, content: [], time: { created: 2, completed: 3 }, finish: "stop" },
+    })
+    yield* db
+      .update(SessionExecutionTable)
+      .set({ state: "completed", desired_active: false })
+      .where(eq(SessionExecutionTable.session_id, child.child_id))
+    const before = process.env.OPENCODE_AGENT_RECONCILIATION
+    const input = yield* request
+    process.env.OPENCODE_AGENT_RECONCILIATION = "1"
+    const denied = yield* SessionHandoff.recover(sessionID, { ...input, mode: "notice-and-continue/1" }).pipe(
+      Effect.flip,
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (before === undefined) delete process.env.OPENCODE_AGENT_RECONCILIATION
+          else process.env.OPENCODE_AGENT_RECONCILIATION = before
+        }),
+      ),
+    )
+    expect(denied.code).toBe("recovery_blocked")
+    expect((yield* db.select().from(SessionExecutionTable)).map((c) => c.fence)).toEqual([1, 1])
+    expect((yield* Effect.flip(SessionHandoff.receipt(sessionID, input.requestID))).code).toBe("not_found")
+    expect(yield* db.select().from(SessionPartTable).get()).toMatchObject({ data: { state: { status: "running" } } })
+  }),
+)
+it.live("tree recovery advances leaves first and keeps interrupted Task as error", () =>
+  Effect.gen(function* () {
+    const { db, child, claim, next } = yield* tree
+    const input = yield* request
+    const result = yield* SessionHandoff.recover(sessionID, input)
+    expect(result.members).toEqual([
+      { sessionID: child.child_id, executionID: claim.id, fence: 2 },
+      { sessionID, executionID: next.permit.id, fence: 2 },
+    ])
+    expect(yield* db.select().from(SessionPartTable).get()).toMatchObject({ data: { state: { status: "error" } } })
+    expect((yield* Effect.flip(SessionHandoff.recover(sessionID, { ...input, requestID: "loser" }))).code).toBe(
+      "stale_context",
+    )
+  }),
+)
+it.live("unknown child, changed invocation or variant denies the entire tree", () =>
+  Effect.gen(function* () {
+    const { db, child, process } = yield* tree
+    const input = yield* request
+    yield* db
+      .update(SessionExecutionTable)
+      .set({ process: null })
+      .where(eq(SessionExecutionTable.session_id, child.child_id))
+    expect((yield* Effect.flip(SessionHandoff.recover(sessionID, input))).code).toBe("stale_context")
+    expect((yield* Effect.flip(SessionHandoff.recover(sessionID, yield* request))).code).toBe("recovery_blocked")
+    yield* db.update(SessionExecutionTable).set({ process })
+    yield* db.update(SessionChildTable).set({ model: { ...model, variant: Model.VariantID.make("high") } })
+    expect((yield* Effect.flip(SessionHandoff.recover(sessionID, yield* request))).code).toBe("recovery_blocked")
+    expect((yield* db.select().from(SessionExecutionTable)).map((c) => c.fence)).toEqual([1, 1])
+  }),
+)
+it.live("a failed root CAS rolls back the leaf and the receipt", () =>
+  Effect.gen(function* () {
+    const { db } = yield* tree
+    yield* db.run(
+      sql`create trigger block_root before update on session_execution when old.session_id='ses_handoff' begin select raise(ignore); end`,
+    )
+    expect((yield* Effect.flip(SessionHandoff.recover(sessionID, yield* request))).code).toBe("stale_fence")
+    expect((yield* db.select().from(SessionExecutionTable)).map((c) => c.fence)).toEqual([1, 1])
+    expect((yield* Effect.flip(SessionHandoff.receipt(sessionID, "transfer"))).code).toBe("not_found")
+  }),
+)
+it.live("a terminal root stays terminal while its background child transfers", () =>
+  Effect.gen(function* () {
+    const f = yield* familyFor(yield* crashed)
+    const child = yield* f.child("ses_background", "background")
+    expect(yield* f.children.register(child)).toBeDefined()
+    const store = yield* SessionExecutionStore.make(f.db)
+    const claim = yield* store.begin(child.child_id)
+    if (!claim) return yield* Effect.die("missing child")
+    yield* f.db.insert(SessionMessageTable).values({
+      session_id: child.child_id,
+      id: child.prompt_id,
+      type: "user",
+      seq: 1,
+      data: { text: "task", selection: { agent, model }, time: { created: 1 } },
+    })
+    yield* f.db.update(SessionExecutionTable).set({ process: f.process })
+    yield* f.db
+      .update(SessionExecutionTable)
+      .set({ desired_active: false, state: "completed" })
+      .where(eq(SessionExecutionTable.session_id, sessionID))
+    yield* SessionHandoff.finish(sessionID, f.next.permit)
+    expect(yield* SessionHandoff.held(sessionID)).toBe(true)
+    expect((yield* SessionHandoff.recover(sessionID, yield* request)).members).toEqual([
+      { sessionID: child.child_id, executionID: claim.id, fence: 2 },
+    ])
+    expect(yield* store.read(sessionID)).toMatchObject({ state: "completed", fence: 1 })
+  }),
+)
+it.live("recovery preserves independent queue blocks, pause and owed input", () =>
+  Effect.gen(function* () {
+    const { db } = yield* crashed
+    const queue = SessionQueueStore.make(db)
+    for (const flags of [
+      { paused: true, blocked: false },
+      { paused: false, blocked: true },
+    ]) {
+      yield* db.update(SessionQueueControlTable).set(flags)
+      expect((yield* Effect.flip(SessionHandoff.recover(sessionID, yield* request))).code).toBe("recovery_blocked")
+      expect(yield* queue.snapshot(scope)).toMatchObject(flags)
+    }
+    yield* db.update(SessionQueueControlTable).set({ blocked: false })
+    yield* queue.submit(scope, { id: "owed", payload: { kind: "prompt", text: "owed", agent, model } })
+    expect((yield* Effect.flip(SessionHandoff.recover(sessionID, yield* request))).code).toBe("recovery_blocked")
+    expect(yield* db.select().from(SessionExecutionTable).get()).toMatchObject({ fence: 1 })
+  }),
+)
+
+it.live("a dead owner transfers once; lost replies return the original receipt", () =>
+  Effect.gen(function* () {
+    const { db, next } = yield* crashed
+    const input = yield* request
+    const result = yield* SessionHandoff.recover(sessionID, input)
+    expect(result.members).toEqual([{ sessionID, executionID: next.permit.id, fence: 2 }])
+    expect(yield* SessionHandoff.recover(sessionID, input)).toEqual(result)
+    expect(yield* SessionHandoff.receipt(sessionID, input.requestID)).toEqual(result)
+    expect(
+      (yield* Effect.flip(SessionHandoff.recover(sessionID, { ...input, descendantDigest: "changed" }))).code,
+    ).toBe("request_id_conflict")
+    expect(yield* SessionExecutionStore.valid(db, next.permit)).toBe(false)
+    expect((yield* SessionHandoff.inspect(sessionID)).identity).toEqual(input.expected)
+    const [owner] = yield* db
+      .update(SessionExecutionTable)
+      .set({ desired_active: false, state: "completed" })
+      .returning()
+    yield* SessionHandoff.finish(sessionID, owner)
+    expect(yield* SessionHandoff.held(sessionID)).toBe(false)
+    const queue = SessionQueueStore.make(db)
+    const selection = { agent, model }
+    for (const text of ["successor", "later"]) {
+      const fence = { id: text, owner: "runner", intent: text }
+      yield* queue.submit(scope, { id: text, payload: { kind: "prompt", text, ...selection } })
+      yield* queue.claim(scope, { ...fence, delivery: "queue", revision: (yield* queue.snapshot(scope)).revision })
+      yield* queue.deliver(scope, {
+        ...fence,
+        messageID: SessionMessage.ID.create(),
+        prepared: {
+          kind: "prompt",
+          selection,
+          item: { type: "user", delivery: "queue", payload: { text, selection } },
+        },
+      })
+      expect(yield* SessionHandoff.recover(sessionID, input)).toEqual(result)
+      expect(
+        yield* db.select().from(SessionQueueMessageTable).where(eq(SessionQueueMessageTable.entry_id, text)),
+      ).toHaveLength(1)
+    }
+  }),
+)
 
 it.live(
   "a child arriving between inspection and enrollment changes the proof, and a fresh enrollment includes it",

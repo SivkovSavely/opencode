@@ -57,6 +57,15 @@ export const ControlRequest = Schema.Struct({ requestID: ID, expected: Identity,
 })
 export interface ControlRequest extends Schema.Schema.Type<typeof ControlRequest> {}
 
+export const RecoveryRequest = Schema.Struct({
+  requestID: ID,
+  expected: Identity,
+  recoveryRevision: ID,
+  descendantDigest: ID,
+  mode: optional(Schema.Literals(["same-action/1", "notice-and-continue/1"])),
+}).annotate({ identifier: "SessionHandoff.RecoveryRequest", parseOptions })
+export interface RecoveryRequest extends Schema.Schema.Type<typeof RecoveryRequest> {}
+
 export const Boundary = Schema.Struct({
   sequence: NonNegativeInt,
   kind: Schema.Literal("model_control"),
@@ -95,7 +104,20 @@ export const ControlReceipt = Schema.Struct({
   children: Schema.Array(Schema.Json),
 }).annotate({ identifier: "SessionHandoff.ControlReceipt" })
 export interface ControlReceipt extends Schema.Schema.Type<typeof ControlReceipt> {}
-export const Receipt = Schema.Union([EnrollmentReceipt, ControlReceipt]).annotate({
+
+export const RecoveryReceipt = Schema.Struct({
+  ...receipt,
+  kind: Schema.Literal("recovery"),
+  state: Schema.Literal("applied"),
+  members: Schema.Array(
+    Schema.Struct({ sessionID: placement.sessionID, executionID: ID, fence: NonNegativeInt }),
+  ).annotate({
+    description: "Claimed executions in leaves-first order, not proof of completion.",
+  }),
+}).annotate({ identifier: "SessionHandoff.RecoveryReceipt" })
+export interface RecoveryReceipt extends Schema.Schema.Type<typeof RecoveryReceipt> {}
+
+export const Receipt = Schema.Union([EnrollmentReceipt, ControlReceipt, RecoveryReceipt]).annotate({
   identifier: "SessionHandoff.Receipt",
 })
 export type Receipt = typeof Receipt.Type
@@ -112,11 +134,11 @@ export const Execution = Schema.Struct({
   boundaries: Schema.Array(Boundary),
   assistants: Schema.Array(Schema.Json),
   summaries: Schema.Array(Schema.Json),
-  recoveryRevision: Schema.Null,
+  recoveryRevision: Schema.NullOr(ID),
   interruptedResources: Schema.Array(Schema.Json),
-  eligibility: Schema.Literals(["not_enrolled", "terminal", "unsupported"]),
+  eligibility: Schema.Literals(["not_enrolled", "terminal", "unsupported", "eligible", "blocked"]),
   descendants: Schema.Array(Schema.Json),
-  descendantDigest: Schema.Null,
+  descendantDigest: Schema.NullOr(ID),
   candidate: Schema.NullOr(Schema.Struct({ ...owner, historyDigest: ID })),
   taskNotifications: Schema.Array(Schema.Json),
   viewKind: Schema.Literals(["current", "historical"]),

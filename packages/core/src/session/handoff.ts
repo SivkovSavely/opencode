@@ -1,7 +1,11 @@
 export * as SessionHandoff from "./handoff.js"
 
-import { createHash } from "node:crypto"
+import { randomUUID } from "node:crypto"
+import { env } from "node:process"
 import { hostname } from "node:os"
+import { digest, invocation, graph, liveness } from "./handoff-recovery.js"
+import { RecoveryRequest, type RecoveryReceipt } from "@opencode/schema/session-handoff"
+export type { RecoveryRequest, RecoveryReceipt } from "@opencode/schema/session-handoff"
 import { and, eq, asc, sql } from "drizzle-orm"
 import { Clock, Effect, Option, Schema } from "effect"
 import { ControlRequest, EnrollRequest, type Identity, type Selection } from "@opencode/schema/session-handoff"
@@ -51,25 +55,18 @@ export interface ControlReceipt extends Base, Omit<ControlRequest, "requestID"> 
   interruptedResources: []
   children: []
 }
-export type Receipt = EnrollmentReceipt | ControlReceipt
+export type Receipt = EnrollmentReceipt | ControlReceipt | RecoveryReceipt
 export class Error extends Schema.TaggedError<Error>()("SessionHandoff.Error", {
   code: Schema.String,
   message: Schema.String,
 }) {}
 const refuse = (code: string) => new Error({ code, message: `Session handoff: ${code}` })
-const digest = (data: unknown) => `sha256:v2:${createHash("sha256").update(JSON.stringify(data)).digest("hex")}`
 const same = (a: Selection, b: Selection) =>
   a.providerID === b.providerID && a.modelID === b.modelID && a.variant === b.variant
 type DB = Database.Interface["db"]
 type Action = typeof HandoffAction.$inferSelect
 type SessionID = SessionSchema.ID
 const strict = { onExcessProperty: "error" } as const
-const Process = Schema.fromJsonString(Schema.Struct({ host: ID, identity: SessionQueueProcess.Identity }))
-const liveness = Effect.fnUntraced(function* (process: string | null) {
-  const parsed = Schema.decodeUnknownOption(Process)(process)
-  if (Option.isNone(parsed) || parsed.value.host !== hostname()) return "unknown" as const
-  return yield* SessionQueueProcess.liveness(JSON.stringify(parsed.value.identity))
-})
 
 function transaction<A, E>(db: DB, effect: Effect.Effect<A, E>, write = true) {
   return db
@@ -107,6 +104,7 @@ function member(queueID: string, link: SessionChild.Link): typeof HandoffMember.
     parent_id: link.parent_id,
     assistant_id: link.parent_message_id,
     call_id: link.parent_call_id,
+    invocation: invocation(link),
     mode: link.mode,
     notification_id: link.notification_id,
     classification: link.notification_state === "delivered" ? "in_action" : null,
@@ -321,26 +319,22 @@ const snapshot = Effect.fnUntraced(function* (db: DB, id: SessionID, selector?: 
     ? { providerID: model.providerID, modelID: model.id, variant: model.variant ?? "default" }
     : undefined
   const prepared = entry?.prepared
-  const evidence = digest([
-    root.project_id,
-    root.directory,
-    root.workspace_id,
-    root.permission,
-    root.revert,
-    user,
-    entry,
-    link,
-    execution?.process,
-    execution?.id,
-  ])
+  const fingerprint = (process: string | null | undefined) =>
+    digest([
+      root.project_id,
+      root.directory,
+      root.workspace_id,
+      root.permission,
+      root.revert,
+      user,
+      entry,
+      link,
+      process,
+      execution?.id,
+    ])
+  const evidence = fingerprint(execution?.process)
   const matches =
-    !action ||
-    (execution &&
-      action.execution_id === execution.id &&
-      action.identity.ownerInstance === execution.owner &&
-      action.identity.ownerLineage === execution.lineage &&
-      action.identity.fence === execution.fence &&
-      action.evidence === evidence)
+    !action || (execution && owns(action, execution) && (action.generation?.evidence ?? action.evidence) === evidence)
   const valid = !!(
     !action?.finished &&
     user &&
@@ -407,6 +401,8 @@ const snapshot = Effect.fnUntraced(function* (db: DB, id: SessionID, selector?: 
     candidate,
     members,
     evidence,
+    fingerprint,
+    matches: !!matches,
     isCurrent: !!user && user === current,
   }
 })
@@ -420,16 +416,10 @@ export const inspect = Effect.fn("SessionHandoff.inspect")(function* (sessionID:
     Effect.gen(function* () {
       const s = yield* snapshot(db, sessionID, selector)
       const a = s.action
+      const proof = a ? yield* graph(db, a, s.matches && s.isCurrent) : undefined
       const terminal =
         a?.finished || !s.isCurrent || (s.execution && ["completed", "cancelled", "failed"].includes(s.execution.state))
-      const members = a
-        ? yield* db
-            .select()
-            .from(HandoffMember)
-            .where(eq(HandoffMember.queue_id, a.queue_id))
-            .orderBy(asc(HandoffMember.prompt_id))
-            .pipe(Effect.orDie)
-        : []
+      const members = proof?.members ?? []
       const descendants = members.map((m) => ({
         childSessionID: m.child_id,
         parentSessionID: m.parent_id,
@@ -495,17 +485,23 @@ export const inspect = Effect.fn("SessionHandoff.inspect")(function* (sessionID:
         identity: a?.identity ?? null,
         state: !a ? "not_enrolled" : terminal ? "terminal" : s.valid ? "active" : "held",
         ownerLiveness: s.live,
-        recoveryRevision: null,
+        recoveryRevision: proof?.revision ?? null,
         effectiveSelection: a ? effective(a) : null,
         baselineSelection: a?.baseline ?? null,
         pendingRequestID: a?.pending?.requestID ?? null,
         boundaries,
         assistants,
         summaries,
-        interruptedResources: [],
-        eligibility: !a ? "not_enrolled" : terminal ? "terminal" : "unsupported",
+        interruptedResources: a?.generation?.reconciliation?.resources ?? proof?.resources ?? [],
+        eligibility: !proof
+          ? "not_enrolled"
+          : proof.eligible
+            ? "eligible"
+            : terminal && !proof.claims.length
+              ? "terminal"
+              : "blocked",
         descendants,
-        descendantDigest: a ? digest(members) : null,
+        descendantDigest: proof?.descendantDigest ?? null,
         candidate: s.candidate,
         taskNotifications: members.flatMap((m, i) =>
           m.mode === "background"
@@ -545,7 +541,10 @@ export const receipt = Effect.fn("SessionHandoff.receipt")(function* (sessionID:
   )
 })
 
-const submit = Effect.fnUntraced(function* (sessionID: SessionID, input: EnrollRequest | ControlRequest) {
+const submit = Effect.fnUntraced(function* (
+  sessionID: SessionID,
+  input: EnrollRequest | ControlRequest | RecoveryRequest,
+) {
   const { db } = yield* Database.Service
   return yield* transaction(
     db,
@@ -565,7 +564,99 @@ const submit = Effect.fnUntraced(function* (sessionID: SessionID, input: EnrollR
           .values({ session_id: sessionID, request_id: input.requestID, submission, receipt })
           .run()
           .pipe(Effect.orDie, Effect.as(receipt))
-      const s = yield* snapshot(db, sessionID)
+      const s = yield* snapshot(db, sessionID, "recoveryRevision" in input ? input.expected : undefined)
+      if ("recoveryRevision" in input) {
+        const a = s.action
+        if (!a || digest(input.expected) !== digest(a.identity)) return yield* refuse("stale_context")
+        if (input.mode && env.OPENCODE_AGENT_RECONCILIATION !== "1") return yield* refuse("unsupported")
+        const proof = yield* graph(db, a, s.matches && s.isCurrent, input.mode)
+        if (input.recoveryRevision !== proof.revision || input.descendantDigest !== proof.descendantDigest)
+          return yield* refuse("stale_context")
+        const identity = yield* SessionQueueProcess.capture
+        if (!proof.eligible || !identity) return yield* refuse("recovery_blocked")
+        const owner = randomUUID()
+        const process = JSON.stringify({ host: hostname(), identity })
+        const members: RecoveryReceipt["members"][number][] = []
+        for (const previous of proof.claims) {
+          const fence = previous.fence + 1
+          const changed = yield* db
+            .update(SessionExecutionTable)
+            .set({
+              owner,
+              process,
+              fence,
+              state: "active",
+              prepared: false,
+              crash_attempts: previous.crash_attempts + 1,
+              reason: null,
+            })
+            .where(SessionExecutionStore.claimable(previous, true))
+            .returning()
+            .get()
+            .pipe(Effect.orDie)
+          if (!changed) return yield* refuse("stale_fence")
+          if (previous.session_id === sessionID)
+            yield* db
+              .update(HandoffAction)
+              .set({
+                generation: {
+                  owner,
+                  fence,
+                  evidence: s.fingerprint(process),
+                  reconciliation: input.mode
+                    ? {
+                        mode: input.mode,
+                        requestID: input.requestID,
+                        recoveryRevision: input.recoveryRevision,
+                        afterSeq: s.history.at(-1)?.seq ?? a.user_seq,
+                        resources: proof.resources,
+                      }
+                    : undefined,
+                },
+              })
+              .where(eq(HandoffAction.queue_id, a.queue_id))
+              .run()
+              .pipe(Effect.orDie)
+          members.push({ sessionID: previous.session_id, executionID: previous.id, fence })
+        }
+        for (const part of proof.interrupted) {
+          const tool = part.data
+          if (tool.type !== "tool" || (tool.state.status !== "running" && tool.state.status !== "error"))
+            return yield* refuse("stale_context")
+          const message =
+            input.mode === "same-action/1"
+              ? "Unknown effect. Do not replay. Investigate without new grants and record recovery_disposition using completed evidence from this recovery epoch."
+              : input.mode
+                ? "Interrupted tool. Effects remain uncertain. Do not replay. No new authorization is granted."
+                : "Task interrupted during handoff"
+          yield* db
+            .update(SessionPartTable)
+            .set({
+              data: {
+                ...tool,
+                time: { ...tool.time, completed: tool.time.completed ?? createdAt },
+                state: {
+                  ...tool.state,
+                  status: "error",
+                  error: tool.state.status === "error" ? tool.state.error : { type: "Interrupted", message },
+                  metadata: input.mode
+                    ? {
+                        ...tool.state.metadata,
+                        crashInterrupted: true,
+                        recoveryMode: input.mode,
+                        recoveryRequestID: input.requestID,
+                        recoveryFence: members[0].fence,
+                      }
+                    : tool.state.metadata,
+                },
+              },
+            })
+            .where(and(eq(SessionPartTable.message_id, part.message_id), eq(SessionPartTable.ordinal, part.ordinal)))
+            .run()
+            .pipe(Effect.orDie)
+        }
+        return yield* save({ ...base, kind: "recovery", state: "applied", members })
+      }
       if ("historyDigest" in input) {
         if (!s.candidate || !s.user || !s.baseline || !s.execution) return yield* refuse("history_unavailable")
         const { historyDigest, ...key } = s.candidate
@@ -607,6 +698,7 @@ const submit = Effect.fnUntraced(function* (sessionID: SessionID, input: EnrollR
       }
       const action = s.action
       if (!action) return yield* refuse("not_enrolled")
+      if (action.generation?.reconciliation) return yield* refuse("invalidated")
       if (digest(action.identity) !== digest(input.expected)) return yield* refuse("stale_context")
       if (!s.continuing || !s.last) return yield* refuse("invalidated")
       if (action.pending) return yield* refuse("pending_conflict")
@@ -652,6 +744,35 @@ export const control = Effect.fn("SessionHandoff.control")(function* (sessionID:
   return result
 })
 
+export const recover = Effect.fn("SessionHandoff.recover")(function* (sessionID: SessionID, input: RecoveryRequest) {
+  const decoded = Schema.decodeUnknownOption(RecoveryRequest, strict)(input)
+  if (Option.isNone(decoded)) return yield* refuse("invalid_request")
+  const result = yield* submit(sessionID, decoded.value)
+  if (result.kind !== "recovery") return yield* refuse("request_id_conflict")
+  return result
+})
+
+export const reconciliation = Effect.fn("SessionHandoff.reconciliation")(function* (sessionID: SessionID) {
+  const { db } = yield* Database.Service
+  return yield* transaction(
+    db,
+    Effect.gen(function* () {
+      const s = yield* snapshot(db, sessionID)
+      const mode = s.action?.generation?.reconciliation?.mode
+      if (
+        !mode ||
+        !s.matches ||
+        !s.execution ||
+        s.action?.finished ||
+        !(yield* SessionExecutionStore.valid(db, s.execution))
+      )
+        return
+      return { mode, executionID: s.execution.id, fence: s.execution.fence }
+    }),
+    false,
+  )
+})
+
 interface Runner {
   permit: SessionExecutionStore.Permit
   userMessageID: string
@@ -672,9 +793,9 @@ function owns(a: Action, p: SessionExecutionStore.Permit) {
   return (
     p.session_id === a.session_id &&
     p.id === a.execution_id &&
-    p.owner === a.identity.ownerInstance &&
+    p.owner === (a.generation?.owner ?? a.identity.ownerInstance) &&
     p.lineage === a.identity.ownerLineage &&
-    p.fence === a.identity.fence
+    p.fence === (a.generation?.fence ?? a.identity.fence)
   )
 }
 export const applyNext = Effect.fn("SessionHandoff.applyNext")(function* (sessionID: SessionID, input: Next) {

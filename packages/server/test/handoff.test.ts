@@ -65,12 +65,14 @@ it.live("handoff requires authentication and exact placement before reads or mut
       target: { providerID: "provider", modelID: "model", variant: "variant" },
     }
     const path = (method: string) => `experimental/handoff/${method}?${scope}`
+    const recover = { requestID, expected: control.expected, recoveryRevision: "revision", descendantDigest: "digest" }
     for (const [url, body] of [
       [path("inspect")],
       [path("inspect") + "&queueID=q&userMessageID=m"],
       [path("receipt") + `&${new URLSearchParams({ requestID })}`],
       [path("enroll"), enroll],
       [path("control"), control],
+      [path("recover"), recover],
     ] as const) {
       expect((yield* request(url, body, false)).status).toBe(401)
       expect(
@@ -85,6 +87,17 @@ it.live("handoff requires authentication and exact placement before reads or mut
     }
     expect((yield* request(path("inspect") + "&queueID=q")).status).toBe(400)
     expect((yield* request(path("inspect") + "&userMessageID=m")).status).toBe(400)
+    for (const invalid of [
+      { recoveryRevision: 1 },
+      { descendantDigest: "" },
+      { expected: { ...control.expected, directory } },
+      { mode: "exact-inputs/1" },
+      { mode: ["same-action/1", "notice-and-continue/1"] },
+      { mode: "same-action/1", legacyResourceApproval: {} },
+      { authorizeCancellation: true },
+    ]) {
+      expect((yield* request(path("recover"), { ...recover, ...invalid })).status).toBe(400)
+    }
     expect((yield* request(path("enroll"), { ...enroll, extra: true })).status).toBe(400)
     expect((yield* request(path("control"), { ...control, target: { ...control.target, extra: true } })).status).toBe(
       400,
@@ -179,6 +192,13 @@ it.live("authenticated client enrolls delivered work, follows control receipts a
     const enrolled = yield* Effect.promise(() => api.enroll(enroll))
     expect(enrolled).toMatchObject({ state: "enrolled", queueID: fence.id, userMessageID })
     expect(yield* Effect.promise(() => api.receipt({ ...scope, requestID: enroll.requestID }))).toEqual(enrolled)
+    const { eligibility, recoveryRevision, descendantDigest } = yield* Effect.promise(() => api.inspect(scope))
+    expect(eligibility).toBe("blocked")
+    if (!recoveryRevision || !descendantDigest) return yield* Effect.die("Missing recovery evidence")
+    const recovery = { ...scope, requestID: "recover", expected: enrolled.identity, recoveryRevision, descendantDigest }
+    yield* Effect.promise(async () => {
+      await expect(api.recover(recovery)).rejects.toMatchObject({ _tag: "ConflictError" })
+    })
     const target = { providerID: "fixture", modelID: "second", variant: "high" }
     const receipt = { ...scope, requestID: "../opaque?%#" }
     const control = { ...receipt, expected: enrolled.identity, target }

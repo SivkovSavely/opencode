@@ -19,6 +19,24 @@ export const HandoffAction = sqliteTable(
     session_id: text().$type<SessionSchema.ID>().notNull(),
     directory: text().notNull(),
     execution_id: text().notNull(),
+    generation: text({ mode: "json" }).$type<{
+      owner: string
+      fence: number
+      evidence: string
+      reconciliation?: {
+        mode: NonNullable<SessionHandoff.RecoveryRequest["mode"]>
+        requestID: string
+        recoveryRevision: string
+        afterSeq: number
+        resources: {
+          sessionID: string
+          assistantMessageID: string
+          callID: string
+          tool: string
+          inputDigest: string
+        }[]
+      }
+    }>(),
     finished: integer({ mode: "boolean" }).notNull().default(false),
     evidence: text().notNull(),
     baseline: text({ mode: "json" }).$type<SessionHandoff.Selection>().notNull(),
@@ -40,6 +58,7 @@ export const HandoffMember = sqliteTable(
     parent_id: text().$type<SessionSchema.ID>().notNull(),
     assistant_id: text().$type<SessionMessage.ID>().notNull(),
     call_id: text().notNull(),
+    invocation: text(),
     mode: text().$type<"foreground" | "background">().notNull(),
     notification_id: text().$type<SessionMessage.ID>().notNull(),
     classification: text().$type<"in_action" | "later_input">(),

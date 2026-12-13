@@ -1,6 +1,7 @@
 export * as SessionRunnerLLM from "./llm.js"
 
 import { ManagedTask } from "../managed-task.js"
+import { reconcile } from "./reconciliation.js"
 
 import { Message, SystemPart } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
@@ -145,6 +146,8 @@ const layer = Layer.effect(
       )
       yield* input.execution ? input.execution.prepare(repair) : repair
       yield* input.execution?.ready ?? Effect.void
+      const retained = input.execution && (yield* reconcile(database, input.execution))
+      const recovery = retained?.reconciliation
 
       const advanceToStep = Effect.fn("SessionRunner.advanceToStep")(() =>
         Effect.uninterruptibleMask((restore) =>
@@ -316,7 +319,11 @@ const layer = Layer.effect(
                   const user =
                     pending._tag === "Promote" ? pending.items.findLast((item) => item.type === "user") : undefined
                   const preview = user?.selection
-                  const control = at._tag === "Continue" && !user && !delivered.prompt ? at.control : undefined
+                  const control = isolated
+                    ? retained?.control
+                    : at._tag === "Continue" && !user && !delivered.prompt
+                      ? at.control
+                      : undefined
                   const selected = yield* prepareContext(
                     sessionID,
                     preview,
@@ -371,9 +378,14 @@ const layer = Layer.effect(
         yield* input.execution?.checkpoint ?? Effect.void
         yield* input.execution?.guard ?? Effect.void
         input.execution?.select?.({ agent: next.context.agent.id, model: next.context.model.ref })
-        const result = yield* runStep(next.context, step, input.interruption, input.stopReason, input.execution).pipe(
-          Effect.tapCause(() => Effect.sync(() => input.execution?.select?.())),
-        )
+        const result = yield* runStep(
+          next.context,
+          step,
+          input.interruption,
+          input.stopReason,
+          input.execution,
+          recovery,
+        ).pipe(Effect.tapCause(() => Effect.sync(() => input.execution?.select?.())))
         if (result === "replan") {
           at = { _tag: "Continue", step, control: next.context.control }
           entering = false
@@ -382,7 +394,10 @@ const layer = Layer.effect(
         const continuing = result.continuing
         if (!continuing) input.execution?.select?.()
         saved = continuing ? next.context.saved : undefined
-        if (isolated && !continuing) return DrainResult.Complete()
+        if (isolated && !continuing) {
+          if (recovery) yield* recovery.resolved
+          return DrainResult.Complete()
+        }
         step++
         at = continuing ? { _tag: "Continue", step, control: result.control } : { _tag: "BetweenTurns" }
         entering = false
@@ -398,6 +413,10 @@ const layer = Layer.effect(
       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
       yield* setup(plugins.awaitActivation)
       const selected = yield* setup(context.select(sessionID, preview, saved, control))
+      if (control && !selected.control)
+        return yield* new StepFailedError({
+          error: { type: "handoff.stale_context", message: "Lost the controlled queue prompt" },
+        })
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
       return selected
@@ -426,6 +445,7 @@ const layer = Layer.effect(
       interruption: DrainInput["interruption"],
       stopReason: DrainInput["stopReason"],
       execution?: Execution,
+      recovery?: NonNullable<Effect.Success<ReturnType<typeof reconcile>>>["reconciliation"],
     ) {
       const sessionID = first.session.id
       const admit = (execution?.guard ?? Effect.void).pipe(
@@ -475,10 +495,13 @@ const layer = Layer.effect(
         }
         yield* compaction.precompute(Effect.succeed(loaded), estimate, execution?.checkpoint)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
+        const tools = recovery
+          ? recovery.tools(loaded.tools, loaded.intent?.format?.type === "json_schema")
+          : loaded.tools
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
           model: loaded.model,
-          tools: loaded.tools,
+          tools,
           initial: loaded.initial,
           messages: loaded.messages,
         })
@@ -497,9 +520,10 @@ const layer = Layer.effect(
             session: loaded.session,
             agent: loaded.agent.id,
             model: loaded.model,
-            tools: loaded.tools,
+            tools,
             system: [
               ...transcript.system,
+              ...(recovery ? [SystemPart.make(recovery.system)] : []),
               ...(loaded.intent?.system === undefined ? [] : [SystemPart.make(loaded.intent.system)]),
               ...(loaded.intent?.format?.type === "json_schema"
                 ? [

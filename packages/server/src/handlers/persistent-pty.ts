@@ -84,6 +84,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handle("handoff.inspect", (ctx) => handoff.inspect(ctx.query))
       .handleRaw("handoff.enroll", (ctx) => handoff.enroll(ctx.query))
       .handleRaw("handoff.control", (ctx) => handoff.control(ctx.query))
+      .handleRaw("handoff.recover", (ctx) => handoff.recover(ctx.query))
       .handle("handoff.receipt", (ctx) => handoff.receipt(ctx.query))
       .handle("queue.snapshot", (ctx) => queue.snapshot(ctx.query))
       .handle("queue.submit", (ctx) => queue.submit(ctx.payload.scope, ctx.payload.input, ctx.payload.wake))

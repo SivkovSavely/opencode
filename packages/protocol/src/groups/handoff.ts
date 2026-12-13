@@ -1,4 +1,5 @@
 import { SessionHandoff } from "@opencode/schema/session-handoff"
+import { RuntimeDrainingError } from "@opencode/schema/session-retirement"
 import { Schema } from "effect"
 import { HttpApiEndpoint, OpenApi } from "effect/http-api"
 import { ConflictError, ForbiddenError, InvalidRequestError, SessionNotFoundError } from "../errors.js"
@@ -9,7 +10,7 @@ const annotations = (method: string, summary: string) =>
     identifier: `experimental.handoff.${method}`,
     summary,
     description:
-      "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+      "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement.",
   })
 
 export const HandoffEndpoints = [
@@ -32,6 +33,12 @@ export const HandoffEndpoints = [
     success: Schema.Struct({ data: SessionHandoff.ControlReceipt }),
     error,
   }).annotateMerge(annotations("control", "Request a model change for the next continuing step")),
+  HttpApiEndpoint.post("handoff.recover", "/api/experimental/handoff/recover", {
+    query: SessionHandoff.Scope,
+    payload: SessionHandoff.RecoveryRequest,
+    success: Schema.Struct({ data: SessionHandoff.RecoveryReceipt }),
+    error: [...error, RuntimeDrainingError],
+  }).annotateMerge(annotations("recover", "Claim enrolled work leaves first; omit mode for strict recovery")),
   HttpApiEndpoint.get("handoff.receipt", "/api/experimental/handoff/receipt", {
     query: SessionHandoff.ReceiptRequest,
     success: Schema.Struct({ data: SessionHandoff.Receipt }),

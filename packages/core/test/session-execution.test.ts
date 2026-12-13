@@ -52,7 +52,8 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
-import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionQueueStore } from "@opencode/core/session/queue-store"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
 import { SessionWatch } from "@opencode/core/session/watch"
@@ -2154,6 +2155,248 @@ describe("SessionExecution lifecycle", () => {
       expect(failures).toEqual([])
       expect(yield* claims(database)).toEqual({ [sessionID]: true })
       expect(yield* attempts(database, sessionID)).toBe(3)
+    }),
+  )
+
+  const crashedHandoff = Effect.gen(function* () {
+    const database = yield* Database.Service
+    const db = database.db
+    const sessionID = Session.ID.create()
+    yield* seedSessions(database, [sessionID])
+    const ownership = yield* SessionExecutionStore.make(db)
+    const permit = yield* ownership.begin(sessionID)
+    if (!permit?.process) return yield* Effect.die("Missing owner")
+    const queue = SessionQueueStore.make(db)
+    const scope = { sessionID, projectID: Project.ID.global, directory: "/project" }
+    const selection = {
+      agent: Agent.ID.make("build"),
+      model: Model.Ref.make({ providerID: Provider.ID.make("fixture"), id: Model.ID.make("test") }),
+    }
+    const text = "fixture"
+    const user = SessionMessage.ID.create()
+    const assistant = SessionMessage.ID.create()
+    const item = { id: "item", owner: "runner", intent: "test" }
+    yield* queue.submit(scope, { id: item.id, payload: { kind: "prompt", text, ...selection } })
+    yield* queue.claim(scope, { ...item, delivery: "queue", revision: (yield* queue.snapshot(scope)).revision })
+    yield* queue.deliver(scope, {
+      ...item,
+      messageID: user,
+      prepared: {
+        kind: "prompt",
+        selection,
+        item: { type: "user", delivery: "queue", payload: { text, selection } },
+      },
+    })
+    yield* db.insert(SessionMessageTable).values([
+      { session_id: sessionID, id: user, type: "user", seq: -2, data: { text, selection, time: { created: 1 } } },
+      {
+        session_id: sessionID,
+        id: assistant,
+        type: "assistant",
+        seq: -1,
+        data: { ...selection, content: [], time: { created: 2, completed: 3 }, finish: "tool-calls" },
+      },
+    ])
+    yield* db.insert(SessionPartTable).values({
+      session_id: sessionID,
+      message_id: assistant,
+      type: "tool",
+      ordinal: 0,
+      call_id: "call",
+      data: {
+        type: "tool",
+        id: "call",
+        name: "subagent",
+        executed: false,
+        time: { created: 2, ran: 2, completed: 3 },
+        state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] },
+      },
+    })
+    const proc = Bun.spawn(["/bin/cat"], { stdin: "pipe" })
+    const proof = JSON.parse(permit.process)
+    yield* Effect.gen(function* () {
+      const stat = yield* Effect.promise(() => Bun.file(`/proc/${proc.pid}/stat`).text())
+      proof.identity.pid = proc.pid
+      proof.identity.start = stat.split(" ")[21]
+      yield* db.update(SessionExecutionTable).set({ process: JSON.stringify(proof) })
+      const view = yield* SessionHandoff.inspect(sessionID)
+      if (!view.candidate) return yield* Effect.die("Missing candidate")
+      yield* SessionHandoff.enroll(sessionID, { ...view.candidate, requestID: "original" })
+    }).pipe(
+      Effect.ensuring(
+        Effect.promise(async () => {
+          proc.stdin.end()
+          await proc.exited
+        }),
+      ),
+    )
+    return { db, database, sessionID, selection, assistant, ownership, permit, process: JSON.stringify(proof) }
+  })
+  const transfer = Effect.fnUntraced(function* (sessionID: Session.ID) {
+    const view = yield* SessionHandoff.inspect(sessionID)
+    if (!view.identity || !view.recoveryRevision || !view.descendantDigest) return yield* Effect.die("Missing proof")
+    return {
+      requestID: "transfer",
+      expected: view.identity,
+      recoveryRevision: view.recoveryRevision,
+      descendantDigest: view.descendantDigest,
+    }
+  })
+  it.live("guarded handoff runs the transferred generation once and releases later work", () =>
+    Effect.gen(function* () {
+      const { sessionID, ownership, permit } = yield* crashedHandoff
+      const input = yield* transfer(sessionID)
+      const started = yield* Deferred.make<void>()
+      const runs: boolean[] = []
+      const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ execution }) =>
+        Effect.gen(function* () {
+          runs.push(execution?.recovery === true)
+          yield* Deferred.succeed(started, undefined)
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      const receipt = yield* execution.recoverHandoff(sessionID, input)
+      expect(receipt.members).toEqual([{ sessionID, executionID: permit.id, fence: 2 }])
+      yield* Deferred.await(started)
+      yield* execution.awaitIdle(sessionID)
+      expect(yield* execution.recoverHandoff(sessionID, input)).toEqual(receipt)
+      expect(yield* ownership.read(sessionID)).toMatchObject({ state: "completed", fence: 2 })
+      expect(yield* SessionHandoff.held(sessionID)).toBe(false)
+      yield* execution.resume(sessionID)
+      expect(runs).toEqual([true, false])
+    }),
+  )
+
+  for (const mode of ["foreground", "missing answer", "terminal background"] as const)
+    it.live(`guarded handoff verifies the leaf before its successor: ${mode}`, () =>
+      Effect.gen(function* () {
+        const { db, database, sessionID, selection, assistant, ownership, permit, process } = yield* crashedHandoff
+        const terminal = mode === "terminal background"
+        const child = Session.ID.create()
+        const prompt = SessionMessage.ID.create()
+        const store = yield* SessionStore.Service
+        const bus = yield* Bus.Service
+        const children = yield* SessionChild.make(db, store, bus)
+        yield* seedSessions(database, [child], { parent_id: sessionID })
+        yield* db.update(SessionTable).set(selection).where(eq(SessionTable.id, child))
+        if (!terminal)
+          yield* db.update(SessionPartTable).set({
+            data: {
+              type: "tool",
+              name: "subagent",
+              id: "call",
+              time: { created: 2, ran: 2 },
+              state: { status: "running", input: {}, metadata: {} },
+            },
+          })
+        const link = yield* children.register({
+          prompt_id: prompt,
+          child_id: child,
+          parent_id: sessionID,
+          parent_message_id: assistant,
+          parent_call_id: "call",
+          directory: "/project",
+          ...selection,
+          description: "test",
+          source: "tool",
+          input: {},
+          mode: terminal ? "background" : "foreground",
+        })
+        const leaf = yield* ownership.begin(child)
+        if (!link || !leaf) return yield* Effect.die("Missing linked child")
+        yield* db
+          .insert(SessionMessageTable)
+          .values({
+            session_id: child,
+            id: prompt,
+            type: "user",
+            seq: -2,
+            data: { text: "task", selection, time: { created: 1 } },
+          })
+        yield* db.update(SessionExecutionTable).set({ process }).where(eq(SessionExecutionTable.session_id, child))
+        if (terminal) {
+          yield* ownership.settle(permit, "completed")
+          yield* SessionHandoff.finish(sessionID, permit)
+        }
+        const input = yield* transfer(sessionID)
+        const runs: Session.ID[] = []
+        const started = yield* Deferred.make<void>()
+        const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), ({ sessionID: id, execution }) =>
+          Effect.gen(function* () {
+            runs.push(id)
+            if (!execution?.recovery) return yield* SessionInbox.promote(db, bus, id, "steer").pipe(Effect.asVoid)
+            if (id !== child) return
+            if (terminal) yield* seedInbox(database, sessionID, ["steer"])
+            yield* Deferred.succeed(started, undefined)
+            if (mode === "missing answer") return
+            yield* db
+              .insert(SessionMessageTable)
+              .values({
+                session_id: child,
+                id: SessionMessage.ID.create(),
+                type: "assistant",
+                seq: 10,
+                data: { ...selection, content: [], finish: "stop", time: { created: 3, completed: 4 } },
+              })
+              .pipe(Effect.orDie)
+          }),
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        expect(yield* SessionHandoff.held(sessionID)).toBe(true)
+        const receipt = yield* execution.recoverHandoff(sessionID, input)
+        expect(receipt.members.map((m) => m.sessionID)).toEqual(terminal ? [child] : [child, sessionID])
+        yield* Deferred.await(started)
+        yield* execution.awaitIdle(child)
+        yield* Effect.gen(function* () {
+          while (runs.length < 2 && (yield* ownership.read(sessionID))?.state !== "recovery_needed")
+            yield* Effect.yieldNow
+        }).pipe(Effect.timeout("5 seconds"))
+        yield* execution.awaitIdle(sessionID)
+        expect(yield* execution.recoverHandoff(sessionID, input)).toEqual(receipt)
+        expect(runs).toEqual(mode === "missing answer" ? [child] : [child, sessionID])
+        expect(yield* SessionHandoff.held(sessionID)).toBe(mode === "missing answer")
+        if (terminal) {
+          expect((yield* ownership.read(sessionID))?.id).not.toBe(permit.id)
+          expect((yield* store.message(link.notification_id))?.message.type).toBe("synthetic")
+          expect((yield* children.read(prompt))?.notification_state).toBe("delivered")
+          expect(yield* SessionInbox.list(db, sessionID)).toHaveLength(1)
+          yield* execution.resume(sessionID)
+          expect(yield* SessionInbox.list(db, sessionID)).toEqual([])
+          expect(runs).toEqual([child, sessionID, sessionID])
+        } else {
+          expect(yield* db.select().from(SessionPartTable).get()).toMatchObject({
+            data: { state: { status: "error" } },
+          })
+          expect((yield* ownership.read(sessionID))?.state).toBe(
+            mode === "missing answer" ? "recovery_needed" : "completed",
+          )
+        }
+      }),
+    )
+
+  it.effect("guarded handoff refuses runtime drain before claiming an enrolled execution", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = Session.ID.create()
+      yield* seedSessions(database, [sessionID], { time_suspended: 1 })
+      yield* seedHandoff(database, sessionID)
+      const context = yield* buildExecution(yield* Scope.fork(yield* Effect.scope), () => Effect.die("unexpected run"))
+      const execution = Context.get(context, SessionExecution.Service)
+      const action = yield* database.db.select().from(HandoffAction).get()
+      if (!action) return yield* Effect.die("Missing enrollment")
+      yield* execution.configureRuntime(false)
+      yield* execution.requestRuntime("shutdown")
+      const denied = yield* execution
+        .recoverHandoff(sessionID, {
+          requestID: "draining",
+          expected: action.identity,
+          recoveryRevision: "revision",
+          descendantDigest: "digest",
+        })
+        .pipe(Effect.flip)
+      expect(denied).toMatchObject({ code: "runtime_draining" })
+      expect(yield* SessionHandoff.held(sessionID)).toBe(true)
+      expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({ state: "parked", fence: 1 })
     }),
   )
 

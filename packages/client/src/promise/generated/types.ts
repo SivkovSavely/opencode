@@ -739,6 +739,16 @@ export type AutomationTarget =
   | { session: SessionID; subagent?: never; model?: never }
   | { subagent: AgentID; session?: never; model?: string }
 
+export type SessionHandoffRecoveryReceipt = {
+  sessionID: SessionID
+  directory: string
+  requestID: string
+  createdAt: number
+  kind: "recovery"
+  state: "applied"
+  members: Array<{ sessionID: SessionID; executionID: string; fence: number }>
+}
+
 export type SessionForkBoundary =
   | { type: "before"; messageID: SessionMessageID }
   | { type: "through"; messageID: SessionMessageID }
@@ -3212,11 +3222,11 @@ export type SessionHandoffExecution = {
   boundaries: Array<SessionHandoffBoundary>
   assistants: Array<JsonValue>
   summaries: Array<JsonValue>
-  recoveryRevision: null
+  recoveryRevision: string | null
   interruptedResources: Array<JsonValue>
-  eligibility: "not_enrolled" | "terminal" | "unsupported"
+  eligibility: "not_enrolled" | "terminal" | "unsupported" | "eligible" | "blocked"
   descendants: Array<JsonValue>
-  descendantDigest: null
+  descendantDigest: string | null
   candidate: {
     queueID: string
     userMessageID: string
@@ -3855,7 +3865,10 @@ export type ScheduleInfo = {
 
 export type PushInfo = { settings: PushSettings; devices: Array<PushDevice>; sessions: { [x: string]: PushBell } }
 
-export type SessionHandoffReceipt = SessionHandoffEnrollmentReceipt | SessionHandoffControlReceipt
+export type SessionHandoffReceipt =
+  | SessionHandoffEnrollmentReceipt
+  | SessionHandoffControlReceipt
+  | SessionHandoffRecoveryReceipt
 
 export type SessionInboxUser = {
   id: SessionMessageID
@@ -6906,6 +6919,28 @@ export type ExperimentalHandoffControlInput = {
 }
 
 export type ExperimentalHandoffControlOutput = { data: SessionHandoffControlReceipt }["data"]
+
+export type ExperimentalHandoffRecoverInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+  readonly requestID: string
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly recoveryRevision: string
+  readonly descendantDigest: string
+  readonly mode?: "same-action/1" | "notice-and-continue/1" | undefined
+}
+
+export type ExperimentalHandoffRecoverOutput = { data: SessionHandoffRecoveryReceipt }["data"]
 
 export type ExperimentalHandoffReceiptInput = {
   readonly sessionID: string
