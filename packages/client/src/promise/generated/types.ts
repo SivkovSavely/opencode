@@ -598,6 +598,18 @@ export type SessionRecoveryStatus = {
   reconciliation: Array<{ id: string; classification: string; reason: string }>
 }
 
+export type SessionHandoffIdentity = {
+  queueID: string
+  userMessageID: string
+  ownerLineage: string
+  ownerInstance: string
+  fence: number
+  revision: number
+  contextDigest: string
+}
+
+export type SessionHandoffSelection = { providerID: string; modelID: string; variant: string }
+
 export type RuntimeLifecycleStatus = {
   phase: "running" | "draining" | "quiescent" | "stopping" | "unavailable"
   action?: "restart" | "shutdown"
@@ -1624,6 +1636,29 @@ export type TranscriptSearchResponse = {
   scanLimited: boolean
   truncatedDocuments: number
   status: TranscriptSearchStatus
+}
+
+export type SessionHandoffEnrollmentReceipt = {
+  sessionID: SessionID
+  directory: string
+  requestID: string
+  createdAt: number
+  kind: "enrollment"
+  state: "enrolled"
+  queueID: string
+  userMessageID: string
+  identity: SessionHandoffIdentity
+}
+
+export type SessionHandoffBoundary = {
+  sequence: number
+  kind: "model_control"
+  requestID: string
+  priorSelection: SessionHandoffSelection
+  selection: SessionHandoffSelection
+  afterAssistantMessageID: string
+  firstOrdinaryAssistantMessageID: string | null
+  appliedAt: number
 }
 
 export type VcsInfo = { provider?: string; branch: VcsBranch }
@@ -3164,6 +3199,55 @@ export type PushDevice = {
   time: { created: number; updated: number }
 }
 
+export type SessionHandoffExecution = {
+  sessionID: SessionID
+  directory: string
+  enrolled: boolean
+  identity: SessionHandoffIdentity | null
+  state: "not_enrolled" | "active" | "held" | "terminal"
+  ownerLiveness: "live" | "dead" | "unknown"
+  effectiveSelection: SessionHandoffSelection | null
+  baselineSelection: SessionHandoffSelection | null
+  pendingRequestID: string | null
+  boundaries: Array<SessionHandoffBoundary>
+  assistants: Array<JsonValue>
+  summaries: Array<JsonValue>
+  recoveryRevision: null
+  interruptedResources: Array<JsonValue>
+  eligibility: "not_enrolled" | "terminal" | "unsupported"
+  descendants: Array<JsonValue>
+  descendantDigest: null
+  candidate: {
+    queueID: string
+    userMessageID: string
+    ownerLineage: string
+    ownerInstance: string
+    fence: number
+    historyDigest: string
+  } | null
+  taskNotifications: Array<JsonValue>
+  viewKind: "current" | "historical"
+  isCurrent: boolean
+}
+
+export type SessionHandoffControlReceipt = {
+  sessionID: SessionID
+  directory: string
+  requestID: string
+  createdAt: number
+  expected: SessionHandoffIdentity
+  target: SessionHandoffSelection
+  kind: "model_control"
+  state: "pending" | "applied" | "expired" | "no_effect"
+  reason: string | null
+  boundary: SessionHandoffBoundary | null
+  dispatch: "none" | "prepared" | "started_or_unknown" | "completed"
+  updatedAt: number
+  recoveryFence: null
+  interruptedResources: Array<JsonValue>
+  children: Array<JsonValue>
+}
+
 export type SessionInboxMove = {
   id: SessionMessageID
   sessionID: SessionID
@@ -3770,6 +3854,8 @@ export type ScheduleInfo = {
 }
 
 export type PushInfo = { settings: PushSettings; devices: Array<PushDevice>; sessions: { [x: string]: PushBell } }
+
+export type SessionHandoffReceipt = SessionHandoffEnrollmentReceipt | SessionHandoffControlReceipt
 
 export type SessionInboxUser = {
   id: SessionMessageID
@@ -6773,6 +6859,63 @@ export type ExperimentalRecoveryContinueInput = {
 }
 
 export type ExperimentalRecoveryContinueOutput = { data: SessionRecoveryStatus }["data"]
+
+export type ExperimentalHandoffInspectInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+  readonly queueID?: string | undefined
+  readonly userMessageID?: string | undefined
+}
+
+export type ExperimentalHandoffInspectOutput = { data: SessionHandoffExecution }["data"]
+
+export type ExperimentalHandoffEnrollInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+  readonly requestID: string
+  readonly queueID: string
+  readonly userMessageID: string
+  readonly ownerLineage: string
+  readonly ownerInstance: string
+  readonly fence: number
+  readonly historyDigest: string
+}
+
+export type ExperimentalHandoffEnrollOutput = { data: SessionHandoffEnrollmentReceipt }["data"]
+
+export type ExperimentalHandoffControlInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+  readonly requestID: string
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly target: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+}
+
+export type ExperimentalHandoffControlOutput = { data: SessionHandoffControlReceipt }["data"]
+
+export type ExperimentalHandoffReceiptInput = {
+  readonly sessionID: string
+  readonly projectID: string
+  readonly directory: string
+  readonly workspaceID?: string | undefined
+  readonly requestID: string
+}
+
+export type ExperimentalHandoffReceiptOutput = { data: SessionHandoffReceipt }["data"]
 
 export type ExperimentalRuntimeStatusOutput = { data: RuntimeLifecycleStatus }["data"]
 

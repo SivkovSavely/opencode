@@ -2,10 +2,13 @@ export * as SessionExecution from "./execution.js"
 import { ManagedCommand } from "../managed-command.js"
 
 import { setImmediate } from "node:timers/promises"
+import { eq } from "drizzle-orm"
 import { Cause, Clock, Context, Deferred, Effect, Exit, FiberSet, Layer, Semaphore } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
+import { SessionHandoff } from "./handoff.js"
+import { HandoffMember } from "./handoff.sql.js"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -107,7 +110,7 @@ export interface Interface {
    */
   readonly resume: (
     sessionID: SessionSchema.ID,
-    options?: { readonly continued?: boolean },
+    options?: { readonly continued?: boolean; readonly initialPrompt?: SessionMessage.ID },
   ) => Effect.Effect<void, SessionRunner.RunError>
   /** Registers newly recorded work. Repeated wakeups may coalesce. */
   readonly wake: (sessionID: SessionSchema.ID, user?: boolean) => Effect.Effect<void>
@@ -154,7 +157,9 @@ export const layer = Layer.effect(
     const inbox = yield* SessionInbox.Service
     const scope = yield* Effect.scope
     const queue = yield* SessionQueueRuntime.Service
-    const db = (yield* Database.Service).db
+    const database = yield* Database.Service
+    const db = database.db
+    const held = (id: SessionSchema.ID) => SessionHandoff.held(id).pipe(Effect.provideService(Database.Service, database))
     const startupTrace = yield* RecoveryTrace.make()
     const ownership = yield* SessionExecutionStore.make(db).pipe(startupTrace.track("bootstrap"))
     const managedRuns = new Map<SessionSchema.ID, object>()
@@ -251,12 +256,14 @@ export const layer = Layer.effect(
     const completedRecovery = new Set<SessionSchema.ID>()
     const linkedPeriods = new Set<SessionSchema.ID>()
     const linkedStarts = new Map<SessionSchema.ID, SessionMessage.ID>()
+    const initialPrompts = new Map<SessionSchema.ID, SessionMessage.ID>()
     const repairs = new Map<SessionSchema.ID, RecoveryRepair>()
     const adopted = new Map<SessionSchema.ID, RecoveryRepair>()
     const wakeThrough = new Map<SessionSchema.ID, number>()
     const gates = new Map<SessionSchema.ID, Deferred.Deferred<void>>()
     const startups = new Map<SessionSchema.ID, Startup>()
     for (const id of yield* ownership.roots(true).pipe(startupTrace.track("gates"))) {
+      if (yield* held(id)) continue
       gates.set(id, Deferred.makeUnsafe<void>())
       if (gates.size % 128 === 0) yield* Effect.promise(() => setImmediate())
     }
@@ -273,7 +280,7 @@ export const layer = Layer.effect(
         const gate = gates.get(sessionID)
         return gate ? Deferred.await(gate) : Effect.void
       })
-    const admitRuntime = (sessionID: SessionSchema.ID) =>
+    const admitRuntime = (sessionID: SessionSchema.ID, initialPrompt?: SessionMessage.ID) =>
       SessionRetirement.assertOpen(db, sessionID).pipe(
         Effect.andThen(requireRunning),
         Effect.andThen(
@@ -281,6 +288,8 @@ export const layer = Layer.effect(
         ),
         Effect.andThen(requireRunning),
         Effect.andThen(SessionRetirement.assertOpen(db, sessionID)),
+        Effect.andThen(held(sessionID)),
+        Effect.flatMap((blocked) => (blocked && !initialPrompt ? Effect.fail(lost()) : Effect.succeed(blocked))),
       )
     const releaseChildGates = (
       sessionID: SessionSchema.ID,
@@ -424,7 +433,10 @@ export const layer = Layer.effect(
           }
           if (state !== "parked" && state !== "recovery_needed")
             yield* store.release(permit.session_id, wakeThrough.get(permit.session_id))
-          if (state === "completed" || state === "failed" || state === "cancelled") yield* capture(permit, state)
+          if (state === "completed" || state === "failed" || state === "cancelled") {
+            yield* SessionHandoff.finish(permit.session_id, permit).pipe(Effect.provideService(Database.Service, database))
+            yield* capture(permit, state)
+          }
         }),
     })
     const runRecovery = (
@@ -486,6 +498,7 @@ export const layer = Layer.effect(
         yield* checkCycles(sessionID)
         for (const link of waiting) {
           if (link.mode !== "foreground") continue
+          if (yield* held(link.child_id)) return yield* dependencyError("Foreground child requires handoff", true)
           yield* checkpoint
           if (!gates.has(link.child_id)) gates.set(link.child_id, Deferred.makeUnsafe<void>())
           const repairChild = (owner?: object) =>
@@ -734,6 +747,7 @@ export const layer = Layer.effect(
                             return yield* Effect.die(noticeUnavailable)
                           const row = yield* ownership.read(sessionID)
                           if (row && row.state !== "completed") return yield* Effect.die(noticeUnavailable)
+                          if (yield* held(sessionID)) return yield* Effect.die(noticeUnavailable)
                           const permit = yield* ownership.begin(sessionID)
                           if (!permit) return yield* Effect.die(noticeUnavailable)
                           yield* requireOwned(permit).pipe(Effect.orDie)
@@ -773,6 +787,36 @@ export const layer = Layer.effect(
                     .transaction(() =>
                       Effect.gen(function* () {
                         yield* ManagedTask.running(managedRuns.get(sessionID), ManagedTask.assertRun(db, sessionID))
+                        if (yield* held(sessionID)) {
+                          // Only the original Job may make the first claim. Recheck the live parent
+                          // and exact, undelivered prompt in the same writer as ownership.begin.
+                          const prompt = initialPrompts.get(sessionID)
+                          if (!prompt || linkedStarts.get(sessionID) !== prompt) return
+                          const link = yield* children.read(prompt)
+                          if (!link || link.source !== "tool" || link.child_id !== sessionID) return
+                          const parent = permits.get(link.parent_id)
+                          if (!parent || parent.id !== link.parent_execution_id || !coordinator.isRunning(link.parent_id))
+                            return
+                          if (!(yield* ownership.valid(parent)) || !(yield* ownership.unclaimed(sessionID))) return
+                          const member = yield* db
+                            .select()
+                            .from(HandoffMember)
+                            .where(eq(HandoffMember.prompt_id, prompt))
+                            .get()
+                          if (
+                            !member ||
+                            member.child_id !== sessionID ||
+                            member.parent_id !== link.parent_id ||
+                            member.assistant_id !== link.parent_message_id ||
+                            member.call_id !== link.parent_call_id ||
+                            member.mode !== link.mode ||
+                            member.notification_id !== link.notification_id ||
+                            !(yield* children.validate(link)) ||
+                            !(yield* children.validate(link, true)) ||
+                            !(yield* SessionInbox.find(db, prompt))
+                          )
+                            return
+                        }
                         const existing = permits.get(sessionID)
                         if (existing) yield* claimUserIntent()
                         const permit =
@@ -956,6 +1000,7 @@ export const layer = Layer.effect(
                 wakeThrough.delete(sessionID)
                 linkedPeriods.delete(sessionID)
                 linkedStarts.delete(sessionID)
+                initialPrompts.delete(sessionID)
                 repairs.delete(sessionID)
                 childPrompts.delete(sessionID)
                 notices.delete(sessionID)
@@ -988,7 +1033,7 @@ export const layer = Layer.effect(
     const workerRecovery: Pick<Interface, "canRepair" | "discardWorker" | "adoptWorker"> = {
       canRepair: (sessionID, notice) =>
         Effect.gen(function* () {
-          if (phase !== "running") return false
+          if (phase !== "running" || (yield* held(sessionID))) return false
           const active = yield* coordinator.isActive(sessionID)
           if (active && notice !== "report") return false
           if ((yield* ManagedTask.read(db, sessionID)) || (yield* SessionRetirement.blockingRoot(db, sessionID)))
@@ -1023,6 +1068,7 @@ export const layer = Layer.effect(
         }),
       discardWorker: (sessionID) =>
         Effect.gen(function* () {
+          if (yield* held(sessionID)) return
           const row = yield* ownership.read(sessionID)
           if (row && (yield* cancelBeforeStart(row))) yield* openGate(sessionID)
           adopted.delete(sessionID)
@@ -1031,7 +1077,7 @@ export const layer = Layer.effect(
         workerTransfer.withPermit(
           coordinator.withAdmission(sessionID, (active) =>
             Effect.gen(function* () {
-              if (active || !(yield* ownership.read(sessionID))?.desired_active) return
+              if (active || (yield* held(sessionID)) || !(yield* ownership.read(sessionID))?.desired_active) return
               yield* checkpoint
               // Transfer the child's in-flight work under a recovery fence, without
               // starting a turn. Only the script's wait may resume the parked child.
@@ -1411,6 +1457,7 @@ export const layer = Layer.effect(
           yield* requireRunning
           const link = yield* children.read(promptID)
           if (!link) return false
+          if ((yield* held(link.parent_id)) || (yield* held(link.child_id))) return false
           yield* ManagedTask.reject(db, link.child_id)
           if (!gates.has(link.child_id)) gates.set(link.child_id, Deferred.makeUnsafe<void>())
           return yield* Effect.gen(function* () {
@@ -1451,22 +1498,29 @@ export const layer = Layer.effect(
         Effect.forEach(
           [...gates.keys()].filter((id) => !only || (only.has(id) && !recovering.has(id))),
           (sessionID) =>
-            (reason === undefined ? Effect.void : ownership.defer(sessionID, reason)).pipe(
+            (reason === undefined ? Effect.void : held(sessionID).pipe(
+              Effect.flatMap((blocked) => blocked ? Effect.void : ownership.defer(sessionID, reason)),
+            )).pipe(
               Effect.ensuring(openGate(sessionID)),
               Effect.catchCause((cause) => Effect.logError("Failed to defer Session recovery", cause)),
             ),
           { discard: true },
         ),
       prepareRecovery: Effect.gen(function* () {
-        const ids = yield* ownership.roots()
+        const ids = new Set(yield* ownership.roots())
         HangDiagnostics.diagnostics.mark("recovery.roots", {
-          count: ids.length,
+          count: ids.size,
           instance: ownership.owner,
           lineage: ownership.lineage,
         })
         let scanned = 0
         for (const sessionID of yield* ownership.roots(true)) {
           if (++scanned % 32 === 0) yield* Effect.promise(() => setImmediate())
+          if (yield* held(sessionID)) {
+            ids.delete(sessionID)
+            yield* openGate(sessionID)
+            continue
+          }
           const session = yield* store.get(sessionID)
           if (session?.parentID) {
             if (yield* ManagedTask.read(db, sessionID)) {
@@ -1488,12 +1542,16 @@ export const layer = Layer.effect(
           if (!gates.has(sessionID) && !(yield* coordinator.isActive(sessionID)))
             gates.set(sessionID, Deferred.makeUnsafe<void>())
         }
-        return ids
+        return [...ids]
       }),
       recover: (sessionID, repair, startup) =>
         Effect.gen(function* () {
           yield* ManagedTask.reject(db, sessionID)
           yield* requireRunning
+          if (yield* held(sessionID)) {
+            yield* openGate(sessionID)
+            return yield* lost()
+          }
           if (yield* coordinator.isActive(sessionID)) {
             if (startup) return
             if (!recovering.has(sessionID)) return yield* lost()
@@ -1639,7 +1697,7 @@ export const layer = Layer.effect(
           // promotable here or was fully delivered and needs no resumption.
           const next = yield* SessionInbox.boundary(db, sessionID, "control")
           if (next._tag === "Control" || next._tag === "Promote") {
-            if (phase !== "running") return interrupted
+            if (phase !== "running" || (yield* held(sessionID))) return interrupted
             yield* coordinator.wake(sessionID, "steer", true)
           }
           return interrupted
@@ -1647,7 +1705,19 @@ export const layer = Layer.effect(
       resume: (sessionID, options) =>
         Effect.gen(function* () {
           const credential = yield* ManagedTask.consumeRun(db, sessionID)
-          yield* admitRuntime(sessionID)
+          const prompt = options?.initialPrompt
+          if (yield* admitRuntime(sessionID, prompt)) {
+            if (!prompt || credential || options?.continued) return yield* lost()
+            const ran = yield* coordinator.runWhenIdle(
+              sessionID,
+              Effect.gen(function* () {
+                yield* requireRunning
+                return () => initialPrompts.set(sessionID, prompt)
+              }),
+            )
+            if (!ran) return yield* lost()
+            return
+          }
           // A restored agent() wait owns only the interrupted turn, not new user intent.
           const repair = adopted.get(sessionID)
           if (repair) {

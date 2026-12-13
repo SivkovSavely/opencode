@@ -122,7 +122,7 @@ const make = Effect.gen(function* () {
             // An idle child starts only here, after the Job is installed. A busy child needs
             // a doorbell even if its drain is already in terminal settlement.
             if (!credential && (yield* execution.isActive(childID))) yield* execution.wake(childID, true)
-            yield* execution.resume(childID)
+            yield* execution.resume(childID, { initialPrompt: link.prompt_id })
             yield* execution.awaitIdle(childID)
             const outcome = yield* children.result(link)
             if (outcome?.status === "completed") return outcome.output

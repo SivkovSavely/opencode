@@ -9,6 +9,7 @@ import {
   type TransportOperation,
 } from "../../schema/index.js"
 import type { ChannelObservation, WebSocketChannelExecutor } from "./websocket-channel.js"
+import { CurrentDispatch, refused, validateSend } from "../dispatch.js"
 
 export interface WebSocketRequest {
   readonly url: string
@@ -292,9 +293,14 @@ export const fromWebSocket = (
 
     return {
       sendText: (message) =>
-        Effect.suspend(() => {
+        Effect.gen(function* () {
+          const selection = yield* CurrentDispatch
+          if (selection) {
+            if (input.url !== selection.webSocketUrl) return yield* refused()
+            yield* validateSend(selection, message, true)
+          }
           if (ws.readyState !== globalThis.WebSocket.OPEN)
-            return Effect.fail(
+            return yield* Effect.fail(
               transportError(`WebSocket is not open (state ${ws.readyState})`, {
                 url: input.url,
                 operation: "write",
@@ -302,7 +308,7 @@ export const fromWebSocket = (
                 delivery: "not-sent",
               }),
             )
-          return Effect.try({
+          return yield* Effect.try({
             try: () => ws.send(message),
             catch: (error) =>
               transportError(error instanceof Error ? error.message : "Failed to send WebSocket message", {

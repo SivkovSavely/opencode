@@ -26,6 +26,8 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { HandoffAction } from "@opencode/core/session/handoff.sql"
+import { SessionHandoff } from "@opencode/core/session/handoff"
 import { CodeModeRepl } from "@opencode/core/codemode/repl"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
 import { CodeModeSnapshots } from "@opencode/core/codemode/snapshots"
@@ -2155,6 +2157,70 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("enrolled handoff blocks ordinary sweep, resume and warned continuation without fencing the owner", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = Session.ID.make("ses_enrolled")
+      const ordinary = Session.ID.make("ses_ordinary")
+      yield* seedSessions(database, [sessionID, ordinary], { time_suspended: 1 })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const drained: string[] = []
+      const context = yield* buildExecution(scope, ({ sessionID }) => Effect.sync(() => void drained.push(sessionID)))
+      const execution = Context.get(context, SessionExecution.Service)
+      const placement = { sessionID, directory: AbsolutePath.make("/project"), projectID: Project.ID.global }
+      const before = yield* execution.recoveryStatus(placement)
+      if (!before.lineage || !before.executionID) return yield* Effect.die("Missing parked execution")
+      yield* seedHandoff(database, sessionID)
+      expect(yield* execution.prepareRecovery).toEqual([ordinary])
+      const restart = Context.get(context, SessionRestart.Service)
+      yield* restart.resumeSuspendedSessions
+      yield* execution.awaitPrepared(ordinary)
+      yield* execution.awaitIdle(ordinary)
+      yield* execution.awaitPrepared(sessionID)
+      expect(drained).toEqual([ordinary])
+      expect(yield* execution.canRepair(sessionID, "shell")).toBe(false)
+      expect(Exit.isFailure(yield* execution.resume(sessionID).pipe(Effect.exit))).toBe(true)
+      expect(Exit.isFailure(yield* execution.recover(sessionID).pipe(Effect.exit))).toBe(true)
+      const denied = yield* execution.continueRecovery({
+        scope: placement,
+        executionID: before.executionID,
+        lineage: before.lineage,
+        fence: before.fence,
+        state: "parked",
+        acknowledgeUncertainEffects: true,
+        reason: "Synthetic ordinary continuation",
+      }).pipe(Effect.flip)
+      expect(denied).toMatchObject({ code: "conflict" })
+      expect(yield* execution.recoveryStatus(placement)).toEqual(before)
+      expect(yield* claims(database)).toEqual({ [sessionID]: true, [ordinary]: false })
+    }),
+  )
+
+  it.effect("enrolled handoff ends when its running owner commits terminal settlement", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = Session.ID.make("ses_enrolled_owner")
+      yield* seedSessions(database, [sessionID])
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const running = yield* Deferred.make<void>()
+      const finish = yield* Deferred.make<void>()
+      const context = yield* buildExecution(scope, () =>
+        Deferred.succeed(running, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      const owner = yield* execution.resume(sessionID).pipe(Effect.forkIn(scope))
+      yield* Deferred.await(running)
+      yield* seedHandoff(database, sessionID)
+      expect(yield* SessionHandoff.held(sessionID)).toBe(true)
+      yield* Deferred.succeed(finish, undefined)
+      yield* Fiber.join(owner)
+      expect(yield* SessionHandoff.held(sessionID)).toBe(false)
+      expect(yield* claims(database)).toEqual({ [sessionID]: false })
+    }),
+  )
+
   it.effect("a deliberately parked handoff preserves the claim without spending crash budget", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -4238,6 +4304,31 @@ function seedSessions(
   })
 }
 
+const seedHandoff = Effect.fnUntraced(function* (database: Database.Interface, sessionID: Session.ID, user = "user") {
+  const row = yield* database.db.select().from(SessionExecutionTable).where(eq(SessionExecutionTable.session_id, sessionID)).get()
+  if (!row) return yield* Effect.die("Missing execution")
+  yield* database.db.insert(HandoffAction).values({
+    session_id: sessionID,
+    execution_id: row.id,
+    directory: "/project",
+    queue_id: "item",
+    user_id: user,
+    user_seq: 1,
+    evidence: "fixture",
+    boundaries: [],
+    baseline: { providerID: "fixture", modelID: "test", variant: "default" },
+    identity: {
+      queueID: "item",
+      userMessageID: user,
+      ownerLineage: row.lineage,
+      ownerInstance: row.owner,
+      fence: row.fence,
+      revision: 1,
+      contextDigest: "fixture",
+    },
+  })
+})
+
 function claims(database: Database.Service["Service"]) {
   return database.db
     .select({ id: SessionTable.id, claimed: SessionTable.time_suspended })
@@ -4693,6 +4784,92 @@ it.effect("PASS1 idle Stop cannot cancel another runtime's live generation", () 
     expect(yield* foreign.valid(permit)).toBe(true)
   }),
 )
+
+for (const scenario of ["foreground", "background", "stale parent"] as const) {
+  it.effect(`enrolled ${scenario} child starts only through its original linked Job`, () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const inbox = yield* SessionInbox.Service
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      const parent = Session.ID.create()
+      const child = Session.ID.create()
+      const model = Model.Ref.make({ id: Model.ID.make("fake"), providerID: Provider.ID.make("fake") })
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+      yield* database.db.update(SessionTable).set({ agent: Agent.defaultID, model }).where(eq(SessionTable.id, child))
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const running = yield* Deferred.make<void>()
+      const drains: Session.ID[] = []
+      const context = yield* buildExecution(scope, ({ sessionID }) => {
+        if (sessionID === parent) return Deferred.succeed(running, undefined).pipe(Effect.andThen(Effect.never))
+        return Effect.sync(() => void drains.push(sessionID))
+      })
+      const execution = Context.get(context, SessionExecution.Service)
+      const subagents = Context.get(
+        yield* Layer.buildWithScope(SubagentJob.layer, scope).pipe(Effect.provideService(SessionExecution.Service, execution)),
+        SubagentJob.Service,
+      )
+      yield* execution.resume(parent).pipe(Effect.forkIn(scope))
+      yield* Deferred.await(running)
+      const user = SessionMessage.ID.make("msg_enrolled_user")
+      yield* inbox.admit({
+        id: user,
+        sessionID: parent,
+        item: { type: "user", delivery: "queue", payload: { text: "task" } },
+      })
+      yield* SessionInbox.promoteExact(database.db, bus, parent, user, Effect.void)
+      yield* seedHandoff(database, parent, user)
+      const call = yield* seedToolCall(bus, parent, "task", "subagent")
+      const promptID = SessionMessage.ID.create()
+      const link = yield* subagents.prepare({
+        prompt_id: promptID,
+        child_id: child,
+        parent_id: parent,
+        parent_message_id: call.assistantMessageID,
+        parent_call_id: call.callID,
+        directory: "/project",
+        agent: Agent.defaultID,
+        model,
+        description: "Enrolled child",
+        source: "tool",
+        input: {},
+        mode: scenario === "stale parent" ? "foreground" : scenario,
+      })
+      if (!link) return yield* Effect.die("Missing original link")
+      const children = yield* SessionChild.make(database.db, store, bus)
+      const payload = { text: "child" }
+      yield* children.prepare(promptID, payload)
+      yield* inbox.admit({ id: promptID, sessionID: child, item: { type: "user", delivery: "steer", payload } })
+      expect(yield* SessionHandoff.held(child)).toBe(true)
+      expect(Exit.isFailure(yield* execution.resume(child).pipe(Effect.exit))).toBe(true)
+      expect(yield* execution.recoverChild(promptID)).toBe(false)
+      if (scenario === "stale parent")
+        yield* database.db
+          .update(SessionExecutionTable)
+          .set({ fence: sql`${SessionExecutionTable.fence} + 1` })
+          .where(eq(SessionExecutionTable.session_id, parent))
+      const job = yield* subagents.start({
+        kind: "subagent",
+        parentSessionID: parent,
+        childSessionID: child,
+        parentMessageID: call.assistantMessageID,
+        parentCallID: call.callID,
+        promptID,
+        agent: link.agent,
+        description: link.description,
+      })
+      yield* jobs.wait({ id: job.id })
+      expect(drains).toEqual(scenario === "stale parent" ? [] : [child])
+      if (scenario === "stale parent") {
+        expect(yield* SessionInbox.find(database.db, promptID)).toMatchObject({ sessionID: child })
+        expect((yield* claims(database))[child]).toBe(false)
+      }
+      expect(Exit.isFailure(yield* execution.resume(child).pipe(Effect.exit))).toBe(true)
+    }),
+  )
+}
 
 function seedPreparedChild(parent: Session.ID, child: Session.ID, mode: "foreground" | "background" = "background") {
   return Effect.gen(function* () {

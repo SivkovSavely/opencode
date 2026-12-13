@@ -9,6 +9,8 @@ import {
   type ToolCall,
 } from "@opencode/ai/effect"
 import type { Agent } from "@opencode/schema/agent"
+import { CurrentDispatch } from "@opencode/ai/internal"
+import type { HandoffDispatch } from "../handoff-dispatch.js"
 import { Cause, Clock, Data, Deferred, Effect, Exit, Fiber, Option, Stream } from "effect"
 import { SessionError } from "@opencode/schema/session-error"
 import { Bus } from "../../bus.js"
@@ -61,6 +63,7 @@ interface Input {
   readonly agent: Agent.ID
   readonly model: SessionRunnerModel.Resolved
   readonly prepared: Omit<SessionModelRequest.Prepared, "event">
+  readonly dispatch?: ReturnType<typeof HandoffDispatch.make>
   /** Set when this attempt runs because an earlier one in the step scheduled a retry. */
   readonly retryAttempt?: number
   readonly retry: (
@@ -182,10 +185,17 @@ export const make = Effect.gen(function* () {
           ) ?? Effect.void,
         ),
         Effect.andThen(input.current ?? Effect.succeed(true)),
-        Effect.map((current) => {
-          if (current) return llm.stream(input.prepared.request, input.prepared.options)
-          replan = true
-          return Stream.empty
+        Effect.flatMap(function (current) {
+          if (!current) {
+            replan = true
+            return Effect.succeed(Stream.empty)
+          }
+          const stream = llm.stream(input.prepared.request, input.prepared.options)
+          if (!input.dispatch) return Effect.succeed(stream)
+          return publisher.startAssistant().pipe(
+            Effect.andThen(input.dispatch.prepare),
+            Effect.map((selection) => stream.pipe(Stream.provideService(CurrentDispatch, selection))),
+          )
         }),
       ),
     ).pipe(
@@ -472,6 +482,7 @@ export const make = Effect.gen(function* () {
         if (tools.interrupted && tools.failure) return yield* Effect.failCause(tools.failure)
         if (tools.interrupted && Exit.isFailure(joined)) return yield* Effect.failCause(joined.cause)
         if (record.failure) return yield* new StepFailedError({ error: record.failure })
+        if (input.dispatch && record.finish) yield* input.dispatch.complete
         const needsContinuation =
           !endsTurn && input.prepared.request.toolChoice?.type !== "none" && record.needsContinuation
         if (record.finish?.finish === "length") return Outcome.OutputLimit({ needsContinuation })

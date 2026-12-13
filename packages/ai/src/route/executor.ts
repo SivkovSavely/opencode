@@ -1,4 +1,5 @@
-import { Clock, Context, Duration, Effect, Layer, Stream } from "effect"
+import { Clock, Context, Duration, Effect, Layer, Option, Stream } from "effect"
+import { CurrentDispatch, refused, validateSend } from "./dispatch.js"
 import {
   FetchHttpClient,
   Headers,
@@ -28,6 +29,7 @@ import {
   httpError,
   rootCause,
   Service,
+  type HttpHandler,
   type HttpMiddleware,
   type HttpOperation,
   type Interface,
@@ -267,13 +269,39 @@ export const make = (http: HttpClient.HttpClient): Interface => {
       const headersLimit = Duration.min(timeoutDuration(limits.headers), total)
       // A whole-request budget shorter than the header limit is the one that elapses first.
       const headersScope = Duration.isLessThan(total, timeoutDuration(limits.headers)) ? "total" : "headers"
-      const send = !middleware
-        ? http.execute(request).pipe(Effect.mapError((error) => httpError({ error, request, operation: "request" })))
-        : middleware(request, (input) =>
-            http
-              .execute(input)
-              .pipe(Effect.mapError((cause) => (cause instanceof Error ? cause : new Error(String(cause))))),
-          ).pipe(Effect.mapError((error) => httpError({ error, request, operation: "request" })))
+      const selection = yield* CurrentDispatch
+      const execute: HttpHandler = (input) => {
+        if (!selection) return http.execute(input)
+        return Effect.gen(function* () {
+          const url = Option.getOrUndefined(HttpClientRequest.toUrl(input))
+          if (
+            input.method !== "POST" ||
+            !url ||
+            url.href !== selection.url ||
+            input.body._tag !== "Uint8Array" ||
+            input.headers["content-encoding"]
+          )
+            return yield* refused()
+          const bytes = input.body.body
+          const text = yield* Effect.try({
+            try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+            catch: refused,
+          })
+          const checked = HttpClientRequest.bodyText(HttpClientRequest.setUrl(input, url), text, "application/json")
+          yield* validateSend(selection, text, false)
+          const init = yield* Effect.serviceOption(FetchHttpClient.RequestInit)
+          return yield* http
+            .execute(checked)
+            .pipe(
+              Effect.provideService(FetchHttpClient.RequestInit, { ...Option.getOrUndefined(init), redirect: "error" }),
+            )
+        })
+      }
+      const send = (middleware ? middleware(request, execute) : execute(request)).pipe(
+        Effect.mapError((error) =>
+          selection && error instanceof AIError ? error : httpError({ error, request, operation: "request" }),
+        ),
+      )
       const raw = yield* send.pipe(
         Effect.timeoutOrElse({
           duration: headersLimit,
@@ -350,10 +378,10 @@ export const withFetch = (
 ): HttpMiddleware | undefined => {
   if (fetch === undefined) return middleware
   const send = (request: HttpClientRequest.HttpClientRequest) =>
-    HttpClient.execute(request).pipe(
-      Effect.provide(FetchHttpClient.layer),
-      Effect.provideService(FetchHttpClient.Fetch, fetch),
-    )
+    Effect.gen(function* () {
+      if (yield* CurrentDispatch) return yield* refused()
+      return yield* HttpClient.execute(request)
+    }).pipe(Effect.provide(FetchHttpClient.layer), Effect.provideService(FetchHttpClient.Fetch, fetch))
   return middleware === undefined ? send : (request) => middleware(request, send)
 }
 

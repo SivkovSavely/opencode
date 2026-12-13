@@ -15,6 +15,7 @@ import { ProjectListEndpoints } from "./project-list.js"
 import { WorkspaceDispatchEndpoint } from "./workspace.js"
 import { QueueEndpoints } from "./queue.js"
 import { RecoveryEndpoints } from "./recovery.js"
+import { HandoffEndpoints } from "./handoff.js"
 import { RuntimeEndpoints } from "./runtime.js"
 
 /** `server.experimental`: routes under /api/experimental, without compatibility guarantees. */
@@ -35,5 +36,6 @@ export const ExperimentalGroup = PersistentPtyGroup.add(
   WorkspaceDispatchEndpoint,
   ...QueueEndpoints,
   ...RecoveryEndpoints,
+  ...HandoffEndpoints,
   ...RuntimeEndpoints,
 )

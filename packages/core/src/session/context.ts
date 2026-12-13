@@ -1,6 +1,8 @@
 export * as SessionContext from "./context.js"
 
 import { Model } from "../model.js"
+import { Provider } from "@opencode/schema/provider"
+import type { SessionRunner } from "./runner/index.js"
 import { Permission } from "../permission.js"
 import { Context, Effect, Layer, Schema } from "effect"
 import { and, desc, eq } from "drizzle-orm"
@@ -85,6 +87,8 @@ export const latestUser = (
     )
 
 export interface Selection {
+  readonly control?: SessionRunner.Control
+  readonly queueUser?: SessionMessage.ID
   readonly saved?: SessionSchema.Info
   readonly intent?: SessionQueue.Selection
   readonly session: SessionSchema.Info
@@ -95,6 +99,8 @@ export interface Selection {
 }
 
 export interface Loaded {
+  readonly control?: SessionRunner.Control
+  readonly queueUser?: SessionMessage.ID
   readonly saved?: SessionSchema.Info
   readonly intent?: SessionQueue.Selection
   readonly session: SessionSchema.Info
@@ -117,6 +123,7 @@ export interface Interface {
     sessionID: SessionSchema.ID,
     intent?: SessionQueue.Selection,
     continuing?: SessionSchema.Info,
+    control?: SessionRunner.Control,
   ) => Effect.Effect<Selection, AgentNotFoundError>
   /** Resolves the model and active history for that selection. */
   readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
@@ -216,6 +223,7 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       override?: SessionQueue.Selection,
       continuing?: SessionSchema.Info,
+      control?: SessionRunner.Control,
     ) {
       const original = yield* store.get(sessionID)
       if (!original) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
@@ -234,12 +242,25 @@ const layer = Layer.effect(
           )
           .get()
           .pipe(Effect.orDie))
-      const intent: SessionQueue.Selection | undefined =
+      const captured: SessionQueue.Selection | undefined =
         override ??
         (queued?.prepared
           ? Schema.decodeUnknownSync(SessionQueuePrepared.Info)(queued.prepared).selection
           : undefined) ??
         (!continuing || SessionSelection.same(continuing, original) ? latest?.selection : undefined)
+      const queueUser = !override && queued?.prepared?.kind === "prompt" ? latest?.id : undefined
+      const applied = control && control.userMessageID === queueUser ? control : undefined
+      const intent =
+        applied && captured
+          ? {
+              ...captured,
+              model: Model.Ref.make({
+                providerID: Provider.ID.make(applied.selection.providerID),
+                id: Model.ID.make(applied.selection.modelID),
+                variant: Model.VariantID.make(applied.selection.variant),
+              }),
+            }
+          : captured
       if (
         intent?.format?.type === "json_schema" &&
         (yield* registry.list()).some((tool) => tool.name === "StructuredOutput" && !tool.options?.namespace)
@@ -252,20 +273,28 @@ const layer = Layer.effect(
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
-      const [selected, hasWebSearch, fullCodeMode, replFlag, opencodeApi, agentsFlag, agentsImplementation, visibility] =
-        yield* Effect.all(
-          [
-            models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
-            websearch.available(),
-            flags.enabled("full_codemode"),
-            flags.enabled("codemode_repl"),
-            flags.enabled("opencode_api"),
-            flags.enabled("codemode_agents"),
-            agentRunner.current,
-            mcpTools.visibility(sessionID),
-          ],
-          { concurrency: "unbounded" },
-        )
+      const [
+        selected,
+        hasWebSearch,
+        fullCodeMode,
+        replFlag,
+        opencodeApi,
+        agentsFlag,
+        agentsImplementation,
+        visibility,
+      ] = yield* Effect.all(
+        [
+          models.select(session, model.available).pipe(Effect.orElseSucceed(() => undefined)),
+          websearch.available(),
+          flags.enabled("full_codemode"),
+          flags.enabled("codemode_repl"),
+          flags.enabled("opencode_api"),
+          flags.enabled("codemode_agents"),
+          agentRunner.current,
+          mcpTools.visibility(sessionID),
+        ],
+        { concurrency: "unbounded" },
+      )
       // The flag alone isn't enough: the plugin that runs agent() and llm() registers only if it was on at startup.
       const codeModeAgents = agentsFlag && agentsImplementation !== undefined
       const fallbackRef = session.model ?? agent.info.model
@@ -317,6 +346,8 @@ const layer = Layer.effect(
       )
       return {
         saved: continuing ?? original,
+        queueUser,
+        control: applied,
         intent,
         session,
         agent: { ...agent, info: agent.info },
@@ -375,6 +406,8 @@ const layer = Layer.effect(
       )
       return {
         saved: selection.saved,
+        queueUser: selection.queueUser,
+        control: selection.control,
         intent: selection.intent,
         session: selection.session,
         agent: selection.agent,

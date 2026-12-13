@@ -3479,6 +3479,225 @@ export type ExperimentalRecoveryContinueOperation<E = never> = (
   input: ExperimentalRecoveryContinueInput,
 ) => Effect.Effect<ExperimentalRecoveryContinueOutput, E>
 
+export type ExperimentalHandoffInspectInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly queueID?: string | undefined
+  readonly userMessageID?: string | undefined
+}
+export type ExperimentalHandoffInspectOutput = {
+  readonly sessionID: Session.ID
+  readonly directory: string
+  readonly enrolled: boolean
+  readonly identity: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  } | null
+  readonly state: "not_enrolled" | "active" | "held" | "terminal"
+  readonly ownerLiveness: "live" | "dead" | "unknown"
+  readonly effectiveSelection: {
+    readonly providerID: string
+    readonly modelID: string
+    readonly variant: string
+  } | null
+  readonly baselineSelection: { readonly providerID: string; readonly modelID: string; readonly variant: string } | null
+  readonly pendingRequestID: string | null
+  readonly boundaries: ReadonlyArray<{
+    readonly sequence: number
+    readonly kind: "model_control"
+    readonly requestID: string
+    readonly priorSelection: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+    readonly selection: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+    readonly afterAssistantMessageID: string
+    readonly firstOrdinaryAssistantMessageID: string | null
+    readonly appliedAt: number
+  }>
+  readonly assistants: ReadonlyArray<Schema.Json>
+  readonly summaries: ReadonlyArray<Schema.Json>
+  readonly recoveryRevision: null
+  readonly interruptedResources: ReadonlyArray<Schema.Json>
+  readonly eligibility: "not_enrolled" | "terminal" | "unsupported"
+  readonly descendants: ReadonlyArray<Schema.Json>
+  readonly descendantDigest: null
+  readonly candidate: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly historyDigest: string
+  } | null
+  readonly taskNotifications: ReadonlyArray<Schema.Json>
+  readonly viewKind: "current" | "historical"
+  readonly isCurrent: boolean
+}
+export type ExperimentalHandoffInspectOperation<E = never> = (
+  input: ExperimentalHandoffInspectInput,
+) => Effect.Effect<ExperimentalHandoffInspectOutput, E>
+
+export type ExperimentalHandoffEnrollInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly requestID: string
+  readonly queueID: string
+  readonly userMessageID: string
+  readonly ownerLineage: string
+  readonly ownerInstance: string
+  readonly fence: number
+  readonly historyDigest: string
+}
+export type ExperimentalHandoffEnrollOutput = {
+  readonly sessionID: Session.ID
+  readonly directory: string
+  readonly requestID: string
+  readonly createdAt: number
+  readonly kind: "enrollment"
+  readonly state: "enrolled"
+  readonly queueID: string
+  readonly userMessageID: string
+  readonly identity: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+}
+export type ExperimentalHandoffEnrollOperation<E = never> = (
+  input: ExperimentalHandoffEnrollInput,
+) => Effect.Effect<ExperimentalHandoffEnrollOutput, E>
+
+export type ExperimentalHandoffControlInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly requestID: string
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly target: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+}
+export type ExperimentalHandoffControlOutput = {
+  readonly sessionID: Session.ID
+  readonly directory: string
+  readonly requestID: string
+  readonly createdAt: number
+  readonly expected: {
+    readonly queueID: string
+    readonly userMessageID: string
+    readonly ownerLineage: string
+    readonly ownerInstance: string
+    readonly fence: number
+    readonly revision: number
+    readonly contextDigest: string
+  }
+  readonly target: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+  readonly kind: "model_control"
+  readonly state: "pending" | "applied" | "expired" | "no_effect"
+  readonly reason: string | null
+  readonly boundary: {
+    readonly sequence: number
+    readonly kind: "model_control"
+    readonly requestID: string
+    readonly priorSelection: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+    readonly selection: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+    readonly afterAssistantMessageID: string
+    readonly firstOrdinaryAssistantMessageID: string | null
+    readonly appliedAt: number
+  } | null
+  readonly dispatch: "none" | "prepared" | "started_or_unknown" | "completed"
+  readonly updatedAt: number
+  readonly recoveryFence: null
+  readonly interruptedResources: ReadonlyArray<Schema.Json>
+  readonly children: ReadonlyArray<Schema.Json>
+}
+export type ExperimentalHandoffControlOperation<E = never> = (
+  input: ExperimentalHandoffControlInput,
+) => Effect.Effect<ExperimentalHandoffControlOutput, E>
+
+export type ExperimentalHandoffReceiptInput = {
+  readonly sessionID: Session.ID
+  readonly projectID: Project.ID
+  readonly directory: AbsolutePath
+  readonly workspaceID?: Workspace.ID | undefined
+  readonly requestID: string
+}
+export type ExperimentalHandoffReceiptOutput =
+  | {
+      readonly sessionID: Session.ID
+      readonly directory: string
+      readonly requestID: string
+      readonly createdAt: number
+      readonly kind: "enrollment"
+      readonly state: "enrolled"
+      readonly queueID: string
+      readonly userMessageID: string
+      readonly identity: {
+        readonly queueID: string
+        readonly userMessageID: string
+        readonly ownerLineage: string
+        readonly ownerInstance: string
+        readonly fence: number
+        readonly revision: number
+        readonly contextDigest: string
+      }
+    }
+  | {
+      readonly sessionID: Session.ID
+      readonly directory: string
+      readonly requestID: string
+      readonly createdAt: number
+      readonly expected: {
+        readonly queueID: string
+        readonly userMessageID: string
+        readonly ownerLineage: string
+        readonly ownerInstance: string
+        readonly fence: number
+        readonly revision: number
+        readonly contextDigest: string
+      }
+      readonly target: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+      readonly kind: "model_control"
+      readonly state: "pending" | "applied" | "expired" | "no_effect"
+      readonly reason: string | null
+      readonly boundary: {
+        readonly sequence: number
+        readonly kind: "model_control"
+        readonly requestID: string
+        readonly priorSelection: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+        readonly selection: { readonly providerID: string; readonly modelID: string; readonly variant: string }
+        readonly afterAssistantMessageID: string
+        readonly firstOrdinaryAssistantMessageID: string | null
+        readonly appliedAt: number
+      } | null
+      readonly dispatch: "none" | "prepared" | "started_or_unknown" | "completed"
+      readonly updatedAt: number
+      readonly recoveryFence: null
+      readonly interruptedResources: ReadonlyArray<Schema.Json>
+      readonly children: ReadonlyArray<Schema.Json>
+    }
+export type ExperimentalHandoffReceiptOperation<E = never> = (
+  input: ExperimentalHandoffReceiptInput,
+) => Effect.Effect<ExperimentalHandoffReceiptOutput, E>
+
 export type ExperimentalRuntimeStatusOutput = {
   readonly phase: "running" | "draining" | "quiescent" | "stopping" | "unavailable"
   readonly action?: "restart" | "shutdown" | undefined
@@ -3630,6 +3849,12 @@ export interface ExperimentalApi<E = never> {
   readonly recovery: {
     readonly status: ExperimentalRecoveryStatusOperation<E>
     readonly continue: ExperimentalRecoveryContinueOperation<E>
+  }
+  readonly handoff: {
+    readonly inspect: ExperimentalHandoffInspectOperation<E>
+    readonly enroll: ExperimentalHandoffEnrollOperation<E>
+    readonly control: ExperimentalHandoffControlOperation<E>
+    readonly receipt: ExperimentalHandoffReceiptOperation<E>
   }
   readonly runtime: {
     readonly status: ExperimentalRuntimeStatusOperation<E>

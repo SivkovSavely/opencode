@@ -23,6 +23,10 @@ import { SessionInbox } from "../inbox.js"
 import { SessionBackground } from "../background.js"
 import { Job } from "../../job.js"
 import { SessionHistory } from "../history.js"
+import { SessionHandoff } from "../handoff.js"
+import { Model } from "../../model.js"
+import { ModelResolver } from "../../model-resolver.js"
+import { HandoffDispatch } from "../handoff-dispatch.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionModelTransport } from "../model-transport.js"
 import { SessionMessage } from "../message.js"
@@ -34,7 +38,7 @@ import { SessionTitle } from "../title.js"
 import { MediaLimit } from "../media-limit.js"
 import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
-import { DrainResult, reach, Service, type Execution, type Interface, type Position } from "./index.js"
+import { DrainResult, reach, Service, type Control, type Execution, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
@@ -66,8 +70,10 @@ const layer = Layer.effect(
     const lifecycle = yield* LocationLifecycle.Service
     const store = yield* SessionStore.Service
     const context = yield* SessionContext.Service
+    const validate = yield* HandoffDispatch.validator
     const modelTransport = yield* SessionModelTransport.Service
-    const db = (yield* Database.Service).db
+    const database = yield* Database.Service
+    const db = database.db
     const inbox = yield* SessionInbox.Service
     const compaction = yield* SessionCompaction.Service
     const plugins = yield* Plugin.Service
@@ -310,7 +316,13 @@ const layer = Layer.effect(
                   const user =
                     pending._tag === "Promote" ? pending.items.findLast((item) => item.type === "user") : undefined
                   const preview = user?.selection
-                  const selected = yield* prepareContext(sessionID, preview, user || delivered.prompt ? undefined : saved)
+                  const control = at._tag === "Continue" && !user && !delivered.prompt ? at.control : undefined
+                  const selected = yield* prepareContext(
+                    sessionID,
+                    preview,
+                    user || delivered.prompt ? undefined : saved,
+                    control,
+                  )
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   const promoted = isolated
                     ? 0
@@ -337,7 +349,9 @@ const layer = Layer.effect(
                     (promoted !== pending.items.length ||
                       (user && (actual?.id !== user.id || !SessionSelection.same(actual.selection, preview))))
                   const current =
-                    changed || (promoted > 0 && !preview) ? yield* prepareContext(sessionID) : selected
+                    changed || (promoted > 0 && !preview)
+                      ? yield* prepareContext(sessionID, undefined, undefined, control)
+                      : selected
                   if (promoted > 0 || delivered.prompt) input.execution?.select?.(current.intent)
                   return {
                     _tag: "Ready" as const,
@@ -357,23 +371,20 @@ const layer = Layer.effect(
         yield* input.execution?.checkpoint ?? Effect.void
         yield* input.execution?.guard ?? Effect.void
         input.execution?.select?.({ agent: next.context.agent.id, model: next.context.model.ref })
-        const continuing = yield* runStep(
-          next.context,
-          step,
-          input.interruption,
-          input.stopReason,
-          input.execution,
-        ).pipe(Effect.tapCause(() => Effect.sync(() => input.execution?.select?.())))
-        if (continuing === "replan") {
-          at = { _tag: "Continue", step }
+        const result = yield* runStep(next.context, step, input.interruption, input.stopReason, input.execution).pipe(
+          Effect.tapCause(() => Effect.sync(() => input.execution?.select?.())),
+        )
+        if (result === "replan") {
+          at = { _tag: "Continue", step, control: next.context.control }
           entering = false
           continue
         }
+        const continuing = result.continuing
         if (!continuing) input.execution?.select?.()
         saved = continuing ? next.context.saved : undefined
         if (isolated && !continuing) return DrainResult.Complete()
         step++
-        at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
+        at = continuing ? { _tag: "Continue", step, control: result.control } : { _tag: "BetweenTurns" }
         entering = false
       }
     })
@@ -382,10 +393,11 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       preview?: SessionMessage.Selection,
       saved?: SessionSchema.Info,
+      control?: Control,
     ) {
       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
       yield* setup(plugins.awaitActivation)
-      const selected = yield* setup(context.select(sessionID, preview, saved))
+      const selected = yield* setup(context.select(sessionID, preview, saved, control))
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
       return selected
@@ -421,6 +433,21 @@ const layer = Layer.effect(
         Effect.andThen(execution?.checkpoint ?? Effect.void),
       )
       let assistantMessageID = SessionMessage.ID.create()
+      let preparedAssistant: SessionMessage.ID | undefined
+      const boundary = Effect.fnUntraced(function* (continuing: boolean, blocked: boolean) {
+        const permit = execution?.managed
+        const userMessageID = first.queueUser
+        if (!permit || !userMessageID || execution.recovery) return
+        const next = yield* SessionHandoff.applyNext(sessionID, {
+          permit,
+          userMessageID,
+          afterAssistantMessageID: assistantMessageID,
+          validate,
+          continuing,
+          blocked,
+        }).pipe(Effect.provideService(Database.Service, database), Effect.mapError(HandoffDispatch.failure))
+        if (next) return { ...next, permit, userMessageID }
+      })
       const retry = yield* SessionRunnerRetry.make(bus, sessionID, execution)
       let initial: SessionContext.Loaded | undefined = first
       let recoverOverflow = true
@@ -434,7 +461,7 @@ const layer = Layer.effect(
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const loaded =
           initial ??
-          (yield* prepareContext(sessionID, undefined, first.saved).pipe(
+          (yield* prepareContext(sessionID, undefined, first.saved, first.control).pipe(
             Effect.flatMap(retryAttempt === undefined ? loadContext : (selected) => setup(context.load(selected))),
           ))
         initial = undefined
@@ -455,6 +482,16 @@ const layer = Layer.effect(
           initial: loaded.initial,
           messages: loaded.messages,
         })
+        const dispatch =
+          loaded.control &&
+          HandoffDispatch.make(
+            database,
+            sessionID,
+            loaded.control,
+            assistantMessageID,
+            loaded.model,
+            preparedAssistant === assistantMessageID,
+          )
         const prepared = yield* context.request
           .primary({
             session: loaded.session,
@@ -500,13 +537,15 @@ const layer = Layer.effect(
             : undefined
         const outcome = yield* steps
           .attempt({
+            dispatch,
             current: Effect.gen(function* () {
               const stored = yield* store.get(sessionID)
               if (
                 !stored ||
                 stored.location.directory !== loaded.session.location.directory ||
                 stored.location.workspaceID !== loaded.session.location.workspaceID
-              ) return yield* Effect.interrupt
+              )
+                return yield* Effect.interrupt
               if (lifecycle.isClosed()) return false
               if (!execution?.recovery && !started) {
                 if ((yield* SessionInbox.boundary(db, sessionID, "steer"))._tag === "Promote") return false
@@ -572,8 +611,12 @@ const layer = Layer.effect(
               return true
             }),
           })
-          .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd))
+          .pipe(
+            Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd),
+            Effect.onError(() => boundary(false, true).pipe(Effect.ignore)),
+          )
         retryAttempt = undefined
+        if (dispatch?.prepared()) preparedAssistant = assistantMessageID
         started = true
         const completed = yield* SessionStep.Outcome.$match(outcome, {
           Replan: () => Effect.succeed("replan" as const),
@@ -694,7 +737,9 @@ const layer = Layer.effect(
             recoverContinuation = false
           }),
         })
-        if (completed !== undefined) return completed
+        if (completed === "replan") return completed
+        if (completed !== undefined)
+          return { continuing: completed, control: yield* boundary(completed, !!interruption?.()) }
       }
     })
 
@@ -834,6 +879,8 @@ export const node = makeLocationNode({
     Environments.node,
     aiClient,
     SessionContext.node,
+    Model.node,
+    ModelResolver.node,
     SessionModelTransport.node,
     SessionStore.node,
     SessionInbox.node,

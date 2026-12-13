@@ -4,7 +4,8 @@ import { eq, sql } from "drizzle-orm"
 import { Clock, Effect, Schema } from "effect"
 import { randomUUID } from "node:crypto"
 import { SessionRecovery } from "@opencode/schema/session-recovery"
-import type { Database } from "../../database/database.js"
+import { Database } from "../../database/database.js"
+import { SessionHandoff } from "../handoff.js"
 import { SessionTable } from "../sql.js"
 import { SessionExecutionStore } from "./store.js"
 import { SessionExecutionTable, SessionExecutionImportTable, SessionRecoveryDecisionTable } from "./sql.js"
@@ -19,6 +20,7 @@ export const make = Effect.fn("ExecutionRecovery.make")(function* (
   db: Database.Interface["db"],
   ownership: Effect.Success<ReturnType<typeof SessionExecutionStore.make>>,
 ) {
+  const database = yield* Database.Service
   const scope = Effect.fnUntraced(function* (input: SessionRecovery.Scope) {
     const session = yield* db
       .select()
@@ -104,6 +106,8 @@ export const make = Effect.fn("ExecutionRecovery.make")(function* (
           Effect.gen(function* () {
             yield* SessionRetirement.assertOpen(db, input.scope.sessionID)
             yield* scope(input.scope)
+            if (yield* SessionHandoff.held(input.scope.sessionID).pipe(Effect.provideService(Database.Service, database)))
+              return yield* new Error({ code: "conflict", message: "Enrolled handoff blocks ordinary continuation" })
             const imported = yield* db
               .select()
               .from(SessionExecutionImportTable)

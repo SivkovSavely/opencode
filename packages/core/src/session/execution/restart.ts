@@ -10,6 +10,7 @@ import { Agent } from "../../agent.js"
 import { BlobStore } from "../../blob-store.js"
 import { Bus } from "../../bus.js"
 import { Database } from "../../database/database.js"
+import { SessionHandoff } from "../handoff.js"
 import { Environments } from "../../environments.js"
 import { Environment } from "../../environment/index.js"
 import { FileAccess } from "../../file-access.js"
@@ -106,6 +107,7 @@ export const layer = (options?: Options) =>
     Effect.gen(function* () {
       const store = yield* SessionStore.Service
       const binding = yield* ManagedWorkspace.Policy
+      const database = yield* Database.Service
       const bound = (id: Session.ID) =>
         store
           .get(id)
@@ -117,6 +119,10 @@ export const layer = (options?: Options) =>
                   session.location.directory === binding.directory &&
                   session.location.workspaceID === undefined),
             ),
+            // Terminal outbox replay and deleted reports bypass normal execution admission.
+            Effect.flatMap((allowed) => allowed
+              ? SessionHandoff.held(id).pipe(Effect.provideService(Database.Service, database), Effect.map((held) => !held))
+              : Effect.succeed(false)),
           )
       const execution = yield* SessionExecution.Service
       const scope = yield* Effect.scope
@@ -168,7 +174,7 @@ export const layer = (options?: Options) =>
       const instances = yield* Instance.Service
       const snapshots = yield* CodeModeSnapshots.Service
       const repl = yield* CodeModeRepl.Service
-      const db = (yield* Database.Service).db
+      const db = database.db
       // The boot-only Code Mode cleanup depends on data and retained shells that only full_codemode writes.
       const fullCodemode = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         const session = yield* store.get(sessionID)

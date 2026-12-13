@@ -112,6 +112,8 @@ import m109 from "./migration/20261209143635_add_env_secret.js"
 import m110 from "./migration/20261211154827_deleted_child_report.js"
 import m111 from "./migration/20261212234627_session_control_request.js"
 import m112 from "./migration/20261213001049_session_watch.js"
+import m113 from "./migration/20261213003447_session_handoff.js"
+import m114 from "./migration/20261213004304_session_handoff_members.js"
 
 export const migrations = [
   m00,
@@ -227,4 +229,6 @@ export const migrations = [
   m110,
   m111,
   m112,
+  m113,
+  m114,
 ] satisfies DatabaseMigration.Migration[]

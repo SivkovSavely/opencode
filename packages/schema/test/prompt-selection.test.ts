@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test"
 import { Schema } from "effect"
-import { SessionQueue } from "../src/session-queue"
+import { SessionQueue } from "../src/session-queue.js"
 
 const input = {
   id: "one",
   payload: { kind: "prompt", agent: "build", model: { providerID: "fixture", id: "b" }, text: "hi" },
-}
+} as const
 const decode = Schema.decodeUnknownSync(SessionQueue.Submit)
 
 test("queue submit distinguishes omission, explicit Default and an override", () => {

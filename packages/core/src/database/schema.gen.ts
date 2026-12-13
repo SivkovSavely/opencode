@@ -71,6 +71,43 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_handoff_action\` (
+          \`queue_id\` text PRIMARY KEY,
+          \`user_id\` text NOT NULL UNIQUE,
+          \`session_id\` text NOT NULL,
+          \`directory\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`finished\` integer DEFAULT false NOT NULL,
+          \`evidence\` text NOT NULL,
+          \`baseline\` text NOT NULL,
+          \`identity\` text NOT NULL,
+          \`pending\` text,
+          \`boundaries\` text NOT NULL,
+          \`user_seq\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_handoff_member\` (
+          \`prompt_id\` text PRIMARY KEY,
+          \`queue_id\` text NOT NULL,
+          \`child_id\` text NOT NULL,
+          \`parent_id\` text NOT NULL,
+          \`assistant_id\` text NOT NULL,
+          \`call_id\` text NOT NULL,
+          \`mode\` text NOT NULL,
+          \`notification_id\` text NOT NULL,
+          \`classification\` text
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_handoff_request\` (
+          \`request_id\` text PRIMARY KEY,
+          \`session_id\` text NOT NULL,
+          \`submission\` text NOT NULL,
+          \`receipt\` text NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`managed_task_claim\` (
           \`session_id\` text PRIMARY KEY,
           \`id\` text NOT NULL UNIQUE,
@@ -828,6 +865,11 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         `CREATE UNIQUE INDEX \`historical_fence_signer_nonce\` ON \`historical_fence_evidence\` (\`signer\`,\`nonce\`);`,
       )
       yield* tx.run(`CREATE INDEX \`managed_command_root_idx\` ON \`managed_command\` (\`root_id\`,\`state\`);`)
+      yield* tx.run(
+        `CREATE INDEX \`session_handoff_session_idx\` ON \`session_handoff_action\` (\`session_id\`,\`user_seq\`);`,
+      )
+      yield* tx.run(`CREATE INDEX \`session_handoff_member_child_idx\` ON \`session_handoff_member\` (\`child_id\`);`)
+      yield* tx.run(`CREATE INDEX \`session_handoff_member_queue_idx\` ON \`session_handoff_member\` (\`queue_id\`);`)
       yield* tx.run(`CREATE INDEX \`managed_task_parent_idx\` ON \`managed_task\` (\`parent_id\`);`)
       yield* tx.run(
         `CREATE UNIQUE INDEX \`managed_task_call_idx\` ON \`managed_task\` (\`parent_id\`,\`execution_id\`,\`message_id\`,\`call_id\`,\`attempt_id\`);`,

@@ -7,6 +7,7 @@ import { SessionSchema } from "../schema.js"
 import type { Promotable, Reach } from "../inbox.js"
 import type { SessionMessage } from "../message.js"
 import type { SessionExecutionStore } from "../execution/store.js"
+import type { SessionHandoff } from "../handoff.js"
 import type { AgentNotFoundError, MessageDecodeError, StepFailedError } from "../error.js"
 import { SessionRunnerModel } from "./model.js"
 import type { Instructions } from "../../instructions/index.js"
@@ -28,8 +29,10 @@ export type RunError =
  */
 export type Position =
   | { readonly _tag: "Fresh"; readonly forced: boolean }
-  | { readonly _tag: "Continue"; readonly step: number }
+  | { readonly _tag: "Continue"; readonly step: number; readonly control?: Control }
   | { readonly _tag: "BetweenTurns" }
+
+export type Control = Pick<SessionHandoff.Dispatch, "userMessageID" | "selection" | "requestID" | "permit">
 
 /** Captured once by the process-global owner, never reconstructed from a Session ID. */
 export interface Execution {

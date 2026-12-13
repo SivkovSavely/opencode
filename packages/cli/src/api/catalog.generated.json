@@ -14999,6 +14999,553 @@
         ],
         "additionalProperties": false
       },
+      "SessionHandoff.Boundary": {
+        "type": "object",
+        "properties": {
+          "sequence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "model_control"
+            ]
+          },
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "priorSelection": {
+            "$ref": "#/components/schemas/SessionHandoff.Selection"
+          },
+          "selection": {
+            "$ref": "#/components/schemas/SessionHandoff.Selection"
+          },
+          "afterAssistantMessageID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "firstOrdinaryAssistantMessageID": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "appliedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "sequence",
+          "kind",
+          "requestID",
+          "priorSelection",
+          "selection",
+          "afterAssistantMessageID",
+          "firstOrdinaryAssistantMessageID",
+          "appliedAt"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.ControlReceipt": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "directory": {
+            "type": "string",
+            "minLength": 1
+          },
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          },
+          "target": {
+            "$ref": "#/components/schemas/SessionHandoff.Selection"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "model_control"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "applied",
+              "expired",
+              "no_effect"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "boundary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionHandoff.Boundary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dispatch": {
+            "type": "string",
+            "enum": [
+              "none",
+              "prepared",
+              "started_or_unknown",
+              "completed"
+            ]
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "recoveryFence": {
+            "type": "null"
+          },
+          "interruptedResources": {
+            "type": "array"
+          },
+          "children": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessionID",
+          "directory",
+          "requestID",
+          "createdAt",
+          "expected",
+          "target",
+          "kind",
+          "state",
+          "reason",
+          "boundary",
+          "dispatch",
+          "updatedAt",
+          "recoveryFence",
+          "interruptedResources",
+          "children"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.ControlRequest": {
+        "type": "object",
+        "properties": {
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          },
+          "target": {
+            "$ref": "#/components/schemas/SessionHandoff.Selection"
+          }
+        },
+        "required": [
+          "requestID",
+          "expected",
+          "target"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.EnrollRequest": {
+        "type": "object",
+        "properties": {
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "queueID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "userMessageID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ownerLineage": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ownerInstance": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "historyDigest": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "requestID",
+          "queueID",
+          "userMessageID",
+          "ownerLineage",
+          "ownerInstance",
+          "fence",
+          "historyDigest"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.EnrollmentReceipt": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "directory": {
+            "type": "string",
+            "minLength": 1
+          },
+          "requestID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "enrollment"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "enrolled"
+            ]
+          },
+          "queueID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "userMessageID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "identity": {
+            "$ref": "#/components/schemas/SessionHandoff.Identity"
+          }
+        },
+        "required": [
+          "sessionID",
+          "directory",
+          "requestID",
+          "createdAt",
+          "kind",
+          "state",
+          "queueID",
+          "userMessageID",
+          "identity"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.Execution": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "directory": {
+            "type": "string",
+            "minLength": 1
+          },
+          "enrolled": {
+            "type": "boolean"
+          },
+          "identity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionHandoff.Identity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "not_enrolled",
+              "active",
+              "held",
+              "terminal"
+            ]
+          },
+          "ownerLiveness": {
+            "type": "string",
+            "enum": [
+              "live",
+              "dead",
+              "unknown"
+            ]
+          },
+          "effectiveSelection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionHandoff.Selection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "baselineSelection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionHandoff.Selection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pendingRequestID": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "boundaries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionHandoff.Boundary"
+            }
+          },
+          "assistants": {
+            "type": "array"
+          },
+          "summaries": {
+            "type": "array"
+          },
+          "recoveryRevision": {
+            "type": "null"
+          },
+          "interruptedResources": {
+            "type": "array"
+          },
+          "eligibility": {
+            "type": "string",
+            "enum": [
+              "not_enrolled",
+              "terminal",
+              "unsupported"
+            ]
+          },
+          "descendants": {
+            "type": "array"
+          },
+          "descendantDigest": {
+            "type": "null"
+          },
+          "candidate": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "queueID": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "userMessageID": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "ownerLineage": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "ownerInstance": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "fence": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "historyDigest": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "queueID",
+                  "userMessageID",
+                  "ownerLineage",
+                  "ownerInstance",
+                  "fence",
+                  "historyDigest"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "taskNotifications": {
+            "type": "array"
+          },
+          "viewKind": {
+            "type": "string",
+            "enum": [
+              "current",
+              "historical"
+            ]
+          },
+          "isCurrent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sessionID",
+          "directory",
+          "enrolled",
+          "identity",
+          "state",
+          "ownerLiveness",
+          "effectiveSelection",
+          "baselineSelection",
+          "pendingRequestID",
+          "boundaries",
+          "assistants",
+          "summaries",
+          "recoveryRevision",
+          "interruptedResources",
+          "eligibility",
+          "descendants",
+          "descendantDigest",
+          "candidate",
+          "taskNotifications",
+          "viewKind",
+          "isCurrent"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.Identity": {
+        "type": "object",
+        "properties": {
+          "queueID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "userMessageID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ownerLineage": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ownerInstance": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "contextDigest": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "queueID",
+          "userMessageID",
+          "ownerLineage",
+          "ownerInstance",
+          "fence",
+          "revision",
+          "contextDigest"
+        ],
+        "additionalProperties": false
+      },
+      "SessionHandoff.Receipt": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SessionHandoff.EnrollmentReceipt"
+          },
+          {
+            "$ref": "#/components/schemas/SessionHandoff.ControlReceipt"
+          }
+        ]
+      },
+      "SessionHandoff.Selection": {
+        "type": "object",
+        "properties": {
+          "providerID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "modelID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "variant": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "providerID",
+          "modelID",
+          "variant"
+        ],
+        "additionalProperties": false
+      },
       "SessionInterruptResponse": {
         "type": "object",
         "properties": {
@@ -27714,6 +28261,241 @@
           "in": "path",
           "schema": {
             "$ref": "#/components/schemas/Generate.VideoID"
+          },
+          "required": true
+        }
+      ],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.handoff.control",
+      "command": [
+        "experimental",
+        "handoff",
+        "control"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/handoff/control",
+      "summary": "Request a model change for the next continuing step",
+      "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "projectID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "directory",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/AbsolutePath"
+          },
+          "required": true
+        },
+        {
+          "name": "workspaceID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Workspace.ID"
+          },
+          "required": false
+        }
+      ],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/SessionHandoff.ControlRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.handoff.enroll",
+      "command": [
+        "experimental",
+        "handoff",
+        "enroll"
+      ],
+      "method": "POST",
+      "path": "/api/experimental/handoff/enroll",
+      "summary": "Enroll a delivered root queue prompt",
+      "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "projectID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "directory",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/AbsolutePath"
+          },
+          "required": true
+        },
+        {
+          "name": "workspaceID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Workspace.ID"
+          },
+          "required": false
+        }
+      ],
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/SessionHandoff.EnrollRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.handoff.inspect",
+      "command": [
+        "experimental",
+        "handoff",
+        "inspect"
+      ],
+      "method": "GET",
+      "path": "/api/experimental/handoff/inspect",
+      "summary": "Inspect current handoff or supply both queueID and userMessageID for history",
+      "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "projectID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "directory",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/AbsolutePath"
+          },
+          "required": true
+        },
+        {
+          "name": "workspaceID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Workspace.ID"
+          },
+          "required": false
+        },
+        {
+          "name": "queueID",
+          "in": "query",
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          },
+          "required": false
+        },
+        {
+          "name": "userMessageID",
+          "in": "query",
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          },
+          "required": false
+        }
+      ],
+      "transport": "http"
+    },
+    {
+      "operationId": "experimental.handoff.receipt",
+      "command": [
+        "experimental",
+        "handoff",
+        "receipt"
+      ],
+      "method": "GET",
+      "path": "/api/experimental/handoff/receipt",
+      "summary": "Read the latest handoff request receipt",
+      "description": "Experimental: may change without compatibility guarantees. Requires authentication and exact session placement. Enrollment does not enable guarded recovery.",
+      "parameters": [
+        {
+          "name": "sessionID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "projectID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "required": true
+        },
+        {
+          "name": "directory",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/AbsolutePath"
+          },
+          "required": true
+        },
+        {
+          "name": "workspaceID",
+          "in": "query",
+          "schema": {
+            "$ref": "#/components/schemas/Workspace.ID"
+          },
+          "required": false
+        },
+        {
+          "name": "requestID",
+          "in": "query",
+          "schema": {
+            "type": "string",
+            "minLength": 1
           },
           "required": true
         }

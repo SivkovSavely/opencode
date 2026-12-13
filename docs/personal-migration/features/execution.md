@@ -66,7 +66,9 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 
 ## F041
 
-**Durable handoff of one enrolled queue action**. **Disposition: provisional, missing; prerequisite for guarded recovery, not a new session default.**
+**Durable handoff of one enrolled queue action**. **Disposition: T12 enrollment and next-step control implemented; T13 guarded recovery remains separate.**
+
+**T12 evidence.** The scoped experimental handoff API uses Core `session/handoff.ts` and native child, settlement and startup owners. Server handoff tests cover authentication, historical selection and receipts. Core handoff, execution, child recovery, runner and compatibility suites passed (579 tests). Runner selection tests include loopback HTTP effort change and durable dispatch evidence. AI transport fixtures cover retry and WebSocket validation, not live service compatibility. Schema, Protocol, Client and generation checks passed; Core, Server and AI package declarations remain non-green.
 
 `report/features/F041.md`: V1 `bbb56c00fc`, `abef7093cd`, `637f5e4492`, `4b826f4822`; `schema/src/v1/session-handoff.ts`, `O/session/{handoff,prompt,llm/dispatch-guard}.ts`, `S/handoff-{enrollment,store,control,notification,recovery,recovery-queue}.ts`.
 

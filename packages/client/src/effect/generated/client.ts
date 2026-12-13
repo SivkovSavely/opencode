@@ -392,6 +392,14 @@ import type {
   ExperimentalRecoveryStatusOutput,
   ExperimentalRecoveryContinueInput,
   ExperimentalRecoveryContinueOutput,
+  ExperimentalHandoffInspectInput,
+  ExperimentalHandoffInspectOutput,
+  ExperimentalHandoffEnrollInput,
+  ExperimentalHandoffEnrollOutput,
+  ExperimentalHandoffControlInput,
+  ExperimentalHandoffControlOutput,
+  ExperimentalHandoffReceiptInput,
+  ExperimentalHandoffReceiptOutput,
   ExperimentalRuntimeStatusOutput,
   ExperimentalRuntimeRestartOutput,
   ExperimentalRuntimeShutdownOutput,
@@ -2575,6 +2583,83 @@ const EndpointExperimentalRecoveryContinue =
       ),
     )
 
+const EndpointExperimentalHandoffInspect =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffInspectInput) =>
+    preserveEffect<ExperimentalHandoffInspectOutput>()(
+      raw["handoff.inspect"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+          queueID: input["queueID"],
+          userMessageID: input["userMessageID"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalHandoffEnroll =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffEnrollInput) =>
+    preserveEffect<ExperimentalHandoffEnrollOutput>()(
+      raw["handoff.enroll"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+        },
+        payload: {
+          requestID: input["requestID"],
+          queueID: input["queueID"],
+          userMessageID: input["userMessageID"],
+          ownerLineage: input["ownerLineage"],
+          ownerInstance: input["ownerInstance"],
+          fence: input["fence"],
+          historyDigest: input["historyDigest"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalHandoffControl =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffControlInput) =>
+    preserveEffect<ExperimentalHandoffControlOutput>()(
+      raw["handoff.control"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+        },
+        payload: { requestID: input["requestID"], expected: input["expected"], target: input["target"] },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalHandoffReceipt =
+  (raw: RawClient["server.experimental"]) => (input: ExperimentalHandoffReceiptInput) =>
+    preserveEffect<ExperimentalHandoffReceiptOutput>()(
+      raw["handoff.receipt"]({
+        query: {
+          sessionID: input["sessionID"],
+          projectID: input["projectID"],
+          directory: input["directory"],
+          workspaceID: input["workspaceID"],
+          requestID: input["requestID"],
+        },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const EndpointExperimentalRuntimeStatus = (raw: RawClient["server.experimental"]) => () =>
   preserveEffect<ExperimentalRuntimeStatusOutput>()(
     raw["runtime.status"]({}).pipe(
@@ -2703,6 +2788,12 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     flush: EndpointExperimentalQueueFlush(raw),
   },
   recovery: { status: EndpointExperimentalRecoveryStatus(raw), continue: EndpointExperimentalRecoveryContinue(raw) },
+  handoff: {
+    inspect: EndpointExperimentalHandoffInspect(raw),
+    enroll: EndpointExperimentalHandoffEnroll(raw),
+    control: EndpointExperimentalHandoffControl(raw),
+    receipt: EndpointExperimentalHandoffReceipt(raw),
+  },
   runtime: {
     status: EndpointExperimentalRuntimeStatus(raw),
     restart: EndpointExperimentalRuntimeRestart(raw),

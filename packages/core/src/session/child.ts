@@ -18,6 +18,8 @@ import {
   SessionExecutionToolTable,
 } from "./execution/sql.js"
 import { SessionExecutionStore } from "./execution/store.js"
+import { SessionHandoff } from "./handoff.js"
+import { HandoffMember } from "./handoff.sql.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionInboxTable, SessionMessageTable, SessionTable } from "./sql.js"
 import { SessionMessage } from "./message.js"
@@ -62,7 +64,8 @@ export const make = Effect.fn("SessionChild.make")(function* (
     link.parent_message_id === recovery.parentMessageID &&
     link.parent_call_id === recovery.parentCallID
   const latestPrompt = (childID: SessionSchema.ID) =>
-    db.select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
+    db
+      .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
       .from(SessionMessageTable)
       .where(and(eq(SessionMessageTable.session_id, childID), eq(SessionMessageTable.type, "user")))
       .orderBy(desc(SessionMessageTable.seq))
@@ -160,8 +163,10 @@ export const make = Effect.fn("SessionChild.make")(function* (
     if (message?.sessionID !== parent.id) return false
     if (link.source === "queue") {
       // F006 queued prompt subtasks bind to the delivered user message; commands bind to their marker.
-      return message.message.type === "synthetic" ||
+      return (
+        message.message.type === "synthetic" ||
         (message.message.type === "user" && link.parent_call_id.startsWith(`queue:${link.parent_message_id}:`))
+      )
     }
     if (message.message.type !== "assistant") return false
     const call = message.message.content.findLast(
@@ -431,8 +436,9 @@ export const make = Effect.fn("SessionChild.make")(function* (
         .pipe(Effect.orDie)
       if (!original || original.seq >= latest.seq) return false
       const successor = yield* read(latest.id)
-      return successor?.child_id === link.child_id && successor.parent_id === link.parent_id &&
-        (yield* validate(successor))
+      return (
+        successor?.child_id === link.child_id && successor.parent_id === link.parent_id && (yield* validate(successor))
+      )
     }),
     validate,
     result,
@@ -616,6 +622,8 @@ export const make = Effect.fn("SessionChild.make")(function* (
                 .where(eq(SessionExecutionTable.session_id, input.parent_id))
                 .get()
                 .pipe(Effect.orDie)
+              const reservation = yield* SessionHandoff.reserveChild(db, input, execution)
+              if (reservation === false) return undefined
               const pending = yield* db
                 .select()
                 .from(SessionExecutionToolTable)
@@ -652,7 +660,9 @@ export const make = Effect.fn("SessionChild.make")(function* (
                 })
                 .onConflictDoNothing()
                 .pipe(Effect.orDie)
-              return yield* read(input.prompt_id)
+              const saved = yield* read(input.prompt_id)
+              if (typeof reservation === "string" && saved) yield* SessionHandoff.recordChild(db, reservation, saved)
+              return saved
             }),
           { behavior: "immediate" },
         )
@@ -670,10 +680,18 @@ export const make = Effect.fn("SessionChild.make")(function* (
         if (link && (yield* ManagedTask.read(db, link.child_id)))
           return yield* Effect.die(new Error("Managed Task cannot be promoted to background execution"))
         yield* db
-          .update(SessionChildTable)
-          .set({ mode: "background" })
-          .where(eq(SessionChildTable.prompt_id, promptID))
-          .pipe(Effect.orDie, Effect.asVoid)
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                yield* db
+                  .update(SessionChildTable)
+                  .set({ mode: "background" })
+                  .where(eq(SessionChildTable.prompt_id, promptID))
+                yield* db.update(HandoffMember).set({ mode: "background" }).where(eq(HandoffMember.prompt_id, promptID))
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie)
       }),
     pending: () =>
       db
@@ -728,6 +746,13 @@ export const make = Effect.fn("SessionChild.make")(function* (
                   eq(SessionChildTable.notification_owner, owner),
                   eq(SessionChildTable.notification_state, "claimed"),
                 ),
+              )
+              .pipe(Effect.orDie)
+            yield* db
+              .run(
+                sql`update session_handoff_member set classification=case when exists
+              (select 1 from session_handoff_action a where a.queue_id=session_handoff_member.queue_id and a.finished=0)
+              then 'in_action' else 'later_input' end where prompt_id=${link.prompt_id} and classification is null`,
               )
               .pipe(Effect.orDie)
             committed = true

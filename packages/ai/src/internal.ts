@@ -1,6 +1,7 @@
 import { httpFailure } from "./route/executor.js"
 
 export { Api } from "./api.js"
+export { CurrentDispatch, type DispatchSelection } from "./route/dispatch.js"
 export { Auth } from "./route/auth.js"
 export { ProviderShared } from "./protocols/shared.js"
 export { WebSocketTransport } from "./route/transport/index.js"

@@ -38,6 +38,7 @@ import { makeSpace } from "./space"
 import { type Outbound, runPtySocket } from "./pty-socket"
 import { makeQueue } from "./queue"
 import { makeRecovery } from "./recovery"
+import { makeHandoff } from "./handoff"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { RuntimeLifecycle } from "@opencode/schema/runtime-lifecycle"
 
@@ -66,6 +67,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const workspaceDispatch = yield* makeWorkspaceDispatch
     const queue = yield* makeQueue
     const recovery = yield* makeRecovery
+    const handoff = yield* makeHandoff
     const execution = yield* SessionExecution.Service
     const requestRuntime = (action: RuntimeLifecycle.Action) =>
       execution.requestRuntime(action).pipe(
@@ -79,6 +81,10 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handle("runtime.shutdown", () => requestRuntime("shutdown"))
       .handle("recovery.status", (ctx) => recovery.status(ctx.query))
       .handle("recovery.continue", (ctx) => recovery.continue(ctx.payload))
+      .handle("handoff.inspect", (ctx) => handoff.inspect(ctx.query))
+      .handleRaw("handoff.enroll", (ctx) => handoff.enroll(ctx.query))
+      .handleRaw("handoff.control", (ctx) => handoff.control(ctx.query))
+      .handle("handoff.receipt", (ctx) => handoff.receipt(ctx.query))
       .handle("queue.snapshot", (ctx) => queue.snapshot(ctx.query))
       .handle("queue.submit", (ctx) => queue.submit(ctx.payload.scope, ctx.payload.input, ctx.payload.wake))
       .handle("queue.update", (ctx) => queue.update(ctx.payload.scope, ctx.payload.input))

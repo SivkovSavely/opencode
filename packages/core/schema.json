@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "90a9e1c5-a4f3-4a75-ab33-6ed7210d8bf7",
-  "prevIds": ["98b7a139-ccbf-4049-a4c5-d26be18a6bfb"],
+  "id": "42cda375-3857-4681-a983-c0eb1d00f0fe",
+  "prevIds": ["ce8a9f85-eaea-47ab-aee8-57a5ed99b093"],
   "ddl": [
     {
       "name": "event_import_receipt",
@@ -30,6 +30,18 @@
     },
     {
       "name": "session_control_request",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_handoff_action",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_handoff_member",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_handoff_request",
       "entityType": "tables"
     },
     {
@@ -615,6 +627,256 @@
       "name": "cancelled",
       "entityType": "columns",
       "table": "session_control_request"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "queue_id",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "user_id",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "directory",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "execution_id",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "finished",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "evidence",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "baseline",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "identity",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pending",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "boundaries",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "user_seq",
+      "entityType": "columns",
+      "table": "session_handoff_action"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "prompt_id",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "queue_id",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "child_id",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "parent_id",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "assistant_id",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "call_id",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "mode",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "notification_id",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "classification",
+      "entityType": "columns",
+      "table": "session_handoff_member"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request_id",
+      "entityType": "columns",
+      "table": "session_handoff_request"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_handoff_request"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "submission",
+      "entityType": "columns",
+      "table": "session_handoff_request"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receipt",
+      "entityType": "columns",
+      "table": "session_handoff_request"
     },
     {
       "type": "text",
@@ -5964,6 +6226,27 @@
       "entityType": "pks"
     },
     {
+      "columns": ["queue_id"],
+      "nameExplicit": false,
+      "name": "session_handoff_action_pk",
+      "table": "session_handoff_action",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["prompt_id"],
+      "nameExplicit": false,
+      "name": "session_handoff_member_pk",
+      "table": "session_handoff_member",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["request_id"],
+      "nameExplicit": false,
+      "name": "session_handoff_request_pk",
+      "table": "session_handoff_request",
+      "entityType": "pks"
+    },
+    {
       "columns": ["session_id"],
       "nameExplicit": false,
       "name": "managed_task_claim_pk",
@@ -6313,6 +6596,52 @@
       "name": "managed_command_root_idx",
       "entityType": "indexes",
       "table": "managed_command"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "user_seq",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_handoff_session_idx",
+      "entityType": "indexes",
+      "table": "session_handoff_action"
+    },
+    {
+      "columns": [
+        {
+          "value": "child_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_handoff_member_child_idx",
+      "entityType": "indexes",
+      "table": "session_handoff_member"
+    },
+    {
+      "columns": [
+        {
+          "value": "queue_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_handoff_member_queue_idx",
+      "entityType": "indexes",
+      "table": "session_handoff_member"
     },
     {
       "columns": [
@@ -7293,6 +7622,13 @@
       "name": "space_tombstone_idx",
       "entityType": "indexes",
       "table": "space"
+    },
+    {
+      "columns": ["user_id"],
+      "nameExplicit": false,
+      "name": "session_handoff_action_user_id_unique",
+      "entityType": "uniques",
+      "table": "session_handoff_action"
     },
     {
       "columns": ["id"],
