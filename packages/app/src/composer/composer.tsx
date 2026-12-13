@@ -9,6 +9,9 @@ import { Keybind } from "@opencode/ui/keybind"
 import { Slash } from "@opencode/ui/slash"
 import { Tooltip } from "@opencode/ui/tooltip"
 import { ComposerEditor } from "./editor/editor"
+import { ComposerResizeHandle, createResizeGroup } from "./resize"
+import { createComposerLayout } from "./resize-layout"
+import "./resize.css"
 import { DialogSelectModel, ModelSelectorDrawer } from "@/providers/models/select-dialog"
 import { DialogSelectModelUnpaid } from "@/providers/models/unpaid"
 import { ModelPresetControl } from "@/providers/models/preset-menu"
@@ -32,7 +35,10 @@ import {
   type ModelChipEvent,
 } from "./model-chip-machine"
 
+const resize = createResizeGroup()
+
 export function Composer(props: {
+  draft?: boolean
   class?: string
   model: ComposerModel
   borderUnderlay?: boolean
@@ -54,6 +60,13 @@ export function Composer(props: {
   const secretScope = () => secretScopeKey(layout.params.id, workspace().directory)
 
   const settings = useSettings()
+  const category = props.draft ? "draft" : "session"
+
+  const size = createComposerLayout(
+    category,
+    () => resize.preview(category) ?? settings.appearance.composerHeight(category),
+  )
+
   const mobile = createMediaQuery("(max-width: 767px)")
 
   // The preset menu (Settings › Experimental) stands in for the model dialog on wider screens, once the catalog has
@@ -87,10 +100,21 @@ export function Composer(props: {
   }
 
   return (
-    <div class="flex flex-col gap-3">
+    <div ref={size.ref} class="relative flex flex-col gap-3" data-component="resizable-composer" style={size.style()}>
+      <ComposerResizeHandle
+        label={language.t("composer.resize")}
+        group={resize}
+        category={category}
+        current={size.current()}
+        max={size.max()}
+        preferenceMax={4096}
+        onCommit={(height) => settings.appearance.setComposerHeight(category, height)}
+      />
       <ComposerEditor
         controller={props.model}
         enterNewline={settings.general.enterNewline()}
+        keybind={settings.keybinds.get}
+        shortcutsBlocked={command.suspended() || !!dialog.active}
         borderUnderlay={props.borderUnderlay}
         readOnly={props.readOnly}
         class={props.class}
@@ -274,12 +298,7 @@ function ComposerModelControl(props: {
   return (
     <Show when={!props.loading || props.preview}>
       <Show when={props.presets} fallback={chipControl()}>
-        <ModelPresetControl
-          model={props.model}
-          title={props.title}
-          keybind={props.keybind}
-          onClose={props.onClose}
-        />
+        <ModelPresetControl model={props.model} title={props.title} keybind={props.keybind} onClose={props.onClose} />
       </Show>
     </Show>
   )

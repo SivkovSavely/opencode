@@ -16,6 +16,7 @@ import {
   type CommandSection,
 } from "@/shell/commands/command"
 import { chordStrokes } from "@/shell/commands/keymap"
+import { promptDefault } from "@/shell/commands/prompt-keys"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePluginHost } from "@/runtime/plugin/host"
 import { useSettings } from "@/settings/model"
@@ -275,6 +276,7 @@ export function createKeybindSettingsController(
     /** The ids of the installed GUI plugins; remembered commands of any other plugin are not listed. */
     plugins?: () => ReadonlySet<string>
     settings: {
+      general?: Pick<SettingsContext["general"], "enterNewline">
       keybinds: Pick<SettingsContext["keybinds"], "all" | "get" | "set" | "resetAll">
     }
     target?: Document
@@ -290,7 +292,11 @@ export function createKeybindSettingsController(
   const list = createMemo(() => {
     language.locale()
 
-    return listFor(input.command, overrides(), language.t("command.palette"), input.plugins?.())
+    const items = listFor(input.command, overrides(), language.t("command.palette"), input.plugins?.())
+    items.set("prompt.send", { title: language.t("session.queue.send"), group: "Prompt" })
+    items.set("prompt.newline", { title: language.t("settings.shortcuts.prompt.newline"), group: "Prompt" })
+
+    return items
   })
 
   const grouped = createMemo(() => groupedFor(list()))
@@ -302,6 +308,10 @@ export function createKeybindSettingsController(
     const custom = input.settings.keybinds.get(id)
 
     if (Predicate.isString(custom)) return custom
+
+    const prompt = promptDefault(id, input.settings.general?.enterNewline() === true)
+
+    if (prompt) return prompt
 
     const live = input.command.options.find((item) => item.id === id)
 
@@ -316,11 +326,15 @@ export function createKeybindSettingsController(
 
   // The commands a chord would clash with, other than the one being recorded.
   const conflicts = (keybind: string, id: string) => {
-    const chord = chords(keybind)[0]
+    const combos = chords(keybind)
 
-    if (!chord) return []
-
-    return [...new Set(used().flatMap((item) => (item.id !== id && clashes(chord, item.chord) ? [item.title] : [])))]
+    return [
+      ...new Set(
+        used().flatMap((item) =>
+          item.id !== id && combos.some((combo) => clashes(combo, item.chord)) ? [item.title] : [],
+        ),
+      ),
+    ]
   }
 
   const notify = input.notify ?? ((toast: { title: string; description: string }) => showToast(toast))
@@ -385,7 +399,7 @@ export function createKeybindSettingsController(
   const handle = (event: KeyboardEvent) => {
     const id = selectCapturingKeybind(untrack(captureState))
 
-    if (!id) return
+    if (!id || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
 
     // A text field, such as the search box, gets its keys; typing there ends the recording.
     if (isEditableTarget(event.target)) return dispatch({ type: "capture.cancelled" })
@@ -445,6 +459,17 @@ export function createKeybindSettingsController(
       filtered: (query: string) => filteredFor(query, list(), grouped(), (id) => format(effective(id))),
       title,
       keybind: (id: string) => format(effective(id)),
+      warning: (id: string) => {
+        if (!promptDefault(id, false)) return
+        const binding = effective(id) ?? ""
+        const titles = conflicts(binding, id)
+
+        if (titles.length)
+          return language.t("settings.shortcuts.conflict.description", {
+            keybind: format(binding),
+            titles: titles.join(", "),
+          })
+      },
     },
     capture: {
       active: () => selectCapturingKeybind(captureState()),
@@ -452,7 +477,9 @@ export function createKeybindSettingsController(
       prefix: () => format(selectCapturePrefix(captureState())),
       /** Whether the row offers + to add a key to its shortcut: it was just saved and has room for another. */
       extendable: (id: string) =>
-        selectExtendableKeybind(captureState()) === id && chordStrokes(firstCombo(id)).length < MAX_CHORD_STROKES,
+        !promptDefault(id, false) &&
+        selectExtendableKeybind(captureState()) === id &&
+        chordStrokes(firstCombo(id)).length < MAX_CHORD_STROKES,
       extend: (id: string) =>
         dispatch({ type: "capture.extended", id, chord: firstCombo(id), pageActive: pageActive() }),
       toggle: (id: string) => dispatch({ type: "capture.toggled", id, pageActive: pageActive() }),
@@ -485,6 +512,7 @@ export function SettingsKeybinds(props: { active?: boolean }) {
       filtered={controller.catalog.filtered}
       title={controller.catalog.title}
       keybind={controller.catalog.keybind}
+      warning={controller.catalog.warning}
       active={controller.capture.active()}
       prefix={controller.capture.prefix()}
       extendable={controller.capture.extendable}
@@ -503,6 +531,7 @@ function SettingsKeybindsView(props: {
   filtered: (query: string) => Map<KeybindGroup, string[]>
   title: (id: string) => string
   keybind: (id: string) => string
+  warning: (id: string) => string | undefined
   active: string | null
   prefix: string
   extendable: (id: string) => boolean
@@ -547,7 +576,14 @@ function SettingsKeybindsView(props: {
                     <For each={filtered().get(group) ?? []}>
                       {(id) => (
                         <div class="flex items-center justify-between gap-4 py-3 border-b border-v2-border-border-base last:border-none">
-                          <span>{props.title(id)}</span>
+                          <span>
+                            {props.title(id)}
+                            <Show when={props.warning(id)}>
+                              {(warning) => (
+                                <span class="block text-11-regular text-v2-text-text-muted">{warning()}</span>
+                              )}
+                            </Show>
+                          </span>
                           <div class="flex items-center gap-1">
                             <ShortcutButton
                               id={id}

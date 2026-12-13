@@ -34,14 +34,19 @@ export function editorMatchesPrompt(editor: HTMLElement, prompt: ComposerPrompt)
   return true
 }
 
-/** Whether the editor holds nothing but line breaks and zero-width spaces, which the parser reads as empty. */
+// The final BR keeps the last line editable. Every preceding BR is a literal LF.
+export function isEditorFiller(node: Node) {
+  return node instanceof Element && node.tagName === "BR" && !node.nextSibling
+}
+
+/** Whether the editor holds nothing but line breaks. */
 export function isEditorDomBlank(node: Node): boolean {
   for (let child = node.firstChild; child; child = child.nextSibling) {
     if (child instanceof Text) {
       for (let index = 0; index < child.length; index++) {
         const code = child.data.charCodeAt(index)
 
-        if (code !== 0x0a && code !== 0x200b) return false
+        if (code !== 0x0a) return false
       }
 
       continue
@@ -73,7 +78,7 @@ function matchNode(node: Node, prompt: ComposerPrompt): boolean {
 
   if (node.dataset.mention) return matchMention(node, prompt)
 
-  if (node.tagName === "BR") return matchText("\n", prompt)
+  if (node.tagName === "BR") return isEditorFiller(node) || matchText("\n", prompt)
 
   for (let child = node.firstChild; child; child = child.nextSibling) if (!matchNode(child, prompt)) return false
 
@@ -157,14 +162,14 @@ function nextPart(prompt: ComposerPrompt) {
 }
 
 function getNodeLength(node: Node): number {
-  if (node instanceof Element && node.tagName === "BR") return 1
+  if (node instanceof Element && node.tagName === "BR") return isEditorFiller(node) ? 0 : 1
 
   return textLength(node)
 }
 
-// The node's text without zero-width spaces, like `textContent` but without building the string.
+// Like `textContent.length` without building the string.
 function textLength(node: Node): number {
-  if (node instanceof Text) return countText(node.data, node.length)
+  if (node instanceof Text) return node.length
   let length = 0
 
   for (let child = node.firstChild; child; child = child.nextSibling) length += textLength(child)
@@ -188,7 +193,7 @@ export function getCursorPosition(parent: HTMLElement) {
   for (let node = parent.firstChild; node; node = node.nextSibling) {
     if (anchor === parent && index === offset) return position
 
-    if (node === anchor && node instanceof Text) return position + countText(node.data, offset)
+    if (node === anchor && node instanceof Text) return position + offset
 
     // Mentions and breaks are atomic: a caret on or inside one sits before or after it.
     if (node.contains(anchor)) return offset === 0 ? position : position + getNodeLength(node)
@@ -197,14 +202,6 @@ export function getCursorPosition(parent: HTMLElement) {
   }
 
   return position
-}
-
-function countText(text: string, end: number) {
-  let count = 0
-
-  for (let index = 0; index < end; index++) if (text.charCodeAt(index) !== 0x200b) count++
-
-  return count
 }
 
 export function setCursorPosition(parent: HTMLElement, position: number) {

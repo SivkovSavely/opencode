@@ -168,9 +168,13 @@ export function transitionComposer(
 
   if (event.type === "popover.active") return activeChanged(state, event.id)
 
-  if (event.type === "popover.select") return suggestionSelected(state, event.item, persisted)
+  if (event.type === "popover.select") {
+    if (!liveTrigger(state, persisted)) return unchanged(state)
 
-  if (event.type === "key.down") return keyDown(state, event, selectComposerMode(persisted))
+    return suggestionSelected(state, event.item, persisted)
+  }
+
+  if (event.type === "key.down") return keyDown(state, event, persisted)
 
   if (event.type === "mode.shell") return enterShell(state, selectComposerMode(persisted))
 
@@ -467,11 +471,26 @@ function suggestionSelected(
   return changed({ ...state, popover: CLOSED, focus: "editor" }, commands)
 }
 
+function liveTrigger(state: ComposerInteractionState, persisted: ComposerPersistedState) {
+  const popover = state.popover
+
+  if (popover.type !== "command-inline" && popover.type !== "context") return popover.type !== "closed"
+  const text = promptText(persisted)
+  const end = persisted.cursor ?? text.length
+
+  if (popover.type === "command-inline") return end === text.length && text === `/${popover.query}`
+  const token = popover.query.startsWith("$") ? popover.query : `@${popover.query}`
+
+  return text.slice(0, end).endsWith(token)
+}
+
 function keyDown(
   state: ComposerInteractionState,
   event: Extract<ComposerInteractionEvent, { type: "key.down" }>,
-  mode: ComposerMode,
+  persisted: ComposerPersistedState,
 ): ComposerEditorTransition {
+  const mode = selectComposerMode(persisted)
+
   if (state.popover.type === "history" && (event.key === "Escape" || (event.ctrl && event.key.toLowerCase() === "g"))) {
     return changed(
       { ...state, popover: CLOSED, focus: "editor" },
@@ -504,7 +523,8 @@ function keyDown(
   }
 
   if (event.key === "Tab" || (event.key === "Enter" && !event.composing)) {
-    if (!state.popover.activeID) return unchanged(state, true)
+    if (!state.popover.activeID || !event.ids.includes(state.popover.activeID) || !liveTrigger(state, persisted))
+      return unchanged(state, true)
 
     return unchanged(state, true, [{ type: "suggestion.select", id: state.popover.activeID }])
   }

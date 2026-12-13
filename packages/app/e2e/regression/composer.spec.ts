@@ -4,6 +4,7 @@ import {
   REMOTE_SERVER,
   SERVER,
   T0,
+  draftHref,
   expectPath,
   holdRoute,
   pageMessagesFrom,
@@ -1038,6 +1039,7 @@ test("a catalog refresh cannot replace an existing session's model", async ({ pa
   await expect.poll(() => prompts.length).toBe(1)
   // The session already runs Alpha high, so the send has no switch to make.
   expect(switches).toEqual([])
+  expect(prompts[0]).not.toHaveProperty("selection")
 
   catalog.current = provider(beta)
   await view.push([
@@ -1059,7 +1061,13 @@ test("a catalog refresh cannot replace an existing session's model", async ({ pa
   await view.editor.fill("Use the replacement I chose")
   await view.editor.press("Enter")
   await expect.poll(() => prompts.length).toBe(2)
-  expect(switches).toEqual([{ model: { id: "beta", providerID: "opencode" } }])
+  // A deliberate Web edit travels with the steer, including the reset from high to Default.
+  expect(prompts[1]).toMatchObject({
+    text: "Use the replacement I chose",
+    delivery: "steer",
+    selection: { model: { id: "beta", providerID: "opencode" }, variant: null },
+  })
+  expect(switches).toEqual([])
 })
 
 test("an existing session's model never shows a fallback while its agent loads", async ({ page }) => {
@@ -1342,6 +1350,111 @@ test("a managed composer label follows direct connections, not picker filtering 
   await expect.poll(() => prompts.length).toBe(1)
   expect(prompts[0]).toMatchObject({ text: "Keep the managed provider selected" })
   expect(switches).toEqual([])
+})
+
+function composerHeight(page: Page) {
+  const handle = page.getByRole("separator", { name: "Resize composer", exact: true })
+  const viewport = page.locator('[data-component="composer-scroll"]')
+
+  async function check(height: number) {
+    await expect(handle).toHaveAttribute("aria-valuenow", String(height))
+    await expect.poll(() => viewport.evaluate((element) => element.clientHeight)).toBe(height)
+  }
+
+  async function drag(up: number) {
+    await handle.hover()
+    const box = await handle.boundingBox()
+
+    if (!box) throw new Error("Missing composer separator")
+
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 - up)
+  }
+
+  return { handle, viewport, check, drag }
+}
+
+test("F054 draft and session heights persist independently across navigation and reload", async ({ page }) => {
+  const session = { id: "ses_height", title: "Height session" }
+  const view = await openDraft(page, { name: "ComposerHeight", sessions: [session] })
+  const height = composerHeight(page)
+
+  async function visit(href: string) {
+    await page.locator(`a[data-titlebar-tab-link][href="${href}"]`).click()
+    await expectPath(page, href)
+    await expect(view.editor).toBeEditable()
+  }
+
+  await expect(height.handle).toHaveAttribute("aria-orientation", "horizontal")
+  await height.handle.press("Home")
+  await height.check(60)
+  // The centered draft grows at both edges. A docked session grows only at the top.
+  await height.drag(40)
+  await height.check(140)
+  await page.mouse.up()
+  await view.editor.fill("Keep this draft")
+  await height.check(140)
+
+  await visit(sessionHref(session.id))
+  await expect(view.editor).toHaveText("")
+  await height.handle.press("Home")
+  await height.check(60)
+  await height.drag(40)
+  await height.check(100)
+  await page.mouse.up()
+  await visit(draftHref(view.draftID))
+  await expect(view.editor).toHaveText("Keep this draft")
+  await height.check(140)
+
+  await page.reload()
+  await expect(view.editor).toHaveText("Keep this draft")
+  await height.check(140)
+  await height.handle.dblclick()
+  await expect.poll(() => height.viewport.evaluate((element) => element.clientHeight)).toBeLessThan(140)
+  await visit(sessionHref(session.id))
+  await height.check(100)
+})
+
+test("F054 cancelled resize rolls back and keyboard reset restores automatic growth without sending", async ({ page }) => {
+  const prompts: string[] = []
+
+  const view = await openSession(page, {
+    name: "ComposerRollback",
+    onPrompt: (input) => void prompts.push(input.sessionID),
+  })
+
+  const height = composerHeight(page)
+
+  await expect(height.handle).toHaveAttribute("aria-valuemin", "60")
+  await height.handle.press("End")
+  const maximum = Number(await height.handle.getAttribute("aria-valuemax"))
+
+  expect(maximum).toBeGreaterThan(116)
+  await height.check(maximum)
+  await height.handle.press("ArrowDown")
+  await height.check(maximum - 16)
+  await height.handle.press("Home")
+  await height.handle.press("ArrowUp")
+  await height.check(76)
+  await height.drag(40)
+  await height.check(116)
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")))
+  await height.check(76)
+  await page.mouse.up()
+  await page.reload()
+  await expect(view.editor).toBeEditable()
+  await height.check(76)
+
+  const text = "Unsent line\n".repeat(20).trim()
+
+  await view.editor.fill(text)
+  await height.check(76)
+  await height.handle.press("Enter")
+  await expect.poll(() => height.viewport.evaluate((element) => element.clientHeight)).toBe(180)
+  await expect(view.editor).toHaveJSProperty("innerText", text)
+  await view.editor.fill("")
+  await expect.poll(() => height.viewport.evaluate((element) => element.clientHeight)).toBeLessThan(76)
+  expect(prompts).toEqual([])
 })
 
 async function draft(page: Page) {
@@ -1856,6 +1969,7 @@ test("lists slash commands in their built-in order", async ({ page }) => {
     "/compact",
     "/fork",
     "/export",
+    "/schedules",
     "/open",
     "/terminal",
     "/mcp",

@@ -24,6 +24,7 @@ import { IconButton } from "@opencode/ui/icon-button"
 import { Loader } from "@opencode/ui/loader"
 import { ProviderModelIcon } from "@/providers/models/provider-group"
 import { usePlatform } from "@/runtime/platform/platform"
+import { promptDelivery, promptKeys } from "@/shell/commands/prompt-keys"
 import { useI18n } from "@opencode/ui/context/i18n"
 import { Button } from "@opencode/ui/button"
 import { Keybind } from "@opencode/ui/keybind"
@@ -56,6 +57,7 @@ import {
   editorMatchesPrompt,
   getCursorPosition,
   isEditorDomBlank,
+  isEditorFiller,
   isPromptInlineBlank,
   suggestionOptionID,
 } from "./dom"
@@ -104,6 +106,8 @@ export type ComposerEditorProps = {
   disabled?: boolean
   readOnly?: boolean
   enterNewline?: boolean
+  keybind?: (id: string) => string | undefined
+  shortcutsBlocked?: boolean
   borderUnderlay?: boolean
   class?: string
   modelControl?: JSX.Element
@@ -235,6 +239,10 @@ export function ComposerEditor(props: ComposerEditorProps) {
   }
 
   const mode = createMemo(() => props.controller.mode())
+
+  const keys = createMemo(() =>
+    promptKeys(props.enterNewline === true, props.keybind?.("prompt.send"), props.keybind?.("prompt.newline")),
+  )
 
   const activeAttachmentID = createMemo(() => {
     if (state.popover.type !== "context") return undefined
@@ -446,7 +454,20 @@ export function ComposerEditor(props: ComposerEditorProps) {
               }}
               onKeyDown={(event) => {
                 // Safari can deliver the confirming Enter after compositionend, marked only by keyCode 229.
-                if (event.key === "Enter" && (event.isComposing || event.keyCode === 229)) return
+                if (
+                  event.defaultPrevented ||
+                  event.isComposing ||
+                  event.keyCode === 229 ||
+                  props.disabled ||
+                  props.readOnly
+                )
+                  return
+
+                if (props.shortcutsBlocked) {
+                  if (event.key === "Enter") event.preventDefault()
+
+                  return
+                }
 
                 // A touch keyboard's Return only ever adds a line, even over suggestions; the touch bar sends. iOS
                 // also reports Shift on Return whenever autocapitalization arms it, which used to flip Return
@@ -460,40 +481,37 @@ export function ComposerEditor(props: ComposerEditorProps) {
                     ? composer?.getBoundingClientRect().height
                     : undefined
 
-                if (!view.draftOnly && props.controller.onKeyDown(event, height)) return
-
                 const mod = event.metaKey || event.ctrlKey
+                const open = !view.draftOnly && isComposerPopoverOpen(state)
+
+                const action = keys()(
+                  event,
+                  open ? (props.controller.hasSelection() ? "active" : "empty") : undefined,
+                  open && mode() === "normal" ? props.controller.value() : "",
+                )
+
+                if (action && action !== "complete") {
+                  event.preventDefault()
+
+                  if (action === "newline") {
+                    document.execCommand("insertLineBreak")
+
+                    return
+                  }
+
+                  if (action !== "send") return
+
+                  props.controller.submit(promptDelivery(event, touch()))
+
+                  return
+                }
+
+                if (!view.draftOnly && props.controller.onKeyDown(event, height)) return
 
                 if (mod && event.key === "ArrowUp" && !event.shiftKey && !event.altKey) {
                   if (view.submit.queue?.editFirst()) event.preventDefault()
 
                   return
-                }
-
-                if (event.key === "Enter") {
-                  const submit = mod || event.altKey ? !event.shiftKey : event.shiftKey === !!props.enterNewline
-
-                  if (!submit) {
-                    if (props.enterNewline && !mod && !event.altKey) {
-                      event.preventDefault()
-                      // Keep Enter undoable without splitting the contenteditable into blocks.
-                      document.execCommand("insertLineBreak")
-                    }
-
-                    return
-                  }
-
-                  event.preventDefault()
-
-                  if (event.repeat) return
-                  // On touch, Cmd+Return is the touch bar's primary action, since plain Return cannot send.
-                  props.controller.submit(
-                    !touch() && event.altKey && !mod
-                      ? { first: true }
-                      : mod && !touch()
-                        ? { alternate: true }
-                        : undefined,
-                  )
                 }
               }}
               // The editor holds one flat run of text, mentions and <br>s. A touch keyboard's Return arrives as a
@@ -501,7 +519,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
               // with the line break Shift+Enter inserts. Only beforeinput is cancelled, so iOS still applies its
               // autocorrection and capitalization around the Return.
               onBeforeInput={(event) => {
-                if (event.inputType !== "insertParagraph") return
+                if (event.defaultPrevented || event.isComposing || event.inputType !== "insertParagraph") return
                 event.preventDefault()
                 document.execCommand("insertLineBreak")
               }}
@@ -853,14 +871,14 @@ function parseComposerEditor(editor: HTMLDivElement) {
 
     if (!(node instanceof HTMLElement)) return
 
-    if (node.dataset.mention) {
+    if (mentionParts.has(node)) {
       mention(node)
 
       return
     }
 
     if (node.tagName === "BR") {
-      buffer += "\n"
+      if (!isEditorFiller(node)) buffer += "\n"
 
       return
     }
@@ -874,13 +892,6 @@ function parseComposerEditor(editor: HTMLDivElement) {
     if (node instanceof HTMLElement && ["DIV", "P"].includes(node.tagName) && index < nodes.length - 1) buffer += "\n"
   })
   flush()
-
-  if (
-    parts.every((part) => part.type === "text") &&
-    parts.every((part) => part.content.replace(/[\n\u200B]/g, "") === "")
-  ) {
-    return [{ type: "text" as const, content: "", start: 0, end: 0 }]
-  }
 
   if (parts.length > 0) return parts
 
@@ -1255,9 +1266,7 @@ function ComposerEditorAddMenu(props: {
               {props.attachLabel}
             </Menu.Item>
             <Show when={props.onAddSecret}>
-              <Menu.Item onSelect={() => props.onAddSecret?.()}>
-                {props.secretLabel}
-              </Menu.Item>
+              <Menu.Item onSelect={() => props.onAddSecret?.()}>{props.secretLabel}</Menu.Item>
             </Show>
             <Menu.Separator />
             <Menu.Item onSelect={props.onCommands} shortcut="/">

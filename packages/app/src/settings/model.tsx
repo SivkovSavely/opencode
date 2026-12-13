@@ -178,7 +178,11 @@ const generalSchema = Persistence.struct({
   enterNewline: Schema.Boolean,
 })
 
+const composerHeight = Persistence.optional(Schema.Number.check(Schema.isBetween({ minimum: 60, maximum: 4096 })))
+
 const appearanceSchema = Persistence.struct({
+  draftComposerHeight: composerHeight,
+  sessionComposerHeight: composerHeight,
   fontSize: Schema.Number,
   mono: Schema.String,
   sans: Schema.String,
@@ -665,6 +669,10 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
         },
       },
       appearance: {
+        composerHeight: (category: "draft" | "session") => store.appearance[`${category}ComposerHeight`],
+        setComposerHeight(category: "draft" | "session", value: number | undefined) {
+          setStore("appearance", `${category}ComposerHeight`, value)
+        },
         fontSize: withFallback(() => store.appearance?.fontSize, defaultSettings.appearance.fontSize),
         setFontSize(value: number) {
           setStore("appearance", "fontSize", value)

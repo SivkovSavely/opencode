@@ -105,6 +105,13 @@ export const catalogue = [
     area: "composer",
   },
   {
+    ids: ["F054"],
+    change: "new",
+    implementation: "source",
+    surfaces: ["Web", "Desktop"],
+    area: "composer",
+  },
+  {
     ids: ["F035"],
     change: "new",
     implementation: "mixed",
@@ -347,12 +354,19 @@ export const copy = {
   "fork.F016.usage":
     "Open the child from a Task result, then follow another Task or choose an ancestor. If a recorded selection is unavailable, choose an available replacement before sending. Your draft stays in the child.",
 
-  "fork.F018.title": "Swap Enter and Shift+Enter",
+  "fork.F018.title": "Customize Send and Insert new line",
   "fork.F018.upstream": "v2.5.1 uses Enter to send and Shift+Enter for a line break.",
   "fork.F018.change":
-    "The default stays the same, but you can make multiline drafting safer. The editor also ignores repeated submits and Enter used to confirm composed text.",
+    "You can swap the defaults or set each shortcut independently for the focused composer. If both shortcuts match, Send wins. Holding Send or confirming text with an input method won't submit extra prompts. Multiline paste preserves blank lines.",
   "fork.F018.usage":
-    "Turn on Settings > General > Enter adds a new line. Enter now inserts a line break and Shift+Enter sends. The switch takes effect immediately and stays local to this client.",
+    "Turn on Settings > General > Enter adds a new line to send with Shift+Enter. In Settings > Shortcuts, look under Prompt for conflicts or reset either shortcut to follow the switch. Plain Enter or Tab accepts a highlighted suggestion. With no matches, dismiss the list before sending. Send takes priority for /queue.",
+
+  "fork.F054.title": "Resize the composer for drafts and sessions",
+  "fork.F054.upstream": "v2.5.1 sizes the composer automatically as you type.",
+  "fork.F054.change":
+    "This client remembers one height for new drafts and another for sessions. After the first send, the composer uses the session height. A smaller panel limits the visible height without overwriting your preference.",
+  "fork.F054.usage":
+    "Drag the top handle. A draft grows around its center, while a session grows upward. Focus the handle and use Up or Down for 16-pixel steps, Home for the minimum or End for the maximum. Press Enter or double-click the handle to restore automatic sizing for that category only.",
 
   "fork.F035.title": "Schedule recurring prompts in a session",
   "fork.F035.upstream": "v2.5.1 includes automations, not this recurring queue for an existing root session.",

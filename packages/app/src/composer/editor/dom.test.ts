@@ -22,15 +22,15 @@ const pill = () => {
   return element
 }
 
-// Breaks count as one character and zero-width characters count as none.
+// Literal zero-width spaces and breaks each occupy one draft offset.
 // Each caret row is [position, anchor child index or null for the container, anchor offset].
 test.each<{ name: string; nodes: () => Node[]; caret: [number, number | null, number][] }>([
   {
     name: "zero-width characters",
     nodes: () => [text("ab\u200B"), br(), text("cd")],
     caret: [
-      [3, 2, 0],
-      [4, 2, 1],
+      [4, 2, 0],
+      [5, 2, 1],
     ],
   },
   {
@@ -184,7 +184,9 @@ test.each<{ name: string; dom: () => HTMLElement; prompt: ComposerPrompt; matche
 })
 
 test("classifies blank editors and prompts the way the parser normalizes them", () => {
-  expect(isEditorDomBlank(editor(br(), text("\u200B\n")))).toBe(true)
+  expect(isEditorDomBlank(editor(br()))).toBe(true)
+  expect(isEditorDomBlank(editor(br(), text("\u200B\n")))).toBe(false)
+  expect(editorMatchesPrompt(editor(text("a"), br(), br()), prompt(part("a\n")))).toBe(true)
   expect(isEditorDomBlank(editor(text("a")))).toBe(false)
   expect(isEditorDomBlank(editor(pill()))).toBe(false)
   expect(isPromptInlineBlank(prompt(part(""), attachment))).toBe(true)

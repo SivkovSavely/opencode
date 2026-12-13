@@ -14,7 +14,11 @@ const ControlsPreview = lazy(() => import("./controls-preview"))
 
 const TabsPreview = lazy(() => import("./tabs-preview"))
 
+const ResizePreview = lazy(() => import("./resize-preview"))
+
 const controlsCopy = {
+  "fork.resize.show": "Try resizing the composer",
+  "fork.resize.hide": "Hide composer resize example",
   "fork.tabs.show": "Try tab groups",
   "fork.tabs.hide": "Hide tab groups example",
   "fork.controls.show": "Try inline controls",
@@ -41,6 +45,10 @@ export default function ForkFeatures() {
     F006: { Preview: QueuePreview, label: (shown) => language.t(shown ? "fork.hideDemo" : "fork.demo") },
     F036: { Preview: ControlsPreview, label: (shown) => controlsCopy[shown ? "fork.controls.hide" : "fork.controls.show"] },
     F052: { Preview: TabsPreview, label: (shown) => controlsCopy[shown ? "fork.tabs.hide" : "fork.tabs.show"] },
+    F054: {
+      Preview: ResizePreview,
+      label: (shown) => controlsCopy[shown ? "fork.resize.hide" : "fork.resize.show"],
+    },
   }
 
   const entries = catalogue.map((feature) => ({

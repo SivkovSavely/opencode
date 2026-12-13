@@ -1,0 +1,15 @@
+[data-component="resizable-composer"]
+  [data-slot="composer-content"]:not([data-history-preview])
+  [data-component="composer-scroll"] {
+  height: var(--composer-height, auto);
+  min-height: 60px;
+  max-height: var(--composer-limit, 180px);
+}
+
+[data-component="resizable-composer"] [data-component="composer-editor"] {
+  min-height: 100%;
+}
+
+[data-component="resizable-composer"] [data-component="composer-suggestions"] {
+  max-block-size: var(--composer-suggestions-room) !important;
+}

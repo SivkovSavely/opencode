@@ -1,4 +1,10 @@
 export const previewCopy = {
+  "fork.resize.instructions":
+    "Drag either handle or focus it and use the arrow keys. Press Enter to reset just that sample. Your composer settings stay unchanged.",
+  "fork.resize.draft": "Draft",
+  "fork.resize.session": "Session",
+  "fork.resize.draftHandle": "Resize sample draft",
+  "fork.resize.sessionHandle": "Resize sample session",
   "fork.tabs.instructions":
     "Drag a sample tab onto a group or move a group by its header. Click a header to collapse it. Escape cancels a drag. Nothing here changes your tabs.",
   "fork.tabs.search": "Search",

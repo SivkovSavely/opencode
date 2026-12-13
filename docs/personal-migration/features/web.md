@@ -37,6 +37,8 @@
 
 ## F018
 
+T25 implemented in App composer key arbitration and editor DOM handling. 105 focused tests passed including shifted custom Send preserving primary delivery. Production Chromium composer suite: 56 passed before final review corrections. Physical IME not exercised.
+
 **Composer shortcuts, newline fidelity and Steer** | Keep fork swap; extend bindings, compare editing; selection follows F036 Q1.
 
 [Original](F017-F023.md#f018) E-01..09, A-01..20, D-01..06; [Enter guide](../enter-newline.md). V1 `22651d799a`, `152e330d90`, `c5f2fcade1`, `020ddf651c`: `context/command.tsx`, `components/prompt-input{,-v2}.tsx`, `context/model-selection-edit.ts`, `opencode/src/session/prompt.ts`. Share F054; validate F007/F053.
@@ -88,6 +90,8 @@ V1 `25eb10d5c8`, `4a9f3c4f77`, `6e19ced477`, `58329e52b9`: `context/{tabs,server
 **Trace and gaps.** Fork `new-session/{screen.tsx,composer-adapter.ts,machine.ts}` and `composer/submit.ts` use native `shell/tabs/tabs.tsx` preparation with fork changes. Deferred `complete()` can refuse stale ownership; ordinary optimistic promotion and draft copying do not prove admission-time merge. Branch choice is not slug confirmation; `shell/titlebar/tab-strip.tsx` draft fallback is not preview parity. `new-session/machine.test.ts`, `new-session.spec.ts:1180,1766,1832,2414,2455` cover rollback, stale completion and handoff. Hold each acknowledgement across grouped background edits and a reopened dirty target. Keep this atomic transition in tabs/composer, not a plugin reading prompts.
 
 ## F054
+
+T25 implemented by App composer resize handle, shared preview group and independent settings. 112 focused tests passed including panel shrink and upward drag from a capped panel. Two review passes; final capped-drag fix tested but not independently re-reviewed. F060 uses the production handle with local state.
 
 **Independent composer heights** | Provisional host interaction and preference gap.
 

@@ -24,6 +24,24 @@ const decode = Schema.decodeUnknownSync(schema)
 
 const encode = Schema.encodeSync(schema)
 
+test("composer heights survive reload independently of malformed or reset sibling preferences", () => {
+  type HeightInput = number | string | null | undefined
+
+  const restore = (draftComposerHeight: HeightInput, sessionComposerHeight: HeightInput) =>
+    decode(encode(decode({ appearance: { draftComposerHeight, sessionComposerHeight, fontSize: 17 } }))).appearance
+
+  expect(restore(60, 4096)).toMatchObject({ draftComposerHeight: 60, sessionComposerHeight: 4096 })
+
+  for (const invalid of [undefined, null, "100", NaN, Infinity, 59.9, 4096.1]) {
+    const appearance = restore(invalid, 216)
+    expect(appearance.draftComposerHeight).toBeUndefined()
+    expect(appearance.sessionComposerHeight).toBe(216)
+    expect(appearance.fontSize).toBe(17)
+    expect(restore(112, invalid).draftComposerHeight).toBe(112)
+    expect(restore(112, invalid).sessionComposerHeight).toBeUndefined()
+  }
+})
+
 test("tab placement and line count restore independently", () => {
   for (const tabLayout of ["horizontal", "vertical"]) {
     for (const tabContent of ["one-line", "two-line"]) {

@@ -12,6 +12,17 @@ import {
 
 const command: ComposerSuggestion = { id: "review", kind: "command", label: "/review" }
 
+test("confirmation cannot pick a removed result or a slash command behind the caret", () => {
+  const state = createComposerInteractionState()
+  const open = transitionComposer(state, { type: "input.changed", value: "/re" }, persisted("/re")).state
+  const active = transitionComposer(open, { type: "popover.results", ids: [command.id] }, persisted("/re")).state
+  expect(transitionComposer(active, key("Enter"), persisted("/re")).commands).toEqual([])
+  expect(transitionComposer(active, key("Tab", { ids: [command.id] }), persisted("/re", 1)).commands).toEqual([])
+  expect(transitionComposer(active, key("Enter", { ids: [command.id] }), persisted("/re")).commands).toEqual([
+    { type: "suggestion.select", id: command.id },
+  ])
+})
+
 const file: ComposerSuggestion = { id: "src/index.ts", kind: "file", label: "index.ts", path: "src/index.ts" }
 
 function persisted(value = "", cursor = value.length): ComposerPersistedState {

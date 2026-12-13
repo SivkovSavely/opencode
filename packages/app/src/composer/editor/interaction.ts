@@ -27,7 +27,7 @@ import {
   type ComposerInteractionState,
   type ComposerSavedDraft,
 } from "../suggestions/machine"
-import { getCursorPosition, setCursorPosition, setSelectionRange } from "./dom"
+import { editorMatchesPrompt, getCursorPosition, setCursorPosition, setSelectionRange } from "./dom"
 import { clonePrompt, insertAttachmentMention, isAttachment, promptLength } from "../prompt-parts"
 import type { ComposerDelivery, ComposerQueue } from "../adapter"
 import { isCommentItem } from "../state"
@@ -503,7 +503,21 @@ export function createComposerEditor(input: {
 
       if (event.type === "popover.close") cancelFocus()
       const previous = readState()
+
+      if (event.type === "popover.select") {
+        if (stale(event.item) || !suggestions().includes(event.item)) return false
+
+        if (previous.popover.type === "context" || previous.popover.type === "command-inline") {
+          if (!editor || !editorMatchesPrompt(editor, draft.state.prompt)) return false
+          const cursor = getCursorPosition(editor)
+
+          if (cursor === undefined || cursor !== draft.state.cursor) return false
+        }
+      }
+
       const result = transitionComposer(previous, event, draft.state)
+
+      if (event.type === "popover.select" && !result.commands.length) return false
       const action = event.type === "popover.select" ? input.onSuggestionSelect?.(event.item) : undefined
 
       if (event.type === "popover.select") {
@@ -525,11 +539,13 @@ export function createComposerEditor(input: {
 
   const onKeyDown = (event: KeyboardEvent, height?: number) => {
     // Escape, Enter and Tab cancel, confirm or cycle IME candidates; Safari can report them as keyCode 229.
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return true
+
     if (
-      event.isComposing ||
-      (event.keyCode === 229 && (event.key === "Escape" || event.key === "Enter" || event.key === "Tab"))
+      (event.key === "Enter" || event.key === "Tab") &&
+      (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey)
     )
-      return true
+      return false
 
     flushFocus()
 
@@ -679,12 +695,17 @@ export function createComposerEditor(input: {
     composing,
     setComposing,
     suggestions,
+    hasSelection: () => {
+      const id = composerPopoverActiveID(readState())
+
+      return !!id && selectable().includes(id)
+    },
     dispatch,
     onKeyDown,
     value() {
       return draft.state.prompt.map((part) => ("content" in part ? part.content : "")).join("")
     },
-    parts() {
+    parts(): ComposerPersistedState["prompt"] {
       return draft.state.prompt
     },
     contextItem(id: string) {
@@ -828,6 +849,7 @@ export function createComposerEditor(input: {
       dispatch(HISTORY_RESET)
     },
     onPaste(event: ClipboardEvent) {
+      if (event.defaultPrevented) return
       const clipboard = event.clipboardData
       const text = clipboard?.getData("text/plain")
 
@@ -837,7 +859,12 @@ export function createComposerEditor(input: {
         return
       }
 
-      if (!text) return
+      if (!text) {
+        if (clipboard?.types.includes("text/html")) event.preventDefault()
+
+        return
+      }
+
       event.preventDefault()
       // insertText emits input events per line, repeatedly parsing and saving the draft.
       // Escaped HTML inserts multiline text once and preserves native selection and undo.
