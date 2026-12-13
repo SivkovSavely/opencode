@@ -56,7 +56,7 @@
 
 ## F049
 
-**Optional reason on model skill calls** · **Missing additive input and guidance; keep native skill identity and fork authorization.**
+**Optional reason on model skill calls** · **Implemented in the built-in Skill plugin.** Retain V2 `id` rather than introduce a parallel `name` alias. Optional string `reason` and shared help only; no permission or execution change. T16: 13 isolated ordinary, managed and instruction tests passed, including provider schemas and pre-authorization rejection. Both Core typechecks remain non-green with matching before/after diagnostics. Reload races belong to F050.
 
 - **V1:** `7280d476ce` via `baf3cfccf0`; `opencode/src/tool/{skill.ts,skill.txt,registry.ts}`. F049-R01 through F049-R08. Required `name`, optional `reason`: recommend one short task-specific sentence, not generic praise, in schema and ordinary/managed help. Preserve absence and any string including empty or long; reject nonstrings. No default, trimming, inference, new display or secrecy guarantee (F004). Missing fails before ask; same lookup, permission, output, sampled files and metadata either way. No reason in instructions or receipt.
 - **V2:** `core/src/plugin/internal.ts` registers `tool/plugin/skill.ts:14-76`, upstream `id` only. Ordinary `skill.ts` approval can be versioned. Fork [F031](../managed-workspace-isolation.md) checks membership, asserts ID and rereads trusted text; retain synthetic directory, no operator path, denied names or resources. Keep `skill/instructions.ts` filtering. Decide old name compatibility separately; no historical rewrite or F036 typed user control change (A-10..12, A-41/42).

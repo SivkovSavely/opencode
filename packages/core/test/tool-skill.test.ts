@@ -1,7 +1,7 @@
 import fs from "fs/promises"
 import path from "path"
-import { describe, expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { describe, expect, test } from "bun:test"
+import { Effect, Layer, Schema } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Permission } from "@opencode/core/permission"
@@ -31,6 +31,14 @@ const skillToolNode = makeLocationNode({
 const sessionID = Session.ID.make("ses_skill_tool_test")
 
 describe("SkillTool", () => {
+  test("preserves omitted, empty, padded and long reasons without normalization", () => {
+    const decode = Schema.decodeUnknownSync(SkillTool.Input)
+    expect(decode({ id: "effect" })).toStrictEqual({ id: "effect" })
+    for (const reason of ["", "  Check layer scope.\n", "x".repeat(8192)]) {
+      expect(decode({ id: "effect", reason })).toStrictEqual({ id: "effect", reason })
+    }
+  })
+
   it.effect("refuses a policy-blocked skill before authorization or content preparation", () =>
     Effect.gen(function* () {
       const skills = yield* Skill.Service
@@ -120,10 +128,29 @@ describe("SkillTool", () => {
 
           return yield* Effect.gen(function* () {
             const registry = yield* Tool.Service
-            expect((yield* toolDefinitions(registry))[0]).toMatchObject({
+            const definition = (yield* toolDefinitions(registry))[0]
+            expect(structuredClone(definition)).toMatchObject({
               name: "skill",
-              description: SkillTool.description,
+              description: expect.stringMatching(/optional reason.*short.*task-specific.*generic praise/i),
+              inputSchema: {
+                required: ["id"],
+                properties: {
+                  id: { type: "string" },
+                  reason: { type: "string", description: expect.stringMatching(/short.*task-specific.*generic praise/i) },
+                },
+              },
             })
+            const reason = "Check layer scope."
+            for (const input of [{ name: "effect", reason }, { id: "effect", reason: null }, { id: "effect", reason: 1 }]) {
+              expect(
+                yield* executeTool(registry, {
+                  sessionID,
+                  ...toolIdentity,
+                  call: { type: "tool-call", id: "call-invalid", name: "skill", input },
+                }),
+              ).toMatchObject({ status: "error", error: { message: expect.stringContaining("Invalid arguments") } })
+            }
+            expect(assertions).toHaveLength(0)
             expect(
               yield* executeTool(registry, {
                 sessionID,
@@ -139,7 +166,7 @@ describe("SkillTool", () => {
               yield* executeTool(registry, {
                 sessionID,
                 ...toolIdentity,
-                call: { type: "tool-call", id: "call-skill-overflow", name: "skill", input: { id: "effect" } },
+                call: { type: "tool-call", id: "call-skill", name: "skill", input: { id: "effect", reason } },
               }),
             ).toEqual({
               status: "completed",
@@ -151,21 +178,23 @@ describe("SkillTool", () => {
               { sessionID, action: "skill", resources: ["effect"], save: ["effect"] },
               { sessionID, action: "skill", resources: ["effect"], save: ["effect"] },
             ])
+            expect(assertions[1]).toEqual(assertions[0])
             expect(
               yield* executeTool(registry, {
                 sessionID,
                 ...toolIdentity,
-                call: { type: "tool-call", id: "call-missing-skill", name: "skill", input: { id: "missing" } },
+                call: { type: "tool-call", id: "call-missing-skill", name: "skill", input: { id: "missing", reason } },
               }),
             ).toEqual({
               status: "error",
               error: { type: "tool.execution", message: "Unable to load skill missing" },
             })
+            expect(assertions).toHaveLength(2)
             deny = true
             const deniedCall = {
               sessionID,
               ...toolIdentity,
-              call: { type: "tool-call" as const, id: "call-denied-skill", name: "skill", input: { id: "effect" } },
+              call: { type: "tool-call" as const, id: "call-denied-skill", name: "skill", input: { id: "effect", reason } },
             }
             expect(yield* executeTool(registry, deniedCall)).toEqual({
               status: "error",

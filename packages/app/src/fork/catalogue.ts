@@ -1,5 +1,12 @@
 export const catalogue = [
   {
+    ids: ["F049"],
+    change: "altered",
+    implementation: "builtin",
+    surfaces: ["Backend"],
+    area: "tools",
+  },
+  {
     ids: ["F042"],
     change: "new",
     implementation: "source",
@@ -212,6 +219,12 @@ export const catalogue = [
 ] as const
 
 export const copy = {
+  "fork.F049.title": "Explain a Skill choice",
+  "fork.F049.upstream": "The v2.5.1 skill tool takes a Skill ID only.",
+  "fork.F049.change":
+    "The assistant can include a short reason so you can see why a Skill fits the task in the tool input. It grants no permissions and does not change the instructions.",
+  "fork.F049.usage":
+    'Ask the assistant to explain its choice. Example tool input: {"id":"unit-tests","reason":"Check the retry test against the project’s timing rules."} The ID must be available; the reason is optional.',
   "fork.F042.title": "Pause an enrolled action between steps",
   "fork.F042.upstream": "Stopping a session does not provide a resumable checkpoint between model requests.",
   "fork.F042.change":
