@@ -943,6 +943,7 @@ export type SessionMessageShell = {
   type: "shell"
   shellID: ShellID
   command: string
+  experimental?: { interpreter?: string }
   status: "running" | "exited" | "timeout" | "killed" | "historical"
   exit?: number | "Infinity" | "-Infinity" | "NaN"
   output?: { output: string; cursor: number; size: number; truncated: boolean }
@@ -955,6 +956,7 @@ export type SessionMessageShell1 = {
   type: "shell"
   shellID: ShellID
   command: string
+  experimental?: { interpreter?: string }
   status: "running" | "exited" | "timeout" | "killed" | "historical"
   exit?: number
   output?: { output: string; cursor: number; size: number; truncated: boolean }

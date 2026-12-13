@@ -2720,17 +2720,55 @@ describe("ShellTool", () => {
         return withSession(tmp.path, (registry) =>
           Effect.gen(function* () {
             const updates: Metadata[] = []
-            yield* executeTool(registry, {
+            const result = yield* executeTool(registry, {
               ...call({ command: helloCommand }, "call-shell-id-progress"),
               progress: (update) => Effect.sync(() => updates.push(update)),
             })
             expect(updates).toHaveLength(1)
             expect(updates[0]?.shellID).toMatch(/^sh_/)
+            const shell = yield* Shell.Service
+            const info = yield* shell.get(ID.make(String(updates[0]?.shellID)))
+            expect(result.metadata?.interpreter).toBe(path.basename(info.shell))
+            expect(updates[0]?.interpreter).toBe(path.basename(info.shell))
           }),
         )
       }),
     { timeout: 15_000 },
   )
+
+  for (const hook of ["shell", "tool"]) {
+    it.live(`omits interpreter when the ${hook} hook rewrites the command`, () =>
+      withTempDir((tmp) => {
+        reset()
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const hooks = yield* PluginHooks.Service
+            if (hook === "shell")
+              yield* hooks.register("shell", "create.before", (event) =>
+                Effect.sync(() => {
+                  event.command = helloCommand
+                }),
+              )
+            else
+              yield* hooks.register("tool", "execute.before", (event) =>
+                Effect.sync(() => {
+                  event.input = { command: helloCommand }
+                }),
+              )
+            const updates: Metadata[] = []
+            const result = yield* executeTool(registry, {
+              ...call({ command: "exit 9" }),
+              progress: (update) => Effect.sync(() => updates.push(update)),
+            })
+            expect(result.output.exitCode).toBe(0)
+            expect(result.metadata).not.toHaveProperty("interpreter")
+            expect(updates).toHaveLength(1)
+            expect(updates[0]).not.toHaveProperty("interpreter")
+          }),
+        )
+      }),
+    )
+  }
 
   it.live("names the tool call and background on the spans of the shell it starts", () =>
     withTempDir((tmp) => {
@@ -3378,18 +3416,19 @@ describe("ShellTool", () => {
               secondCollected += other.output
             }
             expect((yield* Fiber.join(concurrent)).content).toEqual([{ type: "text", text: secondCollected }])
-            expect(secondUpdates).toEqual([{ shellID: second }])
             const secondInfo = yield* shell.get(second)
+            expect(secondUpdates).toEqual([{ shellID: second, interpreter: path.basename(secondInfo.shell) }])
             expect(yield* Effect.promise(() => fs.readFile(secondInfo.file, "utf8"))).toBe(secondCollected)
-            expect((yield* shell.wait(id)).status).toBe("exited")
-            expect(updates).toEqual([{ shellID: id }])
+            const terminal = yield* shell.wait(id)
+            expect(terminal.status).toBe("exited")
+            expect(updates).toEqual([{ shellID: id, interpreter: path.basename(terminal.shell) }])
             yield* Deferred.succeed(release, undefined)
             const settled = yield* Fiber.join(execution)
             expect(settled.content).toEqual([{ type: "text", text: collected }])
             const info = yield* shell.get(id)
             expect(yield* Effect.promise(() => fs.readFile(info.file, "utf8"))).toBe(collected)
             yield* shell.cancel(id)
-            expect(updates).toEqual([{ shellID: id }])
+            expect(updates).toEqual([{ shellID: id, interpreter: path.basename(info.shell) }])
           }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
         }),
       )
@@ -4321,8 +4360,10 @@ describe("ShellTool stopped", () => {
             }),
           )
           const { shellID, result } = yield* stopCall(registry, startingCommand, "call-hooked", "cancel")
+          const shell = yield* Shell.Service
           expect(seen).toEqual([
             {
+              interpreter: path.basename((yield* shell.get(shellID)).shell),
               interrupted: true,
               truncated: false,
               shellID,

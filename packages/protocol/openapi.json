@@ -34848,6 +34848,15 @@
           "command": {
             "type": "string"
           },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "interpreter": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
           "status": {
             "type": "string",
             "enum": ["running", "exited", "timeout", "killed", "historical"]
@@ -34921,6 +34930,15 @@
           },
           "command": {
             "type": "string"
+          },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "interpreter": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
           },
           "status": {
             "type": "string",

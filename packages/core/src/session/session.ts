@@ -346,11 +346,12 @@ export const make = Effect.fn("Session.make")(function* () {
             : new ShellStartError({ sessionID, message: error.message }),
         ),
       )
+      // Unlike queue admission, this start already has the post-hook invocation.
       yield* bus.publish(
         SessionEvent.Shell.Started,
         {
           sessionID,
-          shell: started.info,
+          shell: ShellResult.confirm(input.command, started.info),
         },
         { id: input.id ? Event.ID.make(input.id.replace(/^msg_/, "evt_")) : undefined },
       )

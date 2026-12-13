@@ -44,6 +44,8 @@ test("guide IDs are unique, cover surviving features and have complete English c
   expect(catalogue.find((entry) => entry.ids[0] === "F053")?.surfaces).toEqual(["Web", "Desktop"])
   expect(copy["fork.F040.usage"]).toContain("session_control")
   expect(copy["fork.F040.usage"]).toContain("requestID")
+  expect(copy["fork.F033.usage"]).toContain("pwd && ls")
+  expect(copy["fork.F033.usage"]).toContain("pwd \\\n&& ls")
 
   expect(catalogue.find((entry) => entry.ids.some((id) => id === "F007"))?.ids[0]).toBe("F006")
 

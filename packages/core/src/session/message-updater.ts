@@ -2,6 +2,7 @@ import { castDraft, produce, type WritableDraft } from "immer"
 import { absurd, DateTime, Effect, Option, Schema } from "effect"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
+import { ShellResult } from "../shell/result.js"
 import { isRecord } from "@opencode/util/record"
 
 function originalToolInput(state: SessionMessage.AssistantTool["state"]) {
@@ -200,7 +201,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
           time: { created },
         }),
       )
-    case "session.shell.started":
+    case "session.shell.started": {
+      const shell = event.data.shell
+      const interpreter = shell.metadata.commandConfirmed === true && ShellResult.interpreter(shell.command, shell)
       return adapter.appendMessage(
         SessionMessage.Shell.make({
           id: SessionMessage.ID.fromEvent(event.id),
@@ -209,16 +212,22 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
             event.data.shell.metadata.background === true ? { ...event.metadata, background: true } : event.metadata,
           shellID: event.data.shell.id,
           command: event.data.shell.command,
+          ...(interpreter ? { experimental: { interpreter } } : {}),
           status: event.data.shell.status,
           time: { created },
         }),
       )
+    }
     case "session.shell.ended":
       return Effect.gen(function* () {
         const currentShell = yield* adapter.getShell(event.data.shell.id)
         if (!currentShell) return
+        const shell = event.data.shell
+        const interpreter =
+          shell.metadata.commandConfirmed === true && ShellResult.interpreter(currentShell.command, shell)
         yield* adapter.updateShell(
           produce(currentShell, (draft) => {
+            if (interpreter) draft.experimental = { interpreter }
             draft.status = event.data.shell.status
             draft.exit = event.data.shell.exit
             draft.output = event.data.output

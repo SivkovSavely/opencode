@@ -932,7 +932,6 @@
 }
 
 [data-component="bash-output"] {
-  direction: ltr;
   unicode-bidi: isolate;
   width: 100%;
   border: 0.5px solid var(--v2-border-border-base);
@@ -944,7 +943,7 @@
   [data-slot="bash-copy"] {
     position: absolute;
     top: 4px;
-    right: 4px;
+    inset-inline-end: 4px;
     transition: opacity 0.15s ease;
 
     @media (hover: hover) {
@@ -1026,13 +1025,18 @@
       content: "";
       position: absolute;
       z-index: -1;
-      inset: -4px -4px -8px -24px;
+      inset-block: -4px -8px;
+      inset-inline: -24px -4px;
       background: var(--bash-section-background);
       mask-image:
         linear-gradient(to right, transparent, #000 24px),
         linear-gradient(transparent, #000 8px, #000 calc(100% - 8px), transparent);
       mask-composite: intersect;
       pointer-events: none;
+    }
+
+    [data-slot="bash-copy"]:dir(rtl)::before {
+      transform: scaleX(-1);
     }
 
     [data-slot="bash-result"] {

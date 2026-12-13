@@ -299,7 +299,11 @@ const layer = Layer.effect(
           ).pipe(Effect.provide(dependencies))
           const terminal = yield* execution.result
           const output = yield* execution.output
-          yield* bus.publish(SessionEvent.Shell.Ended, { sessionID: session.id, shell: terminal.info, output })
+          yield* bus.publish(SessionEvent.Shell.Ended, {
+            sessionID: session.id,
+            shell: ShellResult.confirm(prepared.command ?? "", terminal.info),
+            output,
+          })
           yield* sessions.synthetic({ sessionID: session.id, ...ShellResult.userNotification(terminal), resume: false })
           yield* input.done
           if (terminal.info.status !== "exited" || terminal.info.exit !== 0)

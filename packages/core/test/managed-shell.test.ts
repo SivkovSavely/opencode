@@ -279,6 +279,10 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
             })
           if (mode === "cooperative")
             expect(JSON.parse(rows[0]!.evidence!)).toMatchObject({ reason: "cancelled", cleanup: "confirmed" })
+          if (mode === "cooperative")
+            expect((yield* store.context(session.id))[0]).toMatchObject({
+              content: [{ type: "tool", state: { status: "error", metadata: { interpreter: "bash" } } }],
+            })
           if (
             mode === "success" ||
             mode === "readonly" ||
@@ -293,6 +297,7 @@ describe.skipIf(!managedCapability.available)("managed shell native execution", 
                   state: {
                     status: "completed",
                     metadata: {
+                      interpreter: "bash",
                       managed: {
                         commandID: rows[0]?.id,
                         reason: "exit",

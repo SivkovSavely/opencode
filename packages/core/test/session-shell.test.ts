@@ -368,8 +368,25 @@ describe("Session.shell", () => {
     }),
   )
 
+  spawned.live("does not attribute a rewritten direct shell command to the requested input", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      const locations = yield* LocationServiceMap.Service
+      const hooks = yield* PluginHooks.Service.pipe(Effect.provide(locations.get(fixture.created.location)))
+      yield* hooks.register("shell", "create.before", (event) =>
+        Effect.sync(() => {
+          event.command = "exit 7"
+        }),
+      )
+      yield* fixture.session.shell({ sessionID: fixture.created.id, command: "exit 0" })
+      const messages = yield* fixture.session.messages({ sessionID: fixture.created.id })
+      expect(messages).toMatchObject([{ type: "shell", command: "exit 7", exit: 7 }])
+      expect(messages[0]).not.toHaveProperty("experimental")
+    }),
+  )
+
   for (const exit of [0, 7]) {
-    it.live(`records output and admits one completion without waking the model after exit ${exit}`, () =>
+    spawned.live(`records output and admits one completion without waking the model after exit ${exit}`, () =>
       Effect.gen(function* () {
         const fixture = yield* setup
         const command =
@@ -397,6 +414,9 @@ describe("Session.shell", () => {
         })
         const message = messages[0]
         if (message?.type !== "shell") return yield* Effect.die("Missing shell projection")
+        const start = events[1]
+        if (start?.type !== "session.shell.started") return yield* Effect.die("Missing shell start")
+        expect(message.experimental?.interpreter).toBe(path.basename(start.data.shell.shell))
         expect(message.time.completed).toBeDefined()
         expect(message.output?.output).toContain("user output")
         expect(message.output?.output).toContain("user error")
@@ -442,7 +462,7 @@ describe("Session.shell", () => {
       output: "timeout started",
     },
   ]) {
-    it.live(`records a ${outcome.status} shell and admits its completion without waking the model`, () =>
+    spawned.live(`records a ${outcome.status} shell and admits its completion without waking the model`, () =>
       Effect.gen(function* () {
         const fixture = yield* setup
         const command = yield* launch(fixture, outcome.status)
@@ -454,6 +474,7 @@ describe("Session.shell", () => {
           {
             type: "shell",
             shellID: command.shellID,
+            experimental: { interpreter: path.basename((yield* fixture.shell.get(command.shellID)).shell) },
             status: outcome.status,
             time: { completed: expect.anything() },
             output: { output: expect.stringContaining(outcome.output) },

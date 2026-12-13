@@ -453,12 +453,12 @@ export const copy = {
   "fork.F013.usage":
     "Configure a disabled MCP server, then ask the agent to enable it by its exact name. Approve only the intended server. If authentication is required, sign in through /mcps and ask again. Changing the endpoint needs fresh approval. Tool permissions still apply.",
 
-  "fork.F033.title": "Follow shell output while a command runs",
+  "fork.F033.title": "Read shell commands and follow live output",
   "fork.F033.upstream": "v2.5.1 stores shell output and can move long foreground jobs into the background.",
   "fork.F033.change":
-    "Readers can wait for the first bytes and follow the same shell independently. Cancellation and execution deadlines trigger cleanup even if progress reporting stalls. Partial output survives and an incomplete final read is marked.",
+    "Both Web timelines can split simple command chains across lines when the session confirms a supported interpreter. If the interpreter is unknown or the syntax is ambiguous, both show the original text. Neither guesses from your current shell settings.\n\nReaders can wait for the first bytes and follow the same shell independently. Cancellation and execution deadlines trigger cleanup even if progress reporting stalls. Partial output survives and an incomplete final read is marked.",
   "fork.F033.usage":
-    "Open a running shell tool's output in the session or TUI, for example during a build. A foreground wait timeout can leave the job running in the background. Check its status before running it again.",
+    "Original command: pwd && ls\nDisplayed with confirmed Bash:\npwd \\\n&& ls\n\nThe command copy button copies the original line. Viewing the command never changes or reruns it.\n\nOpen a running shell tool's output in the session or TUI. A foreground wait timeout can leave the job running in the background. Check its status before running it again.",
 
   "fork.F015.title": "Use externally created Git worktrees",
   "fork.F015.upstream": "v2.5.1 already offers Local, New and existing worktrees for Git projects.",

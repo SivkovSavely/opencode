@@ -150,6 +150,7 @@ export const Shell = Schema.Struct({
   type: Schema.tag("shell"),
   shellID: ShellSchema.ID,
   command: Schema.String,
+  experimental: Schema.Struct({ interpreter: Schema.String.pipe(optional) }).pipe(optional),
   /** Historical means terminal output was observed, but the runtime termination reason is unavailable. */
   status: Schema.Union([ShellSchema.Status, Schema.Literal("historical")]),
   exit: Schema.Number.pipe(optional),

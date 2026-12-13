@@ -1,8 +1,19 @@
 export * as ShellResult from "./result.js"
 
 import os from "os"
+import path from "node:path"
 import type { Shell } from "@opencode/schema/shell"
 import { BackgroundResult } from "../session/background-result.js"
+
+export function interpreter(command: string, invocation: Pick<Shell.Info, "command" | "shell">) {
+  if (command !== invocation.command) return
+  return path.win32.basename(invocation.shell) || undefined
+}
+
+export function confirm(command: string, info: Shell.Info): Shell.Info {
+  if (command !== info.command) return info
+  return { ...info, metadata: { ...info.metadata, commandConfirmed: true } }
+}
 
 export type Result = {
   info: Shell.Info

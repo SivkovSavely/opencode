@@ -27,7 +27,7 @@ import { ShellPermissions } from "../../shell/permissions.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
 import { Workspace } from "../../workspace.js"
-import { toolFailure } from "../runtime.js"
+import { CommandChanged, toolFailure } from "../runtime.js"
 import { SessionRetirement } from "../../session/retirement.js"
 import { ManagedProfile } from "../../managed-profile.js"
 import { ManagedCommand } from "../../managed-command.js"
@@ -135,6 +135,7 @@ const StructuredOutput = Schema.Struct({
 // What a call's `start` decided, saved for its `wait` and `cancel`, which may run after a resume in another process.
 const DurableData = Schema.Struct({
   shellID: Schema.String,
+  interpreter: Schema.optionalKey(Schema.String),
   command: Schema.String,
   timeout: Schema.Number,
   background: Schema.Boolean,
@@ -157,7 +158,7 @@ const resultMessages = (output: Output, timeout?: number) => {
   return [output.output || ShellResult.noOutput(output.exit), ...(notice ? [notice] : [])]
 }
 
-const toolResult = (output: Output, timeout?: number) => {
+const toolResult = (output: Output, timeout?: number, interpreter?: string) => {
   return {
     output: {
       ...Struct.omit(output, ["exit", "status", "truncated", "timeout", "cancelled"]),
@@ -169,6 +170,7 @@ const toolResult = (output: Output, timeout?: number) => {
     })),
     metadata: {
       status: output.status,
+      ...(interpreter ? { interpreter } : {}),
       ...(output.managed ? { managed: output.managed } : {}),
       ...ShellResult.metadata(output),
       ...(output.shellID !== undefined ? { shellID: output.shellID } : {}),
@@ -478,7 +480,7 @@ export const Plugin = {
 
     // Stops the command of a call the user asked to stop, and fails the call with the output so far. The command
     // stays observable, output file included.
-    const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, jobID?: string) {
+    const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, interpreter?: string, jobID?: string) {
       yield* shell.stop(info.id, "killed").pipe(Effect.ignore)
       // The stop escalates to SIGKILL on its own; the session does not wait for that to settle the call.
       const result = yield* shell.result(info, { wait: INTERRUPT_WAIT })
@@ -491,6 +493,7 @@ export const Plugin = {
         // The notice ends the message; renderers show what precedes it as the output, like a finished call's.
         metadata: {
           interrupted: true,
+          ...(interpreter ? { interpreter } : {}),
           truncated: result.capture?.truncated ?? false,
           shellID: info.id,
           notice: stopped.notice,
@@ -678,16 +681,18 @@ export const Plugin = {
               }),
             )
             // Until start returns its data nothing else can release the shell, so a failure here stops it.
+            const interpreter = (yield* CommandChanged) ? undefined : ShellResult.interpreter(input.command, info)
+            const selection = interpreter ? { interpreter } : {}
             const handingOff = () => context.automation === undefined && shell.handoffPrepared(info.id)
             const run = owned(info, stopped, restore, handingOff)
             let jobAttempted = false
             let userStopped = false
             const interrupted = () => {
               userStopped = true
-              return cancelled(info, jobAttempted ? info.id : undefined)
+              return cancelled(info, interpreter, jobAttempted ? info.id : undefined)
             }
             const started = yield* Effect.gen(function* () {
-              const published = yield* run(Effect.suspend(() => context.progress({ shellID: info.id })))
+              const published = yield* run(Effect.suspend(() => context.progress({ shellID: info.id, ...selection })))
               if (Option.isNone(published) || (yield* Deferred.isDone(stopped))) return yield* interrupted()
               if (context.automation !== undefined) return
               jobAttempted = true
@@ -711,6 +716,7 @@ export const Plugin = {
             running.set(info.id, { info, stopped, listener, started, timeout: finalTimeout })
             data = {
               shellID: info.id,
+              ...selection,
               command: input.command,
               timeout: finalTimeout.value,
               background,
@@ -742,7 +748,7 @@ export const Plugin = {
         const output = yield* (entry === undefined ? reconnect(data) : settle(data, entry, context, timeout)).pipe(
           Effect.ensuring(release(data.shellID)),
         )
-        return toolResult(output, timeout.value)
+        return toolResult(output, timeout.value, data.interpreter)
       }).pipe(
         // Shell spans, including the job that waits for a backgrounded command, name the call that started them.
         Effect.annotateSpans({
@@ -767,7 +773,7 @@ export const Plugin = {
           )
           if (started === undefined) {
             const finishedRun = yield* run(finished(shell, info))
-            if (Option.isNone(finishedRun)) return yield* cancelled(info)
+            if (Option.isNone(finishedRun)) return yield* cancelled(info, data.interpreter)
             const output = finishedRun.value
             yield* shell.release(info.id).pipe(Effect.ignore)
             if (output.timeout)
@@ -776,10 +782,11 @@ export const Plugin = {
           }
           const { job, settled } = started
           // Stopped while the command was starting: stop it now.
-          if (yield* Deferred.isDone(stopped)) return yield* cancelled(info, job.id)
+          if (yield* Deferred.isDone(stopped)) return yield* cancelled(info, data.interpreter, job.id)
 
           if (data.background) {
-            if (Option.isNone(yield* run(jobs.background(job.id)))) return yield* cancelled(info, job.id)
+            if (Option.isNone(yield* run(jobs.background(job.id))))
+              return yield* cancelled(info, data.interpreter, job.id)
             yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
             return backgroundResult(info, yield* Clock.currentTimeMillis)
           }
@@ -804,7 +811,7 @@ export const Plugin = {
               : waiting
           // A user's stop arrives through `cancel`. Any other interrupt reaches the call's `cancel` phase.
           const outcome = yield* run(blocked)
-          if (Option.isNone(outcome)) return yield* cancelled(info, job.id)
+          if (Option.isNone(outcome)) return yield* cancelled(info, data.interpreter, job.id)
           const result = outcome.value
           if (result?.type === "backgrounded") {
             yield* shell.timeout(info.id, 0)
@@ -885,6 +892,8 @@ export const Plugin = {
         if (!profile.enabled) return yield* native(input, context)
         const timeout = ("timeout" in input && input.timeout) || DEFAULT_TIMEOUT_MS
         let starting = true
+        const program = "/usr/bin/bash"
+        const interpreter = (yield* CommandChanged) ? undefined : path.basename(program)
         const run = Effect.gen(function* () {
           yield* retirement.assertOpen(context.sessionID)
           const permit = yield* ManagedCommand.Current
@@ -906,7 +915,7 @@ export const Plugin = {
           const target = yield* access.resolve({ path: cwd, kind: "directory" })
           if (!target.environment.local)
             return yield* Effect.fail(new Error("Managed workspace must use the local environment"))
-          const invocation = { command: input.command, cwd, timeout, shell: "/usr/bin/bash", env: {} }
+          const invocation = { command: input.command, cwd, timeout, shell: program, env: {} }
           yield* prepare(invocation, context, { cwd, target })
           const readOnly = yield* ManagedAccess.classify(database.db, context.sessionID, {
             agent: context.agent,
@@ -920,7 +929,7 @@ export const Plugin = {
             git,
             cwd: invocation.cwd,
             rustToolchain: profile.rustToolchain,
-            argv: ["/usr/bin/bash", "-c", invocation.command],
+            argv: [program, "-c", invocation.command],
             timeoutMs: invocation.timeout,
           })
           const result = completed.result
@@ -943,13 +952,17 @@ export const Plugin = {
               },
             },
             timeout,
+            interpreter,
           )
         })
         const interrupted = context.cancel?.pipe(
           Effect.flatMap(() =>
             Effect.fail(
               new ToolFailure({
-                message: starting ? "Command interrupted by the user before it started." : "Command interrupted by the user.",
+                message: starting
+                  ? "Command interrupted by the user before it started."
+                  : "Command interrupted by the user.",
+                ...(!starting && interpreter ? { metadata: { interpreter } } : {}),
               }),
             ),
           ),

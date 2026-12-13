@@ -34,11 +34,13 @@ Static comparison: upstream `d98c6c1` to personal V2.5.1 `bd2e4d88`. Paths below
 
 ## F033
 
-**Progressive shell output, interpreter history and command display**. **Disposition: verify existing lifecycle and split copy; extend interpreter projection and presentation if approved.**
+**Progressive shell output, interpreter history and command display**. **Disposition: T31 implemented.** Core records confirmed basenames for direct and tool history; both Web timelines use the shared conservative display and lazy highlighting. Native copy and lifecycle owners retained.
+
+T31 isolated evidence: 14 interpreter/history checks, 32 presentation checks and 32 lifecycle checks; Core source, Schema, session-ui, OpenAPI and CLI catalog checks passed. Two review passes; final reflective path correction red-green (12 focused checks), not independently re-reviewed. Browser theme/RTL and clipboard matrix, real daemon restart and cross-host stale pages not certified. Core declaration build remains non-green.
 
 [Original](../shell-output-lifecycle.md) C01-09/A01-26/D01-08, V1 `a5a897fcbd`. Later `d3e1671bee` and `690d395e97`: `opencode/src/{tool/shell,session/prompt}.ts`, `session-ui/src/components/{shell-command.ts,shell-output.tsx,message-part.tsx}`. The latter change removes the current-settings fallback. Formatting never changes execution, saved input or raw details.
 
-**Current split.** Stock already has `session-ui/src/tools/tool-renderer.tsx` `ConsoleOutput`/`ConsoleCopy`, linked results and separate controls. Follow both it and `timeline-next/tools/shell.tsx` through `tools/{run-machine,shell-output}.ts`. Neither console input carries dialect. Fork `core/src/shell.ts` can supply final `Info.shell`, but queued `session/queue-materializer.ts` admission precedes invocation hooks. `session/{shell,message-updater}.ts` projects a direct message without the interpreter; `tool/plugin/shell.ts` publishes one ID, not an interpreter history. A pre-create hook or live lookup cannot repair old messages. Prefer minimal host projection of confirmed dialect and native shared in-row rendering; decide basename vs path, requested vs rewritten command, linked output, tab order and RTL. GUI panels and desktop-only loading do not cover both standalone Web timelines. No new runner, syntax service or polling channel.
+**Pre-port split.** Stock already has `session-ui/src/tools/tool-renderer.tsx` `ConsoleOutput`/`ConsoleCopy`, linked results and separate controls. Neither console input carried dialect. Queued admission precedes invocation hooks, so a pre-create hook or live lookup cannot repair old messages. GUI panels and desktop-only loading do not cover both standalone Web timelines. No new runner, syntax service or polling channel.
 
 **Proposed presentation checks.**
 

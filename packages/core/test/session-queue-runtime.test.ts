@@ -142,7 +142,7 @@ const fakeShell = Layer.unwrap(
             metadata: input.metadata ?? {},
             time: { started: Date.now() },
           }
-          if (admitted) yield* admitted(info)
+          if (admitted) yield* admitted({ ...info, shell: "/before/hooks/bash" })
           yield* fixture.beforeSpawn
           fixture.commands.push(input.command)
           return info
@@ -4752,6 +4752,10 @@ describe("native durable queue runtime", () => {
         expect(
           (yield* fixture.sessions.context(fixture.session.id)).filter((message) => message.type === "shell"),
         ).toMatchObject([{ command: "controlled shell", status: "running" }])
+        expect(
+          (yield* fixture.sessions.context(fixture.session.id)).find((message) => message.type === "shell")
+            ?.experimental,
+        ).toBeUndefined()
         yield* fixture.sessions.interrupt(fixture.session.id)
         yield* fixture.sessions.wait(fixture.session.id)
         expect(yield* fixture.queue.snapshot(fixture.scope)).toMatchObject({
@@ -4838,7 +4842,7 @@ describe("native durable queue runtime", () => {
       expect((yield* ShellFixture).commands).toEqual(["synthetic success"])
       const transcript = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
       expect(transcript.filter((message) => message.type === "shell")).toMatchObject([
-        { command: "synthetic success", status: "exited", exit: 0 },
+        { command: "synthetic success", status: "exited", exit: 0, experimental: { interpreter: "sh" } },
       ])
       expect(transcript.filter((message) => message.type === "compaction")).toMatchObject([
         { reason: "manual", status: "completed" },

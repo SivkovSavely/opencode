@@ -4,13 +4,19 @@ import { stripAnsi } from "./ansi"
 type ShellTool = {
   readonly status: string | undefined
   readonly input: { readonly command?: string }
-  readonly metadata: { readonly command?: string; readonly shellID?: string; readonly status?: string }
+  readonly metadata: {
+    readonly command?: string
+    readonly shellID?: string
+    readonly status?: string
+    readonly interpreter?: string
+  }
   readonly output: string | undefined
 }
 
 export type ShellRunProps = {
   readonly status: string | undefined
   readonly command: string
+  readonly interpreter?: string
   readonly output: string
   readonly shellID: string | undefined
   /** The result carries the shell's final output, so the shell is never read again. */
@@ -29,6 +35,7 @@ export function shellRunProps(tool: ShellTool, shellRunning: (id: string) => boo
   return {
     status: tool.status,
     command: tool.input.command ?? tool.metadata.command ?? "",
+    interpreter: tool.metadata.interpreter,
     output: tool.output ?? "",
     shellID,
     saved: tool.metadata.status !== undefined && SAVED_STATUSES.has(tool.metadata.status),
@@ -36,7 +43,7 @@ export function shellRunProps(tool: ShellTool, shellRunning: (id: string) => boo
   }
 }
 
-type ShellRunShared = { readonly command: string; readonly output: string }
+type ShellRunShared = Pick<ShellRunProps, "command" | "interpreter" | "output">
 
 /** `streamed` is the latest output read from shell `shellID`; it is shown in place of the result's output. */
 type ShellRunFollowed = ShellRunShared & { readonly shellID: string | undefined; readonly streamed: string }
@@ -88,6 +95,7 @@ export function viewShellRun(state: ShellRunState) {
     pending: state.status === "writing" || state.status === "running",
     basicStatus: SHELL_BASIC_STATUS[state.status],
     command: state.command,
+    interpreter: state.interpreter,
     writingPlaceholder: state.status === "writing" && !state.command,
     /** The shell to read output from, and whether to keep polling it. */
     follow: id === undefined ? undefined : { id, running: state.status === "running" },
@@ -96,8 +104,10 @@ export function viewShellRun(state: ShellRunState) {
 }
 
 function fromProps(props: ShellRunProps, streamed: string): ShellRunState {
-  if (props.status === "streaming") return { status: "writing", command: props.command, output: props.output }
-  const shared = { command: props.command, output: props.output, shellID: props.shellID, streamed }
+  const content = { command: props.command, interpreter: props.interpreter, output: props.output }
+
+  if (props.status === "streaming") return { status: "writing", ...content }
+  const shared = { ...content, shellID: props.shellID, streamed }
 
   if (props.status === "error") return { ...shared, status: "error" }
 
@@ -107,7 +117,8 @@ function fromProps(props: ShellRunProps, streamed: string): ShellRunState {
 }
 
 function sameShellRun(a: ShellRunState, b: ShellRunState) {
-  if (a.status !== b.status || a.command !== b.command || a.output !== b.output) return false
+  if (a.status !== b.status || a.command !== b.command || a.interpreter !== b.interpreter || a.output !== b.output)
+    return false
 
   if (a.status === "writing" || b.status === "writing") return true
 

@@ -13789,6 +13789,15 @@
           "command": {
             "type": "string"
           },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "interpreter": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
           "status": {
             "type": "string",
             "enum": [
@@ -13888,6 +13897,15 @@
           },
           "command": {
             "type": "string"
+          },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "interpreter": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
           },
           "status": {
             "type": "string",

@@ -78,6 +78,7 @@ import {
 import { AssistantReasoningContent } from "../message/message-content"
 import { createCopyFeedback } from "../components/copy"
 import { stripAnsi } from "./ansi"
+import { highlightShellCommand, transitionCommand, type CommandState } from "./shell-command-machine"
 import { relativizeProjectPath } from "./project-path"
 import { createShellFollower } from "./shell-output"
 import {
@@ -184,6 +185,7 @@ export const toolMetadata = Schema.decodeUnknownSync(
     sessionID: optional(Schema.String),
     command: optional(Schema.String),
     shellID: optional(Schema.String),
+    interpreter: optional(Schema.String),
     status: optional(Schema.String),
     interrupted: optional(Schema.Boolean),
     notice: optional(Schema.String),
@@ -2341,15 +2343,44 @@ ToolRegistry.register({
   },
 })
 
-export function ConsoleOutput(props: { command?: string; output: string }) {
+function ConsoleCommand(props: { source: string; interpreter?: string }) {
+  const [state, setState] = createSignal<CommandState>({ status: "literal", source: "" })
+  createComputed(() => {
+    const previous = untrack(state)
+    const request = transitionCommand(previous, { type: "sync", source: props.source, interpreter: props.interpreter })
+
+    if (previous === request) return
+    setState(request)
+
+    if (request.status !== "pending") return
+    void highlightShellCommand(request.display).then(
+      (tokens) => setState((current) => transitionCommand(current, { type: "settled", request, tokens })),
+      () => setState((current) => transitionCommand(current, { type: "settled", request })),
+    )
+  })
+
+  const tokens = () => {
+    const current = state()
+
+    return current.status === "ready" ? current.tokens : []
+  }
+
+  return (
+    <For each={tokens()} fallback={props.source}>
+      {(token) => <span style={{ color: token.color }}>{token.content}</span>}
+    </For>
+  )
+}
+
+export function ConsoleOutput(props: { command?: string; interpreter?: string; output: string }) {
   const i18n = useI18n()
 
   return (
-    <div data-component="bash-output" data-variant="shell" dir="ltr">
+    <div data-component="bash-output" data-variant="shell">
       <div
         data-slot="bash-scroll"
         data-scrollable
-        tabIndex={-1}
+        tabIndex={0}
         role="region"
         aria-label={i18n.t("ui.scrollView.ariaLabel")}
       >
@@ -2357,8 +2388,10 @@ export function ConsoleOutput(props: { command?: string; output: string }) {
           {(command) => (
             <div data-slot="bash-command">
               <ConsoleCopy text={command()} label={i18n.t("ui.message.copy")} />
-              <pre data-slot="bash-pre">
-                <code>{command()}</code>
+              <pre data-slot="bash-pre" dir="ltr">
+                <code>
+                  <ConsoleCommand source={command()} interpreter={props.interpreter} />
+                </code>
               </pre>
             </div>
           )}
@@ -2367,7 +2400,7 @@ export function ConsoleOutput(props: { command?: string; output: string }) {
           {(output) => (
             <div data-slot="bash-result">
               <ConsoleCopy text={output()} label={i18n.t("ui.message.copyOutput")} />
-              <pre data-slot="bash-pre">
+              <pre data-slot="bash-pre" dir="ltr">
                 <code>
                   <LinkedText text={output()} />
                 </code>
@@ -2844,7 +2877,7 @@ ToolRegistry.register({
         onCleanup(follower.dispose)
       })
 
-      return <ConsoleOutput command={view().command} output={view().output} />
+      return <ConsoleOutput command={view().command} interpreter={view().interpreter} output={view().output} />
     }
 
     return (
@@ -2917,6 +2950,7 @@ export function SessionShellMessage(props: {
         input={{ command: props.message.command }}
         metadata={{
           shellID: props.message.shellID,
+          interpreter: props.message.experimental?.interpreter,
           status: props.message.status,
           exit: props.message.exit,
           truncated: props.message.output?.truncated,

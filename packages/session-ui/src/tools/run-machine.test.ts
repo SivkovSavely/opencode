@@ -22,6 +22,15 @@ function sync(state: ShellRunState, tool: ShellTool, live: string[] = []) {
 }
 
 describe("transitionShellRun", () => {
+  test("interpreter evidence can arrive or disappear without changing the command or streamed result", () => {
+    const tool = { status: "running", input: { command: "echo a; echo b" }, metadata: { shellID: "s" }, output: "" }
+    const initial = createShellRunState(shellRunProps(tool, running([])))
+    const live = transitionShellRun(initial, { type: "output.received", shellID: "s", output: "\x1b[31ma\r\nb\r " })
+    const confirmed = sync(live, { ...tool, metadata: { ...tool.metadata, interpreter: "dash" } })
+    expect(viewShellRun(confirmed)).toMatchObject({ interpreter: "dash", command: "echo a; echo b", output: "a\nb\n " })
+    expect(viewShellRun(sync(confirmed, tool)).interpreter).toBeUndefined()
+  })
+
   test("a finished foreground agent shell shows its saved result instead of the read output", () => {
     const command = { command: "bun test" }
     // Core's shell tool reports the shell ID while it runs and `status: "completed"` once it finished.

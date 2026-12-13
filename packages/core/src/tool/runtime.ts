@@ -2,11 +2,23 @@ import { ToolFailure, type ToolDefinition } from "@opencode/ai/effect"
 import { isRecord } from "@opencode/util/record"
 import { Tool } from "@opencode/schema/tool"
 import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec"
-import { Effect, JsonPointer, JsonSchema, Result, Schema, SchemaAST, SchemaIssue, SchemaRepresentation } from "effect"
+import {
+  Context,
+  Effect,
+  JsonPointer,
+  JsonSchema,
+  Result,
+  Schema,
+  SchemaAST,
+  SchemaIssue,
+  SchemaRepresentation,
+} from "effect"
 import { $ZodType, toJSONSchema } from "zod/v4/core"
 import { Permission } from "../permission.js"
 
 const formatEffectIssues = SchemaIssue.makeFormatterStandardSchemaV1()
+
+export const CommandChanged = Context.Reference<boolean>("@opencode/Tool/CommandChanged", { defaultValue: () => false })
 
 // Codecs for raw JSON Schema inputs (mostly MCP tools), built once per schema object; schemas are not edited after
 // registration. Not an Effect `Cache`: each entry keeps its lookup fiber, which keeps the caller's stack frames and

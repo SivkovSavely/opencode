@@ -56,6 +56,7 @@ import { SessionMessage } from "./session/message.js"
 import { SessionSchema } from "./session/schema.js"
 import { State } from "./state.js"
 import {
+  CommandChanged,
   decode,
   defaultCodeMode,
   definition,
@@ -750,6 +751,7 @@ const layer = Layer.effect(
                   !input.definitions || Array.from(input.definitions.values()).some((item) => item.name === "execute"))
               const initialCodemode =
                 codemode !== undefined && initialName !== "execute" && !direct.has(initialName) && offersExecute()
+              const command = isRecord(input.call.input) ? input.call.input.command : undefined
               const event = yield* beforeExecute(
                 input.call.name,
                 initial,
@@ -788,7 +790,12 @@ const layer = Layer.effect(
                 return yield* background(context, run, mode.full ? call.value : undefined)
               }
               const tool = direct.get(name)
-              if (tool) return yield* executeTool(tool, name, event.input, context, reachable)
+              if (tool) {
+                const run = executeTool(tool, name, event.input, context, reachable)
+                if (isRecord(event.input) && event.input.command !== command)
+                  return yield* run.pipe(Effect.provideService(CommandChanged, true))
+                return yield* run
+              }
               return yield* new Tool.Error({
                 message: `No tool named "${name}" is currently available. Please use a tool from the available tool list.`,
               })

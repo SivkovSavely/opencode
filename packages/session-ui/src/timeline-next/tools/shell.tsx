@@ -33,7 +33,9 @@ export function ShellTool(props: ToolProps) {
   function Output() {
     run.follow()
 
-    return <ConsoleOutput command={run.view().command} output={run.view().output} />
+    return (
+      <ConsoleOutput command={run.view().command} interpreter={run.view().interpreter} output={run.view().output} />
+    )
   }
 
   return (
@@ -96,7 +98,7 @@ function ShellCard(props: ToolProps) {
           </Show>
         }
       >
-        <ConsoleOutput command={run.view().command} output={run.view().output} />
+        <ConsoleOutput command={run.view().command} interpreter={run.view().interpreter} output={run.view().output} />
       </Show>
     </div>
   )
@@ -177,6 +179,7 @@ export function ShellMessage(props: { message: SessionMessageShell }) {
         input={{ command: props.message.command }}
         metadata={{
           shellID: props.message.shellID,
+          interpreter: props.message.experimental?.interpreter,
           status: props.message.status,
           exit: props.message.exit,
           truncated: props.message.output?.truncated,
