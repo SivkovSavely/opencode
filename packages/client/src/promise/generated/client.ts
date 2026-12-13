@@ -666,7 +666,7 @@ export function make(options: ClientOptions) {
             method: "POST",
             path: `/api/location/reload`,
             successStatus: 204,
-            declaredStatuses: [400, 401, 503],
+            declaredStatuses: [400, 401, 409, 500],
             empty: true,
           },
           requestOptions,

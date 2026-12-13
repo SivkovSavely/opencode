@@ -29,6 +29,13 @@ export { LocationServiceMap } from "./location-service-map.js"
 
 export type LocationServices = Instance.Services
 
+export class LocationReloadBusy extends Error {
+  readonly _tag = "LocationReloadBusy"
+  constructor() {
+    super("Location reload busy")
+  }
+}
+
 const HELD_WARNING_AFTER = "30 seconds"
 
 const loadInstance = lazy(() => import("./instance.js"))
@@ -37,6 +44,12 @@ const loadInstance = lazy(() => import("./instance.js"))
 interface Key {
   readonly ref: Location.Ref
   readonly instance: { readonly owner: number; readonly key: string } | undefined
+}
+
+interface Build {
+  pending: boolean
+  close?: Effect.Effect<void>
+  validate?: Effect.Effect<void>
 }
 
 /** The default selector: every Session shares its Location's default instance. */
@@ -82,17 +95,20 @@ export function buildLocationServiceMap(
         const build = Effect.gen(function* () {
           buildingFiber = Fiber.getCurrent()
           const { globals } = yield* Effect.promise(loadInstance)
+          const attempt = yield* Scope.fork(globalScope)
           return yield* Layer.buildWithMemoMap(
             LayerNode.compile(globals(stage1), { replacements: stage1 }),
             memoMap,
-            globalScope,
-          )
+            attempt,
+          ).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(attempt, exit) : Effect.void)))
         }).pipe(
           // Like a Location's other boot failures, a global that fails to build is a defect.
           Effect.orDie,
           Effect.onExit((exit) =>
             Effect.sync(() => {
               buildingFiber = undefined
+              // Existing Location failures stay cached, but a new boot can retry the shared load.
+              if (Exit.isFailure(exit)) deferred = undefined
               Deferred.doneUnsafe(
                 pending,
                 Exit.map(exit, (context) => ({ tag: Node.tags.values.global, context, replacements })),
@@ -116,7 +132,7 @@ export function buildLocationServiceMap(
       }
       // Registered when the lookup starts, before any configuration is awaited, so an invalidation that
       // arrives mid-boot detaches it.
-      const builds = MutableHashMap.empty<Key, { close?: Effect.Effect<void> }>()
+      const builds = MutableHashMap.empty<Key, Build>()
       // Every RcMap entry scope until it closes, including ones invalidation detached while a borrower holds them.
       // Tracking RcMap's own scope (not a child) ensures shutdown also cancels held-warning timers and interrupts
       // detached in-flight builds.
@@ -129,7 +145,7 @@ export function buildLocationServiceMap(
       const inner: LayerMap.LayerMap<Key, LocationServices, Instance.Error> = yield* LayerMap.make(
         (key: Key) => {
           for (const listener of listeners) listener(key.ref)
-          const build: { close?: Effect.Effect<void> } = {}
+          const build: Build = { pending: true }
           MutableHashMap.set(builds, key, build)
           const tracked = entryScope(key)
           return Layer.fromBuild((memoMap, scope) =>
@@ -178,8 +194,12 @@ export function buildLocationServiceMap(
                       if (Option.getOrUndefined(MutableHashMap.get(builds, key)) !== build)
                         return yield* lifecycle.shutdown
                       build.close = lifecycle.shutdown
+                      const { Config } = yield* Effect.promise(() => import("./config.js"))
+                      build.validate = Context.get(exit.value, Config.Service).validate
+                      build.pending = false
                     })
                   }
+                  build.pending = false
                   // An explicitly invalidated build must not evict its replacement.
                   if (Option.getOrUndefined(MutableHashMap.get(builds, key)) !== build) return Effect.void
                   // Only the initializer's own pure interruption expires.
@@ -277,6 +297,15 @@ export function buildLocationServiceMap(
         },
         reload: Effect.gen(function* () {
           const keys = yield* cached
+          const snapshot = keys.map((key) => Option.getOrUndefined(MutableHashMap.get(builds, key)))
+          // Failed builds are settled and retryable. Never detach an unfinished boot.
+          if (snapshot.some((build) => !build || build.pending)) return yield* Effect.die(new LocationReloadBusy())
+          for (const build of snapshot) if (build?.validate) yield* build.validate
+          if (
+            (yield* cached).length !== keys.length ||
+            keys.some((key, i) => Option.getOrUndefined(MutableHashMap.get(builds, key)) !== snapshot[i])
+          )
+            return yield* Effect.die(new LocationReloadBusy())
           yield* evictAll(keys)
           yield* LocationServiceMap.settle(keys.map(contextEffect))
         }),

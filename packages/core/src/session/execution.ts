@@ -27,6 +27,7 @@ import { SessionWatch } from "./watch.js"
 import { SessionWatchDelivery } from "./watch-delivery.js"
 import { AfterCommit } from "../database/after-commit.js"
 import { LocationServiceMap } from "../location-service-map.js"
+import { LocationReload } from "../location-reload.js"
 import { toSessionError } from "./to-session-error.js"
 import { SessionExecutionStore } from "./execution/store.js"
 import { RecoveryTrace } from "./execution/recovery-trace.js"
@@ -60,6 +61,8 @@ export interface Interface {
   /** Commits the permanent barrier before scheduling local cancellation; never joins cleanup. */
   readonly retire: (rootID: SessionSchema.ID) => Effect.Effect<SessionRetirement.Result, RootRetirementError>
   readonly runtimeStatus: Effect.Effect<RuntimeLifecycle.Status>
+  readonly reload: (rebuild: Effect.Effect<void, Instance.Error>) => Effect.Effect<boolean, Instance.Error>
+  readonly activity: LocationReload.Interface["activity"]
   /** Listener owners enable controls only when they consume awaitRuntimeStop. */
   readonly configureRuntime: (restartSupported: boolean) => Effect.Effect<void>
   readonly requestRuntime: (action: RuntimeLifecycle.Action) => Effect.Effect<RuntimeLifecycle.Status, StepFailedError>
@@ -220,6 +223,8 @@ export const layer = Layer.effect(
     const failedSettlements = new Set<SessionSchema.ID>()
     const forkRuntime = yield* FiberSet.makeRuntime<never, void, never>()
     const lifecycleLock = yield* Semaphore.make(1)
+    const shared = yield* Effect.serviceOption(LocationReload.Service)
+    const reload = shared._tag === "Some" ? shared.value : LocationReload.make()
     const workerTransfer = yield* Semaphore.make(1)
     const checkpoint = Effect.suspend(() => (phase === "running" ? Effect.void : Effect.interrupt))
     const wait = (milliseconds: number) =>
@@ -796,6 +801,7 @@ export const layer = Layer.effect(
       })
     })
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
+      activity: reload.activity,
       started: (sessionID, claimUserIntent): Effect.Effect<void> =>
         Effect.gen(function* () {
           // Authorized recovery can be admitted before its coordinator fiber starts.
@@ -1474,6 +1480,21 @@ export const layer = Layer.effect(
           }),
         ),
       runtimeStatus,
+      activity: reload.activity,
+      reload: (rebuild) =>
+        Effect.gen(function* () {
+          const result = yield* lifecycleLock.withPermitsIfAvailable(1)(
+            reload.exclusive(
+              Effect.gen(function* () {
+                if (phase !== "running" || failedSettlements.size || (yield* coordinator.active).size) return false
+                if ((yield* jobs.runningBackground).length || (yield* ManagedCommand.unresolved(db))) return false
+                yield* rebuild
+                return true
+              }),
+            ),
+          )
+          return result._tag === "Some" && result.value._tag === "Some" && result.value.value
+        }).pipe(Effect.uninterruptible),
       configureRuntime: (supported) =>
         Effect.sync(() => {
           available = true
@@ -2136,6 +2157,7 @@ export const node = makeGlobalNode({
     SessionInbox.node,
     SessionQueueRuntime.node,
     LocationServiceMap.node,
+    LocationReload.node,
   ],
 })
 
@@ -2143,6 +2165,8 @@ export const node = makeGlobalNode({
 export const noop = () =>
   Service.of({
     captureCleanup: () => Effect.succeed(Effect.void),
+    activity: (effect) => effect,
+    reload: () => Effect.succeed(false),
     retire: (rootID) => Effect.fail(new RootRetirementError({ reason: "unavailable", rootID })),
     runtimeStatus: Effect.succeed({
       phase: "unavailable",

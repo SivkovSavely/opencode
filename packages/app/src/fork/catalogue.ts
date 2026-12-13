@@ -1,5 +1,12 @@
 export const catalogue = [
   {
+    ids: ["F050"],
+    change: "altered",
+    implementation: "source",
+    surfaces: ["Web", "API", "Backend"],
+    area: "tools",
+  },
+  {
     ids: ["F049"],
     change: "altered",
     implementation: "builtin",
@@ -219,6 +226,12 @@ export const catalogue = [
 ] as const
 
 export const copy = {
+  "fork.F050.title": "Reload configuration while idle",
+  "fork.F050.upstream": "The native reload discards cached locations before rebuilding them, even during active work.",
+  "fork.F050.change":
+    "The server checks for busy work and validates local configuration first. A broken optional tool need not disable its healthy neighbors. Web distinguishes a failed catalog refresh from a failed reload.",
+  "fork.F050.usage":
+    "Run /reload in the composer. If busy, finish active work and authentication first. For a refresh warning, retry the catalog read without reloading the server again.",
   "fork.F049.title": "Explain a Skill choice",
   "fork.F049.upstream": "The v2.5.1 skill tool takes a Skill ID only.",
   "fork.F049.change":

@@ -53,9 +53,10 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
 
     const plugin = yield* modules.load(operation, { install }).pipe(
       Effect.catchCause((cause) => {
+        if (Cause.hasInterrupts(cause)) return Effect.failCause(cause).pipe(Effect.orDie)
         const ref = `err_${crypto.randomUUID().slice(0, 8)}`
         const error = Cause.squash(cause)
-        return Effect.logWarning("failed to load plugin", { target: operation.target, ref, cause }).pipe(
+        return Effect.logWarning("failed to load plugin", { ref }).pipe(
           Effect.as({ error: error instanceof PluginModule.LoadError ? error.message : "Plugin failed to load", ref }),
         )
       }),

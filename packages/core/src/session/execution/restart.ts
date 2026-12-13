@@ -1687,6 +1687,7 @@ export const layer = (options?: Options) =>
         }).pipe(
           trace?.track("sweep") ?? unchanged,
           Effect.tap(() => execution.deliverWatches ?? Effect.void),
+          execution.activity,
           Effect.onExit((exit) =>
             Exit.isFailure(exit)
               ? execution.deferRecovery(

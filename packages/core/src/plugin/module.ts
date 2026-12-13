@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from "url"
 import type { ConfigPluginSource } from "../config/plugin/source.js"
 import type { Generation } from "../plugin.js"
 import { PluginPromise } from "./promise.js"
+import { skipped } from "./optional.js"
 import { Config } from "../config.js"
 import { ManagedPolicy } from "../managed-policy.js"
 import { Wildcard } from "../util/wildcard.js"
@@ -185,7 +186,6 @@ const load = Effect.fn("PluginModule.load")(function* (
   const found = entrypoint || entrypoints.gui
   if (!local && options?.install === false && !found) return { pending: true as const }
   if (!found) return yield* new LoadError({ message: `Plugin entrypoint not found: ${operation.target}` })
-  yield* Effect.log({ msg: "loading plugin", id: operation.target, entrypoint: found })
   // A package with only a GUI part (and maybe a TUI part) has nothing to run here: its id is its package name, and its
   // other parts load from this listing.
   const server = entrypoint
@@ -233,9 +233,11 @@ const loadServer = Effect.fn("PluginModule.loadServer")(function* (
   sources: ReturnType<typeof createPluginSources> | undefined,
   revision: string | undefined,
 ) {
-  const loaded = yield* Effect.promise(() =>
-    sources ? sources.read(entrypoint) : Host.load(entrypoint).then((module) => ({ module, version: revision })),
-  )
+  const loaded = yield* Effect.tryPromise({
+    try: () =>
+      sources ? sources.read(entrypoint) : Host.load(entrypoint).then((module) => ({ module, version: revision })),
+    catch: () => new LoadError({ message: "Plugin import failed" }),
+  }).pipe(Effect.tapError(() => skipped("import", path.basename(entrypoint))))
   const value = (yield* Schema.decodeUnknownEffect(Module)(loaded.module).pipe(
     Effect.mapError(
       (cause) =>

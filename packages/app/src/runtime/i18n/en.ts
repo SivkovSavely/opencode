@@ -377,6 +377,7 @@ export const dict = {
   "command.config.reload.pending": "Reloading configuration…",
   "command.config.reload.done": "Configuration reloaded",
   "command.config.reload.failed": "Couldn't reload configuration",
+  "command.config.reload.stale": "Configuration reloaded, but some catalogs may be out of date. Retry the refresh.",
   "command.usage.view": "View usage",
   "command.usage.view.description": "See your OpenCode Go allowance and Console budgets",
   "command.session.location.cycle": "Cycle session location",

@@ -13,6 +13,7 @@ import { Flag } from "@opencode/core/flag"
 import { Identity } from "@opencode/core/identity"
 import { KV } from "@opencode/core/kv"
 import { Mcp } from "@opencode/core/mcp/index"
+import { LocationReload } from "@opencode/core/location-reload"
 import { McpPool } from "@opencode/core/mcp/pool"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -25,7 +26,7 @@ import { eventually } from "./lib/eventually"
 
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([Integration.node, Credential.node, Bus.node, Database.node, McpPool.node, KV.node]),
+    LayerNode.group([Integration.node, Credential.node, Bus.node, Database.node, McpPool.node, KV.node, LocationReload.node]),
     [Database.node.replace(Database.configured({ path: ":memory:" }))],
   ),
 )
@@ -323,6 +324,7 @@ it.effect("rejects revoked credential creation without changing the active accou
 
 it.live("reserves explicit ownership before discovery and releases it on interrupted start", () =>
   Effect.gen(function* () {
+    const reload = yield* LocationReload.Service
     const entered = yield* Deferred.make<void>()
     const release = yield* Deferred.make<void>()
     const server = yield* endpoint({ entered, release })
@@ -332,6 +334,7 @@ it.live("reserves explicit ownership before discovery and releases it on interru
     const input = yield* method(mcp)
     const start = yield* integrations.oauth.connect(input).pipe(Effect.forkScoped)
     yield* Deferred.await(entered)
+    expect((yield* reload.exclusive(Effect.void))._tag).toBe("None")
     const before = server.counts.requests
     expect((yield* mcp.ensureConnected("docs")).status.status).toBe("needs_auth")
     expect(server.counts.requests).toBe(before)
@@ -340,7 +343,9 @@ it.live("reserves explicit ownership before discovery and releases it on interru
     yield* Fiber.interrupt(start)
     yield* Deferred.succeed(release, undefined)
     const replacement = yield* integrations.oauth.connect(input)
+    expect((yield* reload.exclusive(Effect.void))._tag).toBe("None")
     yield* integrations.oauth.cancel({ integrationID: input.integrationID, attemptID: replacement.attemptID })
+    expect((yield* reload.exclusive(Effect.void))._tag).toBe("Some")
   }),
 )
 

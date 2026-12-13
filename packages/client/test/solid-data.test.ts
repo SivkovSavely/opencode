@@ -1090,6 +1090,98 @@ for (const resource of ["provider", "model"] as const) {
   })
 }
 
+test("catalog reload drops superseded skills, retries failed reads and retains the last valid list", async () => {
+  const requests: string[] = []
+  const gate = Promise.withResolvers<void>()
+  const late = Promise.withResolvers<void>()
+  const location = { directory: "/project" }
+  const api = OpenCode.make({
+    baseUrl: "http://opencode.local",
+    fetch: async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init)
+      requests.push(new URL(request.url).pathname)
+      const id = String(requests.length)
+      if (id === "2") await gate.promise
+      if (id === "6") await late.promise
+      if (id === "3" || id === "4") return new Response(null, { status: 403 })
+      return Response.json({ location, data: [{ id, name: id, description: id }] })
+    },
+  })
+  const setup = createRoot((dispose) => ({
+    dispose,
+    data: createData({
+      api: () => api,
+      directory: location.directory,
+      event: { on: () => () => {}, listen: () => () => {} },
+    }),
+  }))
+  const catalogs = setup.data.location
+  try {
+    await catalogs.skill.sync(location)
+    catalogs.skill.invalidate(location)
+    const old = catalogs.skill.sync(location)
+    await until(() => requests.length === 2)
+    catalogs.skill.invalidate(location)
+    gate.resolve()
+    await old
+    expect(catalogs.skill.list(location)?.[0]?.id).toBe("1")
+    await expect(catalogs.refreshCatalogs()).rejects.toBeDefined()
+    expect(requests).toEqual(Array(4).fill("/api/skill"))
+    expect(catalogs.skill.list(location)?.[0]?.id).toBe("1")
+    await catalogs.refreshCatalogs()
+    expect(catalogs.skill.list(location)?.[0]?.id).toBe("5")
+    const controller = new AbortController()
+    const refresh = catalogs.refreshCatalogs(controller.signal)
+    await until(() => requests.length === 6)
+    controller.abort()
+    late.resolve()
+    await expect(refresh).rejects.toBeDefined()
+    expect(catalogs.skill.list(location)?.[0]?.id).toBe("5")
+  } finally {
+    setup.dispose()
+  }
+})
+
+test("aborting catalog reload leaves an ordinary reader on the same pending skill request", async () => {
+  const started = Promise.withResolvers<void>()
+  const response = Promise.withResolvers<Response>()
+  const location = { directory: "/project" }
+  const requests: string[] = []
+  const api = OpenCode.make({
+    baseUrl: "http://opencode.local",
+    fetch: async (input, init) => {
+      requests.push(new URL((input instanceof Request ? input : new Request(input, init)).url).pathname)
+      if (requests.length === 1) return Response.json({ location, data: [] })
+      started.resolve()
+      return response.promise
+    },
+  })
+  const setup = createRoot((dispose) => ({
+    dispose,
+    data: createData({
+      api: () => api,
+      directory: location.directory,
+      event: { on: () => () => {}, listen: () => () => {} },
+    }),
+  }))
+  try {
+    const catalogs = setup.data.location
+    await catalogs.skill.sync(location)
+    const controller = new AbortController()
+    const refresh = catalogs.refreshCatalogs(controller.signal)
+    await started.promise
+    const reader = catalogs.skill.sync(location)
+    controller.abort()
+    await expect(refresh).rejects.toBe(controller.signal.reason)
+    response.resolve(Response.json({ location, data: [{ id: "fresh", name: "fresh", description: "new" }] }))
+    await reader
+    expect(catalogs.skill.list(location)?.[0]?.id).toBe("fresh")
+    expect(requests).toEqual(["/api/skill", "/api/skill"])
+  } finally {
+    setup.dispose()
+  }
+})
+
 test("ignores catalog updates for unloaded locations while refreshing loaded locations", async () => {
   const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
   const requests: Array<[string, string | null]> = []

@@ -35,6 +35,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import type { Agent } from "./agent.js"
 import { App } from "./app.js"
 import { Bus } from "./bus.js"
+import { skipped } from "./plugin/optional.js"
 import type { CodeModeAgents } from "./codemode/agents.js"
 import { CodeModeCatalog } from "./codemode/catalog.js"
 import { ServerHandoff } from "./codemode/handoff-signal.js"
@@ -81,6 +82,7 @@ export interface Editor {
     CMOutput extends Tool.ValueSchema<any> | undefined = Output,
   >(
     tool: Tool.Info<Input, Output, CMInput, CMOutput>,
+    source?: string,
   ) => void
   readonly update: (id: string, update: (tool: Types.Mutable<Tool.Info>) => void) => void
   readonly remove: (id: string) => void
@@ -91,7 +93,10 @@ type Data = {
   // Converted once at registration; schemas cannot change without re-registering the tool.
   definitions: Map<string, ToolDefinition>
   namespaces: Map<string, Tool.Namespace>
-  errors: { kind: "tool" | "namespace"; name: string; namespace?: string; error: RegistrationError }[]
+  errors: (
+    | { kind: "tool" | "namespace"; name: string; namespace?: string; error: RegistrationError }
+    | { source: string; name?: string }
+  )[]
 }
 
 export interface Policy {
@@ -575,9 +580,15 @@ const layer = Layer.effect(
           }
           editor.namespaces.set(namespace.name, { ...namespace })
         },
-        add: (tool) => {
-          const id = effectiveName(tool)
-          commit(editor, id, { ...tool, id })
+        add: (tool, source) => {
+          let id: string | undefined
+          try {
+            id = effectiveName(tool)
+            commit(editor, id, { ...tool, id }, source)
+          } catch (error) {
+            if (source === undefined) throw error
+            editor.errors.push({ source, name: id })
+          }
         },
         update: (id, update) => {
           const current = editor.tools.get(id)
@@ -603,12 +614,16 @@ const layer = Layer.effect(
         catalogs.clear()
         return Effect.forEach(
           value.errors,
-          ({ kind, name, namespace, error }) =>
-            Effect.logError(`Skipping invalid ${kind} registration`, {
+          (issue) => {
+            if ("source" in issue)
+              return skipped("registration", issue.source, issue.name).pipe(Effect.provideService(Bus.Service, bus))
+            const { kind, name, namespace, error } = issue
+            return Effect.logError(`Skipping invalid ${kind} registration`, {
               name,
               namespace,
               error: error.message,
-            }),
+            })
+          },
           { discard: true },
         )
       },
@@ -903,15 +918,23 @@ const cloneOptions = (options: Tool.Options | undefined): Tool.Options | undefin
   }
 
 /** Store a valid tool under its effective name, or record why it was skipped. */
-function commit(editor: Data, id: string, input: RegisteredTool) {
+function commit(editor: Data, id: string, input: RegisteredTool, source?: string) {
   // JavaScript plugins may leave out `input` for a tool that takes none.
   const tool = {
     ...input,
     input: input.input === undefined || input.input === null ? {} : input.input,
     options: cloneOptions(input.options),
   }
-  const registered = register(id, tool)
+  if (source !== undefined && typeof tool.execute !== "function" && !Tool.durablePhases(tool.execute)) {
+    editor.errors.push({ source, name: id })
+    return
+  }
+  const registered = register(id, tool, source !== undefined)
   if (Result.isFailure(registered)) {
+    if (source !== undefined) {
+      editor.errors.push({ source, name: id })
+      return
+    }
     editor.errors.push({
       kind: "tool",
       name: tool.name,
@@ -946,7 +969,7 @@ function schemaMakeError(error: unknown) {
 
 const isSchemaValue = (value: unknown) => (typeof value === "object" && value !== null) || typeof value === "function"
 
-function register(id: string, tool: Tool.Info): Result.Result<ToolDefinition, RegistrationError> {
+function register(id: string, tool: Tool.Info, optional: boolean): Result.Result<ToolDefinition, RegistrationError> {
   const namespace = tool.options?.namespace
   if (namespace !== undefined) {
     const error = namespaceError(namespace)
@@ -962,10 +985,14 @@ function register(id: string, tool: Tool.Info): Result.Result<ToolDefinition, Re
     return Result.fail(
       new RegistrationError({ name: id, message: `Invalid tool definition ${id}: input must be a schema` }),
     )
+  const invalid = (error: unknown) =>
+    new RegistrationError({
+      name: id,
+      message: optional ? "Invalid plugin tool schema" : `Invalid tool definition ${id}: ${schemaMakeError(error)}`,
+    })
   const direct = Result.try({
     try: () => ToolDefinition.make(definition(tool)),
-    catch: (error) =>
-      new RegistrationError({ name: id, message: `Invalid tool definition ${id}: ${schemaMakeError(error)}` }),
+    catch: invalid,
   })
   if (Result.isFailure(direct)) return Result.fail(direct.failure)
   const codemode = tool.options?.codemode
@@ -990,8 +1017,7 @@ function register(id: string, tool: Tool.Info): Result.Result<ToolDefinition, Re
     )
   const overridden = Result.try({
     try: () => ToolDefinition.make(definition(tool, true)),
-    catch: (error) =>
-      new RegistrationError({ name: id, message: `Invalid tool definition ${id}: ${schemaMakeError(error)}` }),
+    catch: invalid,
   })
   if (Result.isFailure(overridden)) return Result.fail(overridden.failure)
   return direct

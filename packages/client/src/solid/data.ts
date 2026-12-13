@@ -306,14 +306,15 @@ function formRequestOptions(sessionID: string, ref?: LocationRef) {
 function createSync() {
   // `started` is false while a reload waits for the load it replaces. Invalidations that land in
   // that window are already covered, since the reload has not read anything yet.
-  type Pending = { promise: Promise<void>; invalidated: boolean; started: boolean }
+  type Pending = { promise: Promise<void>; invalidated: boolean; started: boolean; shared?: boolean }
   const state = new Map<string, true | Pending>()
-  const start = (key: string, load: () => Promise<void>, wait?: Promise<void>) => {
+  type Load = (current: () => boolean, shared: () => boolean) => Promise<void>
+  const start = (key: string, load: Load, wait?: Promise<void>) => {
     const entry: Pending = { promise: Promise.resolve(), invalidated: false, started: !wait }
     state.set(key, entry)
     const run = () => {
       entry.started = true
-      return load()
+      return load(() => !entry.invalidated && state.get(key) === entry, () => !!entry.shared)
     }
     entry.promise = (wait ? wait.catch(() => undefined).then(run) : run())
       .then(() => {
@@ -325,11 +326,15 @@ function createSync() {
     return entry.promise
   }
   return {
-    run(key: string, load: () => Promise<void>) {
+    keys: () => state.keys(),
+    run(key: string, load: Load) {
       const active = state.get(key)
       if (active === true) return Promise.resolve()
       if (!active) return start(key, load)
-      if (!active.invalidated) return active.promise
+      if (!active.invalidated) {
+        active.shared = true
+        return active.promise
+      }
       return start(key, load, active.promise)
     },
     complete(key: string) {
@@ -1752,11 +1757,16 @@ export function createData(config: CreateDataInput) {
     const publish = (key: string, value: LocationData[Field]) => setStore("location", key, { [field]: value })
     return {
       list: (ref?: LocationRef) => store.location[locationKey(ref ?? defaultLocation())]?.[field],
-      sync: (ref?: LocationRef) => {
+      sync: (ref?: LocationRef, signal?: AbortSignal) => {
         const location = ref ?? defaultLocation()
         const id = locationKey(location)
-        return sync.run(`location.${field}:${id}`, async () => {
+        return sync.run(`location.${field}:${id}`, async (current, shared) => {
+          // A reload can abandon its own read, but not one another reader has joined.
+          if (!shared()) signal?.throwIfAborted()
+          if (disposed) return
           const response = await load(locationQuery(location))
+          if (!shared()) signal?.throwIfAborted()
+          if (disposed || !current()) return
           const key = locationKey(response.location)
           publish(key, response.data)
           if (options?.alias && key !== id) publish(id, response.data)
@@ -2588,6 +2598,39 @@ export function createData(config: CreateDataInput) {
       },
     },
     location: {
+      async refreshCatalogs(signal?: AbortSignal): Promise<void> {
+        signal?.throwIfAborted()
+        const reads: Promise<void>[] = []
+        for (const field of ["provider", "model", "agent", "command", "skill", "config"] as const) {
+          const prefix = `location.${field}:`
+          const keys = new Set(Object.keys(store.location).filter((key) => store.location[key]?.[field] !== undefined))
+          // A first read may still be in flight, with no store entry yet.
+          for (const key of sync.keys()) if (key.startsWith(prefix)) keys.add(key.slice(prefix.length))
+          for (const key of keys) {
+            const [directory, workspaceID] = JSON.parse(key) as [string, string | null]
+            const ref = { directory, workspaceID: workspaceID ?? undefined }
+            const resource = result.location[field]
+            const read = async () => {
+              signal?.throwIfAborted()
+              if (disposed) throw new Error("Client disposed")
+              await resource.sync(ref, signal)
+              signal?.throwIfAborted()
+              if (sync.pending(prefix + key)) await resource.sync(ref, signal)
+              signal?.throwIfAborted()
+              if (disposed || !sync.has(prefix + key) || sync.pending(prefix + key)) throw new Error("Catalog invalidated")
+            }
+            resource.invalidate(ref)
+            reads.push(read().catch(read))
+          }
+        }
+        const pending = Promise.allSettled(reads)
+        const cancelled = Promise.withResolvers<never>()
+        const abort = () => cancelled.reject(signal?.reason)
+        signal?.addEventListener("abort", abort, { once: true })
+        const results = await Promise.race([pending, cancelled.promise]).finally(() => signal?.removeEventListener("abort", abort))
+        const failure = results.find((result) => result.status === "rejected")
+        if (failure) throw failure.reason
+      },
       info(ref?: LocationRef) {
         return store.location[locationKey(ref ?? defaultLocation())]?.info
       },

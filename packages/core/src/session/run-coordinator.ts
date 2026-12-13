@@ -81,6 +81,7 @@ type Execution<E, Reason> = {
  * ```
  */
 export const make = <Key, E, Reason = never>(options: {
+  readonly activity?: <A, E2, R>(effect: Effect.Effect<A, E2, R>) => Effect.Effect<A, E2, R>
   readonly drain: (key: Key, force: boolean, scope: Promotable, continued: boolean) => Effect.Effect<void, E>
   /** Runs before the first drain. Consume intent when deciding whether the durable claim can open. */
   readonly started?: (key: Key, claimUserIntent: (required?: boolean) => Effect.Effect<boolean>) => Effect.Effect<void>
@@ -92,6 +93,7 @@ export const make = <Key, E, Reason = never>(options: {
 }): Effect.Effect<Coordinator<Key, E, Reason>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const executions = new Map<Key, Execution<E, Reason>>()
+    const activity = options.activity ?? ((effect) => effect)
     const admission = KeyedMutex.makeUnsafe<Key>()
     const fork = yield* FiberSet.makeRuntime<never, void, never>().pipe(withoutParentSpan)
 
@@ -292,7 +294,7 @@ export const make = <Key, E, Reason = never>(options: {
         const execution = executions.get(key)
         return !!execution?.started && !!execution.owner && !execution.stopping
       },
-      withAdmission: (key, admit) => admission.withLock(key)(Effect.suspend(() => admit(executions.has(key)))),
+      withAdmission: (key, admit) => activity(admission.withLock(key)(Effect.suspend(() => admit(executions.has(key))))),
       withStarted: (key, admit) =>
         Effect.gen(function* () {
           for (;;) {
@@ -310,7 +312,7 @@ export const make = <Key, E, Reason = never>(options: {
             yield* current.effect
           }
         }),
-      run,
+      run: (...args) => activity(run(...args)),
       runWhenIdle: (key: Key, prepare: Effect.Effect<(() => void) | undefined, E>) =>
         Effect.gen(function* () {
           for (;;) {
@@ -331,8 +333,8 @@ export const make = <Key, E, Reason = never>(options: {
             // Wait on the observed busy period, not a second activity snapshot that can miss its exit.
             yield* Deferred.await(reservation.busy).pipe(Effect.ignoreCause)
           }
-        }),
-      wake,
+        }).pipe(activity),
+      wake: (...args) => activity(wake(...args)),
       interrupt,
       interruption,
       awaitIdle,

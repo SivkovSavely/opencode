@@ -3,12 +3,118 @@ import { Deferred, Effect, Exit, Fiber, Schema } from "effect"
 import { Bus } from "@opencode/core/bus"
 import { Command } from "@opencode/core/command"
 import { Plugin } from "@opencode/core/plugin"
+import { PluginModule } from "@opencode/core/plugin/module"
+import { PluginSourceDirectory } from "@opencode/core/plugin/source-directory"
+import { Tool } from "@opencode/core/tool"
+import { Session } from "@opencode/core/session"
+import { toolIdentity } from "./lib/tool"
+import { FSUtil } from "@opencode/util/fs-util"
+import path from "node:path"
+import { tmpdirScoped } from "./fixture/tmpdir"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Rpc } from "@opencode/core/rpc"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 
 const it = testEffect(PluginTestLayer)
+
+const warnings = Effect.gen(function* () {
+  const bus = yield* Bus.Service
+  const events: unknown[] = []
+  yield* Effect.acquireRelease(
+    bus.listen((event) => {
+      if (event.type !== "tui.toast.show") return Effect.void
+      events.push(event.data)
+      return Effect.die("observer failed")
+    }),
+    (unsubscribe) => unsubscribe,
+  )
+  return events
+})
+
+it.live("optional plugin discovery warns on a non-directory but keeps sibling sources", () =>
+  Effect.gen(function* () {
+    const root = yield* tmpdirScoped()
+    const fs = yield* FSUtil.Service
+    const events = yield* warnings
+    const file = path.join(root.path, "plugins", "good.ts")
+    yield* Effect.promise(() => Bun.write(path.join(root.path, "plugin"), "not a directory"))
+    yield* Effect.promise(() => Bun.write(file, ""))
+    expect(yield* PluginSourceDirectory.discover(fs, root.path)).toEqual([file])
+    expect(events).toEqual([expect.objectContaining({ message: expect.stringContaining("discovery") })])
+  }),
+)
+
+it.live("optional plugin import warns without exposing a rejection and accepts a repaired source", () =>
+  Effect.gen(function* () {
+    const root = yield* tmpdirScoped()
+    const modules = yield* PluginModule.make()
+    const events = yield* warnings
+    const load = (name: string, text: string) =>
+      Effect.gen(function* () {
+        const target = path.join(root.path, name)
+        yield* Effect.promise(() => Bun.write(target, text))
+        return yield* modules.load({ type: "add", target, options: {} }, { install: false })
+      })
+    expect(Exit.isFailure(yield* Effect.exit(load("bad.ts", 'throw new Error("secret-payload")')))).toBe(true)
+    expect(events).toEqual([expect.objectContaining({ message: expect.stringMatching(/import.*bad.ts/) })])
+    expect(JSON.stringify(events)).not.toContain("secret-payload")
+    expect(yield* load("fixed.ts", 'export default { id: "fixed", setup() {} }')).toMatchObject({ id: "fixed" })
+  }),
+)
+
+it.live("optional plugin tool failures keep sibling definitions and warn once across snapshots", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const tools = yield* Tool.Service
+    const events = yield* warnings
+    const good = {
+      name: "before",
+      input: Schema.Struct({}),
+      description: "Healthy",
+      options: { codemode: false },
+      execute: () => Effect.succeed({ content: "ok" }),
+    }
+    yield* plugins.activate([
+      {
+        id: "fixture",
+        revision: "1",
+        effect: (ctx) =>
+          ctx.tool
+            .transform((editor) => {
+              editor.add(good)
+              editor.add({
+                ...good,
+                name: "broken",
+                get input(): never {
+                  throw new Error("secret-payload")
+                },
+              })
+              editor.add({ ...good, name: "after" })
+            })
+            .pipe(Effect.asVoid),
+      },
+    ])
+    yield* plugins.awaitActivation
+    const snapshots = yield* Effect.all([tools.snapshot(), tools.snapshot()], { concurrency: 2 })
+    for (const snapshot of snapshots)
+      expect(snapshot.definitions.map((tool) => tool.name)).toEqual(["after", "before", "execute"])
+    const result = yield* snapshots[0].execute({
+      ...toolIdentity,
+      sessionID: Session.ID.make("ses_optional"),
+      call: { type: "tool-call", id: "call-after", name: "after", input: {} },
+    })
+    expect(result.content).toEqual([{ type: "text", text: "ok" }])
+    expect(events).toEqual([
+      expect.objectContaining({
+        message: expect.stringMatching(/registration.*fixture.*broken/),
+        variant: "warning",
+        duration: 10_000,
+      }),
+    ])
+    expect(JSON.stringify(events)).not.toContain("secret-payload")
+  }),
+)
 
 it.live("removes a failed plugin's hooks and RPC handlers without affecting healthy plugins", () =>
   Effect.gen(function* () {

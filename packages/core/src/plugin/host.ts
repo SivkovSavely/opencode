@@ -701,8 +701,18 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
       },
     },
   }
-  return (pluginID: string): Plugin.Context => ({
+  return (pluginID: string, builtin = false): Plugin.Context => ({
     ...baseContext,
+    tool: {
+      ...baseContext.tool,
+      transform: (callback) =>
+        tools.transform((editor) =>
+          callback({
+            ...editor,
+            add: (tool) => editor.add(tool, builtin ? undefined : pluginID),
+          }),
+        ),
+    },
     event: {
       // The bus only delivers the requested types, which TypeScript cannot follow through the generic signature.
       subscribe: ((input?: { readonly types?: ReadonlyArray<string> }) => {

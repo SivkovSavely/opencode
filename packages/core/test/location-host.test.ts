@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Cause, Context, Deferred, Effect, Exit, Layer, Scope } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import { makeGlobalNode, Node } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -53,6 +53,59 @@ const locationAt = Effect.fn(function* () {
 })
 
 describe("location host", () => {
+  it.live("closing the host releases a waiter during shared initialization", () =>
+    Effect.gen(function* () {
+      const ref = yield* locationAt()
+      const started = yield* Deferred.make<void>()
+      const api = codeModeApi(() => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)))
+      const scope = yield* Scope.make()
+      const context = yield* Layer.buildWithScope(
+        AppNodeBuilder.build(LocationServiceMap.node, api.replacements),
+        scope,
+      )
+      const locations = Context.get(context, LocationServiceMap.Service)
+      const waiter = yield* Effect.scoped(locations.contextEffect(ref)).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      yield* Scope.close(scope, Exit.void)
+      const exit = yield* Fiber.await(waiter)
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+    }),
+  )
+
+  it.live("retries a failed shared initializer on explicit reload", () =>
+    Effect.gen(function* () {
+      const ref = yield* locationAt()
+      let fail = true
+      const api = codeModeApi(() => (fail ? Effect.die(new Error("temporary failure")) : Effect.void))
+      const context = yield* Layer.build(AppNodeBuilder.build(LocationServiceMap.node, api.replacements))
+      const locations = Context.get(context, LocationServiceMap.Service)
+      expect(Exit.isFailure(yield* Effect.exit(locations.contextEffect(ref)))).toBe(true)
+      fail = false
+      yield* locations.reload
+      yield* locations.contextEffect(ref)
+      expect(api.state.acquired).toBe(2)
+    }),
+  )
+
+  it.live("cancelling a cold waiter leaves shared initialization available to another", () =>
+    Effect.gen(function* () {
+      const ref = yield* locationAt()
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const api = codeModeApi(() => Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release))))
+      const context = yield* Layer.build(AppNodeBuilder.build(LocationServiceMap.node, api.replacements))
+      const locations = Context.get(context, LocationServiceMap.Service)
+      const read = Effect.scoped(locations.contextEffect(ref))
+      const first = yield* read.pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      const second = yield* read.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Fiber.interrupt(first)
+      yield* Deferred.succeed(release, undefined)
+      expect(Context.get(yield* Fiber.join(second), Location.Service).directory).toBe(ref.directory)
+      expect(api.state.acquired).toBe(1)
+    }),
+  )
+
   it.live("does not build Location globals until a Location actually boots", () =>
     Effect.gen(function* () {
       const api = codeModeApi(() => Effect.void)

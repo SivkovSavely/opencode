@@ -1,4 +1,4 @@
-import { createMemo } from "solid-js"
+import { createMemo, onCleanup } from "solid-js"
 import { useCommand, type CommandOption } from "@/shell/commands/command"
 import { useLanguage } from "@/runtime/i18n/language"
 import { DialogSelectModel } from "@/providers/models/select-dialog"
@@ -12,7 +12,6 @@ import { useSessionLayout } from "@/session/session-layout"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { useData } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
-import { formatServerError } from "@/runtime/server/errors"
 import { showToast } from "@/shell/notifications/toast"
 import { toaster } from "@opencode/ui/toast"
 import { createConfigReloadState, transitionConfigReload, type ConfigReloadEvent } from "@/composer/reload-machine"
@@ -61,9 +60,7 @@ export const useComposerCommands = (input: { model?: ModelSelection } = {}) => {
     composerSecrets.open(secretScopeKey(params.id, workspace().directory), { mode: "add", name: initialName })
   }
 
-  // Mirrors the TUI's `/reload`. The server rebuilds every loaded location and announces the changed agents,
-  // commands, models and skills, so the data layer refreshes them without restarting the app.
-  // The result still reports after this composer unmounts: toasts are app-wide.
+  const reload = new AbortController()
   let reloadState = createConfigReloadState()
   let reloadToast: number | undefined
 
@@ -72,17 +69,26 @@ export const useComposerCommands = (input: { model?: ModelSelection } = {}) => {
     reloadState = next.state
     next.effects.forEach((effect) => {
       if (effect.type === "reload.run")
-        return void sdk.api.location.reload().then(
+        return void sdk.api.location.reload({ signal: reload.signal }).then(
           () => reloadConfig({ type: "reload.succeeded", attempt: effect.attempt }),
-          (cause: unknown) => reloadConfig({ type: "reload.failed", attempt: effect.attempt, cause }),
+          () => reloadConfig({ type: "reload.failed", attempt: effect.attempt }),
         )
 
-      if (effect.type === "toast.pending.show")
+      if (effect.type === "refresh.run")
+        return void data.location.refreshCatalogs(reload.signal).then(
+          () => reloadConfig({ type: "refresh.succeeded", attempt: effect.attempt }),
+          () => reloadConfig({ type: "refresh.failed", attempt: effect.attempt }),
+        )
+
+      if (effect.type === "toast.pending.show") {
+        if (reloadToast !== undefined) toaster.dismiss(reloadToast)
+
         return void (reloadToast = showToast({
           variant: "loading",
           title: language.t("command.config.reload.pending"),
           persistent: true,
         }))
+      }
 
       if (effect.type === "toast.pending.dismiss") {
         if (reloadToast !== undefined) toaster.dismiss(reloadToast)
@@ -94,13 +100,26 @@ export const useComposerCommands = (input: { model?: ModelSelection } = {}) => {
       if (effect.type === "toast.succeeded")
         return void showToast({ variant: "success", title: language.t("command.config.reload.done") })
 
-      showToast({
-        variant: "error",
-        title: language.t("command.config.reload.failed"),
-        description: formatServerError(effect.cause, language.t),
-      })
+      if (effect.type === "toast.stale")
+        return void (reloadToast = showToast({
+          variant: "error",
+          title: language.t("command.config.reload.stale"),
+          actions: [
+            {
+              label: language.t("common.retry"),
+              onClick: () => reloadConfig({ type: "refresh.retry", attempt: effect.attempt }),
+            },
+          ],
+        }))
+
+      showToast({ variant: "error", title: language.t("command.config.reload.failed") })
     })
   }
+
+  onCleanup(() => {
+    reloadConfig({ type: "disposed" })
+    reload.abort()
+  })
 
   const settings = useSettings()
   const mobile = createMediaQuery("(max-width: 767px)")

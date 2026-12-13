@@ -64,6 +64,8 @@
 
 ## F050
 
+T18 Q7 implementation: native Location reload with fresh local validation, shared read retry, idle admission, safe HTTP errors and Web catalog refresh. Optional discovery and registration failures are isolated. No transactional rollback guarantee. Isolated checks: 10 optional tool, 20 Location, 46 HTTP/coordinator/schedule/OAuth and four client cases passed; focused Server/Core noEmit and generated checks passed. App retains 72 baseline TS2883 diagnostics. Mounted draft/caret and exhaustive cross-directory races not independently exercised.
+
 **Configuration reload, shared initialization and optional tool failures** · **Partial: preserve native hot updates; Q7 requires idle native reload. Validate before replacement and preserve previous valid state where possible. Report failures accurately, protect durable work and authorization, refresh clients and isolate optional tool failures without transactional infrastructure.**
 
 - **V1:** `b21d813cac`, `ae5dc5b5c1`, `6aafba5b63`, `397fe03cc5`, `67a1a41a38`; `opencode/src/{tool/registry,server/global-lifecycle,effect/{instance-state,scoped-initializer},config/config}.ts`, `app/src/{context/server-sync.tsx,utils/server-protocol.ts}`. F050-R01 through F050-R25.

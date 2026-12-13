@@ -3,6 +3,7 @@ export * as PluginSourceDirectory from "./source-directory.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Effect, Option } from "effect"
 import path from "path"
+import { skipped } from "./optional.js"
 
 export const names = ["plugin", "plugins"] as const
 
@@ -12,7 +13,9 @@ export const discover = Effect.fn("PluginSourceDirectory.discover")(function* (
 ) {
   const children = (yield* Effect.forEach(names, (source) =>
     fs.readDirectoryEntries(path.join(directory, source)).pipe(
-      Effect.orElseSucceed(() => []),
+      Effect.catch((error) =>
+        error.reason._tag === "NotFound" ? Effect.succeed([]) : skipped("discovery", source).pipe(Effect.as([])),
+      ),
       Effect.map((entries) => entries.map((entry) => ({ ...entry, target: path.join(directory, source, entry.name) }))),
     ),
   ))

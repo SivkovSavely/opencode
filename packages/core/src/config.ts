@@ -49,6 +49,8 @@ export function parseInline(text: string): Option.Option<Document> {
 export type IntegrationResult = ConfigIntegration.IntegrationResult
 
 export interface Interface {
+  /** Re-read local inputs without publishing changes or refreshing remote integrations. */
+  readonly validate?: Effect.Effect<void>
   /** Returns location config documents and discovery sources from lowest to highest priority. */
   readonly entries: () => Effect.Effect<Entry[]>
   /** Compatibility roots consumed by internal compatibility plugins. */
@@ -169,6 +171,11 @@ export const layer = (options?: Options) =>
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
       const reloadLock = Semaphore.makeUnsafe(1)
       const updateLock = Semaphore.makeUnsafe(1)
+      interface Inputs {
+        references: Set<string>
+        documents: Map<string, Info>
+        validate: boolean
+      }
       const parseInfo = Effect.fn("Config.parseInfo")(function* (text: string, source: string) {
         const errors: ParseError[] = []
         const input: unknown = parse(text, errors, { allowTrailingComma: true })
@@ -195,7 +202,7 @@ export const layer = (options?: Options) =>
         })
         if (result.type === "rejected") return
         const info = Option.getOrUndefined(decodeInfo(result.encoded))
-        if (info) return info
+        if (info) return { info, invalid: result.diagnostics.some((item) => item.kind === "invalid") }
         yield* Effect.logWarning("configuration normalization diagnostic", {
           source,
           path: "$",
@@ -204,13 +211,41 @@ export const layer = (options?: Options) =>
         })
       })
 
-      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>) {
+      // Only a completed load replaces this snapshot. A deleted file, unlike an invalid edit, drops out.
+      let documents = new Map<string, Info>()
+      const localInfo = Effect.fnUntraced(function* (text: string, source: string, inputs: Inputs) {
+        const result = yield* parseInfo(text, source)
+        const invalid = !result || result.invalid
+        if (inputs.validate && invalid) return yield* Effect.die(new Error("Invalid configuration"))
+        const info = invalid ? (documents.get(source) ?? result?.info) : result.info
+        if (info) inputs.documents.set(source, info)
+        return info
+      })
+
+      const loadFile = Effect.fnUntraced(function* (filepath: string, inputs: Inputs) {
         if (yield* candidate(filepath)) return
-        const text = yield* fs.readFileStringSafe(filepath)
+        const text = yield* fs.readFileString(filepath).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound",
+            () => Effect.undefined,
+          ),
+          Effect.catchIf(FSUtil.isAccessDenied, () =>
+            inputs.validate ? Effect.die(new Error("Invalid configuration")) : Effect.succeed(documents.get(filepath)),
+          ),
+        )
         if (text === undefined) return
-        references.add(filepath)
-        const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text, references })
-        const info = yield* parseInfo(substituted, filepath)
+        inputs.references.add(filepath)
+        if (typeof text !== "string") {
+          inputs.documents.set(filepath, text)
+          return new Document({ type: "document", path: AbsolutePath.make(filepath), info: text })
+        }
+        const substituted = yield* ConfigVariable.substitute({
+          type: "path",
+          path: filepath,
+          text,
+          references: inputs.references,
+        })
+        const info = yield* localInfo(substituted, filepath, inputs)
         if (!info) return
         return new Document({ type: "document", path: AbsolutePath.make(filepath), info })
       })
@@ -241,11 +276,11 @@ export const layer = (options?: Options) =>
             references,
           }).pipe(
             Effect.flatMap((text) => parseInfo(text, entry.origin)),
-            Effect.map((info) =>
-              info
+            Effect.map((result) =>
+              result
                 ? new ConfigIntegration.WellKnownDocument({
                     type: "document",
-                    info,
+                    info: result.info,
                     integrationID: entry.integrationID,
                   })
                 : undefined,
@@ -286,10 +321,7 @@ export const layer = (options?: Options) =>
         return ManagedPolicy.decision(lockdown, "integration.use", resource) !== "deny"
       })
 
-      const loadPreferences = Effect.fn("Config.loadPreferences")(function* (
-        plist: AbsolutePath,
-        references: Set<string>,
-      ) {
+      const loadPreferences = Effect.fn("Config.loadPreferences")(function* (plist: AbsolutePath, inputs: Inputs) {
         if (yield* candidate(plist)) return []
         const result = yield* processes
           .run(ChildProcess.make("/usr/bin/plutil", ["-convert", "json", "-o", "-", plist], { stdin: "ignore" }), {
@@ -298,8 +330,10 @@ export const layer = (options?: Options) =>
           .pipe(Effect.flatMap(AppProcess.requireSuccess), Effect.option)
         if (Option.isNone(result)) {
           yield* Effect.logWarning("failed to convert managed preferences", { source: plist })
+          if (inputs.validate) return yield* Effect.die(new Error("Invalid configuration"))
           return []
         }
+        const references = inputs.references
         references.add(plist)
         const text = yield* ConfigVariable.substitute({
           type: "virtual",
@@ -308,29 +342,30 @@ export const layer = (options?: Options) =>
           text: ConfigDiscovery.stripPreferenceMetadata(result.value.stdout.toString()),
           references,
         })
-        const info = yield* parseInfo(text, plist)
+        const info = yield* localInfo(text, plist, inputs)
         return info ? [new Document({ type: "document", path: plist, info })] : []
       })
 
-      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, references: Set<string>) {
+      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, inputs: Inputs) {
         if (yield* candidate(directory)) return []
         return [
-          ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
-            loadFile(path.join(directory, file), references),
-          ).pipe(Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)))),
+          ...(yield* Effect.forEach(ConfigDiscovery.names, (file) => loadFile(path.join(directory, file), inputs)).pipe(
+            Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)),
+          )),
           new Directory({ type: "directory", path: directory }),
         ]
       })
 
-      const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
+      const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources, current?: readonly Entry[]) {
         const references = new Set<string>()
-        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, references)).pipe(
+        const inputs = { references, documents: new Map<string, Info>(), validate: current !== undefined }
+        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, inputs)).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.filter((entry): entry is Document => entry !== undefined)),
         )
 
         const explicit = sources.explicit
-          ? yield* loadFile(sources.explicit, references).pipe(
+          ? yield* loadFile(sources.explicit, inputs).pipe(
               Effect.map((config) => (config ? [config] : [])),
               Effect.orDie,
             )
@@ -344,7 +379,7 @@ export const layer = (options?: Options) =>
                 text: options.content,
                 references,
               }).pipe(
-                Effect.flatMap((text) => parseInfo(text, "OPENCODE_CONFIG_CONTENT")),
+                Effect.flatMap((text) => localInfo(text, "OPENCODE_CONFIG_CONTENT", inputs)),
                 Effect.map((info) => (info ? [new Document({ type: "document", info })] : [])),
                 Effect.orDie,
               )
@@ -355,8 +390,8 @@ export const layer = (options?: Options) =>
         // in reverse load order, so managed policies split off and load first
         // to keep final file-based authority.
         const managed = [
-          ...(sources.system?.present ? yield* loadDirectory(sources.system.path, references).pipe(Effect.orDie) : []),
-          ...(sources.preferences ? yield* loadPreferences(sources.preferences, references).pipe(Effect.orDie) : []),
+          ...(sources.system?.present ? yield* loadDirectory(sources.system.path, inputs).pipe(Effect.orDie) : []),
+          ...(sources.preferences ? yield* loadPreferences(sources.preferences, inputs).pipe(Effect.orDie) : []),
         ]
         const managedPolicies = managed
           .flatMap((entry) =>
@@ -380,11 +415,11 @@ export const layer = (options?: Options) =>
         // their settings, and since policies evaluate earliest-loaded first, only managed policies outrank theirs.
         // Global entries sit below explicit and direct files; project directories rank above them.
         const globalSupplementary = sources.global
-          ? yield* loadDirectory(sources.global, references).pipe(Effect.orDie)
+          ? yield* loadDirectory(sources.global, inputs).pipe(Effect.orDie)
           : []
         const projectSupplementary = yield* Effect.forEach(
           sources.project.filter((root) => root.present),
-          (root) => loadDirectory(root.path, references),
+          (root) => loadDirectory(root.path, inputs),
         ).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.flat()),
@@ -395,7 +430,8 @@ export const layer = (options?: Options) =>
             Effect.map((allowed) => ConfigIntegration.result(document, allowed)),
           ),
         )
-        const wellknownDocuments = yield* Effect.forEach(yield* loadWellknown(references).pipe(Effect.orDie), (entry) =>
+        const remote = current ? [] : yield* loadWellknown(references).pipe(Effect.orDie)
+        const wellknownDocuments = yield* Effect.forEach(remote, (entry) =>
           supplies(lockdown, entry.integrationID).pipe(
             Effect.map((allowed) =>
               allowed
@@ -413,7 +449,8 @@ export const layer = (options?: Options) =>
         const below = [
           ...managedPolicies,
           ...integrated.map((result) => result.document),
-          ...wellknownDocuments.flat(),
+          ...(current?.filter((entry) => entry instanceof ConfigIntegration.WellKnownDocument) ??
+            wellknownDocuments.flat()),
           ...globalSupplementary,
           ...explicit,
           ...direct,
@@ -428,10 +465,11 @@ export const layer = (options?: Options) =>
           : undefined
         const effective = overlay ? { ...sources, project: [...sources.project, overlay] } : sources
         return {
+          documents: inputs.documents,
           integrationResults: new Map(integrated.map((result) => [result.document.integrationID, result])),
           configs: [
             ...below,
-            ...(overlay?.present ? yield* loadDirectory(overlay.path, references).pipe(Effect.orDie) : []),
+            ...(overlay?.present ? yield* loadDirectory(overlay.path, inputs).pipe(Effect.orDie) : []),
             ...above,
           ],
           sources: effective,
@@ -440,7 +478,9 @@ export const layer = (options?: Options) =>
       })
 
       const initial = yield* ConfigDiscovery.discover(options)
-      let { configs, isInput, sources, integrationResults } = yield* load(initial)
+      const loaded = yield* load(initial)
+      documents = loaded.documents
+      let { configs, isInput, sources, integrationResults } = loaded
       const updates = yield* PubSub.unbounded<Watcher.Update>()
       const reloads = yield* PubSub.sliding<void>(1)
       // Readiness rescans recover writes made before a watch attached.
@@ -476,6 +516,7 @@ export const layer = (options?: Options) =>
 
       const reloadUnlocked = Effect.fn("Config.reload")(function* () {
         const next = yield* load(yield* ConfigDiscovery.discover(options))
+        documents = next.documents
         isInput = next.isInput
         integrationResults = next.integrationResults
         yield* reconcile(next.sources)
@@ -551,7 +592,12 @@ export const layer = (options?: Options) =>
           const candidates = ConfigDiscovery.names.map((name) => path.join(directory, name))
           const filepath =
             (yield* Effect.filter(candidates, fs.isFile)).at(-1) ?? path.join(directory, "opencode.jsonc")
-          const text = (yield* fs.readFileStringSafe(filepath)) ?? "{}\n"
+          const text = yield* fs.readFileString(filepath).pipe(
+            Effect.catchIf(
+              (error) => error.reason._tag === "NotFound",
+              () => Effect.succeed("{}\n"),
+            ),
+          )
           const updated = yield* Effect.try({
             try: () => applyPatch(text, patch),
             catch: (cause) => new FSUtil.FileSystemError({ method: "config.update", cause }),
@@ -566,6 +612,13 @@ export const layer = (options?: Options) =>
       )
 
       return Service.of({
+        validate: reloadLock.withPermit(
+          ConfigDiscovery.discover(options).pipe(
+            Effect.flatMap((sources) => load(sources, configs)),
+            Effect.provide(context),
+            Effect.asVoid,
+          ),
+        ),
         entries: Effect.fnUntraced(function* () {
           return configs
         }),
@@ -671,7 +724,8 @@ function applyAgentModelPatch(text: string, id: string, model: string | null) {
           : withoutModel
       return pruneEmptyObjectPath(withoutVariant, [root, id])
     }, text)
-    if (id === "title" && typeof parsed.small_model === "string") return editConfigJson(cleared, ["agents", "title"], {})
+    if (id === "title" && typeof parsed.small_model === "string")
+      return editConfigJson(cleared, ["agents", "title"], {})
     return cleared
   }
 

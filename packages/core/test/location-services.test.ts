@@ -1,4 +1,6 @@
 import { describe, expect } from "bun:test"
+import { chmod, unlink } from "node:fs/promises"
+import path from "node:path"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Scope, Tracer } from "effect"
 import { TestClock } from "effect/testing"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -26,9 +28,10 @@ import { tmpdirScoped } from "./fixture/tmpdir"
 import { it } from "./lib/effect"
 
 // Counts every instance the map opens and closes, default and private alike.
-function host() {
+function host(options?: Config.Options) {
   const state = { opened: 0, closed: 0 }
   const replacements = [
+    ...(options ? [Config.node.replace(Config.configured(options))] : []),
     Global.node.replace(tempGlobalLayer),
     Watcher.node.replace(Watcher.configured({ enabled: false })),
     offlineModels,
@@ -61,6 +64,101 @@ const plain: LocationServiceMap.PrivateBuild = (ref, _key, resolved) => Instance
 const boot = (layer: Layer.Layer<Instance.Services, Instance.Error>) => Effect.scoped(Layer.build(layer))
 
 describe("location services", () => {
+  it.live("rejects reload before eviction while a private boot is in flight", () =>
+    Effect.gen(function* () {
+      const ref = yield* locationAt()
+      const fixture = host({ system: false })
+      const locations = Context.get(yield* Layer.build(fixture.layer), LocationServiceMap.Service)
+      yield* boot(locations.get(ref))
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const privates = yield* register(locations, (at, key, resolved) =>
+        Layer.unwrap(
+          Effect.gen(function* () {
+            if (yield* Deferred.succeed(started, undefined)) yield* Deferred.await(release)
+            return plain(at, key, resolved)
+          }),
+        ),
+      )
+      const pending = yield* boot(privates.get(ref, "a")).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      const exit = yield* Effect.exit(locations.reload).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      yield* Fiber.join(pending)
+      expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain("Location reload busy")
+      expect(fixture.state).toEqual({ opened: 2, closed: 0 })
+      yield* locations.reload
+      expect(fixture.state).toEqual({ opened: 4, closed: 2 })
+    }),
+  )
+
+  const withPermissions = process.platform === "win32" || process.getuid?.() === 0 ? it.live.skip : it.live
+  withPermissions("retains unreadable project config but accepts deletion", () =>
+    Effect.gen(function* () {
+      const ref = yield* locationAt()
+      const file = path.join(ref.directory, "opencode.json")
+      yield* Effect.promise(() => Bun.write(file, '{"shell":"working"}'))
+      const fixture = host({ system: false })
+      const locations = Context.get(yield* Layer.build(fixture.layer), LocationServiceMap.Service)
+      const config = Context.get(yield* boot(locations.get(ref)), Config.Service)
+      if (!config.update) throw new Error("missing config update")
+      yield* Effect.promise(() => chmod(file, 0))
+      yield* config.update({ shell: "global" })
+      const exit = yield* Effect.exit(locations.reload)
+      expect(Config.latest(yield* config.entries(), "shell")).toBe("working")
+      expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain("Invalid configuration")
+      expect(fixture.state).toEqual({ opened: 1, closed: 0 })
+      yield* Effect.promise(() => unlink(file))
+      yield* locations.reload
+      const fresh = Context.get(yield* boot(locations.get(ref)), Config.Service)
+      expect(Config.latest(yield* fresh.entries(), "shell")).toBe("global")
+    }),
+  )
+
+  it.live("validates private and default config before retiring any Location", () =>
+    Effect.gen(function* () {
+      const first = yield* locationAt()
+      const second = yield* locationAt()
+      const fixture = host({ system: false })
+      const locations = Context.get(yield* Layer.build(fixture.layer), LocationServiceMap.Service)
+      const privates = yield* register(locations, plain)
+      const file = path.join(second.directory, "opencode.jsonc")
+      yield* Effect.promise(() => Bun.write(file, '{"shell":"working"}'))
+      yield* boot(locations.get(first))
+      const read = () => boot(privates.get(second, "a")).pipe(Effect.map((ctx) => Context.get(ctx, Config.Service)))
+      const config = yield* read()
+      expect(Config.latest(yield* config.entries(), "shell")).toBe("working")
+      for (const text of ['{"shell":', '{"permission":42}']) {
+        yield* Effect.promise(() => Bun.write(file, text))
+        const exit = yield* Effect.exit(locations.reload)
+        expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain("Invalid configuration")
+        expect(fixture.state).toEqual({ opened: 2, closed: 0 })
+        expect(yield* read()).toBe(config)
+      }
+      yield* Effect.promise(() => Bun.write(file, '{"shell":"fixed",}'))
+      yield* locations.reload
+      expect(fixture.state).toEqual({ opened: 4, closed: 2 })
+      const replacement = yield* read()
+      expect(Config.latest(yield* replacement.entries(), "shell")).toBe("fixed")
+    }),
+  )
+
+  it.live("keeps working project settings during a hot rescan of malformed input", () =>
+    Effect.gen(function* () {
+      const ref = yield* locationAt()
+      const file = path.join(ref.directory, "opencode.json")
+      yield* Effect.promise(() => Bun.write(file, '{"shell":"working"}'))
+      const locations = Context.get(yield* Layer.build(host({ system: false }).layer), LocationServiceMap.Service)
+      const config = Context.get(yield* boot(locations.get(ref)), Config.Service)
+      if (!config.update) throw new Error("missing config update")
+      yield* Effect.promise(() => Bun.write(file, "{"))
+      yield* config.update({ shell: "global" })
+      expect(Config.latest(yield* config.entries(), "shell")).toBe("working")
+      yield* Effect.promise(() => Bun.write(file, "{}"))
+      yield* config.update({ shell: "global" })
+      expect(Config.latest(yield* config.entries(), "shell")).toBe("global")
+    }),
+  )
+
   it.live("closes a Location invalidated while borrowed when the host closes", () =>
     Effect.gen(function* () {
       // Created before the host so its cleanup runs after the host closes.

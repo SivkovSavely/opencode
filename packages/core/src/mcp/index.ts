@@ -37,6 +37,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { httpFetch } from "@opencode/util/effect/app-node-platform"
 import { Credential } from "../credential.js"
 import { Bus } from "../bus.js"
+import { LocationReload } from "../location-reload.js"
 import { Environment } from "../environment/index.js"
 import { Flag } from "../flag.js"
 import { Form } from "../form.js"
@@ -496,6 +497,7 @@ export const layer = (options?: Options) =>
       const skills = yield* Flag.enabled("mcp_skills")
       const apps = yield* Flag.enabled("mcp_apps")
       const bus = yield* Bus.Service
+      const reload = yield* Effect.serviceOption(LocationReload.Service)
       const forms = yield* Form.Service
       const integration = yield* Integration.Service
       const credentials = yield* Credential.Service
@@ -727,6 +729,7 @@ export const layer = (options?: Options) =>
                 Effect.uninterruptibleMask((restore) =>
                   Effect.gen(function* () {
                     const caller = yield* Effect.scope
+                    if (reload._tag === "Some") yield* restore(reload.value.authorize)
                     const attempt = yield* Effect.suspend(() => {
                       if (!current() || entry.authorization)
                         return Effect.fail(new Error(`MCP authorization is already active or obsolete: ${name}`))
@@ -1896,6 +1899,7 @@ export function configured(options?: Options) {
       Location.node,
       Environment.node,
       Bus.node,
+      LocationReload.node,
       Form.node,
       Integration.node,
       Credential.node,

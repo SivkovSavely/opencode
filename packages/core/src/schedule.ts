@@ -1040,7 +1040,7 @@ const layer = Layer.effect(
           ).pipe(Effect.andThen(notify(rows[0]?.session_id))),
         { discard: true, concurrency: 4 },
       )
-    }, Effect.withSpan("Schedule.tick"))
+    }, Effect.withSpan("Schedule.tick"), execution.activity)
 
     const tick = Effect.flatMap(Clock.currentTimeMillis, tickAt)
 

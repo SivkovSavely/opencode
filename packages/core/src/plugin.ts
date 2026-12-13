@@ -84,7 +84,7 @@ const layer = Layer.effect(
           release: holdUnsafe(),
         })
       })
-      const host = makeHost(plugin.id)
+      const host = makeHost(plugin.id, plugin.source?.type === "builtin")
       const exit = yield* Effect.suspend(() => plugin.effect(host)).pipe(
         grouped,
         inherit,
