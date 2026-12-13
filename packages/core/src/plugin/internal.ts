@@ -104,6 +104,7 @@ import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
 import { CancelTool } from "../tool/plugin/cancel.js"
 import { SessionSearchTools } from "../tool/plugin/session-search.js"
 import { SessionControlTool } from "../tool/plugin/session-control.js"
+import { SessionWatchTool } from "../tool/plugin/session-watch.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
@@ -276,6 +277,7 @@ const pre = [
   SessionInterruptTool.Plugin,
   SessionSearchTools.Plugin,
   SessionControlTool.Plugin,
+  SessionWatchTool.Plugin,
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,

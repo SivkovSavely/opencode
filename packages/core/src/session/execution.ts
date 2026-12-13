@@ -18,6 +18,10 @@ import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { SessionSynthetic } from "./synthetic.js"
+import { SessionWatch } from "./watch.js"
+import { SessionWatchDelivery } from "./watch-delivery.js"
+import { AfterCommit } from "../database/after-commit.js"
+import { LocationServiceMap } from "../location-service-map.js"
 import { toSessionError } from "./to-session-error.js"
 import { SessionExecutionStore } from "./execution/store.js"
 import { RecoveryTrace } from "./execution/recovery-trace.js"
@@ -80,7 +84,9 @@ export interface Interface {
     messageID: SessionMessage.ID,
     guard?: Effect.Effect<boolean>,
     notifications?: Semaphore.Semaphore,
+    authorize?: Effect.Effect<boolean>,
   ) => Effect.Effect<boolean, SessionRunner.RunError>
+  readonly deliverWatches?: Effect.Effect<void>
   readonly recoverChild: (
     promptID: SessionMessage.ID,
     repair?: RecoveryRepair,
@@ -380,6 +386,27 @@ export const layer = Layer.effect(
       current.fence === permit.fence + 1 &&
       current.state === "cancelled" &&
       !current.desired_active
+    const capture = Effect.fnUntraced(function* (
+      permit: SessionExecutionStore.Permit,
+      event: "completed" | "failed" | "cancelled",
+    ) {
+      const source = { sessionID: permit.session_id, executionID: permit.id }
+      yield* SessionWatch.capture(db, { ...source, event }).pipe(Effect.orDie)
+      yield* SessionWatch.capture(db, { ...source, event: "idle" }).pipe(Effect.orDie)
+    })
+    const cancelBeforeStart = (record: SessionExecutionStore.Record): Effect.Effect<boolean> =>
+      db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              if (!(yield* ownership.cancelBeforeStart(record))) return false
+              yield* capture(record, "cancelled")
+              yield* AfterCommit.add(deliverWatches)
+              return true
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
     const settleOnCommit = (permit: SessionExecutionStore.Permit, state: SessionExecutionStore.Record["state"]) => ({
       commit: () =>
         Effect.gen(function* () {
@@ -397,6 +424,7 @@ export const layer = Layer.effect(
           }
           if (state !== "parked" && state !== "recovery_needed")
             yield* store.release(permit.session_id, wakeThrough.get(permit.session_id))
+          if (state === "completed" || state === "failed" || state === "cancelled") yield* capture(permit, state)
         }),
     })
     const runRecovery = (
@@ -797,7 +825,7 @@ export const layer = Layer.effect(
             const permit = permits.get(sessionID)
             if (!permit) {
               const pending = pendingStarts.get(sessionID)
-              if (reason === "user" && pending && (yield* ownership.cancelBeforeStart(pending))) {
+              if (reason === "user" && pending && (yield* cancelBeforeStart(pending))) {
                 yield* cancelDescendants(sessionID)
                 return
               }
@@ -887,6 +915,7 @@ export const layer = Layer.effect(
                 publishTerminal(bus, sessionID, outcome, commit),
               )
               published()
+              if (state !== "parked" && state !== "recovery_needed") yield* deliverWatches
               return
             }
             // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
@@ -898,6 +927,7 @@ export const layer = Layer.effect(
               publishTerminal(bus, sessionID, outcome, settlement.commit),
             )
             published()
+            yield* deliverWatches
             // Post-commit delivery is best effort: a retained outbox marker is recovered on the
             // next restart, and a delivery defect must not fail the settled hook.
             yield* settlement.deliver.pipe(
@@ -994,7 +1024,7 @@ export const layer = Layer.effect(
       discardWorker: (sessionID) =>
         Effect.gen(function* () {
           const row = yield* ownership.read(sessionID)
-          if (row && (yield* ownership.cancelBeforeStart(row))) yield* openGate(sessionID)
+          if (row && (yield* cancelBeforeStart(row))) yield* openGate(sessionID)
           adopted.delete(sessionID)
         }),
       adoptWorker: (sessionID, repair, prepare) =>
@@ -1095,7 +1125,7 @@ export const layer = Layer.effect(
                     if (!(yield* ownership.cancel(permit))) return
                   } else if (record.state === "completed") {
                     if (!(yield* children.result(link))) return
-                  } else if (!(yield* ownership.cancelBeforeStart(record))) return
+                  } else if (!(yield* cancelBeforeStart(record))) return
                   yield* retire
                   return { local: permit !== undefined }
                 }),
@@ -1160,7 +1190,14 @@ export const layer = Layer.effect(
       })
     // Recovery may reuse an execution ID, but not its ownership fence.
     const generation = (permit: SessionExecutionStore.Permit) => `${permit.id}:${permit.owner}:${permit.fence}`
+    const locations = yield* Effect.serviceOption(LocationServiceMap.Service)
+    const deliverWatches: Effect.Effect<void> = locations._tag === "None" ? Effect.void : SessionWatchDelivery.make(
+      db, inbox, scope, locations.value,
+      (id) => phase === "running" && !gates.has(id) && !failedSettlements.has(id),
+      (...args) => service.notify(...args),
+    ).kick
     const service: Interface = Service.of({
+      deliverWatches,
       startupTrace,
       ...workerRecovery,
       captureCleanup,
@@ -1323,7 +1360,7 @@ export const layer = Layer.effect(
           ),
         ),
       awaitPrepared,
-      notify: (sessionID, messageID, guard, notifications) =>
+      notify: (sessionID, messageID, guard, notifications, authorize) =>
         Effect.suspend(() => {
           const lock = noticeLocks.get(sessionID) ?? Semaphore.makeUnsafe(1)
           noticeLocks.set(sessionID, lock)
@@ -1345,6 +1382,8 @@ export const layer = Layer.effect(
                     const pending = yield* SessionInbox.find(db, messageID)
                     if (!pending || pending.sessionID !== sessionID || pending.type !== "synthetic") return
                     if (guard && !(yield* guard)) return
+                    // Recheck after all admission waits, outside the SQL-only start guard.
+                    if (authorize && !(yield* authorize)) return
                     yield* requireRunning
                     return () => {
                       notices.set(sessionID, { id: messageID, guard })
@@ -1682,6 +1721,7 @@ export const node = makeGlobalNode({
     Job.node,
     SessionInbox.node,
     SessionQueueRuntime.node,
+    LocationServiceMap.node,
   ],
 })
 

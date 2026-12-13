@@ -1680,6 +1680,7 @@ export const layer = (options?: Options) =>
           ).pipe(Effect.forkIn(scope))
         }).pipe(
           trace?.track("sweep") ?? unchanged,
+          Effect.tap(() => execution.deliverWatches ?? Effect.void),
           Effect.onExit((exit) =>
             Exit.isFailure(exit)
               ? execution.deferRecovery(

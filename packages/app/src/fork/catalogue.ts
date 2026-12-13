@@ -220,12 +220,12 @@ export const copy = {
   "fork.F036.usage":
     "In Web or TUI, type @model: and pick an available @model:provider/model, then use @variant: to pick a supported effort such as @variant:high. Omit the variant to allow inheritance or select @variant:default to clear named effort. Type $ and select a Skill such as $audit. Skill access requires permission.\nUse the regular pickers for session preferences. A plain steer can inherit the running selection unless you deliberately changed it in Web. Queued work captures saved or explicit choices instead. Requires a compatible server.",
 
-  "fork.F040.title": "Control an independent session",
+  "fork.F040.title": "Control or watch an independent session",
   "fork.F040.upstream": "v2.5.1 has no built-in tool for controlling another local session.",
   "fork.F040.change":
-    "The session_control tool can create a draft, enqueue or steer input, cancel a recorded execution, and read session status or recent messages. Mutations require tracked execution and approval; this does not add session watches.",
+    "An authorized agent can start independent work and watch for completion, failure or cancellation without polling. Watches cover current or future work, not past results. Mutations require tracked execution and approval outside managed mode.",
   "fork.F040.usage":
-    'Ask the agent to call session_control with action "create" for a draft, or "prompt" with a sessionID and prompt to enqueue work. Use "steer" for safe-boundary input, "status" or "read" to inspect, and "cancel" to cancel the target execution. For retryable mutations, reuse the same requestID and arguments.',
+    'Ask the agent to call session_control with action "create" for a draft, or "prompt" with a sessionID and prompt to enqueue work. Use "steer" for safe-boundary input, "status" or "read" to inspect, and "cancel" to cancel the target execution. For retries, reuse the same requestID and arguments. Call session_watch with the other sessionID for one automatic notification, or set delivery to "record" to keep a result without waking the caller. Use session_watch_manage to list, inspect or cancel watches.',
 
   "fork.F006.title": "Manage queued prompts and steering",
   "fork.F006.upstream":

@@ -53,6 +53,10 @@ import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
+import { SessionWatch } from "@opencode/core/session/watch"
+import { SessionWatchNoticeTable } from "@opencode/core/session/watch.sql"
+import { PersistentPty } from "@opencode/core/persistent-pty"
+import { disabledPersistentPtyLayer } from "./fixture/persistent-pty"
 import path from "node:path"
 import { readFileSync } from "node:fs"
 import { BlobStore } from "@opencode/core/blob-store"
@@ -141,6 +145,7 @@ describe("SessionExecution lifecycle", () => {
       const sessionID = Session.ID.create()
       const directory = (yield* tmpdirScoped()).path
       yield* seedSessions(database, [sessionID])
+      yield* watch(database, sessionID)
       yield* database.db.update(SessionTable).set({ directory }).where(eq(SessionTable.id, sessionID)).run()
       const result = yield* Effect.exit(execution.resume(sessionID))
       yield* execution.awaitIdle(sessionID)
@@ -153,6 +158,7 @@ describe("SessionExecution lifecycle", () => {
       const terminals = events.filter((event) => /^session\.execution\.(failed|succeeded|interrupted)\b/.test(event.type))
       expect(terminals).toHaveLength(1)
       expect(terminals[0]?.type).toStartWith("session.execution.failed")
+      expect(yield* notices(database)).toMatchObject([{ event: "failed" }, { event: "idle" }])
       expect(terminals[0]?.data.error).toEqual({
         type: "session.setup",
         message: "Session setup failed before model execution",
@@ -1313,12 +1319,56 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  testEffect(
+    AppNodeBuilder.build(LayerNode.group([Database.node, Session.node]), [
+      offlineModels,
+      PersistentPty.node.replace(disabledPersistentPtyLayer),
+      Config.node.replace(Config.testLayer([])),
+      Watcher.node.replace(Watcher.configured({ enabled: false })),
+    ]),
+  ).live("watch capture uses direct shell exit without a runner settlement", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessions = yield* Session.Service
+      const directory = AbsolutePath.make((yield* tmpdirScoped()).path)
+      const session = yield* sessions.create({ location: Location.Ref.make({ directory }) })
+      yield* watch(database, session.id)
+      yield* sessions.shell({ sessionID: session.id, command: "exit 7" })
+      expect(yield* notices(database)).toMatchObject([{ event: "failed" }, { event: "idle" }])
+      yield* sessions.shell({ sessionID: session.id, command: "exit 0" })
+      expect((yield* notices(database)).map((row) => row.event)).toEqual(["completed", "failed", "idle", "idle"])
+      expect(yield* database.db.select().from(SessionExecutionTable)).toEqual([])
+    }),
+  )
+
+  it.effect("watch capture rolls back terminal settlement when the idle notice fails", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const id = Session.ID.make("ses_watch_rollback")
+      yield* seedSessions(database, [id])
+      yield* watch(database, id)
+      yield* database.db.run(sql`CREATE TRIGGER reject_watch_idle BEFORE INSERT ON session_watch_notice
+        WHEN NEW.event = 'idle' BEGIN SELECT RAISE(FAIL, 'refused idle notice'); END`)
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, () => Effect.void)
+      const execution = Context.get(context, SessionExecution.Service)
+      expect(Exit.isFailure(yield* execution.resume(id).pipe(Effect.exit))).toBe(true)
+      expect(yield* execution.runtimeStatus).toMatchObject({ settlementFailures: 1 })
+      expect((yield* claims(database))[id]).toBe(true)
+      expect(yield* database.db.select().from(SessionWatchNoticeTable)).toEqual([])
+      expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({ state: "active" })
+    }),
+  )
+
   it.effect("claims at execution start, releases on completion, and preserves through teardown", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const interrupted = Session.ID.make("ses_claim_interrupted")
       const completed = Session.ID.make("ses_claim_completed")
       yield* seedSessions(database, [interrupted, completed])
+      yield* watch(database, completed, interrupted)
+      yield* watch(database, interrupted, completed)
 
       // Each drain signals once it runs; the claim commits before the drain starts.
       const interruptedRunning = yield* Deferred.make<void>()
@@ -1364,6 +1414,15 @@ describe("SessionExecution lifecycle", () => {
           .where(eq(SessionExecutionTable.session_id, interrupted))
           .get(),
       ).toMatchObject({ state: "parked", desired_active: true })
+      const row = yield* database.db
+        .select()
+        .from(SessionExecutionTable)
+        .where(eq(SessionExecutionTable.session_id, completed))
+        .get()
+      expect(yield* notices(database)).toMatchObject([
+        { source_id: completed, execution_id: row?.id, event: "completed" },
+        { source_id: completed, execution_id: row?.id, event: "idle" },
+      ])
     }),
   )
 
@@ -1372,6 +1431,7 @@ describe("SessionExecution lifecycle", () => {
       const database = yield* Database.Service
       const sessionID = Session.ID.make("ses_claim_user_cancel")
       yield* seedSessions(database, [sessionID])
+      yield* watch(database, sessionID)
 
       const draining = yield* Deferred.make<void>()
       const scope = yield* Scope.make()
@@ -1387,6 +1447,7 @@ describe("SessionExecution lifecycle", () => {
       expect(yield* execution.interrupt(sessionID)).toBeTrue()
       yield* execution.awaitIdle(sessionID)
       expect((yield* claims(database))[sessionID]).toBe(false)
+      expect(yield* notices(database)).toMatchObject([{ event: "cancelled" }, { event: "idle" }])
       expect(yield* database.db.select().from(SessionExecutionTable).get()).toMatchObject({
         state: "cancelled",
         desired_active: false,
@@ -4098,6 +4159,26 @@ function seedInbox(
     )
     .run()
     .pipe(Effect.orDie)
+}
+
+function notices(database: Database.Interface) {
+  return database.db.select().from(SessionWatchNoticeTable).orderBy(SessionWatchNoticeTable.event).all()
+}
+
+function watch(database: Database.Interface, id: Session.ID, destination?: Session.ID) {
+  return Effect.gen(function* () {
+    const owner = destination ?? Session.ID.make(`${id}_owner`)
+    if (!destination) yield* seedSessions(database, [owner])
+    yield* SessionWatch.create(database.db, {
+      ownerID: owner,
+      sessionID: id,
+      destinationID: owner,
+      scope: "{}",
+      events: ["completed", "cancelled", "failed", "idle"],
+      mode: "persistent",
+      delivery: "record",
+    })
+  })
 }
 
 function seedSessions(

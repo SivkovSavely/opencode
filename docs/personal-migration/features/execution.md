@@ -51,7 +51,7 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 
 ## F040
 
-**Independent session control and watches**. **Disposition: T10 root control implemented; T11 watches pending.**
+**Independent session control and watches**. **Disposition: T10 root control implemented; T11 watches under validation.**
 
 `report/features/F040.md`: V1 `ce53a251a1`, `5e6aa4523c`, `66077a33e3`, `9967ef5c3d`; `O/tool/{registry,session-access,session-control,session-watch}.ts`, `O/session/{tools,control,watch}.ts`, `S/watch-store.ts`. Not part of original child recovery.
 
@@ -59,6 +59,8 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 - **F040-R10-R17:** Deduplicate exact submissions by caller and original request key (fallback message/call; new calls may duplicate), not returned digest. Reject changed reuse. Bind cancel to captured generation, never self or replacement; committed input survives controller Stop. V1 backend waits 20 s per operation excluding permission, then join interruption and allow 1 s evidence lookup. Distinguish created, accepted, absent, uncertain and cancel intent. Demand original steer proof. Read newest first, exclusive owned cursor, default 10/max 20, bounded previews; status exposes execution separately.
 - **F040-R18-R26:** `session_watch` observes current or future execution, not historical replay. Destination defaults to caller; completed/failed/cancelled by default, idle optional; once/auto, persistent limit 32 (1-128), record never enqueues. Reject self-edge and auto cycles; 64 per owner/4096 total. Fence terminal results, including direct shell exit versus queued continuation. `session_watch_manage` lists/inspects/cancels owned watches; revoke pending not accepted work. Recheck durable scope and deny rules before wake.
 - **F040-R27-R31:** Page past blocked destinations; acceptance of bounded synthetic data is not delivery or permission to resume. Never infer provenance from ID/text. Audit orphan claims once per destination; mark missing accepted work uncertain. Across two replays prove one effect per eligible input, no recreation from creation alone.
+
+**T11 proof.** Built-in `session_watch` and `session_watch_manage` share placement checks with Core `watch-access.ts`. Fenced settlement captures notices; `watch-delivery.ts` binds fresh admission and projection to distinct states. Core `session-watch`, `tool-session-watch`, `session-execution` and `session-watch-delivery` tests cover cycles, record-only results, stale authorization, rollback, replay, missing input and blocked-page traversal. Retry is event-driven, not a polling guarantee.
 
 **V2 and proof.** The built-in `tool/plugin/session-control.ts` authorizes each operation in the caller and resolves the target Location. Core `S/control.ts` journals creation and admission in their native transactions; inbox first-wins alone cannot identify conflicting submissions. Cancellation checks the captured execution, owner and fence. `core/test/{tool-session-control,session-control,session-execution}.test.ts` exercise changed grants, cross-directory creation, tracked delivery modes, controller Stop, lost acknowledgement, timeout evidence and replacement refusal. Synthetic runner evidence covers admission, not provider consumption. Migration consistency and 123 database compatibility cases passed. Focused source typecheck passed; package declarations remain non-green.
 

@@ -40,6 +40,7 @@ import { SessionInboxTable, SessionMessageTable } from "./sql.js"
 import { SessionHistory } from "./history.js"
 import { SessionQueueControlTable, SessionQueueEntryTable } from "./queue.sql.js"
 import { RuntimeDrainingError, SessionRetirement } from "./retirement.js"
+import { SessionWatchNoticeTable } from "./watch.sql.js"
 
 // Compatibility steers remain visible through the native inbox, but only the
 // owning queue adapter may consume them together with their receipt/fence.
@@ -48,6 +49,8 @@ const nativePending = sql`not exists (select 1 from ${SessionQueueEntryTable} wh
 // Receipt-owned reports are visible and cancellable, but only exact notification starts may deliver them.
 const runnerPending = and(
   nativePending,
+  sql`not exists (select 1 from ${SessionWatchNoticeTable}
+    where ${SessionWatchNoticeTable.message_id} = ${SessionInboxTable.id} and state = 'accepted')`,
   sql`not exists (select 1 from ${SessionDeletedChildReportTable}
     where ${SessionDeletedChildReportTable.id} = ${SessionInboxTable.id}
     and ${SessionDeletedChildReportTable.parent_id} = ${SessionInboxTable.session_id})`,
@@ -524,6 +527,10 @@ export const projectAdmitted = Effect.fn("SessionInbox.projectAdmitted")(functio
     .get()
     .pipe(Effect.orDie)
   if (message !== undefined) return yield* Effect.die(new LifecycleConflict({ id: request.id }))
+  // A new admission must never inherit a missing watch input's receipt.
+  if (yield* db.select({ id: SessionWatchNoticeTable.id }).from(SessionWatchNoticeTable)
+    .where(eq(SessionWatchNoticeTable.message_id, request.id)).get().pipe(Effect.orDie))
+    return yield* Effect.die(new LifecycleConflict({ id: request.id }))
   const payload =
     request.item.type === "user"
       ? encodeStoredUser(yield* SessionBlob.externalizePayload(db, request.item.payload))
@@ -572,6 +579,12 @@ export const projectDelivered = Effect.fn("SessionInbox.projectDelivered")(funct
     .get()
     .pipe(Effect.orDie)
   if (!deleted) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
+  if (deleted.type === "synthetic")
+    yield* db.update(SessionWatchNoticeTable).set({ state: "delivered" }).where(and(
+      eq(SessionWatchNoticeTable.message_id, deleted.id),
+      eq(SessionWatchNoticeTable.destination_id, deleted.session_id),
+      eq(SessionWatchNoticeTable.state, "accepted"),
+    )).run().pipe(Effect.orDie)
   return delivered(deleted)
 })
 
@@ -606,6 +619,12 @@ export const projectCancelled = Effect.fn("SessionInbox.projectCancelled")(funct
     .get()
     .pipe(Effect.orDie)
   if (!deleted) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
+  if (deleted.type === "synthetic")
+    yield* db.update(SessionWatchNoticeTable).set({ state: "cancelled" }).where(and(
+      eq(SessionWatchNoticeTable.message_id, input.id),
+      eq(SessionWatchNoticeTable.destination_id, input.sessionID),
+      eq(SessionWatchNoticeTable.state, "accepted"),
+    )).run().pipe(Effect.orDie)
   if (deleted.type === "synthetic")
     yield* db
       .delete(SessionDeletedChildReportTable)

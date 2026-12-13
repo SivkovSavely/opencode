@@ -38,6 +38,7 @@ import { CodeModeRepl } from "../codemode/repl.js"
 import { ManagedInput } from "./managed-input.js"
 import { SessionRevert } from "./revert.js"
 import { SessionShell } from "./shell.js"
+import { SessionWatch } from "./watch.js"
 import { SessionSkill } from "./skill.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
@@ -355,11 +356,28 @@ export const make = Effect.fn("Session.make")(function* () {
       )
       const terminal = yield* started.result
       const preview = yield* started.output
-      yield* bus.publish(SessionEvent.Shell.Ended, {
-        sessionID,
-        shell: terminal.info,
-        output: preview,
-      })
+      // Only a direct shell owns a terminal result. Queued shells continue under the drain's fence.
+      yield* bus.publish(
+        SessionEvent.Shell.Ended,
+        { sessionID, shell: terminal.info, output: preview },
+        {
+          commit: () =>
+            Effect.gen(function* () {
+              const info = terminal.info
+              if (info.status === "running" || (yield* SessionRetirement.blockingRoot(database.db, sessionID))) return
+              const source = { sessionID, executionID: started.info.id }
+              const event =
+                info.status === "killed"
+                  ? "cancelled"
+                  : info.status === "exited" && info.exit === 0
+                    ? "completed"
+                    : "failed"
+              yield* SessionWatch.capture(database.db, { ...source, event }).pipe(Effect.orDie)
+              yield* SessionWatch.capture(database.db, { ...source, event: "idle" }).pipe(Effect.orDie)
+            }),
+        },
+      )
+      yield* execution.deliverWatches ?? Effect.void
       yield* synthetic(sessionID, {
         ...ShellResult.userNotification(terminal),
         resume: false,

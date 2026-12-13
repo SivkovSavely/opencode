@@ -224,6 +224,48 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_watch_event\` (
+          \`source_id\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`phase\` text NOT NULL,
+          CONSTRAINT \`session_watch_event_pk\` PRIMARY KEY(\`source_id\`, \`execution_id\`, \`phase\`)
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_watch_notice\` (
+          \`id\` text PRIMARY KEY,
+          \`watch_id\` text NOT NULL,
+          \`source_id\` text NOT NULL,
+          \`destination_id\` text NOT NULL,
+          \`execution_id\` text NOT NULL,
+          \`event\` text NOT NULL,
+          \`state\` text NOT NULL,
+          \`message_id\` text,
+          \`error\` text,
+          \`time_created\` integer NOT NULL,
+          CONSTRAINT \`fk_session_watch_notice_watch_id_session_watch_id_fk\` FOREIGN KEY (\`watch_id\`) REFERENCES \`session_watch\`(\`id\`)
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_watch\` (
+          \`id\` text PRIMARY KEY,
+          \`owner_id\` text NOT NULL,
+          \`request_id\` text,
+          \`source_id\` text NOT NULL,
+          \`destination_id\` text NOT NULL,
+          \`scope\` text NOT NULL,
+          \`events\` text NOT NULL,
+          \`mode\` text NOT NULL,
+          \`delivery\` text NOT NULL,
+          \`maximum\` integer NOT NULL,
+          \`captured\` integer DEFAULT 0 NOT NULL,
+          \`execution_id\` text,
+          \`status\` text NOT NULL,
+          \`error\` text,
+          \`time_created\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`account_state\` (
           \`id\` integer PRIMARY KEY,
           \`active_account_id\` text,
@@ -801,6 +843,18 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
       yield* tx.run(
         `CREATE INDEX \`transcript_document_time_idx\` ON \`transcript_document\` (\`time_created\`,\`message_id\`,\`id\`);`,
       )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`session_watch_notice_event\` ON \`session_watch_notice\` (\`watch_id\`,\`execution_id\`,\`event\`);`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`session_watch_notice_message\` ON \`session_watch_notice\` (\`message_id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`session_watch_notice_destination\` ON \`session_watch_notice\` (\`destination_id\`,\`state\`);`,
+      )
+      yield* tx.run(`CREATE INDEX \`session_watch_notice_page\` ON \`session_watch_notice\` (\`state\`,\`id\`);`)
+      yield* tx.run(`CREATE UNIQUE INDEX \`session_watch_request\` ON \`session_watch\` (\`owner_id\`,\`request_id\`);`)
+      yield* tx.run(`CREATE INDEX \`session_watch_source\` ON \`session_watch\` (\`source_id\`,\`status\`);`)
       yield* tx.run(`CREATE INDEX \`artifact_project_idx\` ON \`artifact\` (\`project_id\`,\`time_updated\`);`)
       yield* tx.run(`CREATE INDEX \`artifact_session_idx\` ON \`artifact\` (\`session_id\`);`)
       yield* tx.run(`CREATE INDEX \`automation_project_idx\` ON \`automation\` (\`project_id\`);`)
