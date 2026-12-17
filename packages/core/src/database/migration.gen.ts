@@ -75,5 +75,6 @@ export const migrations = (
     import("./migration/20261119170251_session_orchestration"),
     import("./migration/20261125091701_cooperative_pause"),
     import("./migration/20261201090000_session_handoff_recovery_settlement"),
+    import("./migration/20261217090000_queue_restartable"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]

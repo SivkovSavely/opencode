@@ -2104,6 +2104,38 @@ it.live("create with start false retains its initial prompt without executing it
   }),
 )
 
+for (const hold of ["paused", "blocked"] as const)
+  it.live(`auto watch and prompt report a ${hold} destination without resuming it`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture
+      yield* f.store.provide(
+        { directory: f.directory },
+        Effect.gen(function* () {
+          const c = yield* control
+          const registry = yield* ToolRegistry.Service
+          const watch = (yield* registry.all()).find((tool) => tool.id === "session_watch")
+          if (!watch) throw new Error("session_watch is not registered")
+          const source = yield* c.sessions.create({})
+          const target = yield* c.sessions.create({})
+          if (hold === "blocked") yield* c.queue.block(target.id)
+          else yield* c.queue.update(target.id, { revision: 0, mutation: { action: "pause", paused: true } })
+          const params = { sessionID: source.id, destinationID: target.id }
+          const auto = yield* watch.execute(params, c.ctx)
+          const record = yield* watch.execute({ ...params, delivery: "record", requestID: "record" }, c.ctx)
+          const result = yield* c.tool.execute({ action: "prompt", sessionID: target.id, prompt: "wait" }, c.ctx)
+          const queue = { paused: hold === "paused", blocked: hold === "blocked" }
+          expect(JSON.parse(auto.output)).toMatchObject({ status: "active", delivery: "auto", queue })
+          expect(JSON.parse(record.output)).not.toHaveProperty("queue")
+          expect(JSON.parse(result.output)).toMatchObject({ state: "admitted", queue })
+          const current = yield* c.queue.list(target.id)
+          expect(current).toMatchObject(queue)
+          expect(current.items.map((item) => item.id)).toEqual([JSON.parse(result.output).queueID])
+          expect(yield* f.llm.calls).toBe(0)
+        }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+      )
+    }),
+  )
+
 it.live("reconstructed control replay wakes committed input once without bypassing paused or revoked grants", () =>
   Effect.gen(function* () {
     const f = yield* fixture

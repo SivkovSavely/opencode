@@ -424,7 +424,8 @@ const graph = Effect.fnUntraced(function* (database: Connection, roots: readonly
   const queueStates = yield* database.db.all<Record<string, unknown> & { session_id: string }>(
     sql`SELECT * FROM session_queue_state WHERE session_id IN ${scope} ORDER BY session_id`,
   )
-  return { sessions, runtimes, messages, parts, queues, queueStates } satisfies Graph
+  // Keep sealed pre-migration digests stable. Restartability changes also advance revision.
+  return { sessions, runtimes, messages, parts, queues, queueStates: queueStates.map(({ restartable, ...row }) => row) } satisfies Graph
 })
 
 function indexGraph(data: Graph, full: Graph, ids: readonly string[], metrics?: InspectionMetrics): InspectionIndex {

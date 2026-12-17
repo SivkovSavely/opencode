@@ -341,6 +341,7 @@ export default {
           \`revision\` integer DEFAULT 0 NOT NULL,
           \`paused\` integer DEFAULT false NOT NULL,
           \`blocked\` integer DEFAULT false NOT NULL,
+          \`restartable\` integer DEFAULT false NOT NULL,
           CONSTRAINT \`fk_session_queue_state_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
         );
       `)

@@ -71,7 +71,12 @@ export const SessionWatchTool = Tool.define(
               })),
             ),
           )
-          return { title: "Session watch registered", metadata: { watchID: watch.id }, output: JSON.stringify(watch) }
+          const hold = watch.delivery === "auto" ? yield* SessionAccess.queueHold(database, destination[0].id) : undefined
+          return {
+            title: "Session watch registered",
+            metadata: { watchID: watch.id },
+            output: JSON.stringify({ ...watch, ...hold }),
+          }
         }).pipe(Effect.orDie),
     }
   }),

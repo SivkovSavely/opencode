@@ -11,6 +11,7 @@ export const SessionQueueStateTable = sqliteTable("session_queue_state", {
   revision: integer().notNull().default(0),
   paused: integer({ mode: "boolean" }).notNull().default(false),
   blocked: integer({ mode: "boolean" }).notNull().default(false),
+  restartable: integer({ mode: "boolean" }).notNull().default(false),
 })
 
 export const SessionQueueTable = sqliteTable(

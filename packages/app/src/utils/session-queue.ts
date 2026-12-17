@@ -20,6 +20,13 @@ export function queuePreview(payload: SessionQueueV1.Payload, compact: string) {
 export const queueCount = (snapshot?: SessionQueueV1.Snapshot) =>
   snapshot?.items.filter((item) => item.delivery === "queue" && item.state === "pending").length ?? 0
 
+export const queueMenuState = (snapshot?: SessionQueueV1.Snapshot) => {
+  const count = queueCount(snapshot)
+  if (count) return { state: "count" as const, count }
+  if (snapshot?.blocked) return { state: "blocked" as const }
+  return { state: "empty" as const }
+}
+
 export const pendingSteers = (snapshot?: SessionQueueV1.Snapshot) =>
   new Set<string>(
     snapshot?.items.flatMap((item) =>

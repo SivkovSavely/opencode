@@ -84,6 +84,7 @@ import { metrics } from "@/diagnostics/metrics"
 import { DialogJumpToMessage } from "./dialog-jump-to-message"
 import type { useSessionQueue } from "@/context/session-queue"
 import { DialogSessionQueue } from "@/components/dialog-session-queue"
+import { queueMenuState } from "@/utils/session-queue"
 import "./queue.css"
 import "./search-target.css"
 
@@ -306,8 +307,12 @@ export function MessageTimeline(props: {
   const [listRoot, setListRoot] = createSignal<HTMLDivElement>()
   const sessionID = createMemo(() => params.id)
   const queue = props.queue
-  const queueLabel = () =>
-    queue.count() ? language.t("queue.menu.count", { count: queue.count() }) : language.t("queue.menu.empty")
+  const queueLabel = () => {
+    const state = queueMenuState(queue.snapshot())
+    if (state.state === "count") return language.t("queue.menu.count", { count: state.count })
+    if (state.state === "blocked") return language.t("queue.blocked")
+    return language.t("queue.menu.empty")
+  }
   const manageQueue = () => dialog.show(() => <DialogSessionQueue queue={queue} />)
   const manageSchedules = () => command.trigger("session.schedule")
   const openJumpToMessage = (id: string) => {

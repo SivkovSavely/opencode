@@ -160,6 +160,11 @@ export type Interface = {
     beforeRevoke?: Effect.Effect<void>,
     afterRevoke?: Effect.Effect<void>,
   ) => Effect.Effect<boolean>
+  readonly withQueueResume: <E>(
+    database: Database.Interface,
+    sessionID: string,
+    transaction: (restore: (empty: boolean) => Effect.Effect<void, RuntimeDrainingError>) => Effect.Effect<boolean, E>,
+  ) => Effect.Effect<boolean, E | RuntimeDrainingError>
   readonly waitCancel: (sessionID: string) => Effect.Effect<void>
   /** Wait for local execution slots and every admitted owner to release; does not interrupt work. */
   readonly waitForIdle: (sessionID: string) => Effect.Effect<void>
@@ -1612,8 +1617,11 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
                 state,
               ] as const
           }
-          if (state.cancelling.has(sessionID))
+          if (state.cancelling.has(sessionID)) {
+            // A parent Stop marks descendants before their own queue has been blocked.
+            if (!expected && beforeRevoke) yield* beforeRevoke
             return [{ owner: false as boolean, cancelled: [] as string[], recoveryRevocations: none }, state] as const
+          }
           if (beforeRevoke) yield* beforeRevoke
           const cancelling = new Map(state.cancelling)
           cancelling.set(sessionID, { deferred: Deferred.makeUnsafe<boolean>(), rootSessionID: sessionID })
@@ -1777,6 +1785,44 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         (decision, exit) => (decision.owner && Exit.isFailure(exit) ? finishCancel(sessionID) : Effect.void),
       ),
   )
+
+  // Take the same lock as Stop before the queue transaction, never while holding its write lock.
+  const withQueueResume: Interface["withQueueResume"] = (database, sessionID, transaction) =>
+    SynchronizedRef.modifyEffect(ref, (state) =>
+      Effect.gen(function* () {
+        if (state.phase !== "running" || state.cancelling.has(sessionID) || state.startupPending.has(sessionID))
+          return yield* new RuntimeDrainingError({ message: "Session cannot resume during drain, cancellation or recovery" })
+        const restore = (empty: boolean) => Effect.gen(function* () {
+          const row = decodeRow(yield* database.db.get(sql`SELECT * FROM runtime_execution WHERE session_id = ${sessionID}`))
+          const parent = row?.parent_session_id ?? (yield* database.db.get<{ parent_id: string | null }>(sql`SELECT parent_id FROM session WHERE id = ${sessionID}`))?.parent_id
+          if (
+            (startupReady && !Deferred.isDoneUnsafe(startupReady)) ||
+            (yield* RuntimeRetirement.lookup(database, sessionID, parent ?? undefined)) ||
+            (yield* SessionHandoffRecovery.heldAny(database, parent ? [sessionID, parent] : [sessionID])) ||
+            (yield* database.db.get(sql`SELECT 1 FROM session_handoff_recovery_queue_block
+              WHERE session_id = ${sessionID} AND state IN ('owned', 'settling')`))
+          ) return yield* new RuntimeDrainingError({ message: "Session is held for retirement or recovery" })
+          if (row && !["completed", "active", "cancelled"].includes(row.state))
+            return yield* new RuntimeDrainingError({ message: "Session is awaiting recovery or continuation" })
+          if (!empty || row?.state !== "cancelled") return
+          if (row.owner_lineage !== identity.lineage || state.leases.has(sessionID))
+            return yield* new RuntimeDrainingError({ message: "Cancelled session is not eligible to resume" })
+          // Restore idle eligibility without claiming a run or emitting a child completion notification.
+          const updated = yield* database.db.get(sql`
+            UPDATE runtime_execution SET state = 'completed', desired_active = 1, fence = fence + 1,
+              parent_notification_state = NULL,
+              time_updated = ${Date.now()}
+            WHERE session_id = ${sessionID} AND owner_lineage = ${identity.lineage}
+              AND owner_instance = ${row.owner_instance} AND fence = ${row.fence}
+              AND state = 'cancelled' AND desired_active = 0
+              AND NOT EXISTS (SELECT 1 FROM runtime_execution WHERE session_id = ${row.parent_session_id}
+                AND state = 'cancelled')
+            RETURNING fence`)
+          if (!updated) return yield* new RuntimeDrainingError({ message: "Queue resume was fenced" })
+        }).pipe(Effect.catchTag("EffectDrizzleQueryError", Effect.die))
+        return [yield* transaction(restore), state] as const
+      }),
+    )
 
   const waitCancel = Effect.fn("RuntimeLifecycle.waitCancel")(function* (sessionID: string) {
     const marker = SynchronizedRef.getUnsafe(ref).cancelling.get(sessionID)
@@ -3613,6 +3659,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     runManagedCommand,
     commandStatus,
     cancel,
+    withQueueResume,
     waitCancel,
     waitForIdle,
     finishCancel,
@@ -3680,6 +3727,7 @@ export function unavailable(): Interface {
     runManagedCommand: (sessionID) => Effect.fail(new ManagedCommand.AdmissionError({ sessionID })),
     commandStatus: () => Effect.succeed("unknown"),
     cancel: () => Effect.succeed(true),
+    withQueueResume: (_, __, transaction) => transaction(() => Effect.void),
     waitCancel: () => Effect.void,
     waitForIdle: () => Effect.void,
     finishCancel: () => Effect.void,

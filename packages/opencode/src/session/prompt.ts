@@ -315,36 +315,35 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
-    const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
-      yield* Effect.logInfo("cancel", { "session.id": sessionID })
-      yield* queue
+    // Serialize the block with fence revocation, just like control cancellation.
+    const stop = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const block = queue
         .block(sessionID)
         .pipe(
           Effect.catchTag("SessionQueueError", (error) =>
             error.reason === "not_found" || error.reason === "archived" ? Effect.void : Effect.die(error),
           ),
         )
+      if (runtime.identity.instance === "unavailable") yield* block
+      return yield* runtime.cancel(sessionID, undefined, block.pipe(Effect.asVoid))
+    })
+
+    const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
+      yield* Effect.logInfo("cancel", { "session.id": sessionID })
       const flush = yield* InstanceState.get(queueState)
       flush.delete(sessionID)
       yield* Effect.acquireUseRelease(
-        runtime.cancel(sessionID),
+        stop(sessionID),
         (owner) => (owner ? state.cancel(sessionID) : runtime.waitCancel(sessionID)),
         (owner) => (owner ? runtime.finishCancel(sessionID) : Effect.void),
       )
     })
 
     const cancelTask = Effect.fn("SessionPrompt.cancelTask")(function* (sessionID: SessionID) {
-      yield* queue
-        .block(sessionID)
-        .pipe(
-          Effect.catchTag("SessionQueueError", (error) =>
-            error.reason === "not_found" || error.reason === "archived" ? Effect.void : Effect.die(error),
-          ),
-        )
       const flush = yield* InstanceState.get(queueState)
       flush.delete(sessionID)
       yield* Effect.acquireUseRelease(
-        runtime.cancel(sessionID),
+        stop(sessionID),
         () => state.cancel(sessionID),
         (owner) => (owner ? runtime.finishCancel(sessionID) : Effect.void),
       )
@@ -1297,7 +1296,7 @@ const layer = Layer.effect(
       suppliedReservation?: string,
       beforeEffects: Effect.Effect<void> = Effect.void,
       notificationLink?: SessionHandoffNotification.Link,
-      options?: { controlSteer: boolean },
+      options?: { controlSteer?: boolean; ownerFence?: number },
     ) {
       rejectManagedInputParts(input.parts)
       if (notificationLink && (yield* SessionHandoffRecovery.held(database, input.sessionID).pipe(Effect.orDie)))
@@ -1965,6 +1964,32 @@ const layer = Layer.effect(
                     yield* SessionHandoffEnrollment.committed(database, input.sessionID, reservation)
                     return
                   }
+                  // Still inside the message transaction, before this prompt becomes a live steer.
+                  if (options?.ownerFence !== undefined) {
+                    const sessionID = input.sessionID
+                    const eligible = yield* db.get(sql`SELECT 1 FROM session_queue_state q
+                      JOIN runtime_execution r ON r.session_id = q.session_id
+                      WHERE q.session_id = ${sessionID} AND q.blocked AND q.restartable = 1 AND NOT q.paused
+                        AND NOT EXISTS (SELECT 1 FROM managed_command m
+                          WHERE (m.root_session_id = q.session_id OR m.session_id = q.session_id)
+                            AND m.state <> 'confirmed' AND NOT (m.execution_generation = 'managed-execution'
+                              AND m.owner_instance = r.owner_instance AND m.state = 'running' AND m.session_id = q.session_id))
+                        AND NOT EXISTS (SELECT 1 FROM session_handoff_recovery_queue_block h
+                          WHERE h.session_id = q.session_id AND h.state IN ('owned', 'settling'))
+                        AND r.owner_lineage = ${runtime.identity.lineage} AND r.owner_instance = ${runtime.identity.instance}
+                        AND r.fence = ${options.ownerFence} AND r.state = 'active' AND r.desired_active = 1`)
+                    if (
+                      eligible &&
+                      !(yield* SessionCooperativePause.active(database, sessionID)) &&
+                      !(yield* SessionHandoffRecovery.held(database, sessionID))
+                    ) {
+                      const snapshot = yield* queue.list(sessionID)
+                      if (!snapshot.paused && snapshot.items.length === 0) {
+                        yield* queue.unblock(sessionID)
+                        yield* Effect.logInfo("session queue unblocked", { sessionID, reason: "empty-owner-restart" })
+                      }
+                    }
+                  }
                   yield* queue.registerSteer(
                     input.sessionID,
                     info.id,
@@ -2124,7 +2149,7 @@ const layer = Layer.effect(
         yield* Effect.addFinalizer(() =>
           SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie),
         )
-        const work = Effect.gen(function* () {
+        const work = Effect.fnUntraced(function* (ownerFence?: number) {
           const existing =
             input.idempotent && input.messageID
               ? yield* sessions
@@ -2168,6 +2193,7 @@ const layer = Layer.effect(
                   reservation,
                   revert.cleanup(session),
                   notificationLink,
+                  { ownerFence },
                 )
               })
           if (complete) yield* SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie)
@@ -2187,7 +2213,7 @@ const layer = Layer.effect(
         // A verified result belongs to work already admitted by this action. Save it
         // while draining without taking a new execution lease or dispatching a turn.
         if (notificationLink && (yield* SessionCooperativePause.active(database, input.sessionID).pipe(Effect.orDie))) {
-          const prepared = yield* work
+          const prepared = yield* work()
           yield* state.admit(input.sessionID, () =>
             prepared.save().pipe(
               Effect.map(() => {
@@ -2199,7 +2225,7 @@ const layer = Layer.effect(
           return prepared.message
         }
         if (input.noReply === true && delivery) {
-          const prepared = yield* work
+          const prepared = yield* work()
           if (delivery.delivery === "queue" || delivery.state === "claimed")
             yield* state.admit(input.sessionID, () =>
               prepared.save().pipe(
@@ -2257,7 +2283,11 @@ const layer = Layer.effect(
                 return yield* new RuntimeLifecycle.RuntimeDrainingError({
                   message: "Session execution is no longer active",
                 })
-              const prepared = yield* work
+              // Only sync/async ordinary prompts, never task, notification or recovery admissions.
+              const owner = !task || (task.admission && Object.keys(task).length === 1)
+              const prepared = yield* work(
+                owner && !input.noReply && !delivery && !admission.manualRecovery ? admission.fence : undefined,
+              )
               const continuing = yield* runtime.beforeTurn(input.sessionID)
               // A no-reply input already admitted before local cancellation may finish its save, never start a turn.
               // Cancellation advances exactly one fence; replacement ownership or a later execution cannot qualify.
@@ -2725,6 +2755,7 @@ const layer = Layer.effect(
       input: SessionQueueV1.Update,
     ) {
       yield* requireManagedRootQueue(sessionID)
+      if (input.mutation.action === "pause" && !input.mutation.paused) return yield* queueResume(sessionID, input)
       // Hooks may call back into the server. Resolve outside the writer transaction;
       // the revision and pending-state checks below still fence the actual conversion.
       const entry =
@@ -2776,7 +2807,6 @@ const layer = Layer.effect(
           () =>
             Effect.gen(function* () {
               yield* queue.update(sessionID, input)
-              if (input.mutation.action === "pause" && !input.mutation.paused) yield* queue.unblock(sessionID)
               if (input.mutation.action !== "convert" || input.mutation.delivery !== "steer") return
               const entry = yield* queue.get(sessionID, input.mutation.id)
               if (prepared) yield* prepared.save()
@@ -2815,11 +2845,7 @@ const layer = Layer.effect(
         else yield* mutation
       } else yield* mutation.pipe(Effect.ensuring(prepared?.release ?? Effect.void))
       yield* notifyQueue(sessionID)
-      if (
-        (input.mutation.action === "convert" && input.mutation.delivery === "steer") ||
-        (input.mutation.action === "pause" && !input.mutation.paused)
-      )
-        yield* wakeQueue(sessionID, input.mutation.action === "pause")
+      if (input.mutation.action === "convert" && input.mutation.delivery === "steer") yield* wakeQueue(sessionID)
       return yield* queue.list(sessionID)
     })
 
@@ -2845,28 +2871,48 @@ const layer = Layer.effect(
       return yield* queue.list(sessionID)
     })
 
-    const queueResume = Effect.fn("SessionPrompt.queueResume")(function* (sessionID: SessionID) {
+    const queueResume = Effect.fn("SessionPrompt.queueResume")(function* (
+      sessionID: SessionID,
+      update?: SessionQueueV1.Update,
+    ) {
       yield* requireManagedRootQueue(sessionID)
-      yield* db
-        .transaction(
-          () =>
-            Effect.gen(function* () {
-              if (yield* SessionCooperativePause.active(database, sessionID).pipe(Effect.orDie))
-                return yield* new SessionQueue.QueueError({
-                  reason: "conflict",
-                  message: "Session has a cooperative pause barrier",
-                })
-              const snapshot = yield* queue.unblock(sessionID)
-              if (snapshot.paused)
-                yield* queue.update(sessionID, {
-                  revision: snapshot.revision,
-                  mutation: { action: "pause", paused: false },
-                })
-            }),
-          { behavior: "immediate" },
+      const pending = yield* runtime
+        .withQueueResume(database, sessionID, (restore) =>
+          db.transaction(
+            () =>
+              Effect.gen(function* () {
+                if (yield* SessionCooperativePause.active(database, sessionID).pipe(Effect.orDie))
+                  return yield* new SessionQueue.QueueError({
+                    reason: "conflict",
+                    message: "Session has a cooperative pause barrier",
+                  })
+                const current = yield* queue.list(sessionID)
+                if (current.blocked && (current.items.some((item) => item.state === "claimed") ||
+                  (current.items.length > 0 && !current.items.some((item) => item.state === "pending"))))
+                  return yield* new SessionQueue.QueueError({ reason: "conflict", message: "Queue has unsettled deliveries" })
+                yield* restore(current.items.length === 0)
+                if (update) yield* queue.update(sessionID, update)
+                const snapshot = yield* queue.unblock(sessionID)
+                if (snapshot.paused)
+                  yield* queue.update(sessionID, {
+                    revision: snapshot.revision,
+                    mutation: { action: "pause", paused: false },
+                  })
+                if (snapshot.items.some((item) => item.state === "pending" && (item.delivery === "queue" || item.messageID)))
+                  return true
+                return false
+              }),
+            { behavior: "immediate" },
+          ),
         )
-        .pipe(Effect.catchTag("SqlError", Effect.die))
-      yield* wakeQueue(sessionID, true)
+        .pipe(
+          Effect.catchTag("SqlError", Effect.die),
+          Effect.catchTag("RuntimeDrainingError", (error) =>
+            Effect.fail(new SessionQueue.QueueError({ reason: "conflict", message: error.message })),
+          ),
+        )
+      yield* notifyQueue(sessionID)
+      if (pending) yield* wakeQueue(sessionID, true)
       return yield* queue.list(sessionID)
     })
 

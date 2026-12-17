@@ -647,6 +647,9 @@ export const SessionControlTool = Tool.define(
                       : "No active execution matched",
                   }),
                   queueID: request.state === "done" || params.action === "cancel" ? undefined : request.queue_id,
+                  ...(params.action === "prompt" && request.state !== "done"
+                    ? yield* SessionAccess.queueHold(database, session.id)
+                    : undefined),
                 }),
               }
             }).pipe(Effect.provideService(WorkspaceRef, workspaceID)),

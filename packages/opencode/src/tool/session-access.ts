@@ -1,6 +1,7 @@
 import { Effect } from "effect"
 import { eq } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
+import { SessionQueueStateTable } from "@opencode-ai/core/session/queue.sql"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { WorkspaceTable } from "@opencode-ai/core/control-plane/workspace.sql"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
@@ -16,6 +17,16 @@ import { ManagedSkill } from "@/skill/managed"
 import { WorkspaceAdapterRuntime } from "@/control-plane/workspace-adapter-runtime"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Tool } from "./tool"
+
+export const queueHold = Effect.fnUntraced(function* (database: Database.Interface, sessionID: SessionID) {
+  const queue = yield* database.db
+    .select({ paused: SessionQueueStateTable.paused, blocked: SessionQueueStateTable.blocked })
+    .from(SessionQueueStateTable)
+    .where(eq(SessionQueueStateTable.session_id, sessionID))
+    .get()
+  if (!queue?.paused && !queue?.blocked) return
+  return { queue, warning: "Automatic execution is on hold while the destination queue is paused or blocked." }
+})
 
 export const authorize = Effect.fn("SessionAccess.authorize")(function* (
   sessions: Session.Interface,

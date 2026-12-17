@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
-import { pendingSteers, queueCount, queueOrder } from "./session-queue"
+import { pendingSteers, queueCount, queueMenuState, queueOrder } from "./session-queue"
 
 const snapshot = Schema.decodeUnknownSync(SessionQueueV1.Snapshot)({
   sessionID: "ses_queue",
@@ -31,6 +31,12 @@ describe("native queue projection", () => {
   test("counts only pending queued items, even while paused", () => {
     expect(queueCount(snapshot)).toBe(2)
     expect(queueCount()).toBe(0)
+  })
+  test("surfaces blocked queues in the menu even when no work is pending", () => {
+    expect(queueMenuState({ ...snapshot, blocked: true, items: [] })).toEqual({ state: "blocked" })
+    expect(queueMenuState({ ...snapshot, blocked: true })).toEqual({ state: "count", count: 2 })
+    expect(queueMenuState({ ...snapshot, blocked: false, items: [] })).toEqual({ state: "empty" })
+    expect(queueMenuState()).toEqual({ state: "empty" })
   })
   test("borders only authoritative pending steer message IDs", () => {
     expect([...pendingSteers(snapshot)]).toEqual(["msg_steer"])

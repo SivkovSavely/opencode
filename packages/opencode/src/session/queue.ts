@@ -223,7 +223,7 @@ export const layer = Layer.effect(
                     .pipe(Effect.orDie)
                   yield* db
                     .update(SessionQueueStateTable)
-                    .set({ blocked: true, revision: sql`${SessionQueueStateTable.revision} + 1` })
+                    .set({ blocked: true, restartable: false, revision: sql`${SessionQueueStateTable.revision} + 1` })
                     .where(eq(SessionQueueStateTable.session_id, sessionID))
                     .run()
                     .pipe(Effect.orDie)
@@ -652,11 +652,11 @@ export const layer = Layer.effect(
             : []
           yield* db
             .update(SessionQueueStateTable)
-            .set({ blocked })
+            .set({ blocked, restartable: blocked && (!state.blocked || state.restartable) })
             .where(eq(SessionQueueStateTable.session_id, sessionID))
             .run()
             .pipe(Effect.orDie)
-          return { value: undefined, changed: state.blocked !== blocked || abandoned.length > 0 }
+          return { value: undefined, changed: (blocked && !abandon) || state.blocked !== blocked || abandoned.length > 0 }
         }),
       )).snapshot
     })
@@ -669,18 +669,20 @@ export const layer = Layer.effect(
 
     const blockForRecovery = Effect.fn("SessionQueue.blockForRecovery")(function* (sessionID: SessionID) {
       const frame = yield* SessionHandoffRecoveryQueue.CurrentFrame
-      if (!frame || frame.sessionID !== sessionID) return yield* setBlocked(sessionID, true)
       return (yield* transaction(sessionID, (state) =>
         Effect.gen(function* () {
-          if ((yield* SessionHandoffRecoveryQueue.block({ db }, frame).pipe(Effect.orDie)) === "owned")
+          if (
+            frame?.sessionID === sessionID &&
+            (yield* SessionHandoffRecoveryQueue.block({ db }, frame).pipe(Effect.orDie)) === "owned"
+          )
             return { value: undefined, changed: false }
           yield* db
             .update(SessionQueueStateTable)
-            .set({ blocked: true })
+            .set({ blocked: true, restartable: false })
             .where(eq(SessionQueueStateTable.session_id, sessionID))
             .run()
             .pipe(Effect.orDie)
-          return { value: undefined, changed: !state.blocked }
+          return { value: undefined, changed: !state.blocked || state.restartable }
         }),
       )).snapshot
     })
