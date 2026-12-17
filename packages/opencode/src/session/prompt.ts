@@ -1,3 +1,4 @@
+import { RuntimeRetirement } from "@opencode-ai/core/runtime-retirement"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionCooperativePause } from "@opencode-ai/core/session/cooperative-pause"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
@@ -9,6 +10,7 @@ import { MessageV2 } from "./message-v2"
 import { SessionRevert } from "./revert"
 import { Session } from "./session"
 import { McpActivation } from "./mcp-activation"
+import { InstanceStore } from "@/project/instance-store"
 import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
 import { ModelReference } from "@/provider/model-reference"
@@ -247,6 +249,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const status = yield* SessionStatus.Service
     const sessions = yield* Session.Service
+    const instances = yield* InstanceStore.Service
     const agents = yield* Agent.Service
     const provider = yield* Provider.Service
     const processor = yield* SessionProcessor.Service
@@ -3610,13 +3613,36 @@ const layer = Layer.effect(
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
             // Preparation can yield for plugins or system context. Admit the provider
             // turn only now, serialized with pause admission, before persisting its assistant.
-            const dispatch = yield* runtime
+            // A fast tool loop can outrun the background delivery sweep.
+            const boundary = yield* Effect.gen(function* () {
+              if (recovery || manualRecovery || reconcile || !(yield* ownsQueue(sessionID))) return
+              const { SessionWatch } = yield* Effect.promise(() => import("./watch"))
+              return SessionWatch.engine({
+                database,
+                runtime,
+                agents,
+                queue,
+                store: instances,
+                prompt: { textPayload, controlWake },
+                boundary: sessionID,
+              })
+            })
+            const notifications: string[] = []
+            const admitted = { ...msg }
+            const admit = runtime
               .withDurableAdmission(
                 db.transaction(
                   () =>
                     Effect.gen(function* () {
                       if (yield* SessionCooperativePause.active(database, sessionID)) return false
-                      yield* sessions.updateMessage(msg)
+                      if (!recovery && !manualRecovery && !reconcile && (yield* ownsQueue(sessionID)) &&
+                        !(yield* SessionHandoffRecovery.heldAny(database, session.parentID ? [sessionID, session.parentID] : [sessionID])) &&
+                        !(yield* RuntimeRetirement.lookup(database, sessionID, session.parentID))) {
+                        if (boundary && (yield* boundary.changed)) return "retry" as const
+                        notifications.push(...(yield* queue.watchSteers(sessionID, msg.id)))
+                        if (notifications.length) admitted.watchNotifications = notifications.map((text) => ({ synthetic: true, text }))
+                      }
+                      yield* sessions.updateMessage(admitted)
                       const membership = yield* SessionHandoffNotification.context(database, sessionID, lastUser.id)
                       if (membership?.enrolled && membership.epochSequence === 0)
                         yield* SessionHandoffStore.appendAssistant(database, membership, {
@@ -3638,9 +3664,22 @@ const layer = Layer.effect(
                 ),
               )
               .pipe(
+                Effect.tap(() => Effect.sync(() => {
+                  if (admitted.watchNotifications) msg.watchNotifications = admitted.watchNotifications
+                })),
+                Effect.uninterruptible,
                 Effect.catchTag("RuntimeDrainingError", () => Effect.succeed(false)),
                 Effect.orDie,
               )
+            // Authorize outside the lifecycle lock. Retry only for newly arrived IDs,
+            // not held or temporarily unavailable deliveries from the same sweep.
+            const dispatch = yield* Effect.gen(function* () {
+              while (true) {
+                if (boundary) yield* boundary.tick
+                const result = yield* admit
+                if (result !== "retry") return result
+              }
+            })
             if (!dispatch) return "continue" as const
             const result = yield* handle
               .process({
@@ -3652,6 +3691,7 @@ const layer = Layer.effect(
                 system,
                 messages: [
                   ...modelMsgs,
+                  ...notifications.map((content) => ({ role: "user" as const, content })),
                   ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
                 ],
                 tools,
@@ -4331,6 +4371,7 @@ export const node = LayerNode.make({
   deps: [
     SessionStatus.node,
     Session.node,
+    InstanceStore.node,
     Agent.node,
     Provider.node,
     SessionProcessor.node,

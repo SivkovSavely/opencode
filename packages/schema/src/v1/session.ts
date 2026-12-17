@@ -488,6 +488,7 @@ export const Assistant = Schema.Struct({
     }),
   }),
   structured: Schema.optional(Schema.Any),
+  watchNotifications: Schema.optional(Schema.Array(Schema.Struct({ synthetic: Schema.Literal(true), text: Schema.String }))),
   variant: Schema.optional(Schema.String),
   finish: Schema.optional(Schema.String),
 }).annotate({ identifier: "AssistantMessage" })

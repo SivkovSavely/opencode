@@ -238,6 +238,12 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
   }
 
   for (const msg of input) {
+    // Keep informational input with the invocation that consumed it, not in task selection.
+    if (msg.info.role === "assistant") {
+      for (const [index, notice] of (msg.info.watchNotifications ?? []).entries()) {
+        result.push({ id: `${msg.info.id}:watch:${index}`, role: "user", parts: [{ type: "text", text: notice.text }] })
+      }
+    }
     if (msg.parts.length === 0) continue
 
     if (msg.info.role === "user") {

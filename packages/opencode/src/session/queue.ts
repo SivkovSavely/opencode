@@ -27,6 +27,7 @@ type Result<A> = Effect.Effect<A, QueueError>
 export interface Interface {
   readonly list: (sessionID: SessionID) => Result<SessionQueueV1.Snapshot>
   readonly enqueue: (sessionID: SessionID, input: SessionQueueV1.Submit) => Result<SessionQueueV1.Snapshot>
+  readonly enqueueWatch: (sessionID: SessionID, input: SessionQueueV1.Submit, deliveryID: string) => Result<SessionQueueV1.Snapshot>
   readonly prepareScheduled: (sessionID: SessionID) => Effect.Effect<void>
   readonly enqueueScheduled: (
     sessionID: SessionID,
@@ -43,6 +44,7 @@ export interface Interface {
   ) => Result<SessionQueueV1.Entry>
   readonly attachSteer: (sessionID: SessionID, id: string, messageID: MessageID) => Result<SessionQueueV1.Entry>
   readonly claimSteers: (sessionID: SessionID, messageIDs: readonly MessageID[]) => Result<SessionQueueV1.Entry[]>
+  readonly watchSteers: (sessionID: SessionID, messageID: MessageID) => Result<string[]>
   readonly claimNext: (
     sessionID: SessionID,
     explicit?: boolean,
@@ -285,6 +287,7 @@ export const layer = Layer.effect(
       messageID?: MessageID,
       origin?: SessionV1.ScheduledOrigin,
       prepared = false,
+      watchDeliveryID?: string,
     ) {
       const encoded = yield* Schema.encodeEffect(SessionQueueV1.Payload)(input.payload).pipe(
         Effect.mapError((error) => new QueueError({ reason: "invalid", message: error.message })),
@@ -297,6 +300,7 @@ export const layer = Layer.effect(
             delivery,
             ...(messageID ? { messageID } : {}),
             ...(origin ? { origin } : {}),
+            ...(watchDeliveryID ? { watchDeliveryID } : {}),
           }),
         catch: () => new QueueError({ reason: "invalid", message: "Queue payload must be JSON serializable" }),
       })
@@ -358,6 +362,7 @@ export const layer = Layer.effect(
       input: SessionQueueV1.Submit,
       origin?: SessionV1.ScheduledOrigin,
       prepared = false,
+      watchDeliveryID?: string,
     ) {
       const payload = input.payload
       if (
@@ -380,7 +385,7 @@ export const layer = Layer.effect(
           reason: "invalid",
           message: "Queue attachments must use durable URLs, not browser blob URLs",
         })
-      return (yield* admit(sessionID, input, "queue", undefined, origin, prepared)).snapshot
+      return (yield* admit(sessionID, input, "queue", undefined, origin, prepared, watchDeliveryID)).snapshot
     })
     const prepareScheduled = Effect.fn("SessionQueue.prepareScheduled")(function* (sessionID: SessionID) {
       const imported = yield* SessionQueueMigration.ensure(sessionID).pipe(
@@ -552,6 +557,34 @@ export const layer = Layer.effect(
       )).value
     })
 
+    // Only the provider admission transaction may promote these queue rows. They stay
+    // ordinary pending inputs until then, including for idle wake and explicit Resume.
+    const watchSteers = Effect.fn("SessionQueue.watchSteers")(function* (sessionID: SessionID, messageID: MessageID) {
+      return (yield* transaction(sessionID, (state) =>
+        Effect.gen(function* () {
+          const batch: string[] = []
+          if (state.paused || state.blocked) return { value: batch, changed: false }
+          const pending = yield* db.all<{ id: string; delivery: string; text: string }>(sql`
+            SELECT q.id, d.id AS delivery, json_extract(q.payload, '$.parts[0].text') AS text
+            FROM session_queue q JOIN session_watch_delivery d ON d.queue_id = q.id AND d.destination_id = q.session_id
+            JOIN session_watch w ON w.id = d.watch_id
+            WHERE q.session_id = ${sessionID} AND q.state = 'pending' AND q.delivery = 'queue'
+              AND d.state = 'accepted' AND w.delivery = 'auto' AND json_extract(w.submission, '$.delivery') = 'steer'
+              AND json_extract(q.submission, '$.watchDeliveryID') = d.id
+              AND json_extract(q.payload, '$.parts[0].synthetic') = 1
+              AND NOT EXISTS (SELECT 1 FROM session_queue WHERE session_id = q.session_id AND state = 'claimed')
+            ORDER BY q.position, q.id`).pipe(Effect.orDie)
+          for (const row of pending) {
+            yield* db.update(SessionQueueTable).set({ state: "delivered", message_id: messageID })
+              .where(eq(SessionQueueTable.id, row.id)).run().pipe(Effect.orDie)
+            yield* db.run(sql`UPDATE session_watch_delivery SET state = 'delivered' WHERE id = ${row.delivery}`).pipe(Effect.orDie)
+            batch.push(row.text)
+          }
+          return { value: batch, changed: batch.length > 0 }
+        }),
+      )).value
+    })
+
     const claimNext = Effect.fn("SessionQueue.claimNext")(function* (
       sessionID: SessionID,
       explicit = false,
@@ -689,13 +722,15 @@ export const layer = Layer.effect(
 
     return Service.of({
       list,
-      enqueue,
+      enqueue: (sessionID, input) => enqueue(sessionID, input),
+      enqueueWatch: (sessionID, input, deliveryID) => enqueue(sessionID, input, undefined, false, deliveryID),
       prepareScheduled,
       enqueueScheduled,
       update,
       registerSteer,
       attachSteer,
       claimSteers,
+      watchSteers,
       claimNext,
       releaseClaim,
       delivered,

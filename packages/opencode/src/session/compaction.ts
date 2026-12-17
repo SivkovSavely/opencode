@@ -70,7 +70,8 @@ const serialize = (message: SessionV1.WithParts) => {
     )
     return [...(text ? [`[User]: ${text}`] : []), ...files].join("\n")
   }
-  return message.parts
+  const notices = (message.info.watchNotifications ?? []).map((notice) => `[Watch notification]: ${notice.text}`)
+  const content = message.parts
     .flatMap((part) => {
       if (part.type === "text") return part.text ? [`[Assistant]: ${part.text}`] : []
       if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${part.text}`] : []
@@ -89,6 +90,7 @@ const serialize = (message: SessionV1.WithParts) => {
       return [call]
     })
     .join("\n")
+  return [...notices, content].filter(Boolean).join("\n")
 }
 
 function summaryText(message: SessionV1.WithParts) {
@@ -349,6 +351,7 @@ const layer = Layer.effect(
         | {
             info: SessionV1.User
             parts: SessionV1.Part[]
+            notices: string[]
           }
         | undefined
       if (input.overflow) {
@@ -356,7 +359,10 @@ const layer = Layer.effect(
         for (let i = idx - 1; i >= 0; i--) {
           const msg = input.messages[i]
           if (msg.info.role === "user" && !msg.parts.some((p) => p.type === "compaction")) {
-            replay = { info: msg.info, parts: msg.parts }
+            const notices = input.messages.slice(i + 1, idx).flatMap(({ info }) =>
+              info.role === "assistant" ? (info.watchNotifications ?? []).map((notice) => notice.text) : [],
+            )
+            replay = { info: msg.info, parts: msg.parts, notices }
             messages = input.messages.slice(0, i)
             break
           }
@@ -562,7 +568,12 @@ const layer = Layer.effect(
                     tools: original.tools,
                     system: original.system,
                   })
-                  for (const part of replay.parts) {
+                  // The tail starts before the replayed turn, so its assistants already project their notices.
+                  const notices =
+                    compactionPart && selected.tail_start_id
+                      ? []
+                      : replay.notices.map((text) => ({ type: "text" as const, synthetic: true, text }))
+                  for (const part of [...replay.parts, ...notices]) {
                     if (part.type === "compaction") continue
                     const replayPart =
                       part.type === "file" && MessageV2.isMedia(part.mime)

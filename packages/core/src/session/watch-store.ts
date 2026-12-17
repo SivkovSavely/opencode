@@ -13,15 +13,27 @@ export class WatchError extends Schema.TaggedErrorClass<WatchError>()("SessionWa
 
 type Connection = Pick<Database.Interface, "db">
 
+function effective(row: typeof SessionWatchTable.$inferSelect) {
+  const delivery =
+    row.delivery === "record" ? "record" : JSON.parse(row.submission).delivery === "steer" ? "steer" : "prompt"
+  return { ...row, delivery } as const
+}
+
 export const create = Effect.fn("SessionWatchStore.create")(function* (
   database: Connection,
   input: SessionWatchV1.Create,
   authorized: readonly SessionWatchV1.Scope[] = [],
 ) {
-  const decoded = yield* Schema.decodeUnknownEffect(SessionWatchV1.Create)(input).pipe(
+  const decoded = yield* Schema.decodeUnknownEffect(SessionWatchV1.Create)({
+    ...input,
+    delivery: input.delivery === undefined ? "steer" : input.delivery,
+  }).pipe(
     Effect.mapError((error) => new WatchError({ code: "invalid", message: error.message })),
   )
-  const submission = JSON.stringify({ ...decoded, events: [...new Set(decoded.events)].sort() })
+  const timing = decoded.delivery === "auto" ? "prompt" : decoded.delivery
+  const delivery: typeof SessionWatchV1.Delivery.Type = timing === "record" ? "record" : "auto"
+  const normalized = { ...decoded, events: [...new Set(decoded.events)].sort(), delivery: timing }
+  const submission = JSON.stringify(normalized)
   const db = database.db
   return yield* db
     .transaction(
@@ -29,9 +41,13 @@ export const create = Effect.fn("SessionWatchStore.create")(function* (
         Effect.gen(function* () {
           const existing = yield* db.select().from(SessionWatchTable).where(eq(SessionWatchTable.id, input.id)).get()
           if (existing) {
-            if (existing.owner_id !== input.owner || existing.submission !== submission)
+            // Before timing was configurable, omission also serialized as auto (prompt).
+            const legacy =
+              (input.delivery === undefined || timing === "prompt") &&
+              existing.submission === JSON.stringify({ ...normalized, delivery: "auto" })
+            if (existing.owner_id !== input.owner || (existing.submission !== submission && !legacy))
               return yield* new WatchError({ code: "conflict", message: "Watch ID already belongs to different input" })
-            return existing
+            return effective(existing)
           }
           if (input.source === input.destination)
             return yield* new WatchError({ code: "invalid", message: "A session cannot watch itself" })
@@ -72,7 +88,7 @@ export const create = Effect.fn("SessionWatchStore.create")(function* (
               code: "limit",
               message: "Watch retention limit reached (64 per owner, 4096 total)",
             })
-          if (input.delivery === "auto") {
+          if (delivery === "auto") {
             const cycle = yield* db.get(sql`WITH RECURSIVE reachable(id) AS (
         SELECT ${input.destination}
         UNION SELECT w.destination_id FROM session_watch w JOIN reachable r ON w.source_id = r.id
@@ -96,7 +112,7 @@ export const create = Effect.fn("SessionWatchStore.create")(function* (
             submission,
             events: decoded.events,
             mode: input.mode,
-            delivery: input.delivery,
+            delivery,
             status: "active" as const,
             execution_id: input.mode === "once" && current?.state === "running" ? current.id : null,
             after_sequence: current?.state === "running" ? current.sequence - 1 : (current?.sequence ?? 0),
@@ -107,7 +123,7 @@ export const create = Effect.fn("SessionWatchStore.create")(function* (
             time_created: Date.now(),
           }
           yield* db.insert(SessionWatchTable).values(row).run()
-          return row
+          return effective(row)
         }),
       { behavior: "immediate" },
     )
@@ -122,7 +138,7 @@ export const get = Effect.fn("SessionWatchStore.get")(function* (database: Conne
     .get()
     .pipe(Effect.orDie)
   if (!value) return yield* new WatchError({ code: "not_found", message: "Watch not found for this owner" })
-  return value
+  return effective(value)
 })
 
 export const list = (database: Connection, owner: string) =>
@@ -133,7 +149,7 @@ export const list = (database: Connection, owner: string) =>
     .orderBy(desc(SessionWatchTable.time_created))
     .limit(64)
     .all()
-    .pipe(Effect.orDie)
+    .pipe(Effect.map((rows) => rows.map(effective)), Effect.orDie)
 
 export const deliveries = (database: Connection, owner: string, id: string, after = "") =>
   Effect.gen(function* () {

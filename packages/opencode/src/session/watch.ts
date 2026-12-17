@@ -24,7 +24,8 @@ export function engine(input: {
   database: Database.Interface
   store: InstanceStore.Interface
   runtime: RuntimeLifecycle.Interface
-  prompt: SessionPrompt.Interface
+  prompt: Pick<SessionPrompt.Interface, "textPayload" | "controlWake">
+  boundary?: SessionID
   queue: SessionQueue.Interface
   agents: Agent.Interface
 }) {
@@ -44,6 +45,17 @@ export function engine(input: {
       AND state IN ('accepted', 'draining', 'paused'))
     OR EXISTS (SELECT 1 FROM runtime_retirement WHERE session_id = ${destination})
     OR EXISTS (SELECT 1 FROM session_handoff_recovery_hold WHERE session_id IN (${destination}, ${parent}))`
+  const boundary = sql`${SessionWatchDeliveryTable.destination_id} = ${input.boundary}
+                AND ${SessionWatchDeliveryTable.state} = 'pending'
+                AND EXISTS (SELECT 1 FROM session_watch w WHERE w.id = ${SessionWatchDeliveryTable.watch_id}
+                  AND w.delivery = 'auto' AND json_extract(w.submission, '$.delivery') = 'steer')`
+  const attempted = new Set<string>()
+  const changed = Effect.gen(function* () {
+    if (!input.boundary || ManagedSkill.enabled || process.env.OPENCODE_MANAGED_PROFILE === "1") return false
+    const pending = yield* db.select({ id: SessionWatchDeliveryTable.id }).from(SessionWatchDeliveryTable)
+      .where(boundary).all().pipe(Effect.orDie)
+    return pending.some((row) => !attempted.has(row.id))
+  })
   const tick = Effect.gen(function* () {
     if (
       ManagedSkill.enabled ||
@@ -74,18 +86,21 @@ export function engine(input: {
       .leftJoin(SessionTable, eq(SessionTable.id, SessionWatchDeliveryTable.destination_id))
       .where(
         and(
-          inArray(SessionWatchDeliveryTable.state, ["pending", "accepted"]),
-          gt(SessionWatchDeliveryTable.id, cursor.id),
+          input.boundary
+            ? boundary
+            : inArray(SessionWatchDeliveryTable.state, ["pending", "accepted"]),
+          gt(SessionWatchDeliveryTable.id, input.boundary ? "" : cursor.id),
         ),
       )
       .orderBy(asc(SessionWatchDeliveryTable.id))
-      .limit(32)
+      .limit(input.boundary ? -1 : 32)
       .all()
       .pipe(Effect.orDie)
     cursor.id = rows.at(-1)?.row.id ?? ""
     if (!cursor.id && cursor.audit) cursor.nextAudit = now + 30_000
     for (const page of rows) {
       const row = page.row
+      if (input.boundary) attempted.add(row.id)
       const queuedHere = row.state === "accepted" && page.queueSession === row.destination_id
       const pending = queuedHere && page.queueState === "pending"
       const blocked = (queuedHere && page.queueState === "claimed") || (pending && page.wakeBlocked === 1)
@@ -266,7 +281,7 @@ export function engine(input: {
                       if (yield* db.get(sql`SELECT 1 FROM runtime_retirement WHERE session_id = ${sessionID}`))
                         return false
                       if (yield* SessionHandoffRecovery.held(input.database, sessionID)) return false
-                      if (!queued) yield* input.queue.enqueue(sessionID, { id: row.queue_id, payload })
+                      if (!queued) yield* input.queue.enqueueWatch(sessionID, { id: row.queue_id, payload }, row.id)
                       yield* db
                         .update(SessionWatchDeliveryTable)
                         .set({ state: "accepted" })
@@ -275,7 +290,7 @@ export function engine(input: {
                         )
                         .run()
                     }
-                    if ((queued && queued.state !== "pending") || retryWake.has(sessionID)) return false
+                    if (input.boundary || (queued && queued.state !== "pending") || retryWake.has(sessionID)) return false
                     if (yield* db.get(sql`SELECT 1 WHERE ${wakeBlocked(sql`${sessionID}`, sql`${parentID}`)}`))
                       return false
                     retryWake.set(sessionID, now + 2_000)
@@ -308,7 +323,7 @@ export function engine(input: {
       )
     }
   }).pipe(withInstanceActivity)
-  return { tick }
+  return { tick, changed }
 }
 
 function render(row: typeof SessionWatchDeliveryTable.$inferSelect, destination: SessionWatchV1.Scope) {

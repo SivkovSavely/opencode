@@ -854,6 +854,101 @@ it.live("stale result evidence cannot classify a later execution", () =>
   }),
 )
 
+it.live("watch registration and management report effective timing and warn only for automatic delivery", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const queue = yield* SessionQueue.Service
+        const registry = yield* ToolRegistry.Service
+        const tools = yield* registry.all()
+        const watch = tools.find((tool) => tool.id === "session_watch")
+        const manage = tools.find((tool) => tool.id === "session_watch_manage")
+        if (!watch || !manage) throw new Error("Missing watch tools")
+        const source = yield* sessions.create({})
+        const destination = yield* sessions.create({})
+        yield* queue.block(destination.id)
+        const ctx: Tool.Context = {
+          sessionID: destination.id,
+          messageID: MessageID.ascending(),
+          agent: "build",
+          callID: randomUUID(),
+          abort: new AbortController().signal,
+          messages: [],
+          metadata: () => Effect.void,
+          ask: () => Effect.void,
+        }
+        for (const [delivery, effective] of [
+          [undefined, "steer"],
+          ["steer", "steer"],
+          ["prompt", "prompt"],
+          ["auto", "prompt"],
+          ["record", "record"],
+        ] as const) {
+          const params = { sessionID: source.id, requestID: randomUUID(), delivery }
+          const created = JSON.parse((yield* watch.execute(params, ctx)).output)
+          expect(created.delivery).toBe(effective)
+          if (effective === "record") expect(created.warning).toBeUndefined()
+          else expect(created.warning).toContain("on hold")
+          const watchID = created.id
+          expect(yield* f.database.db.get(sql`SELECT delivery, json_extract(submission, '$.delivery') AS timing
+            FROM session_watch WHERE id = ${watchID}`)).toEqual({
+            delivery: effective === "record" ? "record" : "auto",
+            timing: effective,
+          })
+          const retry = yield* watch.execute({ ...params, delivery: effective }, ctx)
+          expect(JSON.parse(retry.output)).toMatchObject({ id: watchID, delivery: effective })
+          const listed = yield* manage.execute({ action: "list" }, ctx)
+          expect(JSON.parse(listed.output)).toContainEqual(expect.objectContaining({ id: watchID, delivery: effective }))
+          const inspected = yield* manage.execute({ action: "inspect", watchID }, ctx)
+          expect(JSON.parse(inspected.output).watch.delivery).toBe(effective)
+          const cancelled = yield* manage.execute({ action: "cancel", watchID }, ctx)
+          expect(JSON.parse(cancelled.output).delivery).toBe(effective)
+        }
+      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+    )
+  }),
+)
+
+it.live("only historical auto submissions accept an omitted retry as prompt", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture
+    yield* f.store.provide(
+      { directory: f.directory },
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const source = yield* sessions.create({})
+        const destination = yield* sessions.create({})
+        const input = {
+          id: randomUUID(),
+          owner: destination.id,
+          source: source.id,
+          destination: destination.id,
+          events: ["completed"],
+          mode: "once",
+          limit: 32,
+          agent: "build",
+        } as const
+        yield* SessionWatchStore.create(f.database, { ...input, delivery: "prompt" })
+        expect(yield* Effect.flip(SessionWatchStore.create(f.database, input))).toMatchObject({ code: "conflict" })
+        yield* f.database.db.run(sql`UPDATE session_watch SET submission = json_set(submission, '$.delivery', 'auto')
+          WHERE id = ${input.id}`)
+        for (const delivery of [undefined, "prompt", "auto"] as const) {
+          const saved = yield* SessionWatchStore.create(f.database, { ...input, delivery })
+          expect(saved.delivery).toBe("prompt")
+          expect(JSON.parse(saved.submission).delivery).toBe("auto")
+        }
+        for (const change of [{ delivery: "steer" }, { agent: "plan" }] as const) {
+          const error = yield* Effect.flip(SessionWatchStore.create(f.database, { ...input, ...change }))
+          expect(error).toMatchObject({ code: "conflict" })
+        }
+      }).pipe(Effect.provide(f.context)),
+    )
+  }),
+)
+
 it.live("watch graph, exact retries and retained delivery bounds reject unsafe subscriptions", () =>
   Effect.gen(function* () {
     const f = yield* fixture
@@ -878,16 +973,12 @@ it.live("watch graph, exact retries and retained delivery bounds reject unsafe s
         expect(yield* Effect.flip(SessionWatchStore.create(f.database, { ...input, events: ["idle"] }))).toMatchObject({
           code: "conflict",
         })
-        expect(
-          yield* Effect.flip(
-            SessionWatchStore.create(f.database, {
-              ...input,
-              id: randomUUID(),
-              source: destination.id,
-              destination: source.id,
-            }),
-          ),
-        ).toMatchObject({ code: "invalid" })
+        const reverse = { ...input, id: randomUUID(), source: destination.id, destination: source.id }
+        for (const delivery of ["auto", "prompt", "steer", undefined] as const) {
+          const error = yield* Effect.flip(SessionWatchStore.create(f.database, { ...reverse, delivery }))
+          expect(error.message).toContain("acyclic")
+        }
+        yield* SessionWatchStore.create(f.database, { ...reverse, delivery: "record" })
         expect(
           yield* Effect.flip(
             SessionWatchStore.create(f.database, {
@@ -1422,7 +1513,7 @@ for (const collision of ["ordinary user prompt", "identical synthetic notificati
             destination: destination.id,
             events: ["completed"],
             mode: "once",
-            delivery: "auto",
+            delivery: "steer",
             limit: 1,
           })
           const active = yield* f.runtime.admit({ sessionID: source.id, directory: f.directory })
@@ -1446,12 +1537,18 @@ for (const collision of ["ordinary user prompt", "identical synthetic notificati
             text,
             collision === "identical synthetic notification" ? { synthetic: true } : undefined,
           )
-          yield* queue.enqueue(destination.id, { id: delivery.queue_id, payload })
+          const forged = { id: delivery.queue_id, payload, watchDeliveryID: delivery.id }
+          yield* queue.enqueue(destination.id, forged)
           const before = yield* f.database.db.all(sql`SELECT * FROM session_queue WHERE id=${delivery.queue_id}`)
           expect(delivery.state).toBe("pending")
           yield* SessionWatch.engine({ ...f, prompt, queue }).tick
           const after = (yield* SessionWatchStore.deliveries(f.database, destination.id, watch.id))[0]
           expect(after?.state).toBe("accepted")
+          yield* queue.update(destination.id, {
+            revision: (yield* queue.list(destination.id)).revision,
+            mutation: { action: "pause", paused: false },
+          })
+          expect(yield* queue.watchSteers(destination.id, MessageID.ascending())).toEqual([])
           expect(yield* f.database.db.all(sql`SELECT * FROM session_queue WHERE id=${delivery.queue_id}`)).toEqual(
             before,
           )

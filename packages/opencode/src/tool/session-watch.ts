@@ -13,7 +13,7 @@ const WatchParameters = Schema.Struct({
   destinationID: Schema.optional(Schema.String),
   events: Schema.optional(Schema.Array(SessionWatchV1.Event).check(Schema.isMinLength(1), Schema.isMaxLength(4))),
   mode: Schema.optional(SessionWatchV1.Mode),
-  delivery: Schema.optional(SessionWatchV1.Delivery),
+  delivery: Schema.optional(SessionWatchV1.DeliveryInput),
   limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 128 }))),
   requestID: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))),
 })
@@ -34,7 +34,7 @@ export const SessionWatchTool = Tool.define(
     )
     return {
       description:
-        "Watch an independent session without waiting. Auto delivery (default) durably queues a bounded notification and resumes an idle runnable destination. Busy, paused, cancelled and recovery-held destinations retain it. A one-shot tracks the active execution, or the next matching future execution if idle; no historical completion is replayed. Persistent watches stop at their delivery limit. Self watches and automatic cycles are forbidden.",
+        "Watch an independent session without waiting. Choose delivery: steer (default) notifies a busy destination at the next eligible model request without interrupting generation or running tools; prompt (legacy alias: auto) queues the notification until the destination would otherwise be idle; record saves history only, without waking the destination. Both automatic modes durably queue a bounded notification and resume an idle runnable destination. Paused, cancelled and recovery-held destinations retain it without resuming. A one-shot tracks the active execution, or the next matching future execution if idle; no historical completion is replayed. Persistent watches stop at their delivery limit. Self watches and automatic cycles are forbidden.",
       parameters: WatchParameters,
       execute: (params: typeof WatchParameters.Type, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -59,7 +59,7 @@ export const SessionWatchTool = Tool.define(
                 destination: params.destinationID ?? ctx.sessionID,
                 events: params.events ?? ["completed", "failed", "cancelled"],
                 mode: params.mode ?? "once",
-                delivery: params.delivery ?? "auto",
+                delivery: params.delivery,
                 limit: params.limit ?? 32,
                 agent: ctx.agent,
               },
@@ -71,7 +71,7 @@ export const SessionWatchTool = Tool.define(
               })),
             ),
           )
-          const hold = watch.delivery === "auto" ? yield* SessionAccess.queueHold(database, destination[0].id) : undefined
+          const hold = watch.delivery !== "record" ? yield* SessionAccess.queueHold(database, destination[0].id) : undefined
           return {
             title: "Session watch registered",
             metadata: { watchID: watch.id },

@@ -1251,6 +1251,78 @@ describe("session.compaction.process", () => {
   )
 
   it.instance(
+    "keeps watch notifications on the original task during overflow replay",
+    Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const test = yield* TestInstance
+      const session = yield* ssn.create({})
+      yield* createUserMessage(session.id, "root")
+      const task = yield* createUserMessage(session.id, "check results")
+      yield* ssn.updateMessage({ ...task, system: "task instructions", tools: { bash: false } })
+      for (const text of ["worker started", "worker finished"]) {
+        const assistant = yield* createAssistantMessage(session.id, task.id, test.directory)
+        yield* ssn.updateMessage({ ...assistant, watchNotifications: [{ synthetic: true, text }] })
+      }
+      yield* createCompactionMarker(session.id)
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* SessionCompaction.use.process({
+        parentID: messages.at(-1)!.info.id,
+        messages,
+        sessionID: session.id,
+        auto: true,
+        overflow: true,
+      })
+
+      const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
+      expect(last?.info).toMatchObject({ role: "user", system: "task instructions", tools: { bash: false } })
+      expect(last?.parts).toMatchObject([
+        { type: "text", text: "check results" },
+        { type: "text", synthetic: true, text: "worker started" },
+        { type: "text", synthetic: true, text: "worker finished" },
+        { metadata: { compaction_continue: true } },
+      ])
+    }),
+  )
+
+  itCompaction.instance(
+    "projects retained watch notifications only once during overflow replay",
+    () => {
+      const stub = llm()
+      stub.push(reply("summary"))
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const test = yield* TestInstance
+        const session = yield* ssn.create({})
+        yield* createUserMessage(session.id, "root")
+        const keep = yield* createUserMessage(session.id, "keep this turn")
+        const task = yield* createUserMessage(session.id, "check results")
+        const assistant = yield* createAssistantMessage(session.id, task.id, test.directory)
+        yield* ssn.updateMessage({ ...assistant, watchNotifications: [{ synthetic: true, text: "worker finished" }] })
+        yield* createCompactionMarker(session.id)
+        const messages = yield* ssn.messages({ sessionID: session.id })
+        yield* SessionCompaction.use.process({
+          parentID: messages.at(-1)!.info.id,
+          messages,
+          sessionID: session.id,
+          auto: true,
+          overflow: true,
+        })
+
+        const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
+        expect(filtered[0]?.parts).toContainEqual(
+          expect.objectContaining({ type: "compaction", tail_start_id: keep.id }),
+        )
+        expect(filtered.at(-1)?.parts[0]).toMatchObject({ type: "text", text: "check results" })
+        expect(filtered.map((msg) => msg.info.id)).toContain(assistant.id)
+        const model = createModel({ context: 100_000, output: 32_000 })
+        const projected = yield* MessageV2.toModelMessagesEffect(filtered, model)
+        expect(JSON.stringify(projected).match(/worker finished/g)).toEqual(["worker finished"])
+      }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 10_000 }) }))
+    },
+    { git: true },
+  )
+
+  it.instance(
     "replays the prior user turn on overflow when earlier context exists",
     Effect.gen(function* () {
       const ssn = yield* SessionNs.Service
@@ -1591,6 +1663,47 @@ describe("session.compaction.process", () => {
         expect(captured).toContain("summary of the conversation before the <conversation> above")
         expect(captured).toContain("## Important Details")
         expect(captured).toContain("## Work State")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "serializes watch notifications before the consuming assistant",
+    () => {
+      const stub = llm()
+      let captured = ""
+      stub.push(
+        reply("summary", (input) => {
+          captured = JSON.stringify(input.messages)
+        }),
+      )
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const test = yield* TestInstance
+        const session = yield* ssn.create({})
+        const task = yield* createUserMessage(session.id, "check results")
+        const assistant = yield* createAssistantMessage(session.id, task.id, test.directory)
+        yield* ssn.updateMessage({ ...assistant, watchNotifications: [{ synthetic: true, text: "worker finished" }] })
+        yield* ssn.updatePart({
+          id: PartID.ascending(),
+          messageID: assistant.id,
+          sessionID: session.id,
+          type: "text",
+          text: "results checked",
+        })
+        yield* createUserMessage(session.id, "keep this turn")
+        yield* createUserMessage(session.id, "and this one too")
+        yield* createCompactionMarker(session.id)
+        const messages = yield* ssn.messages({ sessionID: session.id })
+        yield* SessionCompaction.use.process({
+          parentID: messages.at(-1)!.info.id,
+          messages,
+          sessionID: session.id,
+          auto: false,
+        })
+        expect(captured).toContain("worker finished")
+        expect(captured.indexOf("worker finished")).toBeLessThan(captured.indexOf("[Assistant]: results checked"))
       }).pipe(withCompaction({ llm: stub.llmLayer }))
     },
     { git: true },

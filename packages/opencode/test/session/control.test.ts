@@ -2124,7 +2124,7 @@ for (const hold of ["paused", "blocked"] as const)
           const record = yield* watch.execute({ ...params, delivery: "record", requestID: "record" }, c.ctx)
           const result = yield* c.tool.execute({ action: "prompt", sessionID: target.id, prompt: "wait" }, c.ctx)
           const queue = { paused: hold === "paused", blocked: hold === "blocked" }
-          expect(JSON.parse(auto.output)).toMatchObject({ status: "active", delivery: "auto", queue })
+          expect(JSON.parse(auto.output)).toMatchObject({ status: "active", delivery: "steer", queue })
           expect(JSON.parse(record.output)).not.toHaveProperty("queue")
           expect(JSON.parse(result.output)).toMatchObject({ state: "admitted", queue })
           const current = yield* c.queue.list(target.id)
