@@ -677,7 +677,10 @@ const layer = Layer.effect(
         yield* SessionRetirement.assertOpen(db, sessionID)
         yield* execution.awaitPrepared(sessionID)
         const session = yield* result.get(sessionID)
-        const prepared = yield* SessionCommand.foreground(input).pipe(instances.provide(session))
+        const prepared = yield* SessionCommand.foreground(input, {
+          session,
+          live: execution.live?.(sessionID),
+        }).pipe(instances.provide(session))
         const agent = prepared.agent ?? input.agent
         if (agent && agent !== session.agent) yield* result.switchAgent({ sessionID, agent })
         const model = prepared.model
@@ -694,7 +697,7 @@ const layer = Layer.effect(
         yield* ManagedTask.reject(db, input.sessionID)
         yield* SessionRetirement.assertOpen(db, input.sessionID)
         const session = yield* result.get(input.sessionID)
-        return yield* SessionCommand.execute({ ...input, session }).pipe(
+        return yield* SessionCommand.execute({ ...input, session, live: execution.live?.(session.id) }).pipe(
           Effect.provideService(Instance.Service, instances),
           Effect.provideService(Database.Service, database),
         )

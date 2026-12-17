@@ -4,6 +4,12 @@ Canonical entry point for requirements and current ownership. Read the [policy](
 
 ## Snapshot and interpretation
 
+**Current through T35 (2026-12-13, `46e9c5a073`).** The [task rows and owner decisions](../BACKLOG.md#tasks) record 34 accepted tasks: T00-T02, T04-T16 and T18-T35. T03 (optional physical maintenance and tooling) and T17 (destructive settlement) remain deferred. This is focused acceptance, not a single integrated run. See BACKLOG for T36.
+
+Of 60 identities, 53 have surviving fork differences, [F060](#f060) is the guide itself, [F019](F017-F023.md#f019) and [F048](models.md#f048) are native equivalents, F027 is retired and F037-F039 remain reserved without definitions. Native placement controls are distinct from F015 checkout verification and F053 draft placement. Native priority serialization is distinct from F047 usage and reset commands.
+
+### Historical baselines (2026-12-12, before T00)
+
 **Accepted development baseline, not production certification:** `personal-v2.5.1` at `bd2e4d88f098f61ff7e95d7fd938af274ed0225a`, tree `fa9be60109da11e693e7aebc6b0d81ef872be15f`, over `v2.5.1` `d98c6c183c72d0f9aa66108721b2a27c04936df2`. The trial below is historical. All three migration passes consumed; **both** final corrections tested but not independently re-reviewed. [Accepted series](../POLICY.md#accepted-series) initially P0001-P0091 at `7f84276feda6cc11bd4eb1e54dca5813e06bf2b7`, queue `2d02457503714fdf5dcd63489c2f735918b29f942d81250adab4de471418b913`. Tooling review is separate and closed with final-pass limitations; private evidence `~/.local/state/opencode-migration/patchpilot.X13MvdwY/correction.NoJo1f8r/` including SHA256SUMS, pass logs and source/replay comparisons.
 
 - **Production remains `personal-v1.18.29`.** The published V2.2.5 source ends at `fc5533d9e7cf4927a60419a15992272c95890d3b`. Entries labeled V2.2.5 refer to the bounded runs recorded in that series, at the linked batch or feature revision, not a simultaneous run on its tip.
@@ -25,7 +31,7 @@ Canonical entry point for requirements and current ownership. Read the [policy](
 | [F007 Web queue](F001-F008.md#f007) | [F015 Worktree isolation](F009-F016.md#f015) | [F023 Install and validation](F017-F023.md#f023) |
 | [F008 TUI queue](F001-F008.md#f008) | [F016 Child navigation](F009-F016.md#f016) | |
 
-| Managed operations and storage | Isolation and durability | Outstanding |
+| Managed operations and storage | Isolation and durability | Controls and reserved IDs |
 | --- | --- | --- |
 | [F024 Root retirement](F024-F030.md#f024) | [F031 Dedicated workspaces](F031-F035.md#f031) | [F036 Inline controls](#f036) |
 | [F025 Linux commands](F024-F030.md#f025) | [F032 SQLite permits](F031-F035.md#f032) | [F037 Undefined](#f037) |
@@ -37,7 +43,7 @@ Canonical entry point for requirements and current ownership. Read the [policy](
 
 ## Remaining parity
 
-Apply the [approved Q1-Q13 decisions](../BACKLOG.md#owner-decisions) to the corresponding entries before interpreting comparison probes. [F060](#f060) is new V2 work, outside the V1 inventory and baseline counts. The first 39 entries above preserve baseline scope. For remaining work also read the matching `## Fnnn` section below by file. These supplements control **delta** assessment, not original intent. Of 33 bounded ports, 20 carry forward, 12 have later deltas and F028 has an older F031 discrepancy. F036 adds the thirteenth later delta. Retain the following 20 post-kickoff identities for planning, not as evidence of owner approval. Static findings only; no new runtime verification.
+Apply the [approved Q1-Q13 decisions](../BACKLOG.md#owner-decisions) and the matching supplement below to the original cases. The supplements record later implementation and evidence limits. The **2026-12-12 inventory** identified 20 carryovers, 12 later deltas and an older F028/F031 discrepancy among 33 bounded ports, plus the F036 gap and 20 post-kickoff identities. Those were planning findings, not current gaps or test results.
 
 | Supplement and earlier IDs | Additional IDs |
 | --- | --- |
@@ -67,7 +73,9 @@ Update the relevant entry, not a parallel ledger: contract and case source, owne
 
 **Production Web guide to fork features** · T00 complete. Owner-requested V2 addition, not a V1 port. App owns navigation and presentation; the registry remains the historical authority.
 
-Initial evidence: `packages/app/src/fork/` groups 33 baseline references into 24 entries. Catalogue test, changed-file lint and four F060 production browser cases passed (Settings, palette, narrow keyboard navigation, queue isolation and authenticated `/opencode/` deployment via `e2e/base-path.config.ts` with `build --base=/opencode/`). Asset inspection confirmed separate lazy guide and preview chunks, still eligible for PWA precaching. Broader App and E2E typechecks reported unrelated diagnostics. Independent review passed on round two after lazy-copy, coverage, classification and prefixed-auth corrections.
+**Through T35:** The [catalogue](../../../packages/app/src/fork/catalogue.ts) groups 53 IDs into 43 entries: F001-F018, F020-F026, F028-F036, F040-F047 and F049-F059. The [guide](../../../packages/app/src/fork/features.tsx) includes queue, controls, tabs and resize previews. It describes build differences, not server capabilities. Neither native equivalent nor the guide itself gets a card.
+
+**T00 evidence (2026-12-12, `2d4d93995c`):** 33 baseline references in 24 entries. Catalogue test, changed-file lint and four F060 production browser cases passed (Settings, palette, narrow keyboard navigation, queue isolation and authenticated `/opencode/` deployment via `e2e/base-path.config.ts` with `build --base=/opencode/`). Asset inspection confirmed separate lazy guide and preview chunks, still eligible for PWA precaching. Broader App and E2E typechecks reported unrelated diagnostics. Independent review passed on round two after lazy-copy, coverage, classification and prefixed-auth corrections.
 
 - **A01 Navigation.** Lazy production `/fork/features` route from Settings > About, command palette and direct links to individual features. Respect the application base path and authentication on entry and refresh. Back returns to the previous context. Support narrow and wide layouts, keyboard operation and visible focus.
 - **A02 Content.** Compare this build with upstream `v2.5.1` (`d98c6c1`). Cover every real surviving fork difference across surfaces, not just Web. For mixed features describe only the implemented residual. Exclude retired, wholly native, undefined and unfinished work. Explain the difference, why it matters, defaults, where and how to use it, examples, prerequisites and limitations. Do not infer availability on a connected server or probe it.
@@ -79,15 +87,17 @@ Initial evidence: `packages/app/src/fork/` groups 33 baseline references into 24
 
 **Inline prompt controls and persistent session model/variant selection** · T01 complete · mixed native and fork ownership
 
-**V2.5.1 port:** The snapshot count and [operations supplement](operations.md#f036) describe the pre-T01 gap. Keep its V1 landmarks (`064ad28654`, `2931c950db`, `020ddf651c`, `034efe896f`), frozen 68-row crosswalk and execution oracle under [Q1](../BACKLOG.md#owner-decisions). See [evidence and limits](../COVERAGE.md#t01-f036) and [placement](../PLUGINS.md).
+**T01 (2026-12-13, `7a8226e184`):** Implemented directly on V2.5.1 under [Q1](../BACKLOG.md#owner-decisions). Keep the [operations supplement](operations.md#f036), V1 landmarks (`064ad28654`, `2931c950db`, `020ddf651c`, `034efe896f`), frozen 68-row crosswalk and execution oracle. See [evidence and limits](../COVERAGE.md#t01-f036) and [placement](../PLUGINS.md).
 
 Web Composer and the TUI prompt distinguish selected `@model:`, `@variant:` and `$` Skill references from literal text. The last selected model and variant win independently. `PromptInput.Selection` carries one-shot intent through Protocol, generated clients and Server; omission permits inheritance, `variant: null` requests Default. Core Session, Inbox, queue and runner own admission and execution. Only Web tracks a deliberate picker edit until matching confirmation; queued and admit-only work capture saved or explicit choices without spending it. TUI persists session choices in `model.json`. The F060 catalogue and isolated controls preview describe this distribution, not connected-server availability.
 
 Original C-01 to C-12, A-01 to A-44, D-01 to D-12. Preserve literal lookalikes, offsets, attachments, drafts and history. Only deliberately selected controls have semantics. Distinguish absent, explicit Default and explicit override. Immediate steer inherits a verified live parent selection through tool continuations, not a busy flag. Queued work captures the persistent/default choice; one-shot choices override without changing it. Keep first admission on retry, validate before effects, check selected Skill permissions and deduplicate outcomes. Preserve session-local TUI choices across hydration, concurrent saves and failures. No F027 authority.
 
+**Historical only: pre-T01 records as of 2026-12-12.** Open issues below refer to the archived experiment and replay, not the accepted port.
+
 - **Historical baseline:** `f8ecf91c79`, `b38f9aad11` (ledger only). [B10](../PORT-STATUS.md) lines 1552-1556, `app/e2e/regression/composer.spec.ts`. V2.2.5 mock submission passed A-02, A-11, A-14 literal cases, supporting A-16/A-43 only. No typed-chip, execution, persistence or whole-feature acceptance.
 - **Not in the replay:** unfinished V2.2.5 snapshot (37 modified, seven untracked) under `/home/savochek/.local/state/opencode-migration/`: `F036-recovery.d8pNc4.tar`, adjacent `F036-recovery.d8pNc4.tar.sha256` (SHA-256 `ecb18a266e70db698e5f82fd22c9133159a8d9ef476514979b1b7314c6f69779`), `F036-recovery.d8pNc4/HANDOFF.md`. See `history/authority/`, the archived `prompt-controls.md` crosswalk and `history/evidence/intent-final-{manifest,addendum}.json` there. Experimental admission, selection lifetime and prompt-intent work is unaccepted; command/WorkQueue precedence, races, Skill authorization, editors, persistence, client/schema failures and end-to-end proof remain open. Original B10 review transcript unavailable. Respect existing review limits in the handoff.
-- T01 targets V2.5.1 directly. The archive is a reference, not a patch series. Leave the V2.2.5 worktree untouched.
+- The archive is a reference, not a patch series. Leave the V2.2.5 worktree untouched.
 
 **V2.5.1 verification ([C](../rebases/v2.4.3-to-v2.5.1.md)):** Partial. Only the committed `composer.spec.ts` literal regression (`2c81c32b97`) was in scope. Mock Chromium passed unselected model and Skill lookalikes as literal text (A-02/A-11/A-14). No archive recovery, new control port, selection persistence or execution acceptance. F007/F008 capture checks do not close this feature.
 

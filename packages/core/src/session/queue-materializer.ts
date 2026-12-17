@@ -81,7 +81,7 @@ const layer = Layer.effect(
       session: SessionSchema.Info,
       input: SessionQueue.Selection,
       choice: NonNullable<SessionQueue.Submit["selection"]> = {},
-      command?: Command.Prepared,
+      command?: Command.Target,
     ) {
       const format = input.format
       if (format?.type === "json_schema")
@@ -123,11 +123,15 @@ const layer = Layer.effect(
 
     return Service.of({
       check: Effect.fn("SessionQueue.check")(function* (sessionID, request) {
-        const choice = SessionQueueSelection.authored(request.payload, request.selection)
-        if (request.payload.kind === "command" && !choice.model) return
+        const payload = request.payload
+        const choice = SessionQueueSelection.authored(payload, request.selection)
+        if (payload.kind === "command" && !choice.model && (choice.variant == null || choice.variant === "default"))
+          return
+        if (payload.kind === "command") yield* plugins.awaitActivation
         const session = yield* store.get(sessionID)
         if (!session) return yield* new SessionQueueStore.Error({ code: "not-found", message: "Session not found" })
-        yield* selection(session, request.payload, choice)
+        const command = payload.kind === "command" ? yield* commands.target(payload.command) : undefined
+        yield* selection(session, { ...payload, agent: command?.agent ?? payload.agent }, choice, command)
       }),
       prepare: Effect.fn("SessionQueue.prepare")(function* ({
         entry,

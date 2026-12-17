@@ -1,14 +1,23 @@
 # Native and plugin opportunities
 
-For remaining work use the [per-component assessment](features/README.md#remaining-parity) with the V2.5.1 host findings below. Public discovery or TUI commands can call already authorized operations; built-in panels can present saved context or schedule views. Consider a scoped typed reveal or picker contribution only if multiple real consumers cannot reuse native actions and the host can own focus, cancellation and disposal. Otherwise patch the shared editor or timeline locally. No new privileged SDK or extraction prerequisite.
+## Current placement through T35
 
-Preliminary, static assessment at `f205d01fd4`, **not** extraction approval or a V2.5.1 capability claim. Current ownership and behavioral tests live in the [registry](features/README.md). Apply the [decision order](POLICY.md#choose-the-least-costly-correct-implementation) again on every target, including unfinished ports.
+**2026-12-13, `46e9c5a073`.** Use the [registry supplements](features/README.md#remaining-parity) for the accepted boundaries. A built-in tool can expose an action without owning its authorization or durable effects.
+
+- **Native:** F019 uses the existing workspace selector. F015 verifies checkout identity and F053 binds draft promotion. F048 keeps native priority serialization without a dependency patch. F047 adds CLI commands and Core `plugin/provider/codex-{usage,reset}.ts`, not a replacement transport.
+- **Built-in and mixed:** F049 extends the built-in Skill tool. F044/F045 combine tools with host selection and launch checks. F051 uses the built-in Context panel (`gui-plugins/src/context/dcp.ts`) with scoped reads through `server/src/handlers/session-dcp.ts` and Core. The panel cannot grant access.
+- **Host enforcement:** F040 tools call Core control and watch services. F041-F043 require dispatch, recovery, pause and wait checks at the execution owner. F050 validates idle replacement in `core/src/location-reload.ts`. Observers cannot enforce these decisions. T17 destructive settlement remains deferred.
+- **Direct changes:** F036 uses native editor surfaces plus fork source, not a plugin-provided editor. F046 and F052-F057 extend App preferences, layout, drafts, rendering and input. F058/F059 stay with history and snapshot owners; T03 optional tooling is not a runtime dependency.
+
+Apply the [decision order](POLICY.md#choose-the-least-costly-correct-implementation) again on every target. No new privileged SDK or extraction prerequisite.
 
 ## Fork guide
 
 [F060](features/README.md#f060) targets standalone production Web. Reuse native navigation, About, palette and queue rendering. An external GUI cannot supply standalone Web; a built-in command alone does not provide direct routing, authentication and Back. Keep missing integration local to App rather than adding an SDK for one guide. Classify each documented feature by its actual enforcing owners, not by how the guide displays it.
 
 ## Check the actual host
+
+**Historical triage (2026-12-12, `f205d01fd4`).** The options below are investigation leads, not accepted extractions. The F036 row and command contract were updated at T01 (2026-12-13, `7a8226e184`).
 
 - Read [plugin guidance](../../packages/plugin/AGENTS.md), [built-in GUI guidance](../../packages/gui-plugins/AGENTS.md) and root loading rules. Inspect the package exports, [Promise](../../packages/plugin/src/promise/plugin.ts) and [Effect](../../packages/plugin/src/effect/plugin.ts) server contexts. They expose selected capabilities, not the entire client. For example Promise automation exposes create/list/delete, not ownership of the recurring dispatch loop. Server activation is asynchronous per Location. Handlers use loaded contributions now; clients track readiness and updates. A safety gate that must always run cannot depend on a late hook.
 - [TUI context](../../packages/plugin/src/tui/context.ts) provides slots and a client. Check actual command registration, key conflicts, focus, selected server and session, teardown and late responses. A client action is not a trusted backend policy.
@@ -35,6 +44,8 @@ F036 passes optional `CommandInvocation.selection` through both `plugin/src/{pro
 F027 is permanently retired; F037-F039 lack definitions. Do not design SDK surfaces for them. Treat all proposed gaps as questions until traced. For any proposed extension record the consumer, exact missing operation, capability scope, teardown, compatibility and tests with and without the consumer. Compare total upkeep with a direct patch; defer large extractions to separately reviewed work.
 
 ## V2.5.1 assessment
+
+**Historical host findings (2026-12-12, before T00).** Later placements above supersede the proposed options, notably the built-in F051 panel.
 
 At implementation pin **C** in the [rebase journal](rebases/v2.4.3-to-v2.5.1.md), the [existing classifications](#triage-by-responsibility) stand. A package listing does not establish activation in another host.
 

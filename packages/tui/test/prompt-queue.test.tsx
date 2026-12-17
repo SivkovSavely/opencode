@@ -8,7 +8,7 @@ import { appendToSessionPrompt, takeDraft } from "../src/component/prompt/draft-
 import { emptyPrompt } from "../src/prompt/history"
 import { Model } from "@opencode/schema/model"
 import type { SessionQueueSnapshot } from "@opencode/client"
-import { TextareaRenderable } from "@opentui/core"
+import { InputRenderable, TextareaRenderable } from "@opentui/core"
 import { Effect } from "effect"
 import { testEffect } from "../../core/test/lib/effect"
 import { executeCapturedQueue, queueExecutionLayer } from "./fixture/queue-execution"
@@ -228,6 +228,29 @@ async function fixture(width = 100, home = false) {
       ),
   }
 }
+
+test.each(["/inspect ", "/queue /inspect "])("defers restored variant-only validation for %s", async (prefix) => {
+  await using setup = await fixture()
+  const composer = appendToSessionPrompt(setup.state.snapshot.sessionID, emptyPrompt(), setup.renderer.widthMethod)
+  if (!composer) throw new Error("missing real registered composer")
+  const text = "@variant:deep"
+  const mention = { start: prefix.length, end: prefix.length + text.length, text }
+  composer.set({
+    ...emptyPrompt(),
+    text: `${prefix}${text} changes`,
+    controls: [{ selection: { variant: Model.VariantID.make("deep") }, mention }],
+  })
+  setup.mockInput.pressEnter()
+  if (prefix.startsWith("/queue")) {
+    await setup.state.entered.promise
+    expect(setup.state.submissions[0].input).toHaveProperty("selection", { variant: "deep" })
+    expect(setup.state.submissions[0].input.payload).toMatchObject({ kind: "command", command: "inspect" })
+    return
+  }
+  await setup.waitForFrame(() => setup.state.native.length === 1)
+  expect(setup.state.native[0]).toMatchObject({ kind: "command", name: "inspect" })
+  expect(setup.state.native[0]).toHaveProperty("selection", { variant: "deep" })
+})
 
 test("a restored invalid inline variant blocks admission without consuming the draft", async () => {
   await using setup = await fixture()
@@ -451,25 +474,40 @@ test("queue admission is singleflight, captures actual text and Default, and ret
 })
 
 const execution = testEffect(queueExecutionLayer)
-for (const command of ["/queue captured", "/queue /review captured"])
-  for (const variant of ["default", "high"])
-    execution.live(`live TUI ${command} executes captured ${variant} rather than matching agent high`, () =>
-      Effect.gen(function* () {
-        const captured = yield* Effect.promise(async () => {
-          await using setup = await fixture()
-          if (variant === "high") {
-            setup.mockInput.pressKey("F7")
-            await setup.waitForFrame((frame) => frame.includes("Demo · high"))
-          }
-          await setup.mockInput.typeText(command)
+for (const [command, saved, inline, effort] of [
+  ["/queue captured", "default", undefined, "medium"],
+  ["/queue captured", "high", undefined, "high"],
+  ["/queue /review captured", "default", undefined, "high"],
+  ["/queue /review captured", "high", undefined, "high"],
+  ["/queue /review captured", "high", "default", "medium"],
+  ["/queue /review captured", "default", "high", "high"],
+] as const)
+  execution.live(`live TUI ${command} saved ${saved}, inline ${inline ?? "absent"} executes ${effort}`, () =>
+    Effect.gen(function* () {
+      const captured = yield* Effect.promise(async () => {
+        await using setup = await fixture()
+        if (saved === "high") {
+          setup.mockInput.pressKey("F7")
+          await setup.waitForFrame((frame) => frame.includes("Demo · high"))
+        }
+        await setup.mockInput.typeText(command)
+        if (inline) {
+          const token = `@variant:${inline}`
+          await setup.mockInput.typeText(" " + token.slice(0, -1))
+          await setup.waitForFrame((frame) => frame.includes(token))
           setup.mockInput.pressEnter()
-          await setup.state.entered.promise
-          await setup.waitForFrame(() => setup.renderer.currentFocusedEditor?.plainText === "")
-          return setup.state.submissions[0].input
-        })
-        yield* executeCapturedQueue(captured, variant)
-      }),
-    )
+          await setup.waitForFrame(() => !!setup.renderer.currentFocusedEditor?.plainText.endsWith(token + " "))
+        }
+        setup.mockInput.pressEnter()
+        await setup.state.entered.promise
+        await setup.waitForFrame(() => setup.renderer.currentFocusedEditor?.plainText === "")
+        return setup.state.submissions[0].input
+      })
+      if (inline) expect(captured).toHaveProperty("selection", { variant: inline === "default" ? null : "high" })
+      else expect(captured).not.toHaveProperty("selection")
+      yield* executeCapturedQueue(captured, saved, effort)
+    }),
+  )
 
 test("failed explicit admission retains draft and reuses its receipt identity", async () => {
   await using setup = await fixture()
@@ -911,10 +949,17 @@ test("changing Home destination between retries invalidates the prepared Session
   await setup.waitForFrame((frame) => frame.includes("Failed to queue"))
   const original = setup.state.created[0].id
   setup.mockInput.pressKey("F8")
-  await setup.waitForFrame((frame) => frame.includes("other-destination"))
+  await setup.waitForFrame(
+    (frame) => frame.includes("other-destination") && setup.renderer.currentFocusedRenderable instanceof InputRenderable,
+  )
   setup.mockInput.pressArrow("down")
   setup.mockInput.pressEnter()
-  await setup.waitForFrame((frame) => !frame.includes("Manage workspaces") && frame.includes("other-destination"))
+  await setup.waitForFrame(
+    (frame) =>
+      !frame.includes("Worktrees") &&
+      frame.includes("other-destination") &&
+      setup.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+  )
   expect(setup.renderer.currentFocusedEditor?.plainText).toBe("/queue identical text")
   setup.state.fail = false
   setup.mockInput.pressEnter()

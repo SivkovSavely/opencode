@@ -1334,12 +1334,20 @@ export function Prompt(props: PromptProps) {
           )
         : undefined
     const slash = argumentSlash(inputText, keymapCommands())
+    const slashHead = parseSlashHead(inputText, /\s/)
+    const isCommand =
+      slashHead !== undefined &&
+      (data.location.command.list(currentLocation.ref) ?? []).some((command) => command.name === slashHead.name)
     if (inline) {
       const target = targetModel()
       const model = data.location.model
         .list(currentLocation.ref)
         ?.find((item) => item.providerID === target?.providerID && item.id === target.id)
-      if (!model || (inline.variant != null && !model.variants?.some((variant) => variant.id === inline.variant))) {
+      const command = queueIntent ? queueIntent.type === "enqueue" && queueIntent.kind === "command" : isCommand
+      if (
+        !model ||
+        ((inline.model || !command) && inline.variant != null && !model.variants?.some((v) => v.id === inline.variant))
+      ) {
         toast.show({ message: "Inline model or variant unavailable", variant: "warning" })
         return false
       }
@@ -1367,10 +1375,6 @@ export function Prompt(props: PromptProps) {
       await slash.command.run(slash.input)
       return true
     }
-    const slashHead = parseSlashHead(inputText, /\s/)
-    const isCommand =
-      slashHead !== undefined &&
-      (data.location.command.list(currentLocation.ref) ?? []).some((command) => command.name === slashHead.name)
     const editorSelection = editorContext()
     const pendingEditorSelection = editorSelection && editor.labelState() === "pending" ? editorSelection : undefined
     if (delivery === "queue" && pendingEditorSelection) {

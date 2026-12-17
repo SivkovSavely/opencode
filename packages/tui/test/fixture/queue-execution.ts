@@ -82,7 +82,7 @@ export const queueExecutionLayer = AppNodeBuilder.build(
 ).pipe(Layer.provideMerge(llm))
 
 // No runner/model-resolver replacement: admission and execution use native preparation.
-export const executeCapturedQueue = (input: unknown, variant: string) =>
+export const executeCapturedQueue = (input: unknown, saved: string, effort: "medium" | "high") =>
   Effect.gen(function* () {
     const directory = yield* tmpdirScoped()
     const sessions = yield* Session.Service
@@ -139,10 +139,9 @@ export const executeCapturedQueue = (input: unknown, variant: string) =>
     const client = yield* TestLLM.Test
     expect(yield* Effect.forEach(yield* client.requests(), compileRequest)).toMatchObject([
       {
-        body: { model: "model", reasoning_effort: variant === "high" ? "high" : "medium" },
+        body: { model: "model", reasoning_effort: effort },
       },
     ])
-    expect(String(snapshot.items[0]?.payload.model.variant)).toBe(variant)
-    if (snapshot.items[0]?.payload.kind === "command")
-      expect(String(snapshot.items[0].payload.selection?.variant)).toBe(variant)
+    expect(String(snapshot.items[0]?.payload.model.variant)).toBe(saved)
+    expect(snapshot.items[0]?.payload).not.toHaveProperty("selection")
   })

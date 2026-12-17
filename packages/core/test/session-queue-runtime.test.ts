@@ -13,6 +13,9 @@ import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Command } from "@opencode/core/command"
 import { ConfigCommandPlugin } from "@opencode/core/config/plugin/command"
+import { Mcp } from "@opencode/core/mcp/index"
+import { CommandPlugin } from "@opencode/core/plugin/command"
+import { emptyMcp } from "./fixture/mcp"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -80,6 +83,7 @@ class QueueBusFixture extends Context.Service<
     read: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>
     beforeContext: Effect.Effect<void>
     beforeSelect: Effect.Effect<void>
+    activate: Effect.Effect<void>
     variants: string[]
     unavailable: boolean
     beforeResolve: Effect.Effect<void>
@@ -92,6 +96,7 @@ const queueBusLayer = Layer.sync(QueueBusFixture, () => ({
   read: <A, E>(effect: Effect.Effect<A, E>) => effect,
   beforeContext: Effect.void,
   beforeSelect: Effect.void,
+  activate: Effect.void,
   variants: ["high", "low"],
   unavailable: false,
   beforeResolve: Effect.void,
@@ -296,6 +301,7 @@ const layer = (client: Layer.Layer<AI.Service> = llm) =>
                 plain: { template: "Plain $ARGUMENTS" },
                 review: { agent: "reviewer", template: "Review $ARGUMENTS" },
                 override: { agent: "reviewer", model: "queue-fixture/command-model", template: "Override $ARGUMENTS" },
+                limited: { agent: "reviewer", model: "queue-fixture/limited", template: "Limited $ARGUMENTS" },
                 task: { agent: "worker", subagent: true, template: "Task $ARGUMENTS", description: "Queued task" },
               },
             },
@@ -303,7 +309,18 @@ const layer = (client: Layer.Layer<AI.Service> = llm) =>
         ]),
       ),
       Shell.node.replace(fakeShellNode),
-      Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
+      Plugin.node.replace(
+        Node.makeLocationNode({
+          service: Plugin.Service,
+          deps: [queueBusNode],
+          layer: Layer.unwrap(
+            Effect.gen(function* () {
+              const probe = yield* QueueBusFixture
+              return Layer.mock(Plugin.Service, { awaitActivation: Effect.suspend(() => probe.activate) })
+            }),
+          ),
+        }),
+      ),
       PluginSupervisor.node.replace(Layer.empty),
       Snapshot.node.replace(Snapshot.noopLayer),
       InstructionBuiltIns.node.replace(
@@ -357,7 +374,9 @@ const layer = (client: Layer.Layer<AI.Service> = llm) =>
                                 session.model?.providerID ?? providerID,
                                 session.model?.id ?? ref.id,
                               ),
-                              variants: probe.variants.map((id) => ({ id: Model.VariantID.make(id) })),
+                              variants: (session.model?.id === "limited" ? ["low"] : probe.variants).map((id) => ({
+                                id: Model.VariantID.make(id),
+                              })),
                             },
                             variant: session.model?.variant,
                           }),
@@ -4081,6 +4100,116 @@ describe("native durable queue runtime", () => {
       ).toMatchObject([{ text: "", files: [{ name: "note.txt" }] }])
       expect(yield* fixture.sessions.get(fixture.session.id)).toMatchObject({ agent: "build", model: ref })
       expect((yield* fixture.queue.snapshot(fixture.scope)).items).toEqual([])
+    }),
+  )
+
+  it.live("F036 waits for cold command targets and respects explicit model over agent over saved", () =>
+    Effect.gen(function* () {
+      const { queue, scope, session } = yield* setup
+      const probe = yield* QueueBusFixture
+      const instances = yield* Instance.Service
+      const commands = yield* Command.Service.pipe(instances.provide(session))
+      const limited = { ...ref, id: Model.ID.make("limited") }
+      let active = false
+      yield* commands.transform((editor) => {
+        if (active)
+          editor.add({
+            name: "cold",
+            target: { agent: Agent.ID.make("reviewer") },
+            execute: () => Effect.die("unexpected execution"),
+          })
+      })
+      probe.activate = Effect.gen(function* () {
+        active = true
+        yield* commands.reload()
+      })
+      const submit = (id: string, model?: Model.Ref) =>
+        queue.submit(
+          scope,
+          {
+            id,
+            selection: { model, variant: Model.VariantID.make("high") },
+            payload: { kind: "command", agent: Agent.ID.make("build"), model: limited, command: "cold", arguments: "" },
+          },
+          { wake: false },
+        )
+      yield* submit("agent")
+      probe.activate = Effect.void
+      expect(yield* submit("explicit", limited).pipe(Effect.flip)).toMatchObject({
+        message: "Invalid queued variant: high",
+      })
+      yield* submit("agent", limited)
+      expect((yield* queue.snapshot(scope)).items).toMatchObject([{ id: "agent" }])
+    }),
+  )
+
+  it.live("F036 rejects invalid direct and stale queued selections before MCP prompt calls", () =>
+    Effect.gen(function* () {
+      const { sessions, session, queue, scope } = yield* setup
+      const probe = yield* QueueBusFixture
+      const instances = yield* Instance.Service
+      const calls: string[] = []
+      const mcp = Mcp.Service.of({
+        ...emptyMcp,
+        prompts: () => Effect.succeed([{ server: Mcp.ServerName.make("docs"), name: "explain" }]),
+        prompt: (input) =>
+          Effect.sync(() => {
+            calls.push(input.name)
+            return { messages: [] }
+          }),
+      })
+      yield* Effect.gen(function* () {
+        const commands = yield* Command.Service
+        yield* CommandPlugin.Plugin.effect(
+          host({ command: { list: commands.list, reload: commands.reload, transform: commands.transform } }),
+        ).pipe(Effect.provideService(Mcp.Service, mcp))
+      }).pipe(instances.provide(session))
+      const command = "docs:explain"
+      const selection = { variant: Model.VariantID.make("high") }
+      const request = {
+        id: "catalogue",
+        selection,
+        payload: { kind: "command" as const, agent: Agent.ID.make("build"), model: ref, command, arguments: "" },
+      }
+      yield* queue.submit(scope, request, { wake: false })
+      probe.variants = ["low"]
+      yield* queue.submit(scope, request, { wake: false })
+      const input = { sessionID: session.id, command, text: "", selection }
+      expect(yield* sessions.command(input).pipe(Effect.flip)).toMatchObject({ message: expect.stringContaining("high") })
+      expect(
+        yield* sessions.commandPrompt({ ...input, name: command, id: SessionMessage.ID.create() }).pipe(Effect.flip),
+      ).toMatchObject({ message: expect.stringContaining("high") })
+      const revision = (yield* queue.snapshot(scope)).revision
+      expect(
+        yield* queue
+          .update(scope, { revision, mutation: { action: "convert", id: request.id, delivery: "steer" } })
+          .pipe(Effect.flip),
+      ).toMatchObject({ message: expect.stringContaining("high") })
+      expect(calls).toEqual([])
+      expect(yield* sessions.inbox(session.id)).toEqual([])
+    }),
+  )
+
+  it.live("F036 checks variant-only queue admission against the command model before its agent or saved model", () =>
+    Effect.gen(function* () {
+      const { queue, scope } = yield* setup
+      const submit = (command: string) =>
+        queue.submit(
+          scope,
+          {
+            id: command,
+            selection: { variant: Model.VariantID.make("high") },
+            payload: { kind: "command", agent: Agent.ID.make("build"), model: ref, command, arguments: "changes" },
+          },
+          { wake: false },
+        )
+      expect(yield* submit("limited").pipe(Effect.flip)).toMatchObject({
+        code: "bad-request",
+        message: "Invalid queued variant: high",
+      })
+      expect((yield* queue.snapshot(scope)).items).toEqual([])
+      yield* submit("review")
+      expect((yield* queue.snapshot(scope)).items).toMatchObject([{ id: "review" }])
     }),
   )
 

@@ -355,7 +355,7 @@ test("reviewed-set sequential clear stops on later failure and never reinterpret
 })
 
 test.each(["/queue body", "/queue /custom @file", "/queue /compact", "/queue !echo fake"])(
-  "typed payload captures explicit Default: %s",
+  "typed payload captures saved Default without authoring command intent: %s",
   (text) => {
     const intent = QueueCommand.parse(text)
     if (intent?.type !== "enqueue") throw new Error("fixture grammar")
@@ -373,7 +373,7 @@ test.each(["/queue body", "/queue /custom @file", "/queue /compact", "/queue !ec
     if (payload.kind === "prompt") expect(payload.text).toContain("selection")
     if (payload.kind === "command") {
       expect(payload.arguments).toBe("@file")
-      expect(String(payload.selection?.variant)).toBe("default")
+      expect(payload).not.toHaveProperty("selection")
     }
   },
 )

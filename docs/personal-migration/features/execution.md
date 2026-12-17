@@ -51,7 +51,7 @@ One synthetic Chromium comparison delivered all 1,212 events in both modes (6.85
 
 ## F040
 
-**Independent session control and watches**. **Disposition: T10 root control implemented; T11 watches under validation.**
+**Independent session control and watches**. **Disposition: T10 root control and T11 watches implemented and reviewed.**
 
 `report/features/F040.md`: V1 `ce53a251a1`, `5e6aa4523c`, `66077a33e3`, `9967ef5c3d`; `O/tool/{registry,session-access,session-control,session-watch}.ts`, `O/session/{tools,control,watch}.ts`, `S/watch-store.ts`. Not part of original child recovery.
 

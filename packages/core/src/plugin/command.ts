@@ -65,6 +65,19 @@ export const Plugin = define({
                   .join(" ")}`,
               ),
             )
+          if (input.selection?.model || input.selection?.variant !== undefined || input.foreground?.fallback) {
+            const parent = input.capturedParent ?? input.direct?.session
+            if (!parent || !input.capture) return yield* Effect.fail(new Error("Command selection resolver unavailable"))
+            const live =
+              !input.capturedParent && input.delivery === "steer" && input.direct?.live
+                ? yield* input.direct.live
+                : undefined
+            yield* input.capture(
+              { ...parent, agent: input.foreground?.agent ?? parent.agent },
+              { ...input.selection, model: input.selection?.model ?? input.foreground?.fallback },
+              live,
+            )
+          }
           const result = yield* mcp
             .prompt({
               server: prompt.server,

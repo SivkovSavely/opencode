@@ -22,7 +22,10 @@ export type Foreground = PromptInput.Prompt & {
   selection?: PromptInput.Selection
 }
 
-export const foreground = Effect.fn("SessionCommand.foreground")(function* (input: Foreground) {
+export const foreground = Effect.fn("SessionCommand.foreground")(function* (
+  input: Foreground,
+  direct: NonNullable<Command.Invocation["direct"]>,
+) {
   yield* ManagedInput.assert(input).pipe(
     Effect.mapError((error) => new Command.ExecutionError({ command: input.name, message: error.message })),
   )
@@ -32,6 +35,7 @@ export const foreground = Effect.fn("SessionCommand.foreground")(function* (inpu
     invocation: {
       sessionID: input.sessionID,
       foreground: { fallback: input.selection?.model, agent: input.agent },
+      direct,
       selection: { variant: input.selection?.variant },
       capture: yield* Command.capture,
       delivery: "steer",
@@ -48,6 +52,7 @@ export const foreground = Effect.fn("SessionCommand.foreground")(function* (inpu
 
 export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
   session: Session.Info
+  live?: Effect.Effect<SessionMessage.Selection | undefined>
   command: string
   selection?: PromptInput.Selection
   text: string
@@ -71,6 +76,7 @@ export const execute = Effect.fn("SessionCommand.execute")(function* (input: {
       name: input.command,
       invocation: {
         sessionID: input.session.id,
+        direct: { session: input.session, live: input.live },
         capture: yield* Command.capture,
         selection: input.selection,
         prompt: {

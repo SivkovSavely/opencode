@@ -4,6 +4,7 @@ import type { SessionQueue } from "@opencode/schema/session-queue"
 import type { SessionMessageUser } from "@opencode/client/promise"
 import { createEffect, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
 import type { PromptComment } from "./comment-note"
+import { parseSlashCommand } from "./client-slash-command"
 import type { PromptHistoryComment } from "./history/entry"
 import { isCommentItem, type ContextItem, type ImageAttachmentPart, type Prompt } from "./state"
 import {
@@ -499,14 +500,15 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
       return untrack(() => dispatch({ type: "hold.changed", attempt: current.attempt }))
 
     if (!input.adapter.controls().model.loading)
-      untrack(() =>
+      untrack(() => {
+        const commands = input.commands()
         dispatch({
           type: "hold.loaded",
           attempt: current.attempt,
-          selection: currentSelection(input, current.snapshot.draft.prompt),
-          commands: input.commands(),
-        }),
-      )
+          selection: currentSelection(input, current.snapshot.draft.prompt, { ...current.snapshot, commands }),
+          commands,
+        })
+      })
   })
 
   onCleanup(() => dispatch({ type: "unmounted" }))
@@ -597,6 +599,12 @@ function snapshot(
           : undefined
       : undefined
 
+  const route = {
+    text,
+    commands: input.commands(),
+    clientCommand,
+    queue: intent ?? (explicit?.type === "enqueue" ? { ...explicit, front: false } : explicit),
+  }
   return {
     draft: {
       initial: target,
@@ -612,18 +620,15 @@ function snapshot(
       }),
     },
     serialized: JSON.stringify(target.current()),
-    text,
+    ...route,
     mode,
     alternate,
     delivery,
     first: queueFirst,
-    selection: currentSelection(input, mode === "normal" ? prompt : []),
+    selection: currentSelection(input, mode === "normal" ? prompt : [], route),
     loading: input.adapter.controls().model.loading && !input.adapter.controls().model.selection.child?.(),
     retry: target.retry.current(),
     id: SessionMessage.ID.create(),
-    commands: input.commands(),
-    clientCommand,
-    queue: intent ?? (explicit?.type === "enqueue" ? { ...explicit, front: false } : explicit),
     comments: input.comments.capture(),
     session: input.adapter.kind === "active-session" ? input.adapter.session() : undefined,
     start:
@@ -996,7 +1001,11 @@ function handoffMessage(
   }
 }
 
-function currentSelection(input: ComposerSubmitInput, prompt: Prompt = []): ComposerSelection | undefined {
+function currentSelection(
+  input: ComposerSubmitInput,
+  prompt: Prompt = [],
+  route?: Pick<SubmitSnapshot, "text" | "commands" | "clientCommand" | "queue">,
+): ComposerSelection | undefined {
   const controls = input.adapter.controls()
   const child = controls.model.selection.child?.()
 
@@ -1016,7 +1025,17 @@ function currentSelection(input: ComposerSubmitInput, prompt: Prompt = []): Comp
         .find((item) => item?.id === picked.modelID && item.provider.id === picked.providerID)
     : model
 
-  if (!target || (effort?.variant != null && !Object.hasOwn(target.variants ?? {}, effort.variant))) return
+  if (!target) return
+  if (effort?.variant != null && !Object.hasOwn(target.variants ?? {}, effort.variant)) {
+    // Only the server knows which model a command inherits.
+    if (picked || !route || route.clientCommand) return
+    if (route.queue) {
+      if (route.queue.type !== "enqueue" || route.queue.kind !== "command") return
+    } else {
+      const slash = parseSlashCommand(route.text)
+      if (!slash || !route.commands?.some((item) => item.name === slash.name)) return
+    }
+  }
 
   const inline =
     picked || effort

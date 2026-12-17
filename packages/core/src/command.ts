@@ -4,6 +4,7 @@ import { Command } from "@opencode/schema/command"
 import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { Session } from "@opencode/schema/session"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
+import type { SessionMessage } from "@opencode/schema/session-message"
 import type { Agent } from "./agent.js"
 import type { Model } from "./model.js"
 import type { PromptMention } from "@opencode/schema/prompt"
@@ -21,11 +22,12 @@ export { Event } from "@opencode/schema/command"
 
 export const capture = Effect.gen(function* () {
   const services = yield* Effect.context<Agent.Service | Model.Service | SessionRunnerModel.Service>()
-  return (session: Session.Info, selection?: PromptInput.Selection) =>
-    SessionSelection.capture(session, selection).pipe(Effect.provide(services))
+  return (session: Session.Info, selection?: PromptInput.Selection, live?: SessionMessage.Selection) =>
+    SessionSelection.capture(session, selection, live).pipe(Effect.provide(services))
 })
 
 export interface Invocation {
+  readonly direct?: { readonly session: Session.Info; readonly live?: Effect.Effect<SessionMessage.Selection | undefined> }
   readonly foreground?: { readonly fallback?: Model.Ref; readonly agent?: Agent.ID }
   readonly capture?: Effect.Success<typeof capture>
   /** Queue fallback, not an authored override of command or command-agent defaults. */
@@ -39,15 +41,19 @@ export interface Invocation {
 export interface Definition {
   readonly name: string
   readonly description?: string
+  readonly target?: Target
   readonly execute: (input: Invocation) => Effect.Effect<void, unknown>
   readonly prepare?: (input: Invocation) => Effect.Effect<Prepared, unknown>
 }
 
-/** Serializable command expansion; executing a deferred command must not evaluate its template twice. */
-export interface Prepared {
-  readonly prompt: PromptInput.Prompt
+export interface Target {
   readonly agent?: Agent.ID
   readonly model?: Model.Ref
+}
+
+/** Serializable command expansion; executing a deferred command must not evaluate its template twice. */
+export interface Prepared extends Target {
+  readonly prompt: PromptInput.Prompt
   readonly task?: { readonly description: string }
 }
 
@@ -67,6 +73,7 @@ export class ExecutionError extends Schema.TaggedError<ExecutionError>()("Comman
 
 export interface Interface extends State.Transformable<Editor> {
   readonly get: (name: string) => Effect.Effect<Info | undefined>
+  readonly target: (name: string) => Effect.Effect<Target | undefined>
   readonly list: () => Effect.Effect<Info[]>
   readonly prepare: (input: {
     readonly name: string
@@ -111,6 +118,7 @@ export const layer = Layer.effect(
         }),
       ),
       list: Effect.fn("Command.list")(() => Effect.sync(() => Array.from(state.get().values(), info))),
+      target: (name) => Effect.sync(() => state.get().get(name)?.target),
       prepare: Effect.fn("Command.prepare")(function* (input) {
         const definition = state.get().get(input.name)
         if (!definition)

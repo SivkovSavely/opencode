@@ -170,6 +170,35 @@ test("F036 refuses client commands with controls before switching or clearing th
   expect(state.current()).toEqual(draft)
 })
 
+test.each(["/review changes ", "/queue /review changes "])("F036 defers variant-only validation for %s", async (prompt) => {
+  const state = createMemoryComposerState({ prompt }).capture()
+  const start = prompt.length
+  state.set([...state.current(), { type: "variant", variant: "deep", content: "@variant:deep", start, end: start + 13 }])
+  const sent = Promise.withResolvers<unknown>()
+  const target = session({ calls: [], command: async (request) => sent.resolve(request) })
+  const submit = submitInput(
+    active(state, target),
+    { missingSelection: () => sent.resolve("missing"), unqueueable() {}, failed() {} },
+    "normal",
+    () => [{ name: "review" }],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      manage: async () => false,
+      admit: async (_session, payload, _front, selection) => sent.resolve({ payload, selection }),
+      success() {},
+    },
+  )
+  await submit.submit(new Event("submit"))
+  const request = await sent.promise
+  expect(request).toHaveProperty("selection", { variant: "deep" })
+  if (prompt.startsWith("/queue")) expect(request).toMatchObject({ payload: { kind: "command", command: "review" } })
+  else expect(request).toHaveProperty("name", "review")
+})
+
 test("F036 commands cannot borrow a pending edit without a matching admission receipt", async () => {
   const state = createMemoryComposerState({ prompt: "/review changes" }).capture()
   const ctl = controls()

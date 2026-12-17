@@ -62,6 +62,9 @@ export const Plugin = define({
         for (const [name, command] of Object.entries(document.commands ?? {})) {
           const subagent = command.subagent ?? command.subtask
           const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
+          const configured = command.model
+            ? { id: command.model.model, providerID: command.model.providerID, variant: command.model.variant }
+            : undefined
           const resolve = Effect.fnUntraced(function* (input: Command.Invocation) {
             const selected = agent === undefined ? undefined : yield* agents.get(agent)
             if (agent !== undefined && !selected)
@@ -70,16 +73,14 @@ export const Plugin = define({
             if (input.foreground && child)
               return yield* Effect.fail(new Error("Run requires a foreground prompt command"))
             const preferred = selected?.model
-            const configured = command.model
             const model =
               configured === undefined
                 ? preferred
                 : {
-                    id: configured.model,
-                    providerID: configured.providerID,
+                    ...configured,
                     variant:
                       configured.variant ??
-                      (preferred?.id === configured.model && preferred.providerID === configured.providerID
+                      (preferred?.id === configured.id && preferred.providerID === configured.providerID
                         ? preferred.variant
                         : undefined),
                   }
@@ -116,6 +117,7 @@ export const Plugin = define({
           editor.add({
             name,
             description: command.description,
+            target: { agent, model: configured },
             prepare: (input) =>
               Effect.gen(function* () {
                 const choice = yield* resolve(input)

@@ -1,4 +1,19 @@
-# Coverage audit and pre-replay priorities
+# Coverage audit
+
+## Accepted scope through T35
+
+**2026-12-13, `46e9c5a073`.** Read the [task rows](BACKLOG.md#tasks) and linked feature evidence by revision. T00-T02, T04-T16 and T18-T35 have focused dispositions, not a combined pass. Preserve recorded failures, unrun cases and limits on independent review. T36 evidence belongs in BACKLOG.
+
+| Accepted work | Evidence boundary |
+| --- | --- |
+| [Guide](#fork-guide) and [prompt controls](#t01-f036) (T00-T01) | Preview interaction is not prompt admission, execution or persistence proof. |
+| [Storage](features/storage.md) (T02, T27, T29-T30) | Logical import, search readiness, retained history and snapshot budgets. T03 defers optional physical tooling and benchmarks, not loss detection. |
+| [Operations](features/operations.md) (T04, T19, T31) | Dedicated issue and inherited authority, recurring delivery and Stop, confirmed interpreter display. Display is not shell execution. |
+| [Execution](features/execution.md) (T07-T15) | Diagnostics, ordinary recovery, startup, control and watches, enrolled handoff, pause and Linux wait evidence. No T17 destructive settlement or detached probe qualification. |
+| [Web](features/web.md) (T20-T26, T28, T32) | Placement, draft ownership, paste, tabs, composer, model preferences, reading and path copy. See also [F046](features/models.md#f046). [F019](features/F017-F023.md#f019) mock selector cases do not prove F015 Git execution or F053 promotion. |
+| [Models and extensions](features/models.md) (T05-T06, T16, T18, T33-T35) | Discovery and Task selection, Skill reason, idle reload, saved context and Codex commands. Native F048 transport and packaged Linux captures used synthetic endpoints; neither these nor F047 fixtures prove entitlement or real spending. |
+
+## Historical pre-replay inventory (2026-12-12)
 
 Static inventory at `f205d01fd4`, not a test run. The [registry](features/README.md) maps each implemented feature to case IDs, existing test paths (relative to `packages/`) and historical evidence. See [trial results](rebases/v2.2.5-to-v2.4.3.md) before treating a gap as missing code. Some tests **exist but lack a permitted final run**. Inspect and run existing owners first when authorized. Add only missing behavioral discriminators, in focused test commits on the source before replay where feasible. Preserve red/green evidence per [policy](POLICY.md#behavioral-test-standard). Nothing here permits restart, relaunch, live access or broad recovery runs.
 
@@ -30,6 +45,8 @@ Static inventory at `f205d01fd4`, not a test run. The [registry](features/README
 
 ## T01 F036
 
+Accepted 2026-12-13 at `7a8226e184`. The following results belong to T01, not the earlier literal-only replay or a later integrated run.
+
 [Implementation](features/README.md#f036) over `2d4d93995c`, focused acceptance complete. Use the [F036 requirement IDs and frozen handoff](features/operations.md#f036) under [Q1](BACKLOG.md#owner-decisions). The table maps requirements to implementation and representative tests, not passes. Keep the original 68 rows (C01-12, A01-44, D01-12) and their historical Partial/Remaining split in that crosswalk. Neither suite totals nor the earlier literal checks accept those rows.
 
 | F036 IDs | Candidate paths under `packages/` and checks |
@@ -53,13 +70,15 @@ Static inventory at `f205d01fd4`, not a test run. The [registry](features/README
 
 ## Fork guide
 
-[F060 A01-A05](features/README.md#f060) are required for T00, not covered by historical Web or Lab passes. Check unique typed IDs, valid links, complete badge and detail data, and exclusions against the shipped delta. Run isolated production browser cases when authorized. Compare ordinary startup, guide entry and demo activation to catch eager loading. Distinguish normal shell traffic from feature probes or demo requests. Seed unrelated session and queue state and verify it survives interaction, reset and navigation unchanged.
+[F060 A01-A05](features/README.md#f060): T00 (2026-12-12, `2d4d93995c`) covered the original catalogue and production route, including the isolated queue demo. Those results do not cover every later entry or preview. Compare `app/src/fork/catalogue.ts` in both directions with the registry, not just the assertions in `catalogue.test.ts`. Keep startup, route entry and preview activation distinct. Check that interaction, reset and navigation preserve unrelated state without capability probes or demo requests.
 
 ## Choose the actual harness
 
 Ordinary [App Playwright](../../.opencode/skills/app-e2e-tests/SKILL.md) uses `app/e2e/utils/mock-server.ts`; [component stories](../../.opencode/skills/component-tests/SKILL.md) isolate UI. Neither proves backend parity. Inspect individual cases: `app/e2e/regression/global-transcript-search.spec.ts` and `session-queue.spec.ts` explicitly start disposable native fixtures for selected scenarios, not every test. [Full-stack worktree runner](../../packages/app/e2e/fullstack/run.ts) owns a different environment. Check subprocesses and scope before selecting even a single file. Apply [unit](../../.opencode/skills/unit-tests/SKILL.md) and [TUI](../../.opencode/skills/tui-tests/SKILL.md) isolation and clock guidance. Record exact harness, built asset revision, selection, skipped variants and what the result cannot establish.
 
 ## V2.5.1: priority gaps revisited
+
+**Historical replay, 2026-12-12, before T00.** References to current cases and outstanding proof below are relative to that replay.
 
 Selected evidence at `C` in the [rebase journal](rebases/v2.4.3-to-v2.5.1.md). The earlier priorities are a baseline, not a list of missing implementations. Tests below used isolated fixtures; overlapping selections are not a full-suite result.
 

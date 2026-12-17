@@ -364,7 +364,7 @@ export const copy = {
   "fork.F036.change":
     "Choose a model or variant for one prompt without replacing the saved session choice. The last selected model and last selected variant win independently. These controls leave the prompt text; a selected Skill stays visible and carries a separate reference. Typing or pasting the same labels alone leaves them literal.",
   "fork.F036.usage":
-    "In Web or TUI, type @model: and pick an available @model:provider/model, then use @variant: to pick a supported effort such as @variant:high. Omit the variant to allow inheritance or select @variant:default to clear named effort. Type $ and select a Skill such as $audit. Skill access requires permission.\nUse the regular pickers for session preferences. A plain steer can inherit the running selection unless you deliberately changed it in Web. Queued work captures saved or explicit choices instead. Requires a compatible server.",
+    "In Web or TUI, type @model: and pick an available @model:provider/model, then use @variant: to pick a supported effort such as @variant:high. Omit the variant to allow inheritance or select @variant:default to clear named effort. Type $ and select a Skill such as $audit. Skill access requires permission.\nUse the regular pickers for session preferences. A plain steer can inherit the running selection unless you deliberately changed it in Web. Queued work captures saved or explicit choices instead. For queued commands, a named variant must be supported by the command’s effective model. Requires a compatible server.",
 
   "fork.F040.title": "Control or watch an independent session",
   "fork.F040.upstream": "v2.5.1 has no built-in tool for controlling another local session.",
