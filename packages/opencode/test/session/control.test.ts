@@ -762,6 +762,48 @@ it.live("native create produces one independent root on exact retries without co
   }),
 )
 
+for (const count of [64, 4096]) {
+  it.live(`admits new input with ${count} completed control requests and preserves historical retries`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture
+      yield* f.store.provide(
+        { directory: f.directory },
+        Effect.gen(function* () {
+          const c = yield* control
+          const db = f.database.db
+          const params = { action: "create", title: "original", requestID: "original" }
+          const first = JSON.parse((yield* c.tool.execute(params, c.ctx)).output)
+          const owner = count === 64 ? c : yield* control
+          const cancel = { action: "cancel", sessionID: first.sessionID, requestID: "idle" }
+          yield* owner.tool.execute(cancel, owner.ctx)
+          yield* db.run(sql`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ${count - 2})
+            INSERT INTO session_control_request (id, owner_id, action, submission, session_id, state, queue_id,
+              scopes, agent, auto, time_created)
+            SELECT id || n, owner_id, action, submission, session_id, state, queue_id || n, scopes, agent, auto, time_created
+            FROM session_control_request, seq WHERE owner_id = ${owner.caller.id} AND action = 'cancel'`)
+          const history = db.all(sql`SELECT * FROM session_control_request WHERE state = 'done' ORDER BY id`)
+          const before = yield* history
+          expect(before).toHaveLength(count)
+          const input = { action: "create", prompt: "later", start: false, requestID: "next" }
+          const next = JSON.parse((yield* c.tool.execute(input, c.ctx)).output)
+          const retry = JSON.parse((yield* c.tool.execute(params, c.ctx)).output)
+          expect(retry.sessionID).toBe(first.sessionID)
+          expect(yield* history).toEqual(before)
+          if (count !== 64) return
+
+          const target = SessionID.make(next.sessionID)
+          const payload = yield* c.prompt.textPayload(target, "queued")
+          for (let i = 1; i < 64; i++) yield* c.queue.enqueue(target, { id: randomUUID(), payload })
+          const overflow = yield* Effect.exit(
+            c.tool.execute({ action: "prompt", sessionID: target, prompt: "overflow", requestID: "overflow" }, c.ctx),
+          )
+          expect(Exit.isFailure(overflow) && String(Cause.squash(overflow.cause))).toContain("Target input queue limit reached")
+        }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+      )
+    }),
+  )
+}
+
 it.live("execution-targeted cancellation cannot mutate a later generation", () =>
   Effect.gen(function* () {
     const f = yield* fixture

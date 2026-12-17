@@ -451,10 +451,6 @@ export const SessionControlTool = Tool.define(
                         return (yield* evidence([caller, target])).request ?? existing
                       }
                       if (prior) throw new Error("Session control request is no longer available")
-                      const bound = yield* db.get<{ total: number; owned: number }>(sql`SELECT count(*) AS total,
-            coalesce(sum(owner_id = ${ctx.sessionID}), 0) AS owned FROM session_control_request`)
-                      if ((bound?.total ?? 0) >= 4096 || (bound?.owned ?? 0) >= 64)
-                        throw new Error("Session control request retention limit reached")
                       const session =
                         params.action === "create"
                           ? yield* sessions.create({
