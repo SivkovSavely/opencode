@@ -254,6 +254,11 @@
 
   [data-slot="text-part-meta"] {
     user-select: none;
+
+    [data-component="tooltip-v2-trigger"] {
+      display: inline-block;
+      unicode-bidi: isolate;
+    }
   }
 
   [data-slot="text-part-copy-wrapper"][data-interrupted] {

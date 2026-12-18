@@ -1,4 +1,5 @@
 import type { ToolState } from "@opencode-ai/sdk/v2"
+import type { UiI18n } from "@opencode-ai/ui/context/i18n"
 
 const formatters = new Map<string, Intl.DateTimeFormat>()
 
@@ -28,4 +29,24 @@ export function formatTimestamp(timestamp: number | undefined, locale?: string) 
 export function formatToolTimestamp(state: ToolState, locale?: string) {
   if (!("time" in state) || !state.time || typeof state.time.start !== "number") return ""
   return formatTimestamp(state.time.start, locale)
+}
+
+export function formatResponseDate(timestamp: number, locale: string) {
+  return new Intl.DateTimeFormat(locale, {
+    weekday: "short",
+    month: "short",
+    day: "2-digit",
+    year: "numeric",
+  }).format(timestamp)
+}
+
+export function formatDurationDetails(ms: number, numfmt: Intl.NumberFormat, t: UiI18n["t"]) {
+  const seconds = Math.floor(ms / 1000)
+  const days = Math.floor(seconds / 86_400)
+  return t(days ? "ui.message.duration.detailsWithDays" : "ui.message.duration.details", {
+    days: numfmt.format(days),
+    hours: numfmt.format(Math.floor(seconds / 3600) % 24),
+    minutes: numfmt.format(Math.floor(seconds / 60) % 60),
+    seconds: numfmt.format(seconds % 60),
+  })
 }

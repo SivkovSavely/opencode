@@ -65,7 +65,7 @@ import { animate } from "motion"
 import { attached, inline, kind, typeLabel } from "./message-file"
 import { readPartText } from "./message-part-text"
 import { taskSession } from "./task-session"
-import { formatTimestamp, formatToolTimestamp } from "./timestamp"
+import { formatDurationDetails, formatResponseDate, formatTimestamp, formatToolTimestamp } from "./timestamp"
 import { SessionProgressIndicatorV2 } from "../v2/components/session-progress-indicator-v2"
 import { RawToolDetails, rawToolRequest, rawToolResponse } from "./raw-tool-details"
 import { ShellOutput } from "./shell-output"
@@ -1744,16 +1744,11 @@ PART_MAPPING["text"] = function TextPartDisplay(props) {
       props.message.role === "assistant" && (props.message as AssistantMessage).error?.name === "MessageAbortedError",
   )
 
-  const model = createMemo(() => {
-    if (props.message.role !== "assistant") return ""
-    const message = props.message as AssistantMessage
-    const match = data.store.provider?.all?.get(message.providerID)
-    return match?.models?.[message.modelID]?.name ?? message.modelID
-  })
-
-  const duration = createMemo(() => {
-    if (props.message.role !== "assistant") return ""
-    const message = props.message as AssistantMessage
+  const meta = createMemo(() => {
+    if (props.message.role !== "assistant") return []
+    const message = props.message
+    const agent = message.agent
+    const provider = data.store.provider?.all?.get(message.providerID)
     const completed = message.time.completed
     const ms =
       typeof props.turnDurationMs === "number"
@@ -1761,28 +1756,41 @@ PART_MAPPING["text"] = function TextPartDisplay(props) {
         : typeof completed === "number"
           ? completed - message.time.created
           : -1
-    if (!(ms >= 0)) return ""
     const total = Math.round(ms / 1000)
-    if (total < 60) return i18n.t("ui.message.duration.seconds", { count: numfmt().format(total) })
-    const minutes = Math.floor(total / 60)
-    const seconds = total % 60
-    return i18n.t("ui.message.duration.minutesSeconds", {
-      minutes: numfmt().format(minutes),
-      seconds: numfmt().format(seconds),
-    })
-  })
+    const duration = !Number.isFinite(ms) || ms < 0
+      ? ""
+      : total < 60
+        ? i18n.t("ui.message.duration.seconds", { count: numfmt().format(total) })
+        : i18n.t("ui.message.duration.minutesSeconds", {
+            minutes: numfmt().format(Math.floor(total / 60)),
+            seconds: numfmt().format(total % 60),
+          })
 
-  const meta = createMemo(() => {
-    if (props.message.role !== "assistant") return ""
-    const agent = (props.message as AssistantMessage).agent
-    const items = [
-      agent ? agent[0]?.toUpperCase() + agent.slice(1) : "",
-      model(),
-      formatTimestamp((props.message as AssistantMessage).time.created, i18n.locale()),
-      duration(),
-      interrupted() ? i18n.t("ui.message.interrupted") : "",
-    ]
-    return items.filter((x) => !!x).join(" \u00B7 ")
+    return [
+      { text: agent ? agent[0]?.toUpperCase() + agent.slice(1) : "" },
+      {
+        text: provider?.models?.[message.modelID]?.name ?? message.modelID,
+        tooltip: () => (
+          <div>
+            <div>
+              {i18n.t("ui.message.model.provider")} <bdi>{provider?.name ?? message.providerID}</bdi>
+            </div>
+            <div>
+              {i18n.t("ui.message.model.slug")} <bdi dir="ltr">{`${message.providerID}/${message.modelID}`}</bdi>
+            </div>
+          </div>
+        ),
+      },
+      {
+        text: formatTimestamp(message.time.created, i18n.locale()),
+        tooltip: () => formatResponseDate(message.time.created, i18n.locale()),
+      },
+      {
+        text: duration,
+        tooltip: () => formatDurationDetails(ms, numfmt(), i18n.t),
+      },
+      { text: interrupted() ? i18n.t("ui.message.interrupted") : "" },
+    ].filter((item) => item.text)
   })
 
   const streaming = createMemo(
@@ -1833,9 +1841,22 @@ PART_MAPPING["text"] = function TextPartDisplay(props) {
               onClick={handleCopy}
               aria-label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
             />
-            <Show when={meta()}>
+            <Show when={meta().length > 0}>
               <span data-slot="text-part-meta" class="text-12-regular text-text-weak cursor-default">
-                {meta()}
+                <Index each={meta()}>
+                  {(item, index) => (
+                    <>
+                      {index > 0 && " \u00B7 "}
+                      <Show when={item().tooltip} fallback={<span dir="auto">{item().text}</span>}>
+                        {(tooltip) => (
+                          <TooltipV2 triggerAs="span" triggerTabIndex={0} value={tooltip()()}>
+                            {item().text}
+                          </TooltipV2>
+                        )}
+                      </Show>
+                    </>
+                  )}
+                </Index>
               </span>
             </Show>
           </div>

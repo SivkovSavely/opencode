@@ -7,6 +7,8 @@ import "./tooltip-v2.css"
 export interface TooltipV2Props extends ComponentProps<typeof KobalteTooltip> {
   value: JSX.Element
   class?: string
+  triggerAs?: "div" | "span"
+  triggerTabIndex?: number
   contentClass?: string
   contentStyle?: JSX.CSSProperties
   inactive?: boolean
@@ -14,7 +16,7 @@ export interface TooltipV2Props extends ComponentProps<typeof KobalteTooltip> {
 }
 
 export function TooltipV2(props: TooltipV2Props) {
-  let ref: HTMLDivElement | undefined
+  let ref: HTMLElement | undefined
   const [state, setState] = createStore({
     open: false,
     block: false,
@@ -23,6 +25,8 @@ export function TooltipV2(props: TooltipV2Props) {
   const [local, others] = splitProps(props, [
     "children",
     "class",
+    "triggerAs",
+    "triggerTabIndex",
     "contentClass",
     "contentStyle",
     "inactive",
@@ -106,9 +110,10 @@ export function TooltipV2(props: TooltipV2Props) {
         >
           <KobalteTooltip.Trigger
             ref={ref}
-            as="div"
+            as={local.triggerAs ?? "div"}
             data-component="tooltip-v2-trigger"
             class={local.class}
+            tabIndex={local.triggerTabIndex}
             onPointerDownCapture={arm}
             onKeyDownCapture={(event: KeyboardEvent) => {
               if (event.key !== "Enter" && event.key !== " ") return
