@@ -2,7 +2,7 @@ import { createMemo, type Accessor } from "solid-js"
 import { useGlobal } from "@/context/global"
 import { useNotification } from "@/context/notification"
 import { usePermission } from "@/context/permission"
-import { sessionPermissionRequest, sessionQuestionRequest } from "@/pages/session/composer/session-request-tree"
+import { sessionTabPending } from "./session-tab-status"
 import { ServerConnection } from "@/context/server"
 
 export function useSessionTabAvatarState(
@@ -18,22 +18,17 @@ export function useSessionTabAvatarState(
     const conn = connection()
     if (conn) return global.ensureServerCtx(conn).sync
   })
-  const hasPermissions = createMemo(() => {
-    const serverSync = sync()
-    if (!serverSync) return false
-    const permissionState = permission.ensureServerState(server())
-    const [store] = serverSync.child(directory(), { bootstrap: false })
-    return !!sessionPermissionRequest(store.session, serverSync.session.data.permission, sessionId(), (item) => {
-      return !permissionState.autoResponds(item, directory())
-    })
-  })
-  const hasQuestions = createMemo(() => {
+  const needsAttention = createMemo(() => {
     const serverSync = sync()
     if (!serverSync) return false
     const [store] = serverSync.child(directory(), { bootstrap: false })
-    return !!sessionQuestionRequest(store.session, serverSync.session.data.question, sessionId())
+    return sessionTabPending(
+      serverSync.session.data,
+      sessionId(),
+      () => store.session,
+      (item) => !permission.ensureServerState(server()).autoResponds(item, directory()),
+    )
   })
-  const needsAttention = createMemo(() => hasPermissions() || hasQuestions())
   const notificationState = createMemo(() => {
     if (!connection()) return
     return notification.ensureServerState(server())

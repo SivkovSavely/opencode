@@ -31,7 +31,12 @@ const tabs = [
   { type: "session", server, sessionId: sessions[3].id },
 ]
 
-async function open(page: Page, orientation: "horizontal" | "vertical" = "horizontal", secondGroup = false) {
+async function open(
+  page: Page,
+  orientation: "horizontal" | "vertical" = "horizontal",
+  secondGroup = false,
+  activity: { busy?: boolean; attention?: boolean; unread?: boolean } = {},
+) {
   await page.setViewportSize({ width: 1600, height: 900 })
   await page.route("**/*", (route) =>
     new URL(route.request().url()).origin === server ? route.abort() : route.fallback(),
@@ -39,6 +44,16 @@ async function open(page: Page, orientation: "horizontal" | "vertical" = "horizo
   await mockOpenCodeServer(page, {
     protocol: "v1",
     sessions,
+    sessionStatus: activity.busy ? { [sessions[0].id]: { type: "busy" } } : {},
+    questions: activity.attention
+      ? [
+          {
+            id: "que_beta",
+            sessionID: sessions[1].id,
+            questions: [{ header: "Beta", question: "Proceed?", options: [] }],
+          },
+        ]
+      : [],
     directory,
     project,
     provider: {
@@ -55,8 +70,16 @@ async function open(page: Page, orientation: "horizontal" | "vertical" = "horizo
     route.fulfill({ status: 404, json: {}, headers: { "access-control-allow-origin": "*" } }),
   )
   await page.addInitScript(
-    ({ server, directory, tabs, groups, orientation, secondGroup }) => {
+    ({ server, directory, tabs, groups, orientation, secondGroup, unread }) => {
       if (localStorage.getItem("settings.v3")) return
+      if (unread) {
+        localStorage.setItem(
+          "opencode.global.dat:notification",
+          JSON.stringify({
+            list: [{ directory, session: tabs[1].sessionId, type: "turn-complete", viewed: false, time: Date.now() }],
+          }),
+        )
+      }
       localStorage.setItem(
         "settings.v3",
         JSON.stringify({
@@ -83,7 +106,7 @@ async function open(page: Page, orientation: "horizontal" | "vertical" = "horizo
         ]),
       )
     },
-    { server, directory, tabs, groups, orientation, secondGroup },
+    { server, directory, tabs, groups, orientation, secondGroup, unread: activity.unread },
   )
   await page.goto(`/server/${base64Encode(server)}/session/${sessions[0].id}`)
   const strip = page.locator('[data-slot="titlebar-tabs"]')
@@ -606,7 +629,10 @@ test("groups tabs by project and lets the user add a draft from the group menu",
   await expect(tab(page, sessions[3].id)).toHaveAttribute("data-group-id", id!)
   await expect(member(page, sessions[0].id)).toBeVisible()
   await created.locator("[data-titlebar-tab-group-toggle]").click({ button: "right" })
-  await page.getByRole("button", { name: "New tab in group", exact: true }).click()
+  await page
+    .locator("[data-titlebar-tab-group-editor]")
+    .getByRole("button", { name: "New tab in group", exact: true })
+    .click()
   const draft = page.locator('[data-titlebar-tab-slot][data-tab-key^="draft:"]')
   await expect(draft).toHaveAttribute("data-group-id", id!)
   await expect(draft.locator("[data-titlebar-tab-title]")).toHaveText("New session")
@@ -879,7 +905,10 @@ test("promotes the active draft from a group with the submitted prompt", async (
     return route.fallback()
   })
   await group(page).locator("[data-titlebar-tab-group-toggle]").click({ button: "right" })
-  await page.getByRole("button", { name: "New tab in group", exact: true }).click()
+  await page
+    .locator("[data-titlebar-tab-group-editor]")
+    .getByRole("button", { name: "New tab in group", exact: true })
+    .click()
   const draft = page.locator('[data-titlebar-tab-slot][data-tab-key^="draft:"]')
   await expect(draft).toHaveAttribute("data-group-id", groupID)
   await expect(page.locator('[data-component="prompt-input"]')).toBeEditable()
@@ -903,6 +932,104 @@ test("promotes the active draft from a group with the submitted prompt", async (
   await expect(page).toHaveURL(/\/session\/ses_groups_promoted$/)
   await expect(tab(page, "ses_groups_promoted")).toHaveAttribute("data-group-id", groupID)
   await expect(member(page, "ses_groups_promoted")).toBeVisible()
+})
+
+for (const orientation of ["horizontal", "vertical"] as const) {
+  test(`${orientation} group header toggles members independently of its editor`, async ({ page }) => {
+    await open(page, orientation)
+    const header = group(page)
+    const toggle = header.getByRole("button", { name: "Toggle Research, 2 tabs", exact: true })
+    const chevron = toggle.locator("[data-group-chevron]")
+    const plus = header.getByRole("button", { name: "New tab in group", exact: true })
+    await expect(toggle).toHaveAttribute("aria-expanded", "true")
+    await expect(chevron.locator("svg")).toBeVisible()
+    await expect(plus.locator("svg")).toBeVisible()
+    await expect(chevron).toHaveCSS("rotate", "180deg")
+    const controls = [
+      toggle.locator("[data-group-status]"),
+      toggle.getByText("Research", { exact: true }),
+      toggle.getByText("2", { exact: true }),
+      chevron,
+      plus,
+    ]
+    await expect
+      .poll(async () => {
+        const boxes = await Promise.all(controls.map(bounds))
+        return boxes.every(
+          (box, i) =>
+            box.width > 0 &&
+            (!i || box.x >= boxes[i - 1].x + boxes[i - 1].width) &&
+            Math.abs(box.y + box.height / 2 - boxes[0].y - boxes[0].height / 2) <= 1,
+        )
+      })
+      .toBe(true)
+    await toggle.click()
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await expect(chevron).toHaveCSS("rotate", "none")
+    for (const session of sessions.slice(0, 2)) await expect(member(page, session.id)).toBeHidden()
+    await toggle.press("Shift+F10")
+    const editor = page.locator("[data-titlebar-tab-group-editor]")
+    await expect(editor.getByRole("textbox")).toHaveValue("Research")
+    await expect(editor.getByRole("textbox")).toBeFocused()
+    await page.keyboard.press("Escape")
+    await expect(editor).toBeHidden()
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await toggle.press("Enter")
+    await expect(toggle).toHaveAttribute("aria-expanded", "true")
+    await expect(chevron).toHaveCSS("rotate", "180deg")
+    for (const session of sessions.slice(0, 2)) await expect(member(page, session.id)).toBeVisible()
+  })
+}
+
+test("group header plus creates a draft in its own group", async ({ page }) => {
+  await open(page, "horizontal", true)
+  await group(page).getByRole("button", { name: "New tab in group", exact: true }).click()
+  const draft = page.locator('[data-titlebar-tab-slot][data-tab-key^="draft:"]')
+  await expect(draft).toHaveAttribute("data-group-id", groupID)
+  await expect(draft.locator("[data-titlebar-tab-title]")).toHaveText("New session")
+  await expect(group(page).getByRole("button", { name: "Toggle Research, 3 tabs", exact: true })).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  )
+})
+
+for (const activity of [
+  { busy: false, unread: false, attention: true, description: "" },
+  { busy: true, unread: false, description: "Sessions running" },
+  { busy: false, unread: true, description: "Unread session completions" },
+  { busy: true, unread: true, description: "Sessions running and unread session completions" },
+]) {
+  test(`group header: ${activity.description || "attention alone shows no glyph"}`, async ({ page }) => {
+    const colorScheme = activity.unread ? "dark" : "light"
+    await page.emulateMedia({ colorScheme })
+    await open(page, "horizontal", true, activity)
+    await expect(page.locator("html")).toHaveAttribute("data-color-scheme", colorScheme)
+    if (activity.attention)
+      await expect(member(page, sessions[1].id).locator('[data-slot="project-avatar-unread-dot"]')).toBeVisible()
+    const toggle = group(page).getByRole("button", { name: "Toggle Research, 2 tabs", exact: true })
+    const status = toggle.locator("[data-group-status]")
+    await expect(status).toBeVisible()
+    for (const expanded of [true, false]) {
+      if (!expanded) await toggle.click()
+      await expect(toggle).toHaveAttribute("aria-expanded", String(expanded))
+      await expect(toggle).toHaveAccessibleDescription(activity.description)
+      await expect(status.locator("svg circle")).toBeVisible({ visible: activity.busy })
+      await expect(status.locator("span")).toBeVisible({ visible: activity.unread })
+    }
+  })
+}
+
+test("group header ring stays visible with reduced motion and animates with normal motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await open(page, "horizontal", false, { busy: true })
+  const ring = group(page).locator("[data-group-status] svg")
+  const spinning = () =>
+    ring.evaluate((el) => el.getAnimations().some((animation) => animation.playState === "running"))
+  await expect(ring.locator("circle")).toBeVisible()
+  await expect.poll(spinning).toBe(false)
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await expect.poll(spinning).toBe(true)
 })
 
 test("moves a collapsed group as a whole while held", async ({ page }) => {

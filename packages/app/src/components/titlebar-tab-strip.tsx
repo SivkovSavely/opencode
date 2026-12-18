@@ -768,9 +768,11 @@ export function TitlebarTabStrip(props: {
                               onCreate={() => {
                                 const groupID = tabs.createGroup(id, keys(), { name: "", color: "blue" })
                                 // Let the menu finish restoring focus before focusing the new editor.
-                                requestAnimationFrame(() => {
-                                  if (listRef.isConnected) setSelection("editor", groupID)
-                                })
+                                requestAnimationFrame(() =>
+                                  requestAnimationFrame(() => {
+                                    if (listRef.isConnected) setSelection("editor", groupID)
+                                  }),
+                                )
                               }}
                               onMove={(id) => tabs.moveToGroup(id, keys())}
                               onRemove={() => tabs.removeFromGroups(keys())}
