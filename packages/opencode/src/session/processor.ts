@@ -28,7 +28,6 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
-import { SessionQueue } from "./queue"
 
 const DOOM_LOOP_THRESHOLD = 3
 export type Result = "compact" | "stop" | "continue"
@@ -47,9 +46,7 @@ export interface Handle {
     }) => Effect.Effect<void>
   }
   readonly process: (
-    streamInput: LLM.StreamInput & {
-      onUnsupportedDispatch?: () => Effect.Effect<void>
-    },
+    streamInput: LLM.StreamInput & { onUnsupportedDispatch?: () => Effect.Effect<void> },
   ) => Effect.Effect<Result>
 }
 
@@ -100,7 +97,6 @@ const layer = Layer.effect(
     const image = yield* Image.Service
     const events = yield* EventV2Bridge.Service
     const database = yield* Database.Service
-    const queue = yield* SessionQueue.Service
     const runtime = Option.getOrElse(
       yield* Effect.serviceOption(RuntimeLifecycle.Service),
       () => RuntimeLifecycle.current() ?? RuntimeLifecycle.unavailable(),
@@ -717,9 +713,7 @@ const layer = Layer.effect(
       })
 
       const process = Effect.fn("SessionProcessor.process")(function* (
-        streamInput: LLM.StreamInput & {
-          onUnsupportedDispatch?: () => Effect.Effect<void>
-        },
+        streamInput: LLM.StreamInput & { onUnsupportedDispatch?: () => Effect.Effect<void> },
       ) {
         yield* Effect.logInfo("process", {
           "session.id": input.sessionID,
@@ -733,8 +727,6 @@ const layer = Layer.effect(
           yield* Effect.gen(function* () {
             if (retry) yield* Effect.sync(() => attempt++).pipe(toolLock.withPermits(1))
             retry = true
-            if (!streamInput.beforeDispatch && !streamInput.onDispatch && (yield* queue.workerHeld(ctx.sessionID)))
-              yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
             ctx.currentText = undefined
             ctx.reasoningMap = {}
             yield* status.set(ctx.sessionID, { type: "busy" })
@@ -885,7 +877,6 @@ export const node = LayerNode.make({
     Image.node,
     EventV2Bridge.node,
     Database.node,
-    SessionQueue.node,
   ],
 })
 

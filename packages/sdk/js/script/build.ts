@@ -84,30 +84,6 @@ if (historyTypesPatched === generatedTypes) {
 }
 await Bun.write("./src/v2/gen/types.gen.ts", historyTypesPatched)
 
-const workerTypesPatched = historyTypesPatched
-  .replace(
-    /(export type SessionWorkerResponses = \{[\s\S]*?200: \{[\s\S]*?active: )string(?: \| null)?/,
-    "$1string | null",
-  )
-  .replace(
-    /(export type SessionWorkerResponses = \{[\s\S]*?200: \{[\s\S]*?promptID: )string(?: \| null)?/,
-    "$1string | null",
-  )
-  .replace(
-    /(export type SessionWorkerResponses = \{[\s\S]*?200: \{[\s\S]*?head: )string(?: \| null)?/,
-    "$1string | null",
-  )
-  .replace(/(action: ["']nudge["'][\s\S]*?head: )string(?: \| null)?/, "$1string | null")
-  .replace(/(action: ["']nudge["'][\s\S]*?expiresAt: )number(?: \| "NaN"[^,\n]*)?/, "$1number")
-  .replace(
-    /(export type SessionWorkerControlData = \{\s*)body\?:/,
-    "$1body:",
-  )
-if (workerTypesPatched === historyTypesPatched) {
-  throw new Error("Worker control type patch did not apply")
-}
-await Bun.write("./src/v2/gen/types.gen.ts", workerTypesPatched)
-
 const generatedSdk = await Bun.file("./src/v2/gen/sdk.gen.ts").text()
 const historySdkPatched = generatedSdk.replace(
   /(Get session history[\s\S]*?parameters: \{\s*sessionID: string[;,]\s*limit\?: )string([;,]\s*after\?: )string/,
@@ -116,14 +92,7 @@ const historySdkPatched = generatedSdk.replace(
 if (historySdkPatched === generatedSdk) {
   throw new Error("Session history numeric SDK patch did not apply")
 }
-const workerSdkPatched = historySdkPatched
-  .replace(/(public workerControl[\s\S]*?parameters: \{[\s\S]*?)body\?:/, "$1body:")
-  .replace(/(public workerControl[\s\S]*?action: ["']nudge["'][\s\S]*?head: )string(?: \| null)?/, "$1string | null")
-  .replace(/(public workerControl[\s\S]*?action: ["']nudge["'][\s\S]*?expiresAt: )number(?: \| "NaN"[^,\n]*)?/, "$1number")
-if (workerSdkPatched === historySdkPatched) {
-  throw new Error("Worker control SDK patch did not apply")
-}
-await Bun.write("./src/v2/gen/sdk.gen.ts", workerSdkPatched)
+await Bun.write("./src/v2/gen/sdk.gen.ts", historySdkPatched)
 
 // Patch a @hey-api/openapi-ts codegen bug: SseFn incorrectly passes the
 // endpoint's TError into the second generic of ServerSentEventsResult, which

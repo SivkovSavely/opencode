@@ -33,12 +33,11 @@ import {
 } from "../../src/server/routes/instance/httpapi/middleware/schema-error"
 import { RuntimeLifecycle } from "../../src/server/runtime-lifecycle"
 import { SessionPrompt } from "../../src/session/prompt"
-import { SessionQueue } from "../../src/session/queue"
 import { Session } from "../../src/session/session"
 import { AccountTest } from "../fake/account"
 import { tmpdirScoped } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
-import { reply, TestLLMServer } from "../lib/llm-server"
+import { TestLLMServer } from "../lib/llm-server"
 import { testProviderConfig } from "../lib/test-provider"
 
 const titleGate = Context.Reference<{ entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> } | undefined>(
@@ -50,7 +49,6 @@ const databaseLayer = Database.layerFromPath(":memory:")
 const services = LayerNode.compile(
   LayerNode.group([
     SessionPrompt.node,
-    SessionQueue.node,
     Session.node,
     SessionProjector.node,
     BackgroundJob.node,
@@ -263,94 +261,6 @@ for (const execution of ["provider", "tool"] as const) {
     }),
   )
 }
-
-it.live("the session title is visible while the first assistant response is still streaming", () =>
-  Effect.gen(function* () {
-    const ctx = yield* fixture
-    const release = Promise.withResolvers<void>()
-    yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
-    yield* Effect.gen(function* () {
-      const llm = yield* TestLLMServer
-      const prompt = yield* SessionPrompt.Service
-      const sessions = yield* Session.Service
-      const chat = yield* sessions.create()
-      yield* llm.hold("finished", release.promise)
-      const running = yield* prompt
-        .prompt({ sessionID: chat.id, parts: [{ type: "text", text: "Run a long task" }] })
-        .pipe(Effect.forkScoped)
-      yield* awaitWithTimeout(llm.wait(2), "title and assistant did not run concurrently")
-      yield* pollWithTimeout(
-        sessions.get(chat.id).pipe(Effect.map((info) => (info.title === "E2E Title" ? true : undefined))),
-        "title was not saved before the assistant finished",
-      )
-      expect(running.pollUnsafe()).toBeUndefined()
-      release.resolve()
-      expect((yield* Fiber.join(running)).info).toMatchObject({ role: "assistant", finish: "stop" })
-      expect(yield* llm.calls).toBe(2)
-    }).pipe(Effect.provideService(InstanceRef, ctx))
-  }),
-)
-
-for (const action of ["hold", "cancel", "delete"] as const) {
-  it.live(`${action} prevents pending title dispatch after the foreground returns`, () =>
-    Effect.gen(function* () {
-      const ctx = yield* fixture
-      const entered = yield* Deferred.make<void>()
-      const release = yield* Deferred.make<void>()
-      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
-      yield* Effect.gen(function* () {
-        const prompt = yield* SessionPrompt.Service
-        const sessions = yield* Session.Service
-        const queue = yield* SessionQueue.Service
-        const llm = yield* TestLLMServer
-        const chat = yield* sessions.create()
-        yield* llm.text("foreground complete")
-        const result = yield* awaitWithTimeout(
-          prompt.prompt({ sessionID: chat.id, parts: [{ type: "text", text: "Title this task" }] }),
-          "pending title blocked the assistant response",
-        )
-        expect(result.info).toMatchObject({ role: "assistant", finish: "stop" })
-        yield* awaitWithTimeout(Deferred.await(entered), "title generation did not start")
-        expect(yield* sessions.titlePending(chat.id)).toBe(true)
-        if (action === "hold") {
-          yield* queue.workerHold(chat.id, true, 1)
-          yield* Deferred.succeed(release, undefined)
-          yield* pollWithTimeout(
-            sessions.titlePending(chat.id).pipe(Effect.map((pending) => (pending ? undefined : true))),
-            "held title did not settle",
-          )
-        }
-        if (action === "cancel") yield* prompt.cancel(chat.id)
-        if (action === "delete") yield* sessions.remove(chat.id)
-        expect(yield* sessions.titlePending(chat.id)).toBe(false)
-        expect(yield* llm.calls).toBe(1)
-        if (action !== "delete") expect((yield* sessions.get(chat.id)).title).toBe(chat.title)
-      }).pipe(Effect.provideService(InstanceRef, ctx), Effect.provideService(titleGate, { entered, release }))
-    }),
-  )
-}
-
-it.live("deleting without an instance cancels an in-flight title in the owning instance", () =>
-  Effect.gen(function* () {
-    const ctx = yield* fixture
-    const llm = yield* TestLLMServer
-    const prompt = yield* SessionPrompt.Service
-    const sessions = yield* Session.Service
-    const release = Promise.withResolvers<void>()
-    yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
-    yield* llm.title(reply().wait(release.promise).text("Late title").stop())
-    yield* llm.text("done")
-    const chat = yield* sessions.create().pipe(Effect.provideService(InstanceRef, ctx))
-    yield* prompt
-      .prompt({ sessionID: chat.id, parts: [{ type: "text", text: "Title this task" }] })
-      .pipe(Effect.provideService(InstanceRef, ctx))
-    yield* awaitWithTimeout(llm.wait(2), "missing title request")
-    const pending = sessions.titlePending(chat.id).pipe(Effect.provideService(InstanceRef, ctx))
-    expect(yield* pending).toBe(true)
-    yield* sessions.remove(chat.id)
-    expect(yield* pending).toBe(false)
-  }),
-)
 
 it.live("reload rejects escaped title generation after foreground runtime ownership has released", () =>
   Effect.gen(function* () {

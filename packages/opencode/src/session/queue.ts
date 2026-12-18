@@ -12,7 +12,7 @@ import { SessionV1 } from "@opencode-ai/schema/v1/session"
 import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
-import { MessageID, type SessionID } from "./schema"
+import type { MessageID, SessionID } from "./schema"
 import { SessionQueueMigration } from "./queue-migration"
 
 export const Event = SessionQueueV1.Event
@@ -26,42 +26,6 @@ type Result<A> = Effect.Effect<A, QueueError>
 
 export interface Interface {
   readonly list: (sessionID: SessionID) => Result<SessionQueueV1.Snapshot>
-  readonly workerHeld: (sessionID: SessionID) => Result<boolean>
-  readonly workerControl: (sessionID: SessionID) => Result<{
-    held: boolean
-    version: number
-    action: string | null
-    promptID: MessageID | null
-    failedPromptID: MessageID | null
-  }>
-  readonly workerSnapshot: (sessionID: SessionID) => Result<{
-    snapshot: SessionQueueV1.Snapshot
-    held: boolean
-    version: number
-    promptID: MessageID | null
-  }>
-  readonly workerUnsettled: (sessionID: SessionID, ignoreFence?: number, ignoreManagedOwner?: string) => Result<boolean>
-  readonly workerHold: (
-    sessionID: SessionID,
-    held: boolean,
-    version: number,
-  ) => Result<{ snapshot: SessionQueueV1.Snapshot; changed: boolean }>
-  readonly workerResume: (
-    sessionID: SessionID,
-    version: number,
-  ) => Effect.Effect<{ snapshot: SessionQueueV1.Snapshot; changed: boolean; attempt: boolean }, QueueError>
-  readonly workerResumeReady: (sessionID: SessionID, version: number) => Result<boolean>
-  readonly workerResumeFailed: (sessionID: SessionID, version: number) => Result<void>
-  readonly workerPromptSet: (sessionID: SessionID, promptID: MessageID) => Result<void>
-  readonly workerFailed: (sessionID: SessionID, promptID: MessageID) => Result<void>
-  readonly markSideEffectStarted: (sessionID: SessionID, id: string) => Result<boolean>
-  readonly discardWorkerSteers: (sessionID: SessionID, executionID: string) => Result<void>
-  readonly discardOrphanWorkerSteers: (sessionID: SessionID) => Result<void>
-  readonly discardOtherWorkerSteers: (sessionID: SessionID, executionID: string) => Result<void>
-  readonly dispatchWorkerSteers: (sessionID: SessionID, ids: string[], executionID: string) => Result<boolean>
-  readonly releaseUnstartedSteers: (sessionID: SessionID, ids: string[]) => Result<void>
-  readonly releaseUnstartedQueue: (sessionID: SessionID, ids: string[]) => Result<void>
-  readonly markUncertain: (sessionID: SessionID, id: string) => Result<void>
   readonly enqueue: (sessionID: SessionID, input: SessionQueueV1.Submit) => Result<SessionQueueV1.Snapshot>
   readonly enqueueWatch: (sessionID: SessionID, input: SessionQueueV1.Submit, deliveryID: string) => Result<SessionQueueV1.Snapshot>
   readonly prepareScheduled: (sessionID: SessionID) => Effect.Effect<void>
@@ -77,14 +41,9 @@ export interface Interface {
     id: string,
     payload: SessionQueueV1.Payload,
     messageID: MessageID,
-    executionID?: string,
   ) => Result<SessionQueueV1.Entry>
   readonly attachSteer: (sessionID: SessionID, id: string, messageID: MessageID) => Result<SessionQueueV1.Entry>
-  readonly claimSteers: (
-    sessionID: SessionID,
-    messageIDs: readonly MessageID[],
-    executionID?: string | null,
-  ) => Result<Array<SessionQueueV1.Entry & { workerExecutionID?: string }>>
+  readonly claimSteers: (sessionID: SessionID, messageIDs: readonly MessageID[]) => Result<SessionQueueV1.Entry[]>
   readonly watchSteers: (sessionID: SessionID, messageID: MessageID) => Result<string[]>
   readonly claimNext: (
     sessionID: SessionID,
@@ -108,7 +67,10 @@ const ClaimOwner = Schema.fromJsonString(
   Schema.Struct({ id: Schema.String, process: Schema.optional(RuntimeLifecycle.ProcessIdentity) }),
 )
 const owner = JSON.stringify({ id: randomUUID(), process: RuntimeLifecycle.processIdentity() })
-type Row = typeof SessionQueueTable.$inferSelect
+type Row = Pick<
+  typeof SessionQueueTable.$inferSelect,
+  "id" | "session_id" | "delivery" | "state" | "position" | "payload" | "origin" | "message_id" | "time_created"
+>
 type State = typeof SessionQueueStateTable.$inferSelect
 
 const entry = (row: Row): SessionQueueV1.Entry => ({
@@ -321,471 +283,6 @@ export const layer = Layer.effect(
       return (yield* transaction(sessionID, () => Effect.succeed({ value: undefined, changed: false }))).snapshot
     })
 
-    const workerControl = Effect.fn("SessionQueue.workerControl")(function* (sessionID: SessionID) {
-      const state = yield* db
-        .select({
-          worker_held: SessionQueueStateTable.worker_held,
-          worker_version: SessionQueueStateTable.worker_version,
-          worker_action: SessionQueueStateTable.worker_action,
-          worker_prompt_id: SessionQueueStateTable.worker_prompt_id,
-          worker_failed_prompt_id: SessionQueueStateTable.worker_failed_prompt_id,
-        })
-        .from(SessionQueueStateTable)
-        .where(eq(SessionQueueStateTable.session_id, sessionID))
-        .get()
-        .pipe(Effect.orDie)
-      return {
-        held: state?.worker_held ?? false,
-        version: state?.worker_version ?? 0,
-        action: state?.worker_action ?? null,
-        promptID: state?.worker_prompt_id ?? null,
-        failedPromptID: state?.worker_failed_prompt_id ?? null,
-      }
-    })
-    const workerHeld = Effect.fn("SessionQueue.workerHeld")(function* (sessionID: SessionID) {
-      return (yield* workerControl(sessionID)).held
-    })
-    const workerSnapshot = Effect.fn("SessionQueue.workerSnapshot")(function* (sessionID: SessionID) {
-      const result = yield* transaction(sessionID, (state) =>
-        Effect.succeed({
-          value: { held: state.worker_held, version: state.worker_version, promptID: state.worker_prompt_id ?? null },
-          changed: false,
-        }),
-      )
-      return { snapshot: result.snapshot, ...result.value }
-    })
-    const workerUnsettled = Effect.fn("SessionQueue.workerUnsettled")(function* (
-      sessionID: SessionID,
-      ignoreFence?: number,
-      ignoreManagedOwner?: string,
-    ) {
-      return (
-        yield* transaction(sessionID, () =>
-          Effect.gen(function* () {
-            const work = yield* db.get(sql`
-              WITH RECURSIVE tree(id) AS (
-                SELECT ${sessionID}
-                UNION
-                SELECT child.id FROM session child JOIN tree ON child.parent_id = tree.id
-                UNION
-                SELECT runtime_execution.session_id
-                FROM runtime_execution JOIN tree ON runtime_execution.parent_session_id = tree.id
-              )
-              SELECT 1 FROM runtime_execution
-              WHERE session_id IN (SELECT id FROM tree)
-                AND (state NOT IN ('completed','cancelled')
-                  OR (parent_mode = 'background' AND parent_notification_state IN ('pending','delivering')))
-                AND NOT (session_id = ${sessionID} AND fence = ${ignoreFence ?? -1})
-              UNION ALL
-              SELECT 1 FROM part
-              WHERE session_id IN (SELECT id FROM tree)
-                AND json_extract(data, '$.type') = 'tool'
-                AND json_extract(data, '$.state.status') IN ('pending','running')
-              UNION ALL
-              SELECT 1 FROM managed_command
-              WHERE (session_id IN (SELECT id FROM tree) OR root_session_id = ${sessionID})
-                AND state IN ('pending','running','unknown')
-                AND NOT (
-                  ${ignoreManagedOwner !== undefined ? 1 : 0} = 1
-                  AND session_id = ${sessionID} AND owner_instance = ${ignoreManagedOwner ?? ""}
-                  AND execution_generation = 'managed-execution' AND state IN ('pending','running')
-                )
-              UNION ALL
-              SELECT 1 FROM session_queue
-              WHERE session_id IN (SELECT id FROM tree)
-                AND state IN ('pending','claimed','uncertain')
-              LIMIT 1
-            `).pipe(Effect.orDie)
-            return { value: work !== undefined, changed: false }
-          }),
-        )
-      ).value
-    })
-    const workerPromptSet = Effect.fn("SessionQueue.workerPromptSet")(function* (
-      sessionID: SessionID,
-      promptID: MessageID,
-    ) {
-      yield* transaction(sessionID, () =>
-        Effect.gen(function* () {
-          yield* db
-            .update(SessionQueueStateTable)
-            .set({ worker_prompt_id: promptID, worker_failed_prompt_id: null })
-            .where(eq(SessionQueueStateTable.session_id, sessionID))
-            .run()
-            .pipe(Effect.orDie)
-          return { value: undefined, changed: false }
-        }),
-      )
-    })
-    const workerFailed = Effect.fn("SessionQueue.workerFailed")(function* (
-      sessionID: SessionID,
-      promptID: MessageID,
-    ) {
-      yield* transaction(sessionID, (state) =>
-        Effect.gen(function* () {
-          if (state.worker_prompt_id !== promptID || state.worker_held)
-            return { value: undefined, changed: false }
-          yield* db
-            .update(SessionQueueStateTable)
-            .set({ worker_failed_prompt_id: promptID })
-            .where(eq(SessionQueueStateTable.session_id, sessionID))
-            .run()
-            .pipe(Effect.orDie)
-          return { value: undefined, changed: true }
-        }),
-      )
-    })
-
-    const workerHold = Effect.fn("SessionQueue.workerHold")(function* (
-      sessionID: SessionID,
-      held: boolean,
-      version: number,
-    ) {
-      const result = yield* transaction(sessionID, (state) =>
-        Effect.gen(function* () {
-          const action = held ? "stop" : "resume"
-          if (version < state.worker_version)
-            return yield* new QueueError({ reason: "conflict", message: "Stale worker control version" })
-          if (version === state.worker_version) {
-            if (state.worker_action === action) return { value: undefined, changed: false }
-            return yield* new QueueError({ reason: "conflict", message: "Conflicting worker control version" })
-          }
-          yield* db
-            .update(SessionQueueStateTable)
-            .set({ worker_held: held, worker_version: version, worker_action: action })
-            .where(eq(SessionQueueStateTable.session_id, sessionID))
-            .run()
-            .pipe(Effect.orDie)
-          if (held) {
-            const steers = yield* db
-              .all<{ id: string; message_id: string }>(
-                sql`
-              SELECT id, message_id FROM session_queue
-              WHERE session_id = ${sessionID} AND delivery = 'steer' AND worker_execution_id IS NOT NULL
-                AND state IN ('pending','claimed','uncertain') AND message_id IS NOT NULL`,
-              )
-              .pipe(Effect.orDie)
-            for (const steer of steers) {
-              yield* db
-                .run(sql`DELETE FROM message WHERE session_id = ${sessionID} AND id = ${steer.message_id}`)
-                .pipe(Effect.orDie)
-              yield* db
-                .run(
-                  sql`
-                UPDATE session_queue SET state = 'deleted', message_id = NULL
-                WHERE session_id = ${sessionID} AND id = ${steer.id}`,
-                )
-                .pipe(Effect.orDie)
-              yield* events.publish(SessionV1.Event.MessageRemoved, {
-                sessionID,
-                messageID: MessageID.make(steer.message_id),
-              })
-            }
-          }
-          return { value: undefined, changed: true }
-        }),
-      )
-      return { snapshot: result.snapshot, changed: result.changed }
-    })
-
-    const workerResume = Effect.fn("SessionQueue.workerResume")(function* (sessionID: SessionID, version: number) {
-      const result = yield* transaction(sessionID, (state) =>
-        Effect.gen(function* () {
-          if (version < state.worker_version)
-            return yield* new QueueError({ reason: "conflict", message: "Stale worker control version" })
-          if (version === state.worker_version) {
-            if (state.worker_action === "resume" && !state.worker_held) return { value: false, changed: false }
-            if (state.worker_action === "resume_pending" && state.worker_held) return { value: true, changed: false }
-            return yield* new QueueError({ reason: "conflict", message: "Conflicting worker control version" })
-          }
-          if (!state.worker_held)
-            return yield* new QueueError({ reason: "conflict", message: "Worker is not held" })
-          yield* db
-            .update(SessionQueueStateTable)
-            .set({ worker_version: version, worker_action: "resume_pending" })
-            .where(eq(SessionQueueStateTable.session_id, sessionID))
-            .run()
-            .pipe(Effect.orDie)
-          return { value: true, changed: true }
-        }),
-      )
-      return { snapshot: result.snapshot, changed: result.changed, attempt: result.value }
-    })
-
-    const workerResumeReady = Effect.fn("SessionQueue.workerResumeReady")(function* (
-      sessionID: SessionID,
-      version: number,
-    ) {
-      return (
-        yield* transaction(sessionID, (state) =>
-          Effect.gen(function* () {
-            if (state.worker_version !== version || state.worker_action !== "resume_pending")
-              return { value: false, changed: false }
-            yield* db
-              .update(SessionQueueStateTable)
-              .set({ worker_held: false, worker_action: "resume" })
-              .where(eq(SessionQueueStateTable.session_id, sessionID))
-              .run()
-              .pipe(Effect.orDie)
-            return { value: true, changed: true }
-          }),
-        )
-      ).value
-    })
-
-    const workerResumeFailed = Effect.fn("SessionQueue.workerResumeFailed")(function* (
-      sessionID: SessionID,
-      version: number,
-    ) {
-      yield* transaction(sessionID, (state) =>
-        Effect.gen(function* () {
-          if (state.worker_version !== version || state.worker_action !== "resume" || state.worker_held)
-            return { value: undefined, changed: false }
-          yield* db
-            .update(SessionQueueStateTable)
-            .set({ worker_held: true, worker_action: "resume_pending" })
-            .where(eq(SessionQueueStateTable.session_id, sessionID))
-            .run()
-            .pipe(Effect.orDie)
-          return { value: undefined, changed: true }
-        }),
-      )
-    })
-
-    const discardWorkerSteers = Effect.fn("SessionQueue.discardWorkerSteers")(function* (
-      sessionID: SessionID,
-      executionID: string,
-    ) {
-      yield* transaction(sessionID, () =>
-        Effect.gen(function* () {
-          const steers = yield* db
-            .all<{ id: string; message_id: string }>(
-              sql`
-            SELECT id, message_id FROM session_queue
-            WHERE session_id = ${sessionID} AND delivery = 'steer' AND worker_execution_id IS NOT NULL
-                AND worker_execution_id = ${executionID} AND state IN ('pending','claimed','uncertain')
-              AND message_id IS NOT NULL`,
-            )
-            .pipe(Effect.orDie)
-          for (const steer of steers) {
-            yield* db
-              .run(sql`DELETE FROM message WHERE session_id = ${sessionID} AND id = ${steer.message_id}`)
-              .pipe(Effect.orDie)
-            yield* db
-              .run(sql`UPDATE session_queue SET state = 'deleted', message_id = NULL WHERE id = ${steer.id}`)
-              .pipe(Effect.orDie)
-            yield* events.publish(SessionV1.Event.MessageRemoved, {
-              sessionID,
-              messageID: MessageID.make(steer.message_id),
-            })
-          }
-          return { value: undefined, changed: steers.length > 0 }
-        }),
-      )
-    })
-
-    const discardOrphanWorkerSteers = Effect.fn("SessionQueue.discardOrphanWorkerSteers")(function* (
-      sessionID: SessionID,
-    ) {
-      yield* transaction(sessionID, () =>
-        Effect.gen(function* () {
-          const execution = yield* db.get<{ state: string }>(sql`
-            SELECT state FROM runtime_execution WHERE session_id = ${sessionID}`).pipe(Effect.orDie)
-          if (execution && !["completed", "cancelled", "recovery_needed", "parked"].includes(execution.state))
-            return { value: undefined, changed: false }
-          const steers = yield* db
-            .all<{ id: string; message_id: string }>(sql`
-              SELECT id, message_id FROM session_queue
-              WHERE session_id = ${sessionID} AND delivery = 'steer' AND worker_execution_id IS NOT NULL
-                AND state IN ('pending', 'claimed', 'uncertain') AND message_id IS NOT NULL
-            `)
-            .pipe(Effect.orDie)
-          for (const steer of steers) {
-            yield* db
-              .run(sql`DELETE FROM message WHERE session_id = ${sessionID} AND id = ${steer.message_id}`)
-              .pipe(Effect.orDie)
-            yield* db
-              .run(sql`UPDATE session_queue SET state = 'deleted', message_id = NULL WHERE id = ${steer.id}`)
-              .pipe(Effect.orDie)
-            yield* events.publish(SessionV1.Event.MessageRemoved, {
-              sessionID,
-              messageID: MessageID.make(steer.message_id),
-            })
-          }
-          return { value: undefined, changed: steers.length > 0 }
-        }),
-      )
-    })
-
-    const discardOtherWorkerSteers = Effect.fn("SessionQueue.discardOtherWorkerSteers")(function* (
-      sessionID: SessionID,
-      executionID: string,
-    ) {
-      yield* transaction(sessionID, () =>
-        Effect.gen(function* () {
-          const steers = yield* db
-            .all<{ id: string; message_id: string }>(
-              sql`
-            SELECT id, message_id FROM session_queue
-            WHERE session_id = ${sessionID} AND delivery = 'steer' AND worker_execution_id IS NOT NULL
-              AND worker_execution_id <> ${executionID} AND state IN ('pending','claimed','uncertain')
-              AND message_id IS NOT NULL`,
-            )
-            .pipe(Effect.orDie)
-          for (const steer of steers) {
-            yield* db
-              .run(sql`DELETE FROM message WHERE session_id = ${sessionID} AND id = ${steer.message_id}`)
-              .pipe(Effect.orDie)
-            yield* db
-              .run(sql`UPDATE session_queue SET state = 'deleted', message_id = NULL WHERE id = ${steer.id}`)
-              .pipe(Effect.orDie)
-            yield* events.publish(SessionV1.Event.MessageRemoved, {
-              sessionID,
-              messageID: MessageID.make(steer.message_id),
-            })
-          }
-          return { value: undefined, changed: steers.length > 0 }
-        }),
-      )
-    })
-
-    const dispatchWorkerSteers = Effect.fn("SessionQueue.dispatchWorkerSteers")(function* (
-      sessionID: SessionID,
-      ids: string[],
-      executionID: string,
-    ) {
-      if (ids.length === 0) return true
-      return (
-        yield* transaction(sessionID, (state) =>
-          Effect.gen(function* () {
-            if (state.worker_held) return { value: false, changed: false }
-            const claimed = yield* db
-              .select({ id: SessionQueueTable.id })
-              .from(SessionQueueTable)
-              .where(
-                and(
-                  eq(SessionQueueTable.session_id, sessionID),
-                  eq(SessionQueueTable.delivery, "steer"),
-                  eq(SessionQueueTable.worker_execution_id, executionID),
-                  eq(SessionQueueTable.state, "claimed"),
-                  inArray(SessionQueueTable.id, ids),
-                ),
-              )
-              .all()
-              .pipe(Effect.orDie)
-            if (claimed.length !== ids.length) return { value: false, changed: false }
-            yield* db
-              .update(SessionQueueTable)
-              .set({ state: "delivered" })
-              .where(inArray(SessionQueueTable.id, ids))
-              .run()
-              .pipe(Effect.orDie)
-            return { value: true, changed: true }
-          }),
-        )
-      ).value
-    })
-
-    const markSideEffectStarted = Effect.fn("SessionQueue.markSideEffectStarted")(function* (
-      sessionID: SessionID,
-      id: string,
-    ) {
-      return (
-        yield* transaction(sessionID, (state) =>
-          Effect.gen(function* () {
-            if (state.worker_held) return { value: false, changed: false }
-            const row = yield* db
-              .select({ state: SessionQueueTable.state, owner: SessionQueueTable.owner, started: SessionQueueTable.side_effect_started })
-              .from(SessionQueueTable)
-              .where(and(eq(SessionQueueTable.session_id, sessionID), eq(SessionQueueTable.id, id)))
-              .get()
-              .pipe(Effect.orDie)
-            if (!row || row.state !== "claimed" || row.owner !== owner)
-              return { value: false, changed: false }
-            if (row.started) return { value: true, changed: false }
-            yield* db
-              .update(SessionQueueTable)
-              .set({ side_effect_started: true })
-              .where(eq(SessionQueueTable.id, id))
-              .run()
-              .pipe(Effect.orDie)
-            return { value: true, changed: true }
-          }),
-        )
-      ).value
-    })
-
-    const releaseUnstartedSteers = Effect.fn("SessionQueue.releaseUnstartedSteers")(function* (
-      sessionID: SessionID,
-      ids: string[],
-    ) {
-      if (ids.length === 0) return
-      yield* transaction(sessionID, (state) =>
-        Effect.gen(function* () {
-          if (!state.worker_held) return { value: undefined, changed: false }
-          const steers = yield* db
-            .select({ id: SessionQueueTable.id })
-            .from(SessionQueueTable)
-            .where(
-              and(
-                eq(SessionQueueTable.session_id, sessionID),
-                eq(SessionQueueTable.delivery, "steer"),
-                isNull(SessionQueueTable.worker_execution_id),
-                eq(SessionQueueTable.side_effect_started, false),
-                inArray(SessionQueueTable.state, ["claimed", "delivered"]),
-                inArray(SessionQueueTable.id, ids),
-              ),
-            )
-            .all()
-            .pipe(Effect.orDie)
-          if (!steers.length) return { value: undefined, changed: false }
-          yield* db
-            .update(SessionQueueTable)
-            .set({ state: "pending", owner: null })
-            .where(inArray(SessionQueueTable.id, steers.map((row) => row.id)))
-            .run()
-            .pipe(Effect.orDie)
-          return { value: undefined, changed: true }
-        }),
-      )
-    })
-
-    const releaseUnstartedQueue = Effect.fn("SessionQueue.releaseUnstartedQueue")(function* (
-      sessionID: SessionID,
-      ids: string[],
-    ) {
-      if (ids.length === 0) return
-      yield* transaction(sessionID, (state) =>
-        Effect.gen(function* () {
-          if (!state.worker_held) return { value: undefined, changed: false }
-          const rows = yield* db
-            .select({ id: SessionQueueTable.id })
-            .from(SessionQueueTable)
-            .where(
-              and(
-                eq(SessionQueueTable.session_id, sessionID),
-                eq(SessionQueueTable.delivery, "queue"),
-                eq(SessionQueueTable.state, "claimed"),
-                eq(SessionQueueTable.side_effect_started, false),
-                eq(SessionQueueTable.owner, owner),
-                isNull(SessionQueueTable.message_id),
-                inArray(SessionQueueTable.id, ids),
-              ),
-            )
-            .all()
-            .pipe(Effect.orDie)
-          if (!rows.length) return { value: undefined, changed: false }
-          yield* db
-            .update(SessionQueueTable)
-            .set({ state: "pending", owner: null })
-            .where(inArray(SessionQueueTable.id, rows.map((row) => row.id)))
-            .run()
-            .pipe(Effect.orDie)
-          return { value: undefined, changed: true }
-        }),
-      )
-    })
-
     const admit = Effect.fnUntraced(function* (
       sessionID: SessionID,
       input: SessionQueueV1.Submit,
@@ -793,7 +290,6 @@ export const layer = Layer.effect(
       messageID?: MessageID,
       origin?: SessionV1.ScheduledOrigin,
       prepared = false,
-      workerExecutionID?: string,
       watchDeliveryID?: string,
     ) {
       const encoded = yield* Schema.encodeEffect(SessionQueueV1.Payload)(input.payload).pipe(
@@ -808,13 +304,12 @@ export const layer = Layer.effect(
             ...(messageID ? { messageID } : {}),
             ...(origin ? { origin } : {}),
             ...(watchDeliveryID ? { watchDeliveryID } : {}),
-            ...(workerExecutionID ? { workerExecutionID } : {}),
           }),
         catch: () => new QueueError({ reason: "invalid", message: "Queue payload must be JSON serializable" }),
       })
       return yield* transaction(
         sessionID,
-        (state) =>
+        () =>
           Effect.gen(function* () {
             const retired = yield* db
               .get<{
@@ -856,8 +351,6 @@ export const layer = Layer.effect(
               position,
               message_id: messageID ?? null,
               owner: null,
-              worker_execution_id: workerExecutionID ?? null,
-              side_effect_started: false,
               time_created: Date.now(),
             }
             yield* db.insert(SessionQueueTable).values(row).run().pipe(Effect.orDie)
@@ -895,7 +388,7 @@ export const layer = Layer.effect(
           reason: "invalid",
           message: "Queue attachments must use durable URLs, not browser blob URLs",
         })
-      return (yield* admit(sessionID, input, "queue", undefined, origin, prepared, undefined, watchDeliveryID)).snapshot
+      return (yield* admit(sessionID, input, "queue", undefined, origin, prepared, watchDeliveryID)).snapshot
     })
     const prepareScheduled = Effect.fn("SessionQueue.prepareScheduled")(function* (sessionID: SessionID) {
       const imported = yield* SessionQueueMigration.ensure(sessionID).pipe(
@@ -925,9 +418,8 @@ export const layer = Layer.effect(
       id: string,
       payload: SessionQueueV1.Payload,
       messageID: MessageID,
-      executionID?: string,
     ) {
-      return (yield* admit(sessionID, { id, payload }, "steer", messageID, undefined, false, executionID)).value
+      return (yield* admit(sessionID, { id, payload }, "steer", messageID)).value
     })
 
     const update = Effect.fn("SessionQueue.update")(function* (sessionID: SessionID, input: SessionQueueV1.Update) {
@@ -980,11 +472,6 @@ export const layer = Layer.effect(
           if (targets.some((row) => row.state !== "pending"))
             return yield* new QueueError({ reason: "conflict", message: "Only pending entries can be changed" })
           const changed = targets.filter((row) => mutation.action !== "convert" || row.delivery !== mutation.delivery)
-          if (mutation.action === "convert" && changed.some((row) => row.worker_execution_id !== null))
-            return yield* new QueueError({
-              reason: "conflict",
-              message: "Worker steers cannot be converted to queue inputs",
-            })
           yield* Effect.forEach(changed, (row) =>
             Effect.gen(function* () {
               if (row.delivery === "steer" && row.message_id) {
@@ -1044,53 +531,29 @@ export const layer = Layer.effect(
     const claimSteers = Effect.fn("SessionQueue.claimSteers")(function* (
       sessionID: SessionID,
       messageIDs: readonly MessageID[],
-      executionID?: string | null,
     ) {
       return (yield* transaction(sessionID, () =>
         Effect.gen(function* () {
-          const state = yield* db
-            .select({ worker_held: SessionQueueStateTable.worker_held })
-            .from(SessionQueueStateTable)
-            .where(eq(SessionQueueStateTable.session_id, sessionID))
-            .get()
-            .pipe(Effect.orDie)
-          if (state?.worker_held)
-            return { value: [], changed: false }
           const pending = (yield* rows(sessionID)).filter(
             (row) =>
               row.delivery === "steer" &&
               row.state === "pending" &&
-              (!row.worker_execution_id || row.worker_execution_id === executionID) &&
               row.message_id &&
               messageIDs.includes(row.message_id),
           )
-          const nativeStart = pending.find(
-            (row) => !row.worker_execution_id && (row.payload.kind === "shell" || row.payload.kind === "command"),
-          )
-          const claimed = yield* Effect.forEach(
-            pending.filter(
-              (row) =>
-                row.worker_execution_id !== null ||
-                (row.payload.kind !== "shell" && row.payload.kind !== "command") ||
-                row === nativeStart,
-            ),
-            (row) =>
-              Effect.gen(function* () {
-                if (!row.message_id) return yield* Effect.die("Missing steer message")
-                yield* requireMessage(sessionID, row.message_id, row.id)
-                const worker = row.worker_execution_id !== null
-                const state = row.payload.kind === "shell" || row.payload.kind === "command" || worker ? "claimed" : "delivered"
-                yield* db
-                  .update(SessionQueueTable)
-                  .set({ state, owner: state === "claimed" ? owner : row.owner })
-                  .where(and(eq(SessionQueueTable.id, row.id), eq(SessionQueueTable.state, "pending")))
-                  .run()
-                  .pipe(Effect.orDie)
-                return {
-                  ...entry({ ...row, state }),
-                  ...(row.worker_execution_id ? { workerExecutionID: row.worker_execution_id } : {}),
-                }
-              }),
+          const claimed = yield* Effect.forEach(pending, (row) =>
+            Effect.gen(function* () {
+              if (!row.message_id) return yield* Effect.die("Missing steer message")
+              yield* requireMessage(sessionID, row.message_id, row.id)
+              const state = row.payload.kind === "command" ? "claimed" : "delivered"
+              yield* db
+                .update(SessionQueueTable)
+                .set({ state, owner: state === "claimed" ? owner : row.owner })
+                .where(and(eq(SessionQueueTable.id, row.id), eq(SessionQueueTable.state, "pending")))
+                .run()
+                .pipe(Effect.orDie)
+              return entry({ ...row, state })
+            }),
           )
           return { value: claimed, changed: claimed.length > 0 }
         }),
@@ -1133,11 +596,7 @@ export const layer = Layer.effect(
       return (yield* transaction(sessionID, (state) =>
         Effect.gen(function* () {
           const items = yield* rows(sessionID)
-          if (
-            state.worker_held ||
-            (!explicit && (state.paused || state.blocked)) ||
-            items.some((row) => row.state === "claimed")
-          )
+          if ((!explicit && (state.paused || state.blocked)) || items.some((row) => row.state === "claimed"))
             return { value: undefined, changed: false }
           const row = items.find(
             (row) => row.state === "pending" && row.delivery === "queue" && (!ids || ids.has(row.id)),
@@ -1209,30 +668,6 @@ export const layer = Layer.effect(
       )).value
     })
 
-    const markUncertain = Effect.fn("SessionQueue.markUncertain")(function* (sessionID: SessionID, id: string) {
-      yield* transaction(sessionID, (state) =>
-        Effect.gen(function* () {
-          const row = yield* requireRow(sessionID, id)
-          if (row.state === "uncertain") return { value: undefined, changed: false }
-          if (row.state !== "claimed" || row.owner !== owner)
-            return yield* new QueueError({ reason: "conflict", message: "Entry is not claimed by this process" })
-          yield* db
-            .update(SessionQueueTable)
-            .set({ state: "uncertain", owner: null })
-            .where(eq(SessionQueueTable.id, id))
-            .run()
-            .pipe(Effect.orDie)
-          yield* db
-            .update(SessionQueueStateTable)
-            .set({ blocked: true, restartable: false })
-            .where(eq(SessionQueueStateTable.session_id, sessionID))
-            .run()
-            .pipe(Effect.orDie)
-          return { value: undefined, changed: true }
-        }),
-      )
-    })
-
     const setBlocked = Effect.fnUntraced(function* (sessionID: SessionID, blocked: boolean, abandon = false) {
       return (yield* transaction(sessionID, (state) =>
         Effect.gen(function* () {
@@ -1290,23 +725,6 @@ export const layer = Layer.effect(
 
     return Service.of({
       list,
-      workerControl,
-      workerHeld,
-      workerSnapshot,
-      workerUnsettled,
-      workerHold,
-      workerResume,
-      workerResumeReady,
-      workerResumeFailed,
-      workerPromptSet,
-      workerFailed,
-      markSideEffectStarted,
-      discardWorkerSteers,
-      discardOrphanWorkerSteers,
-      discardOtherWorkerSteers,
-      dispatchWorkerSteers,
-      releaseUnstartedSteers,
-      releaseUnstartedQueue,
       enqueue: (sessionID, input) => enqueue(sessionID, input),
       enqueueWatch: (sessionID, input, deliveryID) => enqueue(sessionID, input, undefined, false, deliveryID),
       prepareScheduled,
@@ -1319,7 +737,6 @@ export const layer = Layer.effect(
       claimNext,
       releaseClaim,
       delivered,
-      markUncertain,
       get,
       blockForRecovery,
       block: (sessionID) => setBlocked(sessionID, true),

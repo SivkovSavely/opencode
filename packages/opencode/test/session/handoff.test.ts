@@ -412,11 +412,6 @@ for (const cancelled of [false, true])
             }
             const queueBefore = yield* f.database.db.all(sql`SELECT * FROM session_queue WHERE session_id=${root.id}`)
             expect(yield* SessionHandoff.cooperativePause(root.id, request)).toMatchObject({ state: "accepted" })
-            if (!cancelled)
-              yield* f.database.db.run(sql`
-                UPDATE session_queue_state SET worker_held=1, worker_version=1, worker_action='stop'
-                WHERE session_id=${root.id}
-              `)
             expect(yield* f.llm.calls).toBe(1)
             expect(yield* Effect.flip(prompt.queueFlush(root.id))).toMatchObject({ reason: "conflict" })
             expect(
@@ -482,7 +477,6 @@ for (const cancelled of [false, true])
             }
             const resumed = yield* SessionHandoff.cooperativeResume(root.id, resumeRequest)
             expect(resumed).toMatchObject({ state: "resumed", resumeFence: view.identity.fence })
-            yield* prompt.workerResume(root.id, 2)
             yield* pollWithTimeout(
               f.llm.calls.pipe(Effect.map((calls) => (calls === 2 ? true : undefined))),
               "Resume did not dispatch",
@@ -776,61 +770,14 @@ const removedTargets = (f: Effect.Success<typeof fixture>, runtime: RuntimeLifec
           ...testProviderConfig(f.llm.url),
           model: "test/test-model",
         }),
-    ),
-  )
-
+      ),
+    )
     return yield* Layer.build(
       AppNodeBuilderV1.build(LayerNode.group([Session.node, InstanceStore.node, Provider.node, Database.node]), [
         [Database.node, Layer.succeed(Database.Service)(f.database)],
       ]).pipe(Layer.provide(Layer.succeed(RuntimeLifecycle.Service)(runtime)), Layer.fresh),
     )
   })
-
-it.live("worker hold settles an accepted cooperative pause after the tool drains", () =>
-  Effect.gen(function* () {
-    const f = yield* fixture
-    yield* f.store.provide(
-      { directory: f.directory },
-      Effect.gen(function* () {
-        const prompt = yield* SessionPrompt.Service
-        const root = yield* enrolled(f)
-        const view = yield* SessionHandoff.execution(root.id)
-        if (!view.identity) throw new Error("Missing identity")
-        const ready = path.join(f.directory, "worker-cooperative-ready")
-        const release = path.join(f.directory, "worker-cooperative-release")
-        yield* Effect.addFinalizer(() => Effect.promise(() => Bun.write(release, "release")))
-        yield* f.llm.push(
-          reply().tool("bash", {
-            command: `touch '${ready}'; while ! test -f '${release}'; do sleep 0.05; done; printf 'tool completed'`,
-            description: "Gated cooperative tool",
-            timeout: 30000,
-          }),
-        )
-        const runner = yield* prompt.loop({ sessionID: root.id }).pipe(Effect.forkChild)
-        yield* pollWithTimeout(
-          Effect.promise(() => Bun.file(ready).exists()).pipe(Effect.map((exists) => (exists ? true : undefined))),
-          "Bash never started",
-        )
-        const request = {
-          requestID: randomUUID(),
-          expectedDirectory: f.directory,
-          expected: view.identity,
-          expectedRecoveryRevision: 0,
-        }
-        expect(yield* SessionHandoff.cooperativePause(root.id, request)).toMatchObject({ state: "accepted" })
-        yield* f.database.db.run(sql`
-          INSERT INTO session_queue_state (session_id, worker_held, worker_version, worker_action)
-          VALUES (${root.id}, 1, 1, 'stop')
-          ON CONFLICT(session_id) DO UPDATE SET worker_held=1, worker_version=1, worker_action='stop'`)
-        yield* Effect.promise(() => Bun.write(release, "release"))
-        yield* Fiber.join(runner)
-        expect(yield* SessionHandoff.receipt(root.id, request.requestID)).toMatchObject({ state: "paused" })
-        expect(yield* f.database.db.get<{ worker_held: number }>(sql`
-          SELECT worker_held FROM session_queue_state WHERE session_id=${root.id}`)).toMatchObject({ worker_held: 1 })
-      }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
-    )
-  }),
-)
 
 for (const recovery of [false, true, "stale"] as const)
   it.live(

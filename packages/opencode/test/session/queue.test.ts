@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Effect, Layer, Result, Schema } from "effect"
-import { eq, sql } from "drizzle-orm"
+import { eq } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2 } from "@opencode-ai/core/event"
@@ -39,20 +39,6 @@ const payload: SessionQueueV1.Payload = {
   parts: [{ type: "text", text: "queued input" }],
 }
 const processIdentity = RuntimeLifecycle.processIdentity()
-
-it.instance("worker settlement excludes its own managed execution and retains deleted descendant commands", () =>
-  Effect.gen(function* () {
-    const { queue, db, sessionID } = yield* setup
-    yield* db.run(sql`INSERT INTO managed_command
-      (id, session_id, root_session_id, owner_instance, execution_generation, state, time_created, time_updated)
-      VALUES ('own-managed', ${sessionID}, ${sessionID}, 'runtime', 'managed-execution', 'running', 1, 1)`)
-    expect(yield* queue.workerUnsettled(sessionID, 4, "runtime")).toBe(false)
-    yield* db.run(sql`INSERT INTO managed_command
-      (id, session_id, root_session_id, owner_instance, execution_generation, state, time_created, time_updated)
-      VALUES ('removed-child-command', 'deleted-child', ${sessionID}, 'runtime', 'child', 'unknown', 1, 1)`)
-    expect(yield* queue.workerUnsettled(sessionID, 4, "runtime")).toBe(true)
-  }),
-)
 
 const setup = Effect.gen(function* () {
   const sessions = yield* Session.Service
@@ -120,22 +106,6 @@ describe("legacy session queue store", () => {
         payload: { ...payload, parts: [{ type: "file", mime: "image/png", url: "data:image/png;base64,aGVsbG8=" }] },
       })
       expect(accepted.items).toHaveLength(1)
-    }),
-  )
-
-  it.instance("claims only one native shell steer at a time", () =>
-    Effect.gen(function* () {
-      const s = yield* setup
-      const first = yield* bubble(s.sessionID)
-      const second = yield* bubble(s.sessionID)
-      const shell = { kind: "shell" as const, agent: "build", model: payload.model, command: "echo shell" }
-      yield* s.queue.registerSteer(s.sessionID, "native-shell-first", shell, first.messageID)
-      yield* s.queue.registerSteer(s.sessionID, "native-shell-second", shell, second.messageID)
-
-      expect((yield* s.queue.claimSteers(s.sessionID, [first.messageID, second.messageID])).map((entry) => entry.id)).toEqual([
-        "native-shell-first",
-      ])
-      expect((yield* s.queue.get(s.sessionID, "native-shell-second")).state).toBe("pending")
     }),
   )
 

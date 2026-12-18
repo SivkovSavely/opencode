@@ -44,7 +44,6 @@ type Sse = {
 
 type HttpError = {
   type: "http-error"
-  wait?: PromiseLike<unknown>
   status: number
   body: unknown
   headers?: Record<string, string>
@@ -617,7 +616,6 @@ namespace TestLLMServer {
   export interface Service {
     readonly url: string
     readonly push: (...input: (Item | Reply)[]) => Effect.Effect<void>
-    readonly title: (input: Item | Reply) => Effect.Effect<void>
     readonly pushMatch: (match: Match, ...input: (Item | Reply)[]) => Effect.Effect<void>
     readonly textMatch: (match: Match, value: string, opts?: { usage?: Usage }) => Effect.Effect<void>
     readonly toolMatch: (match: Match, name: string, input: unknown) => Effect.Effect<void>
@@ -648,7 +646,6 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
 
       let hits: Hit[] = []
       let list: Queue[] = []
-      const titles: Item[] = []
       let waits: Wait[] = []
       let misses: Hit[] = []
 
@@ -682,12 +679,7 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         if (isTitleRequest(body)) {
           hits = [...hits, current]
           yield* notify()
-          const auto = titles.shift() ?? reply().text("E2E Title").stop().item()
-          if (auto.type !== "sse") {
-            const wait = auto.wait
-            if (wait) yield* Effect.promise(() => wait)
-            return fail(auto)
-          }
+          const auto: Sse = { type: "sse", head: [role()], tail: [textLine("E2E Title"), finishLine("stop")] }
           if (mode === "responses") return send(responses(auto, modelFrom(body)))
           return send(auto)
         }
@@ -722,9 +714,6 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
             : `unix://${server.address.path}/v1`,
         push: Effect.fn("TestLLMServer.push")(function* (...input: (Item | Reply)[]) {
           queue(...input)
-        }),
-        title: Effect.fn("TestLLMServer.title")(function* (input) {
-          titles.push(item(input))
         }),
         pushMatch: Effect.fn("TestLLMServer.pushMatch")(function* (match: Match, ...input: (Item | Reply)[]) {
           queueMatch(match, ...input)
@@ -773,7 +762,6 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         reset: Effect.sync(() => {
           hits = []
           list = []
-          titles.length = 0
           waits = []
           misses = []
         }),

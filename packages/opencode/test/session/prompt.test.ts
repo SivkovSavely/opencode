@@ -1258,26 +1258,6 @@ const withFailingShellPlugin = testEffect(
     ),
   }),
 )
-const shellEnvReadyForStop = Deferred.makeUnsafe<void>()
-const shellEnvReleaseAfterStop = Deferred.makeUnsafe<void>()
-const withGatedShellPlugin = testEffect(
-  makeHttp({
-    plugin: Layer.succeed(
-      Plugin.Service,
-      Plugin.Service.of({
-        trigger: (name, _input, output) =>
-          name === "shell.env"
-            ? Deferred.succeed(shellEnvReadyForStop, undefined).pipe(
-                Effect.andThen(Deferred.await(shellEnvReleaseAfterStop)),
-                Effect.as(output),
-              )
-            : Effect.succeed(output),
-        list: () => Effect.succeed([]),
-        init: () => Effect.void,
-      }),
-    ),
-  }),
-)
 const withCallbackPlugin = testEffect(
   makeHttp({
     plugin: Layer.effect(
@@ -1511,44 +1491,6 @@ const boot = Effect.fn("test.boot")(function* (input?: { title?: string }) {
   const chat = yield* sessions.create(input ?? { title: "Pinned" })
   return { prompt, run, sessions, chat }
 })
-
-it.instance("worker identity rotates when the runner starts queued replacement work", () =>
-  Effect.gen(function* () {
-    const { run, chat } = yield* boot()
-    const scope = yield* Scope.Scope
-    const firstStarted = yield* Deferred.make<void>()
-    const firstRelease = yield* Deferred.make<void>()
-    const secondStarted = yield* Deferred.make<void>()
-    const secondRelease = yield* Deferred.make<void>()
-    const first = yield* user(chat.id, "first execution")
-    const second = yield* user(chat.id, "replacement execution")
-    const work = (parent: SessionV1.User, started: Deferred.Deferred<void>, release: Deferred.Deferred<void>) =>
-      Effect.gen(function* () {
-        yield* Deferred.succeed(started, undefined)
-        yield* Deferred.await(release)
-        return { info: parent, parts: [] } satisfies SessionV1.WithParts
-      })
-    const firstFiber = yield* run
-      .enqueue(chat.id, Effect.succeed({ info: first, parts: [] }), work(first, firstStarted, firstRelease), () =>
-        Effect.succeed(first),
-      )
-      .pipe(Effect.forkIn(scope))
-    yield* Deferred.await(firstStarted)
-    const firstExecution = yield* run.workerActive(chat.id)
-    const secondFiber = yield* run
-      .enqueue(chat.id, Effect.succeed({ info: second, parts: [] }), work(second, secondStarted, secondRelease), () =>
-        Effect.succeed(second),
-      )
-      .pipe(Effect.forkIn(scope))
-    yield* Deferred.succeed(firstRelease, undefined)
-    yield* Deferred.await(secondStarted)
-    expect(yield* run.workerActive(chat.id)).not.toBe(firstExecution)
-    expect(yield* run.workerPromptID(chat.id)).toBe(second.id)
-    yield* Deferred.succeed(secondRelease, undefined)
-    yield* Fiber.join(firstFiber)
-    yield* Fiber.join(secondFiber)
-  }),
-)
 
 // Loop semantics
 
@@ -4384,43 +4326,6 @@ withFailingShellPlugin.instance(
   { config: cfg },
 )
 
-withGatedShellPlugin.instance("a queued shell stopped in shell.env remains pending for resume", () =>
-  Effect.gen(function* () {
-    const { prompt, chat, sessions } = yield* boot()
-    const queue = yield* SessionQueue.Service
-    const status = yield* SessionStatus.Service
-    const file = path.join(chat.directory, "shell-that-must-wait")
-    yield* Effect.addFinalizer(() => Deferred.succeed(shellEnvReleaseAfterStop, undefined))
-    yield* prompt.queueSubmit(chat.id, {
-      id: "held-shell-env",
-      payload: { kind: "shell", agent: "build", model: ref, command: `printf resumed > '${file}'` },
-    })
-    yield* awaitWithTimeout(Deferred.await(shellEnvReadyForStop), "queued shell did not reach shell.env")
-    yield* queue.workerHold(chat.id, true, 1)
-    yield* Deferred.succeed(shellEnvReleaseAfterStop, undefined)
-    yield* pollWithTimeout(
-      status.get(chat.id).pipe(Effect.map((value) => (value.type === "idle" ? true : undefined))),
-      "held queued shell did not settle",
-    )
-    expect((yield* queue.get(chat.id, "held-shell-env")).state).toBe("pending")
-    expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
-    expect(
-      (yield* sessions.messages({ sessionID: chat.id })).some(
-        (message) => message.info.role === "assistant" && message.parts.some((part) => part.type === "tool"),
-      ),
-    ).toBe(false)
-    yield* prompt.workerResume(chat.id, 2)
-    yield* pollWithTimeout(
-      Effect.promise(async () => ((await Bun.file(file).exists()) ? true : undefined)),
-      "resumed shell did not run",
-      "15 seconds",
-    )
-    expect((yield* queue.get(chat.id, "held-shell-env")).state).toBe("delivered")
-    const resumed = yield* sessions.messages({ sessionID: chat.id })
-    expect(resumed.filter((message) => message.info.role === "assistant" && message.parts.some((part) => part.type === "tool"))).toHaveLength(1)
-  }),
-)
-
 unix("native queue shells persist delivery before executing and do not replay exact submissions", () =>
   Effect.gen(function* () {
     const { dir, llm } = yield* useServerConfig(providerCfg)
@@ -4474,47 +4379,6 @@ unix("native queue converted shell steers execute only at the runner boundary", 
       (yield* sessions.messages({ sessionID: chat.id })).filter((message) => message.info.role === "user"),
     ).toHaveLength(2)
     expect((yield* queue.get(chat.id, "converted-shell")).state).toBe("delivered")
-  }),
-)
-
-unix("worker stop releases an unstarted shell steer after the running shell settles", () =>
-  Effect.gen(function* () {
-    const { dir, llm } = yield* useServerConfig(providerCfg)
-    const { prompt, chat } = yield* boot()
-    const queue = yield* SessionQueue.Service
-    const modelRelease = yield* Deferred.make<void>()
-    const shellRelease = path.join(dir, "first-shell-release")
-    const firstReady = path.join(dir, "first-shell-ready")
-    const secondFile = path.join(dir, "second-shell-started")
-    yield* llm.hold("root settled", deferredAsPromise(modelRelease))
-    const running = yield* prompt
-      .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "root before shells" }] })
-      .pipe(Effect.forkChild)
-    yield* llm.wait(1)
-    const first = { id: "first-shell-steer", payload: { kind: "shell" as const, agent: "build", model: ref, command: `printf ready > '${firstReady}'; while [ ! -f '${shellRelease}' ]; do sleep 0.02; done; printf first` } }
-    const second = { id: "second-shell-steer", payload: { kind: "shell" as const, agent: "build", model: ref, command: `touch '${secondFile}'` } }
-    yield* prompt.queueSubmit(chat.id, first)
-    yield* prompt.queueSubmit(chat.id, second)
-    for (const id of [first.id, second.id])
-      yield* prompt.queueUpdate(chat.id, {
-        revision: (yield* queue.list(chat.id)).revision,
-        mutation: { action: "convert", id, delivery: "steer" },
-      })
-    yield* Deferred.succeed(modelRelease, undefined)
-    yield* pollWithTimeout(
-      Effect.promise(async () => ((await Bun.file(firstReady).exists()) ? true : undefined)),
-      "first converted shell did not start",
-    )
-    yield* queue.workerHold(chat.id, true, 1)
-    yield* Effect.promise(() => Bun.write(shellRelease, "go"))
-    yield* Fiber.join(running)
-    expect(yield* Effect.promise(() => Bun.file(secondFile).exists())).toBe(false)
-    expect((yield* queue.get(chat.id, first.id)).state).toBe("delivered")
-    expect((yield* queue.get(chat.id, second.id)).state).toBe("pending")
-    yield* llm.text("resume after converted shell")
-    yield* prompt.workerResume(chat.id, 2)
-    yield* awaitWithTimeout(llm.wait(2), "converted shell continuation was not resumed")
-    expect(yield* llm.calls).toBe(2)
   }),
 )
 
@@ -4601,67 +4465,6 @@ it.instance("native queue compaction creates a stable transcript boundary and dr
     ).toBe(true)
     expect((yield* queue.get(chat.id, "compact-entry")).state).toBe("delivered")
     expect((yield* queue.get(chat.id, "after-compact")).state).toBe("delivered")
-  }),
-)
-
-ownedRuntime.instance("a worker broadcast survives zero-tail compaction until the root dispatch", () =>
-  Effect.gen(function* () {
-    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
-    const { prompt, sessions, chat } = yield* boot()
-    const compactionSvc = yield* SessionCompaction.Service
-    const queue = yield* SessionQueue.Service
-    const runState = yield* SessionRunState.Service
-    const runtime = yield* RuntimeLifecycle.Service
-    const seeded = yield* seed(chat.id, { finish: "stop" })
-    yield* sessions.updateMessage({ ...seeded.user, system: "Preserve the original worker instructions" })
-    yield* sessions.updateMessage({ ...seeded.assistant, time: { ...seeded.assistant.time, completed: Date.now() } })
-    yield* compactionSvc.create({
-      sessionID: chat.id,
-      agent: "build",
-      model: ref,
-      auto: true,
-      sourceUserMessageID: seeded.user.id,
-    })
-
-    const compaction = Promise.withResolvers<void>()
-    yield* Effect.addFinalizer(() => Effect.sync(() => compaction.resolve()))
-    yield* llm.push(reply().wait(compaction.promise).text("compacted summary"))
-    yield* llm.push(reply().text("broadcast dispatched"))
-    const scope = yield* Scope.Scope
-    const admission = yield* runtime.admit({ sessionID: chat.id, directory: chat.directory })
-    yield* Effect.addFinalizer(() => runtime.release(chat.id, admission.fence))
-    yield* prompt
-      .loop({ sessionID: chat.id, executionFence: admission.fence })
-      .pipe(Effect.forkIn(scope, { startImmediately: true }))
-    yield* awaitWithTimeout(llm.wait(1), "compaction did not start")
-
-    const executionID = yield* runState.workerActive(chat.id)
-    if (!executionID) throw new Error("Missing worker execution during compaction")
-    yield* prompt.prompt(
-      {
-        sessionID: chat.id,
-        messageID: MessageID.make("msg_worker_steer_zero_tail"),
-        agent: "build",
-        model: ref,
-        noReply: true,
-        parts: [{ type: "text", text: "preserve this broadcast" }],
-      },
-      { workerSteer: { executionID, version: 0 } },
-    )
-    compaction.resolve()
-
-    yield* awaitWithTimeout(llm.wait(2), "post-compaction root dispatch did not start")
-    yield* prompt.loop({ sessionID: chat.id, executionFence: admission.fence })
-    expect((yield* queue.get(chat.id, "msg_worker_steer_zero_tail")).state).toBe("delivered")
-    const requests = yield* llm.inputs
-    expect(JSON.stringify(requests[0]?.messages)).not.toContain("preserve this broadcast")
-    expect(JSON.stringify(requests[1]?.messages)).toContain("preserve this broadcast")
-    expect(JSON.stringify(requests[1])).toContain("Preserve the original worker instructions")
-    expect(
-      (yield* sessions.messages({ sessionID: chat.id })).some((message) =>
-        message.parts.some((part) => part.type === "text" && part.text === "preserve this broadcast"),
-      ),
-    ).toBe(true)
   }),
 )
 
@@ -5991,187 +5794,6 @@ it.instance("crash recovery does not repeat an assistant turn with durable compl
   }),
 )
 
-it.instance("background Task notification persists while the worker is held and resumes later", () =>
-  Effect.gen(function* () {
-    const { llm } = yield* useServerConfig(providerCfg)
-    const prompt = yield* SessionPrompt.Service
-    const queue = yield* SessionQueue.Service
-    const sessions = yield* Session.Service
-    const chat = yield* sessions.create({ title: "Held Task notification" })
-    const seeded = yield* seed(chat.id, { finish: "stop" })
-    yield* queue.workerPromptSet(chat.id, seeded.user.id)
-    expect((yield* queue.workerControl(chat.id)).promptID).toBe(seeded.user.id)
-    yield* queue.workerHold(chat.id, true, 1)
-
-    yield* prompt.prompt(
-      {
-        sessionID: chat.id,
-        agent: "build",
-        model: ref,
-        parts: [{ type: "text", text: "Background task completed", synthetic: true }],
-      },
-      { notification: true },
-    )
-    expect(yield* llm.calls).toBe(0)
-    expect((yield* sessions.messages({ sessionID: chat.id })).some((message) =>
-      message.parts.some((part) => part.type === "text" && part.text === "Background task completed"),
-    )).toBe(true)
-    expect((yield* queue.workerControl(chat.id)).promptID).toBe(seeded.user.id)
-
-    yield* llm.text("notification handled")
-    yield* prompt.workerResume(chat.id, 2)
-    yield* awaitWithTimeout(llm.wait(1), "resumed notification was not dispatched")
-    expect(yield* llm.calls).toBe(1)
-  }),
-)
-
-it.instance("worker hold leaves native command steers pending", () =>
-  Effect.gen(function* () {
-    const queue = yield* SessionQueue.Service
-    const sessions = yield* Session.Service
-    const chat = yield* sessions.create({ title: "Held native steer" })
-    const message = yield* user(chat.id, "Run the queued command")
-    yield* queue.registerSteer(
-      chat.id,
-      "native-command",
-      { kind: "command", agent: "build", model: ref, command: "build", arguments: "" },
-      message.id,
-    )
-    yield* queue.workerHold(chat.id, true, 1)
-
-    expect(yield* queue.claimSteers(chat.id, [message.id])).toEqual([])
-    expect((yield* queue.get(chat.id, "native-command")).state).toBe("pending")
-  }),
-)
-
-it.instance("worker hold releases an unstarted native command steer for resume", () =>
-  Effect.gen(function* () {
-    const queue = yield* SessionQueue.Service
-    const sessions = yield* Session.Service
-    const chat = yield* sessions.create({ title: "Held native command" })
-    const message = yield* user(chat.id, "Run the command after resume")
-    yield* queue.registerSteer(
-      chat.id,
-      "native-command",
-      { kind: "command", agent: "build", model: ref, command: "build", arguments: "" },
-      message.id,
-    )
-    yield* queue.claimSteers(chat.id, [message.id])
-    yield* queue.workerHold(chat.id, true, 1)
-    yield* queue.releaseUnstartedSteers(chat.id, ["native-command"])
-
-    expect((yield* queue.get(chat.id, "native-command")).state).toBe("pending")
-  }),
-)
-
-unix(
-  "worker stop does not replay a command substitution that already started",
-  () =>
-    withSh(() =>
-      Effect.gen(function* () {
-        if (!(yield* hasBash)) return
-        const { directory } = yield* TestInstance
-        const count = path.join(directory, "command-substitution-count")
-        const release = path.join(directory, "command-substitution-release")
-        const { llm } = yield* useServerConfig((url) => ({
-          ...providerCfg(url),
-          shell: "bash",
-          command: {
-            probe: {
-              template: `Probe: !\`printf x >> '${count}'; while [ ! -f '${release}' ]; do sleep 0.02; done; printf result\` !\`printf y >> '${count}'; printf second\``,
-            },
-          },
-        }))
-        const prompt = yield* SessionPrompt.Service
-        const queue = yield* SessionQueue.Service
-        const chat = yield* (yield* Session.Service).create({ title: "Command substitution hold" })
-        yield* prompt.queueSubmit(chat.id, {
-          id: "command-substitution",
-          payload: { kind: "command", agent: "build", model: ref, command: "probe", arguments: "" },
-        })
-        yield* pollWithTimeout(
-          Effect.promise(async () => ((await Bun.file(count).exists()) ? true : undefined)),
-          "command substitution did not start",
-        )
-        yield* queue.workerHold(chat.id, true, 1)
-        const competing = yield* Effect.exit(
-          prompt.command({
-            sessionID: chat.id,
-            agent: "build",
-            model: `${ref.providerID}/${ref.modelID}`,
-            command: "probe",
-            arguments: "",
-          }),
-        )
-        expect(Exit.isFailure(competing)).toBe(true)
-        yield* Effect.promise(() => Bun.write(release, "go"))
-        yield* pollWithTimeout(
-          Effect.gen(function* () {
-            const entry = yield* queue.get(chat.id, "command-substitution")
-            return entry.state === "uncertain" ? true : undefined
-          }),
-          "started command substitution was not recorded as uncertain",
-        )
-        expect(yield* Effect.promise(() => Bun.file(count).text())).toBe("x")
-        expect((yield* queue.list(chat.id)).blocked).toBe(true)
-        expect(yield* llm.calls).toBe(0)
-      }),
-    ),
-  { config: cfg },
-  30_000,
-)
-
-unix(
-  "worker stop preserves a completed command substitution result",
-  () =>
-    withSh(() =>
-      Effect.gen(function* () {
-        if (!(yield* hasBash)) return
-        const { directory } = yield* TestInstance
-        const ready = path.join(directory, "command-result-ready")
-        const release = path.join(directory, "command-result-release")
-        const { llm } = yield* useServerConfig((url) => ({
-          ...providerCfg(url),
-          shell: "bash",
-          command: {
-            probe: {
-              template: `Probe: !\`printf x > '${ready}'; while [ ! -f '${release}' ]; do sleep 0.02; done; printf known-result\``,
-            },
-          },
-        }))
-        const prompt = yield* SessionPrompt.Service
-        const queue = yield* SessionQueue.Service
-        const sessions = yield* Session.Service
-        const chat = yield* sessions.create({ title: "Completed substitution hold" })
-        yield* prompt.queueSubmit(chat.id, {
-          id: "command-result",
-          payload: { kind: "command", agent: "build", model: ref, command: "probe", arguments: "" },
-        })
-        yield* pollWithTimeout(
-          Effect.promise(async () => ((await Bun.file(ready).exists()) ? true : undefined)),
-          "command substitution did not start",
-        )
-        yield* queue.workerHold(chat.id, true, 1)
-        yield* Effect.promise(() => Bun.write(release, "go"))
-        yield* pollWithTimeout(
-          Effect.gen(function* () {
-            const messages = yield* sessions.messages({ sessionID: chat.id })
-            return messages.some((message) =>
-              message.parts.some((part) => part.type === "text" && part.text.includes("known-result")),
-            )
-              ? true
-              : undefined
-          }),
-          "completed command result was not persisted while held",
-        )
-        expect(yield* llm.calls).toBe(0)
-        expect((yield* queue.get(chat.id, "command-result")).state).toBe("delivered")
-      }),
-    ),
-  { config: cfg },
-  30_000,
-)
-
 it.instance("failed subtask preserves metadata on error tool state", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({
@@ -6693,26 +6315,19 @@ it.instance("reuses persisted slash-command Task arguments after recovery", () =
     const { llm } = yield* useServerConfig(providerCfg)
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
-    const format = new SessionV1.OutputFormatJsonSchema({
-      type: "json_schema",
-      schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] },
-      retryCount: 0,
-    })
     const chat = yield* sessions.create({
       title: "Prepared slash-command Task",
       permission: [{ permission: "*", pattern: "*", action: "allow" }],
     })
     yield* llm.text("child completed")
-    yield* llm.push(reply().tool("StructuredOutput", { answer: "parent completed" }))
+    yield* llm.text("parent completed")
     const userMessage = yield* user(chat.id, "run the command")
-    yield* sessions.updateMessage({ ...userMessage, format, system: "Preserve the worker instructions" })
     yield* addSubtask(chat.id, userMessage.id)
     const original = yield* sessions.messages({ sessionID: chat.id })
     const subtask = original
       .find((message) => message.info.id === userMessage.id)
       ?.parts.find((part): part is SessionV1.SubtaskPart => part.type === "subtask")
     if (!subtask) throw new Error("missing slash-command subtask")
-    yield* sessions.updatePart({ ...subtask, command: "inspect" })
 
     const assistant = yield* sessions.updateMessage({
       id: MessageID.ascending(),
@@ -6736,7 +6351,7 @@ it.instance("reuses persisted slash-command Task arguments after recovery", () =
       callID: "call_recovered_prepared_task",
       tool: "task",
       state: {
-        status: "pending",
+        status: "running",
         input: {
           prompt: "persisted effective task prompt",
           description: "persisted effective description",
@@ -6744,28 +6359,12 @@ it.instance("reuses persisted slash-command Task arguments after recovery", () =
           subtaskPartID: subtask.id,
           subtaskArgsPrepared: true,
         },
-        raw: JSON.stringify({
-          prompt: "persisted effective task prompt",
-          description: "persisted effective description",
-          subagent_type: "general",
-          subtaskPartID: subtask.id,
-          subtaskArgsPrepared: true,
-        }),
         time: { start: Date.now() },
       },
     })
 
     yield* prompt.recover(chat.id)
 
-    const recovered = yield* sessions.findMessage(
-      chat.id,
-      (message) => message.info.role === "assistant" &&
-        message.parts.some((part) => part.type === "tool" && part.callID === "call_recovered_prepared_task"),
-    )
-    if (recovered._tag !== "Some") throw new Error("missing recovered Task assistant")
-    expect(
-      recovered.value.parts.find((part) => part.type === "tool" && part.callID === "call_recovered_prepared_task"),
-    ).toMatchObject({ state: { input: { subtaskArgsPrepared: true } } })
     const child = (yield* sessions.children(chat.id))[0]
     expect(child?.title).toContain("persisted effective description")
     if (!child) throw new Error("recovered Task did not reuse its prepared arguments")
@@ -6773,13 +6372,6 @@ it.instance("reuses persisted slash-command Task arguments after recovery", () =
     expect(childMessages.find((message) => message.info.role === "user")?.parts).toContainEqual(
       expect.objectContaining({ type: "text", text: "persisted effective task prompt" }),
     )
-    const summary = yield* sessions.findMessage(
-      chat.id,
-      (message) => message.info.id === "msg_task_summary_call_recovered_prepared_task",
-    )
-    if (summary._tag !== "Some" || summary.value.info.role !== "user")
-      throw new Error("missing Task summary prompt")
-    expect(summary.value.info).toMatchObject({ format, system: "Preserve the worker instructions" })
   }),
 )
 

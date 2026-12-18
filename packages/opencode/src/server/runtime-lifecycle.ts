@@ -45,7 +45,7 @@ export type ExecutionState =
 
 export class RuntimeDrainingError extends Schema.TaggedErrorClass<RuntimeDrainingError>()("RuntimeDrainingError", {
   message: Schema.String,
-  reason: Schema.optional(Schema.Literals(["retired", "exclusive"])),
+  reason: Schema.optional(Schema.Literal("retired")),
   rootSessionID: Schema.optional(Schema.String),
 }) {}
 
@@ -126,10 +126,8 @@ export type Interface = {
   /** Each successful admission requires exactly one owner release, even after cancellation. */
   readonly admit: (
     input: AdmissionInput,
-    options?: { noWait?: boolean; exclusive?: boolean },
+    options?: { noWait?: boolean },
   ) => Effect.Effect<AdmissionResult, RuntimeDrainingError>
-  readonly releaseExclusive: (sessionID: string, fence: number) => Effect.Effect<void>
-  readonly checkExclusiveAdmission: (sessionID: string, fence?: number) => Effect.Effect<void, RuntimeDrainingError>
   /** Inside the steering write transaction. Does not claim an execution or join a transition. */
   readonly checkSteeringAdmission: (input: AdmissionInput) => Effect.Effect<void, RuntimeDrainingError>
   readonly authorizeChild: (
@@ -280,7 +278,6 @@ type LocalState = {
   active: Map<string, LocalExecution>
   leases: Map<string, { fence: number; count: number; released: Deferred.Deferred<boolean> }>
   startupPending: Map<string, Deferred.Deferred<boolean>>
-  exclusiveAdmissions: Map<string, number>
   cancelling: Map<string, { deferred: Deferred.Deferred<boolean>; rootSessionID: string }>
   parentModeOverrides: Map<string, "foreground" | "background">
   notificationReady: Map<string, Deferred.Deferred<void>>
@@ -295,9 +292,7 @@ type AdmissionInput = {
   parentMode?: "foreground" | "background"
   rejectCancelled?: boolean
   rejectRecoveryNeeded?: boolean
-  allowExclusiveJoin?: boolean
   manualRecovery?: boolean
-  allowParkedRecovery?: boolean
   managedChildAuthorization?: object
   /** Internal capability for admission by the current recovery continuation. */
   recoveryFence?: number
@@ -476,7 +471,6 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     active: new Map(),
     leases: new Map(),
     startupPending: new Map(),
-    exclusiveAdmissions: new Map(),
     cancelling: new Map(),
     parentModeOverrides: new Map(),
     notificationReady: new Map(),
@@ -1025,17 +1019,17 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     return yield* status()
   })
 
-  const rejectAdmission = (input: AdmissionInput, message: string, row?: Row, reason?: "retired" | "exclusive") =>
+  const rejectAdmission = (input: AdmissionInput, reason: string, row?: Row) =>
     Effect.gen(function* () {
       yield* rejectRetired(input)
       yield* Effect.logWarning("restart diagnostic admission durable claim failed", {
         sessionID: input.sessionID,
-        reason: message,
+        reason,
         observed: row ? rowFields(row) : undefined,
         currentRuntimeLineage: identity.lineage,
         currentRuntimeInstance: identity.instance,
       })
-      return yield* new RuntimeDrainingError({ message, ...(reason ? { reason } : {}) })
+      return yield* new RuntimeDrainingError({ message: reason })
     })
 
   const admitDurably = Effect.fnUntraced(
@@ -1142,10 +1136,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         row.owner_instance !== identity.instance &&
         input.manualRecovery === true &&
         ownerLiveness(row, owner) !== "live"
-      const manualRecovery =
-        unverifiedTakeover ||
-        (input.manualRecovery === true &&
-          (row.state === "recovery_needed" || (row.state === "parked" && input.allowParkedRecovery === true)))
+      const manualRecovery = unverifiedTakeover || (input.manualRecovery === true && row.state === "recovery_needed")
       if (
         row.state === "active" &&
         (row.owner_lineage !== identity.lineage || row.owner_instance !== identity.instance)
@@ -1153,8 +1144,6 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         if (row.owner_lineage !== identity.lineage || !unverifiedTakeover)
           return yield* rejectAdmission(input, "Session is owned by another runtime", row)
       }
-      if (row.state === "parked" && input.allowParkedRecovery && row.owner_lineage !== identity.lineage)
-        return yield* rejectAdmission(input, "Parked session requires recovery by its owning server lineage", row)
       if (input.rejectCancelled && row.state === "cancelled")
         return yield* rejectAdmission(input, "Session was cancelled before background notification delivery", row)
       if (input.rejectRecoveryNeeded && row.state === "recovery_needed")
@@ -1163,13 +1152,12 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           "Session requires manual continuation before background notification delivery",
           row,
         )
-      if (row.state === "parked" && !input.allowParkedRecovery)
-        return yield* rejectAdmission(input, "Session is parked for recovery", row)
+      if (row.state === "parked") return yield* rejectAdmission(input, "Session is parked for recovery", row)
       if (row.state === "retry_wait") return yield* rejectAdmission(input, "Session is waiting for retry", row)
       if (row.state === "recovery_needed" && row.owner_lineage !== identity.lineage) {
         return yield* rejectAdmission(input, "Session requires recovery by its owning server identity", row)
       }
-      if (!((["active", "completed", "cancelled", "recovery_needed"] as ExecutionState[]).includes(row.state) || (input.allowParkedRecovery && row.state === "parked"))) {
+      if (!(["active", "completed", "cancelled", "recovery_needed"] as ExecutionState[]).includes(row.state)) {
         return yield* rejectAdmission(input, `Session cannot be admitted from state ${row.state}`, row)
       }
 
@@ -1388,10 +1376,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     return yield* rejectAdmission(input, "Target is cancelled, held, finalizing, or owned by another runtime", row)
   })
 
-  const admit = Effect.fn("RuntimeLifecycle.admit")(function* (
-    input: AdmissionInput,
-    options?: { noWait?: boolean; exclusive?: boolean },
-  ) {
+  const admit = Effect.fn("RuntimeLifecycle.admit")(function* (input: AdmissionInput, options?: { noWait?: boolean }) {
     yield* rejectRetired(input)
     if (process.env.OPENCODE_MANAGED_PROFILE === "1" && input.parentMode === "background")
       return yield* new RuntimeDrainingError({ message: "Managed child execution must remain foreground" })
@@ -1419,19 +1404,6 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           )
             return yield* rejectAdmission(input, "Session has an explicit cooperative pause barrier", row)
           const local = state.active.get(input.sessionID)
-          if (
-            state.exclusiveAdmissions.has(input.sessionID) &&
-            !options?.exclusive &&
-            !input.allowExclusiveJoin
-          )
-          return yield* rejectAdmission(input, "Target execution is still being admitted", row, "exclusive")
-          if (
-            options?.exclusive &&
-            (local ||
-              state.leases.has(input.sessionID) ||
-              (row && row.state !== "completed" && row.state !== "cancelled"))
-          )
-            return yield* rejectAdmission(input, "Target execution is not idle", row)
           if (
             input.recoveryFence !== undefined &&
             (!local?.recoveryOwner ||
@@ -1565,8 +1537,6 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           if (input.managedChildAuthorization) childAuthorizations.delete(input.managedChildAuthorization)
           const active = new Map(state.active)
           active.set(input.sessionID, { fence: claimed.row.fence, leases: 1, mode: "active" })
-          const exclusiveAdmissions = new Map(state.exclusiveAdmissions)
-          if (options?.exclusive) exclusiveAdmissions.set(input.sessionID, claimed.row.fence)
           const parentModeOverrides = new Map(state.parentModeOverrides)
           parentModeOverrides.delete(input.sessionID)
           return [
@@ -1574,13 +1544,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
               _tag: "admitted" as const,
               result: { manualRecovery: claimed.manualRecovery, fence: claimed.row.fence },
             } as AdmissionDecision,
-              {
-                ...state,
-                active,
-                leases: addLease(state, input.sessionID, claimed.row.fence),
-                exclusiveAdmissions,
-                parentModeOverrides,
-              },
+            { ...state, active, leases: addLease(state, input.sessionID, claimed.row.fence), parentModeOverrides },
           ] as const
         }),
       )
@@ -1619,31 +1583,8 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       }
       leases.delete(sessionID)
       yield* Deferred.succeed(current.released, true)
-      const exclusiveAdmissions = new Map(state.exclusiveAdmissions)
-      if (exclusiveAdmissions.get(sessionID) === current.fence) exclusiveAdmissions.delete(sessionID)
-      return { ...state, leases, exclusiveAdmissions }
     }
     return { ...state, leases }
-  })
-
-  const releaseExclusive = Effect.fn("RuntimeLifecycle.releaseExclusive")(function* (
-    sessionID: string,
-    fence: number,
-  ) {
-    yield* SynchronizedRef.modify(ref, (state) => {
-      if (state.exclusiveAdmissions.get(sessionID) !== fence) return [undefined, state] as const
-      const exclusiveAdmissions = new Map(state.exclusiveAdmissions)
-      exclusiveAdmissions.delete(sessionID)
-      return [undefined, { ...state, exclusiveAdmissions }] as const
-    })
-  })
-  const checkExclusiveAdmission = Effect.fn("RuntimeLifecycle.checkExclusiveAdmission")(function* (
-    sessionID: string,
-    fence?: number,
-  ) {
-    const active = SynchronizedRef.getUnsafe(ref).exclusiveAdmissions.get(sessionID)
-    if (active !== undefined && active !== fence)
-      return yield* new RuntimeDrainingError({ message: "Target execution is still being admitted" })
   })
 
   const acquireCancellation = Effect.fnUntraced(function* (
@@ -3712,8 +3653,6 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     finishStartupRecovery,
     recoveryPrepared,
     admit,
-    releaseExclusive,
-    checkExclusiveAdmission,
     checkSteeringAdmission,
     authorizeChild,
     retireRoot,
@@ -3763,8 +3702,6 @@ export function unavailable(): Interface {
   return {
     identity,
     traceStartup: (effect) => effect,
-    releaseExclusive: () => Effect.void,
-    checkExclusiveAdmission: () => Effect.void,
     cooperativePause: () =>
       Effect.fail(new RuntimeDrainingError({ message: "Cooperative pause requires a tracked runtime" })),
     cooperativeBoundary: () => Effect.succeed("none"),

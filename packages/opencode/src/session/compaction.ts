@@ -25,12 +25,10 @@ import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
-import { sql } from "drizzle-orm"
 
 export const Event = SessionCompactionEvent
 
@@ -445,7 +443,7 @@ const layer = Layer.effect(
         modelID: model.id,
         providerID: model.providerID,
         time: {
-          created: Math.max(Date.now(), userMessage.time.created + 1),
+          created: Date.now(),
         },
       }
       const dispatch = yield* database.db
@@ -453,9 +451,6 @@ const layer = Layer.effect(
           () =>
             Effect.gen(function* () {
               if (yield* SessionCooperativePause.active(database, input.sessionID)) return false
-              const held = yield* database.db.get<{ worker_held: number }>(sql`
-                SELECT worker_held FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-              if (held?.worker_held) return false
               yield* session.updateMessage(msg)
               if (action)
                 yield* SessionHandoffControl.summary(
@@ -478,26 +473,6 @@ const layer = Layer.effect(
         sessionID: input.sessionID,
         model,
       })
-      let dispatched = false
-      let dispatchBlocked = false
-      const dispatchBoundary = () =>
-        database.db.transaction(
-          () =>
-            Effect.gen(function* () {
-              const held = yield* database.db.get<{ worker_held: number }>(sql`
-                SELECT worker_held FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-              if (held?.worker_held) {
-                dispatchBlocked = true
-                return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-              }
-              if (yield* SessionCooperativePause.active(database, input.sessionID)) {
-                dispatchBlocked = true
-                return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Session is paused" })
-              }
-              dispatched = true
-            }),
-          { behavior: "immediate" },
-        )
       const result = yield* processor.process({
         user: action
           ? {
@@ -516,26 +491,22 @@ const layer = Layer.effect(
                 database.db
                   .transaction(
                     () =>
-                      Effect.gen(function* () {
-                        yield* SessionHandoffControl.summary(
-                          database,
-                          input.sessionID,
-                          msg.id,
-                          input.parentID,
-                          configuredSelection,
-                          dispatchSelection,
-                          true,
-                        )
-                        yield* dispatchBoundary()
-                      }),
+                      SessionHandoffControl.summary(
+                        database,
+                        input.sessionID,
+                        msg.id,
+                        input.parentID,
+                        configuredSelection,
+                        dispatchSelection,
+                        true,
+                      ),
                     { behavior: "immediate" },
                   )
-                  .pipe(Effect.catchTag("SqlError", Effect.die)),
+                  .pipe(Effect.orDie),
               onUnsupportedDispatch: () =>
                 SessionHandoffControl.unsupportedDispatch(database, action).pipe(Effect.orDie),
             }
           : {}),
-        ...(action?.enrolled ? {} : { beforeDispatch: dispatchBoundary }),
         agent,
         sessionID: input.sessionID,
         tools: {},
@@ -558,14 +529,6 @@ const layer = Layer.effect(
         ],
         model,
       })
-      if (!dispatched) {
-        if (dispatchBlocked) {
-          yield* session.removeMessage({ sessionID: input.sessionID, messageID: msg.id })
-          return "continue"
-        }
-        return "stop"
-      }
-      if (dispatchBlocked) return "stop"
 
       if (result === "compact") {
         processor.message.error = new SessionV1.ContextOverflowError({
@@ -598,7 +561,7 @@ const layer = Layer.effect(
                     id: replayID,
                     role: "user",
                     sessionID: input.sessionID,
-                    time: { created: Math.max(Date.now(), msg.time.created + 1) },
+                    time: { created: Date.now() },
                     agent: original.agent,
                     model: original.model,
                     format: original.format ? Schema.decodeUnknownSync(SessionV1.Format)(original.format) : undefined,
@@ -678,13 +641,12 @@ const layer = Layer.effect(
                       id: continuationID,
                       role: "user",
                       sessionID: input.sessionID,
-                       time: { created: Math.max(Date.now(), msg.time.created + 1) },
+                      time: { created: Date.now() },
                       agent: userMessage.agent,
                       model: userMessage.model,
                       format: userMessage.format
                         ? Schema.decodeUnknownSync(SessionV1.Format)(userMessage.format)
                         : undefined,
-                      system: userMessage.system,
                     })
                     const text =
                       (input.overflow
@@ -753,7 +715,6 @@ const layer = Layer.effect(
                 persisted && Option.isSome(persisted) && persisted.value.info.role === "user"
                   ? persisted.value.info
                   : undefined
-              const head = yield* session.messages({ sessionID: input.sessionID, limit: 1 })
               if (!input.auto) yield* SessionHandoffEnrollment.close(database, input.sessionID, "competing")
               const messageID = MessageID.ascending()
               if (input.auto)
@@ -765,10 +726,9 @@ const layer = Layer.effect(
                 format:
                   source?.format ??
                   (input.format ? Schema.decodeUnknownSync(SessionV1.Format)(input.format) : undefined),
-                system: source?.system,
                 sessionID: input.sessionID,
                 agent: source?.agent ?? input.agent,
-                time: { created: Math.max(Date.now(), (head.at(-1)?.info.time.created ?? 0) + 1) },
+                time: { created: Date.now() },
               })
               yield* session.updatePart({
                 id: PartID.ascending(),

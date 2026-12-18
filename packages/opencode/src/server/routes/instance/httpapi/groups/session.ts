@@ -86,27 +86,6 @@ export const SummarizePayload = Schema.Struct({
   auto: Schema.optional(Schema.Boolean),
 })
 export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput.fields, ["sessionID"]))
-const WorkerNudgePrompt = Schema.Struct(Struct.omit(PromptPayload.fields, ["messageID", "noReply", "idempotent"]))
-export const WorkerStatus = Schema.Struct({
-  active: Schema.NullOr(Schema.String),
-  promptID: Schema.NullOr(Schema.String),
-  head: Schema.NullOr(Schema.String),
-  held: Schema.Boolean,
-  stopping: Schema.Boolean,
-  version: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
-})
-export const WorkerAction = Schema.Union([
-  Schema.Struct({
-    action: Schema.Literal("nudge"),
-    head: Schema.NullOr(Schema.String),
-    expiresAt: Schema.Number.check(Schema.isFinite().abort()),
-    prompt: WorkerNudgePrompt,
-  }),
-  Schema.Struct({ action: Schema.Literal("steer"), active: Schema.String, text: Schema.String }),
-  Schema.Struct({ action: Schema.Literal("stop"), version: Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0)) }),
-  Schema.Struct({ action: Schema.Literal("resume"), version: Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0)) }),
-])
-export const WorkerResult = Schema.Struct({ status: Schema.String })
 export const CommandPayload = Schema.Struct(Struct.omit(SessionPrompt.CommandInput.fields, ["sessionID"]))
 export const ShellPayload = Schema.Struct(Struct.omit(SessionPrompt.ShellInput.fields, ["sessionID"]))
 export const RevertPayload = Schema.Struct(Struct.omit(SessionRevert.RevertInput.fields, ["sessionID"]))
@@ -136,7 +115,6 @@ export const SessionPaths = {
   prompt: `${root}/:sessionID/message`,
   retry: `${root}/:sessionID/retry`,
   promptAsync: `${root}/:sessionID/prompt_async`,
-  worker: `${root}/:sessionID/worker`,
   queue: `${root}/:sessionID/queue`,
   queueFlush: `${root}/:sessionID/queue/flush`,
   execution: `${root}/:sessionID/execution`,
@@ -514,28 +492,6 @@ export const SessionApi = HttpApi.make("session")
             description:
               "Create and send a new message to a session asynchronously, starting the session if needed and returning immediately.",
           }),
-        ),
-        HttpApiEndpoint.get("worker", SessionPaths.worker, {
-          params: { sessionID: SessionID },
-          query: WorkspaceRoutingQuery,
-          success: WorkerStatus,
-          error: [ApiNotFoundError, SessionNotFoundError, ForbiddenError, ConflictError, InvalidRequestError],
-        }).annotateMerge(OpenApi.annotations({ identifier: "session.worker", summary: "Get worker control state" })),
-        HttpApiEndpoint.post("workerControl", SessionPaths.worker, {
-          params: { sessionID: SessionID },
-          query: WorkspaceRoutingQuery,
-          payload: WorkerAction,
-          success: WorkerResult,
-          error: [
-            HttpApiError.BadRequest,
-            ApiNotFoundError,
-            SessionNotFoundError,
-            ForbiddenError,
-            ConflictError,
-            InvalidRequestError,
-          ],
-        }).annotateMerge(
-          OpenApi.annotations({ identifier: "session.workerControl", summary: "Control an OpenCode worker root" }),
         ),
         HttpApiEndpoint.get("queueList", SessionPaths.queue, {
           params: { sessionID: SessionID },

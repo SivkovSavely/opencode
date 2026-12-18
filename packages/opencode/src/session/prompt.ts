@@ -58,14 +58,13 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
-import { and, desc, eq, inArray, sql } from "drizzle-orm"
+import { and, eq, sql } from "drizzle-orm"
 import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import { SessionQueue } from "./queue"
-import { SessionQueueMigration } from "./queue-migration"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
 import { SessionQueueTable } from "@opencode-ai/core/session/queue.sql"
 import { SessionControlRequestTable } from "@opencode-ai/core/session/control.sql"
@@ -203,10 +202,6 @@ export interface Interface {
     task?: TaskAdmission,
   ) => Effect.Effect<SessionV1.WithParts, Image.Error | InputError | RuntimeLifecycle.RuntimeDrainingError>
   readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts>
-  readonly workerResume: (
-    sessionID: SessionID,
-    version: number,
-  ) => Effect.Effect<void, SessionQueue.QueueError | RuntimeLifecycle.RuntimeDrainingError>
   readonly recover: (
     sessionID: SessionID,
     executionFence?: number,
@@ -231,7 +226,7 @@ export interface Interface {
   readonly queueUpdate: (
     sessionID: SessionID,
     input: SessionQueueV1.Update,
-  ) => Effect.Effect<SessionQueueV1.Snapshot, SessionQueue.QueueError | Image.Error | InputError | RuntimeLifecycle.RuntimeDrainingError>
+  ) => Effect.Effect<SessionQueueV1.Snapshot, SessionQueue.QueueError | Image.Error | InputError>
   readonly queueFlush: (sessionID: SessionID) => Effect.Effect<SessionQueueV1.Snapshot, SessionQueue.QueueError>
   readonly queueResume: (sessionID: SessionID) => Effect.Effect<SessionQueueV1.Snapshot, SessionQueue.QueueError>
 }
@@ -245,9 +240,6 @@ type TaskAdmission = {
   notificationLink?: SessionHandoffNotification.Link
   recoveryFence?: number
   admission?: Deferred.Deferred<void, RuntimeLifecycle.RuntimeDrainingError | InputError>
-  workerNudge?: { head: string | null; expiresAt: number }
-  workerSteer?: { executionID: string; version: number }
-  workerCommandStarted?: boolean
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionPrompt") {}
@@ -274,7 +266,6 @@ const layer = Layer.effect(
     const image = yield* Image.Service
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const scope = yield* Scope.Scope
-    const workerSuspended = new Set<SessionID>()
     const instruction = yield* Instruction.Service
     const state = yield* SessionRunState.Service
     const revert = yield* SessionRevert.Service
@@ -287,10 +278,6 @@ const layer = Layer.effect(
     const queue = yield* SessionQueue.Service
     const skillTool = yield* SkillTool
     const queueState = yield* InstanceState.make(() => Effect.sync(() => new Map<SessionID, Set<string>>()))
-    const workerResumes = new Map<
-      string,
-      Deferred.Deferred<Exit.Exit<void, SessionQueue.QueueError | RuntimeLifecycle.RuntimeDrainingError>>
-    >()
     const runtime = Option.getOrElse(
       yield* Effect.serviceOption(RuntimeLifecycle.Service),
       () => RuntimeLifecycle.current() ?? RuntimeLifecycle.unavailable(),
@@ -464,7 +451,6 @@ const layer = Layer.effect(
           variant: payload.variant,
           selection: payload.selection,
           parts: payload.parts.map((part, index) => ({ ...part, id: PartID.make(`prt_${queueID}_${index}`) })),
-          format: payload.format,
         },
         undefined,
         false,
@@ -520,12 +506,14 @@ const layer = Layer.effect(
       providerID: ProviderV2.ID
       modelID: ModelV2.ID
     }) {
-      if (!Session.isDefaultTitle((yield* sessions.get(input.session.id).pipe(Effect.orDie)).title)) return
+      if (input.session.parentID) return
+      if (!Session.isDefaultTitle(input.session.title)) return
 
       const real = (m: SessionV1.WithParts) =>
         m.info.role === "user" && !m.parts.every((p) => "synthetic" in p && p.synthetic)
       const idx = input.history.findIndex(real)
       if (idx === -1) return
+      if (input.history.filter(real).length !== 1) return
 
       const context = input.history.slice(0, idx + 1)
       const firstUser = context[idx]
@@ -552,28 +540,14 @@ const layer = Layer.effect(
         .stream({
           agent: ag,
           user: firstInfo,
-        system: [],
-        small: true,
-        tools: {},
-        model: mdl,
-        sessionID: input.session.id,
-        retries: 2,
-        messages: [{ role: "user", content: "Generate a title for this conversation:\n" }, ...msgs],
-        beforeDispatch: () =>
-          runtime.withDurableAdmission(
-            db.transaction(
-              () =>
-                Effect.gen(function* () {
-                  const row = yield* db.get<{ worker_held: number | null }>(sql`
-                    SELECT worker_held FROM session LEFT JOIN session_queue_state ON session_id = session.id
-                    WHERE session.id = ${input.session.id}`)
-                  if (!row) return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Session was deleted" })
-                  if (row.worker_held) return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-                }),
-              { behavior: "immediate" },
-            ),
-          ),
-      })
+          system: [],
+          small: true,
+          tools: {},
+          model: mdl,
+          sessionID: input.session.id,
+          retries: 2,
+          messages: [{ role: "user", content: "Generate a title for this conversation:\n" }, ...msgs],
+        })
         .pipe(
           Stream.filter(LLMEvent.is.textDelta),
           Stream.map((e) => e.text),
@@ -587,7 +561,9 @@ const layer = Layer.effect(
         .find((line) => line.length > 0)
       if (!cleaned) return
       const t = cleaned.length > 100 ? cleaned.substring(0, 97) + "..." : cleaned
-      yield* sessions.setTitle({ sessionID: input.session.id, title: t, onlyDefault: true })
+      yield* sessions
+        .setTitle({ sessionID: input.session.id, title: t })
+        .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))
     })
 
     const ensureCommandSummary = Effect.fnUntraced(function* (input: {
@@ -607,17 +583,9 @@ const layer = Layer.effect(
           id: messageID,
           sessionID: input.sessionID,
           role: "user",
-          time: { created: Math.max(Date.now(), input.lastUser.time.created + 1) },
+          time: { created: Date.now() },
           agent: input.lastUser.agent,
           model: input.lastUser.model,
-          format: input.lastUser.format,
-          system: input.lastUser.system,
-        })
-      if (Option.isSome(existing) && existing.value.info.role === "user")
-        yield* sessions.updateMessage({
-          ...existing.value.info,
-          format: input.lastUser.format,
-          system: input.lastUser.system,
         })
       if (Option.isSome(existing) && existing.value.parts.some((item) => item.id === partID)) return
       yield* sessions.updatePart({
@@ -809,7 +777,7 @@ const layer = Layer.effect(
           ...part,
           state: {
             status: "running",
-            input: { ...part.state.input, subtaskPartID: task.id },
+            input: { ...taskArgs, subtaskPartID: task.id },
             time: { start: Date.now() },
           },
         } satisfies SessionV1.ToolPart)
@@ -904,26 +872,6 @@ const layer = Layer.effect(
 
       if (part.state.status !== "running") return
 
-      const taskStartAllowed = yield* runtime
-        .withDurableAdmission(
-          db.transaction(
-            () =>
-              db
-                .get<{ worker_held: number }>(sql`
-                  SELECT worker_held FROM session_queue_state WHERE session_id = ${sessionID}`)
-                .pipe(Effect.map((control) => !control?.worker_held)),
-            { behavior: "immediate" },
-          ),
-        )
-        .pipe(Effect.orDie)
-      if (!taskStartAllowed) {
-        part = yield* sessions.updatePart({
-          ...part,
-          state: { status: "pending", input: part.state.input, raw: JSON.stringify(part.state.input) },
-        } satisfies SessionV1.ToolPart)
-        return
-      }
-
       const taskAgent = yield* agents.get(args.subagent_type)
       if (!taskAgent) {
         const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
@@ -948,26 +896,6 @@ const layer = Layer.effect(
           command: task.command,
           callID: part.callID,
         })
-        return
-      }
-
-      const taskReady = yield* runtime
-        .withDurableAdmission(
-          db.transaction(
-            () =>
-              db
-                .get<{ worker_held: number }>(sql`
-                  SELECT worker_held FROM session_queue_state WHERE session_id = ${sessionID}`)
-                .pipe(Effect.map((control) => !control?.worker_held)),
-            { behavior: "immediate" },
-          ),
-        )
-        .pipe(Effect.orDie)
-      if (!taskReady) {
-        part = yield* sessions.updatePart({
-          ...part,
-          state: { status: "pending", input: part.state.input, raw: JSON.stringify(part.state.input) },
-        } satisfies SessionV1.ToolPart)
         return
       }
 
@@ -1092,7 +1020,6 @@ const layer = Layer.effect(
       delivery?: SessionQueueV1.Entry,
       // Queued shells report through their model continuation instead.
       recordExit?: (messageID: MessageID, code: number) => Effect.Effect<void>,
-      onHeld?: () => void,
     ) {
       requireUnmanagedShell()
       const reservation = ulid()
@@ -1104,7 +1031,7 @@ const layer = Layer.effect(
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const markReady = ready ? ready.open.pipe(Effect.asVoid) : Effect.void
-          const saved = yield* db
+          const { msg, part, cwd } = yield* db
             .transaction(
               () =>
                 Effect.gen(function* () {
@@ -1115,13 +1042,6 @@ const layer = Layer.effect(
                     .pipe(Effect.orDie)
                   if (retired) return yield* Effect.interrupt
                   if (delivery && !(yield* ownsQueue(input.sessionID))) return yield* Effect.interrupt
-                  const control = yield* db.get<{ worker_held: number }>(sql`
-                    SELECT worker_held FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-                  if (control?.worker_held) {
-                    if (delivery?.delivery === "steer")
-                      yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                    return { held: true as const }
-                  }
                   const ctx = yield* InstanceState.context
                   const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
                   if (session.revert) {
@@ -1141,48 +1061,15 @@ const layer = Layer.effect(
                         .findMessage(input.sessionID, (message) => message.info.id === input.messageID)
                         .pipe(Effect.orDie)
                     : Option.none<SessionV1.WithParts>()
-                  const head = yield* db
-                    .select({ time_created: MessageTable.time_created })
-                    .from(MessageTable)
-                    .where(and(eq(MessageTable.session_id, input.sessionID), SessionQueueMigration.visible))
-                    .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
-                    .get()
                   const userMsg: SessionV1.User = {
                     id: input.messageID ?? MessageID.ascending(),
                     sessionID: input.sessionID,
-                    time: Option.isSome(existing)
-                      ? existing.value.info.time
-                      : { created: Math.max(Date.now(), (head?.time_created ?? 0) + 1) },
+                    time: Option.isSome(existing) ? existing.value.info.time : { created: Date.now() },
                     role: "user",
                     agent: input.agent,
                     model: { providerID: model.providerID, modelID: model.modelID, variant: input.variant },
                   }
-                  const retryingQueueShell =
-                    delivery?.delivery === "queue" &&
-                    delivery.payload.kind === "shell" &&
-                    delivery.state === "claimed" &&
-                    input.messageID === MessageID.make(`msg_queue_${delivery.id}`) &&
-                    Option.isSome(existing) &&
-                    existing.value.parts.some(
-                      (part) =>
-                        part.type === "text" &&
-                        part.synthetic &&
-                        part.text === "The following tool was executed by the user",
-                    )
-                  if (
-                    Option.isSome(existing) &&
-                    !(
-                      delivery?.delivery === "steer" &&
-                      delivery.state === "claimed" &&
-                      delivery.messageID === userMsg.id
-                    ) &&
-                    !retryingQueueShell
-                  )
-                    return yield* new SessionQueue.QueueError({
-                      reason: "conflict",
-                      message: "Queue shell message ID is already in use",
-                    })
-                  if (delivery && Option.isNone(existing)) yield* requireUnusedMessageID(userMsg.id)
+                  if (delivery) yield* requireUnusedMessageID(userMsg.id)
                   const userPart: SessionV1.Part = {
                     type: "text",
                     id: PartID.ascending(),
@@ -1195,8 +1082,6 @@ const layer = Layer.effect(
                     yield* sessions.updateMessage(userMsg)
                     yield* sessions.updatePart(userPart)
                   }
-                  if (delivery?.delivery === "queue")
-                    yield* queue.workerPromptSet(input.sessionID, userMsg.id).pipe(Effect.orDie)
 
                   const msg: SessionV1.Assistant = {
                     id: MessageID.ascending(),
@@ -1206,7 +1091,7 @@ const layer = Layer.effect(
                     agent: input.agent,
                     cost: 0,
                     path: { cwd: ctx.directory, root: ctx.worktree },
-                    time: { created: Math.max(Date.now(), userMsg.time.created + 1) },
+                    time: { created: Date.now() },
                     role: "assistant",
                     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
                     modelID: model.modelID,
@@ -1229,32 +1114,12 @@ const layer = Layer.effect(
                     },
                   }
                   yield* sessions.updatePart(part)
-                  return { held: false as const, msg, part, userMsg, cwd: ctx.directory }
+                  if (delivery) yield* queue.delivered(input.sessionID, delivery.id, userMsg.id).pipe(Effect.orDie)
+                  return { msg, part, cwd: ctx.directory }
                 }),
               { behavior: "immediate" },
             )
             .pipe(Effect.orDie, Effect.ensuring(markReady))
-          if (saved.held) {
-            if (delivery?.delivery === "steer")
-              yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-            if (delivery?.delivery === "queue")
-              yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-            onHeld?.()
-            return {
-              info: {
-                id: input.messageID ?? MessageID.ascending(),
-                sessionID: input.sessionID,
-                role: "user" as const,
-                time: { created: Date.now() },
-                agent: input.agent,
-                model: input.model ?? (yield* currentModel(input.sessionID)),
-              },
-              parts: [],
-              aborted: false,
-              deferred: true,
-            }
-          }
-          const { msg, part, userMsg, cwd } = saved
           if (delivery) yield* notifyQueue(input.sessionID).pipe(Effect.orDie)
 
           const cfg = yield* config.get()
@@ -1262,8 +1127,6 @@ const layer = Layer.effect(
           const args = Shell.args(sh, input.command, cwd)
           let output = ""
           let aborted = false
-          let started = false
-          let deferred = false
 
           const finish = Effect.uninterruptible(
             Effect.gen(function* () {
@@ -1271,9 +1134,10 @@ const layer = Layer.effect(
                 output += "\n\n" + ["<metadata>", "User aborted the command", "</metadata>"].join("\n")
               }
               const completed = Date.now()
-              if (!msg.time.completed) msg.time.completed = completed
-              msg.finish = aborted ? "error" : "stop"
-              yield* sessions.updateMessage(msg)
+              if (!msg.time.completed) {
+                msg.time.completed = completed
+                yield* sessions.updateMessage(msg)
+              }
               if (part.state.status === "running") {
                 part.state = {
                   status: "completed",
@@ -1299,51 +1163,6 @@ const layer = Layer.effect(
                 { cwd, sessionID: input.sessionID, callID: part.callID },
                 { env: {} },
               )
-              if (!(yield* runtime.beforeTurn(input.sessionID))) {
-                if (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie)) {
-                  if (delivery?.delivery === "steer")
-                    yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                  if (delivery?.delivery === "queue")
-                    yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                  deferred = true
-                }
-                return yield* Effect.interrupt
-              }
-              const allowed = yield* runtime
-                .withDurableAdmission(
-                  db.transaction(
-                    () =>
-                      Effect.gen(function* () {
-                        const control = yield* db.get<{ worker_held: number }>(sql`
-                          SELECT worker_held FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-                        if (control?.worker_held) {
-                          if (delivery?.delivery === "steer")
-                            yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                          if (delivery?.delivery === "queue")
-                            yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                          deferred = true
-                          aborted = true
-                          return false
-                        }
-                        if (delivery) {
-                          const started = yield* queue.markSideEffectStarted(input.sessionID, delivery.id).pipe(
-                            Effect.orDie,
-                          )
-                          if (!started) {
-                            deferred = true
-                            return false
-                          }
-                          yield* queue.delivered(input.sessionID, delivery.id, userMsg.id).pipe(Effect.orDie)
-                        }
-                        return true
-                      }),
-                    { behavior: "immediate" },
-                  ),
-                )
-                .pipe(Effect.orDie)
-              if (!allowed) {
-                return yield* Effect.interrupt
-              }
               const cmd = ChildProcess.make(sh, args, {
                 cwd,
                 extendEnv: true,
@@ -1351,7 +1170,7 @@ const layer = Layer.effect(
                 stdin: "ignore",
                 forceKillAfter: "3 seconds",
               })
-              started = true
+              if (!(yield* runtime.beforeTurn(input.sessionID))) return yield* Effect.interrupt
               const handle = yield* spawner.spawn(cmd)
               yield* Stream.runForEach(Stream.decodeText(handle.all), (chunk) =>
                 Effect.gen(function* () {
@@ -1366,20 +1185,6 @@ const layer = Layer.effect(
             }).pipe(Effect.scoped, Effect.orDie),
           ).pipe(Effect.exit)
 
-          if (deferred) {
-            yield* sessions.removeMessage({ sessionID: input.sessionID, messageID: msg.id })
-            if (!delivery || delivery.delivery === "queue")
-              yield* sessions.removeMessage({ sessionID: input.sessionID, messageID: userMsg.id })
-            onHeld?.()
-            return { info: userMsg, parts: [], aborted: false, deferred: true }
-          }
-
-          if (Exit.isFailure(exit) && !started) {
-            if (delivery?.delivery === "steer")
-              yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-            if (delivery?.delivery === "queue")
-              yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-          }
           if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) && !Cause.hasDies(exit.cause)) {
             aborted = true
           }
@@ -1390,7 +1195,7 @@ const layer = Layer.effect(
           }
           if (Exit.isSuccess(exit) && !aborted && recordExit) yield* recordExit(msg.id, exit.value)
 
-          return { info: msg, parts: [part], aborted, deferred: false }
+          return { info: msg, parts: [part], aborted }
         }),
       )
     }, Effect.scoped)
@@ -1494,39 +1299,16 @@ const layer = Layer.effect(
       suppliedReservation?: string,
       beforeEffects: Effect.Effect<void> = Effect.void,
       notificationLink?: SessionHandoffNotification.Link,
-      options?: {
-        ownerFence?: number
-        controlSteer?: boolean
-        workerNudge?: { head: string | null; expiresAt: number; fence: number }
-        workerSteer?: { executionID: string; version: number }
-        workerNotification?: boolean
-  workerAssignment?: boolean
-  workerCommandStarted?: boolean
-      },
+      options?: { controlSteer?: boolean; ownerFence?: number },
     ) {
       rejectManagedInputParts(input.parts)
-      if (
-        !options?.workerNotification &&
-        !options?.workerCommandStarted &&
-        (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie))
-      )
-        return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-      if (!options?.workerNotification && !options?.workerCommandStarted)
-        yield* runtime.checkExclusiveAdmission(input.sessionID, options?.workerNudge?.fence)
-      const rejected = Symbol()
       if (notificationLink && (yield* SessionHandoffRecovery.held(database, input.sessionID).pipe(Effect.orDie)))
         return yield* new InputError({ message: "Background Task notification is held for guarded recovery" })
       const reservation = suppliedReservation ?? ulid()
-      if (
-        suppliedReservation === undefined &&
-        !notificationLink &&
-        !options?.controlSteer &&
-        !options?.workerNudge &&
-        !options?.workerSteer
-      )
+      if (suppliedReservation === undefined && !notificationLink && !options?.controlSteer)
         yield* SessionHandoffEnrollment.reserve(database, input.sessionID, reservation).pipe(Effect.orDie)
       const release =
-        notificationLink || options?.controlSteer || options?.workerNudge || options?.workerSteer
+        notificationLink || options?.controlSteer
           ? Effect.void
           : SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie)
       yield* Effect.addFinalizer((exit) => (Exit.isFailure(exit) ? release : Effect.void))
@@ -1540,11 +1322,6 @@ const layer = Layer.effect(
         throw error
       }
 
-      const checkExclusive = () =>
-        options?.workerNotification
-          ? Effect.void
-          : runtime.checkExclusiveAdmission(input.sessionID, options?.workerNudge?.fence)
-
       const model = input.model ?? ag.model ?? (yield* currentModel(input.sessionID))
       const same = ag.model && model.providerID === ag.model.providerID && model.modelID === ag.model.modelID
       const variant =
@@ -1557,9 +1334,10 @@ const layer = Layer.effect(
           // Invalidate prior handoff evidence before plugin code, but don't leave a durable
           // reservation across an interruptible hook or a wait for the runner/admission lock.
           yield* SessionHandoffEnrollment.close(database, input.sessionID, "competing").pipe(Effect.orDie)
-        } else if (!options?.workerNudge && !options?.workerSteer) {
+        } else {
           yield* SessionHandoffEnrollment.preparing(database, input.sessionID, reservation).pipe(Effect.orDie)
         }
+        yield* beforeEffects
       }
 
       const info: SessionV1.User = {
@@ -1587,10 +1365,7 @@ const layer = Layer.effect(
         id: part.id ? PartID.make(part.id) : PartID.ascending(),
       })
 
-      const resolvePart: (part: PromptInput["parts"][number]) => Effect.Effect<
-        Draft<SessionV1.Part>[],
-        InputError | RuntimeLifecycle.RuntimeDrainingError
-      > =
+      const resolvePart: (part: PromptInput["parts"][number]) => Effect.Effect<Draft<SessionV1.Part>[], InputError> =
         Effect.fn("SessionPrompt.resolveUserPart")(function* (part) {
           if (part.type === "file") {
             if (part.mime === "application/x-opencode-skill") {
@@ -1604,13 +1379,6 @@ const layer = Layer.effect(
                 return yield* new InputError({ message: "Invalid skill attachment name" })
               const skill = yield* skillTool.init()
               const current = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-              yield* checkExclusive()
-      if (
-        !options?.workerNotification &&
-        !options?.workerCommandStarted &&
-        (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie))
-      )
-                return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
               const controller = new AbortController()
               const loaded = yield* skill
                 .execute(
@@ -1662,9 +1430,6 @@ const layer = Layer.effect(
                 },
               ]
               const current = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-              yield* checkExclusive()
-              if (!options?.workerNotification && (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie)))
-                return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
               const exit = yield* mcp
                 .readResource(clientName, uri, McpActivation.names(current.metadata))
                 .pipe(Effect.exit)
@@ -1768,26 +1533,18 @@ const layer = Layer.effect(
                 const { read } = yield* registry.named()
                 const execRead = (args: Parameters<typeof read.execute>[0], extra?: Tool.Context["extra"]) => {
                   const controller = new AbortController()
-                  return Effect.gen(function* () {
-                    yield* checkExclusive()
-                    if (
-                      !options?.workerNotification &&
-                      (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie))
-                    )
-                      return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-                    return yield* read
-                      .execute(args, {
-                        sessionID: input.sessionID,
-                        abort: controller.signal,
-                        agent: input.agent!,
-                        messageID: info.id,
-                        extra: { bypassCwdCheck: true, ...extra },
-                        messages: [],
-                        metadata: () => Effect.void,
-                        ask: () => Effect.void,
-                      })
-                      .pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())))
-                  })
+                  return read
+                    .execute(args, {
+                      sessionID: input.sessionID,
+                      abort: controller.signal,
+                      agent: input.agent!,
+                      messageID: info.id,
+                      extra: { bypassCwdCheck: true, ...extra },
+                      messages: [],
+                      metadata: () => Effect.void,
+                      ask: () => Effect.void,
+                    })
+                    .pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())))
                 }
 
                 if (mime === "text/plain") {
@@ -2028,8 +1785,6 @@ const layer = Layer.effect(
           requestID: string
           queueID: string
         },
-        workerExecutionID?: string,
-        assignment?: boolean,
       ) =>
         Effect.gen(function* () {
           if ((input.selection || input.variant || same) && !resolved) {
@@ -2068,120 +1823,6 @@ const layer = Layer.effect(
             .transaction(
               () =>
                 Effect.gen(function* () {
-                  if (
-                    !notificationLink &&
-                    !options?.workerNotification &&
-                    !options?.workerCommandStarted &&
-                    !options?.workerNudge &&
-                    !options?.workerSteer
-                  ) {
-                    const worker = yield* db.get<{ worker_held: number }>(sql`
-                      SELECT worker_held FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-                    if (worker?.worker_held) return rejected
-                  }
-                  if (options?.workerNudge) {
-                    const admission = yield* db.get<{
-                      state: string
-                      desired_active: number
-                      fence: number
-                      owner_lineage: string
-                      owner_instance: string
-                    }>(sql`
-                      SELECT state, desired_active, fence, owner_lineage, owner_instance
-                      FROM runtime_execution WHERE session_id = ${input.sessionID}`)
-                    if (
-                      admission?.state !== "active" ||
-                      admission.desired_active !== 1 ||
-                      admission.fence !== options.workerNudge.fence ||
-                      admission.owner_lineage !== runtime.identity.lineage ||
-                      admission.owner_instance !== runtime.identity.instance
-                    )
-                      return rejected
-                    const head = yield* db
-                      .select({ id: MessageTable.id, time_created: MessageTable.time_created })
-                      .from(MessageTable)
-                      .where(and(eq(MessageTable.session_id, input.sessionID), SessionQueueMigration.visible))
-                      .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
-                      .get()
-                    const queueState = yield* db.get<{ paused: number; worker_held: number; worker_version: number }>(sql`
-                       SELECT paused, worker_held, worker_version FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-                    const pending = yield* db.get(sql`
-                      SELECT 1 FROM session_queue WHERE session_id = ${input.sessionID}
-                        AND state IN ('pending','claimed','uncertain') LIMIT 1`)
-                    const unsettled = yield* db.get(sql`
-                      WITH RECURSIVE tree(id) AS (
-                        SELECT ${input.sessionID}
-                        UNION
-                        SELECT child.id
-                        FROM session child JOIN tree ON child.parent_id = tree.id
-                        UNION
-                        SELECT runtime_execution.session_id
-                        FROM runtime_execution JOIN tree ON runtime_execution.parent_session_id = tree.id
-                      )
-                      SELECT 1 FROM runtime_execution
-                      WHERE session_id IN (SELECT id FROM tree)
-                        AND (state NOT IN ('completed','cancelled')
-                          AND NOT (session_id = ${input.sessionID} AND fence = ${options.workerNudge.fence}
-                            AND owner_lineage = ${runtime.identity.lineage} AND owner_instance = ${runtime.identity.instance})
-                          OR (parent_mode = 'background' AND parent_notification_state IN ('pending','delivering'))
-                          OR EXISTS (
-                            SELECT 1 FROM part
-                            WHERE part.session_id = runtime_execution.session_id
-                              AND json_extract(data, '$.type') = 'tool'
-                              AND json_extract(data, '$.state.status') IN ('pending','running')
-                          ))
-                      UNION ALL
-                      SELECT 1 FROM managed_command
-                      WHERE (session_id IN (SELECT id FROM tree) OR root_session_id = ${input.sessionID})
-                        AND state IN ('pending','running','unknown')
-                        AND NOT (
-                          session_id = ${input.sessionID} AND owner_instance = ${runtime.identity.instance}
-                          AND execution_generation = 'managed-execution' AND state IN ('pending','running')
-                        )
-                      UNION ALL
-                      SELECT 1 FROM session_queue
-                      WHERE session_id IN (SELECT id FROM tree)
-                        AND state IN ('pending','claimed','uncertain')
-                      UNION ALL
-                      SELECT 1 FROM part
-                      WHERE session_id IN (SELECT id FROM tree)
-                        AND json_extract(data, '$.type') = 'tool'
-                        AND json_extract(data, '$.state.status') IN ('pending','running')
-                      LIMIT 1`)
-                    if (
-                      (head?.id ?? null) !== options.workerNudge.head ||
-                      Date.now() >= options.workerNudge.expiresAt ||
-                      queueState?.paused ||
-                      queueState?.worker_held ||
-                      pending ||
-                      unsettled
-                    )
-                      return rejected
-                    if (head) info.time.created = Math.max(info.time.created, head.time_created + 1)
-                    yield* beforeEffects
-                    yield* sessions.touch(input.sessionID)
-                    const permissions = Object.entries(input.tools ?? {}).map(([permission, enabled]) => ({
-                      permission,
-                      action: enabled ? ("allow" as const) : ("deny" as const),
-                      pattern: "*",
-                    }))
-                    if (permissions.length > 0) {
-                      const current = yield* sessions.get(input.sessionID)
-                      current.permission = permissions
-                      yield* sessions.setPermission({ sessionID: current.id, permission: permissions })
-                    }
-                  }
-                  if (options?.workerSteer) {
-                    const queueState = yield* db.get<{ worker_held: number; worker_version: number }>(sql`
-                      SELECT worker_held, worker_version FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-                    if (
-                      queueState?.worker_held ||
-                      queueState?.worker_version !== options.workerSteer.version
-                    )
-                      return yield* new InputError({ message: "Worker steer was stopped before admission" })
-                  }
-                  if (options?.workerSteer)
-                    yield* SessionHandoffEnrollment.close(database, input.sessionID, "competing").pipe(Effect.orDie)
                   if (control) {
                     const request = yield* db.get<{ id: string; state: string }>(sql`
                        SELECT id, state FROM session_control_request
@@ -2224,7 +1865,7 @@ const layer = Layer.effect(
                       AND fence = ${cancelledFence} AND state = 'cancelled' AND desired_active = 0`)
                     if (!cancelled) return yield* Effect.interrupt
                   }
-                  if (!notificationLink && !options?.workerSteer)
+                  if (!notificationLink)
                     yield* SessionHandoffEnrollment.preparing(database, input.sessionID, reservation).pipe(Effect.orDie)
                   const retired = yield* db
                     .get<{
@@ -2234,27 +1875,6 @@ const layer = Layer.effect(
                   if (retired) return yield* Effect.interrupt
                   if (delivery && (delivery.delivery === "queue" || delivery.state === "claimed")) {
                     if (!(yield* ownsQueue(input.sessionID))) return yield* Effect.interrupt
-                  }
-                  const head = yield* db
-                    .select({ time_created: MessageTable.time_created })
-                    .from(MessageTable)
-                    .where(and(eq(MessageTable.session_id, input.sessionID), SessionQueueMigration.visible))
-                    .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
-                    .get()
-                  if (head) info.time.created = Math.max(info.time.created, head.time_created + 1)
-                  if (!options?.workerNudge) {
-                    if (!notificationLink) yield* beforeEffects
-                    yield* sessions.touch(input.sessionID)
-                    const permissions = Object.entries(input.tools ?? {}).map(([permission, enabled]) => ({
-                      permission,
-                      action: enabled ? ("allow" as const) : ("deny" as const),
-                      pattern: "*",
-                    }))
-                    if (permissions.length > 0) {
-                      const current = yield* sessions.get(input.sessionID)
-                      current.permission = permissions
-                      yield* sessions.setPermission({ sessionID: current.id, permission: permissions })
-                    }
                   }
                   if (delivery?.delivery === "steer" && delivery.state === "claimed") {
                     const stored = yield* queue.get(input.sessionID, delivery.id)
@@ -2324,11 +1944,6 @@ const layer = Layer.effect(
                     })
                   }
                   yield* sessions.updateMessage(info)
-                  if (
-                    options?.workerAssignment &&
-                    (options.workerNudge || assignment)
-                  )
-                    yield* queue.workerPromptSet(input.sessionID, info.id).pipe(Effect.orDie)
                   for (const part of parts) yield* sessions.updatePart(part)
                   if (
                     notification?.classification === "in_action" &&
@@ -2401,27 +2016,18 @@ const layer = Layer.effect(
                       tools: info.tools,
                     },
                     info.id,
-                    workerExecutionID,
                   )
-                  if (!notification && !options?.workerSteer)
-                    yield* SessionHandoffEnrollment.committed(database, input.sessionID, reservation)
+                  if (!notification) yield* SessionHandoffEnrollment.committed(database, input.sessionID, reservation)
                   return control ? info : undefined
                 }),
               { behavior: "immediate" },
             )
             .pipe(Effect.orDie)
-          const result = yield* (control ? runtime.withDurableAdmission(persist) : persist).pipe(Effect.orDie)
-          if (result === rejected)
-            return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-          return result
+          return yield* (control ? runtime.withDurableAdmission(persist) : persist).pipe(Effect.orDie)
         }).pipe(Effect.ensuring(release))
 
-      const save = (
-        active?: SessionV1.User["model"],
-        cancelledFence?: number,
-        workerExecutionID?: string,
-        assignment?: boolean,
-      ) => persistMessage(active, cancelledFence, undefined, workerExecutionID, assignment).pipe(Effect.asVoid)
+      const save = (active?: SessionV1.User["model"], cancelledFence?: number) =>
+        persistMessage(active, cancelledFence).pipe(Effect.asVoid)
       return { message: { info, parts }, save, persistMessage, release }
     }, Effect.scoped)
 
@@ -2445,18 +2051,6 @@ const layer = Layer.effect(
       const error = Cause.squash(exit.cause)
       if (error instanceof Runner.Cancelled || error instanceof Runner.Interrupted) return
       if ((yield* runtime.ownershipFence(sessionID)) !== executionFence) return
-      if (!(yield* queue.workerHeld(sessionID).pipe(Effect.orDie))) {
-        const promptID = yield* state.workerPromptID(sessionID)
-        if (promptID) {
-          const assistant = yield* sessions
-            .findMessage(
-              sessionID,
-              (message) => message.info.role === "assistant" && message.info.parentID === promptID,
-            )
-            .pipe(Effect.orDie)
-          if (Option.isNone(assistant)) yield* queue.workerFailed(sessionID, MessageID.make(promptID)).pipe(Effect.orDie)
-        }
-      }
       yield* SessionWatchStore.result(database, sessionID, {
         ownerLineage: runtime.identity.lineage,
         ownerInstance: runtime.identity.instance,
@@ -2479,30 +2073,13 @@ const layer = Layer.effect(
         resolved = false,
       ) {
         rejectManagedInputParts(input.parts)
-      if (
-        !task?.notification &&
-        !task?.workerCommandStarted &&
-        (yield* SessionCooperativePause.active(database, input.sessionID).pipe(Effect.orDie))
-      )
-        return yield* new RuntimeLifecycle.RuntimeDrainingError({
-          message: "Session has a cooperative pause barrier",
-        })
-      if (
-        !task?.notification &&
-        !task?.workerCommandStarted &&
-        (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie))
-      ) {
-        if (delivery?.delivery === "queue")
-          if (!task?.workerCommandStarted)
-            yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
         if (
-          delivery?.delivery === "steer" &&
-          (delivery.payload.kind === "shell" || delivery.payload.kind === "command") &&
-          !task?.workerCommandStarted
+          !task?.notification &&
+          (yield* SessionCooperativePause.active(database, input.sessionID).pipe(Effect.orDie))
         )
-          yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-        return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-      }
+          return yield* new RuntimeLifecycle.RuntimeDrainingError({
+            message: "Session has a cooperative pause barrier",
+          })
         const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
         const reservation = ulid()
         const notification = task?.notification
@@ -2558,7 +2135,7 @@ const layer = Layer.effect(
         if (notification?.rejected)
           return yield* new InputError({ message: "Background Task notification lineage is unprovable or conflicting" })
         const notificationLink = notification?.link
-        if (!task?.notification && !task?.workerSteer)
+        if (!task?.notification)
           yield* db
             .transaction(
               () =>
@@ -2572,14 +2149,10 @@ const layer = Layer.effect(
               { behavior: "immediate" },
             )
             .pipe(Effect.catchIf((error) => !Schema.is(RuntimeLifecycle.RuntimeDrainingError)(error), Effect.die))
-        if (!task?.workerSteer)
-          yield* Effect.addFinalizer(() =>
-            SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie),
-          )
+        yield* Effect.addFinalizer(() =>
+          SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie),
+        )
         const work = Effect.fnUntraced(function* (ownerFence?: number) {
-          const nudgeFence = task?.workerNudge ? yield* runtime.ownershipFence(input.sessionID) : undefined
-          if (task?.workerNudge && nudgeFence === undefined)
-            return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker nudge admission was lost" })
           const existing =
             input.idempotent && input.messageID
               ? yield* sessions
@@ -2620,27 +2193,23 @@ const layer = Layer.effect(
                   input,
                   delivery,
                   resolved,
-                  task?.workerSteer ? undefined : reservation,
+                  reservation,
                   revert.cleanup(session),
                   notificationLink,
-                   {
-                      ownerFence,
-                      workerNudge:
-                        task?.workerNudge && nudgeFence !== undefined
-                          ? { ...task.workerNudge, fence: nudgeFence }
-                          : undefined,
-                      workerSteer: task?.workerSteer,
-                      workerNotification: task?.notification,
-                      workerCommandStarted: task?.workerCommandStarted,
-                      workerAssignment:
-                       !notificationLink &&
-                       !task?.notification &&
-                       !task?.workerSteer &&
-                       (task?.workerNudge !== undefined || delivery?.delivery === "queue" || (!delivery && !input.noReply)),
-                   },
+                  { ownerFence },
                 )
               })
           if (complete) yield* SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie)
+          yield* sessions.touch(input.sessionID)
+
+          const permissions: PermissionV1.Rule[] = []
+          for (const [t, enabled] of Object.entries(input.tools ?? {})) {
+            permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
+          }
+          if (permissions.length > 0) {
+            session.permission = permissions
+            yield* sessions.setPermission({ sessionID: session.id, permission: permissions })
+          }
           return prepared
         })
 
@@ -2655,30 +2224,12 @@ const layer = Layer.effect(
                 return prepared.message.info
               }),
             ),
-            { assignment: false },
           )
           return prepared.message
         }
-        if (input.noReply === true && (delivery || task?.workerSteer)) {
+        if (input.noReply === true && delivery) {
           const prepared = yield* work()
-          if (task?.workerSteer) {
-            yield* runtime.checkSteeringAdmission({
-              sessionID: input.sessionID,
-              directory: session.directory,
-              parentSessionID: session.parentID,
-            })
-            yield* state.admit(
-              input.sessionID,
-              (active, executionID) =>
-                prepared.save(active, undefined, executionID).pipe(
-                  Effect.map(() => {
-                    if (prepared.message.info.role !== "user") throw new Error("Expected worker steer message")
-                    return prepared.message.info
-                  }),
-                ),
-              { executionID: task.workerSteer.executionID, assignment: false },
-            )
-          } else if (delivery && (delivery.delivery === "queue" || delivery.state === "claimed"))
+          if (delivery.delivery === "queue" || delivery.state === "claimed")
             yield* state.admit(input.sessionID, () =>
               prepared.save().pipe(
                 Effect.map(() => {
@@ -2686,11 +2237,9 @@ const layer = Layer.effect(
                   return prepared.message.info
                 }),
               ),
-            { assignment: delivery.delivery === "queue" },
             )
           else yield* prepared.save()
           yield* notifyQueue(input.sessionID).pipe(Effect.orDie)
-          if (task?.admission) yield* Deferred.succeed(task.admission, undefined)
           return prepared.message
         }
         yield* Effect.logInfo("restart diagnostic runtime admission requested", {
@@ -2708,16 +2257,11 @@ const layer = Layer.effect(
               parentMessageID: task?.parentMessageID,
               parentCallID: task?.parentCallID,
               parentMode: task?.parentMode,
-              rejectCancelled: task?.notification || (!task?.workerNudge && input.noReply),
-              rejectRecoveryNeeded: task?.notification || task?.workerNudge !== undefined,
-              allowExclusiveJoin: task?.notification,
-               recoveryFence: task?.recoveryFence,
-                manualRecovery:
-                  !task?.workerNudge && !task?.workerSteer && (task === undefined || task.admission !== undefined),
-             }, {
-               noWait: task?.workerNudge !== undefined,
-               exclusive: task?.workerNudge !== undefined,
-             })
+              rejectCancelled: task?.notification || input.noReply,
+              rejectRecoveryNeeded: task?.notification,
+              recoveryFence: task?.recoveryFence,
+              manualRecovery: task === undefined || task.admission !== undefined,
+            })
             .pipe(Effect.tapError((error) => (task?.admission ? Deferred.fail(task.admission, error) : Effect.void))),
           (admission) =>
             Effect.gen(function* () {
@@ -2765,53 +2309,27 @@ const layer = Layer.effect(
                   message: "Session execution is no longer active",
                 })
               if (input.noReply) {
-                yield* state.admit(
-                  input.sessionID,
-                  (active, executionID) =>
-                    prepared
-                      .save(
-                        active,
-                        cancelledAdmission ? admission.fence + 1 : undefined,
-                        task?.workerSteer ? executionID : undefined,
-                      )
-                      .pipe(
-                        Effect.map(() => {
-                          if (prepared.message.info.role !== "user") throw new Error("Expected admitted user message")
-                          return prepared.message.info
-                        }),
-                      ),
-                  {
-                    executionID: task?.workerSteer?.executionID,
-                    assignment:
-                      !task?.notification &&
-                      !task?.workerSteer &&
-                      (task?.workerNudge !== undefined ||
-                        delivery?.delivery === "queue" ||
-                        (!delivery && !input.noReply)),
-                  },
-                )
-                yield* notifyQueue(input.sessionID).pipe(Effect.orDie)
-                if (task?.admission) yield* Deferred.succeed(task.admission, undefined)
-                return prepared.message
-              }
-              return yield* state.enqueue(
-                input.sessionID,
-                lastAssistant(input.sessionID),
-                loop,
-                (active, idle) =>
-                  prepared.save(active, undefined, undefined, idle).pipe(
-                    Effect.andThen(notifyQueue(input.sessionID).pipe(Effect.orDie)),
-                    Effect.tap(() => (task?.admission ? Deferred.succeed(task.admission, undefined) : Effect.void)),
+                yield* state.admit(input.sessionID, (active) =>
+                  prepared.save(active, cancelledAdmission ? admission.fence + 1 : undefined).pipe(
                     Effect.map(() => {
                       if (prepared.message.info.role !== "user") throw new Error("Expected admitted user message")
                       return prepared.message.info
                     }),
                   ),
-                {
-                  idle: task?.workerNudge !== undefined,
-                  assignment: !task?.notification && !task?.workerSteer,
-                  onAdmitted: task?.workerNudge ? runtime.releaseExclusive(input.sessionID, admission.fence) : undefined,
-                },
+                )
+                yield* notifyQueue(input.sessionID).pipe(Effect.orDie)
+                if (task?.admission) yield* Deferred.succeed(task.admission, undefined)
+                return prepared.message
+              }
+              return yield* state.enqueue(input.sessionID, lastAssistant(input.sessionID), loop, (active) =>
+                prepared.save(active).pipe(
+                  Effect.andThen(notifyQueue(input.sessionID).pipe(Effect.orDie)),
+                  Effect.tap(() => (task?.admission ? Deferred.succeed(task.admission, undefined) : Effect.void)),
+                  Effect.map(() => {
+                    if (prepared.message.info.role !== "user") throw new Error("Expected admitted user message")
+                    return prepared.message.info
+                  }),
+                ),
               )
             }).pipe(
               Effect.tapError((error) =>
@@ -2826,30 +2344,13 @@ const layer = Layer.effect(
               ),
             ),
           (admission, exit) =>
-            Effect.gen(function* () {
-              const preserveRecovery =
-                admission.manualRecovery &&
-                Exit.isFailure(exit) &&
-                Cause.squash(exit.cause) instanceof RuntimeLifecycle.RuntimeDrainingError &&
-                (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie))
-              const release = interrupted || preserveRecovery
-                ? releaseInterrupted(input.sessionID, admission.fence)
-                : runtime.release(input.sessionID, admission.fence)
-              return yield* recordWatchFailure(input.sessionID, admission.fence, exit).pipe(
-                Effect.ensuring(
-                  task?.workerNudge
-                    ? runtime
-                        .releaseExclusive(input.sessionID, admission.fence)
-                        .pipe(
-                          Effect.andThen(release),
-                          Effect.andThen(
-                            wakeQueue(input.sessionID).pipe(Effect.forkIn(scope, { startImmediately: true })),
-                          ),
-                        )
-                    : release,
-                ),
-              )
-            }),
+            recordWatchFailure(input.sessionID, admission.fence, exit).pipe(
+              Effect.ensuring(
+                interrupted
+                  ? releaseInterrupted(input.sessionID, admission.fence)
+                  : runtime.release(input.sessionID, admission.fence),
+              ),
+            ),
         )
       }, Effect.scoped)
 
@@ -2895,26 +2396,7 @@ const layer = Layer.effect(
           .get()
           .pipe(Effect.orDie)
         return yield* prompt({ ...payload, ...input }, undefined, entry, original?.delivery === "steer").pipe(
-          Effect.catchTag("RuntimeDrainingError", (error) =>
-            Effect.gen(function* () {
-              if (entry.delivery === "steer") yield* queue.releaseUnstartedSteers(entry.sessionID, [entry.id])
-              if (entry.delivery === "queue") yield* queue.releaseUnstartedQueue(entry.sessionID, [entry.id])
-              if (yield* queue.workerHeld(entry.sessionID).pipe(Effect.orDie))
-                return {
-                  info: {
-                    id: input.messageID,
-                    sessionID: input.sessionID,
-                    role: "user" as const,
-                    time: { created: Date.now() },
-                    agent: input.agent,
-                    model: { ...input.model, variant: input.variant },
-                  },
-                  parts: [],
-                  deferred: true,
-                }
-              return yield* Effect.fail(error)
-            }),
-          ),
+          Effect.catchTag("RuntimeDrainingError", Effect.die),
         )
       }
       if (payload.kind === "command" && entry.delivery === "steer" && entry.state === "pending")
@@ -2932,26 +2414,7 @@ const layer = Layer.effect(
         return yield* command(
           { ...payload, ...input, model: `${payload.model.providerID}/${payload.model.modelID}` },
           entry,
-        ).pipe(
-          Effect.catchTag("RuntimeDrainingError", (error) =>
-            Effect.gen(function* () {
-              if (yield* queue.workerHeld(entry.sessionID).pipe(Effect.orDie))
-                return {
-                  info: {
-                    id: input.messageID,
-                    sessionID: input.sessionID,
-                    role: "user" as const,
-                    time: { created: Date.now() },
-                    agent: input.agent,
-                    model: input.model,
-                  },
-                  parts: [],
-                  deferred: true,
-                }
-              return yield* Effect.fail(error)
-            }),
-          ),
-        )
+        ).pipe(Effect.catchTag("RuntimeDrainingError", Effect.die))
       if (payload.kind === "shell") {
         if (entry.delivery === "queue")
           return yield* shellImpl({ ...input, command: payload.command }, undefined, entry)
@@ -2965,20 +2428,13 @@ const layer = Layer.effect(
           () =>
             Effect.gen(function* () {
               if (entry.delivery === "queue" && !(yield* ownsQueue(entry.sessionID))) return yield* Effect.interrupt
-              const head = yield* db
-                .select({ time_created: MessageTable.time_created })
-                .from(MessageTable)
-                .where(and(eq(MessageTable.session_id, entry.sessionID), SessionQueueMigration.visible))
-                .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
-                .get()
-                .pipe(Effect.orDie)
               const info: SessionV1.User = {
                 id: input.messageID,
                 sessionID: input.sessionID,
                 role: "user",
                 agent: input.agent,
                 model: { ...input.model, variant: input.variant },
-                time: { created: Math.max(Date.now(), (head?.time_created ?? 0) + 1) },
+                time: { created: Date.now() },
               }
               yield* requireUnusedMessageID(info.id)
               yield* sessions.updateMessage(info)
@@ -3068,15 +2524,7 @@ const layer = Layer.effect(
         return false
       }
       flush.get(sessionID)?.delete(entry.id)
-      if (yield* queue.workerHeld(sessionID).pipe(Effect.orDie)) {
-        if (entry.delivery === "queue") yield* queue.releaseUnstartedQueue(sessionID, [entry.id]).pipe(Effect.orDie)
-        return false
-      }
-      if (entry.payload.kind !== "compact")
-        yield* state.beginExecution(sessionID, MessageID.make(`msg_queue_${entry.id}`))
-      const message = yield* materialize(entry).pipe(Effect.orDie)
-      if (!message) return false
-      if ("deferred" in message && message.deferred) return false
+      yield* materialize(entry).pipe(Effect.orDie)
       return true
     })
 
@@ -3085,7 +2533,6 @@ const layer = Layer.effect(
       explicit = false,
       scheduled = false,
       orchestration = false,
-      manualRecovery = false,
     ) {
       const flush = yield* InstanceState.get(queueState)
       let interrupted = false
@@ -3112,10 +2559,9 @@ const layer = Layer.effect(
                 sessionID,
                 directory: session.directory,
                 parentSessionID: session.parentID,
-                manualRecovery,
-                allowParkedRecovery: manualRecovery,
+                manualRecovery: false,
                 rejectCancelled: !explicit,
-                rejectRecoveryNeeded: !manualRecovery,
+                rejectRecoveryNeeded: true,
               },
               { noWait: orchestration },
             )
@@ -3128,10 +2574,10 @@ const layer = Layer.effect(
                   ? Effect.succeed(undefined)
                   : Effect.failCause(cause)
               }),
-              Effect.catchTag("RuntimeDrainingError", (error) =>
+              Effect.catchTag("RuntimeDrainingError", () =>
                 // A competing runtime may win between the scheduler's check and
                 // admission. Leave its input pending for durable reconciliation.
-                scheduled || error.reason === "exclusive"
+                scheduled
                   ? Effect.succeed(undefined)
                   : queue.block(sessionID).pipe(
                       Effect.orDie,
@@ -3156,25 +2602,18 @@ const layer = Layer.effect(
                 ),
             )
           if (!admission) return
-          if (steer) return { steer: true, fence: admission.fence, manualRecovery: admission.manualRecovery }
+          if (steer) return { steer: true, fence: admission.fence }
           const entry = yield* claimQueue(sessionID, flush.get(sessionID))
           if (entry) {
             flush.get(sessionID)?.delete(entry.id)
-            return { steer: false, entry, fence: admission.fence, manualRecovery: admission.manualRecovery }
+            return { steer: false, entry, fence: admission.fence }
           }
           flush.delete(sessionID)
         }).pipe(
           Effect.onExit((exit) =>
             Effect.gen(function* () {
               if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) interrupted = true
-              if (Exit.isFailure(exit))
-                yield* queue.abandon(sessionID).pipe(
-                  Effect.catchIf(
-                    (error) => error.reason === "archived" || error.reason === "not_found" || error.reason === "scope",
-                    () => Effect.void,
-                  ),
-                  Effect.orDie,
-                )
+              if (Exit.isFailure(exit)) yield* queue.abandon(sessionID).pipe(Effect.orDie)
             }),
           ),
         ),
@@ -3184,25 +2623,9 @@ const layer = Layer.effect(
         lastAssistant(sessionID),
         Effect.gen(function* () {
           const start = yield* prepare
-            if (!start) return yield* Effect.die("Missing queue admission")
-            if (start.steer && !start.entry) {
-              const control = yield* queue.workerControl(sessionID).pipe(Effect.orDie)
-              if (control.promptID) yield* state.beginExecution(sessionID, control.promptID)
-            }
-            if (start.entry) {
-              if (start.entry.payload.kind !== "compact")
-                yield* state.beginExecution(sessionID, MessageID.make(`msg_queue_${start.entry.id}`))
-            const message = yield* materialize(start.entry).pipe(Effect.orDie)
-            if ("deferred" in message && message.deferred) return message
-          }
-          return yield* runLoop(
-            sessionID,
-            start.manualRecovery,
-            start.manualRecovery,
-            start.manualRecovery,
-            true,
-            start.fence,
-          )
+          if (!start) return yield* Effect.die("Missing queue admission")
+          if (start.entry) yield* materialize(start.entry).pipe(Effect.orDie)
+          return yield* runLoop(sessionID, false, false, false, true, start.fence)
         }).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
@@ -3213,14 +2636,7 @@ const layer = Layer.effect(
             Effect.gen(function* () {
               if (Exit.isSuccess(exit) && flush.get(sessionID)?.size) return
               flush.delete(sessionID)
-              if (Exit.isFailure(exit))
-                yield* queue.abandon(sessionID).pipe(
-                  Effect.catchIf(
-                    (error) => error.reason === "archived" || error.reason === "not_found" || error.reason === "scope",
-                    () => Effect.void,
-                  ),
-                  Effect.orDie,
-                )
+              if (Exit.isFailure(exit)) yield* queue.abandon(sessionID).pipe(Effect.orDie)
             }),
           ),
         ),
@@ -3473,8 +2889,6 @@ const layer = Layer.effect(
                     reason: "conflict",
                     message: "Session has a cooperative pause barrier",
                   })
-                if (yield* queue.workerHeld(sessionID))
-                  return yield* new SessionQueue.QueueError({ reason: "conflict", message: "Worker is held" })
                 const current = yield* queue.list(sessionID)
                 if (current.blocked && (current.items.some((item) => item.state === "claimed") ||
                   (current.items.length > 0 && !current.items.some((item) => item.state === "pending"))))
@@ -3511,65 +2925,23 @@ const layer = Layer.effect(
           () =>
             Effect.gen(function* () {
               if (!(yield* ownsQueue(sessionID))) return
-              const executionID = yield* state.workerExecution(sessionID)
-              if (executionID)
-                yield* queue.discardOtherWorkerSteers(sessionID, executionID).pipe(
-                  Effect.catchIf(
-                    (error) => error.reason === "archived" || error.reason === "not_found" || error.reason === "scope",
-                    () => Effect.void,
-                  ),
-                  Effect.orDie,
-                )
-              const workerHeld = yield* queue.workerHeld(sessionID).pipe(Effect.orDie)
               const entries = yield* queue.list(sessionID)
               const notificationRecords = yield* SessionHandoffNotification.records(database, sessionID)
               const boundary = yield* SessionHandoffNotification.boundary(database, sessionID)
-              const nativeSteers = workerHeld
-                ? yield* db.all<{ message_id: string }>(sql`
-                    SELECT message_id FROM session_queue
-                    WHERE session_id = ${sessionID} AND delivery = 'steer' AND worker_execution_id IS NULL
-                      AND state = 'pending' AND message_id IS NOT NULL`)
-                : []
               // A restart may continue a provider turn, but must not start a shell that
               // was only converted to steering before the previous process stopped.
               const deferred = new Set(
-                [
-                  ...entries.items
-                    .filter(
-                      (entry) =>
-                        (recovery && entry.state === "pending" && entry.payload.kind === "shell") ||
-                        (entry.payload.kind === "command" && entry.state !== "pending"),
-                    )
-                    .map((entry) => entry.messageID),
-                  ...nativeSteers.map((entry) => entry.message_id),
-                ],
+                entries.items
+                  .filter(
+                    (entry) =>
+                      (recovery && entry.state === "pending" && entry.payload.kind === "shell") ||
+                      (entry.payload.kind === "command" && entry.state !== "pending"),
+                  )
+                  .map((entry) => entry.messageID),
               )
               const msgs = (yield* MessageV2.filterCompactedEffect(sessionID).pipe(
                 Effect.provideService(Database.Service, database),
               )).filter((msg) => !deferred.has(msg.info.id))
-              const workerSteerRows = executionID
-                ? yield* db
-                    .select({ id: SessionQueueTable.id, message_id: SessionQueueTable.message_id })
-                    .from(SessionQueueTable)
-                    .where(
-                      and(
-                        eq(SessionQueueTable.session_id, sessionID),
-                        eq(SessionQueueTable.worker_execution_id, executionID),
-                        inArray(SessionQueueTable.state, ["pending", "claimed"]),
-                      ),
-                    )
-                    .all()
-                    .pipe(Effect.orDie)
-                : []
-              const hiddenWorkerSteers = yield* Effect.forEach(
-                workerSteerRows.flatMap((entry) =>
-                  entry.message_id && !msgs.some((message) => message.info.id === entry.message_id)
-                    ? [{ messageID: entry.message_id }]
-                    : [],
-                ),
-                (entry) => sessions.findMessage(sessionID, (message) => message.info.id === entry.messageID).pipe(Effect.orDie),
-              )
-              msgs.push(...hiddenWorkerSteers.flatMap((message) => (Option.isSome(message) ? [message.value] : [])))
               const newTask = yield* SessionHandoffRecovery.CurrentNewTask
               const initialTask =
                 newTask?.sessionID === sessionID &&
@@ -3588,7 +2960,6 @@ const layer = Layer.effect(
                     ? [initialTask.messageID]
                     : []
                   : msgs.map((msg) => msg.info.id),
-                executionID,
               )
               const ids = claimed.flatMap((entry) => (entry.messageID ? [entry.messageID] : []))
               for (const messageID of ids) {
@@ -3644,24 +3015,6 @@ const layer = Layer.effect(
                 const user = group.at(-1)?.info
                 if (user?.role === "user") for (const id of order.ids) selected.set(id, user)
               }
-              if (executionID) {
-                const workerSteerMessageIDs = yield* db.all<{ message_id: string }>(sql`
-                  SELECT message_id FROM session_queue
-                  WHERE session_id = ${sessionID} AND delivery = 'steer' AND worker_execution_id = ${executionID}
-                    AND state = 'claimed' AND message_id IS NOT NULL`)
-                const existing = new Set(msgs.map((message) => message.info.id))
-                const restore = yield* Effect.forEach(
-                  workerSteerMessageIDs.filter((entry) => !existing.has(MessageID.make(entry.message_id))),
-                  (entry) => MessageV2.get({ sessionID, messageID: MessageID.make(entry.message_id) }).pipe(
-                    Effect.provideService(Database.Service, database),
-                  ),
-                )
-                msgs.push(
-                  ...restore.sort(
-                    (left, right) => left.info.time.created - right.info.time.created || left.info.id.localeCompare(right.info.id),
-                  ),
-                )
-              }
               const latest = MessageV2.latest(msgs)
               if (latest.user) latest.user = selected.get(latest.user.id) ?? latest.user
               const action = latest.user
@@ -3692,17 +3045,7 @@ const layer = Layer.effect(
                   },
                 }
               }
-              return {
-                msgs,
-                latest,
-                claimed,
-                workerSteerIDs: claimed
-                  .filter((entry) => entry.workerExecutionID === executionID)
-                  .map((entry) => entry.id),
-                boundary,
-                action,
-                retired: retired !== undefined,
-              }
+              return { msgs, latest, claimed, boundary, action, retired: retired !== undefined }
             }),
           { behavior: "immediate" },
         )
@@ -3745,7 +3088,7 @@ const layer = Layer.effect(
           const parent = message.info.role === "assistant" ? users.get(message.info.parentID) : undefined
           const unstartedSubtask =
             currentPart.tool === "task" &&
-            (currentPart.state.status === "pending" || currentPart.state.status === "running") &&
+            currentPart.state.status === "running" &&
             !previousMetadata &&
             parent?.parts.some(
               (item) =>
@@ -3829,7 +3172,6 @@ const layer = Layer.effect(
         executionFence?: number,
         managedChildAuthorization?: object,
       ) {
-        workerSuspended.delete(sessionID)
         if (process.env.OPENCODE_MANAGED_PROFILE !== "1")
           yield* ManagedCommand.invalidateCoverage(database, sessionID).pipe(Effect.orDie)
         if (process.env.OPENCODE_MANAGED_PROFILE === "1" && (yield* runtime.ownershipFence(sessionID)) === undefined)
@@ -3854,29 +3196,10 @@ const layer = Layer.effect(
         if (recovery || reconcile || manualRecovery) yield* queue.blockForRecovery(sessionID).pipe(Effect.orDie)
         if (reconcile) yield* reconcileCrashTools(sessionID, manualRecovery)
         let userID: MessageID | undefined
-        const workerSteerIDs = new Set<string>()
 
         while (true) {
-          if (yield* queue.workerHeld(sessionID).pipe(Effect.orDie)) {
-            const pause = yield* runtime.cooperativeBoundary(sessionID)
-            if (pause === "waiting") {
-              yield* Effect.sleep("25 millis")
-              continue
-            }
-            workerSuspended.add(sessionID)
-            break
-          }
           const beforeTurn = yield* runtime.beforeTurn(sessionID)
           if (!beforeTurn) {
-            if (yield* queue.workerHeld(sessionID).pipe(Effect.orDie)) {
-              const pause = yield* runtime.cooperativeBoundary(sessionID)
-              if (pause === "waiting") {
-                yield* Effect.sleep("25 millis")
-                continue
-              }
-              workerSuspended.add(sessionID)
-              break
-            }
             yield* Effect.logInfo("restart diagnostic loop stopped at beforeTurn", {
               sessionID,
               point: "beforeTurn",
@@ -3890,57 +3213,17 @@ const layer = Layer.effect(
 
           const snapshot = yield* history(sessionID, recovery || reconcile || manualRecovery)
           if (!snapshot) break
-          for (const id of snapshot.workerSteerIDs) workerSteerIDs.add(id)
-          const startedNativeSteers = new Set<string>()
-          const releaseNativeSteers = () =>
-            queue
-              .releaseUnstartedSteers(
-                sessionID,
-                snapshot.claimed
-                  .filter(
-                    (entry) =>
-                      entry.delivery === "steer" &&
-                      !entry.workerExecutionID &&
-                      (entry.payload.kind === "shell" || entry.payload.kind === "command") &&
-                      !startedNativeSteers.has(entry.id),
-                  )
-                  .map((entry) => entry.id),
-              )
-              .pipe(Effect.orDie)
-          if (yield* queue.workerHeld(sessionID).pipe(Effect.orDie)) {
-            const pause = yield* runtime.cooperativeBoundary(sessionID)
-            yield* releaseNativeSteers()
-            if (pause === "waiting") {
-              yield* Effect.sleep("25 millis")
-              continue
-            }
-            workerSuspended.add(sessionID)
-            break
-          }
           let msgs = snapshot.msgs
           const { user: historyUser, assistant: lastAssistant, finished: lastFinished, tasks } = snapshot.latest
           let lastUser = historyUser
-          let deferredNativeInput = false
 
           for (const entry of snapshot.claimed) {
-            if (yield* queue.workerHeld(sessionID).pipe(Effect.orDie)) {
-              const pause = yield* runtime.cooperativeBoundary(sessionID)
-              yield* releaseNativeSteers()
-              if (pause === "waiting") yield* Effect.sleep("25 millis")
-              deferredNativeInput = true
-              break
-            }
             if (entry.payload.kind === "command") {
-              const message = yield* materialize(entry).pipe(Effect.orDie)
-              if (!message) {
-                deferredNativeInput = true
-                break
-              }
-              if (entry.delivery === "steer" && !entry.workerExecutionID) startedNativeSteers.add(entry.id)
+              yield* materialize(entry).pipe(Effect.orDie)
               continue
             }
             if (entry.payload.kind !== "shell") continue
-            const result = yield* shellImpl({
+            yield* shellImpl({
               sessionID,
               messageID: entry.messageID,
               agent: entry.payload.agent,
@@ -3950,14 +3233,8 @@ const layer = Layer.effect(
               },
               command: entry.payload.command,
               variant: entry.payload.variant,
-            }, undefined, entry)
-            if (result.deferred) {
-              deferredNativeInput = true
-              break
-            }
-            if (entry.delivery === "steer" && !entry.workerExecutionID) startedNativeSteers.add(entry.id)
+            })
           }
-          if (deferredNativeInput) continue
           if (snapshot.claimed.some((entry) => entry.payload.kind === "shell" || entry.payload.kind === "command"))
             continue
 
@@ -4025,31 +3302,11 @@ const layer = Layer.effect(
             )
               continue
             yield* runtime.cooperativeBoundary(sessionID, true)
-            if (yield* queue.workerHeld(sessionID).pipe(Effect.orDie)) {
-              const pause = yield* runtime.cooperativeBoundary(sessionID)
-              yield* releaseNativeSteers()
-              if (pause === "waiting") {
-                yield* Effect.sleep("25 millis")
-                continue
-              }
-              workerSuspended.add(sessionID)
-              break
-            }
             if (!recovery && !reconcile && !manualRecovery && !lastAssistant.error && (yield* advanceQueue(sessionID)))
               continue
             break
           }
 
-          if (yield* queue.workerHeld(sessionID).pipe(Effect.orDie)) {
-            const pause = yield* runtime.cooperativeBoundary(sessionID)
-            yield* releaseNativeSteers()
-            if (pause === "waiting") {
-              yield* Effect.sleep("25 millis")
-              continue
-            }
-            workerSuspended.add(sessionID)
-            break
-          }
           if (snapshot.retired) break
           const pause = yield* runtime.cooperativeBoundary(sessionID)
           if (pause === "paused") break
@@ -4076,24 +3333,15 @@ const layer = Layer.effect(
               },
             }
           step++
-          if (
-            step === 1 &&
-            process.env.OPENCODE_MANAGED_PROFILE !== "1" &&
-            !session.parentID &&
-            Session.isDefaultTitle(session.title)
-          )
-            yield* sessions.startTitle(
-              sessionID,
-              title({ session, ...lastUser.model, history: msgs }).pipe(
-                withInstanceActivity,
-                Effect.catchCause((cause) =>
-                  Cause.hasInterrupts(cause)
-                    ? Effect.interrupt
-                    : Effect.logWarning("Session title generation failed", { sessionID, cause }),
-                ),
-              ),
-            )
-          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID).pipe(Effect.orDie)
+          if (step === 1 && process.env.OPENCODE_MANAGED_PROFILE !== "1")
+            yield* title({
+              session,
+              modelID: lastUser.model.modelID,
+              providerID: lastUser.model.providerID,
+              history: msgs,
+            }).pipe(Effect.ignore, withInstanceActivity, Effect.forkIn(scope))
+
+          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
           const task = tasks.pop()
 
           if (task?.type === "subtask") {
@@ -4102,21 +3350,9 @@ const layer = Layer.effect(
           }
 
           if (task?.type === "compaction") {
-            const compactionParent = msgs.findLast(
-              (message) =>
-                message.info.role === "user" &&
-                message.parts.some((part) => part.type === "compaction" && part.id === task.id),
-            )
-            if (!compactionParent || compactionParent.info.role !== "user")
-              throw new Error("Compaction request message was not found in history")
-            const steers = new Set(
-              (yield* queue.list(sessionID).pipe(Effect.orDie)).items.flatMap((entry) =>
-                workerSteerIDs.has(entry.id) && entry.messageID ? [entry.messageID] : [],
-              ),
-            )
             const result = yield* compaction.process({
-              messages: msgs.map((message) => (steers.has(message.info.id) ? { ...message, parts: [] } : message)),
-              parentID: compactionParent.info.id,
+              messages: msgs,
+              parentID: lastUser.id,
               sessionID,
               auto: task.auto,
               overflow: task.overflow,
@@ -4192,7 +3428,7 @@ const layer = Layer.effect(
             tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
             modelID: model.id,
             providerID: model.providerID,
-            time: { created: Math.max(Date.now(), lastUser.time.created + 1) },
+            time: { created: Date.now() },
             sessionID,
           }
           const finalizeFailedAssistant = (cause: Cause.Cause<unknown>) =>
@@ -4247,21 +3483,6 @@ const layer = Layer.effect(
             const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
             const promptOps = yield* ops()
-            const beforeTool = () =>
-              runtime
-                .withDurableAdmission(
-                  db.transaction(
-                    () =>
-                      Effect.gen(function* () {
-                        const held = yield* db.get<{ worker_held: number }>(sql`
-                          SELECT worker_held FROM session_queue_state WHERE session_id = ${sessionID}`)
-                        if (held?.worker_held) return false
-                        return !(yield* SessionCooperativePause.active(database, sessionID))
-                      }),
-                    { behavior: "immediate" },
-                  ),
-                )
-                .pipe(Effect.orDie)
 
             const tools = yield* SessionTools.resolve({
               agent,
@@ -4286,7 +3507,6 @@ const layer = Layer.effect(
                   auto: true,
                   sourceUserMessageID: lastUser.id,
                 }),
-              beforeTool,
               executionFence,
               managedRuntime: runtime,
             }).pipe(
@@ -4303,7 +3523,6 @@ const layer = Layer.effect(
             if (lastUser.format?.type === "json_schema") {
               tools["StructuredOutput"] = createStructuredOutputTool({
                 schema: lastUser.format.schema,
-                beforeTool: () => Effect.runPromise(beforeTool()),
                 onSuccess(output) {
                   structured = output
                 },
@@ -4415,30 +3634,7 @@ const layer = Layer.effect(
                 db.transaction(
                   () =>
                     Effect.gen(function* () {
-                      const held = yield* db.get<{ worker_held: number }>(sql`
-                        SELECT worker_held FROM session_queue_state WHERE session_id = ${sessionID}`)
-                      if (held?.worker_held) return "stopped" as const
-                      if (yield* SessionCooperativePause.active(database, sessionID)) return "paused" as const
-                      const executionID = yield* state.workerExecution(sessionID)
-                      if (workerSteerIDs.size > 0) {
-                        if (!executionID) return "stopped" as const
-                        const ids = [...workerSteerIDs]
-                        const claimed = yield* db
-                          .select({ id: SessionQueueTable.id })
-                          .from(SessionQueueTable)
-                          .where(
-                            and(
-                              eq(SessionQueueTable.session_id, sessionID),
-                              eq(SessionQueueTable.delivery, "steer"),
-                              eq(SessionQueueTable.worker_execution_id, executionID),
-                              eq(SessionQueueTable.state, "claimed"),
-                              inArray(SessionQueueTable.id, ids),
-                            ),
-                          )
-                          .all()
-                          .pipe(Effect.orDie)
-                        if (claimed.length !== ids.length) return "stopped" as const
-                      }
+                      if (yield* SessionCooperativePause.active(database, sessionID)) return false
                       if (!recovery && !manualRecovery && !reconcile && (yield* ownsQueue(sessionID)) &&
                         !(yield* SessionHandoffRecovery.heldAny(database, session.parentID ? [sessionID, session.parentID] : [sessionID])) &&
                         !(yield* RuntimeRetirement.lookup(database, sessionID, session.parentID))) {
@@ -4462,7 +3658,7 @@ const layer = Layer.effect(
                         })
                       if (membership?.enrolled && membership.epochSequence > 0)
                         yield* SessionHandoffControl.preparedAssistant(database, membership, msg.id, lastUser.id)
-                      return "ready" as const
+                      return true
                     }),
                   { behavior: "immediate" },
                 ),
@@ -4472,7 +3668,7 @@ const layer = Layer.effect(
                   if (admitted.watchNotifications) msg.watchNotifications = admitted.watchNotifications
                 })),
                 Effect.uninterruptible,
-                Effect.catchTag("RuntimeDrainingError", () => Effect.succeed("paused" as const)),
+                Effect.catchTag("RuntimeDrainingError", () => Effect.succeed(false)),
                 Effect.orDie,
               )
             // Authorize outside the lifecycle lock. Retry only for newly arrived IDs,
@@ -4484,73 +3680,7 @@ const layer = Layer.effect(
                 if (result !== "retry") return result
               }
             })
-            if (dispatch === "paused") return "continue" as const
-            if (dispatch === "stopped") {
-              workerSteerIDs.clear()
-              return "continue" as const
-            }
-            let workerSteersDelivered = false
-            let workerQueueChanged = false
-            let dispatchBlocked: "hold" | "pause" | undefined
-            let providerDispatched = false
-            const dispatchTransaction = () =>
-              db.transaction(
-                () =>
-                  Effect.gen(function* () {
-                    dispatchBlocked = undefined
-                    const held = yield* db.get<{ worker_held: number }>(sql`
-                      SELECT worker_held FROM session_queue_state WHERE session_id = ${sessionID}`)
-                      if (held?.worker_held) {
-                      dispatchBlocked = "hold"
-                      yield* queue.releaseUnstartedSteers(
-                        sessionID,
-                        snapshot.claimed
-                          .filter(
-                            (entry) =>
-                              entry.delivery === "steer" &&
-                              !entry.workerExecutionID &&
-                              !startedNativeSteers.has(entry.id),
-                          )
-                          .map((entry) => entry.id),
-                      ).pipe(Effect.orDie)
-                      workerQueueChanged = true
-                      return false
-                    }
-                    if (yield* SessionCooperativePause.active(database, sessionID)) {
-                      dispatchBlocked = "pause"
-                      return false
-                    }
-                    if (workerSteerIDs.size === 0 || workerSteersDelivered) return true
-                    const executionID = yield* state.workerExecution(sessionID)
-                    if (!executionID) {
-                      dispatchBlocked = "hold"
-                      return false
-                    }
-                    workerSteersDelivered = yield* queue
-                      .dispatchWorkerSteers(sessionID, [...workerSteerIDs], executionID)
-                      .pipe(Effect.orDie)
-                    if (!workerSteersDelivered) {
-                      dispatchBlocked = "hold"
-                      return false
-                    }
-                    workerQueueChanged = true
-                    return true
-                  }),
-                { behavior: "immediate" },
-              )
-            const beforeDispatch = () =>
-              Effect.gen(function* () {
-                const allowed = yield* runtime.withDurableAdmission(dispatchTransaction()).pipe(Effect.orDie)
-                if (workerQueueChanged) {
-                  yield* notifyQueue(sessionID).pipe(Effect.orDie)
-                  workerQueueChanged = false
-                }
-                if (!allowed)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({
-                    message: dispatchBlocked === "pause" ? "Session is paused" : "Worker is held",
-                  })
-                providerDispatched = true
-              })
+            if (!dispatch) return "continue" as const
             const result = yield* handle
               .process({
                 user: lastUser,
@@ -4570,60 +3700,16 @@ const layer = Layer.effect(
                   ? {
                       expectedSelection: action.selection,
                       onDispatch: () =>
-                        runtime
-                          .withDurableAdmission(
-                            db.transaction(
-                              () =>
-                                Effect.gen(function* () {
-                                  const allowed = yield* dispatchTransaction()
-                                  if (!allowed) return false
-                                  yield* SessionHandoffControl.normalizedDispatch(
-                                    database,
-                                    action,
-                                    msg.id,
-                                    lastUser.id,
-                                  ).pipe(Effect.orDie)
-                                  return true
-                                }),
-                              { behavior: "immediate" },
-                            ),
-                          )
-                          .pipe(
-                            Effect.tap((allowed) =>
-                              allowed
-                                ? Effect.sync(() => (providerDispatched = true))
-                                : Effect.fail(
-                                    new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" }),
-                                  ),
-                            ),
-                            Effect.catchTag("RuntimeDrainingError", (error) => {
-                              dispatchBlocked ??= "hold"
-                              return Effect.fail(error)
-                            }),
-                            Effect.catchTag("SqlError", Effect.die),
-                            Effect.tap(() =>
-                              workerQueueChanged
-                                ? notifyQueue(sessionID).pipe(
-                                    Effect.tap(() => Effect.sync(() => (workerQueueChanged = false))),
-                                    Effect.asVoid,
-                                  )
-                                : Effect.void,
-                            ),
-                          ),
+                        SessionHandoffControl.normalizedDispatch(database, action, msg.id, lastUser.id).pipe(
+                          Effect.orDie,
+                        ),
                       onUnsupportedDispatch: () =>
                         SessionHandoffControl.unsupportedDispatch(database, action).pipe(Effect.orDie),
                     }
-                  : { beforeDispatch }),
+                  : {}),
                 toolChoice: format.type === "json_schema" ? "required" : undefined,
               })
               .pipe(RuntimeLifecycle.withRecoveryPhase("provider-turn"))
-
-            if (dispatchBlocked) {
-              if (!providerDispatched) yield* sessions.removeMessage({ sessionID, messageID: msg.id })
-              if (workerSteerIDs.size > 0 && dispatchBlocked !== "pause") workerSteerIDs.clear()
-              return "continue" as const
-            }
-            if (workerSteersDelivered) workerSteerIDs.clear()
 
             if (structured !== undefined) {
               handle.message.structured = structured
@@ -4733,7 +3819,6 @@ const layer = Layer.effect(
         effect.pipe(
           Effect.onExit((exit) => {
             if (executionFence === undefined) return Effect.void
-            if (workerSuspended.delete(sessionID)) return Effect.void
             const owner = {
               ownerLineage: runtime.identity.lineage,
               ownerInstance: runtime.identity.instance,
@@ -4777,19 +3862,12 @@ const layer = Layer.effect(
               }
               if (Exit.isFailure(exit) || recovery || reconcile || manualRecovery || flush.get(sessionID)?.size === 0)
                 flush.delete(sessionID)
-              if (Exit.isFailure(exit))
-                yield* queue.abandon(sessionID).pipe(
-                  Effect.catchIf(
-                    (error) => error.reason === "archived" || error.reason === "not_found" || error.reason === "scope",
-                    () => Effect.void,
-                  ),
-                  Effect.orDie,
-                )
+              if (Exit.isFailure(exit)) yield* queue.abandon(sessionID).pipe(Effect.orDie)
               if (Exit.isSuccess(exit) && (recovery || reconcile || manualRecovery))
                 yield* queue.blockForRecovery(sessionID).pipe(Effect.orDie)
             }),
           ),
-        ).pipe(Effect.orDie),
+        ),
       // Runner owns this lease, independently of the interruptible caller waiting on enqueue.
       (
         effect,
@@ -4802,7 +3880,7 @@ const layer = Layer.effect(
         managedChildAuthorization,
       ) =>
         process.env.OPENCODE_MANAGED_PROFILE !== "1"
-          ? effect.pipe(Effect.orDie)
+          ? effect
           : Effect.acquireUseRelease(
               Effect.gen(function* () {
                 const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
@@ -4821,9 +3899,9 @@ const layer = Layer.effect(
                       ? releaseInterrupted(sessionID, admission.fence)
                       : runtime.release(sessionID, admission.fence),
                   ),
-              ),
-              ).pipe(Effect.orDie),
-            )
+                ),
+            ),
+    )
 
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
@@ -4832,279 +3910,6 @@ const layer = Layer.effect(
         input.sessionID,
         lastAssistant(input.sessionID),
         runLoop(input.sessionID, input.recovery, input.reconcile, input.manualRecovery, false, input.executionFence),
-      )
-    })
-
-    const workerResume = Effect.fn("SessionPrompt.workerResume")(function* (sessionID: SessionID, version: number) {
-      yield* Effect.uninterruptibleMask(() =>
-        Effect.gen(function* () {
-          const key = `${sessionID}:${version}`
-          const pending = workerResumes.get(key)
-          if (pending) {
-            const result = yield* Deferred.await(pending)
-            if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
-            return result.value
-          }
-          const completion = yield* Deferred.make<
-            Exit.Exit<void, SessionQueue.QueueError | RuntimeLifecycle.RuntimeDrainingError>
-          >()
-          workerResumes.set(key, completion)
-          const exit = yield* Effect.exit(
-            Effect.gen(function* () {
-              const resumed = yield* queue.workerResume(sessionID, version)
-              if (!resumed.attempt) return
-              const control = yield* queue.workerControl(sessionID).pipe(Effect.orDie)
-              if (control.failedPromptID && control.failedPromptID === control.promptID) {
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                if ((yield* queue.list(sessionID).pipe(Effect.orDie)).items.length > 0)
-                  yield* wakeQueue(sessionID).pipe(Effect.forkIn(scope, { startImmediately: true }))
-                return
-              }
-              if (yield* state.workerShell(sessionID)) {
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                yield* wakeQueue(sessionID)
-                return
-              }
-              const messages = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
-              const execution = yield* db.get<{ state: string; desired_active: number }>(sql`
-                SELECT state, desired_active FROM runtime_execution WHERE session_id = ${sessionID}`).pipe(Effect.orDie)
-              if (execution?.state === "cancelled" && !execution.desired_active) {
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                return
-              }
-              const latestUser = messages.findLast((message) => message.info.role === "user")
-              const priorAssistant = messages.findLast((message) => message.info.role === "assistant")
-              const priorInfo = priorAssistant?.info.role === "assistant" ? priorAssistant.info : undefined
-              const priorToolCalls =
-                priorInfo &&
-                priorAssistant?.parts.some(
-                  (part) =>
-                    part.type === "tool" &&
-                    !part.metadata?.providerExecuted &&
-                    !isOrphanedInterruptedTool(part) &&
-                    !(part.tool === "StructuredOutput" && priorInfo.structured !== undefined),
-                )
-              const priorStructuredComplete = priorInfo && isStructuredOutputComplete(priorInfo)
-              const priorSettled =
-                latestUser?.info.role === "user" &&
-                priorInfo?.parentID === latestUser.info.id &&
-                priorInfo.time.completed &&
-                !priorInfo.error &&
-                (priorStructuredComplete ||
-                  (!!priorInfo.finish &&
-                    !["tool-calls", "unknown"].includes(priorInfo.finish) &&
-                    !priorToolCalls))
-              if (
-                execution?.state === "completed" &&
-                priorSettled &&
-                !(yield* state.workerActive(sessionID)) &&
-                (yield* status.get(sessionID)).type === "idle"
-              ) {
-                const pending = yield* queue.list(sessionID).pipe(Effect.orDie)
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                if (pending.items.length > 0)
-                  yield* wakeQueue(sessionID).pipe(Effect.forkIn(scope, { startImmediately: true }))
-                return
-              }
-              if (
-                latestUser?.info.role === "user" &&
-                priorAssistant?.info.role === "assistant" &&
-                priorAssistant.info.parentID === latestUser.info.id &&
-                priorAssistant.info.error &&
-                priorAssistant.info.time.completed
-              ) {
-                const pending = yield* queue.list(sessionID).pipe(Effect.orDie)
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                if (pending.items.length > 0) yield* wakeQueue(sessionID).pipe(Effect.forkIn(scope, { startImmediately: true }))
-                return
-              }
-              const cancelled = yield* db.get<{ state: string; desired_active: number }>(sql`
-                SELECT state, desired_active FROM runtime_execution WHERE session_id = ${sessionID}`).pipe(Effect.orDie)
-              if (
-                cancelled?.state === "cancelled" &&
-                !cancelled.desired_active &&
-                !(yield* state.workerActive(sessionID)) &&
-                (yield* status.get(sessionID)).type === "idle" &&
-                !(yield* queue.workerUnsettled(sessionID).pipe(Effect.orDie))
-              ) {
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                return
-              }
-              if (!messages.length) {
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                yield* wakeQueue(sessionID, false, false, false, true)
-                return
-              }
-              if (yield* state.workerShell(sessionID)) {
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                return
-              }
-              const lastUser = messages.findLast((message) => message.info.role === "user")
-              const latestAssistant = messages.findLast((message) => message.info.role === "assistant")
-              const queuedShell =
-                lastUser?.info.role === "user"
-                  ? yield* db
-                      .get(sql`SELECT 1 FROM session_queue WHERE session_id = ${sessionID}
-                        AND message_id = ${lastUser.info.id} AND delivery IN ('queue','steer')
-                        AND json_extract(payload, '$.kind') = 'shell' LIMIT 1`)
-                      .pipe(Effect.orDie)
-                  : undefined
-              if (
-                lastUser?.info.role === "user" &&
-                !queuedShell &&
-                lastUser.parts.some(
-                  (part) =>
-                    part.type === "text" &&
-                    part.synthetic &&
-                    part.text === "The following tool was executed by the user",
-                ) &&
-                latestAssistant?.info.role === "assistant" &&
-                latestAssistant.info.parentID === lastUser.info.id &&
-                (!latestAssistant.info.finish || latestAssistant.info.finish === "stop") &&
-                !latestAssistant.info.error &&
-                latestAssistant.info.time.completed &&
-                latestAssistant.parts.some(
-                  (part) => part.type === "tool" && part.tool === ShellID.ToolID && part.state.status === "completed",
-                )
-              ) {
-                const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                if (!ready)
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                yield* wakeQueue(sessionID)
-                return
-              }
-              if (lastUser?.info.role === "user") {
-                const control = yield* queue.workerControl(sessionID).pipe(Effect.orDie)
-                if (control.failedPromptID === lastUser.info.id) {
-                  const ready = yield* queue.workerResumeReady(sessionID, version).pipe(Effect.orDie)
-                  if (!ready)
-                    return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                  return
-                }
-              }
-              const current = yield* sessions.get(sessionID).pipe(Effect.orDie)
-              const admission = yield* runtime.admit(
-                {
-                  sessionID,
-                  directory: current.directory,
-                  parentSessionID: current.parentID,
-                  manualRecovery: true,
-                  allowParkedRecovery: true,
-                  rejectCancelled: true,
-                },
-                { noWait: true },
-              )
-              const releaseAdmission = admission.manualRecovery
-                ? releaseInterrupted(sessionID, admission.fence)
-                : runtime.release(sessionID, admission.fence)
-              const ready = yield* queue.workerResumeReady(sessionID, version).pipe(
-                Effect.onExit((exit) => (Exit.isFailure(exit) ? releaseAdmission : Effect.void)),
-              )
-                if (!ready) {
-                  yield* releaseAdmission
-                  return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker resume was superseded" })
-                }
-                let started = false
-                const continueSession = Effect.acquireUseRelease(
-                  Effect.succeed(admission),
-                  (admitted) =>
-                    Effect.gen(function* () {
-                      const active = yield* state.workerActive(sessionID)
-                      const run = () => {
-                        started = true
-                        return state.ensureRunning(
-                          sessionID,
-                          lastAssistant(sessionID),
-                          runLoop(
-                          sessionID,
-                          admitted.manualRecovery,
-                          admitted.manualRecovery,
-                          admitted.manualRecovery,
-                          false,
-                            admitted.fence,
-                          ),
-                        )
-                      }
-                      const result = yield* run()
-                      if (active && !(yield* state.workerActive(sessionID))) {
-                        const history = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
-                        const queued = yield* queue.list(sessionID).pipe(Effect.orDie)
-                        const user = history.findLast((message) => message.info.role === "user")
-                        const assistant = history.findLast((message) => message.info.role === "assistant")
-                        const terminalFailure =
-                          user?.info.role === "user" &&
-                          assistant?.info.role === "assistant" &&
-                          assistant.info.parentID === user.info.id &&
-                          Boolean(assistant.info.error) &&
-                          Boolean(assistant.info.time.completed)
-                        if (terminalFailure) {
-                          if (queued.items.length > 0)
-                            yield* wakeQueue(sessionID).pipe(Effect.forkIn(scope, { startImmediately: true }))
-                          return result
-                        }
-                        const assistantInfo = assistant?.info.role === "assistant" ? assistant.info : undefined
-                        const hasToolCalls =
-                          assistantInfo &&
-                          assistant?.parts.some(
-                            (part) =>
-                              part.type === "tool" &&
-                              !part.metadata?.providerExecuted &&
-                              !isOrphanedInterruptedTool(part) &&
-                              !(part.tool === "StructuredOutput" && assistantInfo.structured !== undefined),
-                          )
-                        const structuredComplete =
-                          assistantInfo && isStructuredOutputComplete(assistantInfo)
-                        const settled =
-                          user?.info.role === "user" &&
-                          assistantInfo?.parentID === user.info.id &&
-                          assistantInfo.time.completed &&
-                          !assistantInfo.error &&
-                          (structuredComplete ||
-                            (!!assistantInfo.finish &&
-                              !["tool-calls", "unknown"].includes(assistantInfo.finish) &&
-                              !hasToolCalls))
-                        if (queued.items.length > 0 || !settled) return yield* run()
-                    }
-                    return result
-                  }),
-                  (admission, exit) =>
-                    Effect.gen(function* () {
-                      const rehold = Exit.isFailure(exit) && !started
-                        ? queue.workerResumeFailed(sessionID, version).pipe(Effect.orDie)
-                        : Effect.void
-                    const release =
-                      Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
-                        ? releaseInterrupted(sessionID, admission.fence)
-                        : runtime.release(sessionID, admission.fence)
-                    yield* recordWatchFailure(sessionID, admission.fence, exit).pipe(
-                      Effect.ensuring(rehold.pipe(Effect.ensuring(release))),
-                    )
-                  }),
-              )
-              yield* continueSession.pipe(Effect.forkIn(scope, { startImmediately: true }))
-            }),
-          )
-          workerResumes.delete(key)
-          yield* Deferred.succeed(completion, exit)
-          if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause)
-          return exit.value
-        }),
       )
     })
 
@@ -5174,9 +3979,6 @@ const layer = Layer.effect(
     const shell = Effect.fn("SessionPrompt.shell")(function* (input: ShellInput) {
       requireUnmanagedShell()
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-      if (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie))
-        return yield* new Session.BusyError({ sessionID: input.sessionID })
-      let held = false
       return yield* Effect.acquireUseRelease(
         runtime.admit({
           sessionID: input.sessionID,
@@ -5187,7 +3989,7 @@ const layer = Layer.effect(
         (admission) =>
           Effect.gen(function* () {
             const ready = yield* Latch.make()
-            const result = yield* state.startShell(
+            return yield* state.startShell(
               input.sessionID,
               lastAssistant(input.sessionID),
               shellImpl(input, ready, undefined, (messageID, code) =>
@@ -5205,9 +4007,6 @@ const layer = Layer.effect(
                         : `Shell command exited with status ${code}. Inspect session history for output.`,
                   })
                 }),
-                () => {
-                  held = true
-                },
               ).pipe(
                 Effect.onExit((exit) =>
                   Effect.gen(function* () {
@@ -5220,8 +4019,6 @@ const layer = Layer.effect(
               ),
               ready,
             )
-            if (held) return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-            return result
           }),
         (admission, exit) =>
           recordWatchFailure(input.sessionID, admission.fence, exit).pipe(
@@ -5230,37 +4027,10 @@ const layer = Layer.effect(
       )
     })
 
-    const releaseUnstartedNativeSteers = Effect.fnUntraced(function* (sessionID: SessionID, except?: string) {
-      const entries = yield* queue.list(sessionID).pipe(Effect.orDie)
-      yield* queue
-        .releaseUnstartedSteers(
-          sessionID,
-          entries.items
-            .filter(
-              (entry) =>
-                entry.id !== except &&
-                (entry.payload.kind === "shell" || entry.payload.kind === "command"),
-            )
-            .map((entry) => entry.id),
-        )
-        .pipe(Effect.orDie)
-    })
-
     const command = Effect.fn("SessionPrompt.command")(function* (
       input: CommandInput,
       delivery?: SessionQueueV1.Entry,
     ) {
-      if (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie)) {
-        if (delivery?.delivery === "steer")
-          yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-        if (delivery?.delivery === "queue")
-          yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-        yield* releaseUnstartedNativeSteers(
-          input.sessionID,
-          delivery?.delivery === "steer" ? delivery.id : undefined,
-        )
-        return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-      }
       if (delivery) return yield* commandImpl(input, delivery)
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       let released = false
@@ -5299,17 +4069,6 @@ const layer = Layer.effect(
       delivery?: SessionQueueV1.Entry,
       handoff?: Effect.Effect<void>,
     ) {
-      if (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie)) {
-        if (delivery?.delivery === "steer")
-          yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-        if (delivery?.delivery === "queue")
-          yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-        yield* releaseUnstartedNativeSteers(
-          input.sessionID,
-          delivery?.delivery === "steer" ? delivery.id : undefined,
-        )
-        return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-      }
       const reservation = ulid()
       yield* SessionHandoffEnrollment.reserve(database, input.sessionID, reservation).pipe(Effect.orDie)
       yield* Effect.addFinalizer(() =>
@@ -5358,65 +4117,15 @@ const layer = Layer.effect(
       }
 
       const shellMatches = ConfigMarkdown.shell(template)
-      let shellStarted = false
       if (shellMatches.length > 0) {
         requireUnmanagedShell()
-        const admitted = yield* runtime.withDurableAdmission(
-          db.transaction(
-            () =>
-              Effect.gen(function* () {
-                const held = yield* db.get<{ worker_held: number }>(sql`
-                  SELECT worker_held FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-                if (held?.worker_held) {
-                  if (delivery?.delivery === "steer")
-                    yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                  if (delivery?.delivery === "queue")
-                    yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                  return false
-                }
-                return true
-              }),
-            { behavior: "immediate" },
-          ),
-        ).pipe(Effect.orDie)
-        if (!admitted) return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
         const cfg = yield* config.get()
         const sh = Shell.preferred(cfg.shell)
         const results = yield* Effect.forEach(
           shellMatches,
           ([, cmd]) =>
             Effect.gen(function* () {
-              if (!(yield* runtime.beforeTurn(input.sessionID))) {
-                if (yield* queue.workerHeld(input.sessionID).pipe(Effect.orDie))
-                  return { allowed: false as const, output: "" }
-                return yield* Effect.interrupt
-              }
-              const allowed = yield* runtime.withDurableAdmission(
-                db.transaction(
-                  () =>
-                    Effect.gen(function* () {
-                      const held = yield* db.get<{ worker_held: number }>(sql`
-                        SELECT worker_held FROM session_queue_state WHERE session_id = ${input.sessionID}`)
-                      if (held?.worker_held) {
-                        if (!shellStarted && delivery?.delivery === "steer")
-                          yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                        if (!shellStarted && delivery?.delivery === "queue")
-                          yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                        return false
-                      }
-                      if (!shellStarted && delivery) {
-                        const started = yield* queue.markSideEffectStarted(input.sessionID, delivery.id).pipe(
-                          Effect.orDie,
-                        )
-                        if (!started) return false
-                      }
-                      return true
-                    }),
-                  { behavior: "immediate" },
-                ),
-              ).pipe(Effect.orDie)
-              if (!allowed) return { allowed: false as const, output: "" }
-              shellStarted = true
+              if (!(yield* runtime.beforeTurn(input.sessionID))) return yield* Effect.interrupt
               const handle = yield* spawner.spawn(
                 ChildProcess.make(cmd, {
                   shell: sh,
@@ -5428,22 +4137,12 @@ const layer = Layer.effect(
               )
               const output = yield* Stream.mkString(Stream.decodeText(handle.stdout))
               yield* handle.exitCode
-                return { allowed: true as const, output }
+              return output
             }).pipe(Effect.scoped, Effect.orDie),
-          { concurrency: 1 },
+          { concurrency: "unbounded" },
         )
-        if (results.some((result) => !result.allowed)) {
-          if (shellStarted && delivery) yield* queue.markUncertain(input.sessionID, delivery.id).pipe(Effect.orDie)
-          if (!shellStarted && delivery?.delivery === "queue")
-            yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-          yield* releaseUnstartedNativeSteers(
-            input.sessionID,
-            shellStarted && delivery?.delivery === "steer" ? delivery.id : undefined,
-          )
-          return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker is held" })
-        }
         let index = 0
-        template = template.replace(bashRegex, () => results[index++].output)
+        template = template.replace(bashRegex, () => results[index++])
       }
       template = template.trim()
 
@@ -5521,26 +4220,8 @@ const layer = Layer.effect(
             : undefined,
           noReply: delivery ? true : undefined,
         },
-        shellStarted ? { workerCommandStarted: true } : undefined,
+        undefined,
         delivery,
-      ).pipe(
-          Effect.catchTag("RuntimeDrainingError", (error) =>
-            Effect.gen(function* () {
-              if (shellMatches.length === 0) {
-                if (delivery?.delivery === "steer")
-                  yield* queue.releaseUnstartedSteers(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-                if (delivery?.delivery === "queue")
-                  yield* queue.releaseUnstartedQueue(input.sessionID, [delivery.id]).pipe(Effect.orDie)
-              }
-              if (shellStarted && delivery)
-                yield* queue.markUncertain(input.sessionID, delivery.id).pipe(Effect.orDie)
-              yield* releaseUnstartedNativeSteers(
-                input.sessionID,
-                shellStarted && delivery?.delivery === "steer" ? delivery.id : undefined,
-              )
-            return yield* Effect.fail(error)
-          }),
-        ),
       )
       yield* events.publish(Command.Event.Executed, {
         name: input.command,
@@ -5560,7 +4241,6 @@ const layer = Layer.effect(
       cancel,
       prompt,
       loop,
-      workerResume,
       recover,
       shell,
       command,
@@ -5654,7 +4334,6 @@ export type CommandInput = Schema.Schema.Type<typeof CommandInput>
 /** @internal Exported for testing */
 export function createStructuredOutputTool(input: {
   schema: Record<string, any>
-  beforeTool?: () => Promise<boolean>
   onSuccess: (output: unknown) => void
 }): AITool {
   // Remove $schema property if present (not needed for tool input)
@@ -5665,8 +4344,6 @@ export function createStructuredOutputTool(input: {
     inputSchema: jsonSchema(toolSchema as JSONSchema7),
     async execute(args) {
       // AI SDK validates args against inputSchema before calling execute()
-      if (input.beforeTool && !(await input.beforeTool()))
-        return { output: "Worker is held; structured output was not accepted.", title: "Structured Output", metadata: { stopped: true } }
       input.onSuccess(args)
       return {
         output: "Structured output captured successfully.",

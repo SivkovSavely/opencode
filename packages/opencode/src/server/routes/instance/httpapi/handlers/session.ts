@@ -1,5 +1,4 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
-import { randomUUID } from "node:crypto"
 import path from "node:path"
 import { realpath } from "node:fs/promises"
 import { Agent } from "@/agent/agent"
@@ -51,7 +50,6 @@ import {
   ShellPayload,
   SummarizePayload,
   UpdatePayload,
-  WorkerAction,
 } from "../groups/session"
 import {
   ConflictError,
@@ -603,202 +601,6 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return HttpApiSchema.NoContent.make()
     })
 
-    const worker = Effect.fn("SessionHttpApi.worker")(function* (ctx: { params: { sessionID: SessionID } }) {
-      yield* requireSession(ctx.params.sessionID)
-      const current = yield* session.get(ctx.params.sessionID).pipe(Effect.orDie)
-      if (current.parentID)
-        return yield* new ConflictError({
-          resource: ctx.params.sessionID,
-          message: "Worker controls require a root session",
-        })
-      yield* queueScope(ctx.params.sessionID)
-      yield* runState.reconcileWorkerSteers(ctx.params.sessionID)
-      const { snapshot, held, version, promptID: savedPromptID } = yield* queueSvc
-        .workerSnapshot(ctx.params.sessionID)
-        .pipe(Effect.mapError(queueError(ctx.params.sessionID)))
-      const active = yield* runState.workerActive(ctx.params.sessionID)
-      const promptID = active
-        ? (yield* runState.workerPromptID(ctx.params.sessionID)) ?? savedPromptID
-        : null
-      const messages = yield* session
-        .messages({ sessionID: ctx.params.sessionID, limit: 1 })
-        .pipe(
-          Effect.mapError(
-            () => new SessionNotFoundError({ sessionID: ctx.params.sessionID, message: "Session not found" }),
-          ),
-        )
-      return {
-        active,
-        promptID,
-        head: messages.at(-1)?.info.id ?? null,
-        held,
-        stopping: held && (yield* workerStopping(ctx.params.sessionID, active, snapshot)),
-        version,
-      }
-    })
-
-    const workerControl = Effect.fn("SessionHttpApi.workerControl")(function* (ctx: {
-      params: { sessionID: SessionID }
-      payload: typeof WorkerAction.Type
-    }) {
-      const sessionID = ctx.params.sessionID
-      yield* requireSession(sessionID)
-      const current = yield* session.get(sessionID).pipe(Effect.orDie)
-      if (current.parentID)
-        return yield* new ConflictError({ resource: sessionID, message: "Worker controls require a root session" })
-      yield* queueScope(sessionID)
-      yield* runState.reconcileWorkerSteers(sessionID)
-      const snapshot = yield* queueScope(sessionID)
-      const active = yield* runState.workerActive(sessionID)
-      const savedControl = yield* queueSvc.workerControl(sessionID).pipe(Effect.mapError(queueError(sessionID)))
-      const promptID = active ? (yield* runState.workerPromptID(sessionID)) ?? savedControl.promptID : null
-      if (ctx.payload.action === "stop") {
-        const held = yield* queueSvc
-          .workerHold(sessionID, true, ctx.payload.version)
-          .pipe(Effect.mapError(queueError(sessionID)))
-        const currentActive = yield* runState.workerActive(sessionID)
-        return { status: (yield* workerStopping(sessionID, currentActive, held.snapshot)) ? "stopping" : "held" }
-      }
-      if (ctx.payload.action === "resume") {
-        yield* promptSvc.workerResume(sessionID, ctx.payload.version).pipe(
-          Effect.catchTag("SessionQueueError", (error) => Effect.fail(queueError(sessionID)(error))),
-          Effect.catchTag(
-            "RuntimeDrainingError",
-            () => Effect.fail(new ConflictError({ resource: sessionID, message: "Worker resume could not be admitted" })),
-          ),
-        )
-        return { status: "resumed" }
-      }
-      if (ctx.payload.action === "nudge") {
-        const control = yield* queueSvc.workerControl(sessionID).pipe(Effect.mapError(queueError(sessionID)))
-        const unsettled = yield* workerUnsettled(sessionID, active, snapshot)
-        const messages = yield* session
-          .messages({ sessionID, limit: 1 })
-          .pipe(Effect.mapError(() => new SessionNotFoundError({ sessionID, message: "Session not found" })))
-        const head = messages.at(-1)?.info.id ?? null
-        if (
-          unsettled ||
-          control.held ||
-          snapshot.paused ||
-          snapshot.items.length > 0 ||
-          head !== ctx.payload.head ||
-          Date.now() >= ctx.payload.expiresAt
-        )
-          return yield* new ConflictError({
-            resource: sessionID,
-            message: "Worker nudge admission precondition failed",
-          })
-        const admission = yield* Deferred.make<void, RuntimeLifecycle.RuntimeDrainingError | SessionPrompt.InputError>()
-        yield* promptSvc
-          .prompt(
-            {
-              ...ctx.payload.prompt,
-              sessionID,
-              parts: ctx.payload.prompt.parts.map((part) => ({ ...part, id: undefined })),
-            },
-            { admission, workerNudge: { head, expiresAt: ctx.payload.expiresAt } },
-          )
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.gen(function* () {
-                yield* Deferred.fail(
-                  admission,
-                  new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker nudge admission failed" }),
-                )
-                yield* Effect.logError("worker nudge failed", { sessionID, cause })
-              }),
-            ),
-            Effect.forkIn(scope, { startImmediately: true }),
-          )
-        yield* Deferred.await(admission).pipe(
-          Effect.mapError((error) =>
-            error._tag === "PromptInputError"
-              ? new InvalidRequestError({ message: error.message })
-              : new ConflictError({ resource: sessionID, message: error.message }),
-          ),
-        )
-        return { status: "delivered" }
-      }
-      if (active !== ctx.payload.active)
-        return yield* new ConflictError({ resource: sessionID, message: "Worker execution is no longer steerable" })
-      const control = savedControl
-      if (control.held)
-        return yield* new ConflictError({ resource: sessionID, message: "Worker execution is no longer steerable" })
-      if (!promptID)
-        return yield* new ConflictError({ resource: sessionID, message: "Active worker prompt was not found" })
-      const rootMessage = yield* MessageV2.get({ sessionID, messageID: MessageID.make(promptID) }).pipe(
-        Effect.mapError(
-          () => new ConflictError({ resource: sessionID, message: "Active worker prompt was not found" }),
-        ),
-      )
-      if (rootMessage.info.role !== "user")
-        return yield* new ConflictError({ resource: sessionID, message: "Active worker prompt was not found" })
-      const admission = yield* Deferred.make<void, RuntimeLifecycle.RuntimeDrainingError | SessionPrompt.InputError>()
-      yield* promptSvc
-        .prompt(
-          {
-            sessionID,
-            messageID: MessageID.make(`msg_worker_steer_${randomUUID()}`),
-            noReply: true,
-            agent: rootMessage.info.agent,
-            parts: [{ type: "text", text: ctx.payload.text }],
-            model: rootMessage.info.model,
-            variant: rootMessage.info.model.variant,
-            format: rootMessage.info.format,
-            system: rootMessage.info.system,
-          },
-          { admission, workerSteer: { executionID: active, version: control.version } },
-        )
-        .pipe(
-          Effect.catchCause((cause) =>
-            Effect.gen(function* () {
-              yield* Deferred.fail(
-                admission,
-                new RuntimeLifecycle.RuntimeDrainingError({ message: "Worker steer admission failed" }),
-              )
-              yield* Effect.logError("worker steer failed", { sessionID, cause })
-            }),
-          ),
-          Effect.forkIn(scope, { startImmediately: true }),
-        )
-      yield* Deferred.await(admission).pipe(
-        Effect.mapError((error) =>
-          error._tag === "PromptInputError"
-            ? new InvalidRequestError({ message: error.message })
-            : new ConflictError({ resource: sessionID, message: error.message }),
-        ),
-      )
-      return { status: "scheduled" }
-    })
-
-    const workerStopping = Effect.fn("SessionHttpApi.workerStopping")(function* (
-      sessionID: SessionID,
-      active: string | null,
-      snapshot: SessionQueueV1.Snapshot,
-    ) {
-      return (yield* workerUnsettled(sessionID, active, snapshot)) || (yield* session.titlePending(sessionID))
-    })
-
-    const workerUnsettled = Effect.fn("SessionHttpApi.workerUnsettled")(function* (
-      sessionID: SessionID,
-      active: string | null,
-      snapshot: SessionQueueV1.Snapshot,
-    ) {
-      if (yield* queueSvc.workerUnsettled(sessionID).pipe(Effect.mapError(queueError(sessionID)))) return true
-      const status = yield* statusSvc.get(sessionID)
-      if (active || status.type !== "idle" || snapshot.items.length > 0) return true
-      const pending = [...(yield* session.children(sessionID))]
-      const visited = new Set<SessionID>()
-      while (pending.length) {
-        const child = pending.pop()!
-        if (visited.has(child.id)) continue
-        visited.add(child.id)
-        if ((yield* statusSvc.get(child.id)).type !== "idle") return true
-        pending.push(...(yield* session.children(child.id)))
-      }
-      return false
-    })
-
     const queueError = (sessionID: SessionID) => (error: SessionQueue.QueueError) => {
       if (error.reason === "not_found") return new SessionNotFoundError({ sessionID, message: error.message })
       if (error.reason === "scope") return new ForbiddenError({ message: error.message })
@@ -848,9 +650,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
               Effect.mapError((error) =>
                 error._tag === "SessionQueueError"
                   ? queueError(ctx.params.sessionID)(error)
-                  : error._tag === "RuntimeDrainingError"
-                    ? new ConflictError({ resource: ctx.params.sessionID, message: error.message })
-                    : new InvalidRequestError({ message: error.message }),
+                  : new InvalidRequestError({ message: error.message }),
               ),
             ),
         ),
@@ -992,8 +792,6 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("summarize", summarize)
       .handle("prompt", prompt)
       .handle("promptAsync", promptAsync)
-      .handle("worker", worker)
-      .handle("workerControl", workerControl)
       .handle("queueList", queueList)
       .handle("queueSubmit", queueSubmit)
       .handle("queueUpdate", queueUpdate)

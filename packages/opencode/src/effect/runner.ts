@@ -8,8 +8,7 @@ export interface Runner<A, E = never> {
   readonly ensureRunning: (work: Effect.Effect<A, E>) => Effect.Effect<A, E>
   readonly enqueue: <E2 = never>(
     work: Effect.Effect<A, E>,
-    prepare?: (active: boolean, idle: boolean) => Effect.Effect<void, E2>,
-    onAdmitted?: Effect.Effect<void>,
+    prepare?: (active: boolean) => Effect.Effect<void, E2>,
   ) => Effect.Effect<A, E | E2>
   readonly startIfIdle: (
     work: Effect.Effect<A, E, Scope.Scope>,
@@ -270,37 +269,29 @@ export const make = <A, E = never>(
       }),
     ).pipe(RecoveryTrace.phase("runner.admission", { kind: "permit", waiter: "runner" }), Effect.flatten)
 
-  const enqueue = <E2 = never>(
-    work: Effect.Effect<A, E>,
-    prepare?: (active: boolean, idle: boolean) => Effect.Effect<void, E2>,
-    onAdmitted?: Effect.Effect<void>,
-  ) =>
-    Effect.gen(function* () {
-      const done = yield* SynchronizedRef.modifyEffect(
-        ref,
-        Effect.fnUntraced(function* (st) {
-          if (prepare) yield* prepare(st._tag === "Running" || st._tag === "RunningQueued", st._tag === "Idle")
-          const pending = {
-            id: next(),
-            done: yield* Deferred.make<A, E | Cancelled | Interrupted>(),
-            work,
-          } satisfies PendingHandle<A, E>
-          if (st._tag === "Idle") {
-            const run = yield* startRun(pending.work, pending.done)
-            return [awaitDone(pending.done), { _tag: "Running", run }] as const
-          }
-          if (st._tag === "Running")
-            return [awaitDone(pending.done), { _tag: "RunningQueued", run: st.run, queue: [pending] }] as const
-          if (st._tag === "RunningQueued")
-            return [awaitDone(pending.done), { ...st, queue: [...st.queue, pending] }] as const
-          if (st._tag === "Shell")
-            return [awaitDone(pending.done), { _tag: "ShellThenRun", shell: st.shell, run: pending, queue: [] }] as const
+  const enqueue = <E2 = never>(work: Effect.Effect<A, E>, prepare?: (active: boolean) => Effect.Effect<void, E2>) =>
+    SynchronizedRef.modifyEffect(
+      ref,
+      Effect.fnUntraced(function* (st) {
+        if (prepare) yield* prepare(st._tag === "Running" || st._tag === "RunningQueued")
+        const pending = {
+          id: next(),
+          done: yield* Deferred.make<A, E | Cancelled | Interrupted>(),
+          work,
+        } satisfies PendingHandle<A, E>
+        if (st._tag === "Idle") {
+          const run = yield* startRun(pending.work, pending.done)
+          return [awaitDone(pending.done), { _tag: "Running", run }] as const
+        }
+        if (st._tag === "Running")
+          return [awaitDone(pending.done), { _tag: "RunningQueued", run: st.run, queue: [pending] }] as const
+        if (st._tag === "RunningQueued")
           return [awaitDone(pending.done), { ...st, queue: [...st.queue, pending] }] as const
-        }),
-      )
-      if (onAdmitted) yield* onAdmitted
-      return yield* done
-    })
+        if (st._tag === "Shell")
+          return [awaitDone(pending.done), { _tag: "ShellThenRun", shell: st.shell, run: pending, queue: [] }] as const
+        return [awaitDone(pending.done), { ...st, queue: [...st.queue, pending] }] as const
+      }),
+    ).pipe(Effect.flatten)
 
   const admit = <B, E2>(prepare: (active: boolean) => Effect.Effect<B, E2>) =>
     SynchronizedRef.modifyEffect(ref, (st) =>
