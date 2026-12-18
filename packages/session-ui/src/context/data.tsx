@@ -46,6 +46,7 @@ type Data = {
 }
 
 export type NavigateToSessionFn = (sessionID: string) => void
+export type OpenSessionTabFn = (sessionID: string) => void
 
 export type SessionHrefFn = (sessionID: string) => string
 
@@ -56,6 +57,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     directory: string
     sessionID?: string
     onNavigateToSession?: NavigateToSessionFn
+    onOpenSessionTab?: OpenSessionTabFn
     onSessionHref?: SessionHrefFn
   }) => {
     return {
@@ -69,6 +71,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         return props.sessionID
       },
       navigateToSession: props.onNavigateToSession,
+      openSessionTab: props.onOpenSessionTab,
       sessionHref: props.onSessionHref,
     }
   },

@@ -166,7 +166,15 @@
   [data-slot="basic-tool-tool-action"] {
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    min-width: 0;
+    max-width: 40%;
     flex-shrink: 0;
+
+    .subagent-link {
+      overflow-wrap: anywhere;
+    }
   }
 }
 

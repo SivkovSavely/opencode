@@ -1,10 +1,12 @@
-import { createEffect, For, Match, on, onCleanup, onMount, Show, Switch, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, For, Match, on, onCleanup, onMount, Show, Switch, type Accessor, type JSX } from "solid-js"
 import { animate, type AnimationPlaybackControls } from "motion"
 import { useI18n } from "@opencode-ai/ui/context/i18n"
 import { createStore } from "solid-js/store"
 import { Collapsible } from "@opencode-ai/ui/collapsible"
 import type { IconProps } from "@opencode-ai/ui/icon"
 import { TextShimmer } from "@opencode-ai/ui/text-shimmer"
+import { useData } from "../context"
+import { toolSessionIDs } from "./tool-session"
 
 export type TriggerTitle = {
   title: string
@@ -248,7 +250,7 @@ export function BasicTool(props: BasicToolProps) {
                       </Show>
                     </Show>
                   </div>
-                  <Show when={!pending() && title().action}>
+                  <Show when={title().action}>
                     <span data-slot="basic-tool-tool-action">{title().action}</span>
                   </Show>
                 </div>
@@ -387,10 +389,27 @@ export function GenericTool(props: {
   status?: string
   hideDetails?: boolean
   input?: Record<string, unknown>
+  metadata?: Record<string, unknown>
+  output?: string
   rawDetails?: () => JSX.Element
   deferContent?: boolean
 }) {
   const i18n = useI18n()
+  const data = useData()
+  const sessions = createMemo(() =>
+    toolSessionIDs({ input: props.input, metadata: props.metadata, output: props.output }).flatMap((id) => {
+      const href = data.sessionHref?.(id)
+      if (!href) return []
+      return [{ id, href }]
+    }),
+  )
+  const navigate = (event: MouseEvent, id: string) => {
+    event.stopPropagation()
+    if (!data.openSessionTab) return
+    if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    event.preventDefault()
+    data.openSessionTab(id)
+  }
 
   return (
     <BasicTool
@@ -400,10 +419,33 @@ export function GenericTool(props: {
         title: i18n.t("ui.basicTool.called", { tool: props.tool }),
         subtitle: label(props.input),
         args: args(props.input),
+        action: sessions().length ? (
+          <For each={sessions()}>
+            {(session) => (
+              <a
+                class="clickable subagent-link"
+                href={session.href}
+                onClick={(event) => navigate(event, session.id)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" && event.key !== " ") return
+                  if (event.key === "Enter" && (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) return
+                  if (!data.openSessionTab) return
+                  event.stopPropagation()
+                  event.preventDefault()
+                  data.openSessionTab?.(session.id)
+                }}
+              >
+                {session.id}
+              </a>
+            )}
+          </For>
+        ) : undefined,
       }}
       hideDetails={props.hideDetails}
       rawDetails={props.rawDetails}
       deferContent={props.deferContent}
+      separateDetailsTrigger={sessions().length > 0}
+      detailsTriggerLabel={`${i18n.t("ui.tool.rawDetails.request")} / ${i18n.t("ui.tool.rawDetails.response")}`}
     />
   )
 }

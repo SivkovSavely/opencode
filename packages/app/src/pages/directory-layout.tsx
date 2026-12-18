@@ -12,6 +12,8 @@ import { Schema } from "effect"
 import type { ServerConnection } from "@/context/server"
 import { sessionHref } from "@/utils/session-route"
 import { useServerSync } from "@/context/server-sync"
+import { useTabs } from "@/context/tabs"
+import { useServer } from "@/context/server"
 
 export function DirectoryDataProvider(
   props: ParentProps<{
@@ -25,6 +27,9 @@ export function DirectoryDataProvider(
   const params = useParams()
   const sync = useSync()
   const serverSync = useServerSync()
+  const tabs = useTabs()
+  const server = useServer()
+  let openSessionRequest = 0
   const directory = () => (typeof props.directory === "function" ? props.directory() : props.directory)
   const slug = createMemo(() => base64Encode(directory()))
   const href = (sessionID: string) => {
@@ -65,6 +70,21 @@ export function DirectoryDataProvider(
           directory={directory}
           sessionID={params.id}
           onNavigateToSession={(sessionID: string) => navigate(href(sessionID))}
+          onOpenSessionTab={async (sessionID: string) => {
+            const request = ++openSessionRequest
+            const lineage =
+              serverSync().session.lineage.peek(sessionID) ??
+              (await serverSync().session.lineage.resolve(sessionID).catch(() => undefined))
+            if (request !== openSessionRequest) return
+            if (!lineage) {
+              navigate(href(sessionID))
+              return
+            }
+            const rootID = lineage.root.id
+            const tab = tabs.addSessionTab({ server: props.server?.() ?? server.key, sessionId: rootID })
+            tabs.select(tab)
+            if (rootID !== sessionID) navigate(href(sessionID))
+          }}
           onSessionHref={href}
         >
           <LocalProvider>{props.children}</LocalProvider>

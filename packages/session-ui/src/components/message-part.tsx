@@ -69,6 +69,7 @@ import { formatTimestamp, formatToolTimestamp } from "./timestamp"
 import { SessionProgressIndicatorV2 } from "../v2/components/session-progress-indicator-v2"
 import { RawToolDetails, rawToolRequest, rawToolResponse } from "./raw-tool-details"
 import { ShellOutput } from "./shell-output"
+import { sessionControlID, taskModelDetails } from "./tool-session"
 
 async function writeClipboard(text: string): Promise<boolean> {
   const body = typeof document === "undefined" ? undefined : document.body
@@ -1507,6 +1508,8 @@ export interface ToolProps {
   metadata: Record<string, any>
   tool: string
   sessionID?: string
+  parentModel?: string
+  parentVariant?: string
   output?: string
   status?: string
   hideDetails?: boolean
@@ -1665,12 +1668,12 @@ PART_MAPPING["tool"] = function ToolPartDisplay(props) {
                     href={taskHref()}
                     rawDetails={rawDetails()}
                     onSubtitleClick={(event) => {
-                      if (!data.navigateToSession) return
+                      if (!data.openSessionTab) return
                       if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
                       const id = taskId()
                       if (!id) return
                       event.preventDefault()
-                      data.navigateToSession(id)
+                      data.openSessionTab(id)
                     }}
                   />
                 )
@@ -1685,6 +1688,8 @@ PART_MAPPING["tool"] = function ToolPartDisplay(props) {
                 metadata={partMetadata()}
                 // @ts-expect-error
                 output={part().state.output}
+                parentModel={props.message.role === "assistant" ? `${props.message.providerID}/${props.message.modelID}` : undefined}
+                parentVariant={props.message.role === "assistant" ? props.message.variant : undefined}
                 status={part().state.status}
                 hideDetails={props.hideDetails}
                 defaultOpen={props.defaultOpen}
@@ -2052,22 +2057,65 @@ ToolRegistry.register({
           ? props.input.description
           : (childSessionId() ?? (typeof props.metadata.sessionId === "string" ? props.metadata.sessionId : undefined))
       if (!value) return value
-      if (props.metadata.background === true) return `${value} (background)`
-      return value
+      const sessionID = childSessionId()
+      const child = data.store.session.find((item) => item.id === sessionID)
+      const messages = sessionID ? (data.store.message[sessionID] ?? []) : []
+      const assistant = messages.findLast((message) => message.role === "assistant")
+      const taskModel = props.metadata.model
+      const taskModelID =
+        taskModel &&
+        typeof taskModel === "object" &&
+        "providerID" in taskModel &&
+        typeof taskModel.providerID === "string" &&
+        "modelID" in taskModel &&
+        typeof taskModel.modelID === "string"
+          ? `${taskModel.providerID}/${taskModel.modelID}`
+          : undefined
+      const configured = typeof props.input.model === "string" ? props.input.model : undefined
+      const [configuredModel, configuredVariant] = configured?.split("#") ?? []
+      const modelID =
+        assistant?.role === "assistant"
+          ? `${assistant.providerID}/${assistant.modelID}`
+          : child?.model
+            ? `${child.model.providerID}/${child.model.id}`
+            : taskModelID ?? configuredModel
+      const variant =
+        assistant?.role === "assistant"
+          ? assistant.variant
+          : child?.model?.variant ??
+            (props.metadata.inheritVariant === true ? props.parentVariant : undefined) ??
+            (typeof props.metadata.variant === "string" ? props.metadata.variant : undefined) ??
+            props.input.variant ??
+            configuredVariant
+      const details = taskModelDetails({
+        parentModel: props.parentModel,
+        parentVariant: props.parentVariant,
+        model: modelID,
+        variant,
+        defaultVariant: i18n.t("ui.tool.session.defaultVariant"),
+      })
+      const separator = modelID?.indexOf("/") ?? -1
+      const providerID = separator < 0 ? undefined : modelID?.slice(0, separator)
+      const id = separator < 0 ? undefined : modelID?.slice(separator + 1)
+      const modelName =
+        providerID && id ? (data.store.provider?.all?.get(providerID)?.models?.[id]?.name ?? id) : modelID
+      const label = details.length ? [value, modelName, ...details.slice(modelID ? 1 : 0)].filter(Boolean).join(" · ") : value
+      if (props.metadata.background === true) return `${label} (background)`
+      return label
     })
     const running = createMemo(() => props.status === "pending" || props.status === "running")
 
     const href = createMemo(() => sessionLink(childSessionId(), data.sessionHref))
-    const clickable = createMemo(() => !!(childSessionId() && (data.navigateToSession || href())))
+    const clickable = createMemo(() => !!(childSessionId() && (data.openSessionTab || href())))
 
     const open = () => {
       const id = childSessionId()
       if (!id) return
-      data.navigateToSession?.(id)
+      data.openSessionTab?.(id)
     }
 
     const navigate = (event: MouseEvent) => {
-      if (!data.navigateToSession) return
+      if (!data.openSessionTab) return
       if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
       event.preventDefault()
       open()
@@ -2142,6 +2190,80 @@ ToolRegistry.register({
         onTriggerClick={navigate}
         onTriggerKeyDown={navigateKey}
       />
+    )
+  },
+})
+
+ToolRegistry.register({
+  name: "session_control",
+  render(props) {
+    const data = useData()
+    const i18n = useI18n()
+    const id = createMemo(() => sessionControlID({ input: props.input, metadata: props.metadata, output: props.output }))
+    const session = createMemo(() => data.store.session.find((item) => item.id === id()))
+    const busy = createMemo(() => {
+      const status = id() ? data.store.session_status[id()!] : undefined
+      return !!status && status.type !== "idle"
+    })
+    const model = createMemo(() => {
+      const selected = session()?.model
+      const assistant = (data.store.message[id() ?? ""] ?? []).findLast((message) => message.role === "assistant")
+      const requested = typeof props.input.model === "string" ? props.input.model.split("#") : []
+      const providerID = assistant?.role === "assistant" ? assistant.providerID : selected?.providerID
+      const modelID = assistant?.role === "assistant" ? assistant.modelID : selected?.id
+      const variant = assistant?.role === "assistant" ? assistant.variant : (selected?.variant ?? props.input.variant ?? requested[1])
+      const name =
+        providerID && modelID
+          ? (data.store.provider?.all?.get(providerID)?.models?.[modelID]?.name ?? modelID)
+          : requested[0]
+            ? requested[0]
+            : i18n.t("ui.tool.session.unknownModel")
+        return {
+          name,
+          variant:
+            modelID && typeof variant === "string" && variant
+              ? variant === "default"
+                ? i18n.t("ui.tool.session.defaultVariant")
+                : variant
+              : undefined,
+        }
+    })
+    const href = createMemo(() => sessionLink(id(), data.sessionHref))
+    const open = (event: MouseEvent) => {
+      if (!data.openSessionTab) return
+      if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+      event.preventDefault()
+      data.openSessionTab(id()!)
+    }
+    return (
+      <Show when={id()} fallback={<GenericTool {...props} />}>
+        <BasicTool
+          icon="task"
+          status={props.status}
+          trigger={{
+            title: i18n.t("ui.tool.session"),
+            subtitle: [
+              session()?.title ?? id(),
+              i18n.t(busy() ? "ui.tool.session.busy" : "ui.tool.session.idle"),
+              model().name,
+              model().variant,
+            ].filter(Boolean).join(" · "),
+          }}
+          triggerHref={href()}
+          clickable={!!data.openSessionTab}
+          onTriggerClick={open}
+          rawDetails={props.rawDetails}
+          separateDetailsTrigger
+          detailsTriggerLabel={`${i18n.t("ui.tool.rawDetails.request")} / ${i18n.t("ui.tool.rawDetails.response")}`}
+          defaultOpen={props.defaultOpen}
+          open={props.open}
+          onOpenChange={props.onOpenChange}
+          deferContent={props.deferContent}
+          forceOpen={props.forceOpen}
+          locked={props.locked}
+          hideDetails={props.hideDetails}
+        />
+      </Show>
     )
   },
 })
