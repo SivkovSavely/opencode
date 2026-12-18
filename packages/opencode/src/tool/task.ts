@@ -318,6 +318,7 @@ export const TaskTool = Tool.define(
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
 
       const runTask = Effect.fn("TaskTool.runTask")(function* () {
+        if (ctx.beforeTool && !(yield* ctx.beforeTool())) return yield* Effect.interrupt
         yield* taskDiagnostic("runTask started")
         // Model-authored text cannot grant file attachment or agent-mention authority.
         const parts = managed

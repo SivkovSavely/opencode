@@ -54,6 +54,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   promptOps: TaskPromptOps
   sessionControlOps?: SessionControlOps
   requestCompaction?: () => Effect.Effect<void>
+  beforeTool?: () => Effect.Effect<boolean>
   executionFence?: number
   managedRuntime?: Tool.Context["managedRuntime"]
 }) {
@@ -74,6 +75,13 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const activated = McpActivation.names(current.metadata)
   const truncate = yield* Truncate.Service
   const flags = yield* RuntimeFlags.Service
+  const beforeTool = input.beforeTool ?? (() => Effect.succeed(true))
+  const stopped = {
+    title: "Not executed",
+    metadata: { deferred: true },
+    output: "The worker was stopped before this tool could run.",
+    attachments: [],
+  }
 
   const context = (
     args: Record<string, unknown>,
@@ -87,6 +95,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     managedRuntime: input.managedRuntime,
     managedReadOnly,
     executionFence: input.executionFence,
+    beforeTool,
     extra: {
       model: input.model,
       bypassAgentCheck: input.bypassAgentCheck,
@@ -119,26 +128,29 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           tool: { messageID: input.processor.message.id, callID: options.toolCallId },
           ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
         }
-        // Delegation policy gates this Task call, rather than every descendant's Task policy.
-        if (req.permission === "task" || inheritedPolicies.length === 0) return yield* permission.ask(request)
-        for (const pattern of req.patterns) {
-          const decisions = [request.ruleset, ...inheritedPolicies].map((ruleset) =>
-            Permission.evaluate(req.permission, pattern, ruleset),
-          )
-          if (decisions.some((rule) => rule.action === "deny"))
-            return yield* new PermissionV1.DeniedError({ ruleset: decisions })
-          yield* permission.ask({
-            ...request,
-            patterns: [pattern],
-            ruleset: [
-              {
-                permission: req.permission,
-                pattern: "*",
-                action: decisions.some((rule) => rule.action === "ask") ? "ask" : "allow",
-              },
-            ],
-          })
+      // Delegation policy gates this Task call, rather than every descendant's Task policy.
+        if (req.permission === "task" || inheritedPolicies.length === 0) yield* permission.ask(request)
+        else {
+          for (const pattern of req.patterns) {
+            const decisions = [request.ruleset, ...inheritedPolicies].map((ruleset) =>
+              Permission.evaluate(req.permission, pattern, ruleset),
+            )
+            if (decisions.some((rule) => rule.action === "deny"))
+              return yield* new PermissionV1.DeniedError({ ruleset: decisions })
+            yield* permission.ask({
+              ...request,
+              patterns: [pattern],
+              ruleset: [
+                {
+                  permission: req.permission,
+                  pattern: "*",
+                  action: decisions.some((rule) => rule.action === "ask") ? "ask" : "allow",
+                },
+              ],
+            })
+          }
         }
+        if (!(yield* beforeTool())) return yield* Effect.interrupt
       }).pipe(Effect.orDie),
   })
 
@@ -164,6 +176,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         return run.promise(
           Effect.gen(function* () {
             const ctx = context(args, options, call)
+            if (!(yield* beforeTool())) return stopped
             const before = plugin.trigger(
               "tool.execute.before",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
@@ -171,7 +184,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { abortable: orchestration },
             )
             yield* orchestration ? before.pipe(Effect.timeout(sessionControlDeadline)) : before
-            const result = yield* item.execute(args, ctx)
+            if (!(yield* beforeTool())) return stopped
+            const result = yield* item.execute(args, ctx).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause)
+                  ? beforeTool().pipe(Effect.flatMap((allowed) => (allowed ? Effect.failCause(cause) : Effect.succeed(stopped))))
+                  : Effect.failCause(cause),
+              ),
+            )
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({
@@ -249,6 +269,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               const ctx = context(args, options, call)
               if (ctx.managedReadOnly && !ManagedWorkQueue.isReadOnly(item.name))
                 throw new Error("Managed read-only sessions cannot invoke mutating WorkQueue tools")
+              if (!(yield* beforeTool())) return stopped
               yield* ctx.ask({
                 permission: item.name,
                 patterns: ["*"],
@@ -256,6 +277,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 metadata: { project: policy.project, readOnly: ManagedWorkQueue.isReadOnly(item.name) },
               })
               options.abortSignal?.throwIfAborted()
+              if (!(yield* beforeTool())) return stopped
               const outcome = yield* runtime.runManagedCommand(
                 input.session.id,
                 (authorize) =>
@@ -343,17 +365,20 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             const permissionPatterns = parsed.server
               ? [`mcp:${parsed.server}:*`]
               : resourceServers.map((server) => `mcp:${server}:*`)
+            if (!(yield* beforeTool())) return stopped
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: MCP_RESOURCE_TOOLS.list, sessionID: ctx.sessionID, callID: opts.toolCallId },
               { args },
             )
+            if (!(yield* beforeTool())) return stopped
             yield* ctx.ask({
               permission: "read",
               metadata: parsed.server ? { server: parsed.server } : {},
               patterns: permissionPatterns,
               always: permissionPatterns,
             })
+            if (!(yield* beforeTool())) return stopped
 
             const resources = Object.values(yield* mcp.resources(parsed.server, activated))
             const filtered = resources
@@ -427,17 +452,20 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             const permissionPatterns = parsed.server
               ? [`mcp:${parsed.server}:*`]
               : resourceServers.map((server) => `mcp:${server}:*`)
+            if (!(yield* beforeTool())) return stopped
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: MCP_RESOURCE_TOOLS.listTemplates, sessionID: ctx.sessionID, callID: opts.toolCallId },
               { args },
             )
+            if (!(yield* beforeTool())) return stopped
             yield* ctx.ask({
               permission: "read",
               metadata: parsed.server ? { server: parsed.server } : {},
               patterns: permissionPatterns,
               always: permissionPatterns,
             })
+            if (!(yield* beforeTool())) return stopped
 
             const templates = Object.values(yield* mcp.resourceTemplates(parsed.server, activated))
             const filtered = templates
@@ -508,17 +536,20 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             if (!client.getServerCapabilities()?.resources) {
               throw new Error(`MCP server "${parsed.server}" does not support resources`)
             }
+            if (!(yield* beforeTool())) return stopped
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: MCP_RESOURCE_TOOLS.read, sessionID: ctx.sessionID, callID: opts.toolCallId },
               { args },
             )
+            if (!(yield* beforeTool())) return stopped
             yield* ctx.ask({
               permission: "read",
               metadata: { server: parsed.server, uri: parsed.uri },
               patterns: [`mcp:${parsed.server}:${parsed.uri}`],
               always: [`mcp:${parsed.server}:*`],
             })
+            if (!(yield* beforeTool())) return stopped
 
             const content = yield* mcp.readResource(parsed.server, parsed.uri, activated)
             if (!content) throw new Error(`Failed to read MCP resource: ${parsed.server}/${parsed.uri}`)
@@ -570,18 +601,40 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     item.inputSchema = jsonSchema(transformed)
     item.execute = (args, opts) => {
       const call = input.processor.toolCall(opts.toolCallId)
-      return run.promise(
-        Effect.gen(function* () {
-          const ctx = context(args, opts, call)
-          yield* plugin.trigger(
+        return run.promise(
+          Effect.gen(function* () {
+            const ctx = context(args, opts, call)
+            if (!(yield* beforeTool())) {
+              if (opts.abortSignal?.aborted) yield* call.complete(stopped)
+              return stopped
+            }
+            yield* plugin.trigger(
             "tool.execute.before",
             { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId },
             { args },
           )
-          const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.gen(function* () {
-            yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
-            return yield* Effect.promise(() => execute(args, opts))
-          }).pipe(
+          if (!(yield* beforeTool())) {
+            yield* plugin.trigger(
+              "tool.execute.after",
+              { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId, args },
+              stopped,
+            )
+            if (opts.abortSignal?.aborted) yield* call.complete(stopped)
+            return stopped
+          }
+          yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
+          if (!(yield* beforeTool())) {
+            yield* plugin.trigger(
+              "tool.execute.after",
+              { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId, args },
+              stopped,
+            )
+            if (opts.abortSignal?.aborted) yield* call.complete(stopped)
+            return stopped
+          }
+          const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.promise(() =>
+            execute(args, opts),
+          ).pipe(
             Effect.withSpan("Tool.execute", {
               attributes: {
                 "tool.name": key,

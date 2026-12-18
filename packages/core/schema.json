@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "032fcd7f-1144-4c8a-a551-74b0860c5aa4",
+  "id": "f6bc5530-fda1-4d1a-b5fb-d45f133c8816",
   "prevIds": [
-    "69ee487d-00d2-4c21-ab2f-8dd61d15852b"
+    "651016c5-41ab-4129-99f4-630c2db084c7"
   ],
   "ddl": [
     {
@@ -2146,6 +2146,56 @@
       "autoincrement": false,
       "default": "false",
       "generated": null,
+      "name": "worker_held",
+      "entityType": "columns",
+      "table": "session_queue_state"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "worker_version",
+      "entityType": "columns",
+      "table": "session_queue_state"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "worker_action",
+      "entityType": "columns",
+      "table": "session_queue_state"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "worker_prompt_id",
+      "entityType": "columns",
+      "table": "session_queue_state"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "worker_failed_prompt_id",
+      "entityType": "columns",
+      "table": "session_queue_state"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
       "name": "blocked",
       "entityType": "columns",
       "table": "session_queue_state"
@@ -2247,6 +2297,26 @@
       "default": null,
       "generated": null,
       "name": "message_id",
+      "entityType": "columns",
+      "table": "session_queue"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "worker_execution_id",
+      "entityType": "columns",
+      "table": "session_queue"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "side_effect_started",
       "entityType": "columns",
       "table": "session_queue"
     },

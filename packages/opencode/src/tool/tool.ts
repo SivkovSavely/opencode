@@ -44,6 +44,7 @@ export type Context<M extends Metadata = Metadata> = {
     Partial<Pick<RuntimeLifecycle.Interface, "authorizeChild">>
   managedReadOnly?: boolean
   executionFence?: number
+  beforeTool?: () => Effect.Effect<boolean>
   extra?: { [key: string]: unknown }
   messages: SessionV1.WithParts[]
   metadata(input: { title?: string; metadata?: M }): Effect.Effect<void>

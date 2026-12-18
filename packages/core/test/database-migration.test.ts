@@ -162,6 +162,46 @@ describe("DatabaseMigration", () => {
     )
   })
 
+  test("applies Whip worker-control migrations to an existing queue schema", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`CREATE TABLE session_queue_state (session_id text PRIMARY KEY, revision integer NOT NULL DEFAULT 0, paused integer NOT NULL DEFAULT 0, blocked integer NOT NULL DEFAULT 0)`)
+        yield* db.run(sql`CREATE TABLE session_queue (id text PRIMARY KEY, session_id text NOT NULL)`)
+        yield* db.run(sql`INSERT INTO session_queue_state (session_id, revision, paused, blocked) VALUES ('ses_existing', 4, 1, 0)`)
+        yield* db.run(sql`INSERT INTO session_queue (id, session_id) VALUES ('entry_existing', 'ses_existing')`)
+        const workerMigrations = migrations.slice(
+          migrations.findIndex((migration) => migration.id === "20261212003520_worker_control"),
+        )
+
+        yield* DatabaseMigration.applyOnly(db, workerMigrations)
+
+        const state = (yield* db.all<{ name: string }>(sql`PRAGMA table_info(session_queue_state)`)).map(
+          (column) => column.name,
+        )
+        const queue = (yield* db.all<{ name: string }>(sql`PRAGMA table_info(session_queue)`)).map(
+          (column) => column.name,
+        )
+        expect(state.filter((name) => name === "worker_version")).toHaveLength(1)
+        expect(state.filter((name) => name === "worker_prompt_id")).toHaveLength(1)
+        expect(state.filter((name) => name === "worker_failed_prompt_id")).toHaveLength(1)
+        expect(queue.filter((name) => name === "side_effect_started")).toHaveLength(1)
+        expect(
+          yield* db.get<{
+            revision: number
+            paused: number
+            worker_version: number
+            worker_prompt_id: string | null
+            worker_failed_prompt_id: string | null
+          }>(sql`SELECT revision, paused, worker_version, worker_prompt_id, worker_failed_prompt_id FROM session_queue_state WHERE session_id='ses_existing'`),
+        ).toEqual({ revision: 4, paused: 1, worker_version: 0, worker_prompt_id: null, worker_failed_prompt_id: null })
+        expect(
+          yield* db.get<{ side_effect_started: number }>(sql`SELECT side_effect_started FROM session_queue WHERE id='entry_existing'`),
+        ).toEqual({ side_effect_started: 0 })
+      }),
+    )
+  })
+
   test("rejects a non-empty database without a session table", async () => {
     await expect(
       run(

@@ -12224,6 +12224,139 @@ export type SessionPromptAsyncResponses = {
 
 export type SessionPromptAsyncResponse = SessionPromptAsyncResponses[keyof SessionPromptAsyncResponses]
 
+export type SessionWorkerData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/worker"
+}
+
+export type SessionWorkerErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * ForbiddenError
+   */
+  403: ForbiddenError
+  /**
+   * NotFoundError | SessionNotFoundError
+   */
+  404: NotFoundError | SessionNotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+}
+
+export type SessionWorkerError = SessionWorkerErrors[keyof SessionWorkerErrors]
+
+export type SessionWorkerResponses = {
+  /**
+   * Success
+   */
+  200: {
+    active: string | null
+    promptID: string | null
+    head: string | null
+    held: boolean
+    stopping: boolean
+    version: number
+  }
+}
+
+export type SessionWorkerResponse = SessionWorkerResponses[keyof SessionWorkerResponses]
+
+export type SessionWorkerControlData = {
+  body:
+    | {
+        action: "nudge"
+        head: string | null
+        expiresAt: number
+        prompt: {
+          model?: {
+            providerID: string
+            modelID: string
+          }
+          agent?: string
+          tools?: {
+            [key: string]: boolean
+          }
+          format?: OutputFormat
+          system?: string
+          variant?: string
+          selection?: {
+            inheritActive?: boolean
+            model?: {
+              providerID: string
+              modelID: string
+            }
+            variant?: string
+          }
+          parts: Array<TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput>
+        }
+      }
+    | {
+        action: "steer"
+        active: string
+        text: string
+      }
+    | {
+        action: "stop"
+        version: number
+      }
+    | {
+        action: "resume"
+        version: number
+      }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/worker"
+}
+
+export type SessionWorkerControlErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * ForbiddenError
+   */
+  403: ForbiddenError
+  /**
+   * NotFoundError | SessionNotFoundError
+   */
+  404: NotFoundError | SessionNotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+}
+
+export type SessionWorkerControlError = SessionWorkerControlErrors[keyof SessionWorkerControlErrors]
+
+export type SessionWorkerControlResponses = {
+  /**
+   * Success
+   */
+  200: {
+    status: string
+  }
+}
+
+export type SessionWorkerControlResponse = SessionWorkerControlResponses[keyof SessionWorkerControlResponses]
+
 export type SessionQueueListData = {
   body?: never
   path: {

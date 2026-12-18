@@ -41,6 +41,7 @@ export type StreamInput = {
   sessionID: string
   parentSessionID?: string
   model: Provider.Model
+  beforeDispatch?: () => Effect.Effect<void, unknown>
   expectedSelection?: LLMDispatchGuard.Selection
   // Per-attempt prepared witness, not proof of network start. Requires expectedSelection.
   onDispatch?: (selection: DispatchSelection) => Effect.Effect<void, unknown>
@@ -141,7 +142,7 @@ const live: Layer.Layer<
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system
       // and results sent back over the WebSocket.
-      const bridge = yield* EffectBridge.make()
+        const bridge = yield* EffectBridge.make()
       if (language instanceof GitLabWorkflowLanguageModel) {
         const workflowModel = language as GitLabWorkflowLanguageModel & {
           sessionID?: string
@@ -275,7 +276,9 @@ const live: Layer.Layer<
           })
           return {
             type: "native" as const,
-            stream: native.stream,
+            stream: input.beforeDispatch
+              ? Stream.unwrap(input.beforeDispatch().pipe(Effect.as(native.stream)))
+              : native.stream,
           }
         }
         yield* Effect.logInfo("llm runtime selected", {
@@ -304,6 +307,14 @@ const live: Layer.Layer<
       // LLMAISDK.toLLMEvents below normalizes fullStream parts for the processor.
       // Preserve the callback's typed cause across the SDK's Promise/error-event boundary.
       const dispatchFailure: { cause?: Cause.Cause<unknown> } = {}
+      const beforeDispatch = async () => {
+        if (!input.beforeDispatch) return
+        const exit = await bridge.promise(Effect.exit(Effect.suspend(input.beforeDispatch)))
+        if (Exit.isFailure(exit)) {
+          dispatchFailure.cause = exit.cause
+          throw new DispatchTransport.CallbackFailure()
+        }
+      }
       return {
         type: "ai-sdk" as const,
         dispatchFailure,
@@ -369,19 +380,24 @@ const live: Layer.Layer<
                   return args.params
                 },
                 async wrapStream({ params, doStream }) {
-                  if (!dispatchGuard) return doStream()
+                  if (!dispatchGuard) {
+                    await beforeDispatch()
+                    return doStream()
+                  }
                   const attempt = dispatchGuard.attempt(
                     params.providerOptions,
                     async () => {
                       const onDispatch = input.onDispatch
-                      if (!onDispatch) return
-                      const exit = await bridge.promise(
-                        Effect.exit(Effect.suspend(() => onDispatch(dispatchGuard.selection))),
-                      )
-                      if (Exit.isFailure(exit)) {
-                        dispatchFailure.cause = exit.cause
-                        throw new DispatchTransport.CallbackFailure()
+                      if (onDispatch) {
+                        const exit = await bridge.promise(
+                          Effect.exit(Effect.suspend(() => onDispatch(dispatchGuard.selection))),
+                        )
+                        if (Exit.isFailure(exit)) {
+                          dispatchFailure.cause = exit.cause
+                          throw new DispatchTransport.CallbackFailure()
+                        }
                       }
+                      await beforeDispatch()
                     },
                     (error) => {
                       dispatchFailure.cause = Cause.fail(error)

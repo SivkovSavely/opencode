@@ -299,6 +299,10 @@ import type {
   SessionUnshareResponses,
   SessionUpdateErrors,
   SessionUpdateResponses,
+  SessionWorkerControlErrors,
+  SessionWorkerControlResponses,
+  SessionWorkerErrors,
+  SessionWorkerResponses,
   SubtaskPartInput,
   SyncHistoryListErrors,
   SyncHistoryListResponses,
@@ -4999,6 +5003,117 @@ export class Session2 extends HeyApiClient {
     )
     return (options?.client ?? this.client).post<SessionPromptAsyncResponses, SessionPromptAsyncErrors, ThrowOnError>({
       url: "/session/{sessionID}/prompt_async",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Get worker control state
+   */
+  public worker<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionWorkerResponses, SessionWorkerErrors, ThrowOnError>({
+      url: "/session/{sessionID}/worker",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Control an OpenCode worker root
+   */
+  public workerControl<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      body:
+        | {
+            action: "nudge"
+            head: string | null
+            expiresAt: number
+            prompt: {
+              model?: {
+                providerID: string
+                modelID: string
+              }
+              agent?: string
+              tools?: {
+                [key: string]: boolean
+              }
+              format?: OutputFormat
+              system?: string
+              variant?: string
+              selection?: {
+                inheritActive?: boolean
+                model?: {
+                  providerID: string
+                  modelID: string
+                }
+                variant?: string
+              }
+              parts: Array<TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput>
+            }
+          }
+        | {
+            action: "steer"
+            active: string
+            text: string
+          }
+        | {
+            action: "stop"
+            version: number
+          }
+        | {
+            action: "resume"
+            version: number
+          }
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "body", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionWorkerControlResponses,
+      SessionWorkerControlErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/worker",
       ...options,
       ...params,
       headers: {

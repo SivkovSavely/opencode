@@ -678,6 +678,12 @@ export const ShellTool = Tool.define(
                   yield* ask(ctx, scan, params)
                 }),
               )
+              const stopped = {
+                title: "Not executed",
+                metadata: { shell: executionShell, output: "", exit: null, truncated: false },
+                output: "The worker was stopped before this tool could run.",
+              }
+              if (ctx.beforeTool && !(yield* ctx.beforeTool())) return stopped
 
               if (managed) {
                 if (!ctx.managedRuntime) throw new Error("Managed shell requires a tracked runtime")
@@ -760,12 +766,14 @@ export const ShellTool = Tool.define(
                 }
               }
 
+              const env = yield* shellEnv(ctx, cwd)
+              if (ctx.beforeTool && !(yield* ctx.beforeTool())) return stopped
               return yield* run(
                 {
                   shell,
                   command: params.command,
                   cwd,
-                  env: yield* shellEnv(ctx, cwd),
+                  env,
                   timeout,
                 },
                 ctx,

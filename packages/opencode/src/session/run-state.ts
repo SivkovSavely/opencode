@@ -5,15 +5,18 @@ import { Runner } from "@/effect/runner"
 import { BackgroundJob } from "@/background/job"
 import { Effect, Latch, Layer, Scope, Context, Option, Cause } from "effect"
 import { Session } from "./session"
-import { SessionID } from "./schema"
+import { MessageID, SessionID } from "./schema"
 import { SessionStatus } from "./status"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import { RecoveryTrace } from "@/diagnostics/recovery-trace"
+import { SessionQueue } from "./queue"
+import { randomUUID } from "node:crypto"
 
 export interface Interface {
   readonly admit: <E>(
     sessionID: SessionID,
-    prepare: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User | undefined, E>,
+    prepare: (active?: SessionV1.User["model"], executionID?: string) => Effect.Effect<SessionV1.User | undefined, E>,
+    options?: { executionID?: string; assignment?: boolean },
   ) => Effect.Effect<void, E>
   readonly withdraw: <E>(
     sessionID: SessionID,
@@ -21,7 +24,13 @@ export interface Interface {
     mutation: Effect.Effect<void, E>,
   ) => Effect.Effect<void, E>
   readonly observe: (sessionID: SessionID, parent: SessionV1.User, visible: ReadonlySet<string>) => Effect.Effect<void>
+  readonly beginExecution: (sessionID: SessionID, parentID: MessageID) => Effect.Effect<void>
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
+  readonly workerActive: (sessionID: SessionID) => Effect.Effect<string | null>
+  readonly workerPromptID: (sessionID: SessionID) => Effect.Effect<string | null>
+  readonly workerExecution: (sessionID: SessionID) => Effect.Effect<string | null>
+  readonly workerShell: (sessionID: SessionID) => Effect.Effect<"Shell" | "ShellThenRun" | null>
+  readonly reconcileWorkerSteers: (sessionID: SessionID) => Effect.Effect<void>
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
   readonly ensureRunning: (
     sessionID: SessionID,
@@ -32,7 +41,8 @@ export interface Interface {
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
     work: Effect.Effect<SessionV1.WithParts>,
-    prepare?: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User, E>,
+    prepare?: (active?: SessionV1.User["model"], idle?: boolean) => Effect.Effect<SessionV1.User, E>,
+    options?: { idle?: boolean; executionID?: string; assignment?: boolean; onAdmitted?: Effect.Effect<void> },
   ) => Effect.Effect<SessionV1.WithParts, E>
   readonly startIfIdle: (
     sessionID: SessionID,
@@ -46,7 +56,7 @@ export interface Interface {
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
     work: Effect.Effect<SessionV1.WithParts>,
     ready?: Latch.Latch,
-  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
+  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError | RuntimeLifecycle.RuntimeDrainingError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionRunState") {}
@@ -57,6 +67,7 @@ const layer = Layer.effect(
     const background = yield* BackgroundJob.Service
     const sessions = yield* Session.Service
     const status = yield* SessionStatus.Service
+    const queue = yield* SessionQueue.Service
     const runtime = Option.getOrElse(
       yield* Effect.serviceOption(RuntimeLifecycle.Service),
       () => RuntimeLifecycle.current() ?? RuntimeLifecycle.unavailable(),
@@ -67,7 +78,23 @@ const layer = Layer.effect(
         const scope = yield* Scope.Scope
         const runners = new Map<SessionID, Runner.Runner<SessionV1.WithParts>>()
         const selections = new Map<SessionID, SessionV1.User[]>()
-        const select = (parent: SessionV1.User) => {
+        const executions = new Map<SessionID, { id: string; activeID?: string }>()
+        const freshExecution = (sessionID: SessionID) => {
+          const next: { id: string; activeID?: string } = { id: randomUUID() }
+          executions.set(sessionID, next)
+          return next
+        }
+        const execution = (sessionID: SessionID) => {
+          const current = executions.get(sessionID)
+          if (current) return current
+          return freshExecution(sessionID)
+        }
+        const select = (parent: SessionV1.User, assignment = true) => {
+          const current =
+            assignment && runners.get(parent.sessionID)?.state._tag === "Idle"
+              ? freshExecution(parent.sessionID)
+              : execution(parent.sessionID)
+          if (assignment) current.activeID ??= parent.id
           const admitted = selections.get(parent.sessionID)
           if (admitted) admitted.push(parent)
           else selections.set(parent.sessionID, [parent])
@@ -81,7 +108,7 @@ const layer = Layer.effect(
             runners.clear()
           }),
         )
-        return { runners, selections, select, scope }
+        return { runners, selections, executions, execution, freshExecution, select, scope }
       }),
     )
 
@@ -92,8 +119,20 @@ const layer = Layer.effect(
       const next = Runner.make<SessionV1.WithParts>(data.scope, {
         onIdle: Effect.gen(function* () {
           if (next.busy) return
+          const executionID = data.executions.get(sessionID)?.id
           data.runners.delete(sessionID)
           data.selections.delete(sessionID)
+          data.executions.delete(sessionID)
+          if (executionID)
+            yield* queue
+              .discardWorkerSteers(sessionID, executionID)
+              .pipe(
+                Effect.catchIf(
+                  (error) => error.reason === "archived" || error.reason === "not_found" || error.reason === "scope",
+                  () => Effect.void,
+                ),
+                Effect.orDie,
+              )
           if (yield* runtime.isParked(sessionID)) {
             yield* status.set(sessionID, { type: "busy" })
             return
@@ -123,6 +162,41 @@ const layer = Layer.effect(
       if (existing?.busy) yield* busyError(sessionID)
     })
 
+    const workerActive = Effect.fn("SessionRunState.workerActive")(function* (sessionID: SessionID) {
+      const data = yield* InstanceState.get(state)
+      const current = data.runners.get(sessionID)
+      const runnerState = current?.state._tag
+      if (runnerState !== "Running" && runnerState !== "RunningQueued") return null
+      return data.executions.get(sessionID)?.id ?? null
+    })
+
+    const workerPromptID = Effect.fn("SessionRunState.workerPromptID")(function* (sessionID: SessionID) {
+      const data = yield* InstanceState.get(state)
+      const current = data.runners.get(sessionID)
+      const runnerState = current?.state._tag
+      if (runnerState !== "Running" && runnerState !== "RunningQueued") return null
+      return data.executions.get(sessionID)?.activeID ?? null
+    })
+
+    const workerExecution = Effect.fn("SessionRunState.workerExecution")(function* (sessionID: SessionID) {
+      const data = yield* InstanceState.get(state)
+      const current = data.runners.get(sessionID)
+      if (!current?.busy) return null
+      return data.executions.get(sessionID)?.id ?? null
+    })
+
+    const workerShell = Effect.fn("SessionRunState.workerShell")(function* (sessionID: SessionID) {
+      const current = (yield* runner(sessionID)).state._tag
+      return current === "Shell" || current === "ShellThenRun" ? current : null
+    })
+
+    const reconcileWorkerSteers = Effect.fn("SessionRunState.reconcileWorkerSteers")(function* (sessionID: SessionID) {
+      const current = yield* runner(sessionID)
+      yield* current.admit(() =>
+        current.busy ? Effect.void : queue.discardOrphanWorkerSteers(sessionID).pipe(Effect.orDie),
+      )
+    })
+
     const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID) {
       const pending = [sessionID]
       const cancelled = new Set<SessionID>()
@@ -135,6 +209,7 @@ const layer = Layer.effect(
         const existing = data.runners.get(current)
         if (existing) yield* existing.cancel
         else yield* status.set(current, { type: "idle" })
+        yield* sessions.cancelTitle(current)
         const children = yield* sessions.children(current)
         pending.push(...children.map((child) => child.id))
       }
@@ -146,7 +221,17 @@ const layer = Layer.effect(
       work: Effect.Effect<SessionV1.WithParts>,
     ) {
       yield* RecoveryTrace.event("runner.entry")
-      return yield* onCancellation((yield* runner(sessionID)).ensureRunning(work), onInterrupt)
+      const data = yield* InstanceState.get(state)
+      const saved = data.executions.has(sessionID)
+        ? undefined
+        : yield* queue.workerControl(sessionID).pipe(Effect.orDie)
+      const current = yield* runner(sessionID)
+      if (current.state._tag === "Idle" && !data.executions.has(sessionID)) {
+        const execution = data.freshExecution(sessionID)
+        execution.activeID = saved?.promptID ?? undefined
+      }
+      data.execution(sessionID)
+      return yield* onCancellation(current.ensureRunning(work), onInterrupt)
     })
 
     const activeModel = Effect.fn("SessionRunState.activeModel")(function* (sessionID: SessionID, active: boolean) {
@@ -186,20 +271,43 @@ const layer = Layer.effect(
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
       work: Effect.Effect<SessionV1.WithParts>,
-      prepare?: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User, E>,
+      prepare?: (active?: SessionV1.User["model"], idle?: boolean) => Effect.Effect<SessionV1.User, E>,
+      options?: { idle?: boolean; executionID?: string; assignment?: boolean; onAdmitted?: Effect.Effect<void> },
     ) {
       const data = yield* InstanceState.get(state)
+      let selected: SessionV1.User | undefined
+      let queued = false
       return yield* onCancellation(
         (yield* runner(sessionID)).enqueue(
-          work,
+          Effect.gen(function* () {
+            if (queued && selected && options?.assignment !== false) {
+              const execution = data.freshExecution(sessionID)
+              execution.activeID = selected.id
+              yield* queue.workerPromptSet(sessionID, selected.id).pipe(Effect.orDie)
+            }
+            return yield* work
+          }),
           prepare
-            ? (active) =>
-                activeModel(sessionID, active).pipe(
-                  Effect.flatMap(prepare),
-                  Effect.tap((parent) => Effect.sync(() => data.select(parent))),
-                  Effect.asVoid,
-                )
+            ? (active, idle) =>
+                options?.idle && !idle
+                  ? Effect.die(new Error("Worker execution changed before admission"))
+                  : activeModel(sessionID, active).pipe(
+                      Effect.flatMap(prepare),
+                      Effect.tap((parent) =>
+                        Effect.gen(function* () {
+                          yield* Effect.sync(() => {
+                            selected = parent
+                            queued = !idle && options?.assignment !== false
+                            data.select(parent, options?.assignment !== false)
+                          })
+                          if (idle && options?.assignment !== false)
+                            yield* queue.workerPromptSet(sessionID, parent.id).pipe(Effect.orDie)
+                        }),
+                      ),
+                      Effect.asVoid,
+                    )
             : undefined,
+          options?.onAdmitted,
         ),
         onInterrupt,
       )
@@ -207,15 +315,26 @@ const layer = Layer.effect(
 
     const admit = Effect.fn("SessionRunState.admit")(function* <E>(
       sessionID: SessionID,
-      prepare: (active?: SessionV1.User["model"]) => Effect.Effect<SessionV1.User | undefined, E>,
+      prepare: (active?: SessionV1.User["model"], executionID?: string) => Effect.Effect<SessionV1.User | undefined, E>,
+      options?: { executionID?: string; assignment?: boolean },
     ) {
       const data = yield* InstanceState.get(state)
       const current = yield* runner(sessionID)
-      yield* current.admit((active) =>
-        activeModel(sessionID, active).pipe(
-          Effect.flatMap(prepare),
-          Effect.tap((parent) => (parent ? Effect.sync(() => data.select(parent)) : Effect.void)),
-        ),
+      return yield* current.admit((active) =>
+        options?.executionID && (!active || data.executions.get(sessionID)?.id !== options.executionID)
+          ? Effect.die(new Error("Worker execution changed before admission"))
+          : activeModel(sessionID, active).pipe(
+              Effect.flatMap((model) => prepare(model, data.execution(sessionID).id)),
+              Effect.tap((parent) =>
+                parent
+                  ? Effect.sync(() => {
+                       data.select(parent, options?.assignment !== false)
+                       const execution = data.executions.get(sessionID)
+                       if (options?.assignment !== false && execution) execution.activeID ??= parent.id
+                    })
+                  : Effect.void,
+              ),
+            ),
       )
     })
 
@@ -247,12 +366,32 @@ const layer = Layer.effect(
     ) {
       const data = yield* InstanceState.get(state)
       const current = yield* runner(sessionID)
+      const saved = yield* queue.workerControl(sessionID).pipe(Effect.orDie)
       yield* current.admit(() =>
         Effect.sync(() => {
+          const execution = data.execution(sessionID)
+          execution.activeID ??= saved.promptID ?? parent.id
           const admitted = data.selections.get(sessionID) ?? []
           // Keep the observed parent as fallback for admissions made after this snapshot.
           const seen = admitted.findLastIndex((item) => visible.has(item.id))
           data.selections.set(sessionID, [parent, ...admitted.slice(seen + 1)])
+        }),
+      )
+    })
+
+    const beginExecution = Effect.fn("SessionRunState.beginExecution")(function* (
+      sessionID: SessionID,
+      parentID: MessageID,
+    ) {
+      const data = yield* InstanceState.get(state)
+      const current = yield* runner(sessionID)
+      yield* current.admit(() =>
+        Effect.gen(function* () {
+          yield* Effect.sync(() => {
+            const execution = data.freshExecution(sessionID)
+            execution.activeID = parentID
+          })
+          yield* queue.workerPromptSet(sessionID, parentID).pipe(Effect.orDie)
         }),
       )
     })
@@ -275,14 +414,34 @@ const layer = Layer.effect(
       prepare: Effect.Effect<boolean, never, Scope.Scope>,
       explicit?: boolean,
     ) {
-      return yield* (yield* runner(sessionID)).startIfIdle(work, prepare, explicit)
+      const data = yield* InstanceState.get(state)
+      const current = yield* runner(sessionID)
+      return yield* current.startIfIdle(
+        Effect.gen(function* () {
+          if (!data.executions.has(sessionID)) {
+            const saved = yield* queue.workerControl(sessionID).pipe(Effect.orDie)
+            const execution = data.freshExecution(sessionID)
+            execution.activeID = saved.promptID ?? undefined
+          }
+          data.execution(sessionID)
+          return yield* work
+        }),
+        prepare,
+        explicit,
+      )
     })
 
     return Service.of({
       admit,
       withdraw,
       observe,
+      beginExecution,
       assertNotBusy,
+      workerActive,
+      workerPromptID,
+      workerExecution,
+      workerShell,
+      reconcileWorkerSteers,
       cancel,
       ensureRunning,
       enqueue,
@@ -333,7 +492,7 @@ function busyError(sessionID: SessionID) {
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [BackgroundJob.node, Session.node, SessionStatus.node],
+  deps: [BackgroundJob.node, Session.node, SessionQueue.node, SessionStatus.node],
 })
 
 export * as SessionRunState from "./run-state"

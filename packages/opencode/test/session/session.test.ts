@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { EventV2 } from "@opencode-ai/core/event"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer, References } from "effect"
 import { Session as SessionNs } from "@/session/session"
 import { MessageV2 } from "../../src/session/message-v2"
 import { MessageID, PartID, type SessionID } from "../../src/session/schema"
@@ -654,6 +654,45 @@ describe("session bookmarks", () => {
 })
 
 describe("step-finish token propagation via event", () => {
+  it.instance("an automatic title preserves concurrent step-finish usage", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const chat = yield* session.create({})
+      const messageID = MessageID.ascending()
+      yield* session.updateMessage({
+        id: messageID,
+        sessionID: chat.id,
+        role: "user",
+        time: { created: Date.now() },
+        agent: "user",
+        model: { providerID: "test", modelID: "test" },
+      } as SessionV1.User)
+      const finish = () =>
+        session.updatePart({
+          id: PartID.ascending(),
+          messageID,
+          sessionID: chat.id,
+          type: "step-finish",
+          reason: "stop",
+          cost: 1,
+          tokens: { input: 20, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+        })
+      for (const [index, budget] of [8, 16, 32, 64, 128, 256, 512].entries()) {
+        yield* session.setTitle({ sessionID: chat.id, title: chat.title })
+        yield* Effect.all([session.setTitle({ sessionID: chat.id, title: "Generated", onlyDefault: true }), finish()], {
+          concurrency: "unbounded",
+        }).pipe(Effect.provideService(References.MaxOpsBeforeYield, budget))
+        const count = index + 1
+        expect(yield* session.get(chat.id)).toMatchObject({
+          title: "Generated",
+          cost: count,
+          tokens: { input: 20 * count, output: 5 * count },
+        })
+      }
+      yield* session.remove(chat.id)
+    }),
+  )
+
   it.instance(
     "non-zero tokens propagate through PartUpdated event",
     () =>

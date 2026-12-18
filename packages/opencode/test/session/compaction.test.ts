@@ -208,7 +208,10 @@ function fake(
       return msg
     },
     toolCall: () => ({ update: () => Effect.succeed(undefined), complete: () => Effect.void }),
-    process: Effect.fn("TestSessionProcessor.process")(() => Effect.succeed(result)),
+    process: Effect.fn("TestSessionProcessor.process")(function* (input) {
+      if (input.beforeDispatch) yield* input.beforeDispatch().pipe(Effect.orDie)
+      return result
+    }),
   } satisfies SessionProcessorModule.SessionProcessor.Handle
 }
 
@@ -309,11 +312,14 @@ function llm() {
     },
     llmLayer: Layer.succeed(
       LLM.Service,
-      LLM.Service.of({
-        stream: (input) => {
-          const item = queue.shift() ?? Stream.empty
+        LLM.Service.of({
+          stream: (input) => {
+            const item = queue.shift() ?? Stream.empty
           const stream = typeof item === "function" ? item(input) : item
-          return stream.pipe(Stream.mapEffect((event) => Effect.succeed(event)))
+          const events = stream.pipe(Stream.mapEffect((event) => Effect.succeed(event)))
+          return input.beforeDispatch
+            ? Stream.unwrap(input.beforeDispatch().pipe(Effect.as(events)))
+            : events
         },
       }),
     ),

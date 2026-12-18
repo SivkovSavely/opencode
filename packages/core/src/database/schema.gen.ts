@@ -340,6 +340,11 @@ export default {
           \`session_id\` text PRIMARY KEY,
           \`revision\` integer DEFAULT 0 NOT NULL,
           \`paused\` integer DEFAULT false NOT NULL,
+          \`worker_held\` integer DEFAULT false NOT NULL,
+          \`worker_version\` integer DEFAULT 0 NOT NULL,
+          \`worker_action\` text,
+          \`worker_prompt_id\` text,
+          \`worker_failed_prompt_id\` text,
           \`blocked\` integer DEFAULT false NOT NULL,
           \`restartable\` integer DEFAULT false NOT NULL,
           CONSTRAINT \`fk_session_queue_state_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
@@ -356,6 +361,8 @@ export default {
           \`submission\` text NOT NULL,
           \`origin\` text,
           \`message_id\` text,
+          \`worker_execution_id\` text,
+          \`side_effect_started\` integer DEFAULT false NOT NULL,
           \`owner\` text,
           \`time_created\` integer NOT NULL,
           CONSTRAINT \`fk_session_queue_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE

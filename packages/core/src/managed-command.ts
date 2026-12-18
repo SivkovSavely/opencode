@@ -204,8 +204,11 @@ export const admit = Effect.fn("ManagedCommand.admit")(function* (
 export const authorize = (database: Database.Interface, permit: Permit, open: () => void) =>
   database.db
     .transaction(
-      (tx) =>
-        Effect.gen(function* () {
+        (tx) =>
+          Effect.gen(function* () {
+          const worker = yield* tx.get<{ worker_held: number }>(sql`
+            SELECT worker_held FROM session_queue_state WHERE session_id = ${permit.rootSessionID}`)
+          if (worker?.worker_held) return false
           if (JSON.stringify(yield* boundary(tx, permit.sessionID)) !== permit.generation) return false
           const row = yield* tx.get(sql`
       UPDATE managed_command SET state = 'running', time_updated = ${Date.now()}

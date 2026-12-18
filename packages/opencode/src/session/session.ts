@@ -32,6 +32,7 @@ import type { SQL } from "drizzle-orm"
 import { PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
+import { SessionQueueTable } from "@opencode-ai/core/session/queue.sql"
 import type { InstanceContext } from "../project/instance-context"
 import { InstanceState } from "@/effect/instance-state"
 import { Snapshot } from "@/snapshot"
@@ -41,7 +42,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
-import { Effect, Layer, Option, Context, Schema, Types, Semaphore } from "effect"
+import { Effect, FiberMap, Layer, Option, Context, Schema, ScopedCache, Types, Semaphore } from "effect"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -442,7 +443,10 @@ export interface Interface {
   readonly fork: (input: { sessionID: SessionID; messageID?: MessageID }) => Effect.Effect<Info, NotFound>
   readonly touch: (sessionID: SessionID) => Effect.Effect<void>
   readonly get: (id: SessionID) => Effect.Effect<Info, NotFound>
-  readonly setTitle: (input: { sessionID: SessionID; title: string }) => Effect.Effect<void>
+  readonly setTitle: (input: { sessionID: SessionID; title: string; onlyDefault?: boolean }) => Effect.Effect<void>
+  readonly startTitle: (sessionID: SessionID, work: Effect.Effect<void>) => Effect.Effect<void>
+  readonly titlePending: (sessionID: SessionID) => Effect.Effect<boolean>
+  readonly cancelTitle: (sessionID: SessionID) => Effect.Effect<void>
   readonly setBookmarked: (input: { sessionID: SessionID; bookmarked: boolean }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
@@ -522,6 +526,19 @@ const layer: Layer.Layer<
     const background = yield* BackgroundJob.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
+    // Title work can outlive the foreground runner, but not the session or instance.
+    const titles = yield* InstanceState.make(() => FiberMap.make<SessionID, void, never>())
+    const startTitle: Interface["startTitle"] = Effect.fn("Session.startTitle")(function* (sessionID, work) {
+      yield* FiberMap.run(yield* InstanceState.get(titles), sessionID, work, { onlyIfMissing: true })
+    })
+    const titlePending = Effect.fn("Session.titlePending")(function* (sessionID: SessionID) {
+      return yield* FiberMap.has(yield* InstanceState.get(titles), sessionID)
+    })
+    const cancelTitle = Effect.fn("Session.cancelTitle")(function* (sessionID: SessionID) {
+      // Workspace cleanup can delete a session outside its owning instance.
+      for (const registry of yield* ScopedCache.values(titles.cache)) yield* FiberMap.remove(registry, sessionID)
+    })
+
     const mcpActivationLocks = new Map<string, Semaphore.Semaphore>()
     const mcpActivationLock = (sessionID: SessionID) => {
       let lock = mcpActivationLocks.get(sessionID)
@@ -669,10 +686,10 @@ const layer: Layer.Layer<
             Effect.as(true),
             Effect.catchCause(() => Effect.succeed(false)),
           )
-          if (hasInstance)
-            yield* Effect.forEach(removed, ({ event }) => cancelBackgroundJobs(background, event.data.sessionID), {
-              discard: true,
-            })
+          for (const { event } of removed) {
+            yield* cancelTitle(event.data.sessionID)
+            if (hasInstance) yield* cancelBackgroundJobs(background, event.data.sessionID)
+          }
           yield* Effect.forEach(removed, (recorded) => recorded.dispatch, { discard: true })
         }),
       )
@@ -787,11 +804,43 @@ const layer: Layer.Layer<
         title,
         metadata: McpActivation.without(structuredClone(original.metadata)),
       })
-      const msgs = yield* messages({ sessionID: input.sessionID })
+      const snapshot = yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              const msgs = yield* messages({ sessionID: input.sessionID })
+              const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
+              const unconsumed = new Set(
+                (yield* db
+                  .select({
+                    message_id: SessionQueueTable.message_id,
+                    worker_execution_id: SessionQueueTable.worker_execution_id,
+                  })
+                  .from(SessionQueueTable)
+                  .where(
+                    and(
+                      eq(SessionQueueTable.session_id, input.sessionID),
+                      eq(SessionQueueTable.delivery, "steer"),
+                      inArray(SessionQueueTable.state, ["pending", "claimed", "uncertain"]),
+                    ),
+                  )
+                  .all()
+                  .pipe(Effect.orDie))
+                  .flatMap((entry) => (entry.worker_execution_id && entry.message_id ? [entry.message_id] : [])),
+              )
+              const filtered = msgs.filter((message) => !unconsumed.has(message.info.id))
+              return {
+                msgs: filtered,
+                target: target < 0 ? filtered.length : msgs.slice(0, target).filter((message) => !unconsumed.has(message.info.id)).length,
+              }
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+      const msgs = snapshot.msgs
       const idMap = new Map<string, MessageID>()
-      const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
 
-      for (const msg of msgs.slice(0, target < 0 ? msgs.length : target)) {
+      for (const msg of msgs.slice(0, snapshot.target < 0 ? msgs.length : snapshot.target)) {
         const newID = MessageID.ascending()
         idMap.set(msg.info.id, newID)
 
@@ -855,8 +904,27 @@ const layer: Layer.Layer<
       yield* patch(sessionID, { time: { updated: Date.now() } }).pipe(Effect.orDie)
     })
 
-    const setTitle = Effect.fn("Session.setTitle")(function* (input: { sessionID: SessionID; title: string }) {
-      yield* patch(input.sessionID, { title: input.title }).pipe(Effect.orDie)
+    const setTitle: Interface["setTitle"] = Effect.fn("Session.setTitle")(function* (input) {
+      yield* mcpActivationLock(input.sessionID).withPermits(1)(
+        Effect.gen(function* () {
+          // Updated projects a full snapshot. Keep the read and projection atomic with step-finish usage writes.
+          const recorded = yield* db
+            .transaction(
+              () =>
+                Effect.gen(function* () {
+                  const current = yield* get(input.sessionID)
+                  if (input.onlyDefault && !isDefaultTitle(current.title)) return
+                  return yield* events.record(SessionV1.Event.Updated, {
+                    sessionID: input.sessionID,
+                    info: { ...current, title: input.title },
+                  })
+                }),
+              { behavior: "immediate" },
+            )
+            .pipe(Effect.orDie)
+          if (recorded) yield* recorded.dispatch
+        }),
+      )
     })
 
     const setBookmarked = Effect.fn("Session.setBookmarked")(function* (input: {
@@ -1083,6 +1151,9 @@ const layer: Layer.Layer<
       touch,
       get,
       setTitle,
+      startTitle,
+      titlePending,
+      cancelTitle,
       setBookmarked,
       setArchived,
       setMetadata,
