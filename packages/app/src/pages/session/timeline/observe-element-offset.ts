@@ -3,6 +3,7 @@ import { observeElementOffset, type Virtualizer } from "@tanstack/solid-virtual"
 export function observeElementOffsetReconnectAware<TScrollElement extends Element, TItemElement extends Element>(
   instance: Virtualizer<TScrollElement, TItemElement>,
   callback: (offset: number, isScrolling: boolean) => void,
+  onConnection?: (connected: boolean) => void,
 ) {
   let active = true
   const deliver = (offset: number, isScrolling: boolean) => {
@@ -12,14 +13,16 @@ export function observeElementOffsetReconnectAware<TScrollElement extends Elemen
   const cleanupOffset = observeElementOffset(instance, deliver)
   const element = instance.scrollElement
   const targetWindow = instance.targetWindow
-  const root = element?.closest("main") ?? element?.ownerDocument.body
+  const main = element?.closest("main")
+  const root = main?.isConnected ? main : element?.ownerDocument.body
+  if (element) onConnection?.(element.isConnected)
   if (!element || !targetWindow || !root)
     return () => {
       active = false
       cleanupOffset?.()
     }
 
-  let removed = false
+  let removed = !element.isConnected
   let frame: number | undefined
   const clearCheck = () => {
     if (frame === undefined) return
@@ -51,9 +54,11 @@ export function observeElementOffsetReconnectAware<TScrollElement extends Elemen
       if (mutationNodesContainElement(record.removedNodes, element)) {
         removed = true
         clearCheck()
+        onConnection?.(false)
       }
       if (!removed || !element.isConnected || !mutationNodesContainElement(record.addedNodes, element)) return
       removed = false
+      onConnection?.(true)
       startCheck()
     })
   })

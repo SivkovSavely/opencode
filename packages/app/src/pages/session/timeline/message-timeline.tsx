@@ -8,6 +8,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  untrack,
   type Accessor,
   type JSX,
 } from "solid-js"
@@ -77,6 +78,7 @@ import { notifySessionTabsRemoved } from "@/components/titlebar-session-events"
 import { sessionTitle } from "@/utils/session-title"
 import { scheduleConnectedMeasure } from "./measure"
 import { observeElementOffsetReconnectAware } from "./observe-element-offset"
+import { timelineConnection, type TimelineRegistration } from "./registration"
 import { createTimelineProjection } from "./projection"
 import { MessageComment, SummaryDiff, TimelineRow, TimelineRowMap } from "./rows"
 import { filterVirtualIndexes } from "./virtual-items"
@@ -259,7 +261,7 @@ export function MessageTimeline(props: {
   actions?: UserActions
   scroll: { overflow: boolean; bottom: boolean; jump: boolean }
   onResumeScroll: () => void
-  setScrollRef: (el: HTMLDivElement | undefined) => void
+  createScrollRegistration: () => TimelineRegistration
   onScheduleScrollState: (el: HTMLDivElement) => void
   onAutoScrollHandleScroll: () => void
   writeScroll: (purpose: "correction" | "navigation" | "bottom", write: () => void, expected?: number) => boolean
@@ -271,7 +273,6 @@ export function MessageTimeline(props: {
   onAutoScrollInteraction: (event: MouseEvent) => void
   shouldAnchorBottom: () => boolean
   centered: boolean
-  setContentRef: (el: HTMLDivElement) => void
   userMessages: UserMessage[]
   historyMore: (sessionID: string) => boolean
   historyLoading: (sessionID: string) => boolean
@@ -280,10 +281,6 @@ export function MessageTimeline(props: {
   onPauseAutoScroll: () => void
   onJumpDialogOpen: (open: boolean, sessionKey: string, selected?: boolean) => void
   anchor: (id: string) => string
-  setRevealMessage?: (fn: (id: string) => void) => void
-  setRevealTarget?: (fn: (target: { messageID: string; partID?: string }) => void) => void
-  setScrollToEnd?: (fn: () => void) => void
-  setHistoryAnchor?: (handlers: { capture: () => void; restore: (done: boolean) => void; cancel: () => void }) => void
 }) {
   let touchGesture: number | undefined
 
@@ -299,6 +296,8 @@ export function MessageTimeline(props: {
   const layout = useLayout()
   const { params, sessionKey } = useSessionKey()
   const ownerSessionKey = sessionKey()
+  const registration = props.createScrollRegistration()
+  let publishConnection: (connected?: boolean) => void = () => {}
   const cached = timelineCache.get(ownerSessionKey)
   const initialMeasurements = cached?.measurements
   const coldBottomMount = !initialMeasurements?.length && props.shouldAnchorBottom()
@@ -476,7 +475,7 @@ export function MessageTimeline(props: {
       if (!anchor) return
       if (
         root !== listRoot() ||
-        !root.isConnected ||
+        !registration.owns(root) ||
         sessionKey() !== ownerSessionKey ||
         anchor.version !== props.userIntentVersion()
       ) {
@@ -518,7 +517,7 @@ export function MessageTimeline(props: {
   const [renderOverscan, setRenderOverscan] = createSignal(initialMeasurements?.length || coldBottomMount ? 6 : 20)
   let resizePinnedIndexes: number[] = []
   let resizePinFrame: number | undefined
-  let virtualContent: HTMLDivElement | undefined
+  const [virtualContent, setVirtualContent] = createSignal<HTMLDivElement>()
   let scrollRequest:
     | {
         purpose: "navigation" | "bottom"
@@ -532,13 +531,17 @@ export function MessageTimeline(props: {
       return timelineRows().length
     },
     getScrollElement: () => listRoot() ?? null,
-    observeElementOffset: observeElementOffsetReconnectAware,
+    observeElementOffset: (instance, callback) =>
+      observeElementOffsetReconnectAware(instance, callback, publishConnection),
     initialOffset: () => (props.shouldAnchorBottom() ? Number.MAX_SAFE_INTEGER : 0),
     initialMeasurementsCache: initialMeasurements,
     estimateSize: () => timelineFallbackItemSize,
     scrollToFn: (offset, options, instance) => {
       const root = listRoot()
-      if (!root?.isConnected || instance.scrollElement !== root || sessionKey() !== ownerSessionKey) return
+      if (!root || !registration.owns(root) || instance.scrollElement !== root || sessionKey() !== ownerSessionKey) {
+        instance.cancelScroll()
+        return
+      }
       // In pinned core 3.17.3, only requested navigation/reconciliation supplies
       // behavior; anchor/measurement corrections leave it undefined.
       const request = options.behavior === undefined ? undefined : scrollRequest
@@ -550,7 +553,8 @@ export function MessageTimeline(props: {
         request?.purpose === "navigation" && request.started ? "correction" : (request?.purpose ?? "correction"),
         () => {
           // Publish the range before writing, otherwise the browser clamps to the old height.
-          if (virtualContent) virtualContent.style.height = `${instance.getTotalSize()}px`
+          const content = virtualContent()
+          if (content) content.style.height = `${instance.getTotalSize()}px`
           elementScroll(offset, options, instance)
         },
         request?.version,
@@ -602,13 +606,21 @@ export function MessageTimeline(props: {
   const scrollToEnd = virtualizer.scrollToEnd
   virtualizer.scrollToEnd = (options) => {
     const root = listRoot()
-    if (!root?.isConnected || sessionKey() !== ownerSessionKey || !props.shouldAnchorBottom()) return
+    if (
+      !root ||
+      !registration.owns(root) ||
+      virtualizer.scrollElement !== root ||
+      sessionKey() !== ownerSessionKey ||
+      !props.shouldAnchorBottom()
+    )
+      return
     scrollRequest = { purpose: "bottom", version: props.userIntentVersion(), root, started: false }
     scrollToEnd(options)
   }
   const navigateToIndex = (index: number) => {
     const root = listRoot()
-    if (!root?.isConnected || sessionKey() !== ownerSessionKey) return
+    if (!root || !registration.owns(root) || virtualizer.scrollElement !== root || sessionKey() !== ownerSessionKey)
+      return
     clearPrependAnchor()
     scrollRequest = { purpose: "navigation", version: props.userIntentVersion(), root, started: false }
     virtualizer.scrollToIndex(index, { align: "center" })
@@ -628,10 +640,13 @@ export function MessageTimeline(props: {
     })
   }
   virtualizer.resizeItem = (index, size) => {
+    if (index < 0 || index >= virtualizer.options.count) return
     const item = virtualizer.measurementsCache[index]
     const previous = item ? (virtualizer.itemSizeCache.get(item.key) ?? item.size) : undefined
+    // Match pinned core's delta check before scheduling our extra bottom reconciliation.
+    if (previous === undefined || size === previous) return
     const root = listRoot()
-    if (root && previous !== undefined && Math.abs(size - previous) > root.clientHeight) {
+    if (root && Math.abs(size - previous) > root.clientHeight) {
       const view = root.getBoundingClientRect()
       resizePinnedIndexes = [...root.querySelectorAll<HTMLElement>("[data-index]")]
         .filter((element) => {
@@ -667,13 +682,13 @@ export function MessageTimeline(props: {
       "timeline.measurements": virtualizer.itemSizeCache.size,
     })),
   )
-  createEffect(() => {
-    props.setRevealMessage?.((id) => {
+  const navigation = {
+    revealMessage: (id: string) => {
       const index = messageRowIndex().get(id)
       if (index === undefined) return
       navigateToIndex(index)
-    })
-    props.setRevealTarget?.((target) => {
+    },
+    revealTarget: (target: { messageID: string; partID?: string }) => {
       const message = messageByID().get(target.messageID)
       const userMessageID =
         message?.role === "user" ? message.id : message?.role === "assistant" ? message.parentID : undefined
@@ -695,13 +710,32 @@ export function MessageTimeline(props: {
       )
       const index = errorIndex >= 0 ? errorIndex : messageRowIndex().get(userMessageID)
       if (index !== undefined) navigateToIndex(index)
-    })
-    props.setScrollToEnd?.(() => virtualizer.scrollToEnd())
-    props.setHistoryAnchor?.({
+    },
+    scrollToEnd: () => virtualizer.scrollToEnd(),
+    history: {
       capture: capturePrependAnchor,
       restore: restorePrependAnchor,
       cancel: clearPrependAnchor,
-    })
+    },
+  }
+  publishConnection = timelineConnection(
+    registration,
+    () => {
+      const viewport = listRoot()
+      const content = virtualContent()
+      if (sessionKey() !== ownerSessionKey || !viewport || !content) return
+      return { viewport, content, ...navigation }
+    },
+    () => {
+      virtualizer.cancelScroll()
+      scrollRequest = undefined
+    },
+  )
+  createEffect(() => {
+    listRoot()
+    virtualContent()
+    sessionKey()
+    untrack(publishConnection)
   })
 
   let overscanFrame: number | undefined
@@ -739,6 +773,7 @@ export function MessageTimeline(props: {
   })
 
   onCleanup(() => {
+    registration.dispose()
     metrics.add("timeline.disposals")
     virtualizer.cancelScroll()
     scrollRequest = undefined
@@ -758,10 +793,6 @@ export function MessageTimeline(props: {
     metrics.gauge("timeline.cachedMeasurements", cachedMeasurements)
     if (resizePinFrame !== undefined) cancelAnimationFrame(resizePinFrame)
     if (overscanFrame !== undefined) cancelAnimationFrame(overscanFrame)
-    props.setRevealMessage?.(() => {})
-    props.setRevealTarget?.(() => {})
-    props.setScrollToEnd?.(() => {})
-    props.setHistoryAnchor?.({ capture: () => {}, restore: () => {}, cancel: () => {} })
   })
 
   const [title, setTitle] = createStore({
@@ -784,11 +815,12 @@ export function MessageTimeline(props: {
     virtualizer.cancelScroll()
     scrollRequest = undefined
     clearPrependAnchor()
-    props.setScrollRef(root)
     setListRoot(root)
   }
 
   const markScrollGesture = (target?: EventTarget | null) => {
+    const root = listRoot()
+    if (!root || !registration.owns(root)) return
     props.onMarkScrollGesture(target)
     if (props.hasScrollGesture()) virtualizer.cancelScroll()
   }
@@ -851,6 +883,7 @@ export function MessageTimeline(props: {
   }
 
   const handleListScroll = (event: Event & { currentTarget: HTMLDivElement }) => {
+    if (!registration.owns(event.currentTarget)) return
     props.onAutoScrollHandleScroll()
     if (prependLoading) updatePrependAnchor()
     props.onScheduleScrollState(event.currentTarget)
@@ -859,10 +892,6 @@ export function MessageTimeline(props: {
     props.onUserScroll()
     props.onMarkScrollGesture(event.currentTarget)
   }
-
-  onCleanup(() => {
-    props.setScrollRef(undefined)
-  })
 
   const viewShare = () => {
     const url = shareUrl()
@@ -2126,10 +2155,7 @@ export function MessageTimeline(props: {
         </Show>
         <div
           data-timeline-virtual-content
-          ref={(element) => {
-            virtualContent = element
-            props.setContentRef(element)
-          }}
+          ref={setVirtualContent}
           style={{
             height: `${virtualizer.getTotalSize()}px`,
             position: "relative",

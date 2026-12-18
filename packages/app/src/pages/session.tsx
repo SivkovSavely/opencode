@@ -75,6 +75,7 @@ import {
 } from "@/pages/session/composer"
 import { createOpenReviewFile, createSessionTabs, createSizing, shouldShowFileTree } from "@/pages/session/helpers"
 import { MessageTimeline } from "@/pages/session/timeline/message-timeline"
+import { createTimelineRegistration } from "@/pages/session/timeline/registration"
 import { createTimelineModel } from "@/pages/session/timeline/model"
 import { type DiffStyle, SessionReviewTab, type SessionReviewTabProps } from "@/pages/session/review-tab"
 import { useSessionLayout } from "@/pages/session/session-layout"
@@ -879,7 +880,7 @@ export default function Page() {
   let promptDock: HTMLDivElement | undefined
   let dockHeight = 0
   let scroller: HTMLDivElement | undefined
-  let content: HTMLDivElement | undefined
+  const [content, setContent] = createSignal<HTMLDivElement>()
   let revealMessage = (_id: string) => {}
   let revealTarget = (_target: { messageID: string; partID?: string }) => {}
   let scrollToEnd = () => {}
@@ -1601,26 +1602,33 @@ export default function Page() {
 
   let fill = () => {}
 
-  const setScrollRef = (el: HTMLDivElement | undefined) => {
-    scroller = el
-    autoScroll.scrollRef(el)
-    if (!el) return
-    scheduleScrollState(el)
+  const registerTimeline = createTimelineRegistration((binding) => {
+    batch(() => {
+      scroller = binding?.viewport
+      revealMessage = binding?.revealMessage ?? (() => {})
+      revealTarget = binding?.revealTarget ?? (() => {})
+      scrollToEnd = binding?.scrollToEnd ?? (() => {})
+      captureHistoryAnchor = binding?.history.capture ?? (() => {})
+      restoreHistoryAnchor = binding?.history.restore ?? (() => {})
+      cancelHistoryAnchor = binding?.history.cancel ?? (() => {})
+      setContent(binding?.content)
+      autoScroll.scrollRef(binding?.viewport)
+      autoScroll.contentRef(binding?.content)
+    })
+    if (!binding) return
+    scheduleScrollState(binding.viewport)
     fill()
-  }
+  })
 
   const markUserScroll = () => {
     scrollMark += 1
   }
 
-  createResizeObserver(
-    () => content,
-    () => {
-      const el = scroller
-      if (el) scheduleScrollState(el)
-      fill()
-    },
-  )
+  createResizeObserver(content, () => {
+    const el = scroller
+    if (el) scheduleScrollState(el)
+    fill()
+  })
 
   let captureHistoryAnchor = () => {}
   let restoreHistoryAnchor = (_done: boolean) => {}
@@ -2121,7 +2129,10 @@ export default function Page() {
                     },
                   }}
                   onResumeScroll={resumeScroll}
-                  setScrollRef={setScrollRef}
+                  createScrollRegistration={() => {
+                    const owner = sessionOwnership.capture()
+                    return registerTimeline(owner.current)
+                  }}
                   onScheduleScrollState={scheduleScrollState}
                   onAutoScrollHandleScroll={autoScroll.handleScroll}
                   onMarkScrollGesture={markScrollGesture}
@@ -2138,13 +2149,6 @@ export default function Page() {
                     !autoScroll.userScrolled()
                   }
                   centered={centered()}
-                  setContentRef={(el) => {
-                    content = el
-                    autoScroll.contentRef(el)
-
-                    const root = scroller
-                    if (root) scheduleScrollState(root)
-                  }}
                   userMessages={visibleUserMessages()}
                   historyMore={() => historyMore()}
                   historyLoading={() => historyLoading() || ui.jumpToMessageHistoryLoading}
@@ -2204,21 +2208,7 @@ export default function Page() {
                     autoScroll.pause()
                     scrollToMessage(message)
                   }}
-                  setHistoryAnchor={(handlers) => {
-                    captureHistoryAnchor = handlers.capture
-                    restoreHistoryAnchor = handlers.restore
-                    cancelHistoryAnchor = handlers.cancel
-                  }}
                   anchor={anchor}
-                  setRevealMessage={(fn) => {
-                    revealMessage = fn
-                  }}
-                  setRevealTarget={(fn) => {
-                    revealTarget = fn
-                  }}
-                  setScrollToEnd={(fn) => {
-                    scrollToEnd = fn
-                  }}
                 />
               )}
             </Show>

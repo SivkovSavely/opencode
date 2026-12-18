@@ -2,6 +2,38 @@ import { expect, test } from "bun:test"
 import { type Virtualizer } from "@tanstack/solid-virtual"
 import { mutationNodesContainElement, observeElementOffsetReconnectAware } from "./observe-element-offset"
 
+test("publishes initially detached connection and reconnects without a prior removal", async () => {
+  const route = document.createElement("main")
+  const viewport = document.createElement("div")
+  route.append(viewport)
+  const instance = {
+    scrollElement: viewport,
+    targetWindow: window,
+    scrollOffset: 100,
+    options: { horizontal: false, isRtl: false, isScrollingResetDelay: 0, useScrollendEvent: false },
+  } as unknown as Virtualizer<HTMLDivElement, HTMLDivElement>
+  const connections: boolean[] = []
+  const cleanup = observeElementOffsetReconnectAware(
+    instance,
+    (offset) => (instance.scrollOffset = offset),
+    (connected) => connections.push(connected),
+  )
+  expect(connections).toEqual([false])
+  document.body.append(route)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await frames(3)
+  expect(connections).toEqual([false, true])
+  expect(instance.scrollOffset).toBe(0)
+  route.remove()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(connections).toEqual([false, true, false])
+  cleanup?.()
+  document.body.append(route)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(connections).toEqual([false, true, false])
+  route.remove()
+})
+
 test("matches only the scroll element or an ancestor containing it", () => {
   const route = document.createElement("section")
   const viewport = document.createElement("div")
