@@ -156,7 +156,8 @@ describe("Runner", () => {
     "an ineligible admission does not discard a newer eligible wake",
     Effect.gen(function* () {
       const scope = yield* Scope.Scope
-      const runner = Runner.make<string>(scope)
+      const count = yield* Ref.make(0)
+      const runner = Runner.make<string>(scope, { onIdle: Ref.update(count, (n) => n + 1) })
       const preparing = yield* Deferred.make<void>()
       const release = yield* Deferred.make<void>()
       const started = yield* Deferred.make<void>()
@@ -174,7 +175,9 @@ describe("Runner", () => {
       yield* Deferred.succeed(release, undefined)
       expect(yield* Fiber.join(first)).toBe(false)
       yield* Deferred.await(started).pipe(Effect.timeout("1 second"))
+      expect(yield* Ref.get(count)).toBe(0)
       yield* runner.cancel
+      expect(yield* Ref.get(count)).toBe(1)
     }),
   )
 
@@ -286,12 +289,41 @@ describe("Runner", () => {
     "startIfIdle leaves the runner idle when preparation finds no eligible work",
     Effect.gen(function* () {
       const scope = yield* Scope.Scope
-      const runner = Runner.make<string>(scope)
+      const count = yield* Ref.make(0)
+      const runner = Runner.make<string>(scope, { onIdle: Ref.update(count, (n) => n + 1) })
       expect(yield* runner.startIfIdle(Effect.die("must not run"), Effect.succeed(false))).toBe(false)
       expect(runner.busy).toBe(false)
+      expect(yield* Ref.get(count)).toBe(0)
       expect(yield* runner.ensureRunning(Effect.succeed("normal"))).toBe("normal")
+      expect(yield* Ref.get(count)).toBe(1)
     }),
   )
+
+  for (const start of ["ensureRunning", "startShell"] as const) {
+    it.live(
+      `${start} publishes idle once after an ineligible advisory recheck`,
+      Effect.gen(function* () {
+        const count = yield* Ref.make(0)
+        const runner = Runner.make<string>(yield* Scope.Scope, { onIdle: Ref.update(count, (n) => n + 1) })
+        const ready = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const work = Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as("done"))
+        const running = yield* runner[start](work).pipe(Effect.forkChild)
+        yield* Deferred.await(ready)
+        const check = yield* Deferred.make<boolean>()
+        yield* runner.startIfIdle(Effect.die("must not run"), Deferred.await(check))
+        yield* Deferred.succeed(release, undefined)
+        expect(yield* Fiber.join(running)).toBe("done")
+        const state = runner.state
+        if (state._tag !== "Running") throw new Error("missing recheck")
+        expect(yield* Ref.get(count)).toBe(0)
+        yield* Deferred.succeed(check, false)
+        yield* Fiber.await(state.run.fiber)
+        expect(runner.busy).toBe(false)
+        expect(yield* Ref.get(count)).toBe(1)
+      }),
+    )
+  }
 
   // --- ensureRunning semantics ---
 
@@ -435,6 +467,40 @@ describe("Runner", () => {
   )
 
   // --- cancel semantics ---
+
+  it.live(
+    "a rejected replacement publishes the cancelled shell's idle transition once",
+    Effect.gen(function* () {
+      const count = yield* Ref.make(0)
+      const runner = Runner.make<string>(yield* Scope.Scope, { onIdle: Ref.update(count, (n) => n + 1) })
+      const ready = yield* Deferred.make<void>()
+      const cleanup = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const check = yield* Deferred.make<boolean>()
+      const shell = yield* runner
+        .startShell(
+          Deferred.succeed(ready, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(Deferred.succeed(cleanup, undefined).pipe(Effect.andThen(Deferred.await(release)))),
+          ),
+        )
+        .pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(ready)
+      const stop = yield* runner.cancel.pipe(Effect.forkChild)
+      yield* Deferred.await(cleanup)
+      const replacement = yield* runner
+        .startIfIdle(Effect.die("must not run"), Deferred.await(check))
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(stop)
+      yield* Fiber.join(shell)
+      expect(yield* Ref.get(count)).toBe(0)
+      yield* Deferred.succeed(check, false)
+      expect(yield* Fiber.join(replacement)).toBe(false)
+      expect(runner.busy).toBe(false)
+      expect(yield* Ref.get(count)).toBe(1)
+    }),
+  )
 
   for (const mode of ["Running", "RunningQueued", "Shell", "ShellThenRun"] as const) {
     it.live(

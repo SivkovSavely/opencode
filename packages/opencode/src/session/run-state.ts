@@ -89,17 +89,21 @@ const layer = Layer.effect(
       const data = yield* InstanceState.get(state)
       const existing = data.runners.get(sessionID)
       if (existing) return existing
-      const next = Runner.make<SessionV1.WithParts>(data.scope, {
-        onIdle: Effect.gen(function* () {
+      const settle = (publish: boolean): Effect.Effect<void> =>
+        Effect.gen(function* () {
           if (next.busy) return
           data.runners.delete(sessionID)
           data.selections.delete(sessionID)
+          if (!publish) return
           if (yield* runtime.isParked(sessionID)) {
             yield* status.set(sessionID, { type: "busy" })
             return
           }
           yield* status.set(sessionID, { type: "idle" })
-        }),
+        })
+      const next = Runner.make<SessionV1.WithParts>(data.scope, {
+        onIdle: settle(true),
+        onSkip: settle(false),
         onBusy: status.set(sessionID, { type: "busy" }),
       })
       data.runners.set(sessionID, next)

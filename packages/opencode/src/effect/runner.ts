@@ -63,12 +63,12 @@ export const make = <A, E = never>(
   scope: Scope.Scope,
   opts?: {
     onIdle?: Effect.Effect<void>
+    onSkip?: Effect.Effect<void>
     onBusy?: Effect.Effect<void>
     onInterrupt?: Effect.Effect<A, E>
   },
 ): Runner<A, E> => {
   const ref = SynchronizedRef.makeUnsafe<State<A, E>>({ _tag: "Idle" })
-  const idle = opts?.onIdle ?? Effect.void
   const onBusy = opts?.onBusy ?? Effect.void
   const onInterrupt = opts?.onInterrupt
   const cancellations = new Map<number, CancelReason>()
@@ -108,8 +108,19 @@ export const make = <A, E = never>(
       Effect.catchTag("RunnerInterrupted", (error) => Effect.die(error)),
     )
 
+  // Rechecks and replacement admissions can outlast the work or cancellation
+  // that owes an idle transition. Consume it once under the state lock.
+  let idlePending = false
+  const takeIdle = () => {
+    if (!idlePending) return opts?.onSkip ?? Effect.void
+    idlePending = false
+    return opts?.onIdle ?? Effect.void
+  }
+
   const idleIfCurrent = () =>
-    SynchronizedRef.modify(ref, (st) => [st._tag === "Idle" ? idle : Effect.void, st] as const).pipe(Effect.flatten)
+    SynchronizedRef.modify(ref, (st) => [st._tag === "Idle" && idlePending ? takeIdle() : Effect.void, st] as const).pipe(
+      Effect.flatten,
+    )
 
   const finishRun: (
     id: number,
@@ -130,9 +141,10 @@ export const make = <A, E = never>(
         )
           advisory = undefined
         if (st._tag === "Running" && st.run.id === id) {
+          if (!skipped) idlePending = true
           const run = yield* takeAdvisory()
           if (run) return [complete(done, exit, reason), { _tag: "Running", run }] as const
-          return [idle.pipe(Effect.andThen(complete(done, exit, reason))), { _tag: "Idle" }] as const
+          return [takeIdle().pipe(Effect.andThen(complete(done, exit, reason))), { _tag: "Idle" }] as const
         }
         if (st._tag !== "RunningQueued" || st.run.id !== id) return [complete(done, exit, reason), st] as const
         const [pending, ...queue] = st.queue
@@ -206,9 +218,10 @@ export const make = <A, E = never>(
       Effect.fnUntraced(function* (st) {
         if ((st._tag === "Shell" || st._tag === "ShellThenRun") && st.shell.id === id && !success) advisory = undefined
         if (st._tag === "Shell" && st.shell.id === id) {
+          idlePending = true
           const run = yield* takeAdvisory()
           if (run) return [Effect.void, { _tag: "Running", run }] as const
-          return [idle, { _tag: "Idle" }] as const
+          return [takeIdle(), { _tag: "Idle" }] as const
         }
         if (st._tag === "ShellThenRun" && st.shell.id === id) {
           const run = yield* startRun(st.run.work, st.run.done)
@@ -369,6 +382,7 @@ export const make = <A, E = never>(
   // Idle permits replacement work, but does not mean interrupted fibers have
   // finished cleanup. Register under the state lock so concurrent cancels join it.
   const joinCancellation = (work: Effect.Effect<void>) => {
+    idlePending = true
     const pending = Array.from(cancelling)
     const done = Deferred.makeUnsafe<void>()
     cancelling.add(done)
