@@ -51,6 +51,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { withInstanceActivity } from "@/effect/instance-registry"
 import { WorkspaceRef } from "@/effect/instance-ref"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
+import { BackgroundJob } from "@/background/job"
 import { SessionRunState } from "./run-state"
 import { Runner } from "@/effect/runner"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -68,7 +69,7 @@ import { SessionQueue } from "./queue"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
 import { SessionQueueTable } from "@opencode-ai/core/session/queue.sql"
 import { makeGoals, type Proposal, type Goal, type Review } from "./goal"
-import { decide, request, settle } from "./goal-policy"
+import { decide, overflow, request, settle } from "./goal-policy"
 import { SessionControlRequestTable } from "@opencode-ai/core/session/control.sql"
 import { requireUnmanagedShell } from "@/util/managed-shell"
 import { ManagedCommand } from "@opencode-ai/core/managed-command"
@@ -280,6 +281,12 @@ const layer = Layer.effect(
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
     const goals = yield* makeGoals()
+    const replacing = new Set<MessageID>()
+    const taskBarrier = () => ({
+      deliveries: new Map<MessageID, NonNullable<TaskAdmission["admission"]>>(),
+      pending: new Map<MessageID, string>(),
+    })
+    const goalTasks = new Map<string, ReturnType<typeof taskBarrier>>()
     const executors = new Map<MessageID, { sessionID: SessionID; target: SessionID; goal: Goal; proposal?: Proposal }>()
     const cancelOwned = Effect.fnUntraced(function* (goal: Goal, verifierOnly = false) {
       const live = goal.running && executors.get(goal.running)
@@ -287,6 +294,7 @@ const layer = Layer.effect(
       yield* state.cancel(live.target)
     })
     const queue = yield* SessionQueue.Service
+    const jobs = yield* BackgroundJob.Service
     const skillTool = yield* SkillTool
     const queueState = yield* InstanceState.make(() => Effect.sync(() => new Map<SessionID, Set<string>>()))
     const runtime = Option.getOrElse(
@@ -314,15 +322,34 @@ const layer = Layer.effect(
       return snapshot
     })
     const unattendedTasks = new Map<MessageID, MessageID>()
-    const ops = Effect.fn("SessionPrompt.ops")(function* (unattended = false) {
+    const ops = Effect.fn("SessionPrompt.ops")(function* (
+      unattended = false,
+      delivery?: (id: MessageID) => TaskAdmission["admission"],
+    ) {
       return {
         cancel: (sessionID: SessionID) => cancelTask(sessionID),
         resolvePromptParts: (template: string) => unattended
           ? Effect.succeed<PromptInput["parts"]>([{ type: "text", text: template }])
           : resolvePromptParts(template),
         prompt: (input: PromptInput, parent?: TaskAdmission) => {
-          const run = prompt(input, parent).pipe(Effect.catch(Effect.die))
           const id = input.messageID
+          const task = parent?.notification && id && delivery ? { ...parent, admission: delivery(id) } : parent
+          const signal = task?.notification && task.admission
+          const run = prompt(input, task).pipe(
+            Effect.onExit((exit) => {
+              if (!signal) return Effect.void
+              // Normal admission settles at save time. Cover rejection before admit and save-only pauses.
+              if (Exit.isSuccess(exit))
+                return Deferred.fail(signal, new RuntimeLifecycle.RuntimeDrainingError({ message: "Session has a cooperative pause barrier" }))
+              const error = Cause.squash(exit.cause)
+              if (error instanceof InputError || error instanceof RuntimeLifecycle.RuntimeDrainingError)
+                return Deferred.fail(signal, error)
+              const message = error && typeof error === "object" && "_tag" in error && error._tag === "SessionQueueError" &&
+                "message" in error && typeof error.message === "string" ? error.message : "Notification admission interrupted or failed"
+              return Deferred.fail(signal, new InputError({ message }))
+            }),
+            Effect.catch(Effect.die),
+          )
           if (!unattended || !id) return run
           return Effect.acquireUseRelease(
             Effect.sync(() => unattendedTasks.set(id, id)),
@@ -1339,7 +1366,7 @@ const layer = Layer.effect(
       suppliedReservation?: string,
       beforeEffects: Effect.Effect<void> = Effect.void,
       notificationLink?: SessionHandoffNotification.Link,
-      options?: { controlSteer?: boolean; ownerFence?: number },
+      options?: { controlSteer?: boolean; ownerFence?: number; command?: boolean },
     ) {
       rejectManagedInputParts(input.parts)
       if (notificationLink && (yield* SessionHandoffRecovery.held(database, input.sessionID).pipe(Effect.orDie)))
@@ -1987,9 +2014,15 @@ const layer = Layer.effect(
                     })
                   }
                   const steer = parts.flatMap(p => p.type === "text" && !p.synthetic && !p.ignored ? [p.text] : []).join("\n")
-                  const controlled = control || (delivery && (yield* db.get(sql`
-                    SELECT 1 FROM session_control_request WHERE session_id = ${input.sessionID} AND queue_id = ${delivery.id}`)))
-                  if (!controlled && !notification && !delivery?.origin && steer.trim() && (yield* goals.read(input.sessionID))?.status === "active") {
+                  if (!control && !options?.command && !notification && !delivery?.origin &&
+                    (!delivery || delivery.payload.kind === "prompt") && steer.trim() &&
+                    (yield* goals.read(input.sessionID))?.status === "active" &&
+                    !(delivery && (yield* db.get(sql`
+                      SELECT 1 FROM session_queue WHERE id = ${delivery.id} AND session_id = ${input.sessionID}
+                        AND json_extract(submission, '$.watchDeliveryID') IS NOT NULL`))) &&
+                    !(delivery?.id.startsWith("msg_control_") && (yield* db.get(sql`
+                      SELECT 1 FROM session_control_request WHERE id = ${delivery.id.slice("msg_control_".length)}
+                        AND session_id = ${input.sessionID} AND queue_id = ${delivery.id}`)))) {
                     const text = parts.find(p => p.type === "text" && !p.synthetic && !p.ignored)
                     if (text?.type === "text") text.metadata = {...text.metadata, opencode_goal_pending: info.id}
                     wakeGoal = !delivery && !!input.noReply
@@ -2122,12 +2155,14 @@ const layer = Layer.effect(
       task?: TaskAdmission,
       delivery?: SessionQueueV1.Entry,
       resolved?: boolean,
+      fromCommand?: boolean,
     ) => Effect.Effect<SessionV1.WithParts, Image.Error | InputError | RuntimeLifecycle.RuntimeDrainingError> =
       Effect.fn("SessionPrompt.prompt")(function* (
         input: PromptInput,
         task?: TaskAdmission,
         delivery?: SessionQueueV1.Entry,
         resolved = false,
+        fromCommand = false,
       ) {
         rejectManagedInputParts(input.parts)
         if (
@@ -2253,7 +2288,7 @@ const layer = Layer.effect(
                   reservation,
                   revert.cleanup(session),
                   notificationLink,
-                  { ownerFence },
+                  { ownerFence, command: fromCommand },
                 )
               })
           if (complete) yield* SessionHandoffEnrollment.abort(database, input.sessionID, reservation).pipe(Effect.orDie)
@@ -2304,6 +2339,7 @@ const layer = Layer.effect(
           parentSessionID: session.parentID,
         })
         let interrupted = false
+        let replaced = false
         return yield* Effect.acquireUseRelease(
           runtime
             .admit({
@@ -2318,7 +2354,7 @@ const layer = Layer.effect(
               rejectCancelled: task?.goal || task?.notification || input.noReply,
               rejectRecoveryNeeded: task?.goal || task?.notification,
               recoveryFence: task?.recoveryFence,
-              manualRecovery: task === undefined || task.admission !== undefined,
+              manualRecovery: task === undefined || (!task.notification && task.admission !== undefined),
             })
             .pipe(Effect.tapError((error) => (task?.admission ? Deferred.fail(task.admission, error) : Effect.void))),
           (admission) =>
@@ -2335,9 +2371,14 @@ const layer = Layer.effect(
                 true,
                 admission.fence,
                 task?.managedChildAuthorization?.runner,
+                input.messageID,
               ).pipe(
                 Effect.onExit((exit) =>
-                  Effect.sync(() => (interrupted = Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause))),
+                  Effect.sync(() => {
+                    interrupted = Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+                    replaced = !!input.messageID && replacing.has(input.messageID) && !admission.manualRecovery &&
+                      Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+                  }),
                 ),
               )
               if (!(yield* runtime.beforeTurn(input.sessionID)))
@@ -2404,7 +2445,7 @@ const layer = Layer.effect(
           (admission, exit) =>
             recordWatchFailure(input.sessionID, admission.fence, exit).pipe(
               Effect.ensuring(
-                interrupted
+                interrupted && !replaced
                   ? releaseInterrupted(input.sessionID, admission.fence)
                   : runtime.release(input.sessionID, admission.fence),
               ),
@@ -3101,9 +3142,12 @@ const layer = Layer.effect(
                 if (old?.status !== "active") return
                 previous = old
                 supersedeReviews(old)
-                return {...old, epoch, stage:"executor", running:undefined, votes:[], dispute:undefined, feedback:undefined, failures:0, stalled:0, steer:[old.steer, ...amendments].filter(Boolean).join("\n")}
+                return {...old, epoch, stage:"executor", running:undefined, votes:[], dispute:undefined, feedback:undefined, failures:0, stalled:0, stale:false, steer:[old.steer, ...amendments].filter(Boolean).join("\n")}
               }) : undefined
-              const restart = previous && next?.epoch === epoch ? cancelOwned(previous, true).pipe(Effect.andThen(launchGoal(sessionID, next))) : undefined
+              // The original Task callback still signals the old runner's delivery map.
+              const restart = previous && next?.epoch === epoch ? cancelOwned(previous, true).pipe(
+                Effect.andThen(launchGoal(sessionID, next, goalTasks.get(previous.epoch))),
+              ) : undefined
               const action = latest.user
                 ? yield* SessionHandoffNotification.context(database, sessionID, latest.user.id)
                 : undefined
@@ -3249,6 +3293,7 @@ const layer = Layer.effect(
       deferInterruptedPark?: boolean,
       executionFence?: number,
       managedChildAuthorization?: object,
+      initialID?: MessageID,
     ) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
       function* (
         sessionID: SessionID,
@@ -3258,6 +3303,7 @@ const layer = Layer.effect(
         deferInterruptedPark = false,
         executionFence?: number,
         managedChildAuthorization?: object,
+        initialID?: MessageID,
       ) {
         if (process.env.OPENCODE_MANAGED_PROFILE !== "1")
           yield* ManagedCommand.invalidateCoverage(database, sessionID).pipe(Effect.orDie)
@@ -3283,8 +3329,15 @@ const layer = Layer.effect(
         if (recovery || reconcile || manualRecovery) yield* queue.blockForRecovery(sessionID).pipe(Effect.orDie)
         if (reconcile) yield* reconcileCrashTools(sessionID, manualRecovery)
         let userID: MessageID | undefined
+        const owner = initialID && executors.get(initialID)
+        const { deliveries, pending } = (owner && owner.sessionID === sessionID && goalTasks.get(owner.goal.epoch)) || taskBarrier()
+        const delivery = (id: MessageID) => {
+          const signal = deliveries.get(id) ?? Deferred.makeUnsafe<void, RuntimeLifecycle.RuntimeDrainingError | InputError>()
+          deliveries.set(id, signal)
+          return signal
+        }
 
-        while (true) {
+        turns: while (true) {
           const beforeTurn = yield* runtime.beforeTurn(sessionID)
           if (!beforeTurn) {
             yield* Effect.logInfo("restart diagnostic loop stopped at beforeTurn", {
@@ -3322,6 +3375,18 @@ const layer = Layer.effect(
               variant: entry.payload.variant,
             })
           }
+          const lastAssistantMsg = msgs.findLast(
+            (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
+          )
+          // A steer can be claimed on the very turn that first exposes a background Task.
+          if (lastAssistant && (executors.has(lastAssistant.parentID) || unattendedTasks.has(lastAssistant.parentID))) {
+            for (const part of lastAssistantMsg?.parts ?? []) {
+              if (part.type !== "tool" || part.tool !== TaskTool.id || part.state.status !== "completed") continue
+              const meta = part.state.metadata
+              if (meta.background === true && meta.parentSessionId === sessionID && meta.parentMessageID === lastAssistant.id && typeof meta.jobId === "string")
+                pending.set(MessageID.ascending(`msg_task_notification_${meta.jobId}`), meta.jobId)
+            }
+          }
           if (snapshot.restart) {
             yield* snapshot.restart
             break
@@ -3332,8 +3397,28 @@ const layer = Layer.effect(
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
           const previousTurn = userID && executors.get(userID)
           const previousTask = userID && unattendedTasks.get(userID)
-          if ((previousTurn || previousTask) && userID !== lastUser.id && msgs.find(m => m.info.id === lastUser?.id)?.parts.some(p => p.type === "compaction" || (p.type === "text" && p.synthetic && p.metadata?.compaction_continue === true))) {
-            if (previousTurn) executors.set(lastUser.id, previousTurn)
+          if (
+            (previousTurn || previousTask) && userID !== lastUser.id &&
+            (deliveries.has(lastUser.id) || msgs.find(m => m.info.id === lastUser?.id)?.parts.some(
+              p => p.type === "compaction" || (p.type === "text" && p.synthetic && p.metadata?.compaction_continue === true),
+            ))
+          ) {
+            if (previousTurn) {
+              const { goal, target } = previousTurn
+              const parent = lastUser.id
+              if (target !== sessionID || goal.running !== userID) break
+              // Recovery looks up the assistant by parent in the target session, even for verifier children.
+              const saved = yield* goals.change(previousTurn.sessionID, old => {
+                if (old?.status !== "active" || old.epoch !== goal.epoch || old.owner !== goal.owner ||
+                    old.lineage !== goal.lineage || old.stage !== goal.stage || old.running !== userID) return
+                const child = old.history.at(-1)
+                if (old.stage !== "executor" && (child?.sessionID !== target || child.stage !== old.stage || child.verdict !== "pending")) return
+                return { ...old, running: parent }
+              })
+              if (saved?.running !== parent) break
+              goal.running = parent
+              executors.set(parent, previousTurn)
+            }
             if (previousTask) unattendedTasks.set(lastUser.id, previousTask)
           }
           const goalTurn = executors.get(lastUser.id)
@@ -3358,9 +3443,6 @@ const layer = Layer.effect(
             userID = lastUser.id
           }
 
-          const lastAssistantMsg = msgs.findLast(
-            (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
-          )
           // Some providers return "stop" even when the assistant message contains
           // tool calls. Keep the loop running so tool results can be sent back to
           // the model, but ignore cleanup-marked interrupted orphans.
@@ -3384,6 +3466,25 @@ const layer = Layer.effect(
             !interruptedAssistant &&
             lastAssistant.parentID === lastUser.id
           ) {
+            // Job completion precedes notification admission. Refresh the snapshot before closing the turn.
+            if ((goalTurn || unattendedTasks.has(lastUser.id)) && pending.size) {
+              for (const [id, job] of pending) {
+                const result = yield* jobs.wait({ id: job })
+                if (result.info?.status !== "completed" && result.info?.status !== "error") continue
+                const failure = yield* Deferred.await(delivery(id)).pipe(
+                  Effect.timeout("30 seconds"),
+                  Effect.catch(error => Effect.succeed(error)),
+                )
+                if (!failure) continue
+                const detail = failure._tag === "TimeoutError" ? "admission timed out after 30 seconds" : failure.message
+                const reason = `Background Task ${job} notification: ${detail}. Check the task result and resolve any hold before /goal resume.`
+                if (goalTurn) yield* goals.pause(goalTurn.sessionID, reason, goalTurn.goal.epoch)
+                else yield* Effect.logWarning(reason, { sessionID })
+                break turns
+              }
+              pending.clear()
+              continue
+            }
             const orphan = lastAssistantMsg?.parts.find(
               (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
             )
@@ -3589,7 +3690,7 @@ const layer = Layer.effect(
           const outcome: "stop" | "break" | "continue" = yield* Effect.gen(function* () {
             const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
-            const promptOps = yield* ops(unattended)
+            const promptOps = yield* ops(unattended, unattended ? delivery : undefined)
 
             const tools: Record<string, AITool> = yield* SessionTools.resolve({
               unattended,
@@ -3953,6 +4054,7 @@ const layer = Layer.effect(
         deferInterruptedPark,
         executionFence,
         managedChildAuthorization,
+        initialID,
       ) =>
         effect.pipe(
           Effect.onExit((exit) => {
@@ -4000,7 +4102,12 @@ const layer = Layer.effect(
               }
               if (Exit.isFailure(exit) || recovery || reconcile || manualRecovery || flush.get(sessionID)?.size === 0)
                 flush.delete(sessionID)
-              if (Exit.isFailure(exit)) yield* queue.abandon(sessionID).pipe(Effect.orDie)
+              if (Exit.isFailure(exit)) {
+                const controlled = initialID && replacing.has(initialID) && Cause.hasInterruptsOnly(exit.cause) &&
+                  !recovery && !reconcile && !manualRecovery
+                if (!controlled || (yield* queue.list(sessionID).pipe(Effect.orDie)).items.length)
+                  yield* queue.abandon(sessionID).pipe(Effect.orDie)
+              }
               if (Exit.isSuccess(exit) && (recovery || reconcile || manualRecovery))
                 yield* queue.blockForRecovery(sessionID).pipe(Effect.orDie)
             }),
@@ -4165,12 +4272,45 @@ const layer = Layer.effect(
       )
     })
 
+    function turnProblem(result: SessionV1.WithParts | undefined, model: string, variant: string) {
+      const info = result?.info
+      if (info?.role !== "assistant") return "missing assistant response"
+      if (info.error || !info.time.completed) return "failed or incomplete response"
+      if (info.finish !== "stop") return `unexpected finish: ${info.finish ?? "missing"}`
+      if (`${info.providerID}/${info.modelID}` !== model) return `expected model ${model}`
+      if ((info.variant ?? "default") !== variant) return `expected variant ${variant}`
+    }
+
+    const snapshotMatches = Effect.fnUntraced(function* (candidate?: string, verifier?: string) {
+      if (candidate !== verifier) return false
+      const ctx = yield* InstanceState.context
+      if (ctx.project.vcs !== "git" || (yield* config.get()).snapshot === false) return candidate === undefined
+      if (!candidate) return false
+      const { Snapshot } = yield* Effect.promise(() => import("../snapshot"))
+      const live = yield* Snapshot.Service.pipe(Effect.flatMap(service => service.track()), Effect.provide(LayerNode.compile(Snapshot.node)), Effect.orDie)
+      return live === candidate
+    })
+
+    function invalidate(goal: Goal, review: Review) {
+      // A settled work request ends the retry chain. Intermediate votes do not.
+      const boundary = goal.history.findLastIndex(row => row.verdict === "progress" || row.verdict === "superseded" ||
+        (row.verdict === "continue" && !goal.votes?.some(v => v.sessionID === row.sessionID)))
+      const state = { ...goal, history: goal.history.slice(boundary + 1) }
+      decide(state, review, { stale: true })
+      Object.assign(goal, state, { history: goal.history })
+    }
+
+    // Read inside the same immediate transaction that writes the verdict.
+    const goalBlocked = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const admission = yield* queue.list(sessionID)
+      return admission.blocked || admission.paused ||
+        admission.items.some(item => item.state === "pending" || item.state === "claimed") ||
+        (yield* SessionHandoffRecovery.held(database, sessionID)) || (yield* goals.unsettled(sessionID))
+    })
+
     const runGoal = Effect.fnUntraced(function* (sessionID: SessionID, goal: Goal) {
-      const current = (row?: Goal) => row?.status === "active" && row.epoch === goal.epoch
-      const save = Effect.fnUntraced(function* () {
-        const row = yield* goals.change(sessionID, old => current(old) ? {...goal, requests: old?.requests ?? goal.requests} : undefined)
-        return row?.epoch === goal.epoch && row.status === goal.status
-      })
+      const current = (row?: Goal) => row?.status === "active" && row.epoch === goal.epoch &&
+        row.owner === goal.owner && row.lineage === goal.lineage
       const pause = (reason: string) => goals.pause(sessionID, reason, goal.epoch).pipe(Effect.as(false))
       const idle = Effect.fnUntraced(function* () {
         if (!current(yield* goals.read(sessionID))) return false
@@ -4179,13 +4319,32 @@ const layer = Layer.effect(
         if (snapshot.items.some(item => item.state === "pending" || item.state === "claimed"))
           yield* wakeQueue(sessionID, false, true, true)
         if (Exit.isFailure(yield* state.assertNotBusy(sessionID).pipe(Effect.exit)))
-          yield* state.ensureRunning(sessionID, lastAssistant(sessionID), lastAssistant(sessionID))
+          yield* state.ensureRunning(sessionID, lastAssistant(sessionID), lastAssistant(sessionID)).pipe(
+            // An amendment can replace the runner we just joined. Recheck durable state below.
+            Effect.catchCause(cause => Cause.squash(cause) instanceof Runner.Interrupted ? Effect.void : Effect.failCause(cause)),
+          )
         yield* runtime.waitForIdle(sessionID)
         const latest = yield* queue.list(sessionID)
         if (latest.paused || latest.blocked) return yield* pause(latest.paused ? "Queue is paused" : "Queue recovery required")
         if (latest.items.some(item => item.state === "pending" || item.state === "claimed")) return yield* pause("Queue is not idle")
         if (yield* SessionHandoffRecovery.held(database,sessionID)) return yield* pause("Handoff recovery required")
+        if (yield* goals.unsettled(sessionID)) return yield* pause("Recover the unfinished session execution before /goal resume")
         return current(yield* goals.read(sessionID))
+      })
+      const save = Effect.fnUntraced(function* () {
+        // Snapshot tracking yields after idle. Serialize the final check with admission,
+        // but never wake a runner while holding the writer transaction.
+        while (true) {
+          const saved = yield* db.transaction(() => Effect.gen(function* () {
+            const old = yield* goals.read(sessionID)
+            if (!old || !current(old)) return false
+            if (yield* goalBlocked(sessionID)) return
+            yield* goals.change(sessionID, () => ({ ...goal, requests: old.requests }))
+            return true
+          }), { behavior: "immediate" })
+          if (saved !== undefined) return saved
+          if (!(yield* idle())) return false
+        }
       })
       const turn = Effect.fnUntraced(function* (id: SessionID, model: string, variant: string, text: string) {
         const messageID = MessageID.ascending()
@@ -4195,12 +4354,14 @@ const layer = Layer.effect(
         const executor: {sessionID: SessionID; target: SessionID; goal: Goal; proposal?: Proposal} = {sessionID, target:id, goal}
         executors.set(messageID, executor)
         const result = yield* prompt({sessionID: id, messageID, agent: goal.agent, model: Provider.parseModel(model), variant, parts: [{type: "text", text, synthetic: true}]}, {goal:true}).pipe(
-          Effect.filterOrFail(result => result.info.role === "assistant" && executors.get(result.info.parentID) === executor, () => new Error("Goal superseded")),
+          // Automatic compaction transfers the executor to a new synthetic parent.
+          Effect.filterOrFail(result => result.info.role === "assistant" && result.info.sessionID === executor.target &&
+            result.info.parentID === goal.running && executors.get(result.info.parentID) === executor, () => new Error("Goal superseded")),
           Effect.ensuring(Effect.sync(() => {
             for (const [key, active] of executors) if (active === executor) executors.delete(key)
           })),
         )
-        if (result.info.role !== "assistant" || result.info.error) return
+        if (turnProblem(result, model, variant)) return
         const finish = result.parts.findLast(p => p.type === "step-finish")
         return {proposal: executor.proposal, tree:finish?.snapshot, text: result.parts.flatMap(p => p.type === "text" ? [p.text] : []).join("\n")}
       })
@@ -4216,6 +4377,8 @@ const layer = Layer.effect(
           settle(goal, answer)
         } else {
           const parent = yield* sessions.get(sessionID)
+          const verification = request(goal)
+          if (verification === overflow) return yield* pause(overflow)
           const child = yield* sessions.create({parentID: sessionID, goalVerifier: true, title: "Goal verification", permission: [
             ...parent.permission ?? [],
             {permission:"edit", pattern:"*", action:"deny"},
@@ -4224,26 +4387,26 @@ const layer = Layer.effect(
           ]})
           const review: Review = {stage, sessionID: child.id, model: stage === "first" ? "opencode-go/deepseek-v4.1-flash" : stage === "blind" ? goal.model : "opencode-go/glm-5.3-flash", variant: stage === "blind" ? goal.variant : "high", verdict: "pending"}
           goal.history.push(review)
-          const response = yield* turn(child.id, review.model, review.variant, request(goal)).pipe(
+          const response = yield* turn(child.id, review.model, review.variant, verification).pipe(
             Effect.timeoutOption("5 minutes"),
             Effect.flatMap(value => Option.isSome(value) ? Effect.succeed(value.value) : state.cancel(child.id).pipe(Effect.as(undefined))),
             Effect.exit,
           )
           if (!(yield* idle())) return
           const result = Exit.isSuccess(response) ? response.value : undefined
-          const live = result ? yield* Effect.gen(function* () {
-            const { Snapshot } = yield* Effect.promise(() => import("../snapshot"))
-            return yield* Snapshot.Service.pipe(Effect.flatMap(service => service.track()), Effect.provide(LayerNode.compile(Snapshot.node)), Effect.orDie)
-          }) : undefined
-          if (result && (!live || live !== goal.tree || result.tree !== goal.tree)) {
-            decide(goal, review, { stale: true })
+          if (result && !(yield* snapshotMatches(goal.tree, result.tree))) {
+            invalidate(goal, review)
           } else decide(goal, review, result?.text ?? "")
         }
         if (!(yield* save())) return
       }
     })
 
-    const launchGoal: (sessionID: SessionID, goal: Goal) => Effect.Effect<void> = (sessionID, goal) => runGoal(sessionID, goal).pipe(
+    const launchGoal: (sessionID: SessionID, goal: Goal, tasks?: ReturnType<typeof taskBarrier>) => Effect.Effect<void> = (sessionID, goal, tasks) => Effect.gen(function* () {
+      goalTasks.set(goal.epoch, tasks ?? taskBarrier())
+      yield* runGoal(sessionID, goal)
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => goalTasks.delete(goal.epoch))),
       Effect.onExit(exit => Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) ? Effect.void : goals.pause(sessionID, "Interrupted or stalled", goal.epoch)),
       Effect.ensuring(sessions.touch(sessionID).pipe(Effect.orDie)),
       withInstanceActivity, Effect.interruptible, Effect.forkIn(scope), Effect.asVoid,
@@ -4257,40 +4420,39 @@ const layer = Layer.effect(
       const child = previous.history.at(-1)
       const executor = previous.stage === "executor"
       const target = executor ? sessionID : child?.sessionID
-      for (const id of new Set([sessionID, target])) {
-        if (!id) continue
-        const admission = yield* queue.list(id).pipe(Effect.orDie)
-        if (admission.blocked || admission.paused || admission.items.some(item => item.state === "pending" || item.state === "claimed") ||
-            (yield* SessionHandoffRecovery.held(database, id).pipe(Effect.orDie)) || (yield* goals.unsettled(id))) {
-          yield* goals.pause(sessionID, "Interrupted work needs inspection", epoch)
-          yield* sessions.touch(sessionID)
-          return
-        }
-      }
-      const result = target && previous.running && (executor || (child?.verdict === "pending" && (yield* goals.restricted(target))))
+      const result = target && previous.running && (executor || (child?.stage === previous.stage && child.verdict === "pending" && (yield* goals.restricted(target))))
         ? Option.getOrUndefined(yield* sessions.findMessage(target, message =>
-            message.info.role === "assistant" && message.info.parentID === previous.running && !!message.info.time.completed &&
-            !message.info.error && message.info.finish === "stop" && `${message.info.providerID}/${message.info.modelID}` === (executor ? previous.model : child?.model)).pipe(Effect.orDie))
+            message.info.role === "assistant" && message.info.parentID === previous.running).pipe(Effect.orDie))
         : undefined
-      const live = !executor && result ? yield* Effect.gen(function* () {
-        const { Snapshot } = yield* Effect.promise(() => import("../snapshot"))
-        return yield* Snapshot.Service.pipe(Effect.flatMap(service => service.track()), Effect.provide(LayerNode.compile(Snapshot.node)), Effect.orDie)
-      }) : undefined
+      const selection = executor || previous.stage === "blind" ? previous : child ?? previous
+      const problem = previous.stage === "blind" && previous.running && (child?.model !== previous.model || child.variant !== previous.variant)
+        ? "blind model or variant differs from candidate"
+        : turnProblem(result, selection.model, selection.variant)
+      const tree = result?.parts.findLast(p => p.type === "step-finish")?.snapshot
+      const matches = !executor && !problem && (yield* snapshotMatches(previous.tree, tree))
       const next = ulid()
-      const goal = yield* goals.change(sessionID, old => {
+      const commit = (blocked?: SessionID) => goals.change(sessionID, old => {
         if (old?.epoch !== epoch || old.status !== "active" || old.owner !== previous.owner || old.lineage !== runtime.identity.lineage || old.running !== previous.running || old.stage !== previous.stage || old.history.at(-1)?.sessionID !== child?.sessionID) return
-        if (!old.stage || old.root !== ctx.worktree || (old.running && !result)) return {...old, status: "paused", reason: "Interrupted work needs inspection"}
+        if (blocked) return {...old, status: "paused", reason: `Inspect queued or unsettled work in ${blocked} before /goal resume`}
+        if (!old.stage || old.root !== ctx.worktree) return {...old, status: "paused", reason: "Check the goal stage and worktree before /goal resume"}
+        if (problem && (old.running || (!executor && child?.verdict === "pending")))
+          return {...old, status: "paused", reason: `Inspect ${old.stage} turn in ${target ?? sessionID}: ${problem}. Use /goal resume to retry.`}
         const text = result?.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("\n") ?? ""
-        const tree = result?.parts.findLast(p => p.type === "step-finish")?.snapshot
         if (executor && result) settle(old, {text, tree, proposal:old.proposal})
         const pending = old.history.at(-1)
         if (!executor && pending?.verdict === "pending") {
-          if (result && (!live || live !== old.tree || tree !== old.tree)) {
-            decide(old, pending, { stale: true })
+          if (!matches || previous.tree !== old.tree) {
+            invalidate(old, pending)
           } else decide(old, pending, text)
         }
         return {...old, epoch: next, owner: runtime.identity.instance, process:RuntimeLifecycle.processIdentity()}
       })
+      // Snapshot tracking yields. Fence both sessions and the ownership check against admission.
+      const goal = yield* db.transaction(() => Effect.gen(function* () {
+        if (yield* goalBlocked(sessionID)) return yield* commit(sessionID)
+        if (target && target !== sessionID && (yield* goalBlocked(target))) return yield* commit(target)
+        return yield* commit()
+      }), { behavior: "immediate" }).pipe(Effect.orDie)
       if (goal?.epoch === next && goal.status === "active") yield* launchGoal(sessionID, goal)
       else if (goal) yield* sessions.touch(sessionID)
     })
@@ -4337,11 +4499,23 @@ const layer = Layer.effect(
         if (!objective.trim() || (edit && !old)) return reject("Missing goal or objective")
         if (!edit && (old?.status === "active" || old?.status === "paused")) return reject("A goal already exists; edit or cancel it first")
         const steer = edit ? [old?.steer, objective].filter(Boolean).join("\n") : undefined
-        return {objective, steer, stopped:edit && old?.stopped, requests, epoch, root:ctx.worktree, stage:"executor", ledger:[], failures:0, process:RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage, status: edit && old?.status !== "active" ? "paused" : "active", history: [], agent, model, variant}
+        if (edit && old) supersedeReviews(old)
+        return {objective, steer, stopped:edit && old?.stopped, requests, epoch, root:ctx.worktree, stage:"executor", ledger:[], failures:0, stale:false, process:RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage, status: edit && old?.status !== "active" ? "paused" : "active", history: edit && old ? old.history : [], agent, model, variant}
       })
       if (conflict.message) return yield* new InputError({message:conflict.message})
       if (goal?.epoch === epoch) yield* sessions.touch(sessionID)
-      if (goal?.epoch === epoch && prior) yield* cancelOwned(prior)
+      if (goal?.epoch === epoch && prior) {
+        const id = prior.running
+        const live = id && executors.get(id)
+        if (live && live.target === sessionID && live.goal.epoch === prior.epoch && (edit || args === "pause" || args === "cancel")) {
+          // Compaction and Task notifications change the parent, but cleanup still uses the original ID.
+          const aliases = [...executors].flatMap(([key, active]) => active === live ? [key] : [])
+          for (const key of aliases) replacing.add(key)
+          yield* cancelOwned(prior).pipe(Effect.ensuring(Effect.sync(() => {
+            for (const key of aliases) replacing.delete(key)
+          })))
+        } else yield* cancelOwned(prior)
+      }
       if (goal?.status === "active" && goal.epoch === epoch) {
         if (args === "resume") {
           const rejectResume = (reason: string) => goals.change(sessionID, current => {
@@ -4569,6 +4743,8 @@ const layer = Layer.effect(
         },
         undefined,
         delivery,
+        false,
+        true,
       )
       yield* events.publish(Command.Event.Executed, {
         name: input.command,
@@ -4737,6 +4913,7 @@ export const node = LayerNode.make({
     CrossSpawnSpawner.node,
     Instruction.node,
     SessionRunState.node,
+    BackgroundJob.node,
     SessionQueue.node,
     SessionRevert.node,
     SessionSummary.node,

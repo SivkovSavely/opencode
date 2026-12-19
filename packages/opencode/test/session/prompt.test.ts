@@ -502,7 +502,7 @@ ownedRuntime.instance("goal pauses when the queue is blocked", () =>
   }),
 )
 
-ownedRuntime.instance("goal rejects a vote without a live snapshot", () =>
+ownedRuntime.instance("goal accepts both votes without a snapshot outside Git", () =>
   Effect.gen(function* () {
     const { llm } = yield* goalServer()
     const prompt = yield* SessionPrompt.Service
@@ -511,14 +511,17 @@ ownedRuntime.instance("goal rejects a vote without a live snapshot", () =>
     const chat = yield* sessions.create()
     yield* llm.text("Implemented")
     yield* llm.text(JSON.stringify({ verdict: "complete", reason: "verified" }))
+    yield* llm.text(JSON.stringify({ verdict: "complete", reason: "independently verified" }))
     yield* prompt.command({ sessionID: chat.id, command: "goal", model: "test/test-model", arguments: "objective" })
-    const review = yield* pollWithTimeout(Effect.gen(function* () {
-      const first = (yield* goals.read(chat.id))?.history[0]
-      if (first?.verdict !== "pending") return first
-    }), "review never settled", "4 seconds")
-    expect(review.verdict).toBe("stale")
-    yield* prompt.cancel(chat.id)
+    const goal = yield* pollWithTimeout(Effect.gen(function* () {
+      const row = yield* goals.read(chat.id)
+      if (row && row.status !== "active") return row
+    }), "goal did not settle", "4 seconds")
+    expect(goal.tree).toBeUndefined()
+    expect(goal.status).toBe("complete")
+    expect(goal.votes?.map(vote => vote.stage)).toEqual(["first", "blind"])
   }),
+  { git: false },
 )
 
 ownedRuntime.instance("goal restart recovers persisted blind stage once without replaying executor", () =>
@@ -545,6 +548,62 @@ ownedRuntime.instance("goal restart recovers persisted blind stage once without 
     expect(goal.status).toBe("complete")
     expect(goal.history.map(item => item.stage)).toEqual(["blind"])
     expect(yield* llm.hits).toHaveLength(1)
+  }),
+  { git: true },
+)
+
+ownedRuntime.instance("goal corrects a premature answer after a checkpoint without further client activity", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* goalServer()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const goals = yield* makeGoals()
+    const chat = yield* sessions.create({ title: "Arithmetic" })
+    const { db } = yield* Database.Service
+    yield* db.run(sql`CREATE TEMP TABLE goal_terminal_probe (id TEXT, status TEXT)`)
+    yield* Effect.addFinalizer(() => db.run(sql`DROP TABLE goal_terminal_probe`).pipe(Effect.orDie))
+    yield* db.run(sql`CREATE TEMP TRIGGER goal_terminal_write AFTER UPDATE ON session_goal
+      WHEN json_extract(NEW.data, '$.status') != 'active'
+      BEGIN INSERT INTO goal_terminal_probe VALUES (NEW.session_id, json_extract(NEW.data, '$.status')); END`)
+    yield* Effect.addFinalizer(() => db.run(sql`DROP TRIGGER goal_terminal_write`).pipe(Effect.orDie))
+    const action = "Include the last term: add 7 to the subtotal of 5"
+    const fix = "2 + 3 + 7 = 12"
+    yield* llm.tool("update_goal", { status: "checkpoint", reason: "Subtotal computed", progress: "2 + 3 = 5" })
+    yield* llm.text("Subtotal is 5")
+    yield* llm.text("The final answer is 5")
+    yield* llm.text(JSON.stringify({ verdict: "continue", finding: "missing term", reason: "7 omitted", action }))
+    yield* llm.tool("get_goal", {})
+    yield* llm.text(fix)
+    yield* llm.text(JSON.stringify({ verdict: "complete", reason: "All three terms sum to 12" }))
+    yield* llm.text(JSON.stringify({ verdict: "complete", reason: "3 + 7 is 10, plus 2 gives 12" }))
+
+    yield* prompt.command({ sessionID: chat.id, command: "goal", model: "test/test-model", arguments: "Sum 2, 3 and 7" })
+    const goal = yield* pollWithTimeout(Effect.gen(function* () {
+      const row = yield* goals.read(chat.id)
+      if (row && row.status !== "active") return row
+    }), "goal did not settle", "6 seconds")
+    expect(goal.status).toBe("complete")
+    expect(goal.history.map(item => [item.stage, item.verdict])).toEqual([
+      ["first", "continue"],
+      ["first", "complete"],
+      ["blind", "complete"],
+    ])
+    const ids = goal.history.map(item => item.sessionID)
+    expect(new Set(ids).size).toBe(3)
+    expect((yield* sessions.children(chat.id)).map(child => child.id).sort()).toEqual(ids.sort())
+    for (const id of [chat.id, ...ids]) expect(yield* goals.unsettled(id)).toBe(false)
+    const hits = yield* llm.hits
+    expect(hits.map(hit => hit.body.model)).toEqual([
+      "test-model", "test-model", "test-model", "deepseek-v4.1-flash",
+      "test-model", "test-model", "deepseek-v4.1-flash", "test-model",
+    ])
+    expect(JSON.stringify(hits[2].body.messages)).toContain("Provisional")
+    expect(JSON.stringify(hits[3].body.messages)).toContain("The final answer is 5")
+    expect(JSON.stringify(hits[5].body.messages)).toContain(action)
+    for (const hit of hits.slice(6)) expect(JSON.stringify(hit.body.messages)).toContain(fix)
+    expect(yield* goals.read(chat.id)).toEqual(goal)
+    expect(yield* db.all(sql`SELECT status FROM goal_terminal_probe WHERE id = ${chat.id}`)).toEqual([{ status: "complete" }])
+    expect(yield* llm.hits).toHaveLength(8)
   }),
   { git: true },
 )

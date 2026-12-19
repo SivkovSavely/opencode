@@ -14,6 +14,7 @@ export type Review = {
   resolution?: string
   reason?: string
   audit?: string
+  gapProof?: { source: string; check: string; result: string }
   action?: string
   violation?: string
 }
@@ -74,6 +75,8 @@ export const makeGoals = Effect.fnUntraced(function* () {
       if (!next) return current
       yield* db.run(sql`INSERT INTO session_goal(session_id,data) VALUES(${id},${JSON.stringify(next)})
         ON CONFLICT(session_id) DO UPDATE SET data=excluded.data`)
+      yield* db.run(sql`UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.goalStatus', ${next.status})
+        WHERE id = ${id} AND json_extract(metadata, '$.goalStatus') IS NOT ${next.status}`)
       return next
     }), {behavior: "immediate"}).pipe(Effect.orDie)
   })

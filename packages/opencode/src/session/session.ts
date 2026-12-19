@@ -237,6 +237,7 @@ export const Metadata = Schema.Record(Schema.String, Schema.Any)
 function sessionMetadata(input?: typeof Metadata.Type, verifier?: boolean) {
   const metadata = { ...McpActivation.without(input) }
   delete metadata.goalVerifier
+  delete metadata.goalStatus
   delete metadata.unattendedTurn
   if (verifier) metadata.goalVerifier = true
   return Object.keys(metadata).length ? metadata : undefined
@@ -835,7 +836,7 @@ const layer: Layer.Layer<
         // Runtime lifecycle writes bypass the session lock. Read under the same writer transaction as projection.
         const current = yield* get(sessionID)
         const metadata = { ...("metadata" in info ? info.metadata : current.metadata) }
-        for (const key of ["unattendedTurn", "goalVerifier"]) {
+        for (const key of ["unattendedTurn", "goalVerifier", "goalStatus"]) {
           if (current.metadata && Object.hasOwn(current.metadata, key)) metadata[key] = current.metadata[key]
           else delete metadata[key]
         }
