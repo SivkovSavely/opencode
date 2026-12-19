@@ -178,16 +178,6 @@
     }
   }
 
-  [data-slot="user-message-meta"] {
-    user-select: none;
-    text-align: end;
-    flex: 1 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
   [data-slot="user-message-meta-wrap"] {
     flex: 1 1 auto;
     min-width: 0;
@@ -199,10 +189,7 @@
   }
 
   [data-slot="user-message-meta-tail"] {
-    user-select: none;
-    flex: 0 0 auto;
-    white-space: nowrap;
-    text-align: end;
+    justify-content: flex-end;
   }
 
   [data-slot="user-message-scheduled"] {
@@ -223,6 +210,29 @@
 
   .font-medium {
     font-weight: var(--font-weight-medium);
+  }
+}
+
+[data-component="message-meta"] {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  user-select: none;
+  white-space: nowrap;
+
+  > * {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    unicode-bidi: isolate;
+  }
+
+  > * + *::before {
+    content: "\00a0\00b7\00a0";
+  }
+
+  > [data-component="tooltip-v2-trigger"]:not(:has(bdi)) {
+    flex-shrink: 0;
   }
 }
 
@@ -249,15 +259,6 @@
     [data-component="tooltip-trigger"] {
       display: inline-flex;
       width: fit-content;
-    }
-  }
-
-  [data-slot="text-part-meta"] {
-    user-select: none;
-
-    [data-component="tooltip-v2-trigger"] {
-      display: inline-block;
-      unicode-bidi: isolate;
     }
   }
 

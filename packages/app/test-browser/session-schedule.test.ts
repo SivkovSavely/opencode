@@ -264,6 +264,7 @@ for (const useV2Actions of [false, true]) {
             get children() {
               return createComponent(UserMessageDisplay, {
                 message,
+                turnDurationMs: 17000,
                 parts: [],
                 useV2Actions,
                 scheduledLabel: "Scheduled",
@@ -275,6 +276,8 @@ for (const useV2Actions of [false, true]) {
       }),
     )
     const timestamp = host.querySelector('[data-slot="user-message-meta-tail"]')!
+    const details = host.querySelectorAll('[data-slot="user-message-meta-wrap"] [data-component="tooltip-v2-trigger"]')
+    expect(Array.from(details, (item) => item.textContent)).toEqual(["test", expect.any(String), "17s"])
     const indicator = host.querySelector('[data-slot="user-message-scheduled"]')!
     const revert = host.querySelector('[aria-label="Revert message"]')!
     expect(indicator?.textContent).toBe("Scheduled")

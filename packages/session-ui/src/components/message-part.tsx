@@ -176,6 +176,7 @@ export interface MessageProps {
   useV2Actions?: boolean
   comments?: UserMessageComment[]
   scheduledLabel?: string
+  turnDurationMs?: number
 }
 
 export type SessionAction = (input: { sessionID: string; messageID: string }) => Promise<void> | void
@@ -940,6 +941,7 @@ export function Message(props: MessageProps) {
             useV2Actions={props.useV2Actions}
             comments={props.comments}
             scheduledLabel={props.scheduledLabel}
+            turnDurationMs={props.turnDurationMs}
           />
         )}
       </Match>
@@ -1179,6 +1181,82 @@ function UserMessageComments(props: { comments: UserMessageComment[]; bounded: b
   )
 }
 
+function MessageMeta(props: { message: MessageType; turnDurationMs?: number }) {
+  const data = useData()
+  const i18n = useI18n()
+  const numfmt = createMemo(() => new Intl.NumberFormat(i18n.locale()))
+  const model = () => (props.message.role === "user" ? props.message.model : props.message)
+  const provider = () => data.store.provider?.all?.get(model()?.providerID)
+  const stamp = () => formatTimestamp(props.message.time?.created, i18n.locale())
+  const elapsed = () => {
+    if (typeof props.turnDurationMs === "number") return props.turnDurationMs
+    const message = props.message
+    if (message.role !== "assistant" || typeof message.time.completed !== "number") return -1
+    return message.time.completed - message.time.created
+  }
+  const duration = createMemo(() => {
+    const ms = elapsed()
+    const total = Math.round(ms / 1000)
+    return !Number.isFinite(ms) || ms < 0
+      ? ""
+      : total < 60
+        ? i18n.t("ui.message.duration.seconds", { count: numfmt().format(total) })
+        : i18n.t("ui.message.duration.minutesSeconds", {
+            minutes: numfmt().format(Math.floor(total / 60)),
+            seconds: numfmt().format(total % 60),
+          })
+  })
+  const agent = () => props.message.agent
+  const user = () => props.message.role === "user"
+  return (
+    <span
+      data-component="message-meta"
+      data-slot={user() ? "user-message-meta-tail" : "text-part-meta"}
+      class="text-12-regular text-text-weak cursor-default"
+    >
+      <Show when={agent()}>{(name) => <bdi>{name()[0]?.toUpperCase() + name().slice(1)}</bdi>}</Show>
+      <Show when={model()?.providerID && model()?.modelID}>
+        <TooltipV2
+          triggerAs="span"
+          triggerTabIndex={0}
+          value={
+            <div>
+              <div>
+                {i18n.t("ui.message.model.provider")} <bdi>{provider()?.name ?? model().providerID}</bdi>
+              </div>
+              <div>
+                {i18n.t("ui.message.model.slug")}{" "}
+                <bdi dir="ltr">
+                  {model().providerID}/{model().modelID}
+                </bdi>
+              </div>
+            </div>
+          }
+        >
+          <bdi>{provider()?.models?.[model().modelID]?.name ?? model().modelID}</bdi>
+        </TooltipV2>
+      </Show>
+      <Show when={stamp()}>
+        <TooltipV2
+          triggerAs="span"
+          triggerTabIndex={0}
+          value={formatResponseDate(props.message.time.created, i18n.locale())}
+        >
+          {stamp()}
+        </TooltipV2>
+      </Show>
+      <Show when={duration()}>
+        <TooltipV2 triggerAs="span" triggerTabIndex={0} value={formatDurationDetails(elapsed(), numfmt(), i18n.t)}>
+          {duration()}
+        </TooltipV2>
+      </Show>
+      <Show when={props.message.role === "assistant" && props.message.error?.name === "MessageAbortedError"}>
+        <span>{i18n.t("ui.message.interrupted")}</span>
+      </Show>
+    </span>
+  )
+}
+
 export function UserMessageDisplay(props: {
   message: UserMessage
   parts: PartType[]
@@ -1186,8 +1264,8 @@ export function UserMessageDisplay(props: {
   useV2Actions?: boolean
   comments?: UserMessageComment[]
   scheduledLabel?: string
+  turnDurationMs?: number
 }) {
-  const data = useData()
   const dialog = useDialog()
   const i18n = useI18n()
   const [state, setState] = createStore({
@@ -1223,26 +1301,6 @@ export function UserMessageDisplay(props: {
     // Source ranges have no part ID, so apply them to every exact matching occurrence.
     return source.end <= part.text.length && part.text.slice(source.start, source.end) === source.value
   }
-
-  const model = createMemo(() => {
-    const providerID = props.message.model?.providerID
-    const modelID = props.message.model?.modelID
-    if (!providerID || !modelID) return ""
-    const match = data.store.provider?.all?.get(providerID)
-    return match?.models?.[modelID]?.name ?? modelID
-  })
-  const stamp = createMemo(() => {
-    const created = props.message.time?.created
-    return formatTimestamp(created, i18n.locale())
-  })
-
-  const metaHead = createMemo(() => {
-    const agent = props.message.agent
-    const items = [agent ? agent[0]?.toUpperCase() + agent.slice(1) : "", model()]
-    return items.filter((x) => !!x).join("\u00A0\u00B7\u00A0")
-  })
-
-  const metaTail = stamp
 
   const openImagePreview = (url: string, alt?: string) => {
     dialog.show(() => <ImagePreview src={url} alt={alt} />)
@@ -1376,38 +1434,22 @@ export function UserMessageDisplay(props: {
         }
       >
         <div data-slot="user-message-copy-wrapper">
-          <Show when={metaHead() || metaTail()}>
-            <span data-slot="user-message-meta-wrap">
-              <Show when={metaHead()}>
-                <span data-slot="user-message-meta" class="text-12-regular text-text-weak cursor-default">
-                  {metaHead()}
+          <span data-slot="user-message-meta-wrap">
+            <MessageMeta message={props.message} turnDurationMs={props.turnDurationMs} />
+            <Show when={props.scheduledLabel ? props.message.origin : undefined}>
+              {(origin) => (
+                <span
+                  data-slot="user-message-scheduled"
+                  data-schedule-id={origin().scheduleID}
+                  data-occurrence-id={origin().occurrenceID}
+                  class="text-12-regular text-text-weak cursor-default"
+                  title={props.scheduledLabel}
+                >
+                  {props.scheduledLabel}
                 </span>
-              </Show>
-              <Show when={metaHead() && metaTail()}>
-                <span data-slot="user-message-meta-sep" class="text-12-regular text-text-weak cursor-default">
-                  {"\u00A0\u00B7\u00A0"}
-                </span>
-              </Show>
-              <Show when={metaTail()}>
-                <span data-slot="user-message-meta-tail" class="text-12-regular text-text-weak cursor-default">
-                  {metaTail()}
-                </span>
-              </Show>
-              <Show when={props.scheduledLabel ? props.message.origin : undefined}>
-                {(origin) => (
-                  <span
-                    data-slot="user-message-scheduled"
-                    data-schedule-id={origin().scheduleID}
-                    data-occurrence-id={origin().occurrenceID}
-                    class="text-12-regular text-text-weak cursor-default"
-                    title={props.scheduledLabel}
-                  >
-                    {props.scheduledLabel}
-                  </span>
-                )}
-              </Show>
-            </span>
-          </Show>
+              )}
+            </Show>
+          </span>
           <Show when={props.actions?.revert}>
             <MessageActionButton
               icon="reset"
@@ -1737,61 +1779,11 @@ PART_MAPPING["compaction"] = function CompactionPartDisplay() {
 PART_MAPPING["text"] = function TextPartDisplay(props) {
   const data = useData()
   const i18n = useI18n()
-  const numfmt = createMemo(() => new Intl.NumberFormat(i18n.locale()))
   const part = () => props.part as TextPart
   const interrupted = createMemo(
     () =>
       props.message.role === "assistant" && (props.message as AssistantMessage).error?.name === "MessageAbortedError",
   )
-
-  const meta = createMemo(() => {
-    if (props.message.role !== "assistant") return []
-    const message = props.message
-    const agent = message.agent
-    const provider = data.store.provider?.all?.get(message.providerID)
-    const completed = message.time.completed
-    const ms =
-      typeof props.turnDurationMs === "number"
-        ? props.turnDurationMs
-        : typeof completed === "number"
-          ? completed - message.time.created
-          : -1
-    const total = Math.round(ms / 1000)
-    const duration = !Number.isFinite(ms) || ms < 0
-      ? ""
-      : total < 60
-        ? i18n.t("ui.message.duration.seconds", { count: numfmt().format(total) })
-        : i18n.t("ui.message.duration.minutesSeconds", {
-            minutes: numfmt().format(Math.floor(total / 60)),
-            seconds: numfmt().format(total % 60),
-          })
-
-    return [
-      { text: agent ? agent[0]?.toUpperCase() + agent.slice(1) : "" },
-      {
-        text: provider?.models?.[message.modelID]?.name ?? message.modelID,
-        tooltip: () => (
-          <div>
-            <div>
-              {i18n.t("ui.message.model.provider")} <bdi>{provider?.name ?? message.providerID}</bdi>
-            </div>
-            <div>
-              {i18n.t("ui.message.model.slug")} <bdi dir="ltr">{`${message.providerID}/${message.modelID}`}</bdi>
-            </div>
-          </div>
-        ),
-      },
-      {
-        text: formatTimestamp(message.time.created, i18n.locale()),
-        tooltip: () => formatResponseDate(message.time.created, i18n.locale()),
-      },
-      {
-        text: duration,
-        tooltip: () => formatDurationDetails(ms, numfmt(), i18n.t),
-      },
-      { text: interrupted() ? i18n.t("ui.message.interrupted") : "" },
-    ].filter((item) => item.text)
-  })
 
   const streaming = createMemo(
     () => props.message.role === "assistant" && typeof (props.message as AssistantMessage).time.completed !== "number",
@@ -1841,23 +1833,8 @@ PART_MAPPING["text"] = function TextPartDisplay(props) {
               onClick={handleCopy}
               aria-label={copied() ? i18n.t("ui.message.copied") : i18n.t("ui.message.copyResponse")}
             />
-            <Show when={meta().length > 0}>
-              <span data-slot="text-part-meta" class="text-12-regular text-text-weak cursor-default">
-                <Index each={meta()}>
-                  {(item, index) => (
-                    <>
-                      {index > 0 && " \u00B7 "}
-                      <Show when={item().tooltip} fallback={<span dir="auto">{item().text}</span>}>
-                        {(tooltip) => (
-                          <TooltipV2 triggerAs="span" triggerTabIndex={0} value={tooltip()()}>
-                            {item().text}
-                          </TooltipV2>
-                        )}
-                      </Show>
-                    </>
-                  )}
-                </Index>
-              </span>
+            <Show when={props.message.role === "assistant" && props.message}>
+              {(message) => <MessageMeta message={message()} turnDurationMs={props.turnDurationMs} />}
             </Show>
           </div>
         </Show>

@@ -1420,6 +1420,7 @@ export function MessageTimeline(props: {
                   <div data-slot="session-turn-message-content" aria-live="off">
                     <Message
                       message={message()}
+                      turnDurationMs={turnDurationMs(userMessageRow().userMessageID)}
                       scheduledLabel={language.t("schedule.origin")}
                       parts={getMsgParts(userMessageRow().userMessageID)}
                       actions={props.actions}
