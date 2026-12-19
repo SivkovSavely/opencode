@@ -81,5 +81,6 @@ export const migrations = (
     import("./migration/20261212182400_worker_queue_side_effect"),
     import("./migration/20261213022851_worker_failed_prompt_id"),
     import("./migration/20261217090000_queue_restartable"),
+    import("./migration/20261219094020_session_goal"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]

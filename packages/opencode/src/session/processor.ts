@@ -51,6 +51,7 @@ export interface Handle {
 }
 
 type Input = {
+  unattended?: boolean
   assistantMessage: SessionV1.Assistant
   sessionID: SessionID
   model: Provider.Model
@@ -103,6 +104,7 @@ const layer = Layer.effect(
     )
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
+      const unattended = input.unattended
       // Pre-capture snapshot before the LLM stream starts. The AI SDK
       // may execute tools internally before emitting start-step events,
       // so capturing inside the event handler can be too late.
@@ -431,6 +433,10 @@ const layer = Layer.effect(
               return
             }
 
+            if (unattended) {
+              ctx.blocked = true
+              return yield* Effect.fail(new Error(`Stopped unattended doom_loop: repeated ${value.name} call`))
+            }
             const agent = yield* agents.get(ctx.assistantMessage.agent)
             yield* permission.ask({
               permission: "doom_loop",

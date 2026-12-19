@@ -170,6 +170,7 @@ const layer = Layer.effect(
     const state = yield* InstanceState.make<State>((ctx) => init(ctx), { reloadable: true })
 
     const get = Effect.fn("Command.get")(function* (name: string, activated?: readonly string[]) {
+      if (name === "goal") return undefined
       const s = yield* InstanceState.get(state)
       if (s.commands[name] && s.commands[name].source !== "skill") return s.commands[name]
       return (yield* promptCommands(s.bridge, activated))[name]
@@ -179,8 +180,9 @@ const layer = Layer.effect(
       const s = yield* InstanceState.get(state)
       const prompts = yield* promptCommands(s.bridge, activated)
       return [
-        ...Object.values(s.commands),
-        ...Object.entries(prompts).flatMap(([name, command]) => (s.commands[name] ? [] : [command])),
+        { name: "goal", description: "Set or manage the session goal", source: "command", template: "", hints: [] } satisfies Info,
+        ...Object.values(s.commands).filter((command) => command.name !== "goal"),
+        ...Object.entries(prompts).flatMap(([name, command]) => (name === "goal" || s.commands[name] ? [] : [command])),
       ]
     })
 

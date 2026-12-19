@@ -1105,6 +1105,71 @@ describe("runtime lifecycle", () => {
     }),
   )
 
+  it.effect("startup admission holds interrupted unattended execution instead of replaying it interactively", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const scope = yield* Effect.scope
+      const lineage = randomUUID()
+      const sessionID = yield* seedSession(database)
+      const old = RuntimeLifecycle.make({ lineage }, scope, database)
+      yield* old.admit({ sessionID, directory: "/tmp", unattendedMessageID: "msg_interrupted" })
+      yield* old.park(sessionID)
+      yield* old.release(sessionID)
+      // A delegated Task has no session_goal row of its own.
+      const runtime = RuntimeLifecycle.make({ lineage, startupRecovery: true }, scope, database)
+      const replay = yield* Deferred.make<void>()
+      yield* runtime.recover(() => Deferred.succeed(replay, undefined))
+      yield* runtime.finishStartupRecovery()
+      yield* runtime.waitForIdle(sessionID)
+      expect((yield* executionDetails(database, sessionID))?.state).toBe("recovery_needed")
+      expect(Deferred.isDoneUnsafe(replay)).toBe(false)
+    }),
+  )
+
+  it.effect("a paused goal's stale running message does not quarantine a later interactive execution", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const scope = yield* Effect.scope
+      const lineage = randomUUID()
+      const sessionID = yield* seedSession(database)
+      const old = RuntimeLifecycle.make({ lineage }, scope, database)
+      yield* old.admit({ sessionID, directory: "/tmp", unattendedMessageID: "msg_old" })
+      yield* old.release(sessionID)
+      yield* database.db.run(sql`INSERT INTO session_goal(session_id,data) VALUES(${sessionID},'{"status":"paused","stage":"executor","running":"msg_old"}')`)
+      yield* old.admit({ sessionID, directory: "/tmp" })
+      yield* old.park(sessionID)
+      yield* old.release(sessionID)
+      const runtime = RuntimeLifecycle.make({ lineage, startupRecovery: true }, scope, database)
+      const replay = yield* Deferred.make<void>()
+      yield* runtime.recover(() => Deferred.succeed(replay, undefined))
+      yield* runtime.finishStartupRecovery()
+      yield* runtime.waitForIdle(sessionID)
+      expect(Deferred.isDoneUnsafe(replay)).toBe(true)
+    }),
+  )
+
+  it.effect("startup admission waits for a paced claim and its native continuation", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const scope = yield* Effect.scope
+      const lineage = randomUUID()
+      const ids = [yield* seedSession(database), yield* seedSession(database)]
+      const old = RuntimeLifecycle.make({ lineage }, scope, database)
+      for (const sessionID of ids) {
+        yield* old.admit({ sessionID, directory: "/tmp" })
+        yield* old.park(sessionID)
+        yield* old.release(sessionID)
+      }
+      const runtime = RuntimeLifecycle.make({ lineage, startupRecovery: true }, scope, database)
+      const first = yield* Deferred.make<string>()
+      yield* runtime.recover(record => Deferred.succeed(first, record.sessionID))
+      yield* runtime.finishStartupRecovery()
+      const pending = (yield* Deferred.await(first)) === ids[0] ? ids[1] : ids[0]
+      yield* runtime.waitForIdle(pending)
+      expect((yield* executionDetails(database, pending))?.state).toBe("completed")
+    }),
+  )
+
   it.effect("allows only the current recovery fence through startup admission", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

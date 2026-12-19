@@ -797,6 +797,27 @@ it.instance(
       yield* reply({ requestID: PermissionV1.ID.make("per_test3"), reply: "always" })
       yield* Fiber.join(fiber)
 
+      const permission = yield* Permission.Service
+      const request = {
+        sessionID: SessionID.make("session_test2"),
+        permission: "bash",
+        patterns: ["ls"],
+        metadata: {},
+        always: [],
+        ruleset: [],
+        unattended: true,
+      }
+      yield* permission.ask(request)
+      expect(yield* fail(permission.ask({ ...request, patterns: ["ls", "pwd"] }))).toBeInstanceOf(
+        Permission.InteractionUnavailable,
+      )
+      expect(yield* fail(permission.ask({
+        ...request,
+        patterns: ["pwd", "rm"],
+        ruleset: [{ permission: "bash", pattern: "rm", action: "deny" }],
+      }))).toBeInstanceOf(PermissionV1.DeniedError)
+      expect(yield* permission.list()).toHaveLength(0)
+
       const result = yield* ask({
         sessionID: SessionID.make("session_test2"),
         permission: "bash",

@@ -29,7 +29,7 @@ import { lt } from "drizzle-orm"
 import { or } from "drizzle-orm"
 import { getTableColumns } from "drizzle-orm"
 import type { SQL } from "drizzle-orm"
-import { PartTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { ordinarySession, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
 import type { InstanceContext } from "../project/instance-context"
@@ -234,6 +234,14 @@ const Model = Schema.Struct({
 
 export const Metadata = Schema.Record(Schema.String, Schema.Any)
 
+function sessionMetadata(input?: typeof Metadata.Type, verifier?: boolean) {
+  const metadata = { ...McpActivation.without(input) }
+  delete metadata.goalVerifier
+  delete metadata.unattendedTurn
+  if (verifier) metadata.goalVerifier = true
+  return Object.keys(metadata).length ? metadata : undefined
+}
+
 export const Info = Schema.Struct({
   id: SessionID,
   slug: Schema.String,
@@ -429,6 +437,7 @@ export interface Interface {
   readonly list: (input?: ListInput) => Effect.Effect<Info[]>
   readonly listGlobal: (input?: GlobalListInput) => Effect.Effect<GlobalInfo[]>
   readonly create: (input?: {
+    goalVerifier?: boolean
     parentID?: SessionID
     managedParentFence?: number
     managedParentPolicy?: PermissionV1.Ruleset
@@ -473,7 +482,7 @@ export interface Interface {
   readonly setWorkspace: (input: { sessionID: SessionID; workspaceID: Info["workspaceID"] }) => Effect.Effect<void>
   readonly diff: (sessionID: SessionID) => Effect.Effect<Snapshot.FileDiff[]>
   readonly messages: (input: { sessionID: SessionID; limit?: number }) => Effect.Effect<SessionV1.WithParts[], NotFound>
-  readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
+  readonly children: (parentID: SessionID, options?: { visibleOnly: boolean }) => Effect.Effect<Info[]>
   readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound>
   readonly updateMessage: <T extends SessionV1.Info>(msg: T) => Effect.Effect<T>
   readonly removeMessage: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<MessageID>
@@ -560,7 +569,7 @@ const layer: Layer.Layer<
         title: input.title ?? (input.parentID ? childTitlePrefix : parentTitlePrefix) + new Date().toISOString(),
         agent: input.agent,
         model: input.model,
-        metadata: McpActivation.without(input.metadata),
+        metadata: input.metadata,
         permission: input.permission ? [...input.permission] : undefined,
         cost: 0,
         tokens: EmptyTokens,
@@ -607,7 +616,7 @@ const layer: Layer.Layer<
     })
 
     const listGlobal = Effect.fn("Session.listGlobal")(function* (input?: GlobalListInput) {
-      const conditions: SQL[] = []
+      const conditions: SQL[] = [ordinarySession]
       if (input?.directory) conditions.push(eq(SessionTable.directory, input.directory))
       if (input?.roots) conditions.push(isNull(SessionTable.parent_id))
       if (input?.start) conditions.push(gte(SessionTable.time_updated, input.start))
@@ -615,14 +624,10 @@ const layer: Layer.Layer<
       if (input?.search) conditions.push(like(SessionTable.title, `%${input.search}%`))
       if (!input?.archived) conditions.push(isNull(SessionTable.time_archived))
 
-      const query =
-        conditions.length > 0
-          ? db
-              .select(columns)
-              .from(SessionTable)
-              .where(and(...conditions))
-          : db.select(columns).from(SessionTable)
-      const rows = yield* query
+      const rows = yield* db
+        .select(columns)
+        .from(SessionTable)
+        .where(and(...conditions))
         .orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
         .limit(input?.limit ?? 100)
         .all()
@@ -647,11 +652,11 @@ const layer: Layer.Layer<
       return rows.map((row) => ({ ...fromRow(row), project: projects.get(row.project_id) ?? null }))
     })
 
-    const children = Effect.fn("Session.children")(function* (parentID: SessionID) {
+    const children = Effect.fn("Session.children")(function* (parentID: SessionID, options?: { visibleOnly: boolean }) {
       const rows = yield* db
         .select(columns)
         .from(SessionTable)
-        .where(and(eq(SessionTable.parent_id, parentID)))
+        .where(and(eq(SessionTable.parent_id, parentID), options?.visibleOnly ? ordinarySession : undefined))
         .all()
         .pipe(Effect.orDie)
       return rows.map(fromRow)
@@ -749,6 +754,7 @@ const layer: Layer.Layer<
     })
 
     const create = Effect.fn("Session.create")(function* (input?: {
+      goalVerifier?: boolean
       parentID?: SessionID
       managedParentFence?: number
       managedParentPolicy?: PermissionV1.Ruleset
@@ -770,7 +776,7 @@ const layer: Layer.Layer<
         title: input?.title,
         agent: input?.agent,
         model: input?.model,
-        metadata: input?.metadata,
+        metadata: sessionMetadata(input?.metadata, !!input?.parentID && input.goalVerifier),
         permission: input?.permission,
         workspaceID: input?.workspaceID ?? workspace,
       })
@@ -785,7 +791,7 @@ const layer: Layer.Layer<
         path: sessionPath(ctx.worktree, ctx.directory),
         workspaceID: original.workspaceID,
         title,
-        metadata: McpActivation.without(structuredClone(original.metadata)),
+        metadata: sessionMetadata(structuredClone(original.metadata)),
       })
       const msgs = yield* messages({ sessionID: input.sessionID })
       const idMap = new Map<string, MessageID>()
@@ -825,12 +831,19 @@ const layer: Layer.Layer<
       updatedFields?: Array<"bookmarked">,
       commit?: () => Effect.Effect<void>,
     ) =>
-      Effect.gen(function* () {
+      db.transaction(() => Effect.gen(function* () {
+        // Runtime lifecycle writes bypass the session lock. Read under the same writer transaction as projection.
         const current = yield* get(sessionID)
+        const metadata = { ...("metadata" in info ? info.metadata : current.metadata) }
+        for (const key of ["unattendedTurn", "goalVerifier"]) {
+          if (current.metadata && Object.hasOwn(current.metadata, key)) metadata[key] = current.metadata[key]
+          else delete metadata[key]
+        }
         const summary = info.summary === null ? undefined : (info.summary ?? current.summary)
         const next = {
           ...current,
           ...info,
+          metadata: Object.keys(metadata).length ? metadata : undefined,
           time: info.time ? { ...current.time, ...info.time } : current.time,
           share: info.share === null ? undefined : info.share ? { ...current.share, ...info.share } : current.share,
           summary: summary?.diffs ? { ...summary, diffs: SnapshotDiff.limit(summary.diffs) } : summary,
@@ -846,7 +859,7 @@ const layer: Layer.Layer<
           },
           { commit },
         )
-      })
+      }), { behavior: "immediate" }).pipe(Effect.orDie)
 
     const patch = (sessionID: SessionID, info: Patch) =>
       mcpActivationLock(sessionID).withPermits(1)(patchLocked(sessionID, info))
@@ -880,7 +893,7 @@ const layer: Layer.Layer<
       return yield* mcpActivationLock(input.sessionID).withPermits(1)(
         Effect.gen(function* () {
           const current = yield* get(input.sessionID).pipe(Effect.orDie)
-          const metadata = McpActivation.without(input.metadata)
+          const metadata = sessionMetadata(input.metadata)
           const names = McpActivation.names(current.metadata)
           yield* patchLocked(input.sessionID, {
             metadata: names.length > 0 ? { ...metadata, [McpActivation.METADATA_KEY]: names } : metadata,
@@ -1133,7 +1146,7 @@ function listByProject(
     experimentalWorkspaces: boolean
   },
 ) {
-  const conditions = [eq(SessionTable.project_id, input.projectID)]
+  const conditions = [eq(SessionTable.project_id, input.projectID), ordinarySession]
 
   if (input.workspaceID) {
     conditions.push(eq(SessionTable.workspace_id, input.workspaceID))

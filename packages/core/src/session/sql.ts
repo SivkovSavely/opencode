@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm"
 import { sqliteTable, text, integer, index, primaryKey, real, uniqueIndex } from "drizzle-orm/sqlite-core"
 import * as DatabasePath from "../database/path"
 import { ProjectTable } from "../project/sql"
@@ -65,6 +66,25 @@ export const SessionTable = sqliteTable(
     index("session_parent_idx").on(table.parent_id),
   ],
 )
+
+export const SessionGoalTable = sqliteTable(
+  "session_goal",
+  {
+    session_id: text().$type<SessionSchema.ID>().references(() => SessionTable.id, { onDelete: "cascade" }),
+    data: text().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.session_id] })],
+)
+
+export const SessionGoalVerifierTable = sqliteTable(
+  "session_goal_verifier",
+  {
+    session_id: text().$type<SessionSchema.ID>().references(() => SessionTable.id, { onDelete: "cascade" }),
+  },
+  (table) => [primaryKey({ columns: [table.session_id] })],
+)
+
+export const ordinarySession = sql`NOT EXISTS (SELECT 1 FROM session_goal_verifier v WHERE v.session_id = ${SessionTable.id})`
 
 export const MessageTable = sqliteTable(
   "message",

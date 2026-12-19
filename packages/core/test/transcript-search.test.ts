@@ -40,6 +40,20 @@ const run = <A, E>(effect: Effect.Effect<A, E, Database.Service>, filename = ":m
   Effect.runPromise(effect.pipe(Effect.provide(Database.layerFromPath(filename)), Effect.scoped))
 
 describe("persisted transcript search", () => {
+  test("a verifier row alone quarantines already indexed transcripts", () =>
+    run(
+      Effect.gen(function* () {
+        const db = yield* seed
+        yield* part("private", { type: "text", text: "private needle" })
+        yield* TranscriptSearch.initialize(db)
+        while (!(yield* TranscriptSearch.backfill(db)).ready) {}
+        const search = TranscriptSearch.read(db)
+        expect((yield* search.search({ query: "private needle" })).hits).toHaveLength(1)
+        yield* db.run(sql`INSERT INTO session_goal_verifier(session_id) VALUES ('session')`)
+        expect((yield* search.search({ query: "private needle" })).hits).toEqual([])
+      }),
+    ))
+
   test("clipped input leaves preserve the original ordered SQL rendering, NULs and numeric coercion", () =>
     run(
       Effect.gen(function* () {

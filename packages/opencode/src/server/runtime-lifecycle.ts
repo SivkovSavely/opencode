@@ -284,6 +284,7 @@ type LocalState = {
 }
 
 type AdmissionInput = {
+  unattendedMessageID?: string
   sessionID: string
   directory: string
   parentSessionID?: string
@@ -1081,6 +1082,12 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         processIdentityAvailable: owner !== undefined,
       })
 
+      // Bind the turn in the admission transaction. Nested leases share the fence;
+      // a later interactive execution gets a new one even if goal.running survives.
+      const bindTurn = (fence: number) => database.db.run(sql`
+        UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.unattendedTurn',
+          json_object('messageID', ${input.unattendedMessageID ?? null}, 'fence', ${fence}))
+        WHERE id = ${input.sessionID}`)
       if (!row) {
         const inserted = decodeRow(
           yield* database.db.get<Row>(sql`
@@ -1128,6 +1135,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           takeover: false,
           currentRuntimeInstance: identity.instance,
         })
+        if (input.unattendedMessageID) yield* bindTurn(inserted.fence)
         return { row: inserted, manualRecovery: false }
       }
 
@@ -1243,6 +1251,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         currentRuntimeInstance: identity.instance,
         manualRecovery,
       })
+      if (input.unattendedMessageID) yield* bindTurn(claimed.fence)
       return { row: claimed, manualRecovery }
     },
     (effect) =>
@@ -1853,6 +1862,9 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
   }, Effect.uninterruptible)
 
   const waitForIdle = Effect.fn("RuntimeLifecycle.waitForIdle")(function* (sessionID: string) {
+    // A paced startup claim has no lease yet. Preparation can also finish before the runner does.
+    const pending = SynchronizedRef.getUnsafe(ref).startupPending.get(sessionID)
+    if (pending) yield* Deferred.await(pending)
     const deferred = yield* SynchronizedRef.modify(ref, (state) => {
       if (
         !state.active.has(sessionID) &&
@@ -3315,6 +3327,17 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           const completion = results.get(row.session_id)!
           const process = Effect.gen(function* () {
             yield* RecoveryTrace.event("candidate-startup-pending", { pending: startupClaims.has(row.session_id) })
+            // Native replay cannot reconstruct the in-memory unattended executor or verifier binding.
+            const unattended = yield* database.db.get(sql`
+              SELECT 1 FROM session WHERE id = ${row.session_id}
+                AND json_extract(metadata, '$.unattendedTurn.fence') = ${row.fence}
+                AND json_extract(metadata, '$.unattendedTurn.messageID') IS NOT NULL
+              UNION ALL SELECT 1 FROM session_goal_verifier WHERE session_id = ${row.session_id}
+            `)
+            if (unattended) {
+              yield* quarantineDependency(row, "interrupted unattended goal turn")
+              return false
+            }
             if (cycleIDs.has(row.session_id)) {
               yield* quarantineDependency(row, "foreground Task dependency cycle")
               return false

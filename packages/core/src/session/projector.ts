@@ -58,7 +58,7 @@ function sessionRow(info: SessionV1.SessionInfo): typeof SessionTable.$inferInse
     summary_deletions: info.summary?.deletions,
     summary_files: info.summary?.files,
     summary_diffs: info.summary?.diffs ? [...info.summary.diffs] : undefined,
-    metadata: info.metadata,
+    metadata: info.metadata ?? null,
     bookmarked: info.bookmarked,
     cost: info.cost ?? 0,
     tokens_input: (info.tokens ?? { input: 0 }).input,
@@ -222,6 +222,9 @@ const layer = Layer.effectDiscard(
           .get()
           .pipe(Effect.orDie)
         if (!stored) return yield* Effect.die(new SessionAlreadyProjected())
+        if (event.data.info.parentID && event.data.info.metadata?.goalVerifier === true) {
+          yield* db.run(sql`INSERT INTO session_goal_verifier(session_id) VALUES (${stored.sessionID})`).pipe(Effect.orDie)
+        }
         if (event.data.info.workspaceID) {
           yield* db
             .update(WorkspaceTable)

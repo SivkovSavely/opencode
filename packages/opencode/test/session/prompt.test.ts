@@ -40,6 +40,7 @@ import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
 import { SessionPrompt } from "../../src/session/prompt"
+import { makeGoals } from "../../src/session/goal"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { Runner } from "@/effect/runner"
@@ -385,6 +386,310 @@ const makeOwnedRuntime = (
     ),
   )
 const ownedRuntime = testEffect(makeOwnedRuntime())
+
+ownedRuntime.instance("goal checkpoint continues directly after tools settle", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create()
+    const input = {sessionID: chat.id, command: "goal", model: "test/test-model"}
+    yield* llm.tool("update_goal", {status: "checkpoint", reason: "completed step one", progress:"test suite passed"})
+    yield* llm.text("step one")
+    yield* llm.text("step two")
+    yield* prompt.command({...input, arguments: "Perform two steps"})
+    yield* llm.wait(3)
+    yield* prompt.cancel(chat.id)
+    const hits = yield* llm.hits
+    expect(hits[2].body.model).toBe("test-model")
+    expect(JSON.stringify(hits[2].body.messages)).toContain("Provisional")
+    expect(JSON.stringify(hits[2].body.tools)).toContain("update_goal")
+    expect(yield* sessions.children(chat.id)).toHaveLength(0)
+  }),
+)
+
+const goalServer = () => useServerConfig(url => {
+      const test = providerCfg(url).provider.test
+      const id = "deepseek-v4.1-flash"
+      const glm = "glm-5.3-flash"
+      return { provider: { test, "opencode-go": {...test, id: "opencode-go", models: {[id]: {...test.models["test-model"], id, variants: { high: {} }}, [glm]: {...test.models["test-model"], id:glm, variants:{high:{}}}}} } }
+    })
+
+for (const operation of ["steer", "prompt", "queue", "edit", "cancel", "stop"]) {
+  const steering = ["steer", "prompt", "queue"].includes(operation)
+  ownedRuntime.instance(`goal rejects a stale verification after ${operation}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* goalServer()
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const goals = yield* makeGoals()
+      const chat = yield* sessions.create({title:"Goal steering"})
+      const input = { sessionID: chat.id, command: "goal", model: "test/test-model" }
+      const release = Promise.withResolvers<void>()
+      yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
+      yield* llm.text("implemented")
+      yield* llm.push(reply().wait(release.promise).text(JSON.stringify({verdict:"complete", reason:"old result"})).stop())
+      yield* prompt.command({...input, arguments:"old objective"})
+      yield* llm.wait(2)
+      const child = (yield* goals.read(chat.id))?.history[0]?.sessionID
+      if (!child) throw new Error("Missing durable child")
+      if (steering) {
+        yield* llm.push(reply().wait(release.promise).text("changed").stop())
+        if (operation === "queue") yield* prompt.queueSubmit(chat.id, {id:"amend", payload:queuedPrompt("Change direction")})
+        else yield* prompt.prompt({sessionID:chat.id, noReply:operation === "steer", model:ref, parts:[{type:"text", text:"Change direction"}]})
+        yield* llm.wait(3)
+        expect(JSON.stringify((yield* llm.hits)[2].body.tools)).toContain("update_goal")
+        expect((yield* goals.read(chat.id))?.steer).toBe("Change direction")
+        expect(JSON.stringify((yield* llm.hits)[2].body.messages)).toContain("Change direction")
+        expect((yield* goals.read(chat.id))?.status).toBe("active")
+        yield* prompt.command({...input, arguments:"pause"})
+      }
+      if (operation === "cancel") yield* prompt.command({...input, arguments:"cancel"})
+      if (operation === "stop") yield* prompt.cancel(chat.id)
+      if (operation === "edit") {
+        yield* prompt.command({...input, arguments:"edit new objective"})
+        yield* prompt.command({...input, arguments:"pause"})
+      }
+      release.resolve()
+      const state = yield* SessionRunState.Service
+      yield* pollWithTimeout(Effect.gen(function* () {
+        if (Exit.isSuccess(yield* state.assertNotBusy(child).pipe(Effect.exit))) return true
+      }), "verifier did not settle", "4 seconds")
+      const final = yield* goals.read(chat.id)
+      expect(final?.status).toBe(operation === "cancel" ? "cancelled" : "paused")
+      expect(final?.objective).toBe(operation === "edit" ? "new objective" : "old objective")
+      expect(final?.history.some(item => item.verdict === "complete")).toBe(false)
+      const hits = yield* llm.hits
+      expect(hits.filter(hit => JSON.stringify(hit.body.tools ?? []).includes("update_goal"))).toHaveLength(steering ? 2 : 1)
+      expect(hits.filter(hit => hit.body.model === "deepseek-v4.1-flash")).toHaveLength(1)
+    }),
+  )
+}
+
+ownedRuntime.instance("goal rejects missing controls and attachments before admission", () =>
+  Effect.gen(function* () {
+    yield* goalServer()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const goals = yield* makeGoals()
+    const chat = yield* sessions.create()
+    const input = { sessionID: chat.id, command: "goal", model: "test/test-model" }
+    for (const args of ["pause", "resume", "cancel", "edit objective"]) {
+      expect(Exit.isFailure(yield* prompt.command({...input, arguments: args}).pipe(Effect.exit))).toBe(true)
+    }
+    const parts = [{ type: "file" as const, mime: "text/plain", url: "data:text/plain,hello" }]
+    expect(Exit.isFailure(yield* prompt.command({...input, arguments: "objective", parts}).pipe(Effect.exit))).toBe(true)
+    expect(yield* goals.read(chat.id)).toBeUndefined()
+  }),
+)
+
+ownedRuntime.instance("goal pauses when the queue is blocked", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* goalServer()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const goals = yield* makeGoals()
+    const queue = yield* SessionQueue.Service
+    const chat = yield* sessions.create()
+    yield* queue.block(chat.id)
+    yield* prompt.command({ sessionID: chat.id, command: "goal", model: "test/test-model", arguments: "objective" })
+    const row = yield* pollWithTimeout(Effect.gen(function* () {
+      const goal = yield* goals.read(chat.id)
+      if (goal?.status === "paused") return goal
+    }), "goal remained active", "4 seconds")
+    expect(row.reason).toBe("Queue recovery required")
+    expect(yield* llm.hits).toHaveLength(0)
+  }),
+)
+
+ownedRuntime.instance("goal rejects a vote without a live snapshot", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* goalServer()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const goals = yield* makeGoals()
+    const chat = yield* sessions.create()
+    yield* llm.text("Implemented")
+    yield* llm.text(JSON.stringify({ verdict: "complete", reason: "verified" }))
+    yield* prompt.command({ sessionID: chat.id, command: "goal", model: "test/test-model", arguments: "objective" })
+    const review = yield* pollWithTimeout(Effect.gen(function* () {
+      const first = (yield* goals.read(chat.id))?.history[0]
+      if (first?.verdict !== "pending") return first
+    }), "review never settled", "4 seconds")
+    expect(review.verdict).toBe("stale")
+    yield* prompt.cancel(chat.id)
+  }),
+)
+
+ownedRuntime.instance("goal restart recovers persisted blind stage once without replaying executor", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* goalServer()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const goals = yield* makeGoals()
+    const chat = yield* sessions.create()
+    const input = { sessionID: chat.id, command: "goal", model: "test/test-model" }
+    const snapshot = yield* Snapshot.Service
+    const tree = yield* snapshot.track()
+    yield* prompt.command({...input, arguments:"old objective"})
+    expect(Exit.isFailure(yield* prompt.command({...input, arguments:"conflict"}).pipe(Effect.exit))).toBe(true)
+    yield* goals.change(chat.id, old => old && ({...old, tree, owner:"other", epoch:"prior", stage:"blind", votes:[{stage:"first", verdict:"complete", model:"opencode-go/deepseek-v4.1-flash", variant:"high", sessionID:SessionID.create()}], evidence:["implemented"]}))
+    yield* llm.text(JSON.stringify({verdict:"complete", reason:"independent result"}))
+    if (!prompt.recoverGoal) throw new Error("Missing goal recovery")
+    yield* prompt.recoverGoal(chat.id, "prior")
+    yield* prompt.recoverGoal(chat.id, "prior")
+    const goal = yield* pollWithTimeout(Effect.gen(function* () {
+      const row = yield* goals.read(chat.id)
+      if (row?.status !== "active") return row
+    }), "recovery did not settle", "4 seconds")
+    expect(goal.status).toBe("complete")
+    expect(goal.history.map(item => item.stage)).toEqual(["blind"])
+    expect(yield* llm.hits).toHaveLength(1)
+  }),
+  { git: true },
+)
+
+for (const source of ["A", "B"]) ownedRuntime.instance(`goal repeated ${source} finding goes to GLM only after disagreement`, () =>
+  Effect.gen(function* () {
+    const { llm } = yield* goalServer()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create()
+    const input = { sessionID: chat.id, command: "goal", model: "test/test-model" }
+    yield* llm.text("Implemented the parser")
+    const complete = JSON.stringify({verdict:"complete", reason:"parser.ts handles empty input"})
+    if (source === "B") yield* llm.text(complete)
+    yield* llm.text(JSON.stringify({verdict:"continue", finding:"empty input rejected", reason:"Missing coverage", action:"Add support for empty input"}))
+    yield* llm.text("parser.ts:32 already handles empty input; parser.test.ts passed 14 tests")
+    if (source === "B") yield* llm.text(complete)
+    yield* llm.text(JSON.stringify({verdict:"continue", finding:"empty input rejected", reason:"Missing coverage", action:"Handle empty input in parser", counterevidence:true}))
+    if (source === "A") yield* llm.text(complete)
+    yield* llm.text(JSON.stringify({verdict:"complete", resolution:"refuted", finding:"empty input rejected", reason:"parser.ts:32 handles this", audit:"All parser requirements tested in parser.test.ts"}))
+    yield* prompt.command({...input, arguments:"Implement the parser"})
+    const data = yield* pollWithTimeout(Effect.gen(function* () {
+      const part = (yield* prompt.command({...input, arguments:""})).parts[0]
+      if (part?.type !== "text") return
+      const data = JSON.parse(part.text)
+      if (data.status !== "active") return data
+    }), "goal did not settle", "6 seconds")
+    expect(data.status).toBe("complete")
+    expect(data.history).toHaveLength(source === "A" ? 4 : 5)
+    expect(data.history.at(-1)).toMatchObject({stage:"adjudication", variant:"high", resolution:"refuted", finding:"empty input rejected"})
+    const hits = yield* llm.hits
+    expect(hits.map(hit => hit.body.model)).toEqual(["test-model", "deepseek-v4.1-flash", ...(source === "B" ? ["test-model"] : []), "test-model", "deepseek-v4.1-flash", "test-model", "glm-5.3-flash"])
+    expect(JSON.stringify(hits.at(-1)?.body)).toContain("parser.ts:32")
+    expect(JSON.stringify(hits.at(-1)?.body)).toContain("Add support for empty input")
+    expect(JSON.stringify(hits.at(-1)?.body.tools)).toContain('"bash"')
+  }),
+  { git: true },
+)
+
+ownedRuntime.instance("goal verifies unmarked work with two blind restricted children", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* goalServer()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create()
+    yield* llm.text("four")
+    yield* llm.tool("bash", {command:"printf 'investigation-%s' marker", description:"Investigate read-only"})
+    yield* llm.text(JSON.stringify({verdict: "complete", reason: "first-secret"}))
+    yield* llm.text(JSON.stringify({verdict: "complete", reason: "two plus two is four"}))
+    const input = { sessionID: chat.id, command: "goal", model: "test/test-model" }
+    yield* prompt.command({...input, arguments: "Add two and two"})
+    const result = yield* pollWithTimeout(Effect.gen(function* () {
+      const part = (yield* prompt.command({...input, arguments: ""})).parts[0]
+      if (part?.type !== "text") return
+      const data = JSON.parse(part.text)
+      if (data.status !== "active") return data
+    }), "goal did not settle", "4 seconds")
+    expect(result).toMatchObject({status: "complete", history: [{stage: "first", variant: "high", verdict: "complete"}, {stage: "blind", model: "test/test-model", verdict: "complete"}]})
+    expect(result.history[0].sessionID).not.toBe(result.history[1].sessionID)
+    const hits = yield* llm.hits
+    expect(JSON.stringify(hits[0].body)).toContain("get_goal")
+    expect(hits).toHaveLength(4)
+    expect(JSON.stringify(hits[2].body.messages)).toContain("investigation-marker")
+    expect(JSON.stringify(hits[3].body)).not.toContain("first-secret")
+    for (const hit of hits.slice(1)) expect(JSON.stringify(hit.body.tools)).toContain('"bash"')
+  }),
+  { git: true },
+)
+
+ownedRuntime.instance("goal explicit resume after Stop restores an empty queue", () =>
+  Effect.gen(function* () {
+    const {llm} = yield* goalServer()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const queue = yield* SessionQueue.Service
+    const chat = yield* sessions.create({title:"Goal resume"})
+    const input = {sessionID:chat.id, command:"goal", model:"test/test-model"}
+    const release = Promise.withResolvers<void>()
+    yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
+    yield* llm.push(reply().wait(release.promise).text("obsolete").stop())
+    yield* prompt.command({...input, arguments:"Resume me"})
+    yield* llm.wait(1)
+    const pending = yield* prompt.prompt({sessionID:chat.id, noReply:true, model:ref, parts:[{type:"text", text:"withdraw me"}]})
+    yield* prompt.queueUpdate(chat.id, {
+      revision: (yield* queue.list(chat.id)).revision,
+      mutation: {action:"convert", id:pending.info.id, delivery:"queue"},
+    })
+    const goals = yield* makeGoals()
+    const review = {sessionID:chat.id, stage:"first" as const, model:input.model, variant:"default", verdict:"pending"}
+    yield* goals.change(chat.id, old => old && ({...old, history:[review]}))
+    yield* prompt.cancel(chat.id)
+    expect((yield* queue.list(chat.id)).blocked).toBe(true)
+    expect((yield* goals.read(chat.id))?.history[0].verdict).toBe("superseded")
+    expect((yield* goals.read(chat.id))?.steer).toBeUndefined()
+    const resume = {...input, arguments:"resume", messageID:MessageID.ascending()}
+    yield* prompt.command(resume).pipe(Effect.flip)
+    expect((yield* goals.read(chat.id))?.requests[resume.messageID]).toBeUndefined()
+    expect(yield* goals.read(chat.id)).toMatchObject({status:"paused", reason:"Queue recovery required"})
+    yield* prompt.queueUpdate(chat.id, {
+      revision: (yield* queue.list(chat.id)).revision,
+      mutation: {action:"clear"},
+    })
+    const amendment = "a".repeat(3000)
+    yield* goals.change(chat.id, old => old && ({...old, steer:amendment, stalled:3}))
+    yield* prompt.command({...input, arguments:"edit revised objective"})
+    expect((yield* goals.read(chat.id))?.steer).toBe(`${amendment}\nrevised objective`)
+    release.resolve()
+    yield* llm.tool("get_goal", {})
+    yield* llm.text("resumed")
+    yield* goals.change(chat.id, old => old && ({...old, history:[review]}))
+    yield* prompt.command(resume)
+    expect((yield* goals.read(chat.id))?.history[0].verdict).toBe("superseded")
+    yield* llm.wait(3)
+    const hits = yield* llm.hits
+    expect(JSON.stringify(hits[1].body.messages)).not.toContain(amendment)
+    expect(JSON.stringify(hits[2].body.messages)).toContain(amendment)
+    expect(JSON.stringify(hits[2].body.messages)).toContain("revised objective")
+    expect((yield* queue.list(chat.id)).blocked).toBe(false)
+    expect(yield* goals.read(chat.id)).toMatchObject({ stopped: false, stalled: 0 })
+    yield* prompt.cancel(chat.id)
+  }),
+)
+
+ownedRuntime.instance("goal command keeps literals and retries cannot rearm after Stop", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create()
+    const run = Effect.fnUntraced(function* (args: string, messageID = MessageID.ascending()) {
+      const result = yield* prompt.command({ sessionID: chat.id, command: "goal", arguments: args, messageID, model: "test/sol" })
+      const part = result.parts[0]
+      if (part?.type !== "text") throw new Error("missing status")
+      return JSON.parse(part.text)
+    })
+    expect(yield* run("")).toMatchObject({ status: "none", history: [] })
+    const key = MessageID.ascending()
+    const objective = "pause $ARGUMENTS @file !`echo nope`"
+    expect(yield* run("-- " + objective, key)).toMatchObject({ objective, status: "active" })
+    yield* prompt.cancel(chat.id)
+    expect(yield* run("-- " + objective, key)).toMatchObject({ objective, status: "paused" })
+    expect(yield* run("edit replacement")).toMatchObject({ objective: "replacement", status: "paused" })
+    expect(yield* run("cancel")).toMatchObject({ status: "cancelled" })
+  }),
+)
 
 ownedRuntime.instance("optional custom tool import failures do not block prompt completion", () =>
   Effect.gen(function* () {

@@ -215,7 +215,8 @@ const durableParts = (row: string, from = "") => {
 
 const role = sql`CASE WHEN m.durable THEN CASE m.type WHEN 'shell' THEN 'assistant' ELSE m.type END
   ELSE json_extract(m.data, '$.role') END`
-const visible = sql`${role} IN ('user', 'assistant') AND ${notHidden}`
+const visible = sql`${role} IN ('user', 'assistant') AND ${notHidden}
+  AND NOT EXISTS (SELECT 1 FROM session_goal_verifier v WHERE v.session_id = m.session_id)`
 const agent = sql`CASE WHEN m.durable THEN ${durableContext("m", "agent")} ELSE json_extract(m.data, '$.agent') END`
 const providerID = sql`coalesce(
   CASE WHEN m.durable THEN ${durableContext("m", "providerID")} ELSE json_extract(m.data, '$.providerID') END,

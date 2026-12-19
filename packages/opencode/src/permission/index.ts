@@ -9,8 +9,16 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 
 export const Event = PermissionV1.Event
 
+type AskInput = PermissionV1.AskInput & { unattended?: boolean }
+
+export class InteractionUnavailable extends Error {
+  constructor(permission: string) {
+    super(`Permission ${permission} requires approval, but interaction is unavailable during unattended work. Try another permitted approach.`)
+  }
+}
+
 export interface Interface {
-  readonly ask: (input: PermissionV1.AskInput) => Effect.Effect<void, PermissionV1.Error>
+  readonly ask: (input: AskInput) => Effect.Effect<void, PermissionV1.Error | InteractionUnavailable>
   readonly reply: (input: PermissionV1.ReplyInput) => Effect.Effect<void, PermissionV1.NotFoundError>
   readonly list: () => Effect.Effect<ReadonlyArray<PermissionV1.Request>>
 }
@@ -70,7 +78,7 @@ const layer = Layer.effect(
       }),
     )
 
-    const ask = Effect.fn("Permission.ask")(function* (input: PermissionV1.AskInput) {
+    const ask = Effect.fn("Permission.ask")(function* (input: AskInput) {
       const { approved, pending } = yield* InstanceState.get(state)
       const { ruleset, ...request } = input
       let needsAsk = false
@@ -88,6 +96,7 @@ const layer = Layer.effect(
       }
 
       if (!needsAsk) return
+      if (input.unattended) return yield* Effect.fail(new InteractionUnavailable(request.permission))
 
       const id = request.id ?? PermissionV1.ID.ascending()
       const info: PermissionV1.Request = {

@@ -45,6 +45,7 @@ const SUPPORTED_MCP_RESOURCE_ATTACHMENT_MIMES = new Set([
 ])
 
 export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+  unattended?: boolean
   agent: Agent.Info
   model: Provider.Model
   session: Session.Info
@@ -115,6 +116,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       Effect.gen(function* () {
         const request = {
           ...req,
+          unattended: input.unattended,
           sessionID: input.session.id,
           tool: { messageID: input.processor.message.id, callID: options.toolCallId },
           ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
@@ -150,6 +152,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     sessionID: input.session.id,
     mcpActivated: activated,
   })) {
+    if (input.unattended && item.id === "session_control") continue
     if (process.env.OPENCODE_MANAGED_PROFILE === "1" && !["bash", "task", "compress", "skill"].includes(item.id))
       continue
     if (item.id !== "task" && inheritedPolicies.some((policy) => Permission.disabled([item.id], policy).has(item.id)))

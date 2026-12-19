@@ -8,6 +8,7 @@ import { InstanceStore } from "../project/instance-store"
 import { Project } from "../project/project"
 import { Session } from "../session/session"
 import { SessionPrompt } from "../session/prompt"
+import { makeGoals } from "../session/goal"
 import { RuntimeLifecycle } from "./runtime-lifecycle"
 import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 
@@ -345,6 +346,8 @@ export const layer = Layer.effect(
     const store = yield* InstanceStore.Service
     const database = yield* Database.Service
     const prompt = yield* SessionPrompt.Service
+    const goals = yield* makeGoals()
+    const scope = yield* Effect.scope
     const sessions = yield* Session.Service
     const projects = yield* Project.Service
     runtime.bindDatabase(database)
@@ -542,6 +545,27 @@ export const layer = Layer.effect(
             .pipe(RecoveryTrace.phase("project-routing", { kind: "preparation" })),
         )
         yield* phase("runtime scheduling", started, {})
+        const recoverGoal = prompt.recoverGoal
+        if (recoverGoal && runtime.identity.instance !== "unavailable") {
+          for (const row of yield* goals.pending(runtime.identity.lineage, runtime.identity.instance)) {
+            if (protectedIDs.has(row.id)) continue
+            const id = SessionID.make(row.id)
+            yield* Effect.gen(function* () {
+              const goal = yield* goals.read(id)
+              if (!goal || goal.epoch !== row.epoch || goal.status !== "active") return
+              const owner = goal.process ? RuntimeLifecycle.processLiveness(goal.process) : "unknown"
+              if (owner === "live") return
+              if (owner === "unknown") return yield* goals.pause(id, "Cannot verify previous goal owner", row.epoch)
+              yield* runtime.waitForIdle(id)
+              const pending = goal.history.at(-1)
+              if (pending?.verdict === "pending") yield* runtime.waitForIdle(pending.sessionID)
+              yield* store.provide({ directory: row.directory }, recoverGoal(id, row.epoch))
+            }).pipe(
+              Effect.catchCause(cause => Cause.hasInterruptsOnly(cause) ? Effect.void : goals.pause(id, "Recovery failed", row.epoch)),
+              Effect.forkIn(scope),
+            )
+          }
+        }
 
         function childResult(record: { sessionID: string }) {
           return Effect.gen(function* () {

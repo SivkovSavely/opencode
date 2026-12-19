@@ -260,7 +260,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const children = Effect.fn("SessionHttpApi.children")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
-      const items = yield* session.children(ctx.params.sessionID)
+      const items = yield* session.children(ctx.params.sessionID, { visibleOnly: true })
       return ManagedWorkspace.directory
         ? items.filter((item) => !item.workspaceID && ManagedWorkspace.allows(item.directory))
         : items
