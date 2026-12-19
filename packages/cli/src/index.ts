@@ -51,13 +51,32 @@ const set = args.findIndex((arg, index) => arg === "service" && args[index + 1] 
 const kept = set === -1 ? args.length : set + (args[set + 2] === "env" ? 4 : 3)
 const loggedArgs = args.map((arg, index) => (index < kept ? arg : "<redacted>"))
 
+const openai = {
+  usage: async () => {
+    const { usage } = await import("./commands/handlers/auth/openai")
+    return { default: usage }
+  },
+  reset: {
+    list: async () => {
+      const { list } = await import("./commands/handlers/auth/openai")
+      return { default: list }
+    },
+    redeem: async () => {
+      const { redeem } = await import("./commands/handlers/auth/openai")
+      return { default: redeem }
+    },
+  },
+}
+
 const Handlers = Runtime.handlers(Commands, {
   $: () => import("./commands/handlers/default"),
   upgrade: () => import("./commands/handlers/upgrade"),
   uninstall: () => import("./commands/handlers/uninstall"),
   acp: () => import("./commands/handlers/acp"),
   api: () => import("./commands/handlers/api"),
+  provider: { openai },
   auth: {
+    openai,
     list: () => import("./commands/handlers/auth/list"),
     login: () => import("./commands/handlers/auth/login"),
     logout: () => import("./commands/handlers/auth/logout"),
