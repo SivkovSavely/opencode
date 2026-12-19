@@ -333,12 +333,13 @@ function createServerNotificationState(input: {
     return sessionID === activeSession
   }
 
-  const handleSessionIdle = (directory: string, event: { properties: { sessionID?: string } }, time: number) => {
+  const handleSessionIdle = (directory: string, event: { properties: { sessionID?: string } }, time: number, checkGoal = false) => {
     const sessionID = event.properties.sessionID
     void lookup(directory, sessionID).then((session) => {
       if (meta.disposed) return
       if (!session) return
       if (session.parentID) return
+      if (checkGoal && sessionID && goals.idle(directory, sessionID, session.metadata?.goalStatus)) return
 
       if (settings.sounds.agentEnabled()) {
         void playSoundById(settings.sounds.agent())
@@ -407,11 +408,12 @@ function createServerNotificationState(input: {
     if (event.type === "session.updated" || event.type === "session.created") {
       const info = event.properties.info
       if (info.parentID && goalVerifier(info)) void goals.verifier(info.directory || e.name, info.parentID, info.id)
-      if (!info.parentID) void goals.updated(info.directory || e.name, info.id)
+      if (!info.parentID) void goals.updated(info.directory || e.name, info.id, info.metadata?.goalStatus)
       return
     }
     if (event.type === "session.status" && event.properties.status.type === "busy") {
-      goals.busy(event.properties.sessionID)
+      const id = event.properties.sessionID
+      goals.busy(id, serverSync().session.get(id)?.metadata?.goalStatus)
       return
     }
     if (event.type !== "session.idle" && event.type !== "session.error") return
@@ -420,8 +422,7 @@ function createServerNotificationState(input: {
     const directory = e.name
     const time = Date.now()
     if (event.type === "session.idle") {
-      if (goals.idle(directory, event.properties.sessionID)) return
-      handleSessionIdle(directory, event, time)
+      handleSessionIdle(directory, event, time, true)
       return
     }
     handleSessionError(directory, event, time)

@@ -4,7 +4,8 @@ import type { Event, PermissionRequest, QuestionRequest, Session } from "@openco
 import type { TuiAttentionNotifyInput } from "@opencode-ai/plugin/tui"
 import { createTuiPluginApi } from "../../../fixture/tui-plugin"
 
-async function setup(status = "none") {
+async function setup(status = "none", newer = 0) {
+  const commands: unknown[] = []
   const notifications: TuiAttentionNotifyInput[] = []
   const handlers = new Map<Event["type"], ((event: Event) => void)[]>()
   const session = (id: string, title: string, parentID?: string): Session => ({
@@ -18,16 +19,21 @@ async function setup(status = "none") {
     time: { created: 0, updated: 0 },
   })
   const sessions: Record<string, Session> = {
-    session: session("session", "Demo session"),
+    session: { ...session("session", "Demo session"), metadata: status === "active" ? { goalStatus: status } : undefined },
     verifier: { ...session("verifier", "Hidden", "session"), metadata: { goalVerifier: true } },
     subagent: session("subagent", "Subagent session", "session"),
     abort: session("abort", "Abort session"),
     timeout: session("timeout", "Timeout session"),
   }
 
+  const history = Array.from({ length: newer }, (_, i) => ({
+    ...session(`old_${i}`, "Finished"), metadata: { goalStatus: "complete" },
+  }))
+  const list = async ({ limit = 100 }) => ({ data: [...history, ...Object.values(sessions)].slice(0, limit) })
   await Notifications.tui(
     createTuiPluginApi({
-      client: { session: { command: async (input: unknown) => {
+      client: { session: { list, get: async ({ sessionID }: { sessionID: string }) => ({ data: sessions[sessionID] }), command: async (input: unknown) => {
+        commands.push(input)
         expect(input).toEqual({ sessionID: "session", directory: "/workspace", command: "goal", arguments: "" })
         return { data: { parts: [{ type: "text", text: JSON.stringify({ status }) }] } }
       } } } as never,
@@ -53,7 +59,7 @@ async function setup(status = "none") {
       },
       state: {
         session: {
-          get: (sessionID: string) => sessions[sessionID],
+          get: (sessionID: string) => status === "cold" ? undefined : sessions[sessionID],
         },
       },
     }),
@@ -62,9 +68,11 @@ async function setup(status = "none") {
   )
 
   return {
+    commands,
     notifications,
     update(next: string) {
       status = next
+      sessions.session!.metadata = { goalStatus: next }
       this.emit({ id: next, type: "session.updated", properties: { sessionID: "session", info: sessions.session! } })
     },
     emit(event: Event) {
@@ -107,6 +115,56 @@ const permissionNotification: TuiAttentionNotifyInput = {
 }
 
 describe("internal notifications TUI plugin", () => {
+  test.each(["paused", "cancelled"])("%s before idle suppresses only the interrupted turn", async (status) => {
+    await interrupted(status, "before busy")
+    await interrupted(status, "after busy")
+  })
+
+  async function interrupted(status: string, order: "before busy" | "after busy") {
+    const harness = await setup("active")
+    const send = (type: "busy" | "idle") =>
+      harness.emit({ id: type, type: "session.status", properties: { sessionID: "session", status: { type } } })
+    if (order === "before busy") harness.update("active")
+    send("busy")
+    if (order === "after busy") harness.update("active")
+    harness.update(status)
+    await Bun.sleep(0)
+    send("idle")
+    expect(harness.notifications).toEqual([])
+    send("busy")
+    harness.update(status)
+    send("idle")
+    expect(harness.notifications.map((item) => item.message)).toEqual(["Session done"])
+  }
+
+  test.each(["update", "reconnect", "reconnect beyond 100 roots"])("discovers untracked active goals on %s", async (source) => {
+    const harness = await setup("active", source === "reconnect beyond 100 roots" ? 250 : 0)
+    if (source === "update") harness.update("active")
+    else harness.emit({ id: "connected", type: "server.connected", properties: {} })
+    await Bun.sleep(0)
+    expect(harness.commands).toHaveLength(1)
+    harness.update("complete")
+    await Bun.sleep(0)
+    expect(harness.notifications.map(item => item.message)).toEqual(["Session done"])
+  })
+  test("cold alerts resolve ordinary sessions and hide verifiers", async () => {
+    const harness = await setup("cold")
+    for (const sessionID of ["session", "verifier"]) {
+      harness.emit({ id: "q", type: "question.asked", properties: question(sessionID, sessionID) })
+      harness.emit({ id: "p", type: "permission.asked", properties: permission(sessionID, sessionID) })
+      harness.emit({ id: "b", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+      harness.emit({ id: "e", type: "session.error", properties: { sessionID } })
+    }
+    await Bun.sleep(0)
+    expect(harness.notifications.map(n => n.message)).toEqual(["Question needs input", "Permission needs input", "Session error"])
+  })
+  test("ordinary idle skips goal status", async () => {
+    const harness = await setup()
+    for (const type of ["busy", "idle"] as const) {
+      harness.emit({ id: type, type: "session.status", properties: { sessionID: "session", status: { type } } })
+    }
+    expect(harness.commands).toEqual([])
+  })
   test.each(["complete", "blocked"])("waits for the parent goal to become %s once", async (status) => {
     const harness = await setup("active")
     for (const type of ["busy", "idle"] as const) {

@@ -64,7 +64,8 @@ export function goalRunning(status?: string) {
 
 export function goalEvents(scope: ServerScope, client: DirectorySDK["client"], notify: (directory: string, id: string) => void) {
   const finished = new Set<string>()
-  const requests = new Map<string, { promise: Promise<void>; dirty: boolean; idle: boolean }>()
+  const stopped = new Set<string>()
+  const requests = new Map<string, { promise: Promise<void>; dirty: boolean; idle: boolean; running: boolean }>()
   const tracked = new Map<string, string>()
   watching.set(scope, tracked)
   const active = (id: string) => goalRunning(goalState(scope, id)?.status)
@@ -76,8 +77,7 @@ export function goalEvents(scope: ServerScope, client: DirectorySDK["client"], n
       return current.promise
     }
     if (!discover && !active(id)) return
-    const before = goalState(scope, id)?.status
-    const request = { dirty: false, idle, promise: Promise.resolve() }
+    const request = { dirty: false, idle, running: active(id), promise: Promise.resolve() }
     requests.set(id, request)
     request.promise = Promise.resolve().then(async () => {
       do {
@@ -91,13 +91,14 @@ export function goalEvents(scope: ServerScope, client: DirectorySDK["client"], n
       if (!requests.delete(id)) return
       const status = goalState(scope, id)?.status
       if (active(id)) {
+        stopped.delete(id)
         tracked.set(id, directory)
         finished.delete(id)
         return
       }
       tracked.delete(id)
       const terminal = status === "complete" || status === "blocked"
-      if (!request.idle && !(goalRunning(before) && terminal)) return
+      if (!request.idle && !(request.running && terminal)) return
       if (terminal) finished.add(id)
       notify(directory, id)
     })
@@ -111,22 +112,54 @@ export function goalEvents(scope: ServerScope, client: DirectorySDK["client"], n
       if (session && goalVerifier(session)) reviewers.add(ScopedKey.from(scope, sessionID))
       return session
     },
-    updated(directory: string, id: string) {
-      return touch(directory, id)
+    updated(directory: string, id: string, status?: unknown) {
+      const pending = touch(directory, id, status === "active")
+      const request = requests.get(id)
+      if (status === "paused" || status === "cancelled") {
+        // Stop metadata persists on ordinary turns after busy clears finished.
+        if (!stopped.has(id) || active(id) || request?.running) finished.add(id)
+        stopped.add(id)
+        if (request) request.idle = false
+      }
+      if (status === "active") {
+        stopped.delete(id)
+        if (request) request.running = true
+      }
+      return pending
     },
     verifier(directory: string, parent: string, id: string) {
       reviewers.add(ScopedKey.from(scope, id))
       return touch(directory, parent, true)
     },
-    reconnect() {
-      return Promise.all(Array.from(tracked, ([id, directory]) => touch(directory, id)))
+    async reconnect() {
+      const seen = new Set(tracked.keys())
+      const reads = Array.from(tracked, ([id, directory]) => touch(directory, id))
+      // Web receives events across projects, including roots outside the sidebar cache.
+      let cursor: number | undefined
+      do {
+        const page = await client.experimental.session.list({ roots: true, cursor }).catch(() => undefined)
+        if (watching.get(scope) !== tracked || !page?.data) break
+        for (const root of page.data) {
+          if (root.parentID || root.metadata?.goalStatus !== "active" || seen.has(root.id) || finished.has(root.id)) continue
+          seen.add(root.id)
+          reads.push(this.updated(root.directory, root.id, "active"))
+        }
+        const next = Number(page.response.headers.get("x-next-cursor"))
+        if (!next || (cursor !== undefined && next >= cursor)) break
+        cursor = next
+      } while (cursor)
+      await Promise.all(reads)
     },
-    idle(directory: string, id: string) {
-      void touch(directory, id, true, !active(id) && !finished.has(id))
+    idle(directory: string, id: string, status?: unknown) {
+      if (finished.has(id)) return true
+      if (status !== "active" && !active(id) && !requests.has(id)) return false
+      void touch(directory, id, true, !active(id))
       return true
     },
-    busy(id: string) {
+    busy(id: string, status?: unknown) {
       finished.delete(id)
+      if (status === "paused" || status === "cancelled") stopped.add(id)
+      if (status === "active") stopped.delete(id)
       const request = requests.get(id)
       if (request) request.idle = false
     },
