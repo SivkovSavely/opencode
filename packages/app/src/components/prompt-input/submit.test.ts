@@ -246,7 +246,11 @@ const clientFor = (directory: string) => {
           parts: [],
         },
       }),
-      command: async () => ({ data: undefined }),
+      command: async (input: unknown) => {
+        sentCommands.push(input)
+        if (queueError) throw queueError
+        return { data: undefined }
+      },
       abort: async () => ({ data: undefined }),
     },
     vcs: { get: async () => ({ data: { branch: "main", checkoutRoot: strictCheckoutSupported || undefined } }) },
@@ -633,6 +637,53 @@ describe("pending model selection edits", () => {
   const saved = { providerID: "provider", modelID: "model" }
   const chosen = { providerID: "override", modelID: "chosen" }
   const submitBusy = () => createSubmit({ working: () => true })
+
+  test("raw goal bypasses skill discovery after model controls", async () => {
+    let lookups = 0
+    promptValue = [control, text("/goal echo $skill\n$skill")]
+    await createSubmit({ skills: () => { lookups++; return ["skill"] } }).handleSubmit(new Event("submit"))
+    expect(lookups).toBe(0)
+    expect(sentCommands[0]).toMatchObject({ command: "goal", arguments: "echo $skill\n$skill" })
+  })
+
+  test.each(["chip", "picker"])("goal preserves explicit Default from the %s", async (source) => {
+    variant = "high"
+    selectedVariant = source === "picker" ? null : "high"
+    promptValue = source === "picker" ? [text("/goal check")] : [{ ...control, variant: "default" }, text("/goal check")]
+    await submitBusy().handleSubmit(new Event("submit"))
+    expect(sentCommands[0]).toMatchObject({ command: "goal", variant: "default" })
+  })
+
+  test.each(["pause", "resume", "cancel", "edit hello", "-- pause", ""])("goal bypasses queue: %s", async (args) => {
+    params.id = "ses_goal"
+    promptValue = [text(`/goal ${args}`)]
+    await submitBusy().handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs).toHaveLength(0)
+    expect(sentCommands[0]).toMatchObject({ command: "goal", arguments: args, sessionID: params.id })
+  })
+
+  test("goal retries literal draft with the same admission key", async () => {
+    params.id = undefined
+    currentPathname = "/new-session"
+    search.draftId = "draft-a"
+    promptValue = [text("/goal  check\n!`echo $HOME` ")]
+    const submit = createSubmit()
+    queueError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"))
+    queueError = undefined
+    await submit.handleSubmit(new Event("submit"))
+    expect(createdSessions).toHaveLength(1)
+    expect(sentCommands[0]).toMatchObject({ command: "goal", arguments: " check\n!`echo $HOME` ", messageID: expect.stringMatching(/^msg_/) })
+    expect(sentCommands[1]).toEqual(sentCommands[0])
+  })
+
+  test("goal rejects attachments before creating a session", async () => {
+    params.id = undefined
+    promptValue = [text("/goal check"), { type: "agent", name: "other", content: "@other", start: 11, end: 17 }]
+    await createSubmit().handleSubmit(new Event("submit"))
+    expect(createdSessions).toHaveLength(0)
+    expect(sentCommands).toHaveLength(0)
+  })
 
   beforeEach(() => {
     params.id = "ses_edit"

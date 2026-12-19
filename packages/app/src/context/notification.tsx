@@ -1,3 +1,4 @@
+import { goalEvents, goalVerifier, isGoalReviewer } from "@/utils/goal"
 import { createStore, reconcile } from "solid-js/store"
 import { type Accessor, batch, createEffect, createMemo, createRoot, getOwner, onCleanup } from "solid-js"
 import { useNavigate, useParams, useSearchParams } from "@solidjs/router"
@@ -319,10 +320,7 @@ function createServerNotificationState(input: {
     const sync = serverSync().ensureDirSyncContext(directory)
     const session = sync.session.get(sessionID)
     if (session) return session
-    return sync.session
-      .sync(sessionID)
-      .then(() => sync.session.get(sessionID))
-      .catch(() => undefined)
+    return goals.lookup(directory, sessionID)
   }
 
   const viewedInCurrentSession = (directory: string, sessionID?: string) => {
@@ -371,7 +369,7 @@ function createServerNotificationState(input: {
     const sessionID = event.properties.sessionID
     void lookup(directory, sessionID).then((session) => {
       if (meta.disposed) return
-      if (session?.parentID) return
+      if (sessionID && (!session || session.parentID)) return
 
       if (settings.sounds.errorsEnabled()) {
         void playSoundById(settings.sounds.errors())
@@ -396,13 +394,33 @@ function createServerNotificationState(input: {
     })
   }
 
-  const unsub = serverSDK().event.listen((e) => {
+  const source = serverSDK()
+  const goals = goalEvents(source.scope, source.client, (directory, sessionID) => {
+    handleSessionIdle(directory, { properties: { sessionID } }, Date.now())
+  })
+  const unsub = source.event.listen((e) => {
     const event = e.details
+    if (event.type === "server.connected") {
+      void goals.reconnect()
+      return
+    }
+    if (event.type === "session.updated" || event.type === "session.created") {
+      const info = event.properties.info
+      if (info.parentID && goalVerifier(info)) void goals.verifier(info.directory || e.name, info.parentID, info.id)
+      if (!info.parentID) void goals.updated(info.directory || e.name, info.id)
+      return
+    }
+    if (event.type === "session.status" && event.properties.status.type === "busy") {
+      goals.busy(event.properties.sessionID)
+      return
+    }
     if (event.type !== "session.idle" && event.type !== "session.error") return
+    if (event.properties.sessionID && isGoalReviewer(serverSDK().scope, event.properties.sessionID)) return
 
     const directory = e.name
     const time = Date.now()
     if (event.type === "session.idle") {
+      if (goals.idle(directory, event.properties.sessionID)) return
       handleSessionIdle(directory, event, time)
       return
     }
@@ -410,6 +428,7 @@ function createServerNotificationState(input: {
   })
   onCleanup(() => {
     meta.disposed = true
+    goals.dispose()
     unsub()
   })
 

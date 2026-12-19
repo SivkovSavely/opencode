@@ -743,6 +743,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       return
     }
 
+    if ((event.type === "session.created" || event.type === "session.updated") && goalVerifier(event.properties.info)) return
     const trackReducer = !event.current && serverSDK.protocolKind() === "v1"
     if (event.current) session.applyV2(event.current)
     const sessionStartedAt = trackReducer ? metrics.reducerStart("session") : undefined
@@ -991,3 +992,4 @@ export function useQueryOptions() {
   const sync = useServerSync()
   return createMemo(() => sync().queryOptions)
 }
+import { goalVerifier } from "@/utils/goal"

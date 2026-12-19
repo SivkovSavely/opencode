@@ -295,6 +295,7 @@ export const {
         }
         case "session.updated": {
           const result = search(store.session, event.properties.info.id, (s) => s.id)
+          if (!result.found && event.properties.info.parentID && event.properties.info.metadata?.goalVerifier === true) break
           if (result.found) {
             setStore("session", result.index, reconcile(event.properties.info))
             break

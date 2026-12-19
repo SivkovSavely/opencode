@@ -36,6 +36,7 @@ import { queuePayload, QueuePayloadError } from "./queue-payload"
 import { Schema } from "effect"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
 import { queuePreview } from "@/utils/session-queue"
+import { beginGoalCommand, stopGoal, updateGoal } from "@/utils/goal"
 import {
   materializePrompt,
   commandBody,
@@ -109,6 +110,7 @@ function createSubmissionRuntime() {
     activeSubmissions: new Map<string, ActiveSubmission>(),
     pendingNewSessions: new Map<string, PendingNewSession>(),
     queueRetries: new Map<string, { id: string; signature: string; payload: SessionQueueV1Payload }>(),
+    goalRetries: new Map<string, { id: string; signature: string }>(),
   }
 }
 
@@ -473,6 +475,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
 
   const abort = async () => {
     const active = activeSubmissions.get(destinationKey())
+    const target = active?.session?.sessionID ?? params.id
+    if (target) stopGoal(sdk().scope, target)
     if (active?.abort) {
       active.abort.abort()
       input.onAbort?.()
@@ -603,15 +607,27 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     })
     const currentPrompt = submission.prompt
     const context = submission.context
+    const mode = input.mode()
+    const raw = mode === "normal"
+      ? commandBody(draftText(currentPrompt.filter((part) => part.type !== "model" && part.type !== "variant")))
+      : undefined
+    const goal = raw?.name === "goal" ? raw : undefined
     const clean = materializePrompt(
       currentPrompt,
-      input.skills?.() ??
+      goal ? [] : input.skills?.() ??
         sync()
           .data.command.filter((item) => item.source === "skill")
           .map((item) => item.name),
     )
     const text = input.mode() === "shell" ? draftText(currentPrompt) : clean.text
-    const mode = input.mode()
+    if (goal && (context.length || currentPrompt.some((part) => !["model", "variant", "text"].includes(part.type)))) {
+      showToast({ title: language.t("prompt.toast.pasteUnsupported.title"), description: "/goal" })
+      return
+    }
+    if (goal && isNewSession && /^(?:\s*|pause|resume|cancel|--\s*)$|^edit(?:\s|$)/.test(goal.arguments)) {
+      showToast({ title: language.t("common.requestFailed"), description: "/goal" })
+      return
+    }
     const queueCommand =
       mode === "normal"
         ? parseQueueCommand(text, clean.prompt.some((part) => part.type !== "text") || context.length > 0)
@@ -735,7 +751,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     }
     const model = { modelID: currentModel.id, providerID: currentModel.provider.id }
     const agent = currentAgent.name
-    const enqueue = delivery === "queue" || queueCommand?.type === "enqueue"
+    const enqueue = !goal && (delivery === "queue" || queueCommand?.type === "enqueue")
     const worktree = isNewSession ? input.newSessionWorktree?.() : undefined
     const requestedWorktree = typeof worktree === "object" ? worktree.catch(() => undefined) : worktree || draftDirectory
     const requestedWorkspace = isNewSession ? input.newSessionWorkspace?.() : undefined
@@ -771,9 +787,9 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       text,
       selection,
       base: { ...model, variant },
-      active: activeSelection,
+      active: goal ? undefined : activeSelection,
       queue: enqueue,
-      commands: mode === "normal" ? commands : [],
+      commands: mode === "normal" && !goal ? commands : [],
       agents: sync().data.agent,
     })
     const steering = !enqueue && input.working()
@@ -1217,6 +1233,37 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       })
       input.onNewSessionWorktreeReset?.()
       finish()
+    }
+
+    if (goal) {
+      if (active.abort?.signal.aborted || !canAdmit()) return
+      const key = queueKey(sessionDirectory, session.id)
+      const request = {
+        sessionID: session.id,
+        directory: sessionDirectory,
+        command: "goal",
+        arguments: goal.arguments,
+        agent,
+        model: `${resolved.model.providerID}/${resolved.model.modelID}`,
+        variant: resolved.variant ?? (savedDefault || forceDefaultVariant ? "default" : undefined),
+      }
+      const signature = JSON.stringify(request)
+      const previous = runtime.goalRetries.get(key)
+      const id = previous?.signature === signature ? previous.id : Identifier.ascending("message")
+      runtime.goalRetries.set(key, { id, signature })
+      const current = beginGoalCommand(sourceSDK.scope, session.id)
+      try {
+        const result = await sourceSDK.client.session.command({ ...request, messageID: id }, { throwOnError: true })
+        if (!current() || active.abort?.signal.aborted) return
+        runtime.goalRetries.delete(key)
+        updateGoal(sourceSDK.scope, session.id, result.data?.parts, sessionDirectory)
+        if (isNewSession) await promoteSession()
+        else clearInput(true)
+      } catch (error) {
+        if (!current() || active.abort?.signal.aborted) return
+        showToast({ title: language.t("common.requestFailed"), description: errorMessage(error) })
+      }
+      return
     }
 
     if (enqueue) {

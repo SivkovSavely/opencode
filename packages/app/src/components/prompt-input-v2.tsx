@@ -45,6 +45,8 @@ import {
   type PromptInputV2Interaction,
 } from "@opencode-ai/session-ui/v2/prompt-input/interaction"
 
+import { GoalPanel } from "./prompt-input/goal-panel"
+
 export type PromptInputV2ComposerProps = {
   class?: string
   controller: PromptInputV2ComposerController
@@ -56,6 +58,7 @@ export type PromptInputV2ControllerProps = Omit<PromptInputProps, "class" | "sub
   resolveNewSessionWorktree?: () => string | Promise<string | undefined>
 }
 export type PromptInputV2ComposerController = PromptInputV2Interaction & {
+  readonly sessionID?: string
   readonly model: PromptInputProps["controls"]["model"]
   readonly effectiveSelection: string | undefined
 }
@@ -68,6 +71,7 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
 
   return (
     <div ref={resize.setRoot} class="relative flex flex-col gap-3">
+      <GoalPanel id={props.controller.sessionID} />
       <PromptInputV2
         controller={props.controller}
         editorHeight={resize.height()}
@@ -541,6 +545,7 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
     },
   })
   Object.defineProperty(controller, "model", { get: () => props.controls.model })
+  Object.defineProperty(controller, "sessionID", { get: () => props.controls.session.id })
   Object.defineProperty(controller, "effectiveSelection", {
     get: () => {
       const base = baseSelection()

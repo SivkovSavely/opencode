@@ -1,5 +1,6 @@
 import { useFilteredList } from "@opencode-ai/ui/hooks"
 import fuzzysort from "fuzzysort"
+import { GoalPanel } from "./prompt-input/goal-panel"
 import { useSpring } from "@opencode-ai/ui/motion-spring"
 import {
   createEffect,
@@ -1698,6 +1699,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         t={(key) => language.t(key as Parameters<typeof language.t>[0])}
       />
       <Show when={resize}>{(controller) => <ComposerResizeHandle resize={controller()} />}</Show>
+      <GoalPanel id={props.controls.session.id} />
       <DockShellForm
         data-dock-border-underlay="legacy"
         onSubmit={handleSubmit}

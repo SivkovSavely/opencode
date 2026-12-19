@@ -4,7 +4,7 @@ import type { Event, PermissionRequest, QuestionRequest, Session } from "@openco
 import type { TuiAttentionNotifyInput } from "@opencode-ai/plugin/tui"
 import { createTuiPluginApi } from "../../../fixture/tui-plugin"
 
-async function setup() {
+async function setup(status = "none") {
   const notifications: TuiAttentionNotifyInput[] = []
   const handlers = new Map<Event["type"], ((event: Event) => void)[]>()
   const session = (id: string, title: string, parentID?: string): Session => ({
@@ -19,6 +19,7 @@ async function setup() {
   })
   const sessions: Record<string, Session> = {
     session: session("session", "Demo session"),
+    verifier: { ...session("verifier", "Hidden", "session"), metadata: { goalVerifier: true } },
     subagent: session("subagent", "Subagent session", "session"),
     abort: session("abort", "Abort session"),
     timeout: session("timeout", "Timeout session"),
@@ -26,6 +27,10 @@ async function setup() {
 
   await Notifications.tui(
     createTuiPluginApi({
+      client: { session: { command: async (input: unknown) => {
+        expect(input).toEqual({ sessionID: "session", directory: "/workspace", command: "goal", arguments: "" })
+        return { data: { parts: [{ type: "text", text: JSON.stringify({ status }) }] } }
+      } } } as never,
       attention: {
         async notify(input) {
           notifications.push(input)
@@ -58,6 +63,10 @@ async function setup() {
 
   return {
     notifications,
+    update(next: string) {
+      status = next
+      this.emit({ id: next, type: "session.updated", properties: { sessionID: "session", info: sessions.session! } })
+    },
     emit(event: Event) {
       for (const handler of handlers.get(event.type) ?? []) handler(event)
     },
@@ -98,6 +107,29 @@ const permissionNotification: TuiAttentionNotifyInput = {
 }
 
 describe("internal notifications TUI plugin", () => {
+  test.each(["complete", "blocked"])("waits for the parent goal to become %s once", async (status) => {
+    const harness = await setup("active")
+    for (const type of ["busy", "idle"] as const) {
+      harness.emit({ id: type, type: "session.status", properties: { sessionID: "session", status: { type } } })
+    }
+    await Bun.sleep(0)
+    expect(harness.notifications).toEqual([])
+    harness.update(status)
+    await Bun.sleep(0)
+    harness.update(status)
+    await Bun.sleep(0)
+    expect(harness.notifications.map((item) => item.message)).toEqual(["Session done"])
+  })
+
+  test.each(["missing", "verifier"])("does not announce %s sessions", async (sessionID) => {
+    const harness = await setup()
+    for (const type of ["busy", "idle", "busy"] as const) {
+      harness.emit({ id: type, type: "session.status", properties: { sessionID, status: { type } } })
+    }
+    harness.emit({ id: "error", type: "session.error", properties: { sessionID } })
+    expect(harness.notifications).toEqual([])
+  })
+
   test("notifies for question and permission requests with blurred notifications and always-on sounds", async () => {
     const harness = await setup()
 
@@ -155,6 +187,7 @@ describe("internal notifications TUI plugin", () => {
       properties: { sessionID: "session", status: { type: "idle" } },
     })
 
+    await Bun.sleep(0)
     expect(harness.notifications).toEqual([
       {
         title: "Demo session",
