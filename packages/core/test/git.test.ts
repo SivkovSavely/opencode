@@ -6,7 +6,6 @@ import { Effect, Exit } from "effect"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Git } from "@opencode/core/git"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
-import { VcsPatch } from "@opencode/core/vcs/patch"
 import { branch, commit, initGit, initRepo, read, withRemote } from "./fixture/git"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { withEnv } from "./fixture/env"
@@ -236,6 +235,73 @@ describe("Git trees", () => {
     }),
   )
 
+  it.live("preflights both blobs before statistics and gates patch churn separately", () =>
+    Effect.gen(function* () {
+      const root = yield* tmpdirScoped()
+      yield* Effect.promise(() => initRepo(root.path))
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) throw new Error("Repository not found")
+      const capture = () => git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+      const large = "x".repeat(2 * 1024 * 1024) + "\n"
+      yield* Effect.promise(() => Bun.write(path.join(root.path, "shrunk"), large))
+      const from = yield* capture()
+      yield* Effect.promise(async () => {
+        await Bun.write(path.join(root.path, "shrunk"), "small\n")
+        await Bun.write(path.join(root.path, "added"), large)
+        await Bun.write(path.join(root.path, "churn"), "line\n".repeat(20_001))
+        await Bun.write(path.join(root.path, "normal"), "after\n")
+      })
+      const to = yield* capture()
+      const trace = path.join(repository.gitDirectory, "diff-trace")
+      const diffs = yield* withEnv({ GIT_TRACE: trace }, () => git.tree.diff({ repository, from, to }))
+      const commands = (yield* Effect.promise(() => fs.readFile(trace, "utf8"))).split("\n")
+      const stats = commands.filter((line) => line.includes("--numstat")).join("\n")
+      const patches = commands.filter((line) => line.includes("--unified=")).join("\n")
+      expect(stats).toContain("churn")
+      expect(patches).not.toContain("churn")
+      expect(patches).toContain("normal")
+      for (const file of ["added", "shrunk"]) {
+        expect(stats + patches).not.toContain(file)
+        expect(diffs.find((item) => item.file === file)).toMatchObject({
+          status: file === "added" ? "added" : "modified",
+          patch: "",
+          experimental: { countsUnknown: true, patchSkipped: ["size"] },
+        })
+      }
+      expect(diffs.find((item) => item.file === "churn")).toMatchObject({ additions: 20_001, patch: "" })
+      expect(diffs.find((item) => item.file === "normal")?.patch).toContain("+after")
+    }),
+  )
+
+  it.live("charges repeated blobs per path and keeps later small edits within the statistics budget", () =>
+    Effect.gen(function* () {
+      const root = yield* tmpdirScoped()
+      yield* Effect.promise(() => initRepo(root.path))
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) throw new Error("Repository not found")
+      const capture = () => git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
+      const from = yield* capture()
+      yield* Effect.promise(async () => {
+        const binary = new Uint8Array(2 * 1024 * 1024)
+        for (const name of ["a", "b", "c", "e"]) await Bun.write(path.join(root.path, name), binary)
+        await Bun.write(path.join(root.path, "d"), "tiny\n")
+        await Bun.write(path.join(root.path, "f"), '"'.repeat(600) + "\n")
+      })
+      const to = yield* capture()
+      const diffs = yield* git.tree.diff({ repository, from, to, maxTotalPatchBytes: 1024 })
+      expect(diffs.find((item) => item.file === "c")?.experimental).toBeUndefined()
+      expect(diffs.find((item) => item.file === "d")?.patch).toContain("+tiny")
+      expect(diffs.find((item) => item.file === "e")?.experimental?.countsUnknown).toBe(true)
+      expect(diffs.find((item) => item.file === "f")).toMatchObject({
+        additions: 1,
+        patch: "",
+        experimental: { patchSkipped: ["budget"] },
+      })
+    }),
+  )
+
   it.live("caps batched tree patches, keeps per-file stats past the cap, and matches non-ASCII names", () =>
     Effect.gen(function* () {
       const root = yield* tmpdirScoped()
@@ -250,29 +316,69 @@ describe("Git trees", () => {
         await Bun.write(path.join(root.path, "a-small.txt"), "small\n")
         await Bun.write(path.join(root.path, "b-large.txt"), `${"x".repeat(79)}\n`.repeat(lines))
         await Bun.write(path.join(root.path, "c-binary.bin"), new Uint8Array([0, 1, 2, 3]))
+        await Bun.write(path.join(root.path, "d-later.txt"), "later\n")
         await Bun.write(path.join(root.path, "a-caf\u00e9.txt"), "caf\u00e9\n")
       })
       const after = yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
 
-      const diffs = yield* git.tree.diff({
-        repository,
-        from: before,
-        to: after,
-        context: 0,
-        maxTotalPatchBytes: patchLimit,
-      })
+      const trace = path.join(repository.gitDirectory, "detail-trace")
+      const diffs = yield* withEnv({ GIT_TRACE: trace }, () =>
+        git.tree.diff({ repository, from: before, to: after, context: 0, maxTotalPatchBytes: patchLimit }),
+      )
+      const commands = (yield* Effect.promise(() => fs.readFile(trace, "utf8")))
+        .split("\n")
+        .filter((line) => line.includes("--unified="))
+      expect(commands.join("\n")).not.toContain("b-large.txt")
+      expect(commands.join("\n")).toContain("d-later.txt")
       expect(diffs.map((item) => [item.file, item.status, item.additions, item.deletions])).toEqual([
         ["a-caf\u00e9.txt", "added", 1, 0],
         ["a-small.txt", "added", 1, 0],
         ["b-large.txt", "added", lines, 0],
         ["c-binary.bin", "added", 0, 0],
+        ["d-later.txt", "added", 1, 0],
       ])
       // Patch headers are not NUL-delimited; a quoted (octal-escaped) header would orphan this chunk.
       expect(diffs[0]?.patch).toContain("+caf\u00e9\n")
       expect(diffs[1]?.patch).toContain("+small\n")
-      expect(diffs[2]?.patch).toBe(VcsPatch.emptyPatch("b-large.txt"))
+      expect(diffs[2]).toMatchObject({ patch: "", experimental: { patchSkipped: ["budget"] } })
       expect(diffs[3]?.patch).toBe("")
+      expect(diffs[4]?.patch).toContain("+later\n")
       expect(yield* git.tree.diff({ repository, from: before, to: after, paths: [] })).toEqual([])
+    }),
+  )
+
+  it.live("omits the entire type change when the regular-file half is truncated", () =>
+    Effect.gen(function* () {
+      const root = yield* tmpdirScoped()
+      yield* Effect.promise(() => initRepo(root.path))
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) throw new Error("Repository not found")
+      // Build the symlink in the index without requiring OS symlink privileges.
+      const file = path.join(root.path, "link")
+      yield* Effect.promise(async () => {
+        await Bun.write(file, "target")
+        const blob = (await $`git hash-object -w link`.cwd(root.path).text()).trim()
+        await $`git update-index --add --cacheinfo 120000 ${blob} link`.cwd(root.path).quiet()
+      })
+      const from = yield* indexTree(repository)
+      yield* Effect.promise(async () => {
+        await Bun.write(file, "x".repeat(900) + "\n")
+        await $`git add link`.cwd(root.path).quiet()
+      })
+      const to = yield* indexTree(repository)
+      const [full] = yield* git.tree.diff({ repository, from, to })
+      expect(full?.patch).toContain("deleted file mode 120000")
+      expect(full?.patch).toContain("new file mode 100644")
+      const [limited] = yield* git.tree.diff({ repository, from, to, maxTotalPatchBytes: 1024 })
+      expect(limited).toMatchObject({
+        file: "link",
+        status: "modified",
+        additions: full?.additions,
+        deletions: full?.deletions,
+        patch: "",
+        experimental: { patchSkipped: ["budget"] },
+      })
     }),
   )
 

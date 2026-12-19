@@ -3,7 +3,6 @@ export * as Snapshot from "./snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import path from "path"
 import { Clock, Context, Effect, Fiber, Layer, Schema, Scope } from "effect"
-import { FileDiff } from "@opencode/schema/file-diff"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Environment } from "./environment/index.js"
 import { Git } from "./git.js"
@@ -59,7 +58,7 @@ export interface Interface extends State.Transformable<Editor> {
    * Generate structured per-file diffs between two captured trees. `context`
    * controls unchanged lines around each unified diff hunk.
    */
-  readonly diff: (input: DiffInput) => Effect.Effect<readonly FileDiff.Info[], Error>
+  readonly diff: (input: DiffInput) => Effect.Effect<readonly Git.TreeDiff[], Error>
 
   /**
    * Restore selected project-relative paths from their associated trees. A path
@@ -212,20 +211,16 @@ const layer = Layer.effect(
     const diff = Effect.fn("Snapshot.diff")(function* (input: DiffInput) {
       if (input.paths?.length === 0) return []
       const compared = yield* comparison("diff", input)
-      // Only an explicit selection becomes a pathspec; ignored paths are dropped from the result instead.
-      const diffs = yield* git.tree
+      return yield* git.tree
         .diff({
           repository: compared.repository,
+          ignores: compared.source,
           from: compared.from,
           to: compared.to,
           context: input.context,
           paths: input.paths,
         })
         .pipe(Effect.mapError((cause) => failure("diff", cause)))
-      if (diffs.length === 0) return []
-      const paths = diffs.map((file) => RelativePath.make(file.file))
-      const skipped = yield* ignored("diff", compared.source, paths)
-      return diffs.filter((_, index) => !skipped.has(paths[index]!))
     })
 
     const plan = Effect.fnUntraced(function* (worktree: AbsolutePath, input: RestoreInput) {

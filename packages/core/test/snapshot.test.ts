@@ -358,6 +358,7 @@ describe.concurrent("Snapshot", () => {
       Effect.gen(function* () {
         const project = path.join(tmp.path, "project")
         const names = Array.from({ length: 300 }, (_, index) => `deep/${"n".repeat(90)}-${index}.txt`)
+        if (process.platform !== "win32") names.push(":(exclude)example")
         yield* Effect.promise(async () => {
           await fs.mkdir(path.join(project, "deep"), { recursive: true })
           await Promise.all(names.map((name) => fs.writeFile(path.join(project, name), "one\n")))
@@ -379,7 +380,7 @@ describe.concurrent("Snapshot", () => {
           expect(
             diffs.every((diff) => diff.additions === 1 && diff.deletions === 1 && diff.patch.includes("+two")),
           ).toBe(true)
-          yield* snapshot.restore({ files: new Map(names.map((name) => [RelativePath.make(name), first])) })
+          yield* snapshot.restore({ files: new Map(diffs.map((diff) => [RelativePath.make(diff.file), first])) })
           const contents = yield* Effect.forEach(names, (name) => read(path.join(project, name)))
           expect(new Set(contents)).toEqual(new Set(["one\n"]))
         }).pipe(Effect.provide(snapshotLayer(tmp.path, project)))
