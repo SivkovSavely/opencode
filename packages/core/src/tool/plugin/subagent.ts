@@ -11,11 +11,15 @@ import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
 import { SessionSchema } from "../../session/schema.js"
+import { SessionStore } from "../../session/store.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { Flag } from "../../flag.js"
 
 export const name = "subagent"
+
+// Cover the gap before the inbox or job is visible, including across plugin reloads.
+const admitting = new Set<SessionSchema.ID>()
 
 export const backgroundResult = (sessionID: SessionSchema.ID, join = false) => ({
   sessionID,
@@ -39,7 +43,10 @@ export const Input = Schema.Struct({
   prompt: Schema.String.annotate({ description: "The task for the subagent to perform" }),
   model: Schema.optionalKey(Schema.String).annotate({
     description:
-      'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID: look the model up with the models tool, filtering to your own provider first.',
+      'Only on explicit user request. Use model_catalog for exact chat model IDs: "providerID/modelID" or "providerID/modelID#variant". Model alone uses its own default for this call.',
+  }),
+  variant: Schema.optionalKey(Schema.String).annotate({
+    description: "Only on explicit user request. Overrides the suffix, agent or invoking assistant variant for this call.",
   }),
   sessionID: Schema.optionalKey(SessionSchema.ID).annotate({
     description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
@@ -66,6 +73,7 @@ export const Plugin = {
   id: "opencode.tool.subagent",
   effect: Effect.fn("SubagentTool.Plugin")(function* (ctx: Context) {
     const sessions = yield* Session.Service
+    const store = yield* SessionStore.Service
     const jobs = yield* Job.Service
     const agents = yield* Agent.Service
     const config = yield* Config.Service
@@ -73,8 +81,6 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const models = yield* Model.Service
     const subagents = yield* SubagentJob.Service
-
-    const resolveModel = (input: string) => resolveModelRef(models, input)
 
     yield* ctx.tool
       .transform((editor) =>
@@ -115,6 +121,16 @@ export const Plugin = {
                 })
                 .pipe(Effect.mapError((error) => new ToolFailure({ message: `Subagent denied: ${agent.id}`, error })))
 
+              const id = input.sessionID ?? SessionSchema.ID.create()
+              const acquired = yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  if (admitting.has(id)) return false
+                  admitting.add(id)
+                  return true
+                }),
+                (owned) => Effect.sync(() => owned && admitting.delete(id)),
+              )
+              if (!acquired) return yield* new ToolFailure({ message: `Subagent ${id} is admitting another prompt.` })
               const existing =
                 input.sessionID === undefined
                   ? undefined
@@ -130,15 +146,58 @@ export const Plugin = {
                 return yield* new ToolFailure({
                   message: `Session ${existing.id} is not a child of the current session`,
                 })
-              const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
-              // Continuing with a different agent switches the child, mirroring create semantics
-              // where an explicit model wins over the agent's configured model, which wins over the inherited one.
+              const assistant = !input.model && !agent.model ? yield* sessions.message(context) : undefined
+              const inherited = assistant?.type === "assistant" ? assistant.model : parent.model
+              // Session reads normalize an omitted variant to "default", even for legacy children.
+              const base =
+                (inherited?.variant === "default" &&
+                  parent.metadata?.["opencode.task.default"] !== JSON.stringify([parent.id, inherited.providerID, inherited.id])) ||
+                inherited?.variant === "persistent"
+              const source =
+                input.model ||
+                agent.model ||
+                (base && inherited ? Model.Ref.make({ id: inherited.id, providerID: inherited.providerID }) : inherited)
+              if (!source) return yield* new ToolFailure({ message: "No invoking model for the child prompt" })
+              const model = yield* Model.resolveRef(models, source, { variant: input.variant }).pipe(
+                Effect.mapError((error) => new ToolFailure({ message: error.reason })),
+              )
+              const marker = model.variant === "default" ? JSON.stringify([id, model.providerID, model.id]) : undefined
               if (existing !== undefined) {
                 const switched = existing.agent !== agent.id
-                const model = override ?? (switched ? agent.model : undefined)
+                // Session creation copies parent metadata, not ownership of its named default.
+                const stored = existing.metadata?.["opencode.task.default"]
+                const previous =
+                  existing.model && stored === JSON.stringify([id, existing.model.providerID, existing.model.id])
+                    ? stored
+                    : undefined
+                const changed =
+                  switched ||
+                  existing.model?.providerID !== model.providerID ||
+                  existing.model.id !== model.id ||
+                  (existing.model.variant ?? "default") !== (model.variant ?? "default") ||
+                  previous !== marker
+                // Check pending before active: a drain can consume the inbox while we inspect it.
+                if (changed) {
+                  const pending = yield* sessions.inbox(existing.id).pipe(
+                    Effect.mapError((error) => new ToolFailure({ message: `Cannot inspect subagent ${id}`, error })),
+                  )
+                  if (
+                    pending.length ||
+                    (yield* sessions.active).has(id) ||
+                    (yield* jobs.get(id))?.status === "running" ||
+                    (yield* store.listSuspended()).includes(id)
+                  )
+                    return yield* new ToolFailure({
+                      message: `Subagent ${id} has unfinished work. Wait for it to finish before changing its agent, model or variant.`,
+                    })
+                }
+                const metadata = { ...existing.metadata }
+                if (marker === undefined) delete metadata["opencode.task.default"]
+                else metadata["opencode.task.default"] = marker
                 yield* Effect.all([
                   switched ? sessions.switchAgent({ sessionID: existing.id, agent: agent.id }) : Effect.void,
-                  model === undefined ? Effect.void : sessions.switchModel({ sessionID: existing.id, model }),
+                  changed ? sessions.switchModel({ sessionID: existing.id, model }) : Effect.void,
+                  previous === marker ? Effect.void : sessions.setMetadata({ sessionID: id, metadata }),
                 ]).pipe(
                   Effect.mapError(
                     (error) => new ToolFailure({ message: `Failed to switch subagent session: ${existing.id}`, error }),
@@ -146,17 +205,13 @@ export const Plugin = {
                 )
               }
 
-              // A subagent is an independent conversation; don't implicitly inherit persistent reasoning.
-              const inherited =
-                parent.model?.variant === "persistent"
-                  ? Model.Ref.make({ id: parent.model.id, providerID: parent.model.providerID })
-                  : parent.model
-              const model = override ?? agent.model ?? inherited
               const child =
                 existing ??
                 (yield* sessions
                   .create({
+                    id,
                     parentID: context.sessionID,
+                    metadata: marker ? { ...parent.metadata, "opencode.task.default": marker } : undefined,
                     title: input.description,
                     agent: agent.id,
                     model,
@@ -206,6 +261,7 @@ export const Plugin = {
               yield* subagents.start(recovery)
               return backgroundResult(child.id, flags.current().subagent_join.enabled)
             }).pipe(
+              Effect.scoped,
               Effect.map((output) => ({
                 output,
                 content: output.output,

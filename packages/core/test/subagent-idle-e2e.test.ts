@@ -76,6 +76,7 @@ const pluginSupervisor = makeLocationNode({
     Permission.node,
     PluginHooks.node,
     Session.node,
+    SessionStore.node,
     Shell.node,
     RipgrepBinary.node,
     ShellSelect.node,
@@ -282,6 +283,13 @@ const prepareLocation = (
 ) =>
   Effect.gen(function* () {
     yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(app.locations.get(location)))
+    yield* Provider.Service.use((providers) =>
+      providers.transform((editor) => {
+        for (const id of ["parent", "build", "reviewer", "fallback"]) {
+          editor.models.update(Provider.ID.make("test"), Model.ID.make(id), () => {})
+        }
+      }),
+    ).pipe(Effect.provide(app.locations.get(location)))
     yield* Agent.Service.use((agents) =>
       agents.transform((editor) => {
         for (const id of ["build", "reviewer", "fallback"]) {

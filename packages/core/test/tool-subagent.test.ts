@@ -133,6 +133,7 @@ const subagentPluginSupervisor = makeLocationNode({
     Model.node,
     Permission.node,
     Session.node,
+    SessionStore.node,
     Job.node,
     SubagentJob.node,
     Tool.node,
@@ -159,6 +160,18 @@ const it = testEffect(
   AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(subagentPluginSupervisor)]),
 )
 const completionLLM = TestLLM.layer({ fallback: TestLLM.text(childText, "completion") })
+const selectionIt = testEffect(
+  Layer.merge(
+    completionLLM,
+    AppNodeBuilder.build(nodes, [
+      Database.node.replace(Database.configured({ path: ":memory:" })),
+      Global.node.replace(tempGlobalLayer),
+      offlineModels,
+      PluginSupervisor.node.replace(subagentPluginSupervisor),
+      LayerNodePlatform.aiClient.replace(completionLLM),
+    ]),
+  ),
+)
 const completionIt = testEffect(
   Layer.merge(
     completionLLM,
@@ -197,10 +210,21 @@ const withSubagent = (location: Location.Ref) =>
     yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(locations.get(location)))
     yield* Provider.Service.use((providers) =>
       providers.transform((editor) => {
+        editor.update(childModel.providerID, (provider) => {
+          provider.package = "@opencode/ai/providers/openai"
+        })
+        editor.models.update(childModel.providerID, childModel.id, () => {})
+        editor.models.update(parentModel.providerID, parentModel.id, () => {})
+        editor.models.update(Provider.ID.openai, Model.ID.make("gpt-6.3-astra"), (model) => {
+          model.variants = [{ id: Model.VariantID.make("high") }]
+        })
         editor.models.update(overrideModel.providerID, overrideModel.id, (model) => {
           model.variants = [{ id: Model.VariantID.make("fast") }]
         })
         editor.models.update(Provider.ID.make("test"), Model.ID.make("plain"), () => {})
+        editor.models.update(Provider.ID.make("test"), Model.ID.make("nested/audio"), (model) => {
+          model.capabilities.output = ["audio"]
+        })
         editor.models.update(Provider.ID.make("test"), Model.ID.make("painter"), (model) => {
           model.type = "image"
         })
@@ -724,7 +748,7 @@ describe("SubagentTool", () => {
     ),
   )
 
-  it.live("rejects unrelated children and switches agents on continuation", () =>
+  selectionIt.live("rejects unrelated children and switches agents on continuation", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((dir) =>
         Effect.gen(function* () {
@@ -804,7 +828,9 @@ describe("SubagentTool", () => {
             agent: "reviewer",
             model: childModel,
           })
-          // Switching to an agent without a configured model keeps the child's current model.
+          // A modelless agent inherits from the caller, not the previous child invocation.
+          yield* sessions.wait(switched.id)
+          yield* sessions.wait(parent.id)
           expect(yield* call(switched.id, "call-modelless-switch", "fallback")).toMatchObject({
             status: "completed",
             output: { status: "running" },
@@ -812,14 +838,14 @@ describe("SubagentTool", () => {
           })
           expect(yield* sessions.get(switched.id)).toMatchObject({
             agent: "fallback",
-            model: childModel,
+            model: parentModel,
           })
         }),
       ),
     ),
   )
 
-  it.live("runs the child on an explicitly requested model", () =>
+  selectionIt.live("runs the child on an explicitly requested model", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((dir) =>
         Effect.gen(function* () {
@@ -852,6 +878,8 @@ describe("SubagentTool", () => {
           expect(child).toMatchObject({ agent: "reviewer", model: overrideModel })
 
           // Continuing with a model switches the existing child even when the agent is unchanged.
+          yield* sessions.wait(child.id)
+          yield* sessions.wait(parent.id)
           const continued = yield* call("call-override-continue", { sessionID: child.id, model: "test/override" })
           expect(continued).toMatchObject({
             status: "completed",
@@ -866,16 +894,17 @@ describe("SubagentTool", () => {
 
           const failures = [
             ["not-a-ref", 'Invalid model "not-a-ref". Use "providerID/modelID" or "providerID/modelID#variant".'],
-            ["test/missing", 'Model "test/missing" is not available. Use the models tool to see what is available.'],
+            ["test/missing", 'Model "test/missing" is not available. Use model_catalog to see what is available.'],
             ["test/override#slow", 'Variant "slow" is not available for "test/override". Available: fast.'],
             ["test/plain#high", 'Model "test/plain" has no variants. Omit the variant.'],
+            ["test/nested/audio", 'Model "test/nested/audio" needs text input and output.'],
             [
               "test/painter",
-              'Model "test/painter" is an image model; subagents need a chat model. Use the models tool to find one.',
+              'Model "test/painter" is an image model; subagents need a chat model. Use model_catalog to find one.',
             ],
             [
               "test/classifier",
-              'Model "test/classifier" is a decision model; subagents need a chat model. Use the models tool to find one.',
+              'Model "test/classifier" is a decision model; subagents need a chat model. Use model_catalog to find one.',
             ],
           ] as const
           for (const [model, message] of failures) {
@@ -971,9 +1000,9 @@ const reportingFixture = () =>
     yield* withSubagent(parent.location)
     const locations = yield* LocationServiceMap.Service
     const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
-    const call = (id: string, input: Record<string, unknown> = {}) =>
+    const call = (id: string, input: Record<string, unknown> = {}, sessionID = parent.id) =>
       executeTool(registry, {
-        sessionID: parent.id,
+        sessionID,
         ...toolIdentity,
         call: {
           type: "tool-call" as const,
@@ -996,6 +1025,131 @@ const reportingFixture = () =>
   })
 
 describe("SubagentTool reporting", () => {
+  it.live("ignores a parent's named default marker on a pending grandchild", () =>
+    Effect.gen(function* () {
+      const fixture = yield* reportingFixture()
+      const parent = outputSessionID((yield* fixture.call("named", { model: "test/child#default" })).metadata)
+      const first = yield* fixture.call("base", { model: "test/child" }, parent)
+      const sessionID = outputSessionID(first.metadata)
+      const inherited = (yield* fixture.sessions.get(sessionID)).metadata
+      expect(inherited?.["opencode.task.default"]).toBe(JSON.stringify([parent, "test", "child"]))
+      expect((yield* fixture.call("same", { sessionID, model: "test/child" }, parent)).status).toBe("completed")
+      expect((yield* fixture.call("different", { sessionID, model: "test/child#default" }, parent)).status).toBe("error")
+      expect(yield* fixture.sessions.inbox(sessionID)).toHaveLength(2)
+      expect((yield* fixture.sessions.get(sessionID)).metadata).toEqual(inherited)
+    }),
+  )
+
+  it.live("rejects an empty separate variant even with a valid suffix", () =>
+    Effect.gen(function* () {
+      const fixture = yield* reportingFixture()
+      expect(yield* fixture.call("empty", { model: "test/override#fast", variant: "" })).toMatchObject({
+        status: "error",
+        error: { message: "Variant cannot be empty." },
+      })
+    }),
+  )
+
+  it.live("only admits one of two conflicting selections and protects pending work", () =>
+    Effect.gen(function* () {
+      const fixture = yield* reportingFixture()
+      const child = yield* fixture.sessions.create({ parentID: fixture.parent.id, model: parentModel })
+      const call = (id: string, model: string) => fixture.call(id, { sessionID: child.id, model, prompt: id })
+      // The test execution node deliberately leaves admitted prompts in the inbox.
+      const results = yield* Effect.all([call("one", "test/child"), call("two", "test/override#fast")], {
+        concurrency: "unbounded",
+      })
+      expect(results.map((result) => result.status).sort()).toEqual(["completed", "error"])
+      const winner = results[0].status === "completed" ? "child" : "override"
+      expect((yield* call("late", "test/plain")).status).toBe("error")
+      expect((yield* fixture.sessions.get(child.id)).model?.id).toBe(Model.ID.make(winner))
+      expect(yield* fixture.sessions.inbox(child.id)).toHaveLength(1)
+    }),
+  )
+
+  it.live("does not switch a suspended child before recovery", () =>
+    Effect.gen(function* () {
+      const fixture = yield* reportingFixture()
+      const child = yield* fixture.sessions.create({ parentID: fixture.parent.id, model: overrideModel })
+      const store = yield* SessionStore.Service
+      yield* store.claim(child.id)
+      expect((yield* fixture.call("conflict", { sessionID: child.id })).status).toBe("error")
+      expect((yield* fixture.sessions.get(child.id)).model).toEqual(overrideModel)
+      expect(yield* fixture.sessions.inbox(child.id)).toHaveLength(0)
+    }),
+  )
+
+  selectionIt.live("sends each invocation with its own selection, including same-agent reuse", () =>
+    Effect.gen(function* () {
+      const fixture = yield* reportingFixture()
+      const locations = yield* LocationServiceMap.Service
+      const location = locations.get(fixture.parent.location)
+      const providers = yield* Provider.Service.pipe(Effect.provide(location))
+      yield* providers.transform((editor) => {
+        editor.models.update(childModel.providerID, childModel.id, (model) => {
+          model.body = { effort: "base" }
+          model.variants = [
+            { id: Model.VariantID.make("fast"), body: { effort: "fast" } },
+            { id: Model.VariantID.make("default"), body: { effort: "named" } },
+          ]
+        })
+      })
+      const agents = yield* Agent.Service.pipe(Effect.provide(location))
+      yield* agents.transform((editor) => {
+        editor.update(Agent.ID.make("reviewer"), (agent) => {
+          agent.model = { ...childModel, variant: Model.VariantID.make("fast") }
+        })
+      })
+      const send = Effect.fnUntraced(function* (id: string, input: Record<string, unknown>) {
+        const result = yield* fixture.call(id, input)
+        expect(result.status).toBe("completed")
+        const child = outputSessionID(result.metadata)
+        yield* fixture.sessions.wait(child)
+        yield* fixture.sessions.wait(fixture.parent.id)
+        return child
+      })
+      const legacy = yield* fixture.sessions.create({
+        parentID: fixture.parent.id,
+        agent: Agent.ID.make("reviewer"),
+        model: childModel,
+        title: "Legacy child",
+      })
+      yield* fixture.sessions.prompt({ sessionID: legacy.id, text: "legacy" })
+      yield* fixture.sessions.wait(legacy.id)
+      const llm = yield* TestLLM.Test
+      expect((yield* llm.requests())[0]?.model.options?.http?.body).toMatchObject({ effort: "base" })
+      const sessionID = yield* send("override", { model: "test/override#missing", variant: "fast" })
+      for (const variant of ["", "missing"]) {
+        expect((yield* fixture.call(`reject-${variant}`, { sessionID, variant })).status).toBe("error")
+        expect((yield* fixture.sessions.get(sessionID)).model).toEqual(overrideModel)
+      }
+      yield* send("configured", { sessionID })
+      yield* send("base", { sessionID, model: "test/child" })
+      expect((yield* fixture.sessions.get(sessionID)).model?.variant).toBe(Model.VariantID.make("default"))
+      yield* send("named", { sessionID, variant: "default" })
+      yield* send("base-again", { sessionID, model: "test/child" })
+      const bus = yield* Bus.Service
+      yield* bus.publish(SessionEvent.Step.Started, {
+        sessionID: fixture.parent.id,
+        assistantMessageID: toolIdentity.messageID,
+        agent: toolIdentity.agent,
+        model: overrideModel,
+        started: 0,
+      })
+      yield* send("inherit", { sessionID, agent: "fallback" })
+      expect((yield* fixture.sessions.get(sessionID)).model).toEqual(overrideModel)
+      const sent = (yield* llm.requests()).slice(1).filter((request) => request.model.id !== "parent")
+      expect(sent.map((request) => request.model.id)).toEqual(["override", "child", "child", "child", "child", "override"])
+      expect(sent.slice(1, 5).map((request) => request.model.options?.http?.body)).toMatchObject([
+        { effort: "fast" },
+        { effort: "base" },
+        { effort: "named" },
+        { effort: "base" },
+      ])
+      expect((yield* fixture.sessions.get(fixture.parent.id)).model).toEqual(fixture.parent.model)
+    }),
+  )
+
   completionIt.live("reports only the current busy period when an idle child is continued", () =>
     Effect.gen(function* () {
       const fixture = yield* reportingFixture()

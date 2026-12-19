@@ -137,8 +137,19 @@ const layer = Layer.effect(
           kind: request.kind,
           model: ref,
         })).model
-        if (model.providerID === ref.providerID && model.id === ref.id && model.variant === ref.variant)
+        if (model.providerID === ref.providerID && model.id === ref.id && model.variant === ref.variant) {
+          // Session reads normalize omitted variants to "default". Only Task records a named overlay.
+          if (
+            session.parentID &&
+            selected.variant === "default" &&
+            session.metadata?.["opencode.task.default"] === JSON.stringify([session.id, ref.providerID, ref.id]) &&
+            selected.info.variants.some((variant) => variant.id === "default")
+          ) {
+            const info = yield* ModelResolver.withVariant(selected.info, selected.variant, true)
+            return yield* resolver.resolveModel(info, selected.variant)
+          }
           return yield* resolver.resolveModel(selected.info, selected.variant)
+        }
         // Same provider only: the model may be hidden from the picker, and its credentials and hooks stay the selection's.
         const resolved = model.providerID === ref.providerID ? yield* resolver.resolve(model) : undefined
         if (resolved) return resolved

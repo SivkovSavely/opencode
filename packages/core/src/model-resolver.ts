@@ -178,8 +178,9 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Mo
 export const withVariant = (
   model: Info,
   variantID: VariantID | undefined,
+  namedDefault = false,
 ): Effect.Effect<Info, VariantUnavailableError> => {
-  const id = variantID === "default" ? undefined : variantID
+  const id = variantID === "default" && !namedDefault ? undefined : variantID
   const variant = model.variants?.find((item) => item.id === id)
   if (!variant && id !== undefined)
     return Effect.fail(

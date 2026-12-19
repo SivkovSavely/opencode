@@ -107,26 +107,40 @@ export class ResolveRefError extends Schema.TaggedError<ResolveRefError>()("Mode
 }
 
 /** A model a caller named as "providerID/modelID" or "providerID/modelID#variant", checked to be an available chat model. */
-export const resolveRef = Effect.fn("Model.resolveRef")(function* (models: Interface, input: string) {
-  const ref = yield* Effect.try({
-    try: () => Ref.parse(input),
+export const resolveRef = Effect.fn("Model.resolveRef")(function* (
+  models: Interface,
+  input: string | Ref,
+  task?: { variant?: string },
+) {
+  const parsed = yield* Effect.try({
+    try: () => (typeof input === "string" ? Ref.parse(input) : input),
     catch: () =>
       new ResolveRefError({
         reason: `Invalid model "${input}". Use "providerID/modelID" or "providerID/modelID#variant".`,
       }),
   })
+  if (task?.variant === "") return yield* new ResolveRefError({ reason: "Variant cannot be empty." })
+  const ref = task?.variant === undefined ? parsed : Ref.make({ ...parsed, variant: VariantID.make(task.variant) })
   const model = (yield* models.available()).find((model) => model.providerID === ref.providerID && model.id === ref.id)
   if (model === undefined) {
     const other = (yield* models.available(["image", "video", "decision"])).find(
       (model) => model.providerID === ref.providerID && model.id === ref.id,
     )
+    const discovery = task ? "model_catalog" : "the models tool"
     return yield* new ResolveRefError({
       reason: other
-        ? `Model "${ref.providerID}/${ref.id}" is ${other.type === "image" ? "an image" : other.type === "video" ? "a video" : "a decision"} model; subagents need a chat model. Use the models tool to find one.`
-        : `Model "${ref.providerID}/${ref.id}" is not available. Use the models tool to see what is available.`,
+        ? `Model "${ref.providerID}/${ref.id}" is ${other.type === "image" ? "an image" : other.type === "video" ? "a video" : "a decision"} model; subagents need a chat model. Use ${discovery} to find one.`
+        : `Model "${ref.providerID}/${ref.id}" is not available. Use ${discovery} to see what is available.`,
     })
   }
-  if (ref.variant !== undefined && !model.variants.some((variant) => variant.id === ref.variant))
+  if (
+    task &&
+    typeof input === "string" &&
+    (!model.capabilities.input.includes("text") || !model.capabilities.output.includes("text"))
+  )
+    return yield* new ResolveRefError({ reason: `Model "${ref.providerID}/${ref.id}" needs text input and output.` })
+  const builtin = task && ref.variant === "default"
+  if (!builtin && ref.variant !== undefined && !model.variants.some((variant) => variant.id === ref.variant))
     return yield* new ResolveRefError({
       reason:
         model.variants.length === 0
