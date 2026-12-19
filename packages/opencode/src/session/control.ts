@@ -111,7 +111,7 @@ export function engine(input: {
         yield* input.store.provide(
           { directory: target.directory, interruptibleWait: true },
           Effect.gen(function* () {
-            yield* input.queue.list(row.session_id)
+            const snapshot = yield* input.queue.list(row.session_id)
             const pending = yield* input.runtime.withDurableAdmission(
               db.transaction(
                 () =>
@@ -177,7 +177,7 @@ export function engine(input: {
             )
             if (pending && row.action === "cancel" && row.cancellation)
               yield* input.prompt.controlCancel(row.session_id, row.cancellation, row.id)
-            else if (pending) yield* input.prompt.controlWake(row.session_id)
+            else if (pending && !snapshot.paused && !snapshot.blocked) yield* input.prompt.controlWake(row.session_id)
           }).pipe(
             Effect.provideService(
               WorkspaceRef,

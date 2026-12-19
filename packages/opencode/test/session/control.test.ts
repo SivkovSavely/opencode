@@ -1,4 +1,5 @@
 import { expect } from "bun:test"
+import { GlobalBus, type GlobalEvent } from "@/bus/global"
 import { RecoveryTrace } from "@/diagnostics/recovery-trace"
 import { randomUUID } from "node:crypto"
 import path from "node:path"
@@ -2136,36 +2137,87 @@ for (const hold of ["paused", "blocked"] as const)
     }),
   )
 
-it.live("reconstructed control replay wakes committed input once without bypassing paused or revoked grants", () =>
+for (const hold of ["paused", "blocked"] as const)
+  it.live(`reconstructed control replay respects ${hold} queues and delivers each request once after resume`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture
+      yield* f.llm.text("replayed input")
+      yield* f.llm.text("second input")
+      yield* f.store.provide(
+        { directory: f.directory },
+        Effect.gen(function* () {
+          const c = yield* control
+          const target = yield* c.sessions.create({ title: "replay" })
+          if (hold === "blocked") yield* c.queue.block(target.id)
+          else yield* c.queue.update(target.id, { revision: 0, mutation: { action: "pause", paused: true } })
+          const ctx = { ...c.ctx, extra: { sessionControlOps: { ...c.prompt, controlWake: () => Effect.void } } }
+          for (const id of ["first", "second"])
+            yield* c.tool.execute({ action: "prompt", sessionID: target.id, prompt: id, requestID: id }, ctx)
+          const counts = { wakes: 0, idle: 0, status: 0 }
+          const idle = Promise.withResolvers<void>()
+          const listener = ({ payload }: GlobalEvent) => {
+            if (payload?.properties?.sessionID !== target.id) return
+            if (payload.type === "session.idle") {
+              counts.idle++
+              idle.resolve()
+            }
+            if (payload.type === "session.status" && payload.properties.status.type === "idle") counts.status++
+          }
+          GlobalBus.on("event", listener)
+          yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", listener)))
+          const replay = SessionControl.engine({
+            ...f,
+            queue: c.queue,
+            prompt: {
+              ...c.prompt,
+              controlWake: (id) => {
+                counts.wakes++
+                return c.prompt.controlWake(id)
+              },
+            },
+          })
+          for (let i = 0; i < 6; i++) yield* replay.tick
+          expect(counts).toEqual({ wakes: 0, idle: 0, status: 0 })
+          yield* c.prompt.queueWake(target.id)
+          expect(counts).toEqual({ wakes: 0, idle: 0, status: 0 })
+          expect(yield* f.llm.calls).toBe(0)
+          expect((yield* c.queue.list(target.id)).items).toHaveLength(2)
+          if (hold === "blocked") yield* c.queue.unblock(target.id)
+          else
+            yield* c.queue.update(target.id, {
+              revision: (yield* c.queue.list(target.id)).revision,
+              mutation: { action: "pause", paused: false },
+            })
+          yield* replay.tick
+          const wakes = counts.wakes
+          expect(wakes).toBeGreaterThan(0)
+          yield* awaitWithTimeout(f.llm.wait(2), "committed inputs were not started")
+          yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "committed input did not replay")
+          yield* awaitWithTimeout(
+            Effect.promise(() => idle.promise),
+            "no idle after replay",
+          )
+          for (let i = 0; i < 4; i++) yield* replay.tick
+          expect(counts).toEqual({ wakes, idle: 1, status: 1 })
+          expect(yield* f.llm.calls).toBe(2)
+          const messages = yield* c.sessions.messages({ sessionID: target.id })
+          const users = messages.filter((message) => message.info.role === "user")
+          expect(users.flatMap((m) => m.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])))).toEqual([
+            "first",
+            "second",
+          ])
+        }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
+      )
+    }),
+  )
+
+it.live("reconstructed control replay respects revoked grants", () =>
   Effect.gen(function* () {
     const f = yield* fixture
-    yield* f.llm.text("replayed input")
     yield* f.store.provide(
       { directory: f.directory },
       Effect.gen(function* () {
         const c = yield* control
-        const target = yield* c.sessions.create({ title: "replay" })
-        yield* c.queue.update(target.id, {
-          revision: (yield* c.queue.list(target.id)).revision,
-          mutation: { action: "pause", paused: true },
-        })
-        yield* c.tool.execute({ action: "prompt", sessionID: target.id, prompt: "durable", requestID: "replay" }, c.ctx)
-        yield* SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue }).tick
-        expect(yield* f.llm.calls).toBe(0)
-        yield* c.queue.update(target.id, {
-          revision: (yield* c.queue.list(target.id)).revision,
-          mutation: { action: "pause", paused: false },
-        })
-        const replay = SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue })
-        yield* replay.tick
-        yield* awaitWithTimeout(f.llm.wait(1), "committed input was not started")
-        yield* awaitWithTimeout(f.runtime.waitForIdle(target.id), "committed input did not replay")
-        yield* replay.tick
-        yield* SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue }).tick
-        expect(yield* f.llm.calls).toBe(1)
-        expect(
-          (yield* c.sessions.messages({ sessionID: target.id })).filter((message) => message.info.role === "user"),
-        ).toHaveLength(1)
         const revoked = yield* c.sessions.create({ title: "revoked replay" })
         yield* c.queue.update(revoked.id, {
           revision: (yield* c.queue.list(revoked.id)).revision,
@@ -2185,7 +2237,7 @@ it.live("reconstructed control replay wakes committed input once without bypassi
         })
         yield* SessionControl.engine({ ...f, prompt: c.prompt, queue: c.queue }).tick
         expect((yield* c.queue.list(revoked.id)).items).toHaveLength(1)
-        expect(yield* f.llm.calls).toBe(1)
+        expect(yield* f.llm.calls).toBe(0)
       }).pipe(Effect.provide(f.context), Effect.provideService(RuntimeLifecycle.Service, f.runtime)),
     )
   }),
