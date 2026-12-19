@@ -1,5 +1,5 @@
 import { goalEvents, goalVerifier, isGoalReviewer } from "@/utils/goal"
-import { createStore, reconcile } from "solid-js/store"
+import { createStore, reconcile, unwrap } from "solid-js/store"
 import { type Accessor, batch, createEffect, createMemo, createRoot, getOwner, onCleanup } from "solid-js"
 import { useNavigate, useParams, useSearchParams } from "@solidjs/router"
 import { createSimpleContext } from "@opencode-ai/ui/context"
@@ -211,7 +211,7 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
 
 type NotificationState = ReturnType<typeof createServerNotificationState>
 
-function createServerNotificationState(input: {
+export function createServerNotificationState(input: {
   sdk: ServerSDK
   sync: ServerSync
   active: Accessor<boolean>
@@ -275,8 +275,10 @@ function createServerNotificationState(input: {
   }
 
   const removeFromIndex = (notification: Notification) => {
+    // Store updaters receive raw entries, while the unseen lists below expose proxies.
+    const raw = unwrap(notification)
     if (notification.session) {
-      setIndex("session", "all", notification.session, (all = []) => all.filter((n) => n !== notification))
+      setIndex("session", "all", notification.session, (all = []) => all.filter((n) => n !== raw))
       if (!notification.viewed) {
         const unseen = (index.session.unseen[notification.session] ?? empty).filter((n) => n !== notification)
         updateUnseen("session", notification.session, unseen)
@@ -284,7 +286,7 @@ function createServerNotificationState(input: {
     }
 
     if (notification.directory) {
-      setIndex("project", "all", notification.directory, (all = []) => all.filter((n) => n !== notification))
+      setIndex("project", "all", notification.directory, (all = []) => all.filter((n) => n !== raw))
       if (!notification.viewed) {
         const unseen = (index.project.unseen[notification.directory] ?? empty).filter((n) => n !== notification)
         updateUnseen("project", notification.directory, unseen)
