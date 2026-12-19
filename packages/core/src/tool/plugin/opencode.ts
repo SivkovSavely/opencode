@@ -14,6 +14,7 @@ import { FileAccess } from "../../file-access.js"
 import { Git } from "../../git.js"
 import { Permission } from "../../permission.js"
 import { Worktree } from "../../worktree.js"
+import { ModelCatalog } from "./model-catalog.js"
 
 export const RenameInput = Schema.Struct({
   sessionID: Schema.optionalKey(Session.ID).annotate({ description: "Omit to rename the current session." }),
@@ -246,14 +247,40 @@ export const Plugin = {
           })
         }
         draft.add({
+          name: "model_catalog",
+          description:
+            "Search configured chat models for exact IDs, variants and capabilities. Pass {} for provider counts. Remote availability is not verified.",
+          input: ModelCatalog.Input,
+          output: ModelCatalog.Output,
+          options: { codemode: { idempotent: true } },
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              yield* permission.assert({
+                action: "model_catalog",
+                resources: ["*"],
+                save: ["*"],
+                ...Permission.invocation(context),
+              })
+              const names = new Map((yield* ctx.provider.list()).data.map((provider) => [provider.id, provider.name]))
+              const models = (yield* ctx.model.list({ types: ["chat"] })).data
+              return { output: ModelCatalog.project(input, names, models) }
+            }).pipe(Effect.mapError((error) => new ToolFailure({ message: "Unable to list models", error }))),
+        })
+        draft.add({
           name: "models",
           description:
             "Search the models available to use. Use this to turn a model name the user mentions into an exact reference for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.",
           input: ModelsInput,
           output: ModelsOutput,
-          options: { namespace: "opencode", codemode: { idempotent: true } },
+          options: { namespace: "opencode", codemode: { idempotent: true }, permission: "model_catalog" },
           execute: (input, context) =>
             Effect.gen(function* () {
+              yield* permission.assert({
+                action: "model_catalog",
+                resources: ["*"],
+                save: ["*"],
+                ...Permission.invocation(context),
+              })
               const offset = input.offset ?? 0
               const limit = input.limit ?? 20
               const own = (yield* ctx.session.get({ sessionID: context.sessionID })).model?.providerID
