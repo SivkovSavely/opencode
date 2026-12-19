@@ -124,6 +124,15 @@ describe("SkillTool", () => {
               name: "skill",
               description: SkillTool.description,
             })
+            expect(SkillTool.description).toContain("optional reason")
+            expect(
+              yield* executeTool(registry, {
+                sessionID,
+                ...toolIdentity,
+                call: { type: "tool-call", id: "bad-reason", name: "skill", input: { id: "effect", reason: 1 } },
+              }),
+            ).toMatchObject({ status: "error" })
+            expect(assertions).toHaveLength(0)
             expect(
               yield* executeTool(registry, {
                 sessionID,
@@ -139,7 +148,12 @@ describe("SkillTool", () => {
               yield* executeTool(registry, {
                 sessionID,
                 ...toolIdentity,
-                call: { type: "tool-call", id: "call-skill-overflow", name: "skill", input: { id: "effect" } },
+                call: {
+                  type: "tool-call",
+                  id: "call-skill-overflow",
+                  name: "skill",
+                  input: { id: "effect", reason: "Check how to propagate interruption." },
+                },
               }),
             ).toEqual({
               status: "completed",

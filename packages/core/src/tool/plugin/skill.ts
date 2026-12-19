@@ -9,8 +9,11 @@ import { Permission } from "../../permission.js"
 
 export const name = "skill"
 
+const guidance = "Use the optional reason to explain why this skill applies in one short, task-specific sentence."
+
 export const Input = Schema.Struct({
   id: Skill.ID.annotate({ description: "The ID of an available skill or a skill explicitly referenced by the user" }),
+  reason: Schema.optionalKey(Schema.String).annotate({ description: guidance }),
 })
 
 export const Output = Schema.Struct({
@@ -21,6 +24,7 @@ export const description = [
   "Load a specialized skill's instructions and resources into the current conversation when the task at hand matches its description.",
   "",
   "The skill ID must match an available skill or a skill explicitly referenced by the user.",
+  guidance,
 ].join("\n")
 
 export const toModelOutput = Skill.toModelOutput
