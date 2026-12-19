@@ -28,8 +28,13 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
+import { isDeepStrictEqual } from "node:util"
 
 const DOOM_LOOP_THRESHOLD = 3
+
+function nonzeroShellExit(tool: string, exit: unknown) {
+  return tool === "bash" && typeof exit === "number" && Number.isInteger(exit) && exit !== 0
+}
 export type Result = "compact" | "stop" | "continue"
 
 export interface Handle {
@@ -212,6 +217,7 @@ const layer = Layer.effect(
         return part
       })
 
+      let checkLoop = false
       const completeToolCall = Effect.fn("SessionProcessor.completeToolCall")(function* (
         toolCallID: string,
         output: {
@@ -240,6 +246,7 @@ const layer = Layer.effect(
             attachments: output.attachments,
           },
         })
+        if (nonzeroShellExit(match.part.tool, output.metadata?.exit)) checkLoop = true
         yield* runtime.progress(ctx.sessionID)
         yield* settleToolCall(toolCallID)
       })
@@ -260,6 +267,8 @@ const layer = Layer.effect(
         })
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
+        } else {
+          checkLoop = true
         }
         yield* settleToolCall(toolCallID)
         return true
@@ -843,6 +852,40 @@ const layer = Layer.effect(
 
           if (ctx.needsCompaction) return "compact"
           if (ctx.blocked || ctx.assistantMessage.error) return "stop"
+          if (unattended && checkLoop) {
+            const { items } = yield* MessageV2.page({ sessionID: ctx.sessionID, limit: DOOM_LOOP_THRESHOLD }).pipe(
+              Effect.provideService(Database.Service, database),
+              Effect.orDie,
+            )
+            if (items.at(-1)?.info.id !== ctx.assistantMessage.id) return "continue"
+            const steps = items.map(({ info, parts }) => {
+              if (info.role !== "assistant" || info.parentID !== ctx.assistantMessage.parentID || info.error) return []
+              return parts.filter((part) => part.type === "tool").map(({ tool, state }) => {
+                const call = { tool, input: state.input }
+                if (state.status !== "error" && state.status !== "completed") return call
+                if (state.metadata?.interrupted) return call
+                if (state.status === "error") return { ...call, error: state.error }
+                const exit = state.metadata?.exit
+                if (nonzeroShellExit(tool, exit)) return { ...call, exit, output: state.output }
+                return call
+              })
+            })
+            for (const last of steps.at(-1) ?? []) {
+              if (!("error" in last || "exit" in last)) continue
+              // Unrelated tools can run alongside a retry, but a step without it breaks the streak.
+              const calls = steps
+                .flatMap((step) => {
+                  const matches = step.filter((call) => call.tool === last.tool && isDeepStrictEqual(call.input, last.input))
+                  return matches.length ? matches : [undefined]
+                })
+                .slice(-DOOM_LOOP_THRESHOLD)
+              if (calls.length < DOOM_LOOP_THRESHOLD || !calls.every((call) => isDeepStrictEqual(call, last))) continue
+              const outcome = "exit" in last ? `exit ${last.exit}` : "failure"
+              yield* halt(new Error(`Stopped unattended doom_loop: repeated ${last.tool} ${outcome}`))
+              yield* session.updateMessage(ctx.assistantMessage)
+              return "stop"
+            }
+          }
           return "continue"
         })
       })

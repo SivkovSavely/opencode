@@ -673,6 +673,143 @@ it.live("session.processor effect tests retry OpenAI-compatible midstream server
   ),
 )
 
+for (const { unattended, count, read = false } of [
+  { unattended: true, count: 1 },
+  { unattended: true, count: 1, read: true },
+  { unattended: false, count: 1, read: true },
+  { unattended: true, count: 2 },
+  { unattended: false, count: 2 },
+]) {
+  it.live(`session.processor repeated failures across assistant steps (unattended=${unattended}, calls=${count}, read=${read})`, () =>
+    provideTmpdirServer(
+      ({ dir, llm }) =>
+        Effect.gen(function* () {
+          const { processors, session, provider } = yield* boot()
+          const chat = yield* session.create({})
+          const parent = yield* user(chat.id, "retry lookup")
+          const model = yield* provider.getModel(ref.providerID, ref.modelID)
+          const step = Effect.fn(function* (query: string, error?: string, callsPerStep = 1) {
+            const tool_calls = Array.from({ length: callsPerStep }, (_, index) => ({
+              index,
+              id: `call_${index}`,
+              type: "function",
+              function: { name: "lookup", arguments: JSON.stringify({ query }) },
+            }))
+            if (read) {
+              tool_calls.push({
+                index: callsPerStep,
+                id: "call_read",
+                type: "function",
+                function: { name: "read", arguments: JSON.stringify({ path: "notes" }) },
+              })
+            }
+            yield* llm.push(
+              raw({
+                head: [
+                  { choices: [{ index: 0, delta: { role: "assistant", tool_calls }, finish_reason: null }] },
+                  { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+                ],
+              }),
+            )
+            const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+            const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model, unattended })
+            const result = yield* handle.process({
+              user: parent,
+              sessionID: chat.id,
+              model,
+              agent: agent(),
+              system: [],
+              messages: [{ role: "user", content: "retry lookup" }],
+              tools: {
+                read: tool({
+                  inputSchema: z.object({ path: z.string() }),
+                  execute: async () => ({ title: "notes", output: "unchanged", metadata: {} }),
+                }),
+                lookup: tool({
+                  inputSchema: z.object({ query: z.string() }),
+                  execute: async () => {
+                    if (error) throw new Error(error)
+                    return { title: query, output: query, metadata: {} }
+                  },
+                }),
+              },
+            })
+            const calls = (yield* MessageV2.parts(msg.id)).filter((part) => part.type === "tool")
+            const state = error ? { status: "error", error, input: { query } } : { status: "completed", input: { query } }
+            expect(calls.filter((part) => part.tool === "lookup").map((part) => part.state)).toMatchObject(
+              Array(callsPerStep).fill(state),
+            )
+            if (read) {
+              expect(calls.find((part) => part.tool === "read")?.state).toMatchObject({
+                status: "completed",
+                output: "unchanged",
+              })
+            }
+            return result
+          })
+          expect(yield* step("a", "missing")).toBe("continue")
+          expect(yield* step("a", "missing")).toBe("continue")
+          expect(yield* step("a")).toBe("continue")
+          expect(yield* step("a", "missing")).toBe("continue")
+          expect(yield* step("a", "missing")).toBe("continue")
+          expect(yield* step("b", "missing")).toBe("continue")
+          expect(yield* step("b", "missing")).toBe("continue")
+          expect(yield* step("b", "denied", count)).toBe("continue")
+          if (count === 1) expect(yield* step("b", "denied")).toBe("continue")
+          expect(yield* step("b", "denied", count)).toBe(unattended ? "stop" : "continue")
+        }),
+      { config: (url) => providerCfg(url) },
+    ),
+  )
+}
+
+for (const unattended of [true, false]) {
+  it.live(`session.processor repeated completed shell outcomes (unattended=${unattended})`, () =>
+    provideTmpdirServer(
+      ({ dir, llm }) =>
+        Effect.gen(function* () {
+          const { processors, session, provider } = yield* boot()
+          const chat = yield* session.create({})
+          const parent = yield* user(chat.id, "check status")
+          const model = yield* provider.getModel(ref.providerID, ref.modelID)
+          const step = Effect.fn(function* (command: string, exit: number, output: string) {
+            yield* llm.tool("bash", { command })
+            const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+            const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model, unattended })
+            const result = yield* handle.process({
+              user: parent,
+              sessionID: chat.id,
+              model,
+              agent: agent(),
+              system: [],
+              messages: [{ role: "user", content: "check status" }],
+              tools: {
+                bash: tool({
+                  inputSchema: z.object({ command: z.string() }),
+                  execute: async () => ({ title: command, output, metadata: { exit } }),
+                }),
+              },
+            })
+            const call = (yield* MessageV2.parts(msg.id)).find((part) => part.type === "tool")
+            expect(call?.state).toMatchObject({ status: "completed", input: { command }, output, metadata: { exit } })
+            return result
+          })
+          for (let i = 0; i < 3; i++) expect(yield* step("check", 0, "")).toBe("continue")
+          expect(yield* step("check", 1, "")).toBe("continue")
+          expect(yield* step("check", 1, "")).toBe("continue")
+          expect(yield* step("check", 1, "pending")).toBe("continue")
+          expect(yield* step("check", 1, "pending")).toBe("continue")
+          expect(yield* step("check", 2, "pending")).toBe("continue")
+          expect(yield* step("check", 2, "pending")).toBe("continue")
+          expect(yield* step("retry", 2, "pending")).toBe("continue")
+          expect(yield* step("retry", 2, "pending")).toBe("continue")
+          expect(yield* step("retry", 2, "pending")).toBe(unattended ? "stop" : "continue")
+        }),
+      { config: (url) => providerCfg(url) },
+    ),
+  )
+}
+
 it.live("session.processor records reused tool call IDs on provider retry", () =>
   provideTmpdirServer(
     ({ dir, llm }) =>
