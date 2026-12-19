@@ -609,19 +609,19 @@ export function Session() {
         name: "undo",
       },
       run: async () => {
-        const status = sync.data.session_status?.[route.sessionID]
-        if (status?.type !== "idle") await sdk.client.session.abort({ sessionID: route.sessionID }).catch(() => {})
+        const sessionID = route.sessionID
         const message = messagesBeforeRevert().findLast((item) => item.role === "user")
         if (!message) return
-        void sdk.client.session
-          .revert({
-            sessionID: route.sessionID,
-            messageID: message.id,
-          })
-          .then(() => {
-            toBottom()
-          })
         const parts = sync.data.part[message.id]
+        const withdrawal = sync.queue.withdraw(sessionID, message.id)
+        if (withdrawal) {
+          if (!(await withdrawal)) return
+        } else {
+          const status = sync.data.session_status?.[sessionID]
+          if (status?.type !== "idle") await sdk.client.session.abort({ sessionID }).catch(() => {})
+          void sdk.client.session.revert({ sessionID, messageID: message.id }).then(() => toBottom())
+        }
+        if (route.sessionID !== sessionID) return
         prompt?.set(
           parts.reduce(
             (agg, part) => {

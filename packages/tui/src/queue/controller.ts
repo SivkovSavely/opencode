@@ -94,6 +94,10 @@ export function createQueueController(api: QueueAPI) {
     steering(sessionID: string, messageID: string) {
       return result.pending(sessionID, "steer").some((item) => item.messageID === messageID)
     },
+    withdraw(sessionID: string, messageID: string): Promise<boolean> | undefined {
+      const item = result.pending(sessionID, "steer").find((item) => item.messageID === messageID)
+      if (item) return result.update(sessionID, { action: "delete", id: item.id })
+    },
     submit(sessionID: string, input: SessionQueueV1.Submit) {
       return mutate(sessionID, () => api.submit(sessionID, input))
     },

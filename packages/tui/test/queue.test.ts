@@ -78,6 +78,17 @@ function harness(initial = snapshot(), overrides: Partial<QueueAPI> = {}) {
   }
 }
 
+test("undo withdraws only the matching pending steer, not admitted messages", async () => {
+  const messageID = SessionV1.MessageID.make("msg_pending")
+  const h = harness(snapshot([entry("target", { delivery: "steer", messageID })]))
+  await h.queue.refresh(sessionID)
+  expect(h.queue.withdraw(sessionID, "msg_admitted")).toBeUndefined()
+  h.server(snapshot([], 2))
+  expect(await h.queue.withdraw(sessionID, messageID)).toBe(true)
+  expect(h.mutations).toEqual([{ revision: 1, mutation: { action: "delete", id: "target" } }])
+  expect(h.queue.steering(sessionID, messageID)).toBe(false)
+})
+
 describe("native queue submission", () => {
   test("captured model does not change while admission is awaiting the server", () => {
     const selection = { ...captured, model: { ...captured.model } }

@@ -26,6 +26,7 @@ import { createSessionOwnership } from "./session-ownership"
 import { useLocal } from "@/context/local"
 
 export type SessionCommandContext = {
+  withdraw: (sessionID: string, messageID: string) => Promise<void> | undefined
   navigateMessageByOffset: (offset: number) => void
   setActiveMessage: (message: UserMessage | undefined) => void
   focusInput: () => void
@@ -387,6 +388,8 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     if (boundary < 0) return
     const message = messages[boundary - 1]
     if (!message) return
+    const withdrawal = actions.withdraw(sessionID, message.id)
+    if (withdrawal) return withdrawal
     const parts = sync().data.part[message.id]
 
     if (sync().data.session_working(sessionID)) {

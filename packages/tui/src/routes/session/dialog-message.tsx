@@ -26,17 +26,18 @@ export function DialogMessage(props: {
           title: "Revert",
           value: "session.revert",
           description: "undo messages and file changes",
-          onSelect: (dialog) => {
+          onSelect: async (dialog) => {
             const msg = message()
             if (!msg) return
-
-            void sdk.client.session.revert({
-              sessionID: props.sessionID,
-              messageID: msg.id,
-            })
+            const parts = sync.data.part[msg.id]
+            const withdrawal = sync.queue.withdraw(props.sessionID, msg.id)
+            if (withdrawal) {
+              if (!(await withdrawal)) return
+            } else {
+              void sdk.client.session.revert({ sessionID: props.sessionID, messageID: msg.id })
+            }
 
             if (props.setPrompt) {
-              const parts = sync.data.part[msg.id]
               const promptInfo = parts.reduce(
                 (agg, part) => {
                   if (part.type === "text") {

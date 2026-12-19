@@ -1150,6 +1150,7 @@ export default function Page() {
 
   useComposerCommands()
   useSessionCommands({
+    withdraw: (sessionID, messageID) => withdraw(sessionID, messageID),
     navigateMessageByOffset,
     setActiveMessage,
     focusInput,
@@ -1766,6 +1767,15 @@ export default function Page() {
   })
 
   const nativeQueue = useSessionQueue(() => params.id)
+  const withdraw = (sessionID: string, messageID: string) => {
+    const snapshot = nativeQueue.snapshot()
+    if (snapshot?.sessionID !== sessionID || !nativeQueue.pending().has(messageID)) return
+    const item = snapshot.items.find((item) => item.messageID === messageID && item.state === "pending" && item.delivery === "steer")
+    if (!item) return
+    const composer = prompt.capture()
+    const value = draft(messageID)
+    return nativeQueue.update({ action: "delete", id: item.id }).then(() => composer.set(value), fail)
+  }
   const manageQueue = () => dialog.show(() => <DialogSessionQueue queue={nativeQueue} />)
   const migration = useMutation(() => ({
     mutationFn: async (items: FollowupItem[]) => {
@@ -1899,7 +1909,7 @@ export default function Page() {
 
   const revert = (input: { sessionID: string; messageID: string }) => {
     if (reverting()) return
-    return revertMutation.mutateAsync(input)
+    return withdraw(input.sessionID, input.messageID) ?? revertMutation.mutateAsync(input)
   }
 
   const restore = (id: string) => {
