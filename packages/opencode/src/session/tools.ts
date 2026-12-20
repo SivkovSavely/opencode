@@ -169,7 +169,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             const ctx = context(args, options, call)
             const before = plugin.trigger(
               "tool.execute.before",
-              { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
+              { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, agent: input.agent.name },
               { args },
               { abortable: orchestration },
             )
@@ -186,7 +186,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             }
             const after = plugin.trigger(
               "tool.execute.after",
-              { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
+              { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, agent: input.agent.name, args },
               output,
               { abortable: orchestration },
             )

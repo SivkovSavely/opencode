@@ -66,10 +66,11 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   ]
 
   const header = system[0]
+  const context: { system: string[]; toolDescriptions?: Record<string, string> } = { system }
   yield* input.plugin.trigger(
     "experimental.chat.system.transform",
-    { sessionID: input.sessionID, model: input.model },
-    { system },
+    { sessionID: input.sessionID, model: input.model, agent: input.agent.name },
+    context,
   )
   if (system.length > 2 && system[0] === header) {
     const rest = system.slice(1)
@@ -146,6 +147,12 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   )
 
   const tools = resolveTools(input)
+  if (context.toolDescriptions) {
+    for (const [id, tool] of Object.entries(tools)) {
+      if (!Object.hasOwn(context.toolDescriptions, id)) delete tools[id]
+      else tools[id] = { ...tool, description: context.toolDescriptions[id] }
+    }
+  }
   // Codex parity: OpenAI Responses-family providers hardcode `strict: false`
   // on every function tool so MCP-sourced and dynamic schemas that don't
   // satisfy OpenAI's structured-outputs constraints still register.

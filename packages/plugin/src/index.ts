@@ -266,7 +266,7 @@ export interface Hooks {
     output: { parts: Part[] },
   ) => Promise<void>
   "tool.execute.before"?: (
-    input: { tool: string; sessionID: string; callID: string; signal?: AbortSignal },
+    input: { tool: string; sessionID: string; callID: string; agent?: string; signal?: AbortSignal },
     output: { args: any },
   ) => Promise<void>
   "shell.env"?: (
@@ -274,7 +274,7 @@ export interface Hooks {
     output: { env: Record<string, string> },
   ) => Promise<void>
   "tool.execute.after"?: (
-    input: { tool: string; sessionID: string; callID: string; args: any; signal?: AbortSignal },
+    input: { tool: string; sessionID: string; callID: string; agent?: string; args: any; signal?: AbortSignal },
     output: {
       title: string
       output: string
@@ -291,9 +291,11 @@ export interface Hooks {
     },
   ) => Promise<void>
   "experimental.chat.system.transform"?: (
-    input: { sessionID?: string; model: Model },
+    input: { sessionID?: string; model: Model; agent?: string },
     output: {
       system: string[]
+      /** When set, expose only listed, already permitted tools with these descriptions. */
+      toolDescriptions?: Record<string, string>
     },
   ) => Promise<void>
   "experimental.provider.small_model"?: (input: { provider: ProviderV2 }, output: { model?: ModelV2 }) => Promise<void>
