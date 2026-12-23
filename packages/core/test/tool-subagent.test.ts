@@ -542,7 +542,7 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-subagent",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "review", prompt: "review this", model: "", sessionID: "" },
+              input: { agent: "reviewer", description: "review", prompt: "review this", sessionID: "" },
             },
           })
 
@@ -618,7 +618,6 @@ describe("SubagentTool", () => {
                 description: "follow up",
                 prompt: "continue this",
                 sessionID: childID,
-                model: "",
               },
             },
           })
@@ -1037,6 +1036,22 @@ describe("SubagentTool reporting", () => {
       expect((yield* fixture.call("different", { sessionID, model: "test/child#default" }, parent)).status).toBe("error")
       expect(yield* fixture.sessions.inbox(sessionID)).toHaveLength(2)
       expect((yield* fixture.sessions.get(sessionID)).metadata).toEqual(inherited)
+    }),
+  )
+
+  it.live("rejects an explicit empty model without creating or changing a child", () =>
+    Effect.gen(function* () {
+      const { sessions, parent, call } = yield* reportingFixture()
+      const child = yield* sessions.create({ parentID: parent.id, agent: Agent.ID.make("reviewer"), model: overrideModel })
+      for (const sessionID of ["", child.id]) {
+        expect(yield* call(`empty-model-${sessionID}`, { sessionID, model: "" })).toMatchObject({
+          status: "error",
+          error: { type: "tool.execution", message: expect.stringContaining('Invalid model ""') },
+        })
+      }
+      expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(1)
+      expect((yield* sessions.get(child.id)).model).toEqual(overrideModel)
+      expect(yield* sessions.inbox(child.id)).toHaveLength(0)
     }),
   )
 

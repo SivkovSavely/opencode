@@ -146,7 +146,7 @@ export const Plugin = {
                 return yield* new ToolFailure({
                   message: `Session ${existing.id} is not a child of the current session`,
                 })
-              const assistant = !input.model && !agent.model ? yield* sessions.message(context) : undefined
+              const assistant = input.model === undefined && !agent.model ? yield* sessions.message(context) : undefined
               const inherited = assistant?.type === "assistant" ? assistant.model : parent.model
               // Session reads normalize an omitted variant to "default", even for legacy children.
               const base =
@@ -154,10 +154,10 @@ export const Plugin = {
                   parent.metadata?.["opencode.task.default"] !== JSON.stringify([parent.id, inherited.providerID, inherited.id])) ||
                 inherited?.variant === "persistent"
               const source =
-                input.model ||
-                agent.model ||
+                input.model ??
+                agent.model ??
                 (base && inherited ? Model.Ref.make({ id: inherited.id, providerID: inherited.providerID }) : inherited)
-              if (!source) return yield* new ToolFailure({ message: "No invoking model for the child prompt" })
+              if (source === undefined) return yield* new ToolFailure({ message: "No invoking model for the child prompt" })
               const model = yield* Model.resolveRef(models, source, { variant: input.variant }).pipe(
                 Effect.mapError((error) => new ToolFailure({ message: error.reason })),
               )
@@ -275,10 +275,9 @@ export const Plugin = {
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.sync(() => {
         if (event.tool !== name || !Predicate.isObject(event.input)) return
-        if (event.input.model !== "" && event.input.sessionID !== "") return
+        if (event.input.sessionID !== "") return
         const input = { ...event.input }
-        if (input.model === "") delete input.model
-        if (input.sessionID === "") delete input.sessionID
+        delete input.sessionID
         event.input = input
       }),
     )
