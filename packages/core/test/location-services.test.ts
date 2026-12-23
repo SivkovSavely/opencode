@@ -108,6 +108,35 @@ describe("location services", () => {
     }),
   )
 
+  it.live("refuses reload without evicting siblings while a private instance boots", () =>
+    Effect.gen(function* () {
+      const ref = yield* locationAt()
+      const fixture = host()
+      const locations = Context.get(yield* Layer.build(fixture.layer), LocationServiceMap.Service)
+      yield* boot(locations.get(ref))
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const privates = yield* register(locations, (at, key, resolved) =>
+        Layer.unwrap(
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(release)
+            return plain(at, key, resolved)
+          }),
+        ),
+      )
+      const pending = yield* boot(privates.get(ref, "k")).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      const refused = yield* Effect.flip(locations.reload)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(pending)
+      expect(refused).toBeInstanceOf(LocationServiceMap.ReloadBusy)
+      expect(fixture.state).toEqual({ opened: 2, closed: 0 })
+      yield* locations.reload
+      expect(fixture.state).toEqual({ opened: 4, closed: 2 })
+    }),
+  )
+
   it.live("detaches a private build invalidated while it is still configuring", () =>
     Effect.gen(function* () {
       const ref = yield* locationAt()

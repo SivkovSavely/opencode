@@ -13,6 +13,7 @@ import {
   Option,
   RcMap,
   Scope,
+  Semaphore,
 } from "effect"
 import { Node } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -221,6 +222,7 @@ export function buildLocationServiceMap(
         })
       const evictAll = (keys: readonly Key[]) =>
         Effect.forEach(keys, evict, { discard: true, concurrency: "unbounded" }).pipe(Effect.uninterruptible)
+      const lock = Semaphore.makeUnsafe(1)
       const map: LocationServiceMap.Interface = {
         get: (ref) => get(at(ref)),
         contextEffect: (ref) => contextEffect(at(ref)),
@@ -248,9 +250,17 @@ export function buildLocationServiceMap(
         },
         reload: Effect.gen(function* () {
           const keys = yield* cached
+          // A boot publishes its shutdown effect only after the graph is ready.
+          if (keys.some((key) => !Option.getOrUndefined(MutableHashMap.get(builds, key))?.close))
+            return yield* Effect.fail(new LocationServiceMap.ReloadBusy())
           yield* evictAll(keys)
           yield* LocationServiceMap.settle(keys.map(contextEffect))
-        }),
+        }).pipe(
+          lock.withPermitsIfAvailable(1),
+          Effect.flatMap((result) =>
+            Option.isNone(result) ? Effect.fail(new LocationServiceMap.ReloadBusy()) : Effect.void,
+          ),
+        ),
         keys: Effect.map(cached, (keys) => Array.from(MutableHashSet.fromIterable(keys.map((key) => key.ref)))),
         has: (ref) => {
           const target = LocationServiceMap.canonical(ref)

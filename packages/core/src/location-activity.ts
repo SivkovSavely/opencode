@@ -15,7 +15,9 @@ import { makeGlobalNode } from "@opencode/util/effect/app-node"
 
 const isSessionEvent = Schema.is(SessionEvent.Durable)
 
-export class Service extends Context.Service<Service, {}>()("@opencode/LocationActivity") {}
+export class Service extends Context.Service<Service, { readonly reload: LocationServiceMap.Interface["reload"] }>()(
+  "@opencode/LocationActivity",
+) {}
 
 export function layer(options: { readonly timeToLive?: Duration.Input; readonly sweepInterval?: Duration.Input } = {}) {
   return Layer.effect(
@@ -149,7 +151,14 @@ export function layer(options: { readonly timeToLive?: Duration.Input; readonly 
         }
       }).pipe(Effect.forkScoped({ startImmediately: true }))
 
-      return Service.of({})
+      return Service.of({
+        // Explicit reload replaces every Location. Check owners globally, without waiting for a sweep.
+        reload: Effect.gen(function* () {
+          if ((yield* jobs.runningBackground).length || (yield* execution.active).size)
+            return yield* Effect.fail(new LocationServiceMap.ReloadBusy())
+          yield* locations.reload
+        }),
+      })
     }),
   )
 }

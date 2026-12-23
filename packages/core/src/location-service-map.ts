@@ -6,6 +6,8 @@ import path from "path"
 import { Location } from "./location.js"
 import type { Instance } from "./instance.js"
 
+export class ReloadBusy extends Error {}
+
 export interface Interface {
   readonly get: (ref: Location.Ref) => Layer.Layer<Instance.Services, Instance.Error>
   readonly contextEffect: (
@@ -22,7 +24,7 @@ export interface Interface {
   /** Shuts down every instance cached at the Location, its private instances included. */
   readonly invalidate: (ref: Location.Ref) => Effect.Effect<void>
   /** Rebuilds every cached instance, letting all builds settle even if one fails. */
-  readonly reload: Effect.Effect<void, Instance.Error>
+  readonly reload: Effect.Effect<void, Instance.Error | ReloadBusy>
   /** The Locations with any cached instance, each once. */
   readonly keys: Effect.Effect<readonly Location.Ref[]>
   /** Whether any instance, default or private, is cached at the Location. */

@@ -179,6 +179,8 @@ describe("LocationActivity eviction", () => {
         // The idle sibling expired in the same sweep; the waiting executions keep theirs.
         expect(yield* map.keys).toEqual([ref])
         expect(Array.from(yield* execution.active).toSorted()).toEqual(sessionIDs.toSorted())
+        const activity = yield* LocationActivity.Service
+        expect(yield* Effect.flip(activity.reload)).toBeInstanceOf(LocationServiceMap.ReloadBusy)
         expect(interrupted).toEqual([])
         expect((yield* forms.list()).map((form) => form.id).toSorted()).toEqual(
           pending.map((form) => form.id).toSorted(),
@@ -249,6 +251,8 @@ describe("LocationActivity eviction", () => {
         // The idle sibling expired in the same sweep; the job keeps its location.
         expect(yield* map.keys).toEqual([ref])
         expect((yield* jobs.get(job.id))?.status).toBe("running")
+        const activity = yield* LocationActivity.Service
+        expect(yield* Effect.flip(activity.reload)).toBeInstanceOf(LocationServiceMap.ReloadBusy)
 
         yield* Deferred.succeed(finish, "done")
         yield* jobs.wait({ id: job.id })
