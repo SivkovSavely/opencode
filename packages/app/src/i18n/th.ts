@@ -1127,6 +1127,11 @@ export const dict = {
   "workspace.status.error": "ไม่สามารถตรวจสอบสถานะ git",
   "workspace.status.clean": "ไม่ตรวจพบการเปลี่ยนแปลงที่ไม่ได้ผสาน",
   "workspace.status.dirty": "ตรวจพบการเปลี่ยนแปลงที่ไม่ได้ผสานในพื้นที่ทำงานนี้",
+  "workspace.close.title": "ปิดพื้นที่ทำงาน",
+  "workspace.close.confirm":
+    "ปิดพื้นที่ทำงานนี้หรือไม่ เซสชันทั้งหมดในพื้นที่นี้จะถูกเก็บถาวรและแท็บทั้งหมดจะถูกปิด ระบบจะบังคับลบเวิร์กทรีของ Git และสาขาที่เกี่ยวข้อง การเปลี่ยนแปลงที่ยังไม่ได้คอมมิตจะสูญหาย",
+  "workspace.close.yes": "ใช่",
+  "workspace.close.no": "ไม่",
   "workspace.delete.title": "ลบพื้นที่ทำงาน",
   "workspace.delete.confirm": 'ลบพื้นที่ทำงาน "{{name}}" หรือไม่?',
   "workspace.delete.button": "ลบพื้นที่ทำงาน",

@@ -1152,6 +1152,11 @@ export const dict = {
   "workspace.status.error": "Ҳолати git-ро тафтиш кардан ғайриимкон аст.",
   "workspace.status.clean": "Ягон тағироти муттаҳидшуда ошкор нашудааст.",
   "workspace.status.dirty": "Тағироти муттаҳиднашуда дар ин фазои корӣ ошкор карда шуданд.",
+  "workspace.close.title": "Пӯшидани фазои корӣ",
+  "workspace.close.confirm":
+    "Ин фазои корӣ пӯшида шавад? Ҳамаи сеансҳои он бойгонӣ ва варақаҳои он пӯшида мешаванд. Дарахти кории Git ва шохаи он маҷбуран нест карда мешаванд. Тағйироте, ки ба коммит дохил нашудаанд, аз даст мераванд.",
+  "workspace.close.yes": "Ҳа",
+  "workspace.close.no": "Не",
   "workspace.delete.title": "Нест кардани фазои корӣ",
   "workspace.delete.confirm": 'Фазои кории "{{name}}" нест карда шавад?',
   "workspace.delete.button": "Нест кардани фазои корӣ",

@@ -1165,6 +1165,11 @@ export const dict = {
   "workspace.status.error": "ގިޓް ސްޓޭޓަސް ޔަގީން ނުކުރެވެއެވެ.",
   "workspace.status.clean": "އެއްނުވާ ބަދަލެއް ފާހަގަކުރެވިފައެއް ނުވެއެވެ.",
   "workspace.status.dirty": "މި ވޯކްސްޕޭސްގައި ފާހަގަ ނުކުރެވި ހުރި ބަދަލުތައް.",
+  "workspace.close.title": "ވޯކްސްޕޭސް ބަންދުކުރުން",
+  "workspace.close.confirm":
+    "މި ވޯކްސްޕޭސް ބަންދުކުރަންތަ؟ މީގެ ހުރިހާ ސެޝަންތައް އާކައިވްކޮށް ޓެބްތައް ބަންދުކުރެވޭނެއެވެ. Git ވޯކްޓްރީ އާއި އޭގެ ބްރާންޗް ފޯސްކޮށް ފުހެލެވޭނެއެވެ. ކޮމިޓްނުކުރާ ބަދަލުތައް ގެއްލޭނެއެވެ.",
+  "workspace.close.yes": "އާދެ",
+  "workspace.close.no": "ނޫން",
   "workspace.delete.title": "ވޯކްސްޕޭސް ފުހެލުން",
   "workspace.delete.confirm": 'ވޯކްސްޕޭސް "{{name}}" ފުހެލަންތަ؟',
   "workspace.delete.button": "ވޯކްސްޕޭސް ފުހެލުން",

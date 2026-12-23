@@ -1157,6 +1157,11 @@ export const dict = {
   "workspace.status.error": "Git statusu doğrulana bilmədi.",
   "workspace.status.clean": "Birləşdirilməmiş dəyişiklik aşkarlanmadı.",
   "workspace.status.dirty": "Bu iş sahəsində birləşdirilməmiş dəyişikliklər aşkarlandı.",
+  "workspace.close.title": "İş sahəsini bağla",
+  "workspace.close.confirm":
+    "Bu iş sahəsi bağlansın? Bütün sessiyaları arxivləşdiriləcək və vərəqləri bağlanacaq. Git iş ağacı və ona aid budaq məcburi silinəcək. Kommitə daxil edilməmiş dəyişikliklər itəcək.",
+  "workspace.close.yes": "Bəli",
+  "workspace.close.no": "Xeyr",
   "workspace.delete.title": "İş sahəsini sil",
   "workspace.delete.confirm": '"{{name}}" iş sahəsini silmək istəyirsiniz?',
   "workspace.delete.button": "İş sahəsini sil",

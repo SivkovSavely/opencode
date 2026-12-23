@@ -1141,6 +1141,11 @@ export const dict: Record<string, string> = {
   "workspace.status.error": "git තත්ත්වය සත්‍යාපනය කළ නොහැක.",
   "workspace.status.clean": "ඒකාබද්ධ නොකළ වෙනස්කම් කිසිවක් අනාවරණය කර නොමැත.",
   "workspace.status.dirty": "මෙම වැඩබිමේ ඒකාබද්ධ නොකළ වෙනස්කම් හමු විය.",
+  "workspace.close.title": "වැඩබිම වසන්න",
+  "workspace.close.confirm":
+    "මෙම වැඩබිම වසන්නද? එහි සියලුම සැසි සංරක්ෂණය කර ටැබ් වසා දමනු ඇත. Git වැඩ වෘක්ෂය සහ එහි ශාඛාව බලහත්කාරයෙන් මකා දමනු ඇත. කමිට් නොකළ වෙනස්කම් අහිමි වනු ඇත.",
+  "workspace.close.yes": "ඔව්",
+  "workspace.close.no": "නැත",
   "workspace.delete.title": "වැඩබිම මකන්න",
   "workspace.delete.confirm": '"{{name}}" වැඩබිම මකන්නද?',
   "workspace.delete.button": "වැඩබිම මකන්න",

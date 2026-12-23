@@ -1048,6 +1048,11 @@ export const dict = {
   "workspace.status.error": "Gitin tilaa ei voi vahvistaa.",
   "workspace.status.clean": "Yhdistämättömiä muutoksia ei havaittu.",
   "workspace.status.dirty": "Tässä työtilassa havaittu yhdistämättömiä muutoksia.",
+  "workspace.close.title": "Sulje työtila",
+  "workspace.close.confirm":
+    "Suljetaanko tämä työtila? Kaikki sen istunnot arkistoidaan ja välilehdet suljetaan. Git-työpuu ja sen haara poistetaan pakotetusti. Muutokset, joista ei ole tehty committia, menetetään.",
+  "workspace.close.yes": "Kyllä",
+  "workspace.close.no": "Ei",
   "workspace.delete.title": "Poista työtila",
   "workspace.delete.confirm": 'Poistetaanko työtila "{{name}}"?',
   "workspace.delete.button": "Poista työtila",

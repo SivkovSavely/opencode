@@ -276,6 +276,10 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
         const group = entries.find((entry): entry is TabGroup => entry.type === "group" && entry.id === id)
         if (group) close(new Set(group.tabs.map(tabKey)), true, id)
       },
+      removeWorkspaceTabs(server: Tab["server"], tabs: Tab[], ids: Set<string>) {
+        updateClosed((stack) => removeClosedTabs(stack, server, [...ids]))
+        close(new Set(tabs.map(tabKey)), false)
+      },
       commitOrganization(next: TabEntry[]) {
         setEntries(() => next)
       },

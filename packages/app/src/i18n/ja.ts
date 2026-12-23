@@ -1052,6 +1052,11 @@ export const dict = {
   "workspace.status.error": "gitステータスを確認できません。",
   "workspace.status.clean": "未マージの変更は検出されませんでした。",
   "workspace.status.dirty": "このワークスペースで未マージの変更が検出されました。",
+  "workspace.close.title": "ワークスペースを閉じる",
+  "workspace.close.confirm":
+    "このワークスペースを閉じますか？このワークスペースのすべてのセッションがアーカイブされ、タブが閉じられます。Git の作業ツリーとそのブランチは強制的に削除されます。コミットしていない変更は失われます。",
+  "workspace.close.yes": "はい",
+  "workspace.close.no": "いいえ",
   "workspace.delete.title": "ワークスペースの削除",
   "workspace.delete.confirm": 'ワークスペース "{{name}}" を削除しますか？',
   "workspace.delete.button": "ワークスペースを削除",

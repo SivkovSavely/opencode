@@ -1150,6 +1150,11 @@ export const dict = {
   "workspace.status.error": "Nu s-a putut verifica statusul git.",
   "workspace.status.clean": "Nu s-au detectat modificări necomasate.",
   "workspace.status.dirty": "S-au detectat modificări necomasate în acest spațiu de lucru.",
+  "workspace.close.title": "Închide spațiul de lucru",
+  "workspace.close.confirm":
+    "Închizi acest spațiu de lucru? Toate sesiunile sale vor fi arhivate, iar filele vor fi închise. Arborele de lucru Git și ramura sa vor fi șterse forțat. Modificările neincluse într-un commit se vor pierde.",
+  "workspace.close.yes": "Da",
+  "workspace.close.no": "Nu",
   "workspace.delete.title": "Șterge spațiul de lucru",
   "workspace.delete.confirm": "Ștergi spațiul de lucru „{{name}}”?",
   "workspace.delete.button": "Șterge spațiul de lucru",

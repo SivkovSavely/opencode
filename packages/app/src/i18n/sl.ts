@@ -1151,6 +1151,11 @@ export const dict = {
   "workspace.status.error": "Ni mogoče preveriti statusa git.",
   "workspace.status.clean": "Ni zaznanih nespojenih sprememb.",
   "workspace.status.dirty": "V tem delovnem prostoru so bile zaznane nespojene spremembe.",
+  "workspace.close.title": "Zapri delovni prostor",
+  "workspace.close.confirm":
+    "Želite zapreti ta delovni prostor? Vse njegove seje bodo arhivirane, zavihki pa zaprti. Delovno drevo Git in njegova veja bosta prisilno izbrisana. Nepotrjene spremembe bodo izgubljene.",
+  "workspace.close.yes": "Da",
+  "workspace.close.no": "Ne",
   "workspace.delete.title": "Izbriši delovni prostor",
   "workspace.delete.confirm": 'Izbrišem delovni prostor "{{name}}"?',
   "workspace.delete.button": "Izbriši delovni prostor",

@@ -1147,6 +1147,11 @@ export const dict = {
   "workspace.status.error": "Git ýagdaýyny barlap bolmaýar.",
   "workspace.status.clean": "Düzülmedik üýtgeşmeler tapylmady.",
   "workspace.status.dirty": "Bu workspace-de birleşdirilmedik üýtgeşmeler ýüze çykaryldy.",
+  "workspace.close.title": "Iş meýdançasyny ýap",
+  "workspace.close.confirm":
+    "Bu iş meýdançasyny ýapmalymy? Onuň ähli sessiýalary arhiwlener we goýmalar ýapylar. Git iş agajy we onuň şahasy mejbury pozular. Kommit edilmedik üýtgetmeler ýiter.",
+  "workspace.close.yes": "Hawa",
+  "workspace.close.no": "Ýok",
   "workspace.delete.title": "Workspace-i poz",
   "workspace.delete.confirm": '"{{name}}" workspace-i pozmalymy?',
   "workspace.delete.button": "Workspace-i poz",

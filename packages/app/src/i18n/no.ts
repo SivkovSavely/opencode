@@ -971,6 +971,11 @@ export const dict = {
   "workspace.status.error": "Kunne ikke bekrefte git-status.",
   "workspace.status.clean": "Ingen ikke-sammenslåtte endringer oppdaget.",
   "workspace.status.dirty": "Ikke-sammenslåtte endringer oppdaget i dette arbeidsområdet.",
+  "workspace.close.title": "Lukk arbeidsområde",
+  "workspace.close.confirm":
+    "Vil du lukke dette arbeidsområdet? Alle øktene i arbeidsområdet arkiveres, og fanene lukkes. Git-arbeidstreet og den tilhørende grenen tvangsslettes. Endringer som ikke er inkludert i en commit, går tapt.",
+  "workspace.close.yes": "Ja",
+  "workspace.close.no": "Nei",
   "workspace.delete.title": "Slett arbeidsområde",
   "workspace.delete.confirm": 'Slette arbeidsområdet "{{name}}"?',
   "workspace.delete.button": "Slett arbeidsområde",

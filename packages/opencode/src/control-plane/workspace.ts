@@ -4,7 +4,8 @@ import { Context, Effect, FiberMap, Iterable, Layer, Schema, Stream } from "effe
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientError, HttpClientRequest } from "effect/unstable/http"
 import { Database } from "@opencode-ai/core/database/database"
-import { asc } from "drizzle-orm"
+import { and, asc } from "drizzle-orm"
+import path from "node:path"
 import { eq } from "drizzle-orm"
 import { inArray } from "drizzle-orm"
 import { Project } from "@/project/project"
@@ -135,6 +136,7 @@ export interface Interface {
   readonly syncList: (project: Project.Info) => Effect.Effect<void>
   readonly get: (id: WorkspaceV2.ID) => Effect.Effect<Info | undefined>
   readonly remove: (id: WorkspaceV2.ID) => Effect.Effect<Info | undefined>
+  readonly archiveWorktree: (projectID: ProjectV2.ID, directory: string) => Effect.Effect<void>
   readonly status: () => Effect.Effect<ConnectionStatus[]>
   readonly isSyncing: (workspaceID: WorkspaceV2.ID) => Effect.Effect<boolean>
   readonly waitForSync: (
@@ -783,6 +785,38 @@ const layer = Layer.effect(
       return fromRow(row)
     })
 
+    const archiveWorktree = Effect.fn("Workspace.archiveWorktree")(function* (projectID: ProjectV2.ID, directory: string) {
+      const spaces = yield* db
+        .select({ id: WorkspaceTable.id, directory: WorkspaceTable.directory })
+        .from(WorkspaceTable)
+        .where(and(eq(WorkspaceTable.project_id, projectID), eq(WorkspaceTable.type, "worktree")))
+        .all()
+        .pipe(Effect.orDie)
+      const ids = new Set(spaces.filter((s) => s.directory && !path.relative(directory, s.directory)).map((s) => s.id))
+      const rows = yield* db
+        .select({
+          id: SessionTable.id,
+          directory: SessionTable.directory,
+          workspace: SessionTable.workspace_id,
+          archived: SessionTable.time_archived,
+        })
+        .from(SessionTable)
+        .where(eq(SessionTable.project_id, projectID))
+        .all()
+        .pipe(Effect.orDie)
+      const time = Date.now()
+      for (const row of rows) {
+        // Warped sessions may still carry the directory where they were created.
+        if (row.workspace ? !ids.has(row.workspace) : !FSUtil.contains(directory, row.directory)) continue
+        if (!row.archived) yield* session.setArchived({ sessionID: row.id, time })
+        if (row.workspace) yield* session.setWorkspace({ sessionID: row.id, workspaceID: undefined })
+      }
+      for (const id of ids) {
+        yield* stopSync(id)
+        yield* db.delete(WorkspaceTable).where(eq(WorkspaceTable.id, id)).run().pipe(Effect.orDie)
+      }
+    })
+
     const remove = Effect.fn("Workspace.remove")(function* (id: WorkspaceV2.ID) {
       const sessions = yield* db
         .select({ id: SessionTable.id, parentID: SessionTable.parent_id })
@@ -879,6 +913,7 @@ const layer = Layer.effect(
       syncList,
       get,
       remove,
+      archiveWorktree,
       status,
       isSyncing,
       waitForSync,

@@ -1256,6 +1256,11 @@ export const dict = {
   "workspace.status.error": "Не вдалося перевірити статус git.",
   "workspace.status.clean": "Незлитих змін не виявлено.",
   "workspace.status.dirty": "Виявлено незлиті зміни в цій робочій області.",
+  "workspace.close.title": "Закрити робочу область",
+  "workspace.close.confirm":
+    "Закрити цю робочу область? Усі її сесії буде заархівовано, а вкладки закрито. Робоче дерево Git і його гілку буде примусово видалено. Зміни, які не ввійшли до коміту, буде втрачено.",
+  "workspace.close.yes": "Так",
+  "workspace.close.no": "Ні",
   "workspace.delete.title": "Видалити робочу область",
   "workspace.delete.confirm": 'Видалити робочу область "{{name}}"?',
   "workspace.delete.button": "Видалити робочу область",

@@ -98,6 +98,7 @@ import { TerminalPanel } from "@/pages/session/terminal-panel"
 import { TerminalPanelV2 } from "@/pages/session/terminal-panel-v2"
 import { useComposerCommands } from "@/pages/session/use-composer-commands"
 import { useSessionCommands } from "@/pages/session/use-session-commands"
+import { useWorkspaceClose } from "@/pages/session/use-workspace-close"
 import { jumpToLatestVisible, useSessionHashScroll } from "@/pages/session/use-session-hash-scroll"
 import { Identifier } from "@/utils/id"
 import { diffs as list } from "@/utils/diffs"
@@ -1173,6 +1174,7 @@ export default function Page() {
   }
 
   useComposerCommands()
+  useWorkspaceClose(() => (params.id ? info()?.directory : newSessionWorktree()))
   useSessionCommands({
     withdraw: (sessionID, messageID) => withdraw(sessionID, messageID),
     navigateMessageByOffset,

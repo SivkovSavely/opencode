@@ -29,12 +29,13 @@ export function DialogWorkspaceFileChanges(props: {
   onSelect: (choice: WorkspaceFileChangesChoice) => void
   title?: string
   message?: string
+  initial?: WorkspaceFileChangesChoice
 }) {
   const dialog = useDialog()
   const { theme } = useTheme()
   const tuiConfig = useTuiConfig()
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
-  const [store, setStore] = createStore({ active: "yes" as WorkspaceFileChangesChoice })
+  const [store, setStore] = createStore({ active: props.initial ?? "yes" })
   const height = createMemo(() => Math.min(props.files.length, 8))
   const fileNameWidth = createMemo(() => 48 - Math.max(Math.max(7, ...props.files.map(changeCountWidth)) - 7, 0))
 
@@ -133,7 +134,7 @@ export function DialogWorkspaceFileChanges(props: {
 DialogWorkspaceFileChanges.show = (
   dialog: DialogContext,
   files: VcsFileStatus[],
-  options?: { title?: string; message?: string },
+  options?: { title?: string; message?: string; initial?: WorkspaceFileChangesChoice },
 ) => {
   return new Promise<WorkspaceFileChangesChoice | undefined>((resolve) => {
     dialog.replace(

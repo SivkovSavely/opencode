@@ -1161,6 +1161,11 @@ export const dict = {
   "workspace.status.error": "No es pot verificar l'estat de git.",
   "workspace.status.clean": "No s'han detectat canvis no combinats.",
   "workspace.status.dirty": "S'han detectat canvis no combinats en aquest espai de treball.",
+  "workspace.close.title": "Tanca l’espai de treball",
+  "workspace.close.confirm":
+    "Voleu tancar aquest espai de treball? Se n’arxivaran totes les sessions i se’n tancaran les pestanyes. Es forçarà la supressió de l’arbre de treball del Git i de la branca corresponent. Es perdran els canvis no confirmats.",
+  "workspace.close.yes": "Sí",
+  "workspace.close.no": "No",
   "workspace.delete.title": "Suprimeix l'espai de treball",
   "workspace.delete.confirm": 'Voleu suprimir l\'espai de treball "{{name}}"?',
   "workspace.delete.button": "Suprimeix l'espai de treball",

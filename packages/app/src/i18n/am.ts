@@ -1118,6 +1118,11 @@ export const dict = {
   "workspace.status.error": "git ሁኔታን ማረጋገጥ አልተቻለም።",
   "workspace.status.clean": "ምንም ያልተዋሃዱ ለውጦች አልተገኙም።",
   "workspace.status.dirty": "ያልተቀላቀሉ ለውጦች በዚህ workspace ላይ ተገኝተዋል።",
+  "workspace.close.title": "የሥራ ቦታውን ዝጋ",
+  "workspace.close.confirm":
+    "ይህን የሥራ ቦታ መዝጋት ይፈልጋሉ? ሁሉም ክፍለ ጊዜዎቹ በማህደር ይቀመጣሉ፣ ትሮቹም ይዘጋሉ። የGit የሥራ ዛፍና ቅርንጫፉ በግድ ይሰረዛሉ። ኮሚት ያልተደረጉ ለውጦች ይጠፋሉ።",
+  "workspace.close.yes": "አዎን",
+  "workspace.close.no": "አይ",
   "workspace.delete.title": "Workspaceን ሰርዝ",
   "workspace.delete.confirm": 'Workspace "{{name}}" ይሰረዝ?',
   "workspace.delete.button": "Workspaceን ሰርዝ",

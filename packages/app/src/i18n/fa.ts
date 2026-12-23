@@ -1143,6 +1143,11 @@ export const dict = {
   "workspace.status.error": "تأیید وضعیت git ممکن نیست.",
   "workspace.status.clean": "هیچ تغییر ادغام نشده شناسایی نشد.",
   "workspace.status.dirty": "تغییرات ادغام نشده در این فضای کاری شناسایی شد.",
+  "workspace.close.title": "بستن فضای کاری",
+  "workspace.close.confirm":
+    "این فضای کاری بسته شود؟ همهٔ جلسه‌های آن بایگانی و برگه‌هایش بسته می‌شوند. درخت کاری Git و شاخهٔ آن به‌اجبار حذف می‌شوند. تغییراتی که کامیت نشده‌اند از دست می‌روند.",
+  "workspace.close.yes": "بله",
+  "workspace.close.no": "خیر",
   "workspace.delete.title": "حذف فضای کاری",
   "workspace.delete.confirm": "فضای کاری «{{name}}» حذف شود؟",
   "workspace.delete.button": "حذف فضای کاری",

@@ -1144,6 +1144,11 @@ export const dict = {
   "workspace.status.error": "git სტატუსის გადამოწმება შეუძლებელია.",
   "workspace.status.clean": "გაუერთებელი ცვლილებები არ არის აღმოჩენილი.",
   "workspace.status.dirty": "აღმოჩენილი ცვლილებები აღმოჩენილია ამ სამუშაო სივრცეში.",
+  "workspace.close.title": "სამუშაო სივრცის დახურვა",
+  "workspace.close.confirm":
+    "დაიხუროს ეს სამუშაო სივრცე? მისი ყველა სესია დაარქივდება და ჩანართები დაიხურება. Git-ის სამუშაო ხე და მისი განშტოება იძულებით წაიშლება. ცვლილებები, რომლებიც კომიტში არ შესულა, დაიკარგება.",
+  "workspace.close.yes": "დიახ",
+  "workspace.close.no": "არა",
   "workspace.delete.title": "სამუშაო სივრცის წაშლა",
   "workspace.delete.confirm": "სამუშაო სივრცის „{{name}}“ წაშლა?",
   "workspace.delete.button": "სამუშაო სივრცის წაშლა",

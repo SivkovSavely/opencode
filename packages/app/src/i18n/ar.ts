@@ -1062,6 +1062,11 @@ export const dict = {
   "workspace.status.error": "تعذر التحقق من حالة Git.",
   "workspace.status.clean": "لم يتم اكتشاف تغييرات غير مدمجة.",
   "workspace.status.dirty": "تم اكتشاف تغييرات غير مدمجة في مساحة العمل هذه.",
+  "workspace.close.title": "إغلاق مساحة العمل",
+  "workspace.close.confirm":
+    "هل تريد إغلاق مساحة العمل هذه؟ ستُؤرشف جميع جلساتها وتُغلق علامات التبويب الخاصة بها. ستُحذف شجرة عمل Git وفرعها قسرًا. ستفقد التغييرات التي لم تُسجّل في أي التزام.",
+  "workspace.close.yes": "نعم",
+  "workspace.close.no": "لا",
   "workspace.delete.title": "حذف مساحة العمل",
   "workspace.delete.confirm": 'حذف مساحة العمل "{{name}}"؟',
   "workspace.delete.button": "حذف مساحة العمل",

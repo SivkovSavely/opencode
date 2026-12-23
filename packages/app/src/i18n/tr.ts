@@ -1153,6 +1153,11 @@ export const dict = {
   "workspace.status.error": "Git durumu doğrulanamadı.",
   "workspace.status.clean": "Birleşmemiş değişiklik algılanmadı.",
   "workspace.status.dirty": "Bu çalışma alanında birleşmemiş değişiklikler algılandı.",
+  "workspace.close.title": "Çalışma alanını kapat",
+  "workspace.close.confirm":
+    "Bu çalışma alanı kapatılsın mı? Tüm oturumları arşivlenecek ve sekmeleri kapatılacak. Git çalışma ağacı ve ona bağlı dal zorla silinecek. Henüz işlenmemiş değişiklikler kaybolacak.",
+  "workspace.close.yes": "Evet",
+  "workspace.close.no": "Hayır",
   "workspace.delete.title": "Çalışma alanını sil",
   "workspace.delete.confirm": '"{{name}}" çalışma alanı silinsin mi?',
   "workspace.delete.button": "Çalışma alanını sil",

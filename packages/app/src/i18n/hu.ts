@@ -1158,6 +1158,11 @@ export const dict = {
   "workspace.status.error": "Nem lehet ellenőrizni a git állapotát.",
   "workspace.status.clean": "Nem észleltek összevont változtatásokat.",
   "workspace.status.dirty": "Nem egyesített változtatásokat észleltünk ezen a munkaterületen.",
+  "workspace.close.title": "Munkaterület bezárása",
+  "workspace.close.confirm":
+    "Bezárja ezt a munkaterületet? Az összes munkamenete archiválódik, és a lapjai bezárulnak. A Git munkafája és a hozzá tartozó ág kényszerítve törlődik. A nem véglegesített módosítások elvesznek.",
+  "workspace.close.yes": "Igen",
+  "workspace.close.no": "Nem",
   "workspace.delete.title": "Delete munkaterület",
   "workspace.delete.confirm": 'Delete munkaterület "{{name}}"?',
   "workspace.delete.button": "Delete munkaterület",

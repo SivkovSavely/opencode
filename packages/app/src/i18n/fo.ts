@@ -1142,6 +1142,11 @@ export const dict = {
   "workspace.status.error": "Ikki ber til at staðfesta git-støðuna.",
   "workspace.status.clean": "Ongar ósamanlagdar broytingar eru funnar.",
   "workspace.status.dirty": "Ósamanlagdar broytingar funnar í hesum workspace.",
+  "workspace.close.title": "Lat arbeiðsøkið aftur",
+  "workspace.close.confirm":
+    "Vilt tú lata hetta arbeiðsøkið aftur? Allar setur í tí verða goymdar í savni, og allir flipar verða latnir aftur. Git-arbeiðstræið og greinin hjá tí verða strikað við tvingsli. Broytingar, sum ikki eru við í einum commit, fara fyri skeytið.",
+  "workspace.close.yes": "Ja",
+  "workspace.close.no": "Nei",
   "workspace.delete.title": "Strika workspace",
   "workspace.delete.confirm": 'Strika workspace "{{name}}"?',
   "workspace.delete.button": "Strika workspace",

@@ -1147,6 +1147,11 @@ export const dict = {
   "workspace.status.error": "Nepodarilo sa overiť stav git.",
   "workspace.status.clean": "Nezistené žiadne nezlúčené zmeny.",
   "workspace.status.dirty": "V tomto pracovnom priestore boli zistené nezlúčené zmeny.",
+  "workspace.close.title": "Zavrieť pracovný priestor",
+  "workspace.close.confirm":
+    "Zavrieť tento pracovný priestor? Všetky jeho relácie sa archivujú a karty sa zatvoria. Pracovný strom systému Git a jeho vetva sa vynútene odstránia. Zmeny, ktoré nie sú súčasťou žiadneho commitu, sa stratia.",
+  "workspace.close.yes": "Áno",
+  "workspace.close.no": "Nie",
   "workspace.delete.title": "Odstrániť pracovný priestor",
   "workspace.delete.confirm": "Odstrániť pracovný priestor „{{name}}“?",
   "workspace.delete.button": "Odstrániť pracovný priestor",

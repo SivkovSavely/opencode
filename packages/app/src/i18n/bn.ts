@@ -1140,6 +1140,11 @@ export const dict: Record<string, string> = {
   "workspace.status.error": "গিট স্ট্যাটাস যাচাই করতে অক্ষম।",
   "workspace.status.clean": "কোনো একীভূত পরিবর্তন সনাক্ত করা যায়নি.",
   "workspace.status.dirty": "এই ওয়ার্কস্পেসে একত্রিত না হওয়া পরিবর্তন শনাক্ত করা হয়েছে।",
+  "workspace.close.title": "ওয়ার্কস্পেস বন্ধ করুন",
+  "workspace.close.confirm":
+    "এই ওয়ার্কস্পেস বন্ধ করবেন? এর সব সেশন আর্কাইভ করা হবে এবং ট্যাবগুলো বন্ধ হয়ে যাবে। Git ওয়ার্কট্রি ও তার ব্রাঞ্চ জোর করে মুছে ফেলা হবে। কমিট করা হয়নি এমন সব পরিবর্তন হারিয়ে যাবে।",
+  "workspace.close.yes": "হ্যাঁ",
+  "workspace.close.no": "না",
   "workspace.delete.title": "ওয়ার্কস্পেস মুছুন",
   "workspace.delete.confirm": 'ওয়ার্কস্পেস "{{name}}" মুছবেন?',
   "workspace.delete.button": "ওয়ার্কস্পেস মুছুন",

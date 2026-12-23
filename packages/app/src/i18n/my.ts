@@ -1164,6 +1164,11 @@ export const dict = {
   "workspace.status.error": "git အခြေအနေကို အတည်မပြုနိုင်ပါ။",
   "workspace.status.clean": "ပေါင်းစပ်မထားသော အပြောင်းအလဲများကို ရှာမတွေ့ပါ။",
   "workspace.status.dirty": "ဤလုပ်ငန်းခွင်တွင် ပေါင်းစပ်မထားသော အပြောင်းအလဲများကို တွေ့ရှိခဲ့သည်။",
+  "workspace.close.title": "အလုပ်ခွင်ကို ပိတ်ရန်",
+  "workspace.close.confirm":
+    "ဤအလုပ်ခွင်ကို ပိတ်မလား။ ၎င်းရှိ ဆက်ရှင်အားလုံးကို မှတ်တမ်းတိုက်တွင် သိမ်းဆည်းပြီး တဘ်များကို ပိတ်ပါမည်။ Git worktree နှင့် ၎င်း၏ branch ကို အတင်းအကျပ် ဖျက်ပါမည်။ commit မလုပ်ရသေးသော အပြောင်းအလဲများ ဆုံးရှုံးပါမည်။",
+  "workspace.close.yes": "ဟုတ်ကဲ့",
+  "workspace.close.no": "မဟုတ်ပါ",
   "workspace.delete.title": "အလုပ်ခွင်ကို ဖျက်ပါ။",
   "workspace.delete.confirm": 'အလုပ်ခွင် "{{name}}" ကို ဖျက်မလား။',
   "workspace.delete.button": "အလုပ်ခွင်ကို ဖျက်ပါ။",

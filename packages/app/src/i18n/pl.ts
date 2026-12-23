@@ -1072,6 +1072,11 @@ export const dict = {
   "workspace.status.error": "Nie można zweryfikować statusu Git.",
   "workspace.status.clean": "Nie wykryto niezscalonych zmian.",
   "workspace.status.dirty": "Wykryto niezscalone zmiany w tej przestrzeni roboczej.",
+  "workspace.close.title": "Zamknij przestrzeń roboczą",
+  "workspace.close.confirm":
+    "Zamknąć tę przestrzeń roboczą? Wszystkie jej sesje zostaną zarchiwizowane, a karty zamknięte. Drzewo robocze Git i jego gałąź zostaną usunięte z użyciem opcji wymuszania. Niezatwierdzone zmiany zostaną utracone.",
+  "workspace.close.yes": "Tak",
+  "workspace.close.no": "Nie",
   "workspace.delete.title": "Usuń przestrzeń roboczą",
   "workspace.delete.confirm": 'Usunąć przestrzeń roboczą "{{name}}"?',
   "workspace.delete.button": "Usuń przestrzeń roboczą",

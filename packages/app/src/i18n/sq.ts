@@ -1151,6 +1151,11 @@ export const dict = {
   "workspace.status.error": "Statusi i git nuk mund të verifikohet.",
   "workspace.status.clean": "Nuk u zbuluan ndryshime të pabashkuara.",
   "workspace.status.dirty": "Ndryshime të pabashkuara u zbuluan në këtë hapësirë pune.",
+  "workspace.close.title": "Mbyll hapësirën e punës",
+  "workspace.close.confirm":
+    "Të mbyllet kjo hapësirë pune? Të gjitha sesionet e saj do të arkivohen dhe skedat do të mbyllen. Pema e punës e Git dhe dega e saj do të fshihen me forcë. Ndryshimet që nuk janë përfshirë në një commit do të humbasin.",
+  "workspace.close.yes": "Po",
+  "workspace.close.no": "Jo",
   "workspace.delete.title": "Fshi hapësirën e punës",
   "workspace.delete.confirm": 'Të fshihet hapësira e punës "{{name}}"?',
   "workspace.delete.button": "Fshi hapësirën e punës",

@@ -1136,6 +1136,11 @@ export const dict = {
   "workspace.status.error": "ບໍ່ສາມາດກວດສອບສະຖານະ git ໄດ້.",
   "workspace.status.clean": "ບໍ່ພົບການປ່ຽນແປງທີ່ບໍ່ຮວມເຂົ້າກັນ.",
   "workspace.status.dirty": "ກວດພົບການປ່ຽນແປງທີ່ບໍ່ຮວມຢູ່ໃນບ່ອນເຮັດວຽກນີ້.",
+  "workspace.close.title": "ປິດພື້ນທີ່ເຮັດວຽກ",
+  "workspace.close.confirm":
+    "ປິດພື້ນທີ່ເຮັດວຽກນີ້ບໍ? ທຸກເຊດຊັນຈະຖືກເກັບເຂົ້າຄັງ ແລະ ແຖບທັງໝົດຈະຖືກປິດ. ລະບົບຈະບັງຄັບລຶບ worktree ຂອງ Git ແລະ ສາຂາຂອງມັນ. ການປ່ຽນແປງທີ່ຍັງບໍ່ໄດ້ commit ຈະສູນຫາຍ.",
+  "workspace.close.yes": "ແມ່ນ",
+  "workspace.close.no": "ບໍ່",
   "workspace.delete.title": "ລຶບພື້ນທີ່ເຮັດວຽກ",
   "workspace.delete.confirm": 'ລຶບພື້ນທີ່ເຮັດວຽກ "{{name}}" ບໍ?',
   "workspace.delete.button": "ລຶບພື້ນທີ່ເຮັດວຽກ",

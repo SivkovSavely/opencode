@@ -1070,6 +1070,11 @@ export const dict = {
   "workspace.status.error": "Não foi possível verificar o status do git.",
   "workspace.status.clean": "Nenhuma alteração não mesclada detectada.",
   "workspace.status.dirty": "Alterações não mescladas detectadas neste espaço de trabalho.",
+  "workspace.close.title": "Fechar espaço de trabalho",
+  "workspace.close.confirm":
+    "Fechar este espaço de trabalho? Todas as sessões dele serão arquivadas e as abas serão fechadas. A árvore de trabalho do Git e a branch correspondente serão excluídas à força. As alterações sem commit serão perdidas.",
+  "workspace.close.yes": "Sim",
+  "workspace.close.no": "Não",
   "workspace.delete.title": "Excluir espaço de trabalho",
   "workspace.delete.confirm": 'Excluir espaço de trabalho "{{name}}"?',
   "workspace.delete.button": "Excluir espaço de trabalho",

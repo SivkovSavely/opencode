@@ -346,6 +346,7 @@ describe("HttpApi workspace routing middleware", () => {
       registerAdapter(project.project.id, type, remoteAdapter(path.join(dir, `.${type}`), `${remoteUrl}/base`))
 
       const workspace = Workspace.Service.of({
+        archiveWorktree: () => Effect.die("unused"),
         create: () => Effect.die("unused"),
         sessionWarp: () => Effect.die("unused"),
         list: () => Effect.die("unused"),

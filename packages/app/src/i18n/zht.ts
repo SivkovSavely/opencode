@@ -1114,6 +1114,11 @@ export const dict = {
   "workspace.status.error": "無法驗證 Git 狀態。",
   "workspace.status.clean": "未偵測到未合併的變更。",
   "workspace.status.dirty": "偵測到未合併的變更。",
+  "workspace.close.title": "關閉工作區",
+  "workspace.close.confirm":
+    "要關閉此工作區嗎？此工作區的所有工作階段都會封存，所有分頁都會關閉。系統會強制刪除 Git 工作樹及其分支。尚未提交的變更將會遺失。",
+  "workspace.close.yes": "是",
+  "workspace.close.no": "否",
   "workspace.delete.title": "刪除工作區",
   "workspace.delete.confirm": "要刪除工作區「{{name}}」嗎？",
   "workspace.delete.button": "刪除工作區",

@@ -1145,6 +1145,11 @@ export const dict: Record<string, string> = {
   "workspace.status.error": "Git स्थिति प्रमाणित गर्न असमर्थ।",
   "workspace.status.clean": "मर्ज नगरिएका परिवर्तनहरू फेला परेनन्।",
   "workspace.status.dirty": "यस कार्यस्थानमा अनमर्ज गरिएका परिवर्तनहरू पत्ता लगाइयो।",
+  "workspace.close.title": "कार्यस्थान बन्द गर्नुहोस्",
+  "workspace.close.confirm":
+    "यो कार्यस्थान बन्द गर्ने हो? यसका सबै सत्रहरू अभिलेखमा राखिनेछन् र ट्याबहरू बन्द हुनेछन्। Git वर्कट्री र त्यसको शाखा जबरजस्ती मेटाइनेछन्। कमिट नगरिएका परिवर्तनहरू हराउनेछन्।",
+  "workspace.close.yes": "हो",
+  "workspace.close.no": "होइन",
   "workspace.delete.title": "कार्यस्थान मेटाउनुहोस्",
   "workspace.delete.confirm": 'कार्यस्थान "{{name}}" मेट्ने हो?',
   "workspace.delete.button": "कार्यस्थान मेटाउनुहोस्",

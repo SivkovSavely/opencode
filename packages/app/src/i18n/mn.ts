@@ -1156,6 +1156,11 @@ export const dict = {
   "workspace.status.error": "Git статусыг шалгах боломжгүй байна.",
   "workspace.status.clean": "Нэгтгэсэн өөрчлөлт илрээгүй.",
   "workspace.status.dirty": "Энэ ажлын талбарт нэгтгэгдээгүй өөрчлөлтүүд илэрсэн.",
+  "workspace.close.title": "Ажлын талбарыг хаах",
+  "workspace.close.confirm":
+    "Энэ ажлын талбарыг хаах уу? Бүх сессийг нь архивлаж, табуудыг нь хаана. Git-ийн ажлын мод болон харгалзах салбарыг албадан устгана. Коммит хийгээгүй өөрчлөлтүүд алдагдана.",
+  "workspace.close.yes": "Тийм",
+  "workspace.close.no": "Үгүй",
   "workspace.delete.title": "Ажлын талбарыг устгах",
   "workspace.delete.confirm": '"{{name}}" ажлын талбарыг устгах уу?',
   "workspace.delete.button": "Ажлын талбарыг устгах",

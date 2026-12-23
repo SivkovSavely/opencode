@@ -174,6 +174,46 @@ function setProjectStartCommand(input: { server: TestServer; directory: string; 
   })
 }
 
+describe("DELETE /experimental/worktree", () => {
+  worktreeTest(
+    "archives linked sessions without deleting history or touching local sessions",
+    () =>
+      Effect.gen(function* () {
+        const server = yield* serverScoped()
+        const root = (yield* TestInstance).directory
+        const directory = path.join(root, "linked")
+        yield* fixtureGit(root, "worktree", "add", "-b", "topic", directory)
+        const create = (dir: string) =>
+          request(server, `/session?directory=${encodeURIComponent(dir)}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+          }).pipe(Effect.flatMap(json<{ id: string }>))
+        const local = yield* create(root)
+        const first = yield* create(directory)
+        const second = yield* create(directory)
+        const remove = (dir: string) =>
+          request(server, `${ExperimentalPaths.worktree}?directory=${encodeURIComponent(root)}`, {
+            method: "DELETE",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ directory: dir }),
+          })
+        expect((yield* remove(directory)).status).toBe(200)
+        expect(yield* fixtureGit(root, "branch", "--list", "topic")).toBe("")
+        expect(yield* fixtureGit(root, "worktree", "list")).not.toContain(directory)
+        const read = (id: string) =>
+          request(server, `/session/${id}?directory=${encodeURIComponent(root)}`).pipe(
+            Effect.flatMap(json<{ time: { archived?: number } }>),
+          )
+        expect((yield* read(first.id)).time.archived).toBeNumber()
+        expect((yield* read(second.id)).time.archived).toBeNumber()
+        expect((yield* remove(root)).ok).toBe(false)
+        expect((yield* read(local.id)).time.archived).toBeUndefined()
+      }),
+    { git: true },
+  )
+})
+
 describe("GET /path Git checkouts", () => {
   worktreeTest(
     "drops a locked stale registration that points to a different linked checkout",

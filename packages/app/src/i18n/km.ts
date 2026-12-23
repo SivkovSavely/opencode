@@ -1139,6 +1139,11 @@ export const dict = {
   "workspace.status.error": "មិនអាចផ្ទៀងផ្ទាត់ស្ថានភាព git បានទេ។",
   "workspace.status.clean": "រកមិនឃើញការផ្លាស់ប្តូរដែលមិនរួមបញ្ចូលគ្នាទេ។",
   "workspace.status.dirty": "បានរកឃើញការផ្លាស់ប្តូរដែលមិនរួមបញ្ចូលគ្នានៅក្នុងកន្លែងធ្វើការនេះ។",
+  "workspace.close.title": "បិទកន្លែងធ្វើការ",
+  "workspace.close.confirm":
+    "បិទកន្លែងធ្វើការនេះឬ? សម័យទាំងអស់របស់វានឹងត្រូវរក្សាទុកក្នុងបណ្ណសារ ហើយផ្ទាំងទាំងអស់នឹងត្រូវបិទ។ ប្រព័ន្ធនឹងបង្ខំលុបមែកធាងការងារ Git និងសាខារបស់វា។ ការផ្លាស់ប្ដូរដែលមិនទាន់បាន commit នឹងបាត់បង់។",
+  "workspace.close.yes": "បាទ/ចាស",
+  "workspace.close.no": "ទេ",
   "workspace.delete.title": "លុបកន្លែងធ្វើការ",
   "workspace.delete.confirm": 'លុបកន្លែងធ្វើការ "{{name}}"?',
   "workspace.delete.button": "លុបកន្លែងធ្វើការ",

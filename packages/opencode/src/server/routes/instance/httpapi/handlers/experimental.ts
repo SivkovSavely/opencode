@@ -2,6 +2,7 @@ import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
+import { Workspace } from "@/control-plane/workspace"
 import { InstanceState } from "@/effect/instance-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { MCP } from "@/mcp"
@@ -35,6 +36,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const fs = yield* FSUtil.Service
     const registry = yield* ToolRegistry.Service
     const worktreeSvc = yield* Worktree.Service
+    const workspace = yield* Workspace.Service
     const sessions = yield* Session.Service
     const background = yield* BackgroundJob.Service
     const flags = yield* RuntimeFlags.Service
@@ -182,8 +184,17 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       payload: Worktree.RemoveInput
     }) {
       const ctx = yield* InstanceState.context
+      const checkouts = yield* worktreeSvc.gitCheckouts()
+      const directory = yield* worktreeSvc.canonical(input.payload.directory)
+      const linked = yield* Effect.forEach(checkouts?.linked ?? [], worktreeSvc.canonical)
+      if (!checkouts || !linked.includes(directory) || directory === (yield* worktreeSvc.canonical(checkouts.primary))) {
+        return yield* new WorktreeApiError({
+          name: "WorktreeRemoveFailedError",
+          data: { message: "Only an existing linked Git worktree can be closed" },
+        })
+      }
+      yield* workspace.archiveWorktree(ctx.project.id, directory)
       yield* mapWorktreeError(worktreeSvc.remove(input.payload))
-      yield* project.removeSandbox(ctx.project.id, input.payload.directory)
       return true
     })
 

@@ -1118,6 +1118,11 @@ export const dict = {
   "workspace.status.error": "无法验证 Git 状态。",
   "workspace.status.clean": "未检测到未合并的更改。",
   "workspace.status.dirty": "检测到未合并的更改。",
+  "workspace.close.title": "关闭工作区",
+  "workspace.close.confirm":
+    "要关闭此工作区吗？该工作区的所有会话都将归档，所有标签页都将关闭。Git 工作树及其分支将被强制删除。未提交的更改将丢失。",
+  "workspace.close.yes": "是",
+  "workspace.close.no": "否",
   "workspace.delete.title": "删除工作区",
   "workspace.delete.confirm": '删除工作区 "{{name}}"？',
   "workspace.delete.button": "删除工作区",

@@ -1158,6 +1158,11 @@ export const dict = {
   "workspace.status.error": "Không thể xác minh trạng thái git.",
   "workspace.status.clean": "Không phát hiện thấy thay đổi chưa hợp nhất nào.",
   "workspace.status.dirty": "Đã phát hiện thấy các thay đổi chưa được hợp nhất trong không gian làm việc này.",
+  "workspace.close.title": "Đóng không gian làm việc",
+  "workspace.close.confirm":
+    "Đóng không gian làm việc này? Tất cả các phiên trong đó sẽ được lưu trữ và các tab sẽ đóng lại. Cây làm việc Git và nhánh tương ứng sẽ bị buộc xóa. Các thay đổi chưa được commit sẽ bị mất.",
+  "workspace.close.yes": "Có",
+  "workspace.close.no": "Không",
   "workspace.delete.title": "Xóa không gian làm việc",
   "workspace.delete.confirm": 'Xóa không gian làm việc "{{name}}"?',
   "workspace.delete.button": "Xóa không gian làm việc",

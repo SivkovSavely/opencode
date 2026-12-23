@@ -1159,6 +1159,11 @@ export const dict = {
   "workspace.status.error": "Kan de git-status niet verifiëren.",
   "workspace.status.clean": "Er zijn geen niet-samengevoegde wijzigingen gedetecteerd.",
   "workspace.status.dirty": "Niet-samengevoegde wijzigingen gedetecteerd in deze werkruimte.",
+  "workspace.close.title": "Werkruimte sluiten",
+  "workspace.close.confirm":
+    "Deze werkruimte sluiten? Alle sessies in deze werkruimte worden gearchiveerd en de tabbladen worden gesloten. De Git-werkboom en de bijbehorende branch worden geforceerd verwijderd. Niet-gecommitte wijzigingen gaan verloren.",
+  "workspace.close.yes": "Ja",
+  "workspace.close.no": "Nee",
   "workspace.delete.title": "Werkruimte verwijderen",
   "workspace.delete.confirm": 'Werkruimte "{{name}}" verwijderen?',
   "workspace.delete.button": "Werkruimte verwijderen",

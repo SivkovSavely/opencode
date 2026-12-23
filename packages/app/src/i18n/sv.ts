@@ -1149,6 +1149,11 @@ export const dict = {
   "workspace.status.error": "Det gick inte att verifiera git-status.",
   "workspace.status.clean": "Inga osammanslagna ändringar upptäcktes.",
   "workspace.status.dirty": "Osammanslagna ändringar upptäcktes i den här arbetsytan.",
+  "workspace.close.title": "Stäng arbetsyta",
+  "workspace.close.confirm":
+    "Vill du stänga den här arbetsytan? Alla sessioner i den arkiveras och flikarna stängs. Git-arbetsträdet och den tillhörande grenen tvångsraderas. Ändringar som inte ingår i en commit går förlorade.",
+  "workspace.close.yes": "Ja",
+  "workspace.close.no": "Nej",
   "workspace.delete.title": "Ta bort arbetsyta",
   "workspace.delete.confirm": 'Ta bort arbetsytan "{{name}}"?',
   "workspace.delete.button": "Ta bort arbetsyta",

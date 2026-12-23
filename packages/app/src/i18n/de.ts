@@ -963,6 +963,11 @@ export const dict = {
   "workspace.status.error": "Git-Status konnte nicht überprüft werden.",
   "workspace.status.clean": "Keine nicht zusammengeführten Änderungen erkannt.",
   "workspace.status.dirty": "Nicht zusammengeführte Änderungen in diesem Arbeitsbereich erkannt.",
+  "workspace.close.title": "Arbeitsbereich schließen",
+  "workspace.close.confirm":
+    "Diesen Arbeitsbereich schließen? Alle Sitzungen darin werden archiviert und alle zugehörigen Tabs geschlossen. Der Git-Arbeitsbaum und der zugehörige Branch werden zwangsweise gelöscht. Änderungen, die noch nicht committet wurden, gehen verloren.",
+  "workspace.close.yes": "Ja",
+  "workspace.close.no": "Nein",
   "workspace.delete.title": "Arbeitsbereich löschen",
   "workspace.delete.confirm": 'Arbeitsbereich "{{name}}" löschen?',
   "workspace.delete.button": "Arbeitsbereich löschen",

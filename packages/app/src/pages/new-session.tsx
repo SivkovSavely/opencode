@@ -11,6 +11,7 @@ import { createNewSessionDraftController } from "./new-session/new-session-draft
 import { NewSessionStatus, NewSessionView } from "./new-session/new-session-view"
 import { createNewSessionWorkspaceController } from "./new-session/new-session-workspace-controller"
 import { useNewSessionCommands } from "./new-session/use-new-session-commands"
+import { useWorkspaceClose } from "./session/use-workspace-close"
 
 /** The draft-only V2 session page. Submitting promotes the draft into a real session. */
 export default function NewSessionPage() {
@@ -74,6 +75,7 @@ export default function NewSessionPage() {
     controls: draft.project.controls,
     onDone: draft.input.restoreFocus,
   })
+  useWorkspaceClose(workspace.selection.value, workspace.project.workspaces)
   useNewSessionCommands({
     restoreFocus: draft.input.restoreFocus,
     project: {

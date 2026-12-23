@@ -1150,6 +1150,11 @@ export const dict = {
   "workspace.status.error": "Nevar pārbaudīt git statusu.",
   "workspace.status.clean": "Nesapludinātas izmaiņas nav atrastas.",
   "workspace.status.dirty": "Šajā darba vidē ir nesapludinātas izmaiņas.",
+  "workspace.close.title": "Aizvērt darbvietu",
+  "workspace.close.confirm":
+    "Vai aizvērt šo darbvietu? Visas tās sesijas tiks arhivētas un cilnes aizvērtas. Git darba koks un tā zars tiks piespiedu kārtā dzēsti. Nefiksētās izmaiņas tiks zaudētas.",
+  "workspace.close.yes": "Jā",
+  "workspace.close.no": "Nē",
   "workspace.delete.title": "Dzēst darbvietu",
   "workspace.delete.confirm": 'Dzēst darbvietu "{{name}}"?',
   "workspace.delete.button": "Dzēst darbvietu",

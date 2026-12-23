@@ -1072,6 +1072,11 @@ export const dict = {
   "workspace.status.error": "Impossibile verificare lo stato di Git.",
   "workspace.status.clean": "Nessuna modifica non integrata rilevata.",
   "workspace.status.dirty": "Modifiche non integrate rilevate in quest'area di lavoro.",
+  "workspace.close.title": "Chiudi l’area di lavoro",
+  "workspace.close.confirm":
+    "Chiudere questa area di lavoro? Tutte le sue sessioni verranno archiviate e le schede verranno chiuse. Verrà forzata l’eliminazione dell’albero di lavoro Git e del relativo ramo. Le modifiche non incluse in un commit andranno perse.",
+  "workspace.close.yes": "Sì",
+  "workspace.close.no": "No",
   "workspace.delete.title": "Elimina l'area di lavoro",
   "workspace.delete.confirm": 'Eliminare l\'area di lavoro "{{name}}"?',
   "workspace.delete.button": "Elimina l'area di lavoro",

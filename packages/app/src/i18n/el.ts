@@ -1161,6 +1161,11 @@ export const dict = {
   "workspace.status.error": "Δεν είναι δυνατή η επαλήθευση της κατάστασης git.",
   "workspace.status.clean": "Δεν εντοπίστηκαν μη συγχωνευμένες αλλαγές.",
   "workspace.status.dirty": "Εντοπίστηκαν μη συγχωνευμένες αλλαγές σε αυτόν τον χώρο εργασίας.",
+  "workspace.close.title": "Κλείσιμο χώρου εργασίας",
+  "workspace.close.confirm":
+    "Να κλείσει αυτός ο χώρος εργασίας; Όλες οι συνεδρίες του θα αρχειοθετηθούν και οι καρτέλες του θα κλείσουν. Το δέντρο εργασίας του Git και ο κλάδος του θα διαγραφούν αναγκαστικά. Οι αλλαγές που δεν έχουν καταχωριστεί σε commit θα χαθούν.",
+  "workspace.close.yes": "Ναι",
+  "workspace.close.no": "Όχι",
   "workspace.delete.title": "Διαγραφή χώρου εργασίας",
   "workspace.delete.confirm": 'Διαγραφή χώρου εργασίας "{{name}}";',
   "workspace.delete.button": "Διαγραφή χώρου εργασίας",

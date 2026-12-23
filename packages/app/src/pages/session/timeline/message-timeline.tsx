@@ -292,6 +292,7 @@ export function MessageTimeline(props: {
   const dialog = useDialog()
   const command = useCommand()
   const sessionArchive = useSessionArchive()
+  const canCloseWorkspace = createMemo(() => command.options.some((option) => option.id === "workspace.close"))
   const language = useLanguage()
   const layout = useLayout()
   const { params, sessionKey } = useSessionKey()
@@ -1877,6 +1878,11 @@ export function MessageTimeline(props: {
                                   <DropdownMenu.ItemLabel>{language.t("common.archive")}</DropdownMenu.ItemLabel>
                                 </DropdownMenu.Item>
                                 <DropdownMenu.Separator />
+                                <Show when={canCloseWorkspace()}>
+                                  <DropdownMenu.Item onSelect={() => command.trigger("workspace.close")}>
+                                    <DropdownMenu.ItemLabel>{language.t("workspace.close.title")}</DropdownMenu.ItemLabel>
+                                  </DropdownMenu.Item>
+                                </Show>
                                 <DropdownMenu.Item
                                   onSelect={() => dialog.show(() => <DialogDeleteSession sessionID={id} />)}
                                 >
@@ -1959,6 +1965,11 @@ export function MessageTimeline(props: {
                                 {language.t("common.archive")}
                               </MenuV2.Item>
                               <MenuV2.Separator />
+                              <Show when={canCloseWorkspace()}>
+                                <MenuV2.Item onSelect={() => command.trigger("workspace.close")}>
+                                  {language.t("workspace.close.title")}...
+                                </MenuV2.Item>
+                              </Show>
                               <MenuV2.Item onSelect={() => dialog.show(() => <DialogDeleteSession sessionID={id} />)}>
                                 {language.t("common.delete")}...
                               </MenuV2.Item>

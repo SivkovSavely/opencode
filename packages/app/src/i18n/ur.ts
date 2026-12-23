@@ -1153,6 +1153,11 @@ export const dict = {
   "workspace.status.error": "گٹ کی حیثیت کی تصدیق کرنے سے قاصر۔",
   "workspace.status.clean": "کوئی غیر ضم شدہ تبدیلی نہیں ملی۔",
   "workspace.status.dirty": "اس ورک اسپیس میں غیر ضم شدہ تبدیلیاں ملی ہیں۔",
+  "workspace.close.title": "ورک اسپیس بند کریں",
+  "workspace.close.confirm":
+    "کیا یہ ورک اسپیس بند کر دیں؟ اس کے تمام سیشن آرکائیو کر دیے جائیں گے اور ٹیب بند ہو جائیں گے۔ Git ورک ٹری اور اس کی برانچ کو زبردستی حذف کر دیا جائے گا۔ جو تبدیلیاں کمیٹ نہیں کی گئیں وہ ضائع ہو جائیں گی۔",
+  "workspace.close.yes": "ہاں",
+  "workspace.close.no": "نہیں",
   "workspace.delete.title": "ورک اسپیس کو حذف کریں۔",
   "workspace.delete.confirm": 'ورک اسپیس "{{name}}" کو حذف کریں؟',
   "workspace.delete.button": "ورک اسپیس کو حذف کریں۔",

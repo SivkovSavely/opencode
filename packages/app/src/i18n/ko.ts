@@ -775,6 +775,11 @@ export const dict = {
   "workspace.status.error": "Git 상태를 확인할 수 없습니다.",
   "workspace.status.clean": "병합되지 않은 변경 사항이 감지되지 않았습니다.",
   "workspace.status.dirty": "이 작업 공간에서 병합되지 않은 변경 사항이 감지되었습니다.",
+  "workspace.close.title": "작업 공간 닫기",
+  "workspace.close.confirm":
+    "이 작업 공간을 닫을까요? 이 작업 공간의 모든 세션이 보관되고 탭이 닫힙니다. Git 작업 트리와 해당 브랜치가 강제로 삭제됩니다. 커밋하지 않은 변경 사항은 사라집니다.",
+  "workspace.close.yes": "예",
+  "workspace.close.no": "아니요",
   "workspace.delete.title": "작업 공간 삭제",
   "workspace.delete.confirm": '"{{name}}" 작업 공간을 삭제하시겠습니까?',
   "workspace.delete.button": "작업 공간 삭제",

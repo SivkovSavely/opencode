@@ -1159,6 +1159,11 @@ export const dict = {
   "workspace.status.error": "Git holatini tekshirib boʻlmadi.",
   "workspace.status.clean": "Birlashtirilmagan o'zgarishlar aniqlanmadi.",
   "workspace.status.dirty": "Ushbu ish maydonida birlashtirilmagan o'zgarishlar aniqlandi.",
+  "workspace.close.title": "Ish maydonini yopish",
+  "workspace.close.confirm":
+    "Bu ish maydoni yopilsinmi? Undagi barcha seanslar arxivlanadi va varaqlar yopiladi. Git ishchi daraxti va uning tarmogʻi majburan oʻchiriladi. Kommit qilinmagan oʻzgarishlar yoʻqoladi.",
+  "workspace.close.yes": "Ha",
+  "workspace.close.no": "Yoʻq",
   "workspace.delete.title": "Ish maydonini o'chirish",
   "workspace.delete.confirm": '"{{name}}" ish maydoni o‘chirilsinmi?',
   "workspace.delete.button": "Ish maydonini o'chirish",

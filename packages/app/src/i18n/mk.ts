@@ -1154,6 +1154,11 @@ export const dict = {
   "workspace.status.error": "Не може да се потврди статусот на git.",
   "workspace.status.clean": "Не се откриени неповрзани промени.",
   "workspace.status.dirty": "Откриени несоединети промени во овој работен простор.",
+  "workspace.close.title": "Затвори го работниот простор",
+  "workspace.close.confirm":
+    "Да се затвори овој работен простор? Сите негови сесии ќе се архивираат, а картичките ќе се затворат. Работното дрво на Git и неговата гранка ќе се избришат присилно. Промените што не се вклучени во комит ќе се изгубат.",
+  "workspace.close.yes": "Да",
+  "workspace.close.no": "Не",
   "workspace.delete.title": "Избришете го работниот простор",
   "workspace.delete.confirm": "Да се ​​избрише работниот простор „{{name}}“?",
   "workspace.delete.button": "Избришете го работниот простор",

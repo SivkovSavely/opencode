@@ -1145,6 +1145,11 @@ export const dict = {
   "workspace.status.error": "Tidak dapat mengesahkan status git.",
   "workspace.status.clean": "Tiada perubahan belum digabungkan dikesan.",
   "workspace.status.dirty": "Perubahan belum digabungkan dikesan dalam ruang kerja ini.",
+  "workspace.close.title": "Tutup ruang kerja",
+  "workspace.close.confirm":
+    "Tutup ruang kerja ini? Semua sesinya akan diarkibkan dan tabnya akan ditutup. Pepohon kerja Git dan cabangnya akan dipadamkan secara paksa. Perubahan yang belum dikomit akan hilang.",
+  "workspace.close.yes": "Ya",
+  "workspace.close.no": "Tidak",
   "workspace.delete.title": "Padam ruang kerja",
   "workspace.delete.confirm": 'Padam ruang kerja "{{name}}"?',
   "workspace.delete.button": "Padam ruang kerja",

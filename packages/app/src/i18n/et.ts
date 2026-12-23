@@ -1139,6 +1139,11 @@ export const dict = {
   "workspace.status.error": "git-olekut ei saa kinnitada.",
   "workspace.status.clean": "Ühtegi ühendamata muudatust ei tuvastatud.",
   "workspace.status.dirty": "Selles tööruumis tuvastati ühendamata muudatused.",
+  "workspace.close.title": "Sule tööruum",
+  "workspace.close.confirm":
+    "Kas sulgeda see tööruum? Kõik selle seansid arhiivitakse ja vahekaardid suletakse. Giti tööpuu ja selle haru kustutatakse sundkorras. Muudatused, mida pole veel commit’iga salvestatud, lähevad kaotsi.",
+  "workspace.close.yes": "Jah",
+  "workspace.close.no": "Ei",
   "workspace.delete.title": "Kustuta tööruum",
   "workspace.delete.confirm": 'Kas kustutada tööruum "{{name}}"?',
   "workspace.delete.button": "Kustuta tööruum",

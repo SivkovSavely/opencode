@@ -219,7 +219,7 @@ export function Prompt(props: PromptProps) {
   })
   const editorContextLabelState = createMemo(() => editor.labelState())
   const [auto, setAuto] = createSignal<AutocompleteRef>()
-  const workspace = usePromptWorkspace(props.sessionID)
+  const workspace = usePromptWorkspace(() => props.sessionID)
   const move = usePromptMove({ projectID: project.project, sessionID: () => props.sessionID })
   const [cursorVersion, setCursorVersion] = createSignal(0)
   const activeModel = createMemo(() =>
@@ -607,6 +607,13 @@ export function Prompt(props: PromptProps) {
         run: () => {
           workspace.open()
         },
+      },
+      {
+        title: "Close workspace",
+        name: "workspace.close",
+        category: "Workspace",
+        enabled: workspace.canClose(),
+        run: workspace.close,
       },
       {
         title: "Move session",

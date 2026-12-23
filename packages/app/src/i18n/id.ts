@@ -1239,6 +1239,11 @@ export const dict = {
   "workspace.status.error": "Tidak dapat memverifikasi status Git.",
   "workspace.status.clean": "Tidak terdeteksi perubahan yang belum digabung.",
   "workspace.status.dirty": "Terdeteksi perubahan yang belum digabung di ruang kerja ini.",
+  "workspace.close.title": "Tutup ruang kerja",
+  "workspace.close.confirm":
+    "Tutup ruang kerja ini? Semua sesinya akan diarsipkan dan tabnya akan ditutup. Worktree Git dan cabangnya akan dihapus secara paksa. Perubahan yang belum di-commit akan hilang.",
+  "workspace.close.yes": "Ya",
+  "workspace.close.no": "Tidak",
   "workspace.delete.title": "Hapus ruang kerja",
   "workspace.delete.confirm": 'Hapus ruang kerja "{{name}}"?',
   "workspace.delete.button": "Hapus ruang kerja",

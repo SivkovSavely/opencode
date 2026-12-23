@@ -1161,6 +1161,11 @@ export const dict = {
   "workspace.status.error": "Nepavyko patvirtinti git būsenos.",
   "workspace.status.clean": "Neaptikta jokių nesujungtų pakeitimų.",
   "workspace.status.dirty": "Šioje darbo srityje aptikti nesujungti pakeitimai.",
+  "workspace.close.title": "Uždaryti darbo sritį",
+  "workspace.close.confirm":
+    "Uždaryti šią darbo sritį? Visi jos seansai bus suarchyvuoti, o skirtukai uždaryti. „Git“ darbinis medis ir jo šaka bus priverstinai pašalinti. Pakeitimai, kurie dar neįtraukti į įrašą, bus prarasti.",
+  "workspace.close.yes": "Taip",
+  "workspace.close.no": "Ne",
   "workspace.delete.title": "Ištrinti darbo sritį",
   "workspace.delete.confirm": 'Ištrinti darbo sritį "{{name}}"?',
   "workspace.delete.button": "Ištrinti darbo sritį",

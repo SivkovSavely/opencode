@@ -1,5 +1,5 @@
 import { batch } from "solid-js"
-import type { Path, Workspace } from "@opencode-ai/sdk/v2"
+import type { Path, ProjectDirectories, Workspace } from "@opencode-ai/sdk/v2"
 import { createStore, reconcile } from "solid-js/store"
 import { createSimpleContext } from "./helper"
 import { useSDK } from "./sdk"
@@ -24,6 +24,7 @@ export const { use: useProject, provider: ProjectProvider } = createSimpleContex
         id: undefined as string | undefined,
         worktree: undefined as string | undefined,
         mainDir: undefined as string | undefined,
+        directories: [] as ProjectDirectories,
       },
       instance: {
         path: defaultPath,
@@ -49,6 +50,7 @@ export const { use: useProject, provider: ProjectProvider } = createSimpleContex
         setStore("project", "id", project.data?.id)
         setStore("project", "worktree", project.data?.worktree)
         setStore("project", "mainDir", directories?.data?.findLast((item) => item.strategy === undefined)?.directory)
+        setStore("project", "directories", reconcile(directories?.data ?? []))
       })
     }
 
@@ -68,6 +70,12 @@ export const { use: useProject, provider: ProjectProvider } = createSimpleContex
     }
 
     sdk.event.on("event", (event) => {
+      if (
+        event.payload.type === "project.directories.updated" &&
+        event.payload.properties.projectID === store.project.id
+      ) {
+        void sync().catch(() => undefined)
+      }
       if (event.payload.type === "workspace.status") {
         setStore("workspace", "status", event.payload.properties.workspaceID, event.payload.properties.status)
       }
@@ -75,6 +83,12 @@ export const { use: useProject, provider: ProjectProvider } = createSimpleContex
 
     return {
       data: store,
+      forgetDirectory(directory: string) {
+        setStore("project", "directories", (items) => items.filter((item) => item.directory !== directory))
+        if (store.instance.path.worktree === directory && store.project.mainDir) {
+          setStore("instance", "path", { directory: store.project.mainDir, worktree: store.project.mainDir })
+        }
+      },
       project() {
         return store.project.id
       },

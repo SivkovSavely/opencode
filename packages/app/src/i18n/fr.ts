@@ -1080,6 +1080,11 @@ export const dict = {
   "workspace.status.error": "Impossible de vérifier l'état de Git.",
   "workspace.status.clean": "Aucune modification non fusionnée détectée.",
   "workspace.status.dirty": "Modifications non fusionnées détectées dans cet espace de travail.",
+  "workspace.close.title": "Fermer l’espace de travail",
+  "workspace.close.confirm":
+    "Fermer cet espace de travail ? Toutes ses sessions seront archivées et ses onglets seront fermés. La suppression de l’arbre de travail Git et de sa branche sera forcée. Les modifications non validées seront perdues.",
+  "workspace.close.yes": "Oui",
+  "workspace.close.no": "Non",
   "workspace.delete.title": "Supprimer l'espace de travail",
   "workspace.delete.confirm": 'Supprimer l\'espace de travail "{{name}}" ?',
   "workspace.delete.button": "Supprimer l'espace de travail",

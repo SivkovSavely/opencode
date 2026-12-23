@@ -1020,6 +1020,11 @@ export const dict = {
   "workspace.status.error": "Kunne ikke bekræfte Git-status.",
   "workspace.status.clean": "Ingen uflettede ændringer fundet.",
   "workspace.status.dirty": "Uflettede ændringer fundet i dette arbejdsområde.",
+  "workspace.close.title": "Luk arbejdsområde",
+  "workspace.close.confirm":
+    "Vil du lukke dette arbejdsområde? Alle sessioner i arbejdsområdet arkiveres, og fanerne lukkes. Git-arbejdstræet og den tilhørende gren bliver tvangsslettet. Ændringer, der ikke er committet, går tabt.",
+  "workspace.close.yes": "Ja",
+  "workspace.close.no": "Nej",
   "workspace.delete.title": "Slet arbejdsområde",
   "workspace.delete.confirm": 'Slet arbejdsområde "{{name}}"?',
   "workspace.delete.button": "Slet arbejdsområde",

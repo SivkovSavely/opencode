@@ -1152,6 +1152,11 @@ export const dict = {
   "workspace.status.error": "Git स्थिति सत्यापित नहीं की जा सकी।",
   "workspace.status.clean": "मर्ज न किए गए कोई परिवर्तन नहीं मिले।",
   "workspace.status.dirty": "इस वर्कस्पेस में मर्ज न किए गए परिवर्तन मिले।",
+  "workspace.close.title": "वर्कस्पेस बंद करें",
+  "workspace.close.confirm":
+    "यह वर्कस्पेस बंद करें? इसके सभी सेशन संग्रहित कर दिए जाएँगे और इसके टैब बंद हो जाएँगे। Git वर्कट्री और उसकी ब्रांच को ज़बरदस्ती हटा दिया जाएगा। जो बदलाव कमिट नहीं किए गए हैं, वे खो जाएँगे।",
+  "workspace.close.yes": "हाँ",
+  "workspace.close.no": "नहीं",
   "workspace.delete.title": "वर्कस्पेस हटाएं",
   "workspace.delete.confirm": 'वर्कस्पेस "{{name}}" हटाएं?',
   "workspace.delete.button": "वर्कस्पेस हटाएं",

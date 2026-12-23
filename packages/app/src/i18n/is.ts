@@ -1145,6 +1145,11 @@ export const dict = {
   "workspace.status.error": "Ekki hægt að staðfesta git stöðu.",
   "workspace.status.clean": "Engar ósamræmdar breytingar fundust.",
   "workspace.status.dirty": "Ósamræmdar breytingar fundust á þessu vinnusvæði.",
+  "workspace.close.title": "Loka vinnusvæði",
+  "workspace.close.confirm":
+    "Loka þessu vinnusvæði? Allar setur þess verða settar í geymslu og flipunum verður lokað. Vinnutré Git og tengd grein verða fjarlægð með þvingun. Breytingar sem ekki hafa verið staðfestar glatast.",
+  "workspace.close.yes": "Já",
+  "workspace.close.no": "Nei",
   "workspace.delete.title": "Eyða vinnusvæði",
   "workspace.delete.confirm": 'Eyða vinnusvæðinu "{{name}}"?',
   "workspace.delete.button": "Eyða vinnusvæði",
