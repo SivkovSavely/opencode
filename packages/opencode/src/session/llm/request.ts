@@ -66,7 +66,12 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   ]
 
   const header = system[0]
-  const context: { system: string[]; toolDescriptions?: Record<string, string> } = { system }
+  const tools = resolveTools(input)
+  const descriptions = Record.map(tools, (tool) => tool.description)
+  const context: { system: string[]; descriptions: typeof descriptions; toolDescriptions?: Record<string, string> } = {
+    system,
+    descriptions,
+  }
   yield* input.plugin.trigger(
     "experimental.chat.system.transform",
     { sessionID: input.sessionID, model: input.model, agent: input.agent.name },
@@ -146,12 +151,13 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     },
   )
 
-  const tools = resolveTools(input)
-  if (context.toolDescriptions) {
-    for (const [id, tool] of Object.entries(tools)) {
-      if (!Object.hasOwn(context.toolDescriptions, id)) delete tools[id]
-      else tools[id] = { ...tool, description: context.toolDescriptions[id] }
+  for (const [id, tool] of Object.entries(tools)) {
+    if (context.toolDescriptions && !Object.hasOwn(context.toolDescriptions, id)) {
+      delete tools[id]
+      continue
     }
+    const description = (context.toolDescriptions ?? descriptions)[id]
+    if (typeof description === "string" && description !== tool.description) tools[id] = { ...tool, description }
   }
   // Codex parity: OpenAI Responses-family providers hardcode `strict: false`
   // on every function tool so MCP-sourced and dynamic schemas that don't

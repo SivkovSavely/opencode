@@ -294,6 +294,8 @@ export interface Hooks {
     input: { sessionID?: string; model: Model; agent?: string },
     output: {
       system: string[]
+      /** Edit permitted tool descriptions in place. Adding or removing keys does not change availability. */
+      descriptions?: Record<string, string | undefined>
       /** When set, expose only listed, already permitted tools with these descriptions. */
       toolDescriptions?: Record<string, string>
     },

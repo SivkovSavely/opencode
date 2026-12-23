@@ -529,6 +529,43 @@ describe("ProviderTransform.options - gpt-5 textVerbosity", () => {
     expect(result.textVerbosity).toBeUndefined()
   })
 
+  test("system description edits preserve permitted tools and respect the explicit allowlist", async () => {
+    const lookup = { description: "original", inputSchema: jsonSchema({ type: "object", properties: {} }) }
+    for (const restricted of [false, true]) {
+      const result = await Effect.runPromise(
+        LLMRequestPrep.prepare({
+          user: { tools: { disabled: false } } as never,
+          sessionID,
+          model: createGpt5Model("gpt-5.1"),
+          agent: { name: "test", options: {}, permission: [] } as never,
+          system: [],
+          messages: [],
+          tools: { lookup, other: lookup, disabled: lookup },
+          provider: { id: "openai", options: {} } as never,
+          auth: undefined,
+          plugin: {
+            trigger: (name: string, _input: unknown, output: { descriptions: Record<string, string>; toolDescriptions?: Record<string, string> }) => {
+              if (name === "experimental.chat.system.transform") {
+                expect(output.descriptions).toEqual({ lookup: "original", other: "original" })
+                output.descriptions.lookup = "compact"
+                output.descriptions.disabled = "not allowed"
+                delete output.descriptions.other
+                if (restricted) output.toolDescriptions = { lookup: "minimal" }
+              }
+              return Effect.succeed(output)
+            },
+          } as never,
+          flags: { outputTokenMax: 32_000, client: "test" } as never,
+          isWorkflow: false,
+        }),
+      )
+      expect(result.tools.lookup.description).toBe(restricted ? "minimal" : "compact")
+      expect(result.tools.other?.description).toBe(restricted ? undefined : "original")
+      expect(result.tools.disabled).toBeUndefined()
+      expect(lookup.description).toBe("original")
+    }
+  })
+
   test("azure chat completions omit Responses-only reasoning options after variants merge", async () => {
     const model = {
       ...createGpt5Model("gpt-5.4"),
