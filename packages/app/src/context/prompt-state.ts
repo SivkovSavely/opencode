@@ -6,6 +6,7 @@ import type { FileSelection } from "@/context/file"
 import { Persist, persisted } from "@/utils/persist"
 import type { ServerScope } from "@/utils/server-scope"
 import type { BlobReference } from "@/utils/draft-store"
+import { sameResize, type ImageResize } from "@/utils/image-resize"
 import type { Platform } from "@/context/platform"
 
 interface PartBase {
@@ -56,6 +57,7 @@ export interface ImageAttachmentPart {
   sourcePath?: string
   mime: string
   blob: BlobReference
+  resize?: ImageResize
 }
 
 export type ContentPart =
@@ -132,7 +134,7 @@ function isPartEqual(partA: ContentPart, partB: ContentPart) {
     case "skill":
       return partB.type === "skill" && partA.name === partB.name
     case "image":
-      return partB.type === "image" && partA.id === partB.id
+      return partB.type === "image" && partA.id === partB.id && sameResize(partA.resize, partB.resize)
   }
 }
 

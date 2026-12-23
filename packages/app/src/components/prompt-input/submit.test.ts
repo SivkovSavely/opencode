@@ -9,6 +9,7 @@ import { Worktree as WorktreeState } from "@/utils/worktree"
 import type { Message } from "@opencode-ai/sdk/v2/client"
 
 let createPromptSubmit: typeof import("./submit").createPromptSubmit
+let sendFollowupDraft: typeof import("./submit").sendFollowupDraft
 
 const createdClients: string[] = []
 const createdSessions: string[] = []
@@ -97,6 +98,8 @@ let createdProjectID: string | undefined
 let onPromptStarted: () => void = () => undefined
 let onImageEncodingStarted: () => void = () => undefined
 let imageGate: Promise<void> | undefined
+let resizeError: Error | undefined
+const resizeSignals: (AbortSignal | undefined)[] = []
 let promptGateDirectory: string | undefined
 let newWorktreeDirectory = "/repo/main/new"
 let promptResets = 0
@@ -322,18 +325,12 @@ beforeAll(async () => {
     base64Encode: (value: string) => value,
   }))
 
+  const { blobDataUrl } = await import("@/utils/draft-store")
   mock.module("@/utils/draft-store", () => ({
-    blobDataUrl: async () => {
+    blobDataUrl: async (...args: Parameters<typeof blobDataUrl>) => {
       onImageEncodingStarted()
       await imageGate
-      return "data:text/plain;base64,YQ=="
-    },
-  }))
-
-  mock.module("@/utils/draft-store", () => ({
-    blobDataUrl: async () => {
-      onImageEncodingStarted()
-      await imageGate
+      if (args[0] instanceof Blob || args[0].url) return blobDataUrl(...args)
       return "data:text/plain;base64,YQ=="
     },
   }))
@@ -508,6 +505,7 @@ beforeAll(async () => {
   }))
 
   const mod = await import("./submit")
+  sendFollowupDraft = mod.sendFollowupDraft
   createPromptSubmit = mod.createPromptSubmit
 })
 
@@ -585,6 +583,8 @@ beforeEach(() => {
   onPromptStarted = () => undefined
   onImageEncodingStarted = () => undefined
   imageGate = undefined
+  resizeError = undefined
+  resizeSignals.length = 0
   promptGateDirectory = undefined
   promptContextItems.length = 0
   sessionContextItems.length = 0
@@ -1162,6 +1162,156 @@ describe("structured prompt controls", () => {
     promptValue = [model, text("/queue /one arg")]
     await createSubmit().handleSubmit(new Event("submit"))
     expect(queuedInputs[0]).toMatchObject({ payload: { kind: "prompt", parts: [{ type: "text", text: "/one arg" }] } })
+  })
+})
+
+describe("image resize submission", () => {
+  let processor: typeof import("@/utils/image-resize")
+  beforeAll(async () => {
+    processor = { ...(await import("@/utils/image-resize")) }
+  })
+  afterEach(() => {
+    mock.module("@/utils/image-resize", () => processor)
+  })
+  const image = () => ({
+    type: "image" as const,
+    id: "photo",
+    filename: "photo.jpg",
+    sourcePath: "/tmp/photo.jpg",
+    mime: "image/jpeg",
+    blob: { id: "original", url: "data:image/jpeg;base64,YQ==" },
+    resize: { percent: 50, sampling: "nearest" as const },
+  })
+  const uri = "data:image/png;base64,YTUwbmVhcmVzdA=="
+  beforeEach(() => {
+    mock.module("@/utils/image-resize", () => ({
+      ...processor,
+      resizeImage: async (blob: Blob, resize: { percent: number; sampling: string }, signal?: AbortSignal) => {
+        resizeSignals.push(signal)
+        if (resizeError) throw resizeError
+        return new Blob([await blob.text(), resize.percent.toString(), resize.sampling], { type: "image/png" })
+      },
+    }))
+    params.id = "ses_image"
+    commands.push({ name: "review", source: "command" })
+  })
+
+  test("cancelled followups return false rather than rejecting during serialization", async () => {
+    const { useSync } = await import("@/context/sync")
+    const { useServerSync } = await import("@/context/server-sync")
+    const { useSDK } = await import("@/context/sdk")
+    const model = { providerID: "provider", modelID: "model" }
+    const controller = new AbortController()
+    onImageEncodingStarted = () => controller.abort()
+    const sent = await sendFollowupDraft({
+      sync: useSync()(),
+      serverSync: useServerSync()(),
+      api: useSDK()().api.session,
+      execution: model,
+      draft: {
+        sessionID: "ses_image",
+        sessionDirectory: "/repo",
+        agent: "build",
+        model,
+        prompt: [image()],
+        context: [],
+      },
+      signal: controller.signal,
+    })
+    expect(sent).toBe(false)
+    expect(promptInputs).toHaveLength(0)
+  })
+
+  test.each(["steer", "queue"] as const)("%s uses PNG bytes for prompts and commands", async (delivery) => {
+    const submit = createSubmit()
+    prompt.set([text("look"), image()])
+    await submit.handleSubmit(new Event("submit"), delivery)
+    prompt.set([text("/review"), image()])
+    await submit.handleSubmit(new Event("submit"), delivery)
+    const file = { type: "file", mime: "image/png", filename: "photo.png", url: uri }
+    if (delivery === "queue") {
+      expect(queuedInputs[0]).toMatchObject({ payload: { kind: "prompt", parts: [{ type: "text" }, file] } })
+      expect(queuedInputs[1]).toMatchObject({ payload: { kind: "command", parts: [file] } })
+      return
+    }
+    expect(promptInputs[0]).toMatchObject({ files: [{ uri }], legacyParts: [{ type: "text" }, file] })
+    expect(optimistic[0]).toMatchObject({ parts: [{ type: "text" }, file] })
+    expect(sentCommands[0]).toMatchObject({ files: [{ uri }] })
+  })
+
+  test.each(["steer", "queue"] as const)("%s stops between images without admitting or clearing", async (delivery) => {
+    const submit = createSubmit()
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    onImageEncodingStarted = started.resolve
+    imageGate = release.promise
+    const original = [text("look"), image(), { ...image(), id: "second" }]
+    prompt.set(original)
+    const request = submit.handleSubmit(new Event("submit"), delivery)
+    await started.promise
+    expect(submit.preparing()).toBe(true)
+    await submit.abort()
+    if (delivery === "queue") expect(interrupted).toHaveLength(0)
+    release.resolve()
+    await request
+    expect(promptInputs).toHaveLength(0)
+    expect(queuedInputs).toHaveLength(0)
+    expect(resizeSignals.map((signal) => signal?.aborted)).toEqual([true])
+    expect(promptValue).toEqual(original)
+    expect(toasts).toHaveLength(0)
+  })
+
+  test.each(["look", "/review", "/queue look"])("%s reports resize failure and keeps the original", async (body) => {
+    const original = [text(body), image()]
+    prompt.set(original)
+    resizeError = new Error("decoder failed")
+    await createSubmit().handleSubmit(new Event("submit"))
+    expect(toasts).toMatchObject([{ description: "prompt.toast.imageResizeFailed.description" }])
+    expect([...promptInputs, ...sentCommands, ...queuedInputs, ...optimistic]).toHaveLength(0)
+    expect(promptValue).toEqual(original)
+  })
+
+  test("queue retries reuse serialized bytes until resize settings change", async () => {
+    const submit = createSubmit()
+    const part = image()
+    prompt.set([text("look"), part])
+    queueError = new Error("offline")
+    await submit.handleSubmit(new Event("submit"), "queue")
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs[1]).toEqual(queuedInputs[0])
+    expect(resizeSignals).toHaveLength(1)
+    part.resize.percent = 25
+    prompt.set([text("look"), part])
+    await submit.handleSubmit(new Event("submit"), "queue")
+    expect(queuedInputs[2]).toHaveProperty("payload.parts.1.url", "data:image/png;base64,YTI1bmVhcmVzdA==")
+  })
+
+  test("keeps later edits while sending the original snapshot in attachment order", async () => {
+    const first = image()
+    first.resize.percent = 100
+    const second = { ...image(), id: "second" }
+    prompt.set([text("look"), first, second])
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    onImageEncodingStarted = started.resolve
+    imageGate = release.promise
+    const request = createSubmit().handleSubmit(new Event("submit"), "queue")
+    await started.promise
+    second.resize.percent = 25
+    prompt.set([text("look"), first, second])
+    release.resolve()
+    await request
+    expect(queuedInputs[0]).toMatchObject({
+      payload: {
+        parts: [
+          { type: "text" },
+          { mime: "image/jpeg", url: "data:image/jpeg;base64,YQ==" },
+          { mime: "image/png", url: uri },
+        ],
+      },
+    })
+    expect(resizeSignals).toHaveLength(1)
+    expect(promptValue).toEqual([text("look"), first, second])
   })
 })
 

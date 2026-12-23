@@ -31,7 +31,7 @@ import { ScopedKey } from "@/utils/server-scope"
 import { createPromptSubmissionState } from "./submission-state"
 import { normalizeSessionInfo } from "@/utils/session"
 import { Event } from "@opencode-ai/schema/event"
-import { blobDataUrl } from "@/utils/draft-store"
+import { ImageResizeError, serializeAttachments } from "./serialize-attachments"
 import { queuePayload, QueuePayloadError } from "./queue-payload"
 import { Schema } from "effect"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
@@ -55,6 +55,8 @@ type PendingPrompt = {
 
 type ActiveSubmission = {
   abort?: AbortController
+  attachments?: AbortController
+  encodingQueue?: boolean
   session?: { sessionID: string; api: DirectorySDK["api"]["session"] }
   releasePrompt?: (discard?: boolean) => void
 }
@@ -145,13 +147,9 @@ type FollowupSendInput = {
 
 const draftText = (prompt: Prompt) => prompt.map((part) => ("content" in part ? part.content : "")).join("")
 
-const draftImages = (prompt: Prompt) => prompt.filter((part): part is ImageAttachmentPart => part.type === "image")
-
-async function commandFiles(draft: FollowupDraft) {
+async function commandFiles(draft: FollowupDraft, signal?: AbortSignal) {
   const clean = materializePrompt(draft.prompt)
-  const images = await Promise.all(
-    draftImages(clean.prompt).map(async (part) => ({ ...part, dataUrl: await blobDataUrl(part.blob, part.mime) })),
-  )
+  const images = await serializeAttachments(clean.prompt, signal)
   return buildRequestParts({
     prompt: clean.prompt,
     context: draft.context,
@@ -174,7 +172,6 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
   const execution = input.execution
   const text = clean.text
   if (!text.trim() && !clean.prompt.some((part) => part.type !== "text") && !input.draft.context.length) return false
-  const images = draftImages(input.draft.prompt)
   const setBusy = () => {
     if (!input.optimisticBusy) return
     input.serverSync.session.set("session_status", input.draft.sessionID, { type: "busy" })
@@ -202,7 +199,7 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
         return false
       }
 
-      const files = await commandFiles({ ...input.draft, prompt: clean.prompt })
+      const files = await commandFiles({ ...input.draft, prompt: clean.prompt }, input.signal)
       if (input.signal?.aborted || input.canAdmit?.() === false) {
         setIdle()
         return false
@@ -227,18 +224,17 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
       return true
     } catch (err) {
       setIdle()
+      if (input.signal?.aborted && err === input.signal.reason) return false
       throw err
     }
   }
 
   const messageID = input.messageID ?? Identifier.ascending("message")
-  const encodedImages = await Promise.all(
-    images.map(async (attachment) => ({
-      ...attachment,
-      dataUrl: await blobDataUrl(attachment.blob, attachment.mime),
-    })),
-  )
-  if (input.signal?.aborted) return false
+  const encodedImages = await serializeAttachments(clean.prompt, input.signal).catch((err) => {
+    if (input.signal?.aborted) return
+    throw err
+  })
+  if (!encodedImages || input.signal?.aborted) return false
   const { requestParts, optimisticParts } = buildRequestParts({
     prompt: clean.prompt,
     context: input.draft.context,
@@ -437,6 +433,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
   }
 
   const errorMessage = (err: unknown) => {
+    if (err instanceof ImageResizeError) return language.t("prompt.toast.imageResizeFailed.description")
     if (err instanceof QueuePayloadError) return language.t(err.key)
     if (err && typeof err === "object" && "message" in err && typeof err.message === "string") return err.message
     if (err && typeof err === "object" && "data" in err) {
@@ -478,6 +475,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
 
   const abort = async () => {
     const active = activeSubmissions.get(destinationKey())
+    active?.attachments?.abort()
+    if (active?.encodingQueue) return
     const target = active?.session?.sessionID ?? params.id
     if (target) stopGoal(sdk().scope, target)
     if (active?.abort) {
@@ -1161,6 +1160,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       if (!active.abort?.signal.aborted) return
       await sessionApi.interrupt({ sessionID: session.id }).catch(() => {})
     }
+    if (!active.abort && clean.prompt.some((part) => part.type === "image")) active.attachments = new AbortController()
+    const signal = (active.abort ?? active.attachments)?.signal
     const draft: FollowupDraft = {
       format,
       sessionID: session.id,
@@ -1278,6 +1279,10 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         const front = queueCommand?.type === "enqueue" ? queueCommand.front : undefined
         const signature = queueSignature
         const previous = queueRetries.get(key)
+        if (!isNewSession && active.attachments && previous?.signature !== signature) {
+          active.encodingQueue = true
+          setPreparing(true)
+        }
         const admission =
           previous?.signature === signature
             ? previous
@@ -1298,9 +1303,14 @@ export function createPromptSubmit(input: PromptSubmitInput) {
                       commands.some((item) => item.name === queuedCommand.name && item.source !== "skill"),
                     commands: commands.map((item) => ({ name: item.name, source: item.source })),
                   },
+                  signal,
                 ),
               }
-        if (controller?.signal.aborted || !canAdmit()) return
+        if (signal?.aborted || !canAdmit()) return
+        if (active.encodingQueue) {
+          active.encodingQueue = false
+          setPreparing(false)
+        }
         queueRetries.set(key, admission)
         const result = await sourceSDK.client.session.queueSubmit({
           sessionID: session.id,
@@ -1320,6 +1330,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         if (clearInput(true)) clearContext(submission.target())
         queueRetries.delete(key)
       } catch (error) {
+        if (signal?.aborted && error === signal.reason) return
         showToast({ title: language.t("common.requestFailed"), description: errorMessage(error) })
       }
       return
@@ -1359,8 +1370,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         const messageID = Identifier.ascending("message")
         if (isNewSession) active.session = { sessionID: session.id, api: sessionApi }
         try {
-          const files = await commandFiles(draft)
-          if (active.abort?.signal.aborted || !canAdmit()) return
+          const files = await commandFiles(draft, signal)
+          if (signal?.aborted || !canAdmit()) return
           if (!steering) sourceSync.session.set("session_status", session.id, { type: "busy" })
           edit?.submitted(messageID)
           await sessionApi.command({
@@ -1383,10 +1394,14 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           if (isNewSession) await promoteSession()
           if (!isNewSession) clearInput(true)
         } catch (err) {
+          if (signal?.aborted && err === signal.reason) return
           if (!steering) sourceSync.session.set("session_status", session.id, { type: "idle" })
           showToast({
             title: language.t("prompt.toast.commandSendFailed.title"),
-            description: formatServerError(err, language.t, language.t("common.requestFailed")),
+            description:
+              err instanceof ImageResizeError
+                ? errorMessage(err)
+                : formatServerError(err, language.t, language.t("common.requestFailed")),
           })
         }
         return
@@ -1472,7 +1487,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         messageID,
         optimisticBusy: !steering && (sessionDirectory === draftDirectory || isNewSession),
         optimisticAfterSend: isNewSession,
-        signal: active.abort?.signal,
+        signal,
         before: isNewSession ? undefined : waitForWorktree,
         canAdmit,
         edit,

@@ -66,6 +66,7 @@ const appLocales = [
 ] as const
 const desktopLocales = appLocales
 const appFallbackKeys = new Set([
+  "prompt.toast.imageResizeFailed.description",
   "app.server.protocolUnavailable",
   "app.server.protocolHelp",
   "app.server.retryConnection",
@@ -362,6 +363,7 @@ describe("i18n parity", () => {
             !(
               domain.name === "app" &&
               (appFallbackKeys.has(key) ||
+                key.startsWith("prompt.image.") ||
                 key.startsWith("tabs.group.") ||
                 key.startsWith("settings.diagnostics.") ||
                 key.startsWith("workspace.new.name."))

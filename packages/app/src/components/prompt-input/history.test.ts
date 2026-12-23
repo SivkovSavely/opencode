@@ -1,5 +1,20 @@
 import { describe, expect, test } from "bun:test"
 import type { Prompt } from "@/context/prompt"
+
+test("attachment settings distinguish snapshots without duplicating legacy defaults", () => {
+  const image = {
+    type: "image" as const,
+    id: "one",
+    filename: "one.jpg",
+    mime: "image/jpeg",
+    blob: { id: "one", url: "blob:one" },
+  }
+  const original: Prompt = [image]
+  const entries = prependHistoryEntry([], original)
+  const scaled: Prompt = [{ ...image, resize: { percent: 50, sampling: "nearest" } }]
+  expect(prependHistoryEntry(entries, scaled)).toHaveLength(2)
+  expect(prependHistoryEntry(entries, [{ ...image, resize: { percent: 100, sampling: "bilinear" } }])).toHaveLength(1)
+})
 import {
   canNavigateHistoryAtCursor,
   clonePromptParts,

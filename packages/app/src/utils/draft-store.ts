@@ -13,12 +13,20 @@ type Driver = {
 
 export type DraftStore = AsyncStorage & { putBlob(blob: Blob): Promise<BlobReference> }
 const urls = new Map<string, string>()
+const sizes = new Map<string, number>()
+
+export function blobBase64Size(id: string) {
+  if (/^data:[^,]*;base64,/i.test(id)) return id.length - id.indexOf(",") - 1
+  const bytes = sizes.get(id)
+  return bytes === undefined ? undefined : Math.ceil(bytes / 3) * 4
+}
 
 function blobUrl(id: string, blob: Blob) {
   const existing = urls.get(id)
   if (existing) return existing
   const url = URL.createObjectURL(blob)
   urls.set(id, url)
+  sizes.set(id, blob.size)
   return url
 }
 
@@ -147,8 +155,8 @@ export function createBrowserDraftStore(): DraftStore {
   })
 }
 
-export async function blobDataUrl(blob: BlobReference, mime: string) {
-  const data = await fetch(blob.url).then((response) => response.blob())
+export async function blobDataUrl(blob: BlobReference | Blob, mime: string, signal?: AbortSignal) {
+  const data = blob instanceof Blob ? blob : await fetch(blob.url, { signal }).then((response) => response.blob())
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.addEventListener("error", () => reject(reader.error))

@@ -55,6 +55,7 @@ export type PromptInputV2Attachment = {
   sourcePath?: string
   mime: string
   blob: { id: string; url: string }
+  resize?: { percent: number; sampling: "bilinear" | "nearest" }
 }
 
 export type PromptInputV2Prompt = (

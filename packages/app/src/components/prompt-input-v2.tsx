@@ -1,4 +1,4 @@
-import { ImagePreview } from "@opencode-ai/ui/image-preview"
+import { createAttachmentEditor } from "./prompt-input/image-editor"
 import { QueueCommand } from "@opencode-ai/schema/queue-command"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { ProviderIcon } from "@opencode-ai/ui/provider-icon"
@@ -445,6 +445,7 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
       keybind: command.keybindParts(item.id),
     })),
   )
+  const images = createAttachmentEditor(() => prompt.capture(), effectiveModel)
   const controller = createPromptInputV2Controller({
     store: () => prompt.capture().store,
     state: interaction,
@@ -472,8 +473,8 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
     onContextRemove(item) {
       if (item?.commentID) comments.remove(item.path, item.commentID)
     },
-    openAttachment: (attachment) =>
-      dialog.show(() => <ImagePreview src={attachment.blob.url} alt={attachment.filename} />),
+    openAttachment: images.open,
+    imageWarning: images.warning,
     openContext(key) {
       const item = controller.contextItem(key)
       if (item) openComment(item, props, sync, layout, files, comments)

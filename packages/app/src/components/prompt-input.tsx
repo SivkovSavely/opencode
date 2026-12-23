@@ -105,7 +105,7 @@ import { PromptDragOverlay } from "./prompt-input/drag-overlay"
 import { promptPlaceholder } from "./prompt-input/placeholder"
 import { createPromptInputTransientState } from "./prompt-input/transient-state"
 import { showToast } from "@/utils/toast"
-import { ImagePreview } from "@opencode-ai/ui/image-preview"
+import { createAttachmentEditor } from "./prompt-input/image-editor"
 import type { ReferenceInfo } from "@opencode-ai/sdk/v2/client"
 import { resolveServerProtocol } from "@/utils/server-protocol"
 
@@ -351,6 +351,10 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     return { model, variant: variant === "default" || !model?.variants?.[variant ?? ""] ? undefined : variant }
   }
   const executionSelection = createMemo(() => resolveExecutionSelection(prompt.current()))
+  const images = createAttachmentEditor(
+    () => prompt.capture(),
+    () => executionSelection().model,
+  )
   const executionDiffers = createMemo(() => {
     const effective = executionSelection()
     const saved = props.controls.model.selection.current()
@@ -1730,9 +1734,8 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         />
         <PromptImageAttachments
           attachments={imageAttachments()}
-          onOpen={(attachment) =>
-            dialog.show(() => <ImagePreview src={attachment.blob.url} alt={attachment.filename} />)
-          }
+          onOpen={images.open}
+          imageWarning={images.warning}
           onRemove={removeAttachment}
           removeLabel={language.t("prompt.attachment.remove")}
           fileLabel={language.t("ui.common.file")}

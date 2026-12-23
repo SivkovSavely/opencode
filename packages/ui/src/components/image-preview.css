@@ -6,6 +6,15 @@
   align-items: center;
   justify-content: center;
 
+  &[data-expanded] [data-slot="image-preview-container"] {
+    width: 94vw;
+    height: 94dvh;
+    max-width: none;
+    [data-slot="image-preview-content"] {
+      height: 100%;
+    }
+  }
+
   [data-slot="image-preview-container"] {
     position: relative;
     z-index: 50;

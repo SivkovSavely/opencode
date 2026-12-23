@@ -1,4 +1,5 @@
 import type { Prompt } from "@/context/prompt"
+import { sameResize } from "@/utils/image-resize"
 import type { SelectedLineRange } from "@/context/file"
 
 const DEFAULT_PROMPT: Prompt = [{ type: "text", content: "", start: 0, end: 0 }]
@@ -139,7 +140,11 @@ function isPromptEqual(promptA: PromptHistoryStoredEntry, promptB: PromptHistory
       if (!sameSelection) return false
     }
     if (partA.type === "agent" && partA.name !== (partB.type === "agent" ? partB.name : "")) return false
-    if (partA.type === "image" && partA.id !== (partB.type === "image" ? partB.id : "")) return false
+    if (
+      partA.type === "image" &&
+      (partB.type !== "image" || partA.id !== partB.id || !sameResize(partA.resize, partB.resize))
+    )
+      return false
   }
   if (entryA.comments.length !== entryB.comments.length) return false
   for (let i = 0; i < entryA.comments.length; i++) {

@@ -74,6 +74,11 @@ export function createPromptInputV2Controller(input: {
   context: Accessor<PromptInputV2Suggestion[]>
   searchContextFiles: (query: string) => PromptInputV2Suggestion[] | Promise<PromptInputV2Suggestion[]>
   openAttachment?: (attachment: PromptInputV2Attachment) => void
+  imageWarning?: (
+    attachment: PromptInputV2Attachment,
+    width: number,
+    height: number,
+  ) => { color: "yellow" | "red"; title: string } | undefined
   openContext?: (key: string) => void
   onContextRemove?: (item: PromptInputV2Comment) => void
   onEditor?: (element: HTMLElement) => void
@@ -413,6 +418,7 @@ export function createPromptInputV2Controller(input: {
       draft.removeContext(id)
       if (state.activeContextID === id) dispatch({ type: "context.active", id })
     },
+    imageWarning: input.imageWarning,
     openAttachment(attachment: PromptInputV2Attachment) {
       input.openAttachment?.(attachment)
     },

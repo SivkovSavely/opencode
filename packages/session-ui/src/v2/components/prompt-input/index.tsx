@@ -1,4 +1,14 @@
-import { createEffect, createMemo, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js"
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  Show,
+  untrack,
+  type Accessor,
+  type JSX,
+} from "solid-js"
 import { FileIcon } from "@opencode-ai/ui/file-icon"
 import { Icon } from "@opencode-ai/ui/icon"
 import { ProviderIcon } from "@opencode-ai/ui/provider-icon"
@@ -174,6 +184,7 @@ export function PromptInputV2(props: PromptInputV2Props) {
             activeCommentID={state.activeContextID}
             removeLabel={i18n.t("ui.promptInput.removeAttachment")}
             onAttachmentClick={props.controller.openAttachment}
+            imageWarning={props.controller.imageWarning}
             onAttachmentRemove={(attachment) => props.controller.removeAttachment(attachment.id)}
             onCommentClick={(comment) => props.controller.toggleContext(comment.key)}
             onCommentRemove={(comment) => props.controller.removeContext(comment.key)}
@@ -345,12 +356,57 @@ export function PromptInputV2(props: PromptInputV2Props) {
   )
 }
 
+export function createPromptThumbnail(
+  attachment: PromptInputV2Attachment,
+  props: {
+    imageWarning?: PromptInputV2Interaction["imageWarning"]
+  },
+) {
+  const [size, setSize] = createSignal<{ width: number; height: number }>()
+  const warning = createMemo(() => {
+    const dimensions = size()
+    if (dimensions) return props.imageWarning?.(attachment, dimensions.width, dimensions.height)
+  })
+  return {
+    title: () => warning()?.title ?? attachment.filename,
+    Image: (input: { class: string; onClick: () => void }) => (
+      <button
+        type="button"
+        class="relative block cursor-pointer"
+        aria-description={warning()?.title}
+        onClick={input.onClick}
+      >
+        <img
+          src={attachment.blob.url}
+          alt={attachment.filename}
+          class={input.class}
+          onLoad={({ currentTarget }) =>
+            setSize({ width: currentTarget.naturalWidth, height: currentTarget.naturalHeight })
+          }
+        />
+        <Show when={warning()}>
+          {(item) => (
+            <span
+              aria-hidden="true"
+              class="pointer-events-none absolute start-1 top-1 rounded bg-black/80"
+              style={{ color: item().color }}
+            >
+              <Icon name="warning" size="small" />
+            </span>
+          )}
+        </Show>
+      </button>
+    ),
+  }
+}
+
 export function PromptInputV2Attachments(props: {
   attachments: PromptInputV2Attachment[]
   comments?: PromptInputV2Comment[]
   activeCommentID?: string
   removeLabel: string
   onAttachmentClick?: (attachment: PromptInputV2Attachment) => void
+  imageWarning?: PromptInputV2Interaction["imageWarning"]
   onAttachmentRemove: (attachment: PromptInputV2Attachment) => void
   onCommentClick?: (comment: PromptInputV2Comment) => void
   onCommentRemove?: (comment: PromptInputV2Comment) => void
@@ -392,36 +448,37 @@ export function PromptInputV2Attachments(props: {
             )}
           </For>
           <For each={props.attachments}>
-            {(attachment) => (
-              <div class="relative group shrink-0">
-                <TooltipV2 value={attachment.filename} placement="top" contentClass="break-all">
-                  <Show
-                    when={attachment.mime.startsWith("image/")}
-                    fallback={
-                      <AttachmentCardV2 title={attachment.filename}>
-                        {typeLabel(attachment.filename, attachment.mime, i18n.t("ui.common.file"))}
-                      </AttachmentCardV2>
-                    }
+            {(attachment) => {
+              const thumbnail = createPromptThumbnail(attachment, props)
+              return (
+                <div class="relative group shrink-0">
+                  <TooltipV2 value={thumbnail.title()} placement="top" contentClass="break-all">
+                    <Show
+                      when={attachment.mime.startsWith("image/")}
+                      fallback={
+                        <AttachmentCardV2 title={attachment.filename}>
+                          {typeLabel(attachment.filename, attachment.mime, i18n.t("ui.common.file"))}
+                        </AttachmentCardV2>
+                      }
+                    >
+                      <thumbnail.Image
+                        class="w-[58px] h-[46px] rounded-[6px] object-cover"
+                        onClick={() => props.onAttachmentClick?.(attachment)}
+                      />
+                      <div class="absolute inset-0 rounded-[6px] shadow-[inset_0_0_0_0.5px_var(--v2-border-border-base)] pointer-events-none" />
+                    </Show>
+                  </TooltipV2>
+                  <button
+                    type="button"
+                    onClick={() => props.onAttachmentRemove(attachment)}
+                    class="absolute -top-1 -end-1 size-4 rounded-full bg-v2-icon-icon-muted outline-solid outline-1 outline-v2-icon-icon-contrast flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                    aria-label={props.removeLabel}
                   >
-                    <img
-                      src={attachment.blob.url}
-                      alt={attachment.filename}
-                      class="w-[58px] h-[46px] rounded-[6px] object-cover"
-                      onClick={() => props.onAttachmentClick?.(attachment)}
-                    />
-                    <div class="absolute inset-0 rounded-[6px] shadow-[inset_0_0_0_0.5px_var(--v2-border-border-base)] pointer-events-none" />
-                  </Show>
-                </TooltipV2>
-                <button
-                  type="button"
-                  onClick={() => props.onAttachmentRemove(attachment)}
-                  class="absolute -top-1 -end-1 size-4 rounded-full bg-v2-icon-icon-muted outline-solid outline-1 outline-v2-icon-icon-contrast flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                  aria-label={props.removeLabel}
-                >
-                  <IconV2 name="outline-xmark" class="text-v2-icon-icon-contrast" />
-                </button>
-              </div>
-            )}
+                    <IconV2 name="outline-xmark" class="text-v2-icon-icon-contrast" />
+                  </button>
+                </div>
+              )
+            }}
           </For>
         </div>
         <div

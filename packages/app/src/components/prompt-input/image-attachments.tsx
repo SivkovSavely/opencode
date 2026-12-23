@@ -5,6 +5,7 @@ import { Tooltip } from "@opencode-ai/ui/tooltip"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
 import { AttachmentCardV2 } from "@opencode-ai/session-ui/v2/attachment-card-v2"
 import { CommentCardV2 } from "@opencode-ai/session-ui/v2/comment-card-v2"
+import { createPromptThumbnail } from "@opencode-ai/session-ui/v2/prompt-input"
 import { typeLabel } from "@opencode-ai/session-ui/message-file"
 import type { ContextItem, ImageAttachmentPart } from "@/context/prompt"
 import "./image-attachments.css"
@@ -14,6 +15,11 @@ type PromptCommentItem = ContextItem & { key: string }
 type PromptImageAttachmentsProps = {
   attachments: ImageAttachmentPart[]
   onOpen: (attachment: ImageAttachmentPart) => void
+  imageWarning?: (
+    attachment: ImageAttachmentPart,
+    width: number,
+    height: number,
+  ) => { color: "yellow" | "red"; title: string } | undefined
   onRemove: (id: string) => void
   removeLabel: string
   fileLabel: string
@@ -32,10 +38,10 @@ const imageClassV2 = "w-[58px] h-[46px] rounded-[6px] object-cover"
 const imageHairlineClassV2 =
   "absolute inset-0 rounded-[6px] shadow-[inset_0_0_0_0.5px_var(--v2-border-border-base)] pointer-events-none"
 const removeClass =
-  "absolute -top-1.5 -right-1.5 size-5 rounded-full bg-surface-raised-stronger-non-alpha border border-border-base flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-surface-raised-base-hover"
+  "absolute -top-1.5 -end-1.5 size-5 rounded-full bg-surface-raised-stronger-non-alpha border border-border-base flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-surface-raised-base-hover"
 const removeClassV2 =
-  "absolute -top-1 -right-1 size-4 rounded-full bg-v2-icon-icon-muted outline-solid outline-1 outline-v2-icon-icon-contrast flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-const nameClass = "absolute bottom-0 left-0 right-0 px-1 py-0.5 bg-black/50 rounded-b-md"
+  "absolute -top-1 -end-1 size-4 rounded-full bg-v2-icon-icon-muted outline-solid outline-1 outline-v2-icon-icon-contrast flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+const nameClass = "pointer-events-none absolute bottom-0 left-0 right-0 px-1 py-0.5 bg-black/50 rounded-b-md"
 
 export const PromptImageAttachments: Component<PromptImageAttachmentsProps> = (props) => {
   return (
@@ -82,6 +88,7 @@ export const PromptImageAttachments: Component<PromptImageAttachmentsProps> = (p
           <For each={props.attachments}>
             {(attachment) => {
               const image = attachment.mime.startsWith("image/")
+              const thumbnail = createPromptThumbnail(attachment, props)
               const media = () => (
                 <Show
                   when={image}
@@ -100,9 +107,7 @@ export const PromptImageAttachments: Component<PromptImageAttachmentsProps> = (p
                     </Show>
                   }
                 >
-                  <img
-                    src={attachment.blob.url}
-                    alt={attachment.filename}
+                  <thumbnail.Image
                     class={props.newLayoutDesigns ? imageClassV2 : imageClass}
                     onClick={() => props.onOpen(attachment)}
                   />
@@ -130,7 +135,7 @@ export const PromptImageAttachments: Component<PromptImageAttachmentsProps> = (p
                 <Show
                   when={props.newLayoutDesigns}
                   fallback={
-                    <Tooltip value={attachment.filename} placement="top" contentClass="break-all">
+                    <Tooltip value={thumbnail.title()} placement="top" contentClass="break-all">
                       <div class="relative group">
                         {media()}
                         {name()}
@@ -140,7 +145,7 @@ export const PromptImageAttachments: Component<PromptImageAttachmentsProps> = (p
                   }
                 >
                   <div class="relative group shrink-0">
-                    <TooltipV2 value={attachment.filename} placement="top" contentClass="break-all">
+                    <TooltipV2 value={thumbnail.title()} placement="top" contentClass="break-all">
                       {media()}
                       <Show when={image}>
                         <div class={imageHairlineClassV2} />

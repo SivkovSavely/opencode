@@ -5,7 +5,7 @@ import { QueueCommand } from "@opencode-ai/schema/queue-command"
 import type { SessionQueueV1Payload } from "@opencode-ai/sdk/v2"
 import type { FollowupDraft } from "./submit"
 import { buildRequestParts } from "./build-request-parts"
-import { blobDataUrl } from "@/utils/draft-store"
+import { serializeAttachments } from "./serialize-attachments"
 import { materializePrompt, commandBody } from "./controls"
 
 export class QueuePayloadError extends Error {
@@ -20,6 +20,7 @@ export async function queuePayload(
     custom?: boolean
     commands?: { name: string; source?: string; model?: { providerID: string; id: string; variant?: string } }[]
   },
+  signal?: AbortSignal,
 ): Promise<SessionQueueV1Payload> {
   draft = structuredClone(unwrap(draft))
   options = options ? structuredClone(unwrap(options)) : undefined
@@ -81,14 +82,7 @@ export async function queuePayload(
       ? { ...part, start: Math.max(0, part.start - offset), end: Math.max(0, part.end - offset) }
       : part,
   )
-  const images = await Promise.all(
-    prompt
-      .filter((part) => part.type === "image")
-      .map(async (part) => ({
-        ...part,
-        dataUrl: await blobDataUrl(part.blob, part.mime),
-      })),
-  )
+  const images = await serializeAttachments(prompt, signal)
   const parts = buildRequestParts({
     prompt,
     context: draft.context,
