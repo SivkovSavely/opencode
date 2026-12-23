@@ -1,0 +1,6 @@
+id = "dcp"
+name = "DCP Context"
+version = "0.1.0"
+contract = "1.15"
+description = "DCP data availability and last reported session token usage"
+entry = "init.js"
