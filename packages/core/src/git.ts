@@ -238,8 +238,17 @@ const layer = Layer.effect(
       if (!dotgit) return undefined
 
       const cwd = path.dirname(dotgit)
-      const result = yield* run(cwd, proc, ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"])
-      const [gitDir, commonDir, topLevel] = result.text.split(/\r?\n/)
+      const fields = ["--git-dir", "--git-common-dir", "--show-toplevel"]
+      const result = yield* run(cwd, proc, ["rev-parse", ...fields])
+      // On POSIX a CR immediately before Git's LF belongs to the path.
+      const output = (text: string) => text.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "")
+      const lines = output(result.text).split(process.platform === "win32" ? /\r?\n/ : "\n")
+      // rev-parse has no NUL separator. Only retry ambiguous output one path at a time.
+      const [gitDir, commonDir, topLevel] = lines.length > fields.length
+        ? yield* Effect.forEach(fields, (field) =>
+            run(cwd, proc, ["rev-parse", field]).pipe(Effect.map((result) => output(result.text))),
+          )
+        : lines
       if (!gitDir || !commonDir) return undefined
 
       return new Repository({
@@ -1574,13 +1583,14 @@ const layer = Layer.effect(
     })
 
     const worktreeList = Effect.fn("Git.worktree.list")(function* (repository: Repository) {
-      return (yield* worktreeRun("list", repository, ["worktree", "list", "--porcelain"]))
-        .split("\n")
+      // NUL-delimited fields keep embedded newlines and trailing spaces literal.
+      return (yield* worktreeRun("list", repository, ["worktree", "list", "--porcelain", "-z"]))
+        .split("\0")
         .filter((line) => line.startsWith("worktree "))
         .map(
           (line, index) =>
             new Worktree({
-              directory: AbsolutePath.make(resolvePath(repository.worktree, line.slice("worktree ".length).trim())),
+              directory: AbsolutePath.make(path.resolve(repository.worktree, FSUtil.windowsPath(line.slice("worktree ".length)))),
               kind: index === 0 ? "main" : "linked",
             }),
         )
@@ -1731,9 +1741,8 @@ function uniqueSuffix() {
 }
 
 function resolvePath(cwd: string, value: string) {
-  const trimmed = value.replace(/[\r\n]+$/, "")
-  if (!trimmed) return cwd
-  const normalized = FSUtil.windowsPath(trimmed)
+  if (!value) return cwd
+  const normalized = FSUtil.windowsPath(value)
   if (path.isAbsolute(normalized)) return path.normalize(normalized)
   return path.resolve(cwd, normalized)
 }

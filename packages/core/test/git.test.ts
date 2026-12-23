@@ -88,22 +88,25 @@ describe("Git worktrees", () => {
       const root = yield* tmpdirScoped()
       yield* Effect.promise(() => initRepo(root.path))
       const directory = AbsolutePath.make(yield* Effect.promise(() => fs.realpath(root.path)))
-      const worktree = AbsolutePath.make(`${root.path}-git-worktree`)
-      yield* Effect.addFinalizer(() => Effect.promise(() => fs.rm(worktree, { recursive: true, force: true })))
       const git = yield* Git.Service
       const repo = yield* git.repo.discover(directory)
       if (!repo) throw new Error("Repository not found")
 
-      yield* git.worktree.create({ repository: repo, directory: worktree })
+      const suffixes = process.platform === "win32" ? [""] : ["\tlinked\r", "\tlinked\ncheckout\n"]
+      for (const suffix of suffixes) {
+        const worktree = AbsolutePath.make(`${directory}-git-worktree${suffix}`)
+        yield* Effect.addFinalizer(() => Effect.promise(() => fs.rm(worktree, { recursive: true, force: true })))
+        yield* git.worktree.create({ repository: repo, directory: worktree })
 
-      expect((yield* git.worktree.list(repo)).some((entry) => entry.directory.endsWith("-git-worktree"))).toBe(true)
-      const linked = yield* git.repo.discover(worktree)
-      expect(linked?.worktree).toBe(AbsolutePath.make(yield* Effect.promise(() => fs.realpath(worktree))))
-      expect(linked?.commonDirectory).toBe(repo.commonDirectory)
-      expect(linked?.gitDirectory).not.toBe(repo.gitDirectory)
-      if (!linked) throw new Error("Linked worktree not found")
-      yield* git.worktree.remove({ repository: linked, directory: worktree, force: false })
-      expect((yield* git.worktree.list(repo)).some((entry) => entry.directory.endsWith("-git-worktree"))).toBe(false)
+        expect((yield* git.worktree.list(repo)).some((entry) => entry.directory === worktree)).toBe(true)
+        const linked = yield* git.repo.discover(worktree)
+        expect(linked?.worktree).toBe(worktree)
+        expect(linked?.commonDirectory).toBe(repo.commonDirectory)
+        expect(linked?.gitDirectory).not.toBe(repo.gitDirectory)
+        if (!linked) throw new Error("Linked worktree not found")
+        yield* git.worktree.remove({ repository: linked, directory: worktree, force: false })
+        expect((yield* git.worktree.list(repo)).some((entry) => entry.directory === worktree)).toBe(false)
+      }
     }),
   )
 
