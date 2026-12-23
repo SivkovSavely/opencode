@@ -540,17 +540,18 @@ describe("ProviderTransform.options - gpt-5 textVerbosity", () => {
           agent: { name: "test", options: {}, permission: [] } as never,
           system: [],
           messages: [],
-          tools: { lookup, other: lookup, disabled: lookup },
+          tools: { lookup, other: lookup, deferred: lookup, disabled: lookup },
           provider: { id: "openai", options: {} } as never,
           auth: undefined,
           plugin: {
-            trigger: (name: string, _input: unknown, output: { descriptions: Record<string, string>; toolDescriptions?: Record<string, string> }) => {
+            trigger: (name: string, _input: unknown, output: { descriptions: Record<string, string>; hiddenTools: Set<string>; toolDescriptions?: Record<string, string> }) => {
               if (name === "experimental.chat.system.transform") {
-                expect(output.descriptions).toEqual({ lookup: "original", other: "original" })
+                expect(output.descriptions).toEqual({ lookup: "original", other: "original", deferred: "original" })
+                output.hiddenTools.add("deferred")
                 output.descriptions.lookup = "compact"
                 output.descriptions.disabled = "not allowed"
                 delete output.descriptions.other
-                if (restricted) output.toolDescriptions = { lookup: "minimal" }
+                if (restricted) output.toolDescriptions = { lookup: "minimal", deferred: "still hidden" }
               }
               return Effect.succeed(output)
             },
@@ -562,6 +563,7 @@ describe("ProviderTransform.options - gpt-5 textVerbosity", () => {
       expect(result.tools.lookup.description).toBe(restricted ? "minimal" : "compact")
       expect(result.tools.other?.description).toBe(restricted ? undefined : "original")
       expect(result.tools.disabled).toBeUndefined()
+      expect(result.tools.deferred).toBeUndefined()
       expect(lookup.description).toBe("original")
     }
   })

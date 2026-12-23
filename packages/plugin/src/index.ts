@@ -296,6 +296,8 @@ export interface Hooks {
       system: string[]
       /** Edit permitted tool descriptions in place. Adding or removing keys does not change availability. */
       descriptions?: Record<string, string | undefined>
+      /** Add tool IDs to omit without overriding other tools' descriptions. */
+      hiddenTools?: Set<string>
       /** When set, expose only listed, already permitted tools with these descriptions. */
       toolDescriptions?: Record<string, string>
     },

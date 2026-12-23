@@ -68,9 +68,15 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   const header = system[0]
   const tools = resolveTools(input)
   const descriptions = Record.map(tools, (tool) => tool.description)
-  const context: { system: string[]; descriptions: typeof descriptions; toolDescriptions?: Record<string, string> } = {
+  const context: {
+    system: string[]
+    descriptions: typeof descriptions
+    hiddenTools: Set<string>
+    toolDescriptions?: Record<string, string>
+  } = {
     system,
     descriptions,
+    hiddenTools: new Set(),
   }
   yield* input.plugin.trigger(
     "experimental.chat.system.transform",
@@ -152,7 +158,7 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   )
 
   for (const [id, tool] of Object.entries(tools)) {
-    if (context.toolDescriptions && !Object.hasOwn(context.toolDescriptions, id)) {
+    if (context.hiddenTools.has(id) || (context.toolDescriptions && !Object.hasOwn(context.toolDescriptions, id))) {
       delete tools[id]
       continue
     }
