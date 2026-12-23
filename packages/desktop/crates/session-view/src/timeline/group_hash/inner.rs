@@ -604,7 +604,7 @@ fn subagent_detail(error: Option<&str>, model: Option<&ModelRef>, live_id: u64) 
         return 0;
     }
     let mut h = DefaultHasher::new();
-    (error, model.map(|m| (&m.provider, &m.id)), live_id).hash(&mut h);
+    (error, model, live_id).hash(&mut h);
     h.finish()
 }
 
@@ -615,6 +615,7 @@ pub(super) fn subagent_row_stamp(s: &dyn Host, session: &str, step: &Step<'_>) -
     let resolved = event
         .as_ref()
         .and_then(|e| s.resolve_subagent_owned(session, e.subagent_target()));
+    let model = resolved.as_deref().and_then(|child| s.subagent_model_ref(child));
     if !s.timeline_tiles() {
         let err = step.tool_ref().and_then(|t| {
             let e = event.as_ref().filter(|e| {
@@ -628,13 +629,10 @@ pub(super) fn subagent_row_stamp(s: &dyn Host, session: &str, step: &Step<'_>) -
         return (
             can_open.then_some(resolved).flatten(),
             can_open,
-            subagent_detail(err.as_deref(), None, 0),
+            subagent_detail(err.as_deref(), model, 0),
             None,
         );
     }
-    let model = resolved
-        .as_deref()
-        .and_then(|child| s.subagent_model_ref(child));
     if let Some(t) = step.tool_ref() {
         let run = s.subagent_run(session, t.id, resolved.as_deref(), t.status);
         let waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c));

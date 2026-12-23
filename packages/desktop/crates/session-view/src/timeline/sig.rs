@@ -642,6 +642,9 @@ fn spec_sig_inner(
                 (host.now_minute_ms)().hash(&mut h);
                 let (started, model) = inner::footer_reply_model(t, ri, ctx.narrow);
                 started.hash(&mut h);
+                if let Message::Assistant(a) = &t.messages[ri] {
+                    (a.created, a.completed.get(), &a.model).hash(&mut h);
+                }
                 if !ctx.narrow {
                     if let Some(m) = model {
                         (true, (host.model_name)(m), &m.variant).hash(&mut h);

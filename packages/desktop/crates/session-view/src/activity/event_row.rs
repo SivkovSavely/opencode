@@ -656,8 +656,8 @@ fn subagent_tile_inner(
         Some(child) => (tiles::hoverable_row_line(p, "subagent-tile", slot_el, left, right).label(said).role("link"), Some((child, title))),
         None => (tiles::row_line("subagent-tile", slot_el, left, right).label(said).role("group").hover_group(), None),
     };
-    if let Some(err) = err {
-        line = line.help(err);
+    if let Some(tip) = subagent_help(err, model) {
+        line = line.help(tip);
     }
     (line, press)
 }
@@ -689,6 +689,19 @@ fn subagent_tile<S: TimelineHost>(
         line = line.on_press(open_subagent_press::<S>(session, child, title, e.agent.as_deref()));
     }
     col().w_full().child(line)
+}
+
+fn subagent_help(error: Option<String>, model: Option<&opencode_kit::model::ModelRef>) -> Option<String> {
+    let Some(m) = model else { return error };
+    let mut tip = if m.provider.is_empty() { m.id.clone() } else { format!("{}/{}", m.provider, m.id) };
+    if !m.variant.is_empty() && m.variant != "default" {
+        tip.push('#');
+        tip.push_str(&m.variant);
+    }
+    Some(match error {
+        Some(err) => format!("{err}\n{tip}"),
+        None => tip,
+    })
 }
 
 fn subagent_said(status: &str, name: &str, title: &str, error: Option<&str>) -> String {
@@ -724,8 +737,9 @@ fn subagent_classic<S: TimelineHost>(
     let run = if e.error.is_none() && e.verb != Verb::Stopped {
         call.map(|(id, st)| s.subagent_run(session, id, resolved.as_deref(), st))
     } else { None };
+    let model = resolved.as_deref().and_then(|c| s.subagent_model_ref(c));
     let child = resolved.filter(|_| s.can_open_subagent());
-    let (mut line, press) = subagent_classic_inner(p, e, animate, run, child);
+    let (mut line, press) = subagent_classic_inner(p, e, animate, run, child, model);
     if let Some((child, title)) = press {
         line = line.on_press(open_subagent_press::<S>(session, child, title, e.agent.as_deref()));
     }
@@ -735,6 +749,7 @@ fn subagent_classic<S: TimelineHost>(
 #[inline(never)]
 fn subagent_classic_inner(
     p: &Pal, e: &Event, animate: bool, run: Option<crate::subagent_card::Run>, child: Option<String>,
+    model: Option<&opencode_kit::model::ModelRef>,
 ) -> (El, Option<(String, String)>) {
     let m = Mark::of(e);
     let name = events::agent_name(e.agent.as_deref()).unwrap_or_default();
@@ -755,8 +770,8 @@ fn subagent_classic_inner(
     let shown_title = crate::tools::plain::one_line(&title);
     let mut line = row().key("subagent").h(28.0).gap(8.0).center_y().shrink().min_w(0.0).transition(Transition::none()).label(said);
     if animate { line = line.animate_layout().animated_changes().motion(SLIDE); }
-    if let Some(err) = err {
-        line = line.help(err);
+    if let Some(tip) = subagent_help(err, model) {
+        line = line.help(tip);
     }
     let line = line
         .child(badge)

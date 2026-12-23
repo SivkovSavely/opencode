@@ -414,6 +414,7 @@ fn sent_time_tooltip(at_ms: i64, now_ms: i64) -> String {
 pub(super) struct TurnFooterFacts<'a> {
     pub(super) narrow: bool,
     pub(super) model: Option<&'a model::ModelRef>,
+    created: Option<i64>,
     pub(super) duration: Option<(i64, i64)>,
     pub(super) tps: Option<f64>,
 }
@@ -421,16 +422,14 @@ pub(super) struct TurnFooterFacts<'a> {
 #[inline(never)]
 pub(super) fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFacts<'_> {
     let narrow = crate::style::narrow();
-    // A narrow window leaves out the model (`message-content.tsx:1172`).
-    let model = (!narrow)
-        .then(|| {
-            t.messages[..=message].iter().rev().find_map(|m| match m {
-                Message::Assistant(a) => a.model.as_deref(),
-                _ => None,
-            })
-        })
-        .flatten()
-        .filter(|m| !m.id.is_empty() || !m.provider.is_empty());
+    // Never attribute an earlier reply's model to a message with missing metadata.
+    let (model, created) = match &t.messages[message] {
+        Message::Assistant(a) => (
+            a.model.as_deref().filter(|m| !m.id.is_empty()),
+            (a.created > 0).then_some(a.created),
+        ),
+        _ => (None, None),
+    };
     let prompt = t.prev_turn_boundary_before(message);
     let started = prompt.and_then(|i| match &t.messages[i] {
         Message::User { id, .. } => model::user_created(id),
@@ -445,21 +444,23 @@ pub(super) fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFac
     let end = t
         .next_turn_boundary_from(message)
         .unwrap_or(t.messages.len());
-    let done = t.messages[from..end].iter().rev().find_map(|m| match m {
-        Message::Assistant(a) => a.completed.get(),
-        _ => None,
-    });
-    let duration = done
-        .zip(started.or(first_step))
-        .map(|(done, since)| (done, ((done - since).max(0) as f64 / 1000.0).round() as i64));
     let last = t.messages[message..end]
         .iter()
         .rposition(|m| matches!(m, Message::Assistant(_)))
         .map_or(message, |n| message + n);
+    let done = match &t.messages[last] {
+        Message::Assistant(a) => a.completed.get(),
+        _ => None,
+    };
+    let duration = done
+        .zip(started.or(first_step))
+        .filter(|&(done, since)| since > 0 && done >= since)
+        .map(|(done, since)| (done, done - since));
     let tps = t.tokens_per_second(last);
     TurnFooterFacts {
         narrow,
         model,
+        created,
         duration,
         tps,
     }
@@ -482,8 +483,9 @@ pub(super) fn hash_reply_meta(
 ) -> u64 {
     let mut h = DefaultHasher::new();
     facts.narrow.hash(&mut h);
+    facts.created.hash(&mut h);
     if let Some(m) = facts.model {
-        (true, model_name.unwrap_or_default(), &m.variant).hash(&mut h);
+        (true, model_name.unwrap_or_default(), m).hash(&mut h);
     } else {
         false.hash(&mut h);
     }
@@ -508,14 +510,38 @@ pub(super) fn build_reply_meta(
     now_min: Option<i64>,
 ) -> Vec<(String, bool, Option<String>)> {
     let mut items = Vec::new();
+    let mut info = String::new();
     if let Some(m) = facts.model {
-        items.push((model_name.unwrap_or_default(), false, None));
-        if let Some(variant) = capitalize_variant(&m.variant) {
-            items.push((variant, true, None));
+        let slug = if m.provider.is_empty() { m.id.clone() } else { format!("{}/{}", m.provider, m.id) };
+        if facts.narrow {
+            info = slug;
+        } else {
+            items.push((model_name.unwrap_or_default(), false, Some(slug)));
+            if let Some(variant) = capitalize_variant(&m.variant) {
+                items.push((variant, true, None));
+            }
         }
     }
-    if let Some((done, total)) = facts.duration {
-        let tip = (done > 0).then(|| sent_time_tooltip(done, now_min.unwrap_or(0)));
+    if let Some(created) = facts.created {
+        let moment = crate::turn_errors::moment(rune::LocalTime::at(created));
+        let date = opencode_i18n::date::format(opencode_i18n::date::Style::MonthDayYearTime, moment);
+        if facts.narrow {
+            if !info.is_empty() {
+                info.push('\n');
+            }
+            info.push_str(&date);
+        } else {
+            let clock = opencode_i18n::date::format(opencode_i18n::date::Style::Time, moment);
+            items.push((clock, false, Some(date)));
+        }
+    }
+    if !info.is_empty() {
+        items.push(("ⓘ".to_owned(), false, Some(info)));
+    }
+    if let Some((done, ms)) = facts.duration {
+        let total = (ms as f64 / 1000.0).round() as i64;
+        let date = sent_time_tooltip(done, now_min.unwrap_or(0));
+        let tip = format!("{date}\n{ms} ms");
         let label = if total < 60 {
             opencode_i18n::t!(
                 "ui.message.duration.seconds",
@@ -528,7 +554,7 @@ pub(super) fn build_reply_meta(
                 seconds = opencode_i18n::integer(total % 60)
             )
         };
-        items.push((label, false, tip));
+        items.push((label, false, Some(tip)));
     }
     // The turn's tokens per second through its last step (`session-timeline-row.tsx:550-564`), to
     // one decimal ("42.0 tok/s", `message-content.tsx:1204-1213`; the TUI's `toFixed(1)`,

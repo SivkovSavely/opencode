@@ -557,15 +557,13 @@ impl session_view::TimelineHost for App {
         state::resolve_subagent(self, parent, target)
     }
     fn subagent_model_ref(&self, child: &str) -> Option<&ModelRef> {
-        let info = self.session_untracked(child)?;
-        info.model.as_deref().filter(|m| !m.id.is_empty()).or_else(|| {
-            // Fall back to the last assistant message's model (region.tsx:565-568).
-            let t = rune::Tracked::untracked(&self.transcripts).get(child)?;
+        // A one-shot child override need not match its saved session model.
+        rune::Tracked::untracked(&self.transcripts).get(child).and_then(|t| {
             t.messages.iter().rev().find_map(|msg| match msg {
                 Message::Assistant(a) => a.model.as_deref().filter(|m| !m.id.is_empty()),
                 _ => None,
             })
-        })
+        }).or_else(|| self.session_untracked(child)?.model.as_deref().filter(|m| !m.id.is_empty()))
     }
     fn subagent_run(
         &self,

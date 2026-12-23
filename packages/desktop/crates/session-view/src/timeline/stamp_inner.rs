@@ -565,14 +565,10 @@ pub(super) fn footer_reply_model(
             _ => None,
         });
     let model = if !narrow {
-        t.messages[..=ri]
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                Message::Assistant(a) => a.model.as_deref(),
-                _ => None,
-            })
-            .filter(|m| !m.id.is_empty() || !m.provider.is_empty())
+        match &t.messages[ri] {
+            Message::Assistant(a) => a.model.as_deref().filter(|m| !m.id.is_empty()),
+            _ => None,
+        }
     } else {
         None
     };
