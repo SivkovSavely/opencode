@@ -65,6 +65,7 @@ import { Automation } from "../automation.js"
 import { Session } from "../session.js"
 import { SessionCompaction } from "../session/compaction.js"
 import { SessionContext } from "../session/context.js"
+import { SessionExecution } from "../session/execution.js"
 import { SessionInstructions } from "../session/instructions.js"
 import { SessionSearch } from "../session/search.js"
 import { SessionSearchBuild } from "../session/search-build.js"
@@ -94,6 +95,8 @@ import { ReadTool } from "../tool/plugin/read.js"
 import { ArtifactTools } from "../tool/plugin/artifact.js"
 import { AutomationTools } from "../tool/plugin/automation.js"
 import { CrossSessionTools } from "../tool/plugin/cross-session.js"
+import { SessionWatchTools } from "../tool/plugin/session-watch.js"
+import { SessionWorkerTools } from "../tool/plugin/session-worker.js"
 import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
 import { CancelTool } from "../tool/plugin/cancel.js"
 import { SessionSearchTools } from "../tool/plugin/session-search.js"
@@ -194,6 +197,7 @@ const nodes = [
   Session.node,
   SessionCompaction.node,
   SessionContext.node,
+  SessionExecution.node,
   SessionInstructions.node,
   SessionSearch.node,
   SessionSearchBuild.node,
@@ -260,6 +264,8 @@ const pre = [
   CdTool.Plugin,
   MachineTools.Plugin,
   CrossSessionTools.Plugin,
+  SessionWatchTools.Plugin,
+  SessionWorkerTools.Plugin,
   SessionInterruptTool.Plugin,
   SessionSearchTools.Plugin,
   ShellTool.Plugin,

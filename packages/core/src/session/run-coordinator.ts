@@ -9,6 +9,7 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly active: Effect.Effect<ReadonlySet<Key>>
   /** Snapshots keys genuinely draining: owned and not stopping. Settlement windows are excluded. */
   readonly draining: Effect.Effect<ReadonlySet<Key>>
+  readonly drainIdentity: (key: Key) => Effect.Effect<object | undefined>
   /** Snapshots non-stopping keys, including their settlement window until the settled hook completes. */
   readonly activeNonStopping: Effect.Effect<ReadonlySet<Key>>
   /** Checks ownership for one key, including cleanup and terminal settlement. */
@@ -357,6 +358,10 @@ export const make = <Key, E, Reason = never>(options: {
     return {
       active: Effect.sync(() => new Set(executions.keys())),
       draining,
+      drainIdentity: (key) => Effect.sync(() => {
+        const execution = executions.get(key)
+        return execution?.owner && !execution.stopping ? execution.done : undefined
+      }),
       activeNonStopping,
       isActive,
       run,

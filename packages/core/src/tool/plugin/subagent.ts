@@ -211,7 +211,11 @@ export const Plugin = {
                   .create({
                     id,
                     parentID: context.sessionID,
-                    metadata: marker ? { ...parent.metadata, "opencode.task.default": marker } : undefined,
+                    metadata: {
+                      ...parent.metadata,
+                      "opencode.task.origin": JSON.stringify([context.sessionID, id]),
+                      ...(marker ? { "opencode.task.default": marker } : {}),
+                    },
                     title: input.description,
                     agent: agent.id,
                     model,

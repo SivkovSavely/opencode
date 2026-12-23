@@ -1,40 +1,33 @@
 import { describe, expect } from "bun:test"
 import { Message } from "@opencode/ai/effect"
 import { Agent } from "@opencode/core/agent"
-import { Config } from "@opencode/core/config"
+import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { Location } from "@opencode/core/location"
+import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { Provider } from "@opencode/core/provider"
-import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { Tool } from "@opencode/core/tool"
 import { CrossSessionTools } from "@opencode/core/tool/plugin/cross-session"
-import { Document, Info } from "@opencode/schema/config"
-import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Model } from "@opencode/schema/model"
 import { Effect } from "effect"
-import fs from "fs"
-import os from "os"
-import path from "path"
 import { testEffect } from "./lib/effect"
+import { permissionLayer } from "./lib/permission"
 import { executeTool, toolIdentity } from "./lib/tool"
 import { makePluginTestLayer } from "./plugin/fixture"
-
-// Prompts need the session's directory to exist.
-const ref = Location.Ref.make({
-  directory: AbsolutePath.make(fs.mkdtempSync(path.join(os.tmpdir(), "cross-session-"))),
-})
 
 const it = testEffect(
   makePluginTestLayer(undefined, undefined, [SessionExecution.node.replace(SessionExecution.noopLayer)]),
 )
 
 const setup = Effect.gen(function* () {
+  const location = yield* Location.Service
+  const ref = Location.Ref.make({ directory: location.directory })
   const agents = yield* Agent.Service
   const sessions = yield* Session.Service
   const registry = yield* Tool.Service
@@ -61,13 +54,59 @@ const setup = Effect.gen(function* () {
             .join("") ?? "",
       ),
     )
-  return { root, child, run }
+  const control = (sessionID: Session.ID, input: Record<string, unknown>) =>
+    executeTool(registry, {
+      sessionID,
+      ...toolIdentity,
+      call: { type: "tool-call", id: "control", name: "session_control", input },
+    }).pipe(Effect.map((result) => (result.status === "completed" ? result.output : undefined)))
+  return { root, child, run, control, ref }
 })
 
 describe("cross-session tools", () => {
+  it.effect("staged reverts hide history and preserve pending work across direct calls, retries and shortcuts", () =>
+    Effect.gen(function* () {
+      const { root, control, run } = yield* setup
+      const sessions = yield* Session.Service
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const caller = (yield* root()).id
+      const sessionID = (yield* root()).id
+      const hidden = yield* sessions.prompt({ sessionID, text: "hidden", resume: false })
+      yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
+      const pending = { action: "prompt", sessionID, prompt: "keep", requestID: "pending" }
+      expect(yield* control(caller, pending)).toMatchObject({ state: "accepted" })
+      const inbox = yield* SessionInbox.list(database.db, sessionID)
+      expect(inbox).toHaveLength(1)
+      yield* sessions.revert.stage({ sessionID, messageID: hidden.id, files: false })
+
+      for (const action of ["read", "status", "cancel"]) {
+        expect(yield* control(caller, { sessionID, action })).toBeUndefined()
+      }
+      expect(yield* control(caller, pending)).toBeUndefined()
+      for (const action of ["prompt", "send", "steer"]) {
+        expect(yield* control(caller, { sessionID, action, prompt: "new", requestID: action })).toBeUndefined()
+      }
+      for (const queue of [true, false]) {
+        const code = `tools.opencode.session.prompt({ sessionID: "${sessionID}", text: "new", queue: ${queue} })`
+        expect(yield* run(caller, code)).toContain("unavailable")
+      }
+      expect(yield* control(sessionID, { action: "create" })).toBeUndefined()
+      expect(yield* run(sessionID, "tools.opencode.session.create({})")).toContain("unavailable")
+      expect((yield* sessions.get(sessionID)).revert?.messageID).toBe(hidden.id)
+      expect(yield* SessionInbox.list(database.db, sessionID)).toEqual(inbox)
+
+      yield* sessions.revert.clear(sessionID)
+      expect(yield* control(caller, { sessionID, action: "read" })).toMatchObject({ messages: [{ text: "hidden" }] })
+      expect(yield* control(caller, { sessionID, action: "steer", prompt: "new", requestID: "steer" })).toMatchObject({
+        state: "accepted",
+      })
+    }),
+  )
+
   it.effect("create delivers its prompt with the calling session as the origin", () =>
     Effect.gen(function* () {
-      const { root, run } = yield* setup
+      const { root, run, ref } = yield* setup
       const db = (yield* Database.Service).db
       const caller = yield* root()
       const created = JSON.parse(yield* run(caller.id, `tools.opencode.session.create({ prompt: "hi" })`))
@@ -82,13 +121,11 @@ describe("cross-session tools", () => {
     Effect.gen(function* () {
       const { root, run } = yield* setup
       const caller = yield* root()
-      expect(yield* run(caller.id, `tools.opencode.session.create({ agent: "compaction" })`)).toContain(
-        "Agent compaction can't run a session.",
-      )
+      expect(yield* run(caller.id, `tools.opencode.session.create({ agent: "compaction" })`)).toContain("agent")
     }),
   )
 
-  it.effect("prompt delivers to the caller itself and to a subagent", () =>
+  it.effect("the stock shortcut cannot bypass root-only control", () =>
     Effect.gen(function* () {
       const { root, child, run } = yield* setup
       const db = (yield* Database.Service).db
@@ -96,15 +133,14 @@ describe("cross-session tools", () => {
       const subagent = yield* child(caller.id)
       const prompt = (to: Session.ID) =>
         run(caller.id, `tools.opencode.session.prompt({ sessionID: "${to}", text: "hi" })`)
-      expect(JSON.parse(yield* prompt(caller.id))).toEqual({ delivered: true })
-      expect(yield* SessionInbox.list(db, caller.id)).toMatchObject([
-        { payload: { metadata: { [CrossSessionTools.originKey]: { sessionID: caller.id } } } },
-      ])
-      expect(JSON.parse(yield* prompt(subagent.id))).toEqual({ delivered: true })
+      expect(yield* prompt(caller.id)).toContain("unavailable")
+      expect(yield* prompt(subagent.id)).toContain("unavailable")
+      expect(yield* SessionInbox.list(db, caller.id)).toEqual([])
+      expect(yield* SessionInbox.list(db, subagent.id)).toEqual([])
     }),
   )
 
-  it.effect("prompt from a subagent reaches its parent and another top-level session", () =>
+  it.effect("children cannot control their parent or another root", () =>
     Effect.gen(function* () {
       const { root, child, run } = yield* setup
       const parent = yield* root()
@@ -112,32 +148,50 @@ describe("cross-session tools", () => {
       const subagent = yield* child(parent.id)
       const prompt = (to: Session.ID) =>
         run(subagent.id, `tools.opencode.session.prompt({ sessionID: "${to}", text: "hi" })`)
-      // An automation's subagent run reports to no one, so prompting its parent is how it sends results back.
-      expect(JSON.parse(yield* prompt(parent.id))).toEqual({ delivered: true })
-      expect(JSON.parse(yield* prompt(other.id))).toEqual({ delivered: true })
+      expect(yield* prompt(parent.id)).toContain("unavailable")
+      expect(yield* prompt(other.id)).toContain("unavailable")
     }),
   )
 
-  it.effect("refuses a subagent caller at the subagent depth limit", () =>
+  it.effect("a denied action cannot admit a prompt", () =>
     Effect.gen(function* () {
-      const { root, child, run } = yield* setup
-      const config = yield* Config.Test
-      const subagent = yield* child((yield* root()).id)
-      const nested = yield* child(subagent.id)
-      const create = (id: Session.ID) => run(id, `tools.opencode.session.create({})`)
-      expect(JSON.parse(yield* create(subagent.id))).toMatchObject({ directory: ref.directory })
-      expect(yield* create(nested.id)).toContain(
-        "Subagent depth limit reached (2), so this session can't reach other sessions.",
+      const seen: Permission.AssertInput[] = []
+      const { root, control } = yield* setup.pipe(
+        Effect.provide(permissionLayer({
+          assert: (input) => {
+            seen.push(input)
+            return Effect.fail(new Permission.BlockedError({
+              permission: input.action,
+              resources: input.resources,
+              rules: [],
+            }))
+          },
+        })),
       )
-      yield* config.setEntries([
-        new Document({
-          type: "document",
-          info: new Info({ experimental: new ConfigExperimental.Info({ subagent_depth: 1 }) }),
-        }),
-      ])
-      expect(yield* create(subagent.id)).toContain(
-        "Subagent depth limit reached (1), so this session can't reach other sessions.",
-      )
+      const caller = yield* root()
+      const sessionID = (yield* root()).id
+      expect(yield* control(caller.id, { sessionID, action: "send", prompt: "secret" })).toBeUndefined()
+      expect(seen).toMatchObject([{ sessionID: caller.id, action: "session_control", resources: [`prompt:${sessionID}`] }])
+      const db = (yield* Database.Service).db
+      expect(yield* SessionInbox.list(db, sessionID)).toEqual([])
+    }),
+  )
+
+  it.effect("admission is caller-keyed, ordered and separate from projection or stop", () =>
+    Effect.gen(function* () {
+      const { root, control } = yield* setup
+      const db = (yield* Database.Service).db
+      const caller = yield* root()
+      const sessionID = (yield* root()).id
+      const send = { sessionID, action: "prompt", prompt: "one", requestID: "a" }
+      expect(yield* control(caller.id, send)).toMatchObject({ state: "accepted" })
+      expect(yield* control(caller.id, send)).toMatchObject({ state: "accepted" })
+      expect(yield* control(caller.id, { ...send, prompt: "changed" })).toBeUndefined()
+      expect(yield* control(caller.id, { ...send, action: "steer", requestID: "b" })).toMatchObject({ state: "accepted" })
+      expect(yield* control(caller.id, { sessionID, action: "status" })).toMatchObject({ active: false })
+      expect(yield* control(caller.id, { sessionID, action: "read" })).toMatchObject({ messages: [] })
+      expect(yield* control(caller.id, { sessionID, action: "cancel" })).toMatchObject({ state: "inactive" })
+      expect(yield* SessionInbox.list(db, sessionID)).toMatchObject([{ delivery: "queue" }, { delivery: "steer" }])
     }),
   )
 

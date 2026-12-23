@@ -24,6 +24,8 @@ import { toSessionError } from "./to-session-error.js"
 export interface Interface {
   /** Snapshots active execution owned by this process. */
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
+  /** Opaque identity for the current drain, absent during interruption and settlement. */
+  readonly drainIdentity?: (id: SessionSchema.ID) => Effect.Effect<object | undefined>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /**
@@ -347,6 +349,7 @@ export const layer = Layer.effect(
     interruption = coordinator.interruption
     return Service.of({
       active: coordinator.active,
+      drainIdentity: coordinator.drainIdentity,
       isActive: coordinator.isActive,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
