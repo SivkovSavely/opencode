@@ -73,6 +73,7 @@ struct SplitCallArgs<'a> {
 }
 
 struct StyledWrapArgs<'a> {
+    session: &'a str,
     body: &'a str,
     fade: f32,
     streaming: bool,
@@ -182,7 +183,7 @@ mod ops {
         fn styled_wrap(&self, p: &Pal, a: StyledWrapArgs<'_>, get_msg: &MsgRcFn<'_>, make_media: &MediaFn<'_>) -> El {
             crate::style::markdown_styled_wrap_split::<S>(
                 p, a.body, a.fade, a.streaming, a.animate, a.style, a.highlights,
-                crate::copied::shared(self), get_msg, make_media,
+                crate::copied::shared(self), get_msg, make_media, Some(<S as TimelineHost>::session_directory(self, a.session).unwrap_or_default()),
                 a.tips, a.prompt, a.links, a.wrap, a.hints, a.stream_key, a.opts,
             )
         }
@@ -597,6 +598,7 @@ fn markdown_view_outlined(
         s.styled_wrap(
             p,
             StyledWrapArgs {
+                session,
                 body,
                 fade: eff_fade,
                 streaming,

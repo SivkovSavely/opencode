@@ -634,6 +634,7 @@ pub(super) struct WrapSplitArgs<'a> {
     pub(super) copied: Rc<[String]>,
     pub(super) make_message: &'a mut dyn FnMut() -> Option<Rc<str>>,
     pub(super) make_media: &'a mut dyn FnMut() -> Option<super::MdMedia>,
+    pub(super) copy_dir: Option<&'a str>,
     pub(super) chips: &'a [(String, String)],
     pub(super) tentative: Option<rune::Direction>,
     pub(super) code_links: Option<CodeLinks>,
@@ -649,7 +650,7 @@ pub(super) struct WrapSplitArgs<'a> {
 pub(super) fn markdown_styled_wrap_split_inner(p: &Pal, a: WrapSplitArgs<'_>) -> El {
     let WrapSplitArgs {
         src, rewritten, fade, streaming, animate, style, highlights, copied,
-        make_message, make_media, chips, tentative, code_links, code_wrap, hints,
+        make_message, make_media, copy_dir, chips, tentative, code_links, code_wrap, hints,
         stream_key, split_opts, configure, pictures,
     } = a;
     let is_rewritten = rewritten.is_some();
@@ -694,6 +695,7 @@ pub(super) fn markdown_styled_wrap_split_inner(p: &Pal, a: WrapSplitArgs<'_>) ->
             || md_src.contains('<')
             || md_src.contains("]:");
         let link_opts = super::MarkdownLinkOpts {
+            copy_dir: copy_dir.filter(|_| may_have_any_link).map(Rc::from),
             check_can_open_session: false,
             instant_external: false,
             session: None,

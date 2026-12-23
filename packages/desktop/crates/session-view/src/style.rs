@@ -84,6 +84,7 @@ pub fn markdown_styled<S: TimelineHost>(
 
 /// Link-interaction options differing between assistant reply Markdown and user-bubble Markdown.
 pub(crate) struct MarkdownLinkOpts {
+    pub copy_dir: Option<Rc<str>>,
     pub check_can_open_session: bool,
     pub instant_external: bool,
     pub session: Option<String>,
@@ -277,6 +278,7 @@ fn apply_markdown_core(pal: &Pal, md: Markdown, style: MarkdownStyle, spec: Mark
         ))
 }
 
+mod local_path;
 mod ops {
     use rune::{PointerPress, Tx};
     use crate::TimelineHost;
@@ -356,6 +358,7 @@ struct CodeFrameSpec {
 }
 
 struct LinkWireSpec {
+    copy_dir: Option<Rc<str>>,
     check_can_open_session: bool, instant_external: bool, code_links: Option<CodeLinks>,
 }
 
@@ -387,7 +390,7 @@ fn configure_markdown_inner(
     let full = has_fence.then(|| wrap::shared_markdown_style(&style));
     let code_key = code_links_key(code_links.as_ref());
     let CodeWrap { default: wrap_default, scope: wrap_scope, overrides: wrap_overrides, overflow_frame, source: code_source } = code_wrap;
-    let MarkdownLinkOpts { check_can_open_session, instant_external, session: msg_session, message } = link_opts;
+    let MarkdownLinkOpts { copy_dir, check_can_open_session, instant_external, session: msg_session, message } = link_opts;
     let source_key = code_source.as_ref().map(wrap::CodeSourceRef::frame_key);
     let cbv = hooks.code_blocks_ver;
     let mut md = apply_markdown_core(&pal, md, style, MarkdownCoreSpec { copied: &copied, wrap_scope: &wrap_scope, overflow_frame: overflow_frame.as_deref(), wrap_default, code_index_offset, source_key, selectable, streaming, code_blocks_ver: cbv });
@@ -397,9 +400,9 @@ fn configure_markdown_inner(
     md = (hooks.code_frame)(md, CodeFrameSpec {
         pal, copied, wrap_default, wrap_scope: Rc::clone(&wrap_scope), overflow_frame, code_index_offset, code_source, streaming,
     })
-    .on_link_key((check_can_open_session, instant_external, code_key));
+    .on_link_key((check_can_open_session, instant_external, code_key, copy_dir.as_deref()));
     md = (hooks.on_link)(md, LinkWireSpec {
-        check_can_open_session, instant_external, code_links: code_links.as_ref().map(Rc::clone),
+        copy_dir, check_can_open_session, instant_external, code_links: code_links.as_ref().map(Rc::clone),
     });
     if let Some(full) = full {
         md = (hooks.diagram_frame)(md, pal, full, Rc::clone(&wrap_scope), code_index_offset, streaming).diagram_frame_key((
@@ -436,10 +439,11 @@ fn configure_markdown_offset<S: TimelineHost>(
         code_frame: &|md, c| md.code_frame(move |card, block| {
             wrap::code_card::<S>(&c.pal, card, block, &c.copied, c.wrap_default, &c.wrap_scope, c.overflow_frame.as_deref(), c.code_index_offset, c.code_source.as_ref(), c.streaming)
         }),
-        on_link: &|md, l| if l.code_links.is_none() && !l.check_can_open_session && !l.instant_external {
+        on_link: &|md, l| if l.copy_dir.is_none() && l.code_links.is_none() && !l.check_can_open_session && !l.instant_external {
             md.on_link_tx(|s: &mut S, url: &str, tx: &mut Tx| on_md_link(s, url, false, false, None, tx))
         } else {
             md.on_link_tx(move |s: &mut S, url: &str, tx: &mut Tx| {
+                if l.copy_dir.as_deref().is_some_and(|dir| local_path::activate(url, dir, tx)) { return; }
                 on_md_link(s, url, l.check_can_open_session, l.instant_external, l.code_links.as_deref(), tx);
             })
         },
@@ -595,6 +599,7 @@ pub(crate) fn markdown_styled_wrap_scanned<S: TimelineHost>(
         copied,
         make_message,
         make_media,
+        None,
         chips,
         tentative,
         code_links,
@@ -615,7 +620,7 @@ pub(crate) fn markdown_styled_wrap_scanned<S: TimelineHost>(
 pub(crate) fn markdown_styled_wrap_split<S: TimelineHost>(
     p: &Pal, src: &str, fade: f32, streaming: bool, animate: bool, style: MarkdownStyle,
     highlights: &[(&[Range<usize>], rune_kit::Highlight)], copied: Rc<[String]>,
-    make_message: impl FnOnce() -> Option<Rc<str>>, make_media: impl FnOnce() -> Option<MdMedia>,
+    make_message: impl FnOnce() -> Option<Rc<str>>, make_media: impl FnOnce() -> Option<MdMedia>, copy_dir: Option<&str>,
     chips: &[(String, String)], tentative: Option<rune::Direction>, code_links: Option<CodeLinks>,
     code_wrap: CodeWrap, hints: Option<MarkdownHints>,
     stream_key: Option<rune_kit::markdown::StreamSourceKey>, split_opts: SplitMarkdownOpts,
@@ -623,7 +628,7 @@ pub(crate) fn markdown_styled_wrap_split<S: TimelineHost>(
     let mut make_message = Some(make_message);
     let mut make_media = Some(make_media);
     outline::markdown_styled_wrap_split_inner(p, outline::WrapSplitArgs {
-        src, rewritten: S::rewrite_markdown(src), fade, streaming, animate, style, highlights,
+        src, rewritten: S::rewrite_markdown(src), fade, streaming, animate, style, highlights, copy_dir,
         copied,
         make_message: &mut || make_message.take().and_then(|f| f()),
         make_media: &mut || make_media.take().and_then(|f| f()),
@@ -678,6 +683,7 @@ fn markdown_plugin_inner(
             code_links: None,
             code_wrap,
             link_opts: MarkdownLinkOpts {
+                copy_dir: None,
                 check_can_open_session: false,
                 instant_external: false,
                 session: None,

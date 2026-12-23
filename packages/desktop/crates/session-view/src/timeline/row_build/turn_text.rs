@@ -159,8 +159,7 @@ impl RowSpec {
         let room = if streaming { self.stream_room(proj) } else { 0.0 };
         let pictures = (body_scan.has(FLAG_IMG) || body_scan.has(FLAG_LINK)).then(|| {
             let m = s.media_store();
-            let directory = s.session_directory(&t.session);
-            (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str()), directory)
+            (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str()))
         });
         let own = parts::has_reply_hover(t, message, part, live, footer).then(|| t.messages[message].id());
         let (chips, resolved_chips) = if body_scan.has(FLAG_SES) {
@@ -176,7 +175,7 @@ impl RowSpec {
             .then(|| s.text_media_stamp(t, message, ctx.media_cfg, ctx.detail));
         let ver = (
             cx.base,
-            (body_scan.hash, shown_len),
+            (body_scan.hash, shown_len, s.session_directory(&t.session)),
             [live, ui_on, claiming, footer, ctx.assistive && cfg!(not(target_arch = "wasm32"))],
             [pt.to_bits(), reveal.to_bits(), room.to_bits()],
             dw,

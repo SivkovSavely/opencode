@@ -627,6 +627,7 @@ struct TrySplitArgs<'a> {
 }
 
 struct SplitRenderArgs<'a> {
+    session: &'a str,
     src: &'a str, fade: f32, streaming: bool, animate: bool, style: rune_kit::MarkdownStyle,
     copied: Rc<[String]>, get_msg_rc: &'a dyn Fn() -> Option<Rc<str>>,
     make_media: &'a dyn Fn() -> Option<MdMedia>, tips: &'a [(String, String)],
@@ -676,7 +677,7 @@ mod ops {
         fn render_split(&self, p: &Pal, a: SplitRenderArgs<'_>) -> El {
             crate::style::markdown_styled_wrap_split::<S>(
                 p, a.src, a.fade, a.streaming, a.animate, a.style, &[], a.copied, a.get_msg_rc,
-                a.make_media, a.tips, a.dir, None, a.wrap, a.hints, a.stream_key, a.split_opts,
+                a.make_media, Some(<S as TimelineHost>::session_directory(self, a.session).unwrap_or_default()), a.tips, a.dir, None, a.wrap, a.hints, a.stream_key, a.split_opts,
             )
         }
     }
@@ -747,9 +748,10 @@ fn try_render_split_inner(s: &dyn ops::SplitOps, p: &Pal, a: TrySplitArgs<'_>) -
             (s.copied_stamp(), s.wrap_code_blocks(), s.code_wrap_row_stamp(row_key),
                 rune_kit::syntax::web_ready_generation(), s.code_blocks_version(), (!bool_code_ov).then_some(style)).hash(&mut h);
         }
+        s.session_directory(session).hash(&mut h);
         if info.settled_hints.has_img || info.settled_hints.has_link {
             let m = s.media_store();
-            (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str()), s.session_directory(session)).hash(&mut h);
+            (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str())).hash(&mut h);
         }
         h.finish()
     };
@@ -758,7 +760,7 @@ fn try_render_split_inner(s: &dyn ops::SplitOps, p: &Pal, a: TrySplitArgs<'_>) -
         rune::memo(prefix_key, prefix_ver, || {
             let wrap = s.code_wrap(row_key).with_overflow_frame(overflow_frame.clone());
             s.render_split(p, SplitRenderArgs {
-                src: settled, fade: 0.0, streaming: false, animate, style: style.clone(),
+                session, src: settled, fade: 0.0, streaming: false, animate, style: style.clone(),
                 copied: Rc::clone(&copied), get_msg_rc, make_media, tips, dir: prompt, wrap,
                 hints: Some(info.settled_hints), stream_key: prefix_sk,
                 split_opts: SplitMarkdownOpts { table_key: Some(TableCacheKey::new(table_doc_key, StreamRole::Prefix)), code_index_offset: 0, diff_index_offset: 0, heading_level_offset: heading_offset, windowed, reply_streaming: true },
@@ -772,7 +774,7 @@ fn try_render_split_inner(s: &dyn ops::SplitOps, p: &Pal, a: TrySplitArgs<'_>) -
     });
     let tail_wrap = s.code_wrap(row_key).with_overflow_frame(overflow_frame);
     let tail_el = s.render_split(p, SplitRenderArgs {
-        src: tail, fade, streaming: true, animate, style: style.clone(), copied, get_msg_rc,
+        session, src: tail, fade, streaming: true, animate, style: style.clone(), copied, get_msg_rc,
         make_media, tips, dir: info.tail_dir.or(prompt), wrap: tail_wrap,
         hints: Some(info.tail_hints), stream_key: tail_stream_key,
         split_opts: SplitMarkdownOpts { table_key: Some(TableCacheKey::new(table_doc_key, StreamRole::Tail)), code_index_offset: info.settled_source_fences, diff_index_offset: info.settled_fences.saturating_sub(info.settled_source_fences), heading_level_offset: heading_offset, windowed, reply_streaming: true },

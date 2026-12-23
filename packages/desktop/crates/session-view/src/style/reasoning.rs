@@ -427,7 +427,7 @@ mod ops {
             });
             markdown_styled_wrap_split::<S>(
                 p, args.src, args.reveal, args.streaming, args.animate, args.style,
-                &[], crate::copied::empty(), || None, || None, &[], None, None,
+                &[], crate::copied::empty(), || None, || None, None, &[], None, None,
                 CodeWrap::scoped(args.part_scope), args.hints, args.stream_key,
                 SplitMarkdownOpts {
                     table_key,
@@ -440,7 +440,7 @@ mod ops {
         fn render_split_md(&self, p: &Pal, args: ThoughtMdArgs<'_>, dir: Option<Direction>, opts: SplitMarkdownOpts) -> El {
             markdown_styled_wrap_split::<S>(
                 p, args.src, args.reveal, args.streaming, args.animate, args.style,
-                &[], crate::copied::empty(), || None, || None, &[], dir, None,
+                &[], crate::copied::empty(), || None, || None, None, &[], dir, None,
                 CodeWrap::scoped(args.part_scope), args.hints, args.stream_key, opts,
             )
         }

@@ -453,6 +453,7 @@ fn view_scanned_inner(s: &dyn ops::UserMdOps, p: &Pal, a: ViewScannedArgs<'_>) -
         || chip_added.is_some_and(|a| a.has_raw)
         || md_src.contains("session-raw:");
     let link_opts = MarkdownLinkOpts {
+        copy_dir: None,
         check_can_open_session: true,
         instant_external: true,
         session: (!session.is_empty()).then(|| session.to_owned()),

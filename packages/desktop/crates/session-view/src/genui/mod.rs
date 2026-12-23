@@ -290,7 +290,7 @@ mod reply_ops {
             markdown_styled_wrap_split::<S>(
                 p, a.body, a.fade, a.live, a.animate, markdown_style(p, p.text, a.width), a.marks,
                 crate::copied::shared(self), || None, || Some(crate::images::md_media(self, a.session)),
-                a.chips, None, links, CodeWrap::of(self, a.seg_scope), None, None,
+                Some(self.session_directory(a.session).unwrap_or_default()), a.chips, None, links, CodeWrap::of(self, a.seg_scope), None, None,
                 SplitMarkdownOpts {
                     table_key: None,
                     code_index_offset: 0, diff_index_offset: 0,
