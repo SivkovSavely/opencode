@@ -114,7 +114,7 @@ export async function queuePayload(
     Schema.decodeUnknownSync(SessionQueueV1.Payload)(payload)
     return payload
   }
-  const payload = { kind, ...common, parts }
+  const payload = { kind, ...common, parts, ...(draft.format && { format: draft.format }) }
   Schema.decodeUnknownSync(SessionQueueV1.Payload)(payload)
   return payload
 }

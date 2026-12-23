@@ -66,6 +66,12 @@ function setup(
 }
 
 describe("createCompatibleApi", () => {
+  test("sends the selected structured format on the legacy prompt wire", async () => {
+    const { api, requests } = setup("v1")
+    const format = { type: "json_schema" as const, schema: { type: "object" }, retryCount: 2 }
+    await api.session.prompt({ sessionID: "ses_1", text: "continue", format })
+    expect(await requests[0]!.json()).toMatchObject({ format })
+  })
   test("preserves per-message selection and skill MIME on the legacy wire", async () => {
     const { api, requests } = setup("v1")
     const selection = { inheritActive: true, model: { providerID: "p", modelID: "m" }, variant: "high" }

@@ -41,6 +41,7 @@ export type PromptInputControls = {
 }
 
 export interface PromptInputProps {
+  format?: FollowupDraft["format"]
   class?: string
   composerCategory?: ComposerCategory
   state?: PromptInputState

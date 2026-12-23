@@ -515,6 +515,7 @@ const layer = Layer.effect(
           },
           variant: payload.variant,
           selection: payload.selection,
+          format: payload.format,
           parts: payload.parts.map((part, index) => ({ ...part, id: PartID.make(`prt_${queueID}_${index}`) })),
         },
         undefined,

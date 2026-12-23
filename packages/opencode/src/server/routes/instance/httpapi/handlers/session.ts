@@ -290,7 +290,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           catch: () => new HttpApiError.BadRequest({}),
         })
       }
-      yield* requireSession(ctx.params.sessionID)
+      const current = yield* requireSession(ctx.params.sessionID)
       if (ctx.query.limit === undefined || ctx.query.limit === 0) {
         return yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
       }
@@ -304,6 +304,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
       if (!page.cursor) return page.items
 
+      const structured = ctx.query.before ? undefined : yield* MessageV2.latestStructured(current.id, current.revert?.messageID)
+
       const request = yield* HttpServerRequest.HttpServerRequest
       // toURL() honors the Host + x-forwarded-proto headers, so the Link
       // header echoes the real origin instead of a hard-coded localhost.
@@ -312,7 +314,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       url.searchParams.set("before", page.cursor)
       return HttpServerResponse.jsonUnsafe(page.items, {
         headers: {
-          "Access-Control-Expose-Headers": "Link, X-Next-Cursor",
+          "Access-Control-Expose-Headers": "Link, X-Next-Cursor, X-Structured-Message",
+          ...(structured && { "X-Structured-Message": structured }),
           Link: `<${url.toString()}>; rel="next"`,
           "X-Next-Cursor": page.cursor,
         },

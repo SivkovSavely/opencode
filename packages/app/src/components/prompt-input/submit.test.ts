@@ -632,6 +632,20 @@ const model = {
 const control = { type: "variant" as const, variant: "low", content: "@variant:low", start: 0, end: 12 }
 const text = (content: string) => ({ type: "text" as const, content, start: 0, end: content.length })
 
+test("composer captures the selected format at submission and stops attaching it when unchecked", async () => {
+  params.id = "ses_structured"
+  const format = { type: "json_schema" as const, schema: { type: "object" }, retryCount: 2 }
+  let checked = true
+  const submit = createSubmit({ format: () => checked ? format : undefined })
+  const first = submit.handleSubmit(new Event("submit"))
+  checked = false
+  await first
+  expect(promptInputs[0]).toMatchObject({ format })
+  promptValue = [text("continue")]
+  await submit.handleSubmit(new Event("submit"))
+  expect(promptInputs[1]).not.toHaveProperty("format")
+})
+
 describe("pending model selection edits", () => {
   const workspace = { scope: ServerScope.local, directory: "/repo/main" }
   const saved = { providerID: "provider", modelID: "model" }

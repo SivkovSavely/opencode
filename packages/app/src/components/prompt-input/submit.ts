@@ -115,6 +115,7 @@ function createSubmissionRuntime() {
 }
 
 export type FollowupDraft = {
+  format?: import("@opencode-ai/sdk/v2").OutputFormatJsonSchema
   selection?: PromptSelection
   sessionID: string
   sessionDirectory: string
@@ -294,6 +295,7 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
 
     input.edit?.submitted(messageID)
     await input.api.prompt({
+      ...(input.draft.format && { format: input.draft.format }),
       sessionID: input.draft.sessionID,
       id: messageID,
       agent: input.draft.agent,
@@ -350,6 +352,7 @@ export async function sendFollowupDraft(input: FollowupSendInput) {
 }
 
 type PromptSubmitInput = {
+  format?: Accessor<FollowupDraft["format"]>
   prompt: ReturnType<typeof usePrompt>
   info: Accessor<{ id: string; directory?: string } | undefined>
   imageAttachments: Accessor<ImageAttachmentPart[]>
@@ -564,6 +567,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const sourceDirectorySync = sync()
     const draftDirectory = sourceSDK.directory
     const isNewSession = !params.id
+    const format = isNewSession ? undefined : structuredClone(unwrap(input.format?.()))
     const project = isNewSession ? sourceDirectorySync.project : undefined
     const projectID = project?.id
     const vcs = project?.vcs
@@ -775,6 +779,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         )
       : undefined
     const queueSignature = JSON.stringify([
+      format,
       currentPrompt,
       context,
       agent,
@@ -1157,6 +1162,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       await sessionApi.interrupt({ sessionID: session.id }).catch(() => {})
     }
     const draft: FollowupDraft = {
+      format,
       sessionID: session.id,
       sessionDirectory,
       prompt: clean.prompt,

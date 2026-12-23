@@ -86,6 +86,22 @@ function json<T>(response: HttpClientResponse.HttpClientResponse) {
 }
 
 describe("session messages endpoint", () => {
+  it.instance("points to the latest structured request outside the loaded page", () =>
+    Effect.gen(function* () {
+      const session = yield* sessionScoped
+      const sessions = yield* SessionNs.Service
+      const ids = yield* fill(session.id, 5)
+      const history = yield* sessions.messages({ sessionID: session.id })
+      for (const { info } of history.slice(0, 2)) {
+        if (info.role !== "user") throw new Error("Expected user")
+        yield* sessions.updateMessage({ ...info, format: new SessionV1.OutputFormatJsonSchema({
+          type: "json_schema", schema: { type: "object" }, retryCount: 0,
+        }) })
+      }
+      const page = yield* request(`/session/${session.id}/message?limit=2`)
+      expect(page.headers["x-structured-message"]).toBe(ids[1])
+    }),
+  )
   it.instance(
     "returns cursor headers for older pages",
     withoutWatcher(

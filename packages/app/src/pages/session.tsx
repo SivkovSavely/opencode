@@ -1,6 +1,7 @@
 import type { FilePart, Project, UserMessage, VcsFileDiff } from "@opencode-ai/sdk/v2"
 import { getFilename } from "@opencode-ai/core/util/path"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
+import { Checkbox } from "@opencode-ai/ui/checkbox"
 import { createQuery, skipToken, useMutation, useQueryClient } from "@tanstack/solid-query"
 import {
   batch,
@@ -561,6 +562,29 @@ export default function Page() {
   const sessionSync = timeline.resource
   const userMessages = timeline.userMessages
   const visibleUserMessages = timeline.visibleUserMessages
+  const [requireStructured, setRequireStructured] = createStore<Record<string, boolean>>({})
+  const localFormat = createMemo(() => visibleUserMessages().findLast((msg) => msg.format?.type === "json_schema")?.format)
+  const previousFormat = createQuery(() => {
+    const sessionID = params.id
+    const previous = sessionID && historyMore() && !localFormat() ? sync().session.history.structured(sessionID) : undefined
+    const revert = revertMessageID()
+    const messageID = previous && revert && previous >= revert ? undefined : previous
+    const client = sdk().client
+    return {
+      queryKey: ["structured-format", sessionKey(), messageID],
+      queryFn: sessionID && messageID
+        ? async () => {
+            const { data } = await client.session.message({ sessionID, messageID })
+            return data?.info.role === "user" ? data.info.format ?? null : null
+          }
+        : skipToken,
+    }
+  })
+  const structuredFormat = createMemo(() => {
+    const format = localFormat() ?? previousFormat.data
+    return format?.type === "json_schema" ? format : undefined
+  })
+  const selectedFormat = () => requireStructured[sessionKey()] ? structuredFormat() : undefined
 
   createEffect(() => {
     const tab = activeFileTab()
@@ -2260,52 +2284,65 @@ export default function Page() {
             <SessionComposerRegion
               controller={controller}
               promptInput={
-                <Show
-                  when={newSessionDesign()}
-                  fallback={
-                    <PromptInput
-                      composerCategory={params.id ? "session" : "draft"}
-                      controls={inputController()}
-                      ref={(el) => {
-                        inputRef = el
-                      }}
-                      newSessionWorktree={newSessionWorktree()}
-                      onNewSessionWorktreeReset={() => setStore("newSessionWorktree", "main")}
-                      onSubmit={() => {
-                        comments.clear()
-                        resumeScroll()
-                      }}
-                      edit={editingFollowup()}
-                      onEditLoaded={clearFollowupEdit}
-                      onManageQueue={manageQueue}
-                    />
-                  }
-                >
-                  {(_) => {
-                    const controller = usePromptInputV2Controller({
-                      get controls() {
-                        return inputController()
-                      },
-                      ref: (el) => {
-                        inputRef = el
-                      },
-                      get newSessionWorktree() {
-                        return newSessionWorktree()
-                      },
-                      onNewSessionWorktreeReset: () => setStore("newSessionWorktree", "main"),
-                      onSubmit: () => {
-                        comments.clear()
-                        resumeScroll()
-                      },
-                      get edit() {
-                        return editingFollowup()
-                      },
-                      onEditLoaded: clearFollowupEdit,
-                      onManageQueue: manageQueue,
-                    })
-                    return <PromptInputV2Composer controller={controller} borderUnderlay />
-                  }}
-                </Show>
+                <>
+                  <Show when={structuredFormat()}>
+                    <div class="px-2 py-1.5">
+                      <Checkbox checked={!!requireStructured[sessionKey()]} onChange={(value) => setRequireStructured(sessionKey(), value)}>
+                        {language.t("prompt.requireStructuredOutput")}
+                      </Checkbox>
+                    </div>
+                  </Show>
+                  <Show
+                    when={newSessionDesign()}
+                    fallback={
+                      <PromptInput
+                        format={selectedFormat()}
+                        composerCategory={params.id ? "session" : "draft"}
+                        controls={inputController()}
+                        ref={(el) => {
+                          inputRef = el
+                        }}
+                        newSessionWorktree={newSessionWorktree()}
+                        onNewSessionWorktreeReset={() => setStore("newSessionWorktree", "main")}
+                        onSubmit={() => {
+                          comments.clear()
+                          resumeScroll()
+                        }}
+                        edit={editingFollowup()}
+                        onEditLoaded={clearFollowupEdit}
+                        onManageQueue={manageQueue}
+                      />
+                    }
+                  >
+                    {(_) => {
+                      const controller = usePromptInputV2Controller({
+                        get format() {
+                          return selectedFormat()
+                        },
+                        get controls() {
+                          return inputController()
+                        },
+                        ref: (el) => {
+                          inputRef = el
+                        },
+                        get newSessionWorktree() {
+                          return newSessionWorktree()
+                        },
+                        onNewSessionWorktreeReset: () => setStore("newSessionWorktree", "main"),
+                        onSubmit: () => {
+                          comments.clear()
+                          resumeScroll()
+                        },
+                        get edit() {
+                          return editingFollowup()
+                        },
+                        onEditLoaded: clearFollowupEdit,
+                        onManageQueue: manageQueue,
+                      })
+                      return <PromptInputV2Composer controller={controller} borderUnderlay />
+                    }}
+                  </Show>
+                </>
               }
             />
           )

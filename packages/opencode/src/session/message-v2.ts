@@ -568,6 +568,25 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   }
 })
 
+export const latestStructured = Effect.fn("MessageV2.latestStructured")(function* (sessionID: SessionID, revert?: MessageID) {
+  const { db } = yield* Database.Service
+  const row = yield* db
+    .select({ id: MessageTable.id })
+    .from(MessageTable)
+    .where(and(
+      eq(MessageTable.session_id, sessionID),
+      SessionQueueMigration.visible,
+      revert ? lt(MessageTable.id, revert) : undefined,
+      sql`json_extract(${MessageTable.data}, '$.role') = 'user'`,
+      sql`json_extract(${MessageTable.data}, '$.format.type') = 'json_schema'`,
+    ))
+    .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  return row?.id
+})
+
 export function stream(sessionID: SessionID) {
   return readHistory(sessionID)
 }

@@ -158,6 +158,8 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   )
 
   for (const [id, tool] of Object.entries(tools)) {
+    // The response channel is request-scoped and already permission-filtered by resolveTools.
+    if (id === "StructuredOutput" && input.user.format?.type === "json_schema") continue
     if (context.hiddenTools.has(id) || (context.toolDescriptions && !Object.hasOwn(context.toolDescriptions, id))) {
       delete tools[id]
       continue

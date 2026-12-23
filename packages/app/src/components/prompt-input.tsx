@@ -1437,6 +1437,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   const { abort, handleSubmit } =
     props.submission ??
     createPromptSubmit({
+      format: () => props.format,
       prompt,
       info,
       imageAttachments,

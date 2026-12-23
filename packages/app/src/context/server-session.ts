@@ -53,6 +53,7 @@ type OptimisticItem = {
 }
 
 type MessagePage = {
+  structured?: string
   session: Message[]
   part: { id: string; part: Part[] }[]
   source?: SessionMessageInfo[]
@@ -339,6 +340,7 @@ export function createServerSession(
   const [meta, setMeta] = createStore({
     limit: {} as Record<string, number | undefined>,
     cursor: {} as Record<string, string | undefined>,
+    structured: {} as Record<string, string | undefined>,
     complete: {} as Record<string, boolean | undefined>,
     loading: {} as Record<string, boolean | undefined>,
     at: {} as Record<string, number | undefined>,
@@ -604,6 +606,7 @@ export function createServerSession(
         for (const sessionID of sessionIDs) {
           delete draft.limit[sessionID]
           delete draft.cursor[sessionID]
+          delete draft.structured[sessionID]
           delete draft.complete[sessionID]
           delete draft.loading[sessionID]
           delete draft.at[sessionID]
@@ -690,6 +693,7 @@ export function createServerSession(
       source: legacyMessageSource(items),
       sourceMode: before ? ("older" as const) : ("latest" as const),
       cursor: response.response.headers.get("x-next-cursor") ?? undefined,
+      structured: response.response.headers.get("x-structured-message") ?? undefined,
       complete: !response.response.headers.get("x-next-cursor"),
     }
   }
@@ -838,6 +842,7 @@ export function createServerSession(
       }
       setMeta("limit", sessionID, messages.length)
       setMeta("cursor", sessionID, merged.cursor)
+      if (page.sourceMode === "latest") setMeta("structured", sessionID, page.structured)
       setMeta("complete", sessionID, merged.complete)
       setMeta("at", sessionID, Date.now())
     })
@@ -1535,6 +1540,7 @@ export function createServerSession(
         !!meta.cursor[sessionID],
       loading: (sessionID: string) => meta.loading[sessionID] ?? false,
       cursor: (sessionID: string) => meta.cursor[sessionID],
+      structured: (sessionID: string) => meta.structured[sessionID],
       async loadMore(sessionID: string, count = historyMessagePageSize) {
         touch(sessionID)
         if (meta.loading[sessionID] || meta.complete[sessionID] || !meta.cursor[sessionID]) return false

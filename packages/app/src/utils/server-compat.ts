@@ -47,6 +47,7 @@ export type CompatibleApi = Omit<ServerApi, "session" | "permission"> & {
   readonly permission: CompatiblePermissionApi
 }
 type LegacyPrompt = {
+  format?: import("@opencode-ai/sdk/v2").OutputFormatJsonSchema
   selection?: PromptSelection
   agent?: string
   model?: { providerID: string; modelID: string }
@@ -215,6 +216,7 @@ function createV1Api(input: CompatibleInput): CompatibleApi {
       async prompt(value: SessionPromptInput & LegacyPrompt) {
         await legacy().session.promptAsync({
           sessionID: value.sessionID,
+          format: value.format,
           messageID: value.id ?? undefined,
           agent: value.agent,
           model: value.model,

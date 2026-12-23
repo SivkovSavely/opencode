@@ -568,6 +568,37 @@ describe("ProviderTransform.options - gpt-5 textVerbosity", () => {
     }
   })
 
+  test("a presentation allowlist cannot drop the requested structured response channel", async () => {
+    const schema = { type: "object" as const, properties: { answer: { type: "string" as const } } }
+    const tool = { description: "Return the answer", inputSchema: jsonSchema(schema) }
+    for (const disabled of [false, true]) {
+      const result = await Effect.runPromise(
+        LLMRequestPrep.prepare({
+          user: { format: { type: "json_schema", schema }, tools: { StructuredOutput: !disabled } } as never,
+          sessionID,
+          model: createGpt5Model("gpt-5.1"),
+          agent: { name: "test", options: {}, permission: [] } as never,
+          system: [],
+          messages: [],
+          tools: { StructuredOutput: tool, other: tool },
+          provider: { id: "openai", options: {} } as never,
+          auth: undefined,
+          plugin: {
+            trigger: (name: string, _input: unknown, output: { toolDescriptions?: Record<string, string> }) => {
+              if (name === "experimental.chat.system.transform") output.toolDescriptions = {}
+              return Effect.succeed(output)
+            },
+          } as never,
+          flags: { outputTokenMax: 32_000, client: "test" } as never,
+          isWorkflow: false,
+        }),
+      )
+      if (disabled) expect(result.tools.StructuredOutput).toBeUndefined()
+      if (!disabled) expect(result.tools.StructuredOutput.inputSchema).toBe(tool.inputSchema)
+      expect(result.tools.other).toBeUndefined()
+    }
+  })
+
   test("azure chat completions omit Responses-only reasoning options after variants merge", async () => {
     const model = {
       ...createGpt5Model("gpt-5.4"),

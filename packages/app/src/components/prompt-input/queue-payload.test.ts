@@ -27,6 +27,11 @@ const draft: FollowupDraft = {
 }
 
 describe("native queue payload", () => {
+  test("captures the selected response format only on opted-in prompts", async () => {
+    const format = { type: "json_schema" as const, schema: { type: "object" }, retryCount: 2 }
+    expect(await queuePayload({ ...draft, format })).toMatchObject({ format })
+    expect(await queuePayload(draft)).not.toHaveProperty("format")
+  })
   test("captures the same normalized files, mentions, comments, model and variant as prompts", async () => {
     const payload = await queuePayload(draft)
     expect(payload).toMatchObject({ kind: "prompt", agent: "build", model: draft.model, variant: "high" })

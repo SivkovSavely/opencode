@@ -254,6 +254,7 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
     return permission.isAutoAccepting(id, sdk().directory)
   })
   const submission = createPromptSubmit({
+    format: () => props.format,
     prompt,
     info,
     imageAttachments: attachments,

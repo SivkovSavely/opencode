@@ -590,6 +590,7 @@ export const dict = {
   "prompt.menu.context": "Context",
   "prompt.menu.shellCommand": "Shell command",
   "prompt.attachment.remove": "Remove attachment",
+  "prompt.requireStructuredOutput": "Require structured output",
   "prompt.action.send": "Send",
   "prompt.action.newline": "New line",
   "prompt.action.stop": "Stop",
