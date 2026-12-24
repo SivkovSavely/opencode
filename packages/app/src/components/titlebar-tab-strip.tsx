@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createRoot, createSignal, For, on, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { DragDropProvider, PointerSensor } from "@dnd-kit/solid"
 import { isSortable, useSortable } from "@dnd-kit/solid/sortable"
@@ -30,6 +30,7 @@ import { TabGroupMenu, TitlebarTabGroup } from "./titlebar-tab-group"
 import { startGroupDrag } from "./titlebar-tab-group-drag"
 import { draftTitle } from "./draft-title"
 import { tabSubtitle } from "./titlebar-tab-subtitle"
+import { createSessionTabState } from "./titlebar-tab-session"
 
 type RowProps = {
   grouped: boolean
@@ -125,19 +126,12 @@ function SessionTabEntry(
   const tabs = useTabs()
   const language = useLanguage()
   const sdk = createMemo(() => props.serverCtx()?.sdk ?? null)
-  const cachedSession = createMemo(() => props.serverCtx()?.sync.session.peek(props.tab.sessionId))
   const persisted = createMemo(() => tabs.info[props.id])
-  const [loadedSession] = createResource(
-    () => {
-      const ctx = props.serverCtx()
-      return ctx ? { id: props.tab.sessionId, ctx } : null
-    },
-    ({ id, ctx }) => ctx.sync.session.resolve(id).catch(() => undefined),
+  const { session, visible } = createSessionTabState(
+    () => props.serverCtx()?.sync.session,
+    () => props.tab.sessionId,
+    () => persisted()?.title,
   )
-  const session = createMemo(() => cachedSession() ?? loadedSession())
-  const missingSession = createMemo(() => !!props.serverCtx() && !loadedSession.loading && !session())
-  const visible = createMemo(() => !!session() || missingSession() || !!persisted()?.title)
-  let prefetched = false
 
   const rename = async (title: string) => {
     const value = session()
@@ -161,24 +155,6 @@ function SessionTabEntry(
   createEffect(() => props.onVisibleChange(visible()))
   createEffect(() => props.onSession?.(session()))
   onCleanup(() => props.onSession?.(undefined))
-
-  createEffect(() => {
-    const ctx = props.serverCtx()
-    const value = session()
-    if (!ctx || !value || prefetched) return
-    prefetched = true
-    createRoot((dispose) => {
-      try {
-        void ctx.sync
-          .ensureDirSyncContext(value.directory)
-          .session.sync(value.id)
-          .catch(() => {})
-          .finally(dispose)
-      } catch {
-        dispose()
-      }
-    })
-  })
 
   createEffect(() => {
     const value = session()
@@ -206,7 +182,7 @@ function SessionTabEntry(
         orientation={props.orientation}
         content={props.content}
         session={session}
-        fallbackTitle={persisted()?.title ?? (missingSession() ? language.t("session.tab.unknown") : undefined)}
+        fallbackTitle={persisted()?.title ?? language.t("session.tab.unknown")}
         fallbackDirectory={persisted()?.directory}
         onRename={rename}
         onNavigate={props.onNavigate}

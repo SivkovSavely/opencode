@@ -80,6 +80,7 @@ describe("bootstrapDirectory", () => {
   test("uses legacy MCP endpoints while refreshing a v1 directory", async () => {
     const legacyConfigReads: string[] = []
     const mcpReads: string[] = []
+    const sessions: string[] = []
     const [store, setStore] = directoryState()
 
     const completion = bootstrapDirectory({
@@ -131,7 +132,9 @@ describe("bootstrapDirectory", () => {
       store,
       setStore,
       vcsCache: { setStore() {} } as unknown as VcsCache,
-      loadSessions() {},
+      loadSessions(directory) {
+        sessions.push(directory)
+      },
       translate: (key) => key,
       queryClient: new QueryClient(),
       protocol: Promise.resolve("v1"),
@@ -143,6 +146,7 @@ describe("bootstrapDirectory", () => {
 
     expect(store.status).toBe("complete")
     expect(legacyConfigReads).toEqual(["directory"])
+    expect(sessions).toEqual(["/project"])
     expect(mcpReads.sort()).toEqual(["command", "resource", "status"])
   })
 

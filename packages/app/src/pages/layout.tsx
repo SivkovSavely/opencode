@@ -203,7 +203,6 @@ export default function LegacyLayout(props: ParentProps) {
     active: () => state.hoverProject,
     el: () => state.nav?.querySelector<HTMLElement>("[data-component='sidebar-rail']") ?? state.nav,
     onActivate: (directory) => {
-      serverSync().child(directory)
       setState("hoverProject", directory)
     },
   })
@@ -621,7 +620,7 @@ export default function LegacyLayout(props: ParentProps) {
 
     const result: Session[] = []
     for (const dir of dirs) {
-      const [dirStore] = serverSync().child(dir, { bootstrap: true, priority: dir === currentDir() })
+      const [dirStore] = serverSync().child(dir, { bootstrap: false })
       const dirSessions = sortedRootSessions(dirStore, now)
       result.push(...dirSessions)
     }
@@ -776,21 +775,6 @@ export default function LegacyLayout(props: ParentProps) {
       if (prev) prefetchSession(prev, offset === 1 ? "high" : "low")
     }
   }
-
-  createEffect(() => {
-    const sessions = currentSessions()
-    if (sessions.length === 0) return
-
-    const index = params.id ? sessions.findIndex((s) => s.id === params.id) : 0
-    if (index === -1) return
-
-    if (!params.id) {
-      const first = sessions[index]
-      if (first) prefetchSession(first, "high")
-    }
-
-    warm(sessions, index)
-  })
 
   function navigateSessionByOffset(offset: number) {
     const sessions = currentSessions()
@@ -1704,31 +1688,32 @@ export default function LegacyLayout(props: ParentProps) {
   const side = createMemo(() => Math.max(layout.sidebar.width(), 244))
   const panel = createMemo(() => Math.max(side() - 64, 0))
 
-  const loadedSessionDirs = new Set<string>()
-
-  createEffect(
-    on(
-      visibleSessionDirs,
-      (dirs) => {
-        if (dirs.length === 0) {
-          loadedSessionDirs.clear()
-          return
+  createEffect(() => {
+    const sync = serverSync()
+    const dirs = new Set(visibleSessionDirs())
+    const preview = hoverProjectData()
+    if (preview) {
+      dirs.add(preview.worktree)
+      if (preview.vcs === "git" && layout.sidebar.workspaces(preview.worktree)()) {
+        for (const dir of workspaceIds(preview)) {
+          if (layout.sidebar.opened() || store.workspaceExpanded[dir]) dirs.add(dir)
         }
+      }
+    }
 
-        const next = new Set(dirs)
-        for (const directory of next) {
-          if (loadedSessionDirs.has(directory)) continue
-          void serverSync().project.loadSessions(directory)
-        }
-
-        loadedSessionDirs.clear()
-        for (const directory of next) {
-          loadedSessionDirs.add(directory)
-        }
-      },
-      { defer: true },
-    ),
-  )
+    // Let the active route go first. Stop walking stale sidebar lists on navigation.
+    const active = currentDir()
+    let cancelled = false
+    onCleanup(() => (cancelled = true))
+    const load = async () => {
+      if (dirs.delete(active)) await sync.project.loadSessions(active)
+      for (const dir of dirs) {
+        if (cancelled) return
+        await sync.project.loadSessions(dir)
+      }
+    }
+    void untrack(load)
+  })
 
   function handleDragStart(event: unknown) {
     const id = getDraggableId(event)
