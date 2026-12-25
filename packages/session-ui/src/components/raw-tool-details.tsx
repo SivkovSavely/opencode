@@ -462,7 +462,7 @@ function DeferredRawDetails(props: { render: () => JSX.Element }) {
 }
 
 function RawSection(props: { label: string; ariaLabel: string; content: () => JSX.Element }) {
-  const [state, setState] = createStore({ open: false })
+  const [state, setState] = createStore({ open: true })
   return (
     <Collapsible
       variant="ghost"

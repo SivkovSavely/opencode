@@ -24,18 +24,21 @@ test("shows the exact denied shell request before the error and preserves its co
   })
   const wrapper = page.locator(`[data-timeline-part-id="${shellID}"]`)
   const trigger = wrapper.locator('[data-slot="collapsible-trigger"]').first()
+  await expect(trigger).toHaveAttribute("aria-expanded", "false")
   await trigger.click()
 
   const raw = wrapper.locator('[data-component="raw-tool-details"]')
   const request = raw.getByRole("button", { name: "Request" })
   const response = raw.getByRole("button", { name: "Response" })
+  await expect(request).toHaveAttribute("aria-expanded", "true")
+  await expect(response).toHaveAttribute("aria-expanded", "true")
+  await request.click()
   await expect(request).toHaveAttribute("aria-expanded", "false")
-  await expect(response).toHaveAttribute("aria-expanded", "false")
+  await expect(response).toHaveAttribute("aria-expanded", "true")
   await request.click()
   expect(JSON.parse(await raw.locator('[aria-label="Request"][data-slot="raw-tool-details-body"]').innerText())).toEqual({
     command,
   })
-  await response.click()
   expect(
     JSON.parse(await raw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]').innerText()),
   ).toEqual({ error })
@@ -76,9 +79,8 @@ test("keeps shell output and live raw details together", async ({ page }) => {
   const response = raw.locator('[data-slot="collapsible-trigger"]').nth(1)
   await expect(wrapper.locator('[data-component="bash-output"]')).toContainText(command)
   await expect(request).toBeVisible()
-  await request.click()
   expect(JSON.parse(await raw.locator('[data-slot="raw-tool-details-body"]').first().innerText())).toEqual({ command })
-  await response.click()
+  await expect(response).toHaveAttribute("aria-expanded", "true")
   await expect(raw.locator('[data-slot="raw-tool-details-empty"]')).toBeVisible()
 
   await timeline.send(
@@ -105,12 +107,11 @@ test("opens a running non-shell request and updates its response when complete",
 
   const raw = wrapper.locator('[data-component="raw-tool-details"]')
   await expect(raw).toBeVisible()
-  await raw.locator('[data-slot="collapsible-trigger"]').nth(0).click()
   expect(JSON.parse(await raw.locator('[aria-label="Request"][data-slot="raw-tool-details-body"]').innerText())).toEqual(
     input,
   )
   const response = raw.locator('[data-slot="collapsible-trigger"]').nth(1)
-  await response.click()
+  await expect(response).toHaveAttribute("aria-expanded", "true")
   await expect(raw.locator('[data-slot="raw-tool-details-empty"]')).toBeVisible()
 
   await timeline.send(partUpdated(toolPart(fetchID, "webfetch", "completed", input, { output })), 300)
@@ -210,7 +211,6 @@ test("keeps Task navigation independent from expandable raw details", async ({ p
   await expect(details).toHaveAttribute("aria-expanded", "true")
   await expect(page).toHaveURL(new RegExp(`/session/${sessionID}$`))
   const raw = wrapper.locator('[data-component="raw-tool-details"]')
-  await raw.getByRole("button", { name: "Request" }).click()
   expect(JSON.parse(await raw.locator('[aria-label="Request"][data-slot="raw-tool-details-body"]').innerText())).toEqual(
     input,
   )
@@ -259,9 +259,7 @@ test("keeps raw details and child navigation on failed Task cards", async ({ pag
   const trigger = wrapper.locator('[data-slot="collapsible-trigger"]').first()
   await trigger.click()
   const raw = wrapper.locator('[data-component="raw-tool-details"]')
-  await raw.getByRole("button", { name: "Request" }).click()
   expect(JSON.parse(await raw.locator('[data-slot="raw-tool-details-body"]').first().innerText())).toEqual(input)
-  await raw.getByRole("button", { name: "Response" }).click()
   expect(JSON.parse(await raw.locator('[data-slot="raw-tool-details-body"]').last().innerText())).toEqual({
     error: "Error: Subagent execution failed",
   })
@@ -280,11 +278,9 @@ test("exposes raw request and response for generic MCP tools", async ({ page }) 
   const wrapper = page.locator(`[data-timeline-part-id="${toolID}"]`)
   await wrapper.locator('[data-slot="collapsible-trigger"]').first().click()
   const raw = wrapper.locator('[data-component="raw-tool-details"]')
-  await raw.getByRole("button", { name: "Request" }).click()
   expect(JSON.parse(await raw.locator('[aria-label="Request"][data-slot="raw-tool-details-body"]').innerText())).toEqual(
     input,
   )
-  await raw.getByRole("button", { name: "Response" }).click()
   await expect(raw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')).toHaveText("ok")
   await timeline.settle()
 })
@@ -423,13 +419,11 @@ test("formats structured raw strings only on request and keeps request and respo
   const xmlTool = page.locator(`[data-timeline-part-id="${xmlID}"]`)
   await xmlTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const xmlRaw = xmlTool.locator('[data-component="raw-tool-details"]')
-  await xmlRaw.getByRole("button", { name: "Request" }).click()
   const requestBody = xmlRaw.locator('[aria-label="Request"][data-slot="raw-tool-details-body"]')
   await expect(requestBody).toHaveText(request)
   await xmlRaw.getByRole("button", { name: "Format JSON" }).click()
   await expect(requestBody).toHaveText('{\n  "query": "raw request",\n  "count": 2\n}')
 
-  await xmlRaw.getByRole("button", { name: "Response" }).click()
   const xmlBody = xmlRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')
   const xmlValue = xmlRaw.locator('[data-slot="raw-tool-details-value"]').nth(1)
   await expect(xmlBody).toHaveText(xml)
@@ -446,7 +440,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const jsonTool = page.locator(`[data-timeline-part-id="${jsonID}"]`)
   await jsonTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const jsonRaw = jsonTool.locator('[data-component="raw-tool-details"]')
-  await jsonRaw.getByRole("button", { name: "Response" }).click()
   const jsonBody = jsonRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')
   const jsonValue = jsonRaw.locator('[data-slot="raw-tool-details-value"]')
   await expect(jsonBody).toHaveText(json)
@@ -461,7 +454,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const textTool = page.locator(`[data-timeline-part-id="${textID}"]`)
   await textTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const textRaw = textTool.locator('[data-component="raw-tool-details"]')
-  await textRaw.getByRole("button", { name: "Response" }).click()
   await expect(textRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')).toHaveText(
     "plain text response",
   )
@@ -470,14 +462,12 @@ test("formats structured raw strings only on request and keeps request and respo
   const mixedTool = page.locator(`[data-timeline-part-id="${mixedID}"]`)
   await mixedTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const mixedRaw = mixedTool.locator('[data-component="raw-tool-details"]')
-  await mixedRaw.getByRole("button", { name: "Response" }).click()
   await expect(mixedRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')).toHaveText(mixed)
   await expect(mixedRaw.getByRole("button", { name: /Format (JSON|XML)/ })).toHaveCount(0)
 
   const whitespaceTool = page.locator(`[data-timeline-part-id="${whitespaceID}"]`)
   await whitespaceTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const whitespaceRaw = whitespaceTool.locator('[data-component="raw-tool-details"]')
-  await whitespaceRaw.getByRole("button", { name: "Response" }).click()
   await expect(whitespaceRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')).toHaveText(
     "<p> <b>x</b> </p>",
   )
@@ -486,7 +476,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const elementOnlyTool = page.locator(`[data-timeline-part-id="${elementOnlyID}"]`)
   await elementOnlyTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const elementOnlyRaw = elementOnlyTool.locator('[data-component="raw-tool-details"]')
-  await elementOnlyRaw.getByRole("button", { name: "Response" }).click()
   const elementOnlyBody = elementOnlyRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')
   await expect(elementOnlyBody).toHaveText("<p><a/><b/></p>")
   await expect(elementOnlyRaw.getByRole("button", { name: "Format XML" })).toBeVisible()
@@ -496,7 +485,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const nestedTool = page.locator(`[data-timeline-part-id="${nestedID}"]`)
   await nestedTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const nestedRaw = nestedTool.locator('[data-component="raw-tool-details"]')
-  await nestedRaw.getByRole("button", { name: "Response" }).click()
   const nestedBody = nestedRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')
   await expect(nestedRaw.getByRole("button", { name: "Format XML" })).toBeVisible()
   await nestedRaw.getByRole("button", { name: "Format XML" }).click()
@@ -505,7 +493,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const skillResultsTool = page.locator(`[data-timeline-part-id="${skillResultsID}"]`)
   await skillResultsTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const skillResultsRaw = skillResultsTool.locator('[data-component="raw-tool-details"]')
-  await skillResultsRaw.getByRole("button", { name: "Response" }).click()
   const skillResultsBody = skillResultsRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')
   await expect(skillResultsRaw.getByRole("button", { name: "Format XML" })).toBeVisible()
   await skillResultsRaw.getByRole("button", { name: "Format XML" }).click()
@@ -516,13 +503,11 @@ test("formats structured raw strings only on request and keeps request and respo
   const parserErrorTool = page.locator(`[data-timeline-part-id="${parserErrorID}"]`)
   await parserErrorTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const parserErrorRaw = parserErrorTool.locator('[data-component="raw-tool-details"]')
-  await parserErrorRaw.getByRole("button", { name: "Response" }).click()
   await expect(parserErrorRaw.getByRole("button", { name: "Format XML" })).toBeVisible()
 
   const namespacedParserErrorTool = page.locator(`[data-timeline-part-id="${namespacedParserErrorID}"]`)
   await namespacedParserErrorTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const namespacedParserErrorRaw = namespacedParserErrorTool.locator('[data-component="raw-tool-details"]')
-  await namespacedParserErrorRaw.getByRole("button", { name: "Response" }).click()
   const namespacedParserErrorBody = namespacedParserErrorRaw.locator(
     '[aria-label="Response"][data-slot="raw-tool-details-body"]',
   )
@@ -534,7 +519,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const mozillaParserErrorTool = page.locator(`[data-timeline-part-id="${mozillaParserErrorID}"]`)
   await mozillaParserErrorTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const mozillaParserErrorRaw = mozillaParserErrorTool.locator('[data-component="raw-tool-details"]')
-  await mozillaParserErrorRaw.getByRole("button", { name: "Response" }).click()
   const mozillaParserErrorBody = mozillaParserErrorRaw.locator(
     '[aria-label="Response"][data-slot="raw-tool-details-body"]',
   )
@@ -547,7 +531,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const simpleParserErrorTool = page.locator(`[data-timeline-part-id="${simpleParserErrorID}"]`)
   await simpleParserErrorTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const simpleParserErrorRaw = simpleParserErrorTool.locator('[data-component="raw-tool-details"]')
-  await simpleParserErrorRaw.getByRole("button", { name: "Response" }).click()
   const simpleParserErrorBody = simpleParserErrorRaw.locator(
     '[aria-label="Response"][data-slot="raw-tool-details-body"]',
   )
@@ -558,19 +541,16 @@ test("formats structured raw strings only on request and keeps request and respo
   const svgTextTool = page.locator(`[data-timeline-part-id="${svgTextID}"]`)
   await svgTextTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const svgTextRaw = svgTextTool.locator('[data-component="raw-tool-details"]')
-  await svgTextRaw.getByRole("button", { name: "Response" }).click()
   await expect(svgTextRaw.getByRole("button", { name: /Format (JSON|XML)/ })).toHaveCount(0)
 
   const xhtmlTextTool = page.locator(`[data-timeline-part-id="${xhtmlTextID}"]`)
   await xhtmlTextTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const xhtmlTextRaw = xhtmlTextTool.locator('[data-component="raw-tool-details"]')
-  await xhtmlTextRaw.getByRole("button", { name: "Response" }).click()
   await expect(xhtmlTextRaw.getByRole("button", { name: /Format (JSON|XML)/ })).toHaveCount(0)
 
   const invalidXMLTool = page.locator(`[data-timeline-part-id="${invalidXMLID}"]`)
   await invalidXMLTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const invalidXMLRaw = invalidXMLTool.locator('[data-component="raw-tool-details"]')
-  await invalidXMLRaw.getByRole("button", { name: "Response" }).click()
   await expect(invalidXMLRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')).toHaveText(
     "<root><child></root>",
   )
@@ -579,7 +559,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const commentedInvalidXMLTool = page.locator(`[data-timeline-part-id="${commentedInvalidXMLID}"]`)
   await commentedInvalidXMLTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const commentedInvalidXMLRaw = commentedInvalidXMLTool.locator('[data-component="raw-tool-details"]')
-  await commentedInvalidXMLRaw.getByRole("button", { name: "Response" }).click()
   await expect(
     commentedInvalidXMLRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]'),
   ).toHaveText(commentedInvalidXML)
@@ -588,7 +567,6 @@ test("formats structured raw strings only on request and keeps request and respo
   const invalidParserErrorXMLTool = page.locator(`[data-timeline-part-id="${invalidParserErrorXMLID}"]`)
   await invalidParserErrorXMLTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const invalidParserErrorXMLRaw = invalidParserErrorXMLTool.locator('[data-component="raw-tool-details"]')
-  await invalidParserErrorXMLRaw.getByRole("button", { name: "Response" }).click()
   await expect(
     invalidParserErrorXMLRaw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]'),
   ).toHaveText("<root><parsererror></root>")
@@ -602,7 +580,6 @@ test("formats structured raw strings only on request and keeps request and respo
     const tool = page.locator(`[data-timeline-part-id="${id}"]`)
     await tool.locator('[data-slot="collapsible-trigger"]').first().click()
     const raw = tool.locator('[data-component="raw-tool-details"]')
-    await raw.getByRole("button", { name: "Response" }).click()
     await expect(raw.locator('[aria-label="Response"][data-slot="raw-tool-details-body"]')).toHaveText(source)
     await expect(raw.getByRole("button", { name: /Format (JSON|XML)/ })).toHaveCount(0)
   }
@@ -610,13 +587,11 @@ test("formats structured raw strings only on request and keeps request and respo
   const runningTool = page.locator(`[data-timeline-part-id="${runningID}"]`)
   await runningTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const runningRaw = runningTool.locator('[data-component="raw-tool-details"]')
-  await runningRaw.getByRole("button", { name: "Request" }).click()
   await expect(runningRaw.getByRole("button", { name: "Format JSON" })).toBeVisible()
 
   const pendingTool = page.locator(`[data-timeline-part-id="${pendingID}"]`)
   await pendingTool.locator('[data-slot="collapsible-trigger"]').first().click()
   const pendingRaw = pendingTool.locator('[data-component="raw-tool-details"]')
-  await pendingRaw.getByRole("button", { name: "Request" }).click()
   await expect(pendingRaw.getByRole("button", { name: /Format (JSON|XML)/ })).toHaveCount(0)
   await timeline.settle()
 })
@@ -665,7 +640,7 @@ test("keeps raw details available for WebSearch, Skill, Question, and grouped co
   await item.locator('[data-slot="collapsible-trigger"]').first().click()
   await expect(item.locator('[data-component="raw-tool-details"]')).toBeVisible()
   const rawRequest = item.locator('[data-component="raw-tool-details"] [data-slot="collapsible-trigger"]').first()
-  await rawRequest.click()
+  await expect(rawRequest).toHaveAttribute("aria-expanded", "true")
   expect(
     JSON.parse(await item.locator('[data-slot="raw-tool-details-body"]').first().innerText()),
   ).toEqual({ path: "src" })
