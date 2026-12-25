@@ -9,7 +9,7 @@ import { ServerEvent } from "@opencode-ai/schema/server-event"
 import { Installation } from "@/installation"
 import { GlobalProjectList } from "@/server/global-project-list"
 import { disposeAllInstancesAndEmitGlobalDisposed, reloadConfig } from "@/server/global-lifecycle"
-import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { InstallationRevision, InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Cause, Effect, Option, Queue } from "effect"
 import * as Stream from "effect/Stream"
 import { HttpServerResponse } from "effect/unstable/http"
@@ -137,7 +137,7 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
     )
 
     const health = Effect.fn("GlobalHttpApi.health")(function* () {
-      return { healthy: true as const, version: InstallationVersion }
+      return { healthy: true as const, version: InstallationVersion, revision: InstallationRevision ?? "unknown" }
     })
 
     const event = Effect.fn("GlobalHttpApi.event")(function* () {

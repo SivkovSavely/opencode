@@ -378,6 +378,10 @@ export type AssistantMessage = {
     }
   }
   structured?: unknown
+  watchNotifications?: Array<{
+    synthetic: true
+    text: string
+  }>
   variant?: string
   finish?: string
 }
@@ -8256,6 +8260,7 @@ export type GlobalHealthResponses = {
   200: {
     healthy: true
     version: string
+    revision: string
   }
 }
 
