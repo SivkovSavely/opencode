@@ -2,6 +2,8 @@ import { expect } from "bun:test"
 import { randomUUID } from "node:crypto"
 import { Context, Effect, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -31,11 +33,12 @@ it.live("session_control sends the selected model variant to the provider", () =
       git: true,
       config: {
         ...config,
-        model: "test/test-model",
+        model: "test/fallback",
         provider: {
           test: {
             ...config.provider.test,
             models: {
+              fallback: { ...config.provider.test.models["test-model"], id: "fallback" },
               "test-model": {
                 ...config.provider.test.models["test-model"],
                 variants: { low: { reasoningEffort: "low" }, high: { reasoningEffort: "high" } },
@@ -69,7 +72,10 @@ it.live("session_control sends the selected model variant to the provider", () =
         const sessions = yield* Session.Service
         const prompt = yield* SessionPrompt.Service
         const registry = yield* ToolRegistry.Service
-        const caller = yield* sessions.create({ title: "controller" })
+        const caller = yield* sessions.create({
+          title: "controller",
+          model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("test-model"), variant: "high" },
+        })
         const tool = (yield* registry.all()).find((item) => item.id === "session_control")
         if (!tool) throw new Error("session_control is not registered")
         const ctx: Tool.Context = {
@@ -84,6 +90,8 @@ it.live("session_control sends the selected model variant to the provider", () =
           ask: () => Effect.void,
         }
         for (const [index, selection] of [
+          { model: undefined, variant: undefined, expected: "high" },
+          { model: undefined, variant: "low", expected: "low" },
           { model: "test/test-model#low", variant: undefined, expected: "low" },
           { model: "test/test-model#low", variant: "high", expected: "high" },
         ].entries()) {
@@ -102,6 +110,11 @@ it.live("session_control sends the selected model variant to the provider", () =
             )).output,
           )
           const id = SessionID.make(result.sessionID)
+          expect((yield* sessions.get(id)).model).toMatchObject({
+            providerID: "test",
+            id: "test-model",
+            variant: selection.expected,
+          })
           const request = yield* pollWithTimeout(
             llm.inputs.pipe(
               Effect.map((inputs) =>

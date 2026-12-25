@@ -387,7 +387,15 @@ export const SessionControlTool = Tool.define(
               const agent = params.agent && !prior ? yield* agents.get(params.agent) : undefined
               if (params.agent && !prior && !agent) throw new Error("Agent is unavailable in the target directory")
               const reference =
-                params.model !== undefined ? ModelReference.parse(params.model, params.variant) : undefined
+                params.model !== undefined
+                  ? ModelReference.parse(params.model, params.variant)
+                  : params.action === "create" && caller.model
+                    ? {
+                        providerID: caller.model.providerID,
+                        modelID: caller.model.id,
+                        variant: params.variant ?? caller.model.variant,
+                      }
+                    : undefined
               const variant = reference?.variant ?? params.variant
               const selection = {
                 agent: params.agent,
