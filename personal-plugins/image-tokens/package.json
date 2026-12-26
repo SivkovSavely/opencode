@@ -1,0 +1,6 @@
+{
+  "name": "personal-image-tokens",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./tui.js" }
+}
