@@ -21,6 +21,42 @@ const model = Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.
 const build = Agent.defaultID
 
 describe("toLLMMessages", () => {
+  test.each([
+    ["subagent", "aborted", "ses_child", true],
+    ["subagent", "aborted", undefined, false],
+    ["subagent", "aborted", "ses_bad id", false],
+    ["subagent", "unknown", "ses_child", false],
+    ["shell", "aborted", "ses_child", false],
+  ] as const)("resume guidance for %s %s with metadata ID %s", (name, type, sessionID, resume) => {
+    const message = "Tool execution interrupted (sessionID: ses_child)"
+    const tool = SessionMessage.AssistantTool.make({
+      type: "tool",
+      id: "call",
+      name,
+      state: SessionMessage.ToolStateError.make({
+        status: "error",
+        input: { sessionID: "ses_input" },
+        metadata: sessionID ? { sessionID } : {},
+        error: { type, message },
+      }),
+      time: { created, ran: created, completed: created },
+    })
+    const assistant = SessionMessage.Assistant.make({
+      id: id("cancelled"),
+      type: "assistant",
+      agent: build,
+      model,
+      content: [tool],
+      finish: "error",
+      time: { created, completed: created },
+    })
+    const result = toLLMMessages([assistant], model)[1]?.content
+    const text = resume
+      ? expect.stringMatching(/\(sessionID: ses_child\)\. The subagent may have made progress.*If still needed.*resume.*sessionID.*subagent/)
+      : message
+    expect(result).toMatchObject([{ result: { value: { error: { type, message: text } } } }])
+  })
+
   test("background user shells enter model context only through their completion notification", () => {
     const shell = SessionMessage.Shell.make({
       id: id("background-shell"),

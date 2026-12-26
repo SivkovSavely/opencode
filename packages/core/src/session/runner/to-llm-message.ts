@@ -225,10 +225,24 @@ const toolResult = (tool: SessionMessage.AssistantTool, native: NativeMetadata |
     })
   }
   if (tool.state.status === "error") {
+    const error = tool.state.error
+    const id = tool.state.metadata?.sessionID
+    const tag =
+      tool.name === "subagent" && error.type === "aborted" && typeof id === "string" && /^ses_[\w-]+$/.test(id)
+        ? `(sessionID: ${id})`
+        : undefined
     return ToolResultPart.make({
       id: tool.id,
       name: tool.name,
-      result: { error: tool.state.error, content: tool.state.content ?? [] },
+      result: {
+        error: tag
+          ? {
+              ...error,
+              message: `${error.message}${error.message.includes(tag) ? "" : ` ${tag}`}. The subagent may have made progress. If still needed, resume it by passing this sessionID to the subagent tool.`,
+            }
+          : error,
+        content: tool.state.content ?? [],
+      },
       resultType: "error",
       providerExecuted: tool.executed,
       native,
