@@ -1,0 +1,58 @@
+# Personal plugins for OpenCode v2.6.7
+
+Opt in by merging only the entries you want into each file's `plugins` array.
+Replace `/path/to/opencode` with the absolute checkout path on the machine
+running that component. Remove an entry to opt out.
+
+## TUI: `cli.json`
+
+Use package directories. The TUI resolves each package's `./tui` export.
+
+```json
+{
+  "plugins": [
+    { "package": "/path/to/opencode/personal-plugins/bookmarks", "options": { "namespace": "local" } },
+    { "package": "/path/to/opencode/personal-plugins/model-catalog", "options": { "namespace": "local" } },
+    "/path/to/opencode/personal-plugins/queue",
+    "/path/to/opencode/personal-plugins/server-version",
+    "/path/to/opencode/personal-plugins/tool-inspector",
+    "/path/to/opencode/personal-plugins/transcript-search",
+    "/path/to/opencode/personal-plugins/subagent-search",
+    "/path/to/opencode/personal-plugins/shellgrep",
+    "/path/to/opencode/personal-plugins/image-tokens",
+    "/path/to/opencode/personal-plugins/dcp"
+  ]
+}
+```
+
+- Bookmarks and model catalog require `options.namespace`. Choose a stable name unique to each server matching `^[a-z0-9][a-z0-9_-]{0,63}$`. Both plugins can share it.
+- Queue manages pending inbox items. Server version and tool inspector are TUI commands, not server plugins.
+- Transcript and subagent searches cover recent sessions; shellgrep scans bounded shell output in the current session. Results can be partial.
+- Image tokens estimates usage from pixel dimensions for supported models, not actual billed usage.
+
+## Server: `opencode.json`
+
+Use directories. The first two resolve to `index.js`; DCP exports `./server`.
+
+```json
+{
+  "plugins": [
+    {
+      "package": "/path/to/opencode/personal-plugins/tool-customization",
+      "options": {
+        "agents": {
+          "plan": { "hide": ["bash"], "descriptions": { "read": "Inspect a file" } }
+        }
+      }
+    },
+    "/path/to/opencode/personal-plugins/hang-diagnostics",
+    "/path/to/opencode/personal-plugins/dcp"
+  ]
+}
+```
+
+- Tool customization needs `options.agents` keyed by exact agent IDs to have any effect. Omit `allow` to keep all tools or use `allow: []` to keep none. `hide` wins. Rules change request-local tool definitions, not permissions.
+- Hang diagnostics stays off unless the server starts with `OPENCODE_HANG_DIAGNOSTICS=1`. It writes diagnostics under the system temporary directory.
+- Enable DCP in **both files**. It only displays existing snapshots for sessions in the current location; it neither prunes nor measures live usage. The Linux server reads files up to 8 MiB from `$XDG_DATA_HOME/opencode/storage/plugin/dcp/<sessionID>.json` (`XDG_DATA_HOME` defaults to `~/.local/share`).
+
+Do not register `managed-workqueue`, `queue/solid.fixture.js` or `*.test.js`. They are fixtures and tests, not plugin entry points.
