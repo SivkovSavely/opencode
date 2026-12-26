@@ -1,0 +1,6 @@
+{
+  "name": "personal-server-version",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./tui.js" }
+}
