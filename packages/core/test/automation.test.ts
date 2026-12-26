@@ -50,6 +50,7 @@ import { Skill } from "@opencode/core/skill"
 import { Config } from "@opencode/core/config"
 import { Workspace } from "@opencode/core/workspace"
 import { Document, Info } from "@opencode/schema/config"
+import { advance } from "./lib/clock"
 import { testEffect } from "./lib/effect"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
@@ -1843,6 +1844,82 @@ describe("Automation", () => {
       expect(iso(updated.nextDueAt)).toBe(new Date(3 * 60_000 + 60 * 60_000).toISOString())
       const { db } = yield* Database.Service
       expect(yield* SessionInbox.find(db, messageID(automation, 3))).toMatchObject({ payload: { text: "poll" } })
+    }),
+  )
+
+  const behindWatches = (position: { agent: Agent.ID } | null) =>
+    Effect.gen(function* () {
+      const automations = yield* setup()
+      const { db } = yield* Database.Service
+      for (const n of Array.from({ length: 9 }, (_, i) => i)) {
+        const timer = yield* automations.create({
+          sessionID,
+          name: `invalid ${n}`,
+          trigger: every("1 minute"),
+          action: prompt("invalid"),
+        })
+        // Keep the stale timer due time even when the watch has a valid position.
+        yield* db
+          .update(AutomationTable)
+          .set({ trigger: { type: "event", server: "ci", event: "build.changed" }, event_position: position })
+          .where(eq(AutomationTable.id, timer.id))
+          .run()
+          .pipe(Effect.orDie)
+      }
+      expect(yield* automations.list()).toHaveLength(position ? 9 : 0)
+      const valid = yield* automations.create({
+        sessionID,
+        name: "valid",
+        trigger: { type: "at", at: "in 2 minutes" },
+        action: prompt("valid"),
+      })
+      yield* TestClock.adjust("2 minutes")
+      const runner = yield* Effect.forkChild(automations.run)
+      yield* advance(() => wakes.includes(sessionID))
+      yield* automations.get(valid.id).pipe(
+        Effect.repeat({ until: (row) => row.status === "done", schedule: Schedule.spaced("10 millis") }),
+        Effect.timeout("5 seconds"),
+        TestClock.withLive,
+      )
+      yield* Fiber.interrupt(runner)
+      expect(yield* pendingIDs).toEqual([messageID(valid, 1)])
+    })
+
+  it.effect("runs a due timer behind a full page of undecodable rows", () => behindWatches(null))
+  it.effect("runs a due timer behind a full page of watches with stale due times", () =>
+    behindWatches({ agent: Agent.ID.make("build") }),
+  )
+
+  it.effect("leaves timers beyond the four occupied scheduler slots available to Run now", () =>
+    Effect.gen(function* () {
+      const automations = yield* setup()
+      const timers = yield* Effect.forEach([1, 2, 3, 4, 5, 6], (n) =>
+        automations.create({ sessionID, name: `timer ${n}`, trigger: every("1 minute"), action: code("return") }),
+      )
+      // Equal due times follow SQLite insertion order, not the generated automation IDs.
+      const entered = yield* Queue.unbounded<void>()
+      activationGate = Queue.offer(entered, undefined).pipe(Effect.andThen(Effect.never))
+      yield* TestClock.adjust("1 minute")
+      const manual = yield* Effect.forkChild(automations.runNow(timers[0].id))
+      yield* Queue.take(entered).pipe(Effect.timeout("5 seconds"), TestClock.withLive)
+      const runner = yield* Effect.forkChild(automations.run)
+      yield* Queue.takeN(entered, 4).pipe(Effect.timeout("5 seconds"), TestClock.withLive)
+      activationGate = Effect.void
+      expect((yield* automations.runNow(timers[5].id)).runCount).toBe(1)
+      yield* Fiber.interrupt(runner)
+      yield* Fiber.interrupt(manual)
+    }),
+  )
+
+  it.effect("joins every due timer across pages in one tick", () =>
+    Effect.gen(function* () {
+      const automations = yield* setup()
+      const timers = yield* Effect.forEach(Array.from({ length: 9 }, (_, i) => i), (n) =>
+        automations.create({ sessionID, name: `timer ${n}`, trigger: every("1 minute"), action: code("return") }),
+      )
+      yield* TestClock.adjust("1 minute")
+      yield* automations.tick
+      for (const timer of timers) expect((yield* automations.get(timer.id)).runCount).toBe(1)
     }),
   )
 

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto"
 import os from "node:os"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
-import { and, asc, eq, gt, isNotNull, isNull, lte, min, or } from "drizzle-orm"
+import { and, asc, eq, getTableColumns, gt, isNotNull, isNull, lte, min, or, sql } from "drizzle-orm"
 import {
   absurd,
   Cause,
@@ -942,39 +942,66 @@ const layer = Layer.effect(
       )
     })
 
-    /**
-     * Starts each due automation that isn't already running here, without waiting for it. A run that never ends
-     * holds only its own automation and one slot, so the rest keep their schedule.
-     */
-    const startDue = Effect.fnUntraced(function* (from: number) {
-      const due = yield* db
-        .select({ id: AutomationTable.id })
+    type Cursor = { at: number; rowid: number; cutoff: number }
+    let resume: Cursor | undefined
+    const rowid = sql<number>`rowid`
+    const at = AutomationTable.next_due_at
+    const page = (cutoff: number, size: number, after?: ReturnType<typeof and>) =>
+      db
+        .select({ ...getTableColumns(AutomationTable), rowid })
         .from(AutomationTable)
-        .where(eligibleAt(from))
-        .orderBy(asc(AutomationTable.next_due_at))
+        .where(and(eligibleAt(cutoff), after))
+        .orderBy(asc(at), asc(rowid))
+        .limit(size)
         .all()
         .pipe(Effect.orDie)
+
+    // Explicit ticks join the whole batch. The loop only fills free slots and wakes on completion.
+    const startDue = Effect.fnUntraced(function* (from: number, limit: number) {
       const started: Array<Fiber.Fiber<void>> = []
-      for (const { id } of due) {
-        if (manual.has(id) || FiberMap.hasUnsafe(runs, id)) continue
-        started.push(
-          yield* FiberMap.run(
-            runs,
-            id,
-            slots.withPermit(runScheduled(id, from)).pipe(
-              // The next slot may be sooner than the loop's wait, which was set before this run moved it.
-              Effect.ensuring(doorbell.open),
+      const size = RUN_CONCURRENCY * 2
+      const scheduled = AutomationLifecycle.ScheduledRun.make({ now: from })
+      let cursor = limit === Infinity ? undefined : resume
+      const cutoff = cursor?.cutoff ?? from
+      while (started.length < limit) {
+        // SQLite can seek inside a tied group only with equality on the leading index column.
+        const due = cursor ? yield* page(cutoff, size, and(eq(at, cursor.at), gt(rowid, cursor.rowid))) : []
+        if (due.length < size) {
+          due.push(...(yield* page(cutoff, size - due.length, cursor ? gt(at, cursor.at) : undefined)))
+        }
+        for (const row of due) {
+          if (row.next_due_at == null) continue
+          cursor = { at: row.next_due_at, rowid: row.rowid, cutoff }
+          const id = row.id
+          if (manual.has(id) || FiberMap.hasUnsafe(runs, id)) continue
+          // Invalid rows and watches with stale due times can occupy every loop slot indefinitely.
+          // This only filters candidates; runScheduled reads and claims again at admission.
+          if (limit !== Infinity) {
+            const record = (yield* readable([row]))[0]
+            if (!record || !AutomationLifecycle.claim(record, scheduled)) continue
+          }
+          started.push(
+            yield* FiberMap.run(
+              runs,
+              id,
+              slots.withPermit(runScheduled(id, from)).pipe(Effect.ensuring(doorbell.open)),
+              { onlyIfMissing: true },
             ),
-            { onlyIfMissing: true },
-          ),
-        )
+          )
+          if (started.length === limit) break
+        }
+        if (limit !== Infinity) {
+          resume = started.length === limit || due.length === size ? cursor : undefined
+          break
+        }
+        if (due.length < size) break
       }
       return started
     }, Effect.withSpan("Automation.tick"))
 
     // A run interrupted by remove, or by losing leadership, just didn't happen.
     const tick = Clock.currentTimeMillis.pipe(
-      Effect.flatMap(startDue),
+      Effect.flatMap((now) => startDue(now, Infinity)),
       Effect.flatMap((started) =>
         Effect.forEach(
           started,
@@ -1054,6 +1081,7 @@ const layer = Layer.effect(
     const lease = yield* LeaderLease.make({ key: LEADER_KEY, owner: ownerID, ttl: LEADER_TTL })
 
     const demote = Effect.gen(function* () {
+      resume = undefined
       yield* FiberMap.clear(watches)
       yield* FiberMap.clear(runs)
       yield* FiberHandle.clear(beat)
@@ -1252,6 +1280,7 @@ const layer = Layer.effect(
         .where(
           and(
             eq(AutomationTable.status, "active"),
+            isNotNull(AutomationTable.event_position),
             or(isNull(AutomationTable.retry_at), lte(AutomationTable.retry_at, now)),
           ),
         )
@@ -1306,12 +1335,18 @@ const layer = Layer.effect(
       }
       // No timer tick or next-slot query for event-only databases; timer-only databases need no extra probe.
       if ((yield* reconcileWatches(now)) > 0 && !(yield* hasActiveTimers)) return yield* idle
-      yield* startDue(now).pipe(Effect.catchCause((cause) => Effect.logError("automation tick failed", { cause })))
+      const available = RUN_CONCURRENCY - (yield* FiberMap.size(runs))
+      const cutoff = resume?.cutoff ?? now
+      yield* startDue(now, available).pipe(
+        Effect.catchCause((cause) => Effect.logError("automation tick failed", { cause })),
+      )
       if (!(yield* hasWork)) {
         yield* releaseLeader
         return yield* idle
       }
-      const wait = yield* nextWake(now)
+      // Pace skipped pages, but wait for completion when full. On exhaustion catch up newly due slots.
+      const next = yield* nextWake(resume ? now : cutoff)
+      const wait = resume && (yield* FiberMap.size(runs)) < RUN_CONCURRENCY ? Math.min(next, 50) : next
       if (wait > 0) yield* doorbell.await.pipe(Effect.timeoutOption(wait))
     })
 
