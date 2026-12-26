@@ -173,6 +173,24 @@ function providerMeta(metadata: Record<string, any> | undefined) {
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
+export const TASK_RESUME_HINT =
+  "The subagent may have made progress. If still needed, resume it by passing this task_id to the task tool."
+
+function withTaskID(part: SessionV1.ToolPart, text: string, noResult = false) {
+  if (part.tool !== "task" || part.state.status === "pending") return text
+  const id = part.state.metadata?.sessionId
+  if (!Schema.is(SessionID)(id)) return text
+  const tag = `(task_id: ${id})`
+  const tagged = text.includes(tag) ? text : `${text} ${tag}`
+  if (noResult || text.endsWith(TASK_RESUME_HINT)) return tagged
+  const interrupted =
+    part.state.status === "running" ||
+    part.state.metadata?.interrupted === true ||
+    text === "Cancelled" ||
+    tagged === `Task cancelled ${tag}`
+  return interrupted ? `${tagged}. ${TASK_RESUME_HINT}` : tagged
+}
+
 export const toModelMessagesEffect = Effect.fnUntraced(function* (
   input: WithParts[],
   model: Provider.Model,
@@ -424,19 +442,18 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 state: "output-available",
                 toolCallId: part.callID,
                 input: part.state.input,
-                output,
+                output: withTaskID(part, output),
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })
             } else {
+              const error = withTaskID(part, part.state.error, noResult)
               assistantMessage.parts.push({
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-error",
                 toolCallId: part.callID,
                 input: part.state.input,
-                errorText: noResult
-                  ? `${part.state.error}\nInterrupted call outcome is unknown. Do not replay this call.`
-                  : part.state.error,
+                errorText: noResult ? `${error}\nInterrupted call outcome is unknown. Do not replay this call.` : error,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })
@@ -450,7 +467,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               state: "output-error",
               toolCallId: part.callID,
               input: part.state.input,
-              errorText: "[Tool execution was interrupted]",
+              errorText: withTaskID(part, "[Tool execution was interrupted]"),
               ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
               ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
             })

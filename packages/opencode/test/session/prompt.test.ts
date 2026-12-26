@@ -7044,7 +7044,7 @@ it.instance(
 )
 
 it.instance(
-  "running task tool preserves metadata after tool-call transition",
+  "running task tool preserves metadata and exposes its child ID to the next prompt after cancellation",
   () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig(providerCfg)
@@ -7076,13 +7076,24 @@ it.instance(
         "timed out waiting for running task metadata",
       )
 
-      if (tool.state.status !== "running") return
+      if (tool.state.status !== "running") throw new Error("expected a running task")
       expect(typeof tool.state.metadata?.sessionId).toBe("string")
       expect(tool.state.title).toBe("inspect bug")
       expect(tool.state.metadata?.model).toBeDefined()
 
+      yield* awaitWithTimeout(llm.wait(2), "child prompt never started")
       yield* prompt.cancel(chat.id)
       yield* Fiber.await(fiber)
+
+      yield* llm.text("done")
+      yield* prompt.prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "Resume the task" }] })
+      expect((yield* llm.inputs).at(-1)?.messages).toContainEqual({
+        role: "tool",
+        tool_call_id: tool.callID,
+        content: expect.stringContaining(
+          `(task_id: ${tool.state.metadata?.sessionId}). The subagent may have made progress. If still needed, resume it by passing this task_id to the task tool.`,
+        ),
+      })
     }),
   10_000,
 )

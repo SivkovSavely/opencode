@@ -22,6 +22,8 @@ import { SessionPrompt } from "../../src/session/prompt"
 import { MessageV2 } from "../../src/session/message-v2"
 import { Provider } from "../../src/provider/provider"
 import { Plugin } from "../../src/plugin"
+import { InstanceBootstrap } from "@/project/bootstrap-service"
+import { InstanceStore } from "@/project/instance-store"
 import { LLMRequestPrep } from "../../src/session/llm/request"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "@/session/run-state"
@@ -76,7 +78,10 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
       Provider.node,
       Plugin.node,
     ]),
-    [[RuntimeFlags.node, RuntimeFlags.layer(flags)]],
+    [
+      [InstanceStore.bootstrapNode, Layer.succeed(InstanceBootstrap.Service, { run: Effect.void })],
+      [RuntimeFlags.node, RuntimeFlags.layer(flags)],
+    ],
   )
 
 const it = testEffect(layer())
@@ -1917,6 +1922,42 @@ describe("tool.task", () => {
           description: "inspect bug",
           subagent_type: "general",
         },
+      })
+    }),
+  )
+
+  it.instance("cancelling a foreground job reports its child session as the resumable task_id", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const jobs = yield* BackgroundJob.Service
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const started = yield* Deferred.make<SessionID>()
+      const promptOps = stubOps({
+        onPromptEffect: (input) => Deferred.succeed(started, input.sessionID).pipe(Effect.andThen(Effect.never)),
+      })
+      const fiber = yield* def
+        .execute(
+          { description: "inspect bug", prompt: "inspect", subagent_type: "general" },
+          {
+            sessionID: chat.id,
+            messageID: assistant.id,
+            agent: "build",
+            abort: new AbortController().signal,
+            extra: { promptOps },
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          },
+        )
+        .pipe(Effect.forkChild)
+
+      const child = yield* Deferred.await(started)
+      yield* jobs.cancel(child)
+      const exit = yield* Fiber.await(fiber)
+      if (Exit.isSuccess(exit)) throw new Error("expected task cancellation")
+      expect(Cause.squash(exit.cause)).toMatchObject({
+        message: `Task cancelled (task_id: ${child}). The subagent may have made progress. If still needed, resume it by passing this task_id to the task tool.`,
       })
     }),
   )

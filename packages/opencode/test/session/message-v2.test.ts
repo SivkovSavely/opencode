@@ -890,6 +890,61 @@ describe("session.message-v2.toModelMessage", () => {
     ])
   })
 
+  test("interrupted task results identify only their own started child session", async () => {
+    const id = "msg_assistant"
+    const task = (callID: string, state: SessionV1.ToolPart["state"]): SessionV1.ToolPart => ({
+      ...basePart(id, callID),
+      type: "tool",
+      tool: "task",
+      callID,
+      state,
+    })
+    const cancelled = { status: "error" as const, input: {}, error: "Task cancelled", time: { start: 0, end: 1 } }
+    const parts = [
+      task("cancelled", { ...cancelled, metadata: { sessionId: "ses_one" } }),
+      task("aborted", {
+        ...cancelled,
+        error: "Tool execution aborted",
+        metadata: { interrupted: true, sessionId: "ses_two" },
+      }),
+      task("running", { status: "running", input: {}, time: { start: 0 }, metadata: { sessionId: "ses_three" } }),
+      task("unstarted", { ...cancelled, input: { task_id: "ses_unverified" } }),
+      task("tagged", {
+        ...cancelled,
+        error: "Task cancelled (task_id: ses_four)",
+        metadata: { sessionId: "ses_four" },
+      }),
+      task("partial", { ...cancelled, metadata: { interrupted: true, sessionId: "ses_five", output: "progress" } }),
+      task("crash", { ...cancelled, metadata: { crashInterrupted: true, sessionId: "ses_six" } }),
+      task("failed", { ...cancelled, error: "Permission denied", metadata: { sessionId: "ses_seven" } }),
+    ]
+    const messages = await MessageV2.toModelMessages([{ info: assistantInfo(id, "msg_user"), parts }], model)
+    const hint =
+      "The subagent may have made progress. If still needed, resume it by passing this task_id to the task tool."
+    expect(messages.find((message) => message.role === "tool")?.content).toMatchObject([
+      { toolCallId: "cancelled", output: { type: "error-text", value: `Task cancelled (task_id: ses_one). ${hint}` } },
+      {
+        toolCallId: "aborted",
+        output: { type: "error-text", value: `Tool execution aborted (task_id: ses_two). ${hint}` },
+      },
+      {
+        toolCallId: "running",
+        output: { type: "error-text", value: `[Tool execution was interrupted] (task_id: ses_three). ${hint}` },
+      },
+      { toolCallId: "unstarted", output: { type: "error-text", value: "Task cancelled" } },
+      { toolCallId: "tagged", output: { type: "error-text", value: `Task cancelled (task_id: ses_four). ${hint}` } },
+      { toolCallId: "partial", output: { type: "text", value: `progress (task_id: ses_five). ${hint}` } },
+      {
+        toolCallId: "crash",
+        output: {
+          type: "error-text",
+          value: "Task cancelled (task_id: ses_six)\nInterrupted call outcome is unknown. Do not replay this call.",
+        },
+      },
+      { toolCallId: "failed", output: { type: "error-text", value: "Permission denied (task_id: ses_seven)" } },
+    ])
+  })
+
   test("forwards partial bash output for aborted tool calls", async () => {
     const userID = "m-user"
     const assistantID = "m-assistant"
@@ -926,7 +981,7 @@ describe("session.message-v2.toModelMessage", () => {
               status: "error",
               input: { command: "for i in {1..20}; do print -- $RANDOM; sleep 1; done" },
               error: "Tool execution aborted",
-              metadata: { interrupted: true, output },
+              metadata: { interrupted: true, output, sessionId: "ses_unrelated" },
               time: { start: 0, end: 1 },
             },
           },

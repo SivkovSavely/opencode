@@ -613,7 +613,9 @@ export const TaskTool = Tool.define(
             }
             if (result?.status === "cancelled") {
               yield* taskDiagnostic("TaskTool reports child cancelled", { status: "cancelled", outputLength: 0 })
-              return yield* Effect.fail(new Error("Task cancelled"))
+              return yield* Effect.fail(
+                new Error(`Task cancelled (task_id: ${nextSession.id}). ${MessageV2.TASK_RESUME_HINT}`),
+              )
             }
             yield* taskDiagnostic("TaskTool reports child completed", {
               status: "completed",
