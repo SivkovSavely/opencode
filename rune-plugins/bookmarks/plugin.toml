@@ -1,0 +1,7 @@
+id = "bookmarks"
+name = "Bookmarks"
+version = "0.1.0"
+contract = "1.22"
+capabilities = []
+description = "Bookmark and reopen root sessions across projects on this server"
+entry = "init.js"
