@@ -1,0 +1,7 @@
+id = "tool-inspector"
+name = "Tool Inspector"
+version = "0.1.0"
+contract = "1.22"
+capabilities = []
+description = "Inspect recent tool inputs and responses on demand"
+entry = "init.js"
