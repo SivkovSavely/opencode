@@ -1,6 +1,7 @@
 export * as ModelCatalog from "./model-catalog.js"
 
 import type { Model } from "@opencode/schema/model"
+import { isRecord } from "@opencode/util/record"
 import { Schema } from "effect"
 
 const text = Schema.String.check(Schema.isMaxLength(256))
@@ -128,7 +129,7 @@ function hasReasoning(variant: Model.Variant) {
 }
 
 function child(value: unknown, key: string): unknown {
-  if (typeof value === "object" && value !== null && Object.hasOwn(value, key)) return Reflect.get(value, key)
+  if (isRecord(value) && Object.hasOwn(value, key)) return value[key]
 }
 
 function has(value: unknown, ...keys: string[]) {
