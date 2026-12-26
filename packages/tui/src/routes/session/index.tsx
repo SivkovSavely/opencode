@@ -62,6 +62,7 @@ import {
   toolDisplayMetadata,
   type ExecuteCall,
 } from "../../util/tool-display"
+import { clock } from "./clock"
 import { DialogExecute } from "./dialog-execute"
 import { RetryProvider } from "../../component/retry-provider"
 import { useRenderer, type JSX } from "@opentui/solid"
@@ -2797,6 +2798,8 @@ function ShellMessage(props: { message: Extract<SessionMessageInfo, { type: "she
   )
 }
 
+const messageClock = clock()
+
 function UserMessage(props: { message: SessionMessageUser }) {
   const ctx = use()
   const newDesigns = useNewDesigns()
@@ -2926,6 +2929,9 @@ function UserMessage(props: { message: SessionMessageUser }) {
                 }}
               </For>
             </box>
+          </Show>
+          <Show when={messageClock(props.message.time.created)}>
+            {(time) => <text fg={theme.text.muted} selectable={false}>{time()}</text>}
           </Show>
         </box>
       </box>
