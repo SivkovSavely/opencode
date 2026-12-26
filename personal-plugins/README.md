@@ -14,6 +14,7 @@ Use package directories. The TUI resolves each package's `./tui` export.
     { "package": "/path/to/opencode/personal-plugins/bookmarks", "options": { "namespace": "local" } },
     { "package": "/path/to/opencode/personal-plugins/model-catalog", "options": { "namespace": "local" } },
     "/path/to/opencode/personal-plugins/queue",
+    "/path/to/opencode/personal-plugins/retry-now",
     "/path/to/opencode/personal-plugins/server-version",
     "/path/to/opencode/personal-plugins/tool-inspector",
     "/path/to/opencode/personal-plugins/transcript-search",
@@ -27,6 +28,7 @@ Use package directories. The TUI resolves each package's `./tui` export.
 
 - Bookmarks and model catalog require `options.namespace`. Choose a stable name unique to each server matching `^[a-z0-9][a-z0-9_-]{0,63}$`. Both plugins can share it.
 - Queue manages pending inbox items. Server version and tool inspector are TUI commands, not server plugins.
+- `/retry-now` shortens the current session's active model retry delay without resubmitting a prompt. It requires the server's built-in `retry-now` RPC, not a separate server plugin.
 - Transcript and subagent searches cover recent sessions; shellgrep scans bounded shell output in the current session. Results can be partial.
 - Image tokens estimates usage from pixel dimensions for supported models, not actual billed usage.
 

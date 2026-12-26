@@ -106,6 +106,7 @@ const setup = Effect.fnUntraced(function* (options?: {
         resumes.push(id)
       }),
     awaitIdle: () => Effect.void,
+    retryNow: () => Effect.succeed(false),
     interrupt: () => Effect.succeed(false),
     wake: (id) =>
       Effect.gen(function* () {
@@ -662,6 +663,7 @@ describe("Session-owned handles", () => {
           // The in-memory doorbell never hears SQLite rings, so a poke rings it.
           poke: (sessionID) => coordinator.wake(sessionID),
           awaitIdle: coordinator.awaitIdle,
+          retryNow: () => Effect.succeed(false),
           interrupt: (id, options) =>
             Effect.sync(() => void interrupts.push({ sessionID: id, options })).pipe(
               Effect.andThen(coordinator.interrupt(id)),

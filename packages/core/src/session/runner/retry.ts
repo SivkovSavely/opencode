@@ -4,7 +4,7 @@ import { AIError } from "@opencode/ai/effect"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { SessionError } from "@opencode/schema/session-error"
-import { Clock, Duration, Effect } from "effect"
+import { Clock, Context, Deferred, Duration, Effect } from "effect"
 import { Bus } from "../../bus.js"
 import { ModelRetry } from "../../model-retry.js"
 import type { PluginHooks } from "../../plugin/hooks.js"
@@ -52,6 +52,47 @@ export const policy = (sessionID: SessionSchema.ID) =>
       })
   })
 
+type Scheduled = { readonly attempt: number; readonly at: number }
+
+export function registry() {
+  const pending = new Map<SessionSchema.ID, Scheduled & { wake: Deferred.Deferred<void> }>()
+  return {
+    pending,
+    retryNow: Effect.fn("SessionExecution.retryNow")(function* (sessionID: SessionSchema.ID, input: Scheduled) {
+      const now = yield* Clock.currentTimeMillis
+      const current = pending.get(sessionID)
+      if (!current || current.attempt !== input.attempt || current.at !== input.at || now >= current.at) return false
+      return yield* Deferred.succeed(current.wake, undefined)
+    }),
+  }
+}
+
+export const Current = Context.Reference<ReturnType<typeof registry> | undefined>("@opencode/SessionRunnerRetry", {
+  defaultValue: () => undefined,
+})
+
+export const delay = Effect.fnUntraced(function* (
+  sessionID: SessionSchema.ID,
+  retry: Scheduled,
+  publish: Effect.Effect<unknown>,
+) {
+  const retries = yield* Current
+  const sleep = Effect.gen(function* () {
+    const remaining = Math.max(0, retry.at - (yield* Clock.currentTimeMillis))
+    yield* Effect.sleep(Duration.millis(remaining))
+  })
+  if (!retries) return yield* Effect.andThen(publish, sleep)
+  const current = { ...retry, wake: yield* Deferred.make<void>() }
+  yield* Effect.acquireUseRelease(
+    Effect.sync(() => retries.pending.set(sessionID, current)),
+    () => Effect.andThen(publish, Effect.raceFirst(sleep, Deferred.await(current.wake))),
+    () =>
+      Effect.sync(() => {
+        if (retries.pending.get(sessionID) === current) retries.pending.delete(sessionID)
+      }),
+  )
+})
+
 export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID) =>
   Effect.gen(function* () {
     const decide = yield* policy(sessionID)
@@ -62,15 +103,14 @@ export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID) =>
     }) =>
       Effect.gen(function* () {
         const scheduled = yield* Clock.currentTimeMillis
-        yield* bus.publish(SessionEvent.RetryScheduled, {
+        const retry = { attempt: input.decision.attempt, at: scheduled + input.decision.delay }
+        const publish = bus.publish(SessionEvent.RetryScheduled, {
           sessionID,
           assistantMessageID: input.assistantMessageID,
-          attempt: input.decision.attempt,
-          at: scheduled + input.decision.delay,
+          ...retry,
           error: input.error,
         })
-        const remaining = Math.max(0, scheduled + input.decision.delay - (yield* Clock.currentTimeMillis))
-        yield* Effect.sleep(Duration.millis(remaining))
+        yield* delay(sessionID, retry, publish)
       })
     return { decide, wait }
   })

@@ -48,6 +48,7 @@ it.live("serves turn diffs by user message with range validation", () =>
               })
             }),
           wake: () => Effect.void,
+          retryNow: () => Effect.succeed(false),
           interrupt: () => Effect.succeed(false),
           awaitIdle: () => Effect.void,
         })

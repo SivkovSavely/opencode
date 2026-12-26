@@ -152,6 +152,7 @@ const executionNode = makeGlobalNode({
         resume: complete,
         wake: () => Effect.void,
         poke: () => Effect.void,
+        retryNow: () => Effect.succeed(false),
         interrupt: () => Effect.succeed(false),
         awaitIdle: (id) => complete(id).pipe(Effect.exit, Effect.asVoid),
       })

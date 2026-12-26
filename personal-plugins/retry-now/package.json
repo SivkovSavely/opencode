@@ -1,0 +1,6 @@
+{
+  "name": "personal-retry-now",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./tui.js", "./rpc": "./rpc.js" }
+}

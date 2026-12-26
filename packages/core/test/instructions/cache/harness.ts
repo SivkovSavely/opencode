@@ -791,6 +791,7 @@ export class App {
         })
         return SessionExecution.Service.of({
           active: coordinator.active,
+          retryNow: () => Effect.succeed(false),
           isActive: coordinator.isActive,
           resume: coordinator.run,
           wake: coordinator.wake,

@@ -16,12 +16,14 @@ import { SubagentReport } from "./execution/subagent-report.js"
 import { SessionProjector } from "./projector.js"
 import { SessionRunCoordinator } from "./run-coordinator.js"
 import { SessionRunner } from "./runner/index.js"
+import { SessionRunnerRetry } from "./runner/retry.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { SessionSynthetic } from "./synthetic.js"
 import { toSessionError } from "./to-session-error.js"
 
 export interface Interface {
+  readonly retryNow: (sessionID: SessionSchema.ID, retry: { attempt: number; at: number }) => Effect.Effect<boolean>
   /** Snapshots active execution owned by this process. */
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Opaque identity for the current drain, absent during interruption and settlement. */
@@ -98,6 +100,7 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const store = yield* SessionStore.Service
+    const retries = SessionRunnerRetry.registry()
     const instances = yield* Instance.Service
     const bus = yield* Bus.Service
     const jobs = yield* Job.Service
@@ -230,6 +233,7 @@ export const layer = Layer.effect(
         )
       }).pipe(
         Effect.provideServiceEffect(CodeModeJob.Current, background),
+        Effect.provideService(SessionRunnerRetry.Current, retries),
         instances.provide(session),
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -349,6 +353,7 @@ export const layer = Layer.effect(
     interruption = coordinator.interruption
     return Service.of({
       active: coordinator.active,
+      retryNow: retries.retryNow,
       drainIdentity: coordinator.drainIdentity,
       isActive: coordinator.isActive,
       interrupt: (sessionID, options) =>
@@ -432,6 +437,7 @@ export const noopLayer = Layer.succeed(
     wake: () => Effect.void,
     poke: () => Effect.void,
     interrupt: () => Effect.succeed(false),
+    retryNow: () => Effect.succeed(false),
     awaitIdle: () => Effect.void,
     silenceIdle: () => Effect.succeed(false),
   }),

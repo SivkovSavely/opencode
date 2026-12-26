@@ -132,6 +132,7 @@ const execution = (aiClient: Layer.Layer<AI.Service>) =>
         wake: coordinator.wake,
         // The in-memory doorbell never hears SQLite rings, so a poke rings it.
         poke: (sessionID) => coordinator.wake(sessionID),
+        retryNow: () => Effect.succeed(false),
         interrupt: (sessionID) => coordinator.interrupt(sessionID),
         awaitIdle: coordinator.awaitIdle,
       })
