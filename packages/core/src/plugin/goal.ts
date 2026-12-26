@@ -14,6 +14,7 @@ import { SessionContext } from "../session/context.js"
 import { SessionHistory } from "../session/history.js"
 import { SessionInbox } from "../session/inbox.js"
 import type { SessionMessage } from "../session/message.js"
+import { Snapshot } from "../snapshot.js"
 import CONTINUATION from "./goal/continuation.txt"
 import JUDGE from "./goal/judge.txt"
 import KICKOFF from "./goal/kickoff.txt"
@@ -52,6 +53,7 @@ export const Plugin = define({
     const sessions = yield* Session.Service
     const database = yield* Database.Service
     const context = yield* SessionContext.Service
+    const snapshots = yield* Snapshot.Service
 
     const read = Effect.fn("GoalPlugin.read")(function* (sessionID: string) {
       return Option.getOrUndefined(decodeState(yield* ctx.storage.get(PREFIX + sessionID)))
@@ -113,6 +115,7 @@ export const Plugin = define({
       const limit = 20
       const texts: string[] = []
       let progress = false
+      let latest: SessionMessage.Assistant | undefined
       let cursor: SessionMessage.ID | undefined
       while (true) {
         const messages = yield* sessions.messages({
@@ -128,12 +131,16 @@ export const Plugin = define({
             message.metadata?.goalID === goalID &&
             message.metadata.reminder !== true
           )
-            return { found: true, progress, users: excerpts(texts.reverse()) }
+            return { found: true, progress, users: excerpts(texts.reverse()), end: latest?.snapshot?.end }
           if (message.type === "user") {
             const text = message.text.trim()
             if (text) texts.push(text)
           }
-          if (message.type === "assistant" && message.content.some((part) => part.type === "tool")) progress = true
+          if (message.type === "assistant") {
+            // Select the message first: a missing end must not expose an older step's tree.
+            latest ??= message
+            if (message.content.some((part) => part.type === "tool")) progress = true
+          }
           // A completed compaction hides earlier tool calls from the active context and counts as progress.
           if (message.type === "compaction" && message.status === "completed") progress = true
         }
@@ -220,6 +227,13 @@ export const Plugin = define({
         work.kind === "shell" && work.sessionID === sessionID ? [work.command] : [],
       )
       const verdict = yield* judge(sessionID, goal, shells, current.users)
+      const stale =
+        verdict !== "overflow" &&
+        verdict?.verdict === "done" &&
+        snapshots.enabled() &&
+        (!current.end || (yield* snapshots.capture()) !== current.end)
+      // Capture can yield, so fence both completion and rejection after it.
+      if (yield* pending(sessionID, goal.id)) return
       // A pause and resume can preserve the goal ID while invalidating the review.
       if (yield* SessionInbox.has(database.db, sessionID, "input")) return
       if (!sameRevision(yield* snapshot(sessionID), goal)) return
@@ -238,6 +252,8 @@ export const Plugin = define({
       if (verdict === undefined)
         return yield* settle(sessionID, goal, "paused", "The goal reviewer gave no usable verdict")
       if (verdict.verdict === "wait") return
+      if (stale)
+        return yield* settle(sessionID, goal, "paused", "Workspace snapshot changed or unavailable. Use /goal resume to retry.")
       if (verdict.verdict === "done") return yield* settle(sessionID, goal, "complete", verdict.reason)
       if (verdict.verdict !== "continue") return yield* settle(sessionID, goal, "paused", verdict.reason)
 

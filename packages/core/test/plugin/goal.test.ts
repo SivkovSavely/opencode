@@ -18,9 +18,11 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { Snapshot } from "@opencode/core/snapshot"
 import { Goal } from "@opencode/schema/goal"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
+import { initGit } from "../fixture/git"
 import { tempGlobalLayer } from "../fixture/global"
 import { offlineModels } from "../fixture/models"
 import { tmpdirScoped } from "../fixture/tmpdir"
@@ -63,6 +65,26 @@ const it = testEffect(
 const model = Model.Ref.make({ id: Model.ID.make("goal"), providerID: Provider.ID.make("test") })
 
 describe("goal plugin", () => {
+  for (const mode of ["unchanged", "changed", "missing", "disabled"]) {
+    it.live(`checks completion with ${mode} Git snapshot evidence`, () =>
+      Effect.gen(function* () {
+        const session = yield* project(true)
+        const sessions = yield* Session.Service
+        const locations = yield* LocationServiceMap.Service
+        const snapshots = yield* Snapshot.Service.pipe(Effect.provide(locations.get(session.location)))
+        const setting = yield* snapshots.transform((editor) => editor.configure(mode !== "missing" && mode !== "disabled"))
+        const release = yield* holdReview(session.id, "done")
+        if (mode === "missing") yield* setting.dispose
+        if (mode === "changed") yield* Effect.promise(() => Bun.write(`${session.location.directory}/edit.txt`, "new"))
+        yield* release
+        yield* sessions.wait(session.id)
+
+        const paused = mode === "changed" || mode === "missing"
+        expect(yield* goal(session.id)).toMatchObject({ status: paused ? "paused" : "complete", rounds: 0 })
+      }),
+    )
+  }
+
   it.live("keeps working in one execution until the reviewer finds the goal met", () =>
     Effect.gen(function* () {
       const session = yield* project()
@@ -1066,9 +1088,10 @@ function eventually<A, R>(effect: Effect.Effect<A, unknown, R>, done: (value: A)
   )
 }
 
-function project() {
+function project(git = false) {
   return Effect.gen(function* () {
     const tmp = yield* tmpdirScoped()
+    if (git) yield* Effect.promise(() => initGit(tmp.path))
     const sessions = yield* Session.Service
     return yield* sessions.create({
       location: { directory: AbsolutePath.make(tmp.path) },

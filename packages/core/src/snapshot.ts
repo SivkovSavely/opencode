@@ -41,6 +41,9 @@ export type Editor = {
 }
 
 export interface Interface extends State.Transformable<Editor> {
+  /** Git and snapshot policy, independent of whether capture succeeds. */
+  readonly enabled: () => boolean
+
   /**
    * Capture the current Location-scoped filesystem state as a content-addressed
    * tree. Returns `undefined` when snapshots are disabled, unsupported, or the
@@ -70,6 +73,7 @@ export interface Interface extends State.Transformable<Editor> {
 export class Service extends Context.Service<Service, Interface>()("@opencode/Snapshot") {}
 
 const noop: Interface = {
+  enabled: () => false,
   transform: () => Effect.succeed({ dispose: Effect.void }),
   reload: () => Effect.void,
   capture: () => Effect.undefined,
@@ -242,7 +246,7 @@ const layer = Layer.effect(
         .pipe(Effect.mapError((cause) => failure("restore", cause)))
     })
 
-    return Service.of({ transform: state.transform, reload: state.reload, capture, files, diff, restore })
+    return Service.of({ transform: state.transform, reload: state.reload, enabled, capture, files, diff, restore })
   }).pipe(Effect.withSpan("Snapshot.boot")),
 )
 

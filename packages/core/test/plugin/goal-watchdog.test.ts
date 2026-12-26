@@ -12,6 +12,7 @@ import { GoalPlugin } from "@opencode/core/plugin/goal"
 import { Session } from "@opencode/core/session"
 import { SessionContext } from "@opencode/core/session/context"
 import type { SessionEvent } from "@opencode/core/session/event"
+import { Snapshot } from "@opencode/core/snapshot"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { tempLocationLayer } from "../fixture/location"
 import { offlineModels } from "../fixture/models"
@@ -19,7 +20,7 @@ import { testEffect } from "../lib/effect"
 import { host } from "./host"
 
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Session.node, Database.node, SessionContext.node]), [
+  AppNodeBuilder.build(LayerNode.group([Session.node, Database.node, SessionContext.node, Snapshot.node]), [
     Location.node.replace(tempLocationLayer),
     offlineModels,
   ]),

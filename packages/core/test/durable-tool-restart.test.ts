@@ -309,6 +309,7 @@ const snapshot = (capture: () => Effect.Effect<Snapshot.ID | undefined>) =>
   Layer.succeed(
     Snapshot.Service,
     Snapshot.Service.of({
+      enabled: () => true,
       transform: () => Effect.succeed({ dispose: Effect.void }),
       reload: () => Effect.void,
       capture,
