@@ -48,7 +48,17 @@ function start() {
     }
     const { scopes, events, dropped } = shared
     shared.events = shared.dropped = 0
-    const line = JSON.stringify({ time: Date.now(), lagMs, scopes, events, dropped }) + '\n'
+    const row = { time: Date.now(), lagMs, scopes, events, dropped }
+    try {
+      const usage = process.memoryUsage()
+      for (const name of ['rss', 'heapUsed', 'heapTotal', 'external', 'arrayBuffers']) {
+        const bytes = usage[name]
+        if (Number.isFinite(bytes) && bytes >= 0) row[name] = bytes
+      }
+    } catch {
+      // Keep the heartbeat even when memory sampling is unavailable.
+    }
+    const line = JSON.stringify(row) + '\n'
     shared.pending = write(line).catch(() => clearInterval(shared.timer)).finally(() => {
       shared.pending = undefined
     })

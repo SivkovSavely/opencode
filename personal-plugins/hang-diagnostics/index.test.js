@@ -77,6 +77,25 @@ test('shared private rotating heartbeat drops busy ticks and ignores payloads', 
   }
 })
 
+test('heartbeat filters memory bytes and recovers after sampling fails', async t => {
+  const { root, timer } = await fixture(t)
+  const bytes = { rss: 500, heapUsed: 100, heapTotal: 200, external: 30, arrayBuffers: 10 }
+  const usage = t.mock.method(process, 'memoryUsage', () => bytes)
+  usage.mock.mockImplementationOnce(() => ({ rss: 0, heapUsed: -1, heapTotal: Infinity, external: NaN, arrayBuffers: '10', extra: 42 }))
+  usage.mock.mockImplementationOnce(() => { throw Error('secret') }, 1)
+  t.after(await plugin.setup({ event: { subscribe: () => [] } }))
+  const [tick] = timer.mock.calls[0].arguments
+  const pending = tick()
+  tick()
+  await pending
+  await tick()
+  await tick()
+  const file = join(root, (await readdir(root))[0], 'current.jsonl')
+  const rows = (await readFile(file, 'utf8')).trim().split('\n').map(JSON.parse)
+  assert.deepEqual(rows.map(({ time, lagMs, scopes, events, dropped, ...memory }) => memory), [{ rss: 0 }, {}, bytes])
+  assert.equal(usage.mock.callCount(), 3)
+})
+
 test('broken stream and unavailable sink do not reject setup or cleanup', async t => {
   const { root, timer, stop } = await fixture(t)
   process.env.TMPDIR = join(root, 'missing')
