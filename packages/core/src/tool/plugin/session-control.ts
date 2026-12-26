@@ -6,6 +6,7 @@ import { Effect, Schema } from "effect"
 import { createHash } from "node:crypto"
 import { Agent } from "../../agent.js"
 import { Location } from "../../location.js"
+import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
 import { SessionMessage } from "../../session/message.js"
@@ -23,6 +24,7 @@ export const Input = Schema.Struct({
   directory: Schema.optionalKey(Schema.String),
   agent: Schema.optionalKey(Schema.String),
   model: Schema.optionalKey(Schema.String),
+  variant: Schema.optionalKey(Schema.String),
   prompt: Schema.optionalKey(prompt),
   start: Schema.optionalKey(Schema.Boolean),
   requestID: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))),
@@ -44,6 +46,9 @@ const unavailable = () => new ToolFailure({ message: "Independent session unavai
 export const make = Effect.gen(function* () {
   const sessions = yield* Session.Service
   const agents = yield* Agent.Service
+  const models = yield* Model.Service
+  // A reserved create must replay even if the caller or catalog changes.
+  const selections = new Set<string>()
   const location = yield* Location.Service
   const permission = yield* Permission.Service
   const reserve = requests<typeof Output.Type>()
@@ -70,9 +75,10 @@ export const make = Effect.gen(function* () {
     if (context.automation || location.workspaceID !== undefined || !/^ses[a-zA-Z0-9_-]{1,128}$/.test(id))
       return yield* unavailable()
     if (create ? input.sessionID !== undefined : id === context.sessionID) return yield* unavailable()
-    if (input.agent !== undefined || input.model !== undefined)
-      return yield* new ToolFailure({ message: "Cannot override agent or model" })
+    if (input.agent !== undefined) return yield* new ToolFailure({ message: "Cannot override agent" })
+    const override = input.model !== undefined || input.variant !== undefined
     if (
+      (!create && override) ||
       (!create && (input.title !== undefined || input.start !== undefined || input.directory !== undefined)) ||
       (input.directory !== undefined && input.directory !== "." && input.directory !== location.directory) ||
       (action !== "read" && (input.limit !== undefined || input.before !== undefined)) ||
@@ -117,14 +123,25 @@ export const make = Effect.gen(function* () {
 
     const key = JSON.stringify(input.requestID === undefined ? [context.messageID, context.id] : [input.requestID])
     const fingerprint = createHash("sha256")
-      .update(JSON.stringify([action, id, context.agent, input.title, input.prompt, input.start, input.directory]))
+      .update(JSON.stringify([action, id, context.agent, input.title, input.prompt, input.start, input.directory,
+        input.model, input.variant]))
       .digest("hex")
+    const selection = JSON.stringify([from.id, key])
+    let model = from.model
+    if (override && !selections.has(selection)) {
+      const ref = input.model ?? from.model
+      if (!ref) return yield* new ToolFailure({ message: "Variant requires a model when the caller has none" })
+      model = yield* Model.resolveRef(models, ref, input.variant === undefined ? {} : { variant: input.variant }).pipe(
+        Effect.mapError((error) => new ToolFailure({ message: error.reason })),
+      )
+    }
     const request = reserve(from.id, key, fingerprint)
     if (request.type === "retry") {
       if (create) yield* root(request.result.sessionID, context.agent)
       return request.result
     }
     if (request.type !== "new") return yield* new ToolFailure({ message: `Session request ${request.type}` })
+    if (override) selections.add(selection)
     const finish = (sessionID: Session.ID, state: typeof Output.Type["state"]) => {
       const result = { sessionID, state }
       request.complete(result)
@@ -139,7 +156,7 @@ export const make = Effect.gen(function* () {
           location: from.location,
           agent: context.agent,
           ...(input.title === undefined ? {} : { title: input.title }),
-          ...(from.model === undefined ? {} : { model: from.model }),
+          ...(model === undefined ? {} : { model }),
         }).pipe(Effect.mapError(unavailable))
       : target
     if (create) yield* root(session.id, context.agent)

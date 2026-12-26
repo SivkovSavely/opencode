@@ -64,6 +64,43 @@ const setup = Effect.gen(function* () {
 })
 
 describe("cross-session tools", () => {
+  it.effect("create resolves model overrides and fingerprints both fields across surfaces", () =>
+    Effect.gen(function* () {
+      const { control, run, ref, root } = yield* setup
+      const sessions = yield* Session.Service
+      const providers = yield* Provider.Service
+      const model = Model.Ref.parse("test/chat#low")
+      yield* providers.transform((editor) => {
+        editor.update(model.providerID, (provider) => {
+          provider.package = "@opencode/ai/providers/openai"
+        })
+        editor.models.update(model.providerID, model.id, (info) => {
+          info.variants = [{ id: Model.VariantID.make("low") }, { id: Model.VariantID.make("high") }]
+        })
+      })
+      const caller = yield* sessions.create({ location: ref, model })
+      const input = { action: "create", model: "test/chat", requestID: "reset" }
+      expect(yield* control(caller.id, { ...input, variant: "unknown" })).toBeUndefined()
+      const result = yield* control(caller.id, input)
+      expect(result).toMatchObject({ state: "created" })
+      const create = (options: Record<string, string>) =>
+        run(caller.id, `tools.opencode.session.create(${JSON.stringify(options)})`).pipe(Effect.map((s) => JSON.parse(s)))
+      const retry = yield* create({ model: input.model, requestID: input.requestID })
+      expect(result).toMatchObject({ sessionID: retry.sessionID })
+      expect((yield* sessions.get(retry.sessionID)).model).toEqual(Model.Ref.parse("test/chat#default"))
+      expect(yield* control(caller.id, { ...input, variant: "low" })).toBeUndefined()
+      expect(yield* control(caller.id, { ...input, model: "test/chat#low" })).toBeUndefined()
+      const explicit = yield* create({ model: "test/chat#low", variant: "high", requestID: "explicit" })
+      const variant = yield* create({ variant: "high", requestID: "variant" })
+      const inherited = yield* create({ requestID: "inherit" })
+      expect((yield* sessions.get(explicit.sessionID)).model).toEqual(Model.Ref.parse("test/chat#high"))
+      expect((yield* sessions.get(variant.sessionID)).model).toEqual(Model.Ref.parse("test/chat#high"))
+      expect((yield* sessions.get(inherited.sessionID)).model).toEqual(model)
+      expect(yield* control(caller.id, { action: "status", sessionID: variant.sessionID, variant: "low" })).toBeUndefined()
+      expect(yield* run((yield* root()).id, `tools.opencode.session.create({ variant: "high" })`)).toContain("model")
+    }),
+  )
+
   it.effect("staged reverts hide history and preserve pending work across direct calls, retries and shortcuts", () =>
     Effect.gen(function* () {
       const { root, control, run } = yield* setup
