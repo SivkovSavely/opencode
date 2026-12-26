@@ -598,6 +598,7 @@ pub(super) fn build_cached_strip_data(
             title_cow.as_ref(),
             dir,
             project_key,
+            super::slot::tab_worktree(s, t, project, dir),
             (mark_closed, mark_open, muted, has_draft_inactive, multi),
         )
             .hash(&mut h);

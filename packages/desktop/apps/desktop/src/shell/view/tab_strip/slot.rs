@@ -19,6 +19,19 @@ use crate::session_menu::{Spot, Target};
 use opencode_ui::virtual_key::{with_prefixed_key, with_stack_key_parts};
 use super::super::{GLIDE, UI_MED, sidebar};
 
+pub(super) fn tab_worktree(
+    s: &App,
+    t: &crate::tabs::Tab,
+    project: Option<&opencode_kit::model::Project>,
+    dir: &str,
+) -> Option<String> {
+    // The location inventory belongs only to the active server.
+    if t.server != *s.checkout.active_untracked() {
+        return None;
+    }
+    super::super::location::worktree_name(s, project, dir).filter(|tree| !tree.is_empty())
+}
+
 /// Break elements standing between tabs (`TabStrip::breaks`), paired with their
 /// `(before, length_bits)` metadata when pushed via [`super::Sections::push_break`] so per-tab
 /// slot memoization knows each tab's drag-lane partition and break-adjacent separator/reach flags.
@@ -382,6 +395,23 @@ pub(super) fn item<'a>(
     let editing = editing_field.is_some();
     let dragging = ctx.dragging_idx == Some(index);
     let drag_active = ctx.drag_active;
+    let mut title = face.title.clone();
+    if !is_active && !editing && !drag_active && !dragging && !s.narrow() {
+        let project = face.project.filter(|pr| pr.id != "global");
+        let name = project
+            .map(|pr| pr.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| opencode_kit::path::basename(face.dir));
+        if !name.is_empty() {
+            match tab_worktree(s, t, project, face.dir) {
+                Some(tree) => {
+                    title = format!("{name} \u{b7} {tree}: {title}").into();
+                }
+                _ if name != title.as_ref() => title = format!("{name}: {title}").into(),
+                _ => {}
+            }
+        }
+    }
     let label_overlay = (!editing).then_some(label).flatten().map(|lbl| {
         let active_pill = is_active || dragging;
         let sidebar_w = match *s.gestures.sidebar_drag {
@@ -418,6 +448,7 @@ pub(super) fn item<'a>(
                 unread,
             ),
             (
+                title.as_ref(),
                 face.title.as_ref(),
                 drag_active,
                 ctx.drag_pressed,
@@ -479,7 +510,7 @@ pub(super) fn item<'a>(
             })
         })
     });
-    let mut item = TabItem::new(uid, face.title.clone()).status(display_mark).marked(marked);
+    let mut item = TabItem::new(uid, title).status(display_mark).marked(marked);
     if panel_controls {
         item = item.controls("panel-body");
     }
