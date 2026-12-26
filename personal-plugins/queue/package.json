@@ -1,0 +1,6 @@
+{
+  "name": "personal-queue",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./tui.js" }
+}
