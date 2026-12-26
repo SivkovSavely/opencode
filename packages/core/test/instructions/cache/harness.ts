@@ -410,7 +410,7 @@ export class App {
             ?.instructions
           return rendered === undefined ? [] : [rendered]
         })
-        const expected = yield* InstructionState.initial(db, sessionID, selected.instructions)
+        const expected = (yield* InstructionState.initial(db, sessionID, selected.instructions)).initial
         if (JSON.stringify(baseline[0] ?? []) !== JSON.stringify(expected))
           issues.push({ name: "view-equals-truth", detail: "the request's baseline is not the stored epoch baseline" })
 

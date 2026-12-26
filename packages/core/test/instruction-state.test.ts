@@ -299,6 +299,7 @@ describe("InstructionState", () => {
       const assembled = yield* preview(db, sessionID, instructions)
 
       expect(assembled).toEqual({
+        epochStart: undefined,
         initial: [{ key: Instructions.Key.make("test/context"), text: "Changed context" }],
         update: "",
       })
@@ -466,6 +467,7 @@ describe("InstructionState", () => {
       const instructions = source("test/context", Effect.succeed("Initial context"))
 
       expect(yield* preview(db, sessionID, instructions)).toEqual({
+        epochStart: undefined,
         initial: [{ key: Instructions.Key.make("test/context"), text: "Initial context" }],
         update: "",
       })
@@ -491,6 +493,7 @@ describe("InstructionState", () => {
       const beforeState = yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie)
 
       expect(yield* preview(db, sessionID, instructions)).toEqual({
+        epochStart: beforeState?.epoch_start,
         initial: [{ key: Instructions.Key.make("test/context"), text: "Committed context" }],
         update: "",
       })

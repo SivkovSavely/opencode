@@ -212,12 +212,16 @@ const decodeDelta = Schema.decodeUnknownOption(Instructions.Delta)
 export const initial = Effect.fn("InstructionState.initial")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
-  instructions: Instructions.List,
+  instructions: Instructions.List | undefined,
 ) {
+  if (!instructions) return { epochStart: yield* epochStart(db, sessionID), initial: [] }
   const state = yield* find(db, sessionID)
   if (!state) return yield* Effect.die(new Error(`Instruction state not found during assembly: ${sessionID}`))
   const blobs = yield* loadBlobs(db, Object.values(state.initial_values))
-  return Instructions.renderInitial(instructions, dereference(state.initial_values, blobs))
+  return {
+    epochStart: state.epoch_start,
+    initial: Instructions.renderInitial(instructions, dereference(state.initial_values, blobs)),
+  }
 })
 
 /** The current instruction values, used to seed a fork's baseline. */
@@ -233,7 +237,13 @@ export const epochStart = Effect.fn("InstructionState.epochStart")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
 ) {
-  return (yield* find(db, sessionID))?.epoch_start
+  const row = yield* db
+    .select({ epoch: InstructionStateTable.epoch_start })
+    .from(InstructionStateTable)
+    .where(eq(InstructionStateTable.session_id, sessionID))
+    .get()
+    .pipe(Effect.orDie)
+  return row?.epoch
 })
 
 export const preview = Effect.fn("InstructionState.preview")(function* (
@@ -249,10 +259,11 @@ export const preview = Effect.fn("InstructionState.preview")(function* (
   )
   if (!state) {
     const values = dereference(result.current, observedBlobs)
-    return { initial: Instructions.renderInitial(instructions, values), update: "" }
+    return { epochStart: undefined, initial: Instructions.renderInitial(instructions, values), update: "" }
   }
   const stored = yield* loadBlobs(db, [...Object.values(state.initial_values), ...Object.values(state.current_values)])
   return {
+    epochStart: state.epoch_start,
     initial: Instructions.renderInitial(instructions, dereference(state.initial_values, stored)),
     update: Instructions.renderUpdate(
       instructions,

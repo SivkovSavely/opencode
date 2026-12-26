@@ -140,7 +140,7 @@ export const withParts = Effect.fnUntraced(function* (
   const partsByMessage = new Map<SessionMessage.ID, Array<(typeof SessionPartTable.$inferSelect)["data"]>>()
   for (const ids of DatabaseBatch.batches(assistantIDs, 1)) {
     const partRows = yield* db
-      .select()
+      .select({ message_id: SessionPartTable.message_id, data: SessionPartTable.data })
       .from(SessionPartTable)
       .where(inArray(SessionPartTable.message_id, ids))
       .orderBy(asc(SessionPartTable.message_id), asc(SessionPartTable.ordinal))
@@ -237,15 +237,22 @@ export const decodeMessageRowsWithRefs = Effect.fnUntraced(function* (
   )
 })
 
-const messageEntries = Effect.fnUntraced(function* (
+type MessageRow = typeof SessionMessageTable.$inferSelect
+type HistoryRows = {
+  readonly stored: ReadonlyArray<MessageRow>
+  readonly hydrated: ReadonlyArray<MessageRow>
+  readonly checkpoint: { readonly seq: number; readonly message: SessionMessage.CompactionCompleted } | undefined
+  readonly kept: ReadonlyArray<MessageRow> | undefined
+}
+
+// Only the checkpoint needs decoding to decide which rows to read. The runner and preview
+// release the connection before decoding the rest and rebuilding the retained text.
+const readHistory = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   boundary: Boundary,
   before?: number,
-): Effect.fn.Return<
-  ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
-  MessageDecodeError
-> {
+): Effect.fn.Return<HistoryRows, MessageDecodeError> {
   const compaction = yield* latestCompaction(db, sessionID, boundary, before)
   const rows = yield* db
     .select()
@@ -259,37 +266,57 @@ const messageEntries = Effect.fnUntraced(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  const stored = yield* withParts(db, rows)
+  const first = rows[0]
+  const message = compaction && first?.type === "compaction" ? yield* decodeMessageRow(first) : undefined
+  const checkpoint =
+    first && message?.type === "compaction" && message.status === "completed" ? { seq: first.seq, message } : undefined
+  // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
+  if (compaction && checkpoint && !replayable(checkpoint.message, boundary))
+    return yield* readHistory(db, sessionID, boundary, compaction.seq)
+  const stored = yield* withParts(db, checkpoint ? rows.slice(1) : rows)
+  const hydrated = yield* SessionBlob.hydrate(db, stored)
+  const kept = checkpoint
+    ? yield* recentRows(db, sessionID, checkpoint.seq, checkpoint.message.metadata?.keepID)
+    : undefined
+  return { stored, hydrated, checkpoint, kept }
+})
+
+const messageEntries = Effect.fnUntraced(function* (
+  history: HistoryRows,
+  boundary: Boundary,
+  epochStart: number | undefined,
+) {
   const decoded = yield* Effect.forEach(
-    yield* SessionBlob.hydrate(db, stored),
+    history.hydrated,
     (row, index) =>
       decodeMessageRow(row).pipe(
         Effect.map((message) => {
-          SessionBlob.noteStored(stored[index]!.data, message)
+          SessionBlob.noteStored(history.stored[index]!.data, message)
           return { seq: row.seq, message }
         }),
       ),
     { concurrency: 1 },
   )
-  // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
-  const start = decoded[0]
-  if (compaction && start && !replayable(start.message, boundary))
-    return yield* messageEntries(db, sessionID, boundary, compaction.seq)
-  const entries = compaction ? yield* withRecentText(db, sessionID, decoded) : decoded
   // Re-expansion may cross a native checkpoint whose completion already advanced the instruction
   // epoch: the baseline supersedes the chronological updates before it. Forks seed their baseline
   // at sequence 0 but retain parent sequences, so the copied checkpoint still retires them.
-  const native = entries.findLast((entry) => isNativeCompaction(entry.message))
+  const native = decoded.findLast((entry) => isNativeCompaction(entry.message))
   // The instruction baseline covers every update before its epoch. A committed revert that removes an
   // update clears the state, so the next baseline is rendered fresh and covers every surviving update.
-  const epoch = (yield* InstructionState.epochStart(db, sessionID)) ?? Number.POSITIVE_INFINITY
+  const epoch = epochStart ?? Number.POSITIVE_INFINITY
   // Skipped native checkpoints are not textual summaries. Their original transcript remains available.
-  return entries.filter(
+  const entries = decoded.filter(
     (entry) =>
       !(entry.message.type === "system" && native && entry.seq < native.seq) &&
       !(entry.message.type === "system" && entry.message.metadata?.notice === "instructions" && entry.seq < epoch) &&
       replayable(entry.message, boundary),
   )
+  const first = history.checkpoint
+  if (!first) return entries
+  if (!history.kept) return [first, ...entries]
+  const kept = yield* Effect.forEach(history.kept, decodeStoredRow, { concurrency: 1 })
+  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
+  return [{ ...first, message: { ...first.message, metadata: { ...first.message.metadata, recent } } }, ...entries]
 })
 
 /**
@@ -297,23 +324,20 @@ const messageEntries = Effect.fnUntraced(function* (
  * history rebuilds their text from the messages between that one and the compaction, in memory only (see
  * `SessionRecentText.kept`). Compactions written before the reference have none and keep the text they stored.
  */
-const withRecentText = Effect.fnUntraced(function* (
+const recentRows = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
-  entries: ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
+  before: number,
+  keepID: unknown,
 ) {
-  const first = entries[0]
-  const compaction = first?.message
-  if (compaction?.type !== "compaction" || compaction.status !== "completed") return entries
-  const keepID = compaction.metadata?.keepID
-  if (!Schema.is(SessionMessage.ID)(keepID)) return entries
+  if (!Schema.is(SessionMessage.ID)(keepID)) return
   const start = yield* db
     .select({ seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
     .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
     .get()
     .pipe(Effect.orDie)
-  if (!start) return entries
+  if (!start) return
   const rows = yield* db
     .select()
     .from(SessionMessageTable)
@@ -321,16 +345,14 @@ const withRecentText = Effect.fnUntraced(function* (
       and(
         eq(SessionMessageTable.session_id, sessionID),
         gte(SessionMessageTable.seq, start.seq),
-        lt(SessionMessageTable.seq, first.seq),
+        lt(SessionMessageTable.seq, before),
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
   // The recent text names attachments by mime and name only, so their bytes are never read.
-  const kept = yield* Effect.forEach(yield* withParts(db, rows), decodeStoredRow, { concurrency: 1 })
-  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
-  return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
+  return yield* withParts(db, rows)
 })
 
 export const load = Effect.fn("SessionHistory.load")(function* (
@@ -338,7 +360,9 @@ export const load = Effect.fn("SessionHistory.load")(function* (
   sessionID: SessionSchema.ID,
   boundary: Boundary,
 ) {
-  return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
+  const history = yield* readHistory(db, sessionID, boundary)
+  const epoch = yield* InstructionState.epochStart(db, sessionID)
+  return (yield* messageEntries(history, boundary, epoch)).map((entry) => entry.message)
 })
 
 /** Message-only replay skips loading and rendering the instruction baseline. */
@@ -348,17 +372,21 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
   instructions: Instructions.List | undefined,
   boundary: Boundary,
 ) {
-  return yield* db
-    .transaction(() =>
-      Effect.gen(function* () {
-        const messages = yield* messageEntries(db, sessionID, boundary)
-        return {
-          initial: instructions ? yield* InstructionState.initial(db, sessionID, instructions) : [],
-          entries: messages,
-        }
-      }),
+  const snapshot = yield* db
+    .transaction(
+      () =>
+        Effect.gen(function* () {
+          const history = yield* readHistory(db, sessionID, boundary)
+          const baseline = yield* InstructionState.initial(db, sessionID, instructions)
+          return { history, baseline }
+        }),
+      { behavior: "deferred" },
     )
     .pipe(Effect.orDie)
+  return {
+    initial: snapshot.baseline.initial,
+    entries: yield* messageEntries(snapshot.history, boundary, snapshot.baseline.epochStart).pipe(Effect.orDie),
+  }
 })
 
 export const preview = Effect.fn("SessionHistory.preview")(function* (
@@ -368,24 +396,28 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
   boundary: Boundary,
 ) {
   const observed = yield* Instructions.read(instructions)
-  return yield* db
-    .transaction(() =>
-      Effect.gen(function* () {
-        const messages = yield* messageEntries(db, sessionID, boundary)
-        // An active assistant may contain an unresolved tool call, so only preview the settled prefix.
-        const unsettled = messages.findIndex(
-          (entry) => entry.message.type === "assistant" && entry.message.time.completed === undefined,
-        )
-        const settled = unsettled === -1 ? messages : messages.slice(0, unsettled)
-        const assembled = yield* InstructionState.preview(db, sessionID, instructions, observed)
-        return {
-          initial: assembled.initial,
-          messages: settled.map((entry) => entry.message),
-          instructionUpdate: assembled.update,
-        }
-      }),
+  const snapshot = yield* db
+    .transaction(
+      () =>
+        Effect.gen(function* () {
+          const history = yield* readHistory(db, sessionID, boundary)
+          const assembled = yield* InstructionState.preview(db, sessionID, instructions, observed)
+          return { history, assembled }
+        }),
+      { behavior: "deferred" },
     )
     .pipe(Effect.catch((error) => (error instanceof Instructions.InitializationBlocked ? error : Effect.die(error))))
+  const messages = yield* messageEntries(snapshot.history, boundary, snapshot.assembled.epochStart).pipe(Effect.orDie)
+  // An active assistant may contain an unresolved tool call, so only preview the settled prefix.
+  const unsettled = messages.findIndex(
+    (entry) => entry.message.type === "assistant" && entry.message.time.completed === undefined,
+  )
+  const settled = unsettled === -1 ? messages : messages.slice(0, unsettled)
+  return {
+    initial: snapshot.assembled.initial,
+    messages: settled.map((entry) => entry.message),
+    instructionUpdate: snapshot.assembled.update,
+  }
 })
 
 /**
