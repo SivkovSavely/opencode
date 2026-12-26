@@ -516,6 +516,45 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
   })
 
   let disposed = false
+  const requestedCheckouts = new Set<string>()
+  let checkoutQueue = Promise.resolve()
+  const registeredRoots = createMemo(() => {
+    if (!globalStore.ready || serverSDK.protocolKind() !== "v1") return []
+    const style = gitCheckoutPathStyle()
+    return globalStore.project
+      .flatMap((project) =>
+        [project.worktree, ...(project.sandboxes ?? [])].map((path, index) => ({
+          path: checkoutKey(path, style),
+          project,
+          sandbox: index > 0,
+        })),
+      )
+      .sort((a, b) => b.path.length - a.path.length || Number(a.sandbox) - Number(b.sandbox))
+  })
+
+  // Sandboxes can also be independent clones. Use them only to schedule a shared
+  // /path read; the normal query subscription owns all checkout verification.
+  function prefetchGitCheckouts(directory: string, projectID?: string) {
+    const target = checkoutKey(directory, gitCheckoutPathStyle())
+    const match = registeredRoots().find((entry) => encloses(entry.path, target))
+    if (!match?.sandbox || match.project.vcs !== "git" || checkouts.owners[match.path]) return
+    if (projectID && projectID !== match.project.id) return
+    const worktree = match.project.worktree
+    const root = checkoutKey(worktree, gitCheckoutPathStyle())
+    if (checkouts.owners[root] || requestedCheckouts.has(root)) return
+
+    let cancelled = false
+    onCleanup(() => (cancelled = true))
+    checkoutQueue = checkoutQueue.then(async () => {
+      if (disposed || cancelled || checkouts.owners[root] || requestedCheckouts.has(root)) return
+      requestedCheckouts.add(root)
+      // Avoid creating a directory store or retaining a directory SDK for an inactive tab.
+      await queryClient
+        .fetchQuery(loadPathQuery(serverSDK.scope, directoryKey(worktree), serverSDK.client, serverSDK.getProtocol))
+        .catch(() => undefined)
+    })
+  }
+
   let currentProtocol = serverSDK.protocolKind()
   createEffect(() => {
     const next = serverSDK.protocolKind()
@@ -913,6 +952,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
       }),
     ),
     refreshGitCheckouts,
+    prefetchGitCheckouts,
     peek: children.peek,
     existingDirectory: (directory: string) => children.children[directoryKey(directory)]?.[0],
     disableMcp: children.disableMcp,

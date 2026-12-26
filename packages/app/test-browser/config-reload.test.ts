@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { plugin } from "bun"
 import { createRequire } from "node:module"
-import { createRoot, Suspense, type JSX } from "solid-js"
+import { createMemo, createRoot, Suspense, type JSX } from "solid-js"
 import { createComponent, render } from "solid-js/web"
 import { createStore } from "solid-js/store"
 import { createGlobalEmitter } from "@solid-primitives/event-bus"
 import { isCancelledError, QueryClient, QueryClientProvider } from "@tanstack/solid-query"
 import type { ServerEvent, ServerSDK } from "../src/context/server-sdk"
 import type { ToastOptions } from "@opencode-ai/ui/toast"
-import type { Path } from "@opencode-ai/sdk/v2/client"
+import type { Path, Project } from "@opencode-ai/sdk/v2/client"
 
 const require = createRequire(import.meta.resolve("vite-plugin-solid"))
 const babel = require("@babel/core")
@@ -23,9 +23,11 @@ plugin({
           parserOpts: { plugins: ["typescript", "jsx"] },
         })
       ).code.replace(
-        /(["'])@\/(?:context\/(?:server-sdk|sdk|sync|file|layout|comments|permission)|components\/prompt-input\/submit|utils\/toast)\1/g,
+        /(["'])@\/(?:context\/(?:global|server-sdk|sdk|sync|file|layout|comments|permission)|components\/prompt-input\/submit|utils\/toast)\1/g,
         (match: string) =>
-          path.endsWith("/server-lifecycle-commands.tsx") || path.endsWith("/context/server-sync.tsx")
+          path.endsWith("/server-lifecycle-commands.tsx") ||
+          path.endsWith("/context/server-sync.tsx") ||
+          path.endsWith("/titlebar-tab-nav.tsx")
             ? JSON.stringify(import.meta.path)
             : /\/components\/prompt-input(?:-v2)?\.tsx$/.test(path)
               ? JSON.stringify(import.meta.path)
@@ -43,6 +45,8 @@ const { DialogProvider } = await import("@opencode-ai/ui/context/dialog")
 const { CommandProvider, useCommand } = await import("../src/context/command")
 const { ServerLifecycleCommands } = await import("../src/components/server-lifecycle-commands")
 const { createServerSyncContextInner } = await import("../src/context/server-sync")
+const { createProjectPresentation } = await import("../src/context/project-appearance")
+const { TabNavItem } = await import("../src/components/titlebar-tab-nav")
 const { createSdkForServer, createApiForServer } = await import("../src/utils/server")
 const { ServerScope } = await import("../src/utils/server-scope")
 const { ServerConnection } = await import("../src/context/server")
@@ -53,6 +57,8 @@ const { PromptInput } = await import("../src/components/prompt-input")
 const { getCursorPosition } = await import("../src/components/prompt-input/editor-dom")
 
 let selected: () => Pick<ServerSDK, "client" | "server">
+let tabGlobal: () => unknown
+export const useGlobal = () => tabGlobal()
 const toasts: ToastOptions[] = []
 export const useServerSDK = () => () => selected()
 export const showToast = (options: ToastOptions) => toasts.push(options)
@@ -272,7 +278,7 @@ describe("reload configuration command", () => {
   })
 })
 
-function sync(name: string, emitter = createGlobalEmitter<{ [key: string]: ServerEvent }>()) {
+function sync(name: string, emitter = createGlobalEmitter<{ [key: string]: ServerEvent }>(), projects: Project[] = []) {
   const requests: Request[] = []
   const pending = new Map<string, Promise<Response>>()
   const paths = new Map<string, () => Path | Promise<Path>>()
@@ -337,7 +343,11 @@ function sync(name: string, emitter = createGlobalEmitter<{ [key: string]: Serve
     protocol: Promise.resolve("v1"),
     getProtocol: () => Promise.resolve("v1"),
     protocolKind: () => "v1",
-    api: { project: { list: async () => [], current: async () => ({ id: "project" }) }, session: {}, message: {} },
+    api: {
+      project: { list: async () => projects, current: async () => ({ id: "project" }) },
+      session: {},
+      message: {},
+    },
     createClient: (options: { directory?: string }) =>
       createSdkForServer({ server: connection.http, fetch, ...options }),
     event: { on: emitter.on.bind(emitter), listen: emitter.listen.bind(emitter), start() {} },
@@ -357,6 +367,7 @@ function sync(name: string, emitter = createGlobalEmitter<{ [key: string]: Serve
   cleanup.push(() => queryClient.clear())
   return {
     sync: result.sync!,
+    connection,
     queryClient,
     scope,
     revision,
@@ -381,6 +392,144 @@ describe("Git checkout discovery", () => {
     // The instance can still report the original worktree after .git is removed.
     worktree: "/other/feature",
     gitCheckouts,
+  })
+
+  const project = {
+    id: "a",
+    name: "Repo",
+    vcs: "git" as const,
+    time: { created: 1, updated: 1 },
+    worktree: projectA.primary,
+    sandboxes: [...projectA.linked, "/clone"],
+  }
+
+  function restored(state: ReturnType<typeof sync>, directories: string[], projectID?: string) {
+    const [tabs, setTabs] = createStore({ active: -1 })
+    const { host } = mount(() =>
+      createComponent(QueryClientProvider, {
+        client: state.queryClient,
+        get children() {
+          const ctx = {
+            sync: state.sync,
+            projects: { list: () => [] },
+            presentation: createMemo(() =>
+              createProjectPresentation({
+                opened: [],
+                repository: state.sync.data.project,
+                get: (directory) => (directory === projectA.primary ? { name: "Baila", color: "purple" } : undefined),
+                checkouts: state.sync.gitCheckouts(),
+                style: state.sync.gitCheckoutPathStyle(),
+              }),
+            ),
+          }
+          tabGlobal = () => ({ servers: { list: () => [state.connection] }, ensureServerCtx: () => ctx })
+          return directories.map((directory, i) =>
+            createComponent(TabNavItem, {
+              href: `/session/${i}`,
+              server: ServerConnection.key(state.connection),
+              session: () => state.sync.session.peek(String(i)),
+              get active() {
+                return tabs.active === i
+              },
+              fallbackTitle: `Saved ${i}`,
+              fallbackDirectory: directory,
+              fallbackProjectID: projectID,
+              orientation: "vertical",
+              content: "two-line",
+              async onRename() {},
+              onClose() {},
+              onNavigate() {},
+            }),
+          )
+        },
+      }),
+    )
+    return { host, activate: (index: number) => setTabs("active", index) }
+  }
+
+  test("67 restored tabs render project avatars without creating directory stores or loading sessions", async () => {
+    const state = sync("avatars")
+    await waitFor(() => state.sync.ready)
+    const projects = Array.from({ length: 26 }, (_, i) => ({
+      ...project,
+      id: String(i),
+      worktree: `/other/feature/project-${i}`,
+      sandboxes: [],
+    }))
+    state.sync.set("project", [project, ...projects])
+    const directories = [projectA.primary, ...projects.map((p) => p.worktree)]
+    const before = state.requests.length
+    const { host } = restored(
+      state,
+      Array.from({ length: 67 }, (_, i) => directories[i % directories.length]!),
+    )
+    await Bun.sleep(0)
+    const avatars = host.querySelectorAll('[data-titlebar-tab-icon] [data-slot="project-avatar-surface"]')
+    expect(avatars).toHaveLength(67)
+    expect(avatars[0]?.textContent).toBe("B")
+    expect(avatars[0]?.getAttribute("data-variant")).toBe("purple")
+    expect(directories.filter((directory) => state.sync.existingDirectory(directory))).toEqual([])
+    expect(state.requests.slice(before)).toEqual([])
+  })
+
+  test("restored tabs share one checkout lookup for nested workspaces and do not inherit across clones", async () => {
+    const state = sync("workspaces")
+    const directories = [draft, ...projectA.linked, "/clone", "/ordinary", "/other/feature-backup"]
+    const { host } = restored(state, directories)
+    await waitFor(() => state.sync.ready)
+    const before = state.requests.length
+    state.paths.set(projectA.primary, () => path(projectA.primary, projectA))
+    state.sync.set("project", [project, { ...project, id: "ordinary", worktree: "/ordinary", sandboxes: [] }])
+    await waitFor(() => state.sync.gitCheckouts().length > 0)
+    expect(Array.from(host.querySelectorAll('[data-slot="tab-project"]'), (el) => el.textContent)).toEqual([
+      "Baila \u00b7 feature",
+      "Baila \u00b7 feature",
+      "Baila \u00b7 feature-sibling",
+      "Repo",
+      "Repo",
+      "feature-backup",
+    ])
+    expect(host.querySelector('[data-slot="project-avatar-surface"]')?.textContent).toBe("B")
+    expect(state.requests.slice(before).map((req) => decodeURIComponent(req.url))).toEqual([
+      "https://workspaces.example/path?directory=/repo-a",
+    ])
+    expect(directories.filter((directory) => state.sync.existingDirectory(directory))).toEqual([])
+  })
+
+  test("restored tabs keep the saved project binding inside a clone and reuse the global checkout snapshot", async () => {
+    const state = sync("bindings", undefined, [project])
+    const pending = Promise.withResolvers<Path>()
+    state.paths.set("", () => pending.promise)
+    const { host } = restored(state, ["/clone/pkg", draft], project.id)
+    await waitFor(() => state.sync.data.project.length > 0)
+    pending.resolve(path(draft, projectA))
+    await waitFor(() => state.sync.ready)
+    expect(Array.from(host.querySelectorAll('[data-slot="tab-project"]'), (el) => el.textContent)).toEqual([
+      "Repo",
+      "Baila \u00b7 feature",
+    ])
+    expect(state.requests.filter((req) => new URL(req.url).searchParams.has("directory"))).toEqual([])
+  })
+
+  test("restored tabs use the closest registered workspace and skip queued reads on activation", async () => {
+    const state = sync("queued")
+    await waitFor(() => state.sync.ready)
+    const nested = { primary: "/nested", linked: [draft] }
+    const pending = Promise.withResolvers<Path>()
+    state.paths.set(nested.primary, () => pending.promise)
+    state.paths.set(projectA.primary, () => path(projectA.primary, projectA))
+    state.sync.set("project", [project, { ...project, id: "b", worktree: nested.primary, sandboxes: nested.linked }])
+    const before = state.requests.length
+    const { host, activate } = restored(state, [`${draft}/src`, projectA.linked[0]!])
+    await waitFor(() => state.requests.length > before)
+    expect(state.requests.slice(before).map((req) => new URL(req.url).searchParams.get("directory"))).toEqual([
+      "/nested",
+    ])
+    activate(1)
+    pending.resolve(path(nested.primary, nested))
+    await waitFor(() => state.sync.gitCheckouts().length > 0)
+    expect(host.querySelector('[data-slot="tab-project"]')?.textContent).toBe("Repo \u00b7 pkg")
+    expect(state.requests.slice(before)).toHaveLength(1)
   })
 
   test.each([

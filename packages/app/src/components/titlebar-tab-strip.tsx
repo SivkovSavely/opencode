@@ -51,6 +51,7 @@ function SessionTabSlot(
     session: () => Session | undefined
     fallbackTitle?: string
     fallbackDirectory?: string
+    fallbackProjectID?: string
     onRename: (title: string) => Promise<void>
     onNavigate: (element: HTMLDivElement) => void
     onClose: () => void
@@ -95,6 +96,7 @@ function SessionTabSlot(
         session={props.session}
         fallbackTitle={props.fallbackTitle}
         fallbackDirectory={props.fallbackDirectory}
+        fallbackProjectID={props.fallbackProjectID}
         orientation={props.orientation}
         content={props.content}
         onRename={props.onRename}
@@ -184,6 +186,7 @@ function SessionTabEntry(
         session={session}
         fallbackTitle={persisted()?.title ?? language.t("session.tab.unknown")}
         fallbackDirectory={persisted()?.directory}
+        fallbackProjectID={persisted()?.projectID}
         onRename={rename}
         onNavigate={props.onNavigate}
         onClose={props.onClose}
@@ -408,7 +411,10 @@ export function TitlebarTabStrip(props: {
       tab.type === "draft"
         ? { projectID: "", directory: tab.directory }
         : (sessions[id] ??
-          ctx.sync.session.peek(tab.sessionId) ?? { projectID: "", directory: tabs.info[id]?.directory })
+          ctx.sync.session.peek(tab.sessionId) ?? {
+            projectID: tabs.info[id]?.projectID ?? "",
+            directory: tabs.info[id]?.directory,
+          })
     if (!session.directory) return
     return projectForSessionPresentation(
       { ...session, directory: session.directory },

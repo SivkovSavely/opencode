@@ -9,7 +9,7 @@ import { useGlobal } from "@/context/global"
 import { useLanguage } from "@/context/language"
 import { ServerConnection, serverName } from "@/context/server"
 import { displayName } from "@/pages/layout/helpers"
-import { SessionTabAvatar } from "@/pages/layout/session-tab-avatar"
+import { SessionTabAvatar, SessionTabAvatarView } from "@/pages/layout/session-tab-avatar"
 import type { Session } from "@opencode-ai/sdk/v2"
 import type { TabContent } from "@/context/settings"
 import { canOpenTabRename, forwardTabRef } from "./titlebar-tab-gesture"
@@ -34,6 +34,7 @@ export function TabNavItem(props: {
   session: () => Session | undefined
   fallbackTitle?: string
   fallbackDirectory?: string
+  fallbackProjectID?: string
   orientation: "horizontal" | "vertical"
   content: TabContent
   onRename: (title: string) => Promise<void>
@@ -67,13 +68,17 @@ export function TabNavItem(props: {
     const conn = global.servers.list().find((item) => ServerConnection.key(item) === props.server)
     if (conn) return global.ensureServerCtx(conn)
   })
+  createEffect(() => {
+    if (props.active || props.session() || !props.fallbackDirectory) return
+    serverCtx()?.sync.prefetchGitCheckouts(props.fallbackDirectory, props.fallbackProjectID)
+  })
   const project = createMemo(() => {
     const session = props.session()
     const directory = session?.directory ?? props.fallbackDirectory
     if (!directory) return
     const ctx = serverCtx()
     if (!ctx) return
-    return ctx.presentation()(session ?? { projectID: "", directory })
+    return ctx.presentation()(session ?? { projectID: props.fallbackProjectID ?? "", directory })
   })
   const title = createMemo(() => props.session()?.title ?? props.fallbackTitle)
 
@@ -89,7 +94,7 @@ export function TabNavItem(props: {
     if (!directory) return
     const ctx = serverCtx()
     return tabSubtitle(
-      { directory, projectID: session?.projectID },
+      { directory, projectID: session?.projectID ?? props.fallbackProjectID },
       ctx?.projects.list() ?? [],
       ctx?.sync.data.project ?? [],
       ctx?.sync.gitCheckouts(),
@@ -243,7 +248,16 @@ export function TabNavItem(props: {
             when={props.session()}
             keyed
             fallback={
-              <span class="block size-4 rounded-[3px] border border-v2-border-border-muted" aria-hidden="true" />
+              <Show
+                when={props.fallbackDirectory}
+                fallback={
+                  <span class="block size-4 rounded-[3px] border border-v2-border-border-muted" aria-hidden="true" />
+                }
+              >
+                {(directory) => (
+                  <SessionTabAvatarView project={project()} directory={directory()} unread={false} loading={false} />
+                )}
+              </Show>
             }
           >
             {(session) => (
