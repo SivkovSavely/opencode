@@ -1,0 +1,6 @@
+{
+  "name": "personal-bookmarks",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./tui.js" }
+}
