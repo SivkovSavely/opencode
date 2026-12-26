@@ -158,9 +158,13 @@ export const Plugin = {
                 agent.model ??
                 (base && inherited ? Model.Ref.make({ id: inherited.id, providerID: inherited.providerID }) : inherited)
               if (source === undefined) return yield* new ToolFailure({ message: "No invoking model for the child prompt" })
-              const model = yield* Model.resolveRef(models, source, { variant: input.variant }).pipe(
-                Effect.mapError((error) => new ToolFailure({ message: error.reason })),
-              )
+              // The runner can resolve inherited refs that are absent from discovery.
+              const model =
+                typeof source !== "string" && !agent.model && input.variant === undefined
+                  ? source
+                  : yield* Model.resolveRef(models, source, { variant: input.variant }).pipe(
+                      Effect.mapError((error) => new ToolFailure({ message: error.reason })),
+                    )
               const marker = model.variant === "default" ? JSON.stringify([id, model.providerID, model.id]) : undefined
               if (existing !== undefined) {
                 const switched = existing.agent !== agent.id

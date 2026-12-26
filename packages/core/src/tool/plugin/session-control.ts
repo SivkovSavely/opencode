@@ -67,7 +67,10 @@ export const make = Effect.gen(function* () {
     return session
   })
 
-  const run = Effect.fnUntraced(function* (input: typeof Input.Type, context: Tool.Context) {
+  const run = Effect.fnUntraced(function* (
+    input: typeof Input.Type,
+    context: Tool.Context,
+  ): Effect.fn.Return<typeof Output.Type, ToolFailure> {
     const action = input.action === "send" ? "prompt" : input.action
     const create = action === "create"
     const observe = action === "status" || action === "read"
