@@ -1,0 +1,6 @@
+{
+  "name": "personal-tool-inspector",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./index.tsx" }
+}
