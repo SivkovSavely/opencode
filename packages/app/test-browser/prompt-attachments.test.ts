@@ -7,6 +7,58 @@ import { createPromptInputV2Attachments } from "../../session-ui/src/v2/componen
 import type { PromptInputV2Prompt } from "../../session-ui/src/v2/components/prompt-input/types"
 
 describe("prompt attachment session ownership", () => {
+  test.each(["legacy", "v2"])("%s pastes images at the caret and numbers by send order", async (version) => {
+    await createRoot(async (dispose) => {
+      const prompt = createPromptState({ prompt: "ab[Attachment 1]" })
+      const editor = document.createElement("div")
+      editor.textContent = "ab[Attachment 1]"
+      document.body.append(editor)
+      window.getSelection()!.collapse(editor.firstChild, 1)
+      const input = { capture: prompt.capture, editor: () => editor }
+      const legacy = createPromptAttachmentsCore(input)
+      const attachments =
+        version === "legacy"
+          ? legacy
+          : createPromptInputV2Attachments({
+              ...input,
+              focusEditor: () => undefined,
+              addPart: () => false,
+              setDraggingType: () => undefined,
+              directory: () => "/",
+              isDialogActive: () => false,
+              warn: () => undefined,
+              duplicate: () => undefined,
+              onError: () => undefined,
+            })
+      const items = ["first", "second"].map((name) => ({
+        kind: "file",
+        getAsFile: () => new File([name], name + ".png", { type: "image/png" }),
+      }))
+      await attachments.handlePaste({
+        clipboardData: { items },
+        preventDefault() {},
+        stopPropagation() {},
+      } as unknown as ClipboardEvent)
+      editor.remove()
+      const [first, second] = images(prompt)
+      expect(prompt.current().slice(0, 4)).toEqual([
+        { type: "text", content: "a", start: 0, end: 1 },
+        { type: "attachment", id: first.id, content: "[Attachment 1]", start: 1, end: 15 },
+        { type: "attachment", id: second.id, content: "[Attachment 2]", start: 15, end: 29 },
+        { type: "text", content: "b[Attachment 1]", start: 29, end: 44 },
+      ])
+      expect(prompt.cursor()).toBe(29)
+      legacy.removeAttachment(first.id)
+      expect(prompt.current()).toEqual([
+        { type: "text", content: "a", start: 0, end: 1 },
+        { type: "attachment", id: second.id, content: "[Attachment 1]", start: 1, end: 15 },
+        { type: "text", content: "b[Attachment 1]", start: 15, end: 30 },
+        second,
+      ])
+      expect(prompt.cursor()).toBe(15)
+      dispose()
+    })
+  })
   test("adds an asynchronously read image to the session where the read started", async () => {
     await createRoot(async (dispose) => {
       const sessions = { A: createPromptState(), B: createPromptState() }
@@ -81,8 +133,12 @@ describe("prompt attachment session ownership", () => {
       read.resolve(new File([new Uint8Array(1024 * 1024)], "clipboard.png", { type: "image/png" }))
       await pending
 
+      expect(sessions.A.current()[0]).toMatchObject({ type: "attachment", content: "[Attachment 1]" })
       expect(images(sessions.A)).toHaveLength(1)
       expect(images(sessions.B)).toHaveLength(0)
+      active = "A"
+      attachments.removeAttachment(images(sessions.A)[0].id)
+      expect(sessions.A.dirty()).toBeFalse()
       dispose()
     })
   })

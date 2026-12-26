@@ -40,6 +40,21 @@ export function createPromptInputV2Store(input: PromptInputV2StoreInput) {
     get state() {
       return store()
     },
+    capture() {
+      const state = store()
+      const set = setStore()
+      return {
+        current: () => state.prompt,
+        cursor: () => state.cursor,
+        set(prompt: PromptInputV2Prompt, cursor?: number) {
+          if (state === store()) checkpoint()
+          batch(() => {
+            set("prompt", prompt)
+            if (cursor !== undefined) set("cursor", cursor)
+          })
+        },
+      }
+    },
     clearUndo() {
       undo.length = 0
       redo.length = 0
@@ -140,12 +155,47 @@ export function createPromptInputV2Store(input: PromptInputV2StoreInput) {
       setStore()("prompt", (prompt) => [...prompt, attachment])
     },
     removeAttachment(id: string) {
-      setStore()("prompt", (parts) => parts.filter((part) => part.type !== "image" || part.id !== id))
+      const next = removePromptAttachment(store().prompt, store().cursor, id)
+      checkpoint()
+      batch(() => {
+        setStore()("prompt", next.prompt)
+        setStore()("cursor", next.cursor)
+      })
     },
   }
 }
 
 export type PromptInputV2Store = ReturnType<typeof createPromptInputV2Store>
+
+// Sent verbatim to the model, like @mentions, regardless of UI language.
+function attachmentMarker(number: number) {
+  return `[Attachment ${number}]`
+}
+
+export function insertPromptAttachment(prompt: PromptInputV2Prompt, cursor: number, image: PromptInputV2Attachment) {
+  const images = prompt.filter((part) => part.type === "image")
+  const parts = prompt.filter((part) => part.type !== "image")
+  const start = Math.min(cursor, promptLength(parts))
+  const content = attachmentMarker(images.length + 1)
+  const next = replaceRange(parts, start, start, [{ type: "attachment", id: image.id, content, start, end: 0 }])
+  return { prompt: [...next, ...images, image], cursor: start + content.length }
+}
+
+export function removePromptAttachment(prompt: PromptInputV2Prompt, cursor: number | undefined, id: string) {
+  const remaining = prompt.filter((part) => part.type !== "image" || part.id !== id)
+  const order = new Map(remaining.filter((part) => part.type === "image").map((part, i) => [part.id, i + 1]))
+  let delta = 0
+  const parts = remaining.flatMap<PromptInputV2Prompt[number]>((part) => {
+    if (part.type !== "attachment") return [part]
+    const number = order.get(part.id)
+    const content = number ? attachmentMarker(number) : ""
+    if (cursor !== undefined && part.start < cursor)
+      delta += content.length - Math.min(cursor - part.start, part.content.length)
+    return number ? [{ ...part, content }] : []
+  })
+  if (!parts.length) parts.push({ type: "text", content: "", start: 0, end: 0 })
+  return { prompt: withOffsets(parts), cursor: cursor === undefined ? undefined : cursor + delta }
+}
 
 function insertText(prompt: PromptInputV2Prompt, cursor: number, content: string): PromptInputV2Prompt {
   let position = 0

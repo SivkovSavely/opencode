@@ -55,6 +55,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
   init: (props: {
     data: Data
     directory: string
+    readImage?: (path: string) => Promise<string | undefined>
     sessionID?: string
     onNavigateToSession?: NavigateToSessionFn
     onOpenSessionTab?: OpenSessionTabFn
@@ -71,6 +72,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         return props.sessionID
       },
       navigateToSession: props.onNavigateToSession,
+      readImage: props.readImage,
       openSessionTab: props.onOpenSessionTab,
       sessionHref: props.onSessionHref,
     }

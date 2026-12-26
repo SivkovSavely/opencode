@@ -97,7 +97,7 @@ function Editor(props: {
   const language = useLanguage()
   const [state, set] = createStore({
     resize: { ...(props.part.resize ?? original) },
-    actual: false,
+    actual: true,
     width: 0,
     height: 0,
     error: false,
@@ -167,6 +167,9 @@ function Editor(props: {
         <button
           type="button"
           data-actual={state.actual}
+          data-sampling={state.resize.sampling}
+          style={{ "--aspect": info().output.width / info().output.height || 1 }}
+          hidden={state.error}
           aria-label={language.t(state.actual ? "prompt.image.fit" : "prompt.image.actual")}
           onClick={() => set("actual", (v) => !v)}
           aria-busy={state.pending}
@@ -185,9 +188,14 @@ function Editor(props: {
             ref={canvas}
             role="img"
             aria-label={props.part.filename}
-            hidden={state.resize.percent === 100 || state.error || state.pending}
+            hidden={state.resize.percent === 100 || state.pending}
           />
         </button>
+        <Show when={state.error}>
+          <span role="alert" dir="auto">
+            {language.t("prompt.toast.imageResizeFailed.description")}
+          </span>
+        </Show>
       </div>
       <footer data-slot="attachment-controls">
         <input
@@ -200,11 +208,11 @@ function Editor(props: {
           value={state.resize.percent}
           onInput={(e) => change({ ...state.resize, percent: e.currentTarget.valueAsNumber })}
         />
-        <span>{state.resize.percent}%</span>
-        <Show when={state.width && state.height}>
-          <span>{language.t("prompt.image.original", { size: dimensions(state) })}</span>
-          <span>{language.t("prompt.image.output", { size: dimensions(info().output) })}</span>
-        </Show>
+        <span dir="ltr">{state.resize.percent}%</span>
+        <span dir="auto">{state.width > 0 && language.t("prompt.image.original", { size: dimensions(state) })}</span>
+        <span dir="auto">
+          {state.width > 0 && language.t("prompt.image.output", { size: dimensions(info().output) })}
+        </span>
         <select
           aria-label={language.t("prompt.image.sampling")}
           value={state.resize.sampling}
@@ -216,8 +224,8 @@ function Editor(props: {
           <option value="nearest">{language.t("prompt.image.nearest")}</option>
         </select>
         <Tooltip value={info().title}>
-          <span tabindex="0" aria-description={info().title}>
-            {info().label}{" "}
+          <span tabindex="0" dir="auto" aria-description={info().title}>
+            {info().label}
             <Show when={info().color}>
               {(color) => (
                 <span style={{ color: color() }}>
@@ -227,12 +235,6 @@ function Editor(props: {
             </Show>
           </span>
         </Tooltip>
-        <Show when={state.resize.percent !== 100 && props.part.mime !== "image/jpeg"}>
-          <small>{language.t("prompt.image.still")}</small>
-        </Show>
-        <Show when={state.error}>
-          <span role="alert">{language.t("prompt.toast.imageResizeFailed.description")}</span>
-        </Show>
       </footer>
     </ImagePreview>
   )

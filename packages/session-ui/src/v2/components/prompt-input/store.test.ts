@@ -24,6 +24,44 @@ function createPromptStore() {
 }
 
 describe("prompt input v2 store", () => {
+  test("a pending paste writes to the captured draft after switching sessions", () => {
+    const first = createStore<PromptInputV2PersistedState>({ prompt: [], context: { items: [] } })
+    const second = createStore<PromptInputV2PersistedState>({ prompt: [], context: { items: [] } })
+    let active = first
+    const draft = createPromptInputV2Store(() => active)
+    const target = draft.capture()
+    active = second
+    target.set([{ type: "attachment", id: "a", content: "[Attachment 1]", start: 0, end: 14 }], 14)
+    expect(first[0].cursor).toBe(14)
+    expect(first[0].prompt[0]).toMatchObject({ type: "attachment", id: "a" })
+    expect(second[0].prompt).toEqual([])
+    expect(draft.undo()).toBeFalse()
+  })
+
+  test("removes by id and renumbers by sent order, not chip position", () => {
+    const prompt = createPromptStore()
+    const image = { type: "image" as const, filename: "a.png", mime: "image/png", blob: { id: "a", url: "blob:a" } }
+    prompt.setPrompt(
+      [
+        { type: "attachment", id: "third", content: "[Attachment 3]", start: 0, end: 14 },
+        { type: "attachment", id: "first", content: "[Attachment 1]", start: 14, end: 28 },
+        { type: "attachment", id: "second", content: "[Attachment 2]", start: 28, end: 42 },
+        { ...image, id: "first" },
+        { ...image, id: "second" },
+        { ...image, id: "third" },
+      ],
+      42,
+    )
+    prompt.removeAttachment("first")
+    expect(prompt.state.prompt).toEqual([
+      { type: "attachment", id: "third", content: "[Attachment 2]", start: 0, end: 14 },
+      { type: "attachment", id: "second", content: "[Attachment 1]", start: 14, end: 28 },
+      { ...image, id: "second" },
+      { ...image, id: "third" },
+    ])
+    expect(prompt.state.cursor).toBe(28)
+  })
+
   test.each([
     { value: "$rev tail", cursor: 4, expected: "$review tail", end: 7 },
     { value: "before $rev!after", cursor: 11, expected: "before $review!after", end: 14 },

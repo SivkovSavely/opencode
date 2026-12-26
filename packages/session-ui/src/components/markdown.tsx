@@ -11,6 +11,7 @@ import {
   onCleanup,
   type Setter,
   splitProps,
+  untrack,
 } from "solid-js"
 import { isServer, render } from "solid-js/web"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
@@ -371,11 +372,21 @@ export function Markdown(
     cacheKey?: string
     streaming?: boolean
     directory?: string
+    readImage?: (path: string) => Promise<string | undefined>
     class?: string
     classList?: Record<string, boolean>
   },
 ) {
-  const [local, others] = splitProps(props, ["text", "cacheKey", "streaming", "directory", "class", "classList"])
+  const [local, others] = splitProps(props, [
+    "text",
+    "cacheKey",
+    "streaming",
+    "directory",
+    "readImage",
+    "class",
+    "classList",
+  ])
+  const images = new Map<string, Promise<string | undefined>>()
   const i18n = useI18n()
   const [root, setRoot] = createSignal<HTMLDivElement>()
   const owner = createUniqueId()
@@ -559,6 +570,19 @@ export function Markdown(
       if (!child) break
       disposeCopyButtons(child)
       child.remove()
+    }
+    const read = local.readImage
+    if (read && container.getElementsByTagName("img").length) {
+      container.querySelectorAll<HTMLImageElement>("img[data-local-image]:not([src])").forEach((image) => {
+        const path = resolveLocalLink(image.dataset.localImage!, local.directory)
+        if (!path) return
+        const pending = images.get(path) ?? untrack(() => read(path)).catch(() => undefined)
+        images.set(path, pending)
+        pending.then((url) => {
+          if (url && image.dataset.localImage && resolveLocalLink(image.dataset.localImage, local.directory) === path)
+            image.src = url
+        })
+      })
     }
     container
       .querySelectorAll<HTMLElement>('[data-slot="markdown-copy-button"]')

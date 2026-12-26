@@ -10,6 +10,7 @@ import {
   sessionID,
   status,
   textPart,
+  toolPart,
   userMessage,
   type TimelineEvent,
   type TimelineMessage,
@@ -27,6 +28,41 @@ const reproduction = [
 ].join("\n\n")
 
 for (const newLayoutDesigns of [false, true]) {
+  test(`renders saved and project Markdown images (new layout: ${newLayoutDesigns})`, async ({ page }) => {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+    const filePath = "/tmp/opencode/shots/style.png"
+    const read = toolPart("prt_read", "read", "completed", { filePath })
+    if (read.state.status !== "completed") throw new Error("Expected completed read")
+    read.state.attachments = [
+      {
+        type: "file",
+        id: "prt_png",
+        sessionID,
+        messageID: "msg_001",
+        mime: "image/png",
+        url: `data:image/png;base64,${png}`,
+      },
+    ]
+    await setup(page, newLayoutDesigns, {
+      messages: () => [
+        userMessage(),
+        assistantMessage([read], { id: "msg_001" }),
+        assistantMessage([
+          textPart(
+            "prt_local_links",
+            `![Saved](${filePath})\n\n![Project][img]\n\n[img]: ./docs/a%20b.png "Screenshot"`,
+          ),
+        ]),
+      ],
+      fileContent: (path) =>
+        path === "docs/a b.png" ? { type: "binary", encoding: "base64", mimeType: "image/png", content: png } : {},
+    })
+    const markdown = page.locator('[data-timeline-part-id="prt_local_links"]')
+    for (const name of ["Saved", "Project"])
+      await expect(markdown.getByRole("img", { name })).toHaveJSProperty("naturalWidth", 1)
+    await expect(markdown.getByRole("img", { name: "Project" })).toHaveAttribute("title", "Screenshot")
+  })
+
   test(`copies relative links in session context (new layout: ${newLayoutDesigns})`, async ({ page, context }) => {
     await context.grantPermissions(["clipboard-read", "clipboard-write"])
     await setup(page, newLayoutDesigns, {
@@ -359,6 +395,7 @@ async function setup(
   newLayoutDesigns: boolean,
   input: {
     text?: string
+    fileContent?: (path: string) => unknown
     completed?: boolean
     sessions?: ReturnType<typeof session>[]
     messages?: (sessionID: string) => TimelineMessage[]
@@ -371,6 +408,7 @@ async function setup(
   })
   const transport = await installSseTransport<TimelineEvent>(page, { server })
   await mockOpenCodeServer(page, {
+    fileContent: input.fileContent,
     directory,
     project: { ...project(), worktree: directory },
     provider: { all: [], connected: [], default: {} },

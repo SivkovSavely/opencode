@@ -5,6 +5,31 @@ import { mockOpenCodeServer } from "../utils/mock-server"
 import { installSseTransport } from "../utils/sse-transport"
 
 for (const design of [false, true]) {
+  test(`pasted chips follow attachment order (v2: ${design})`, async ({ page }) => {
+    const input = await openPrompt(page, design)
+    await input.pressSequentially("ab")
+    await input.press("ArrowLeft")
+    for (const width of [1, 2]) {
+      await input.evaluate(async (element, width) => {
+        const canvas = document.createElement("canvas")
+        canvas.width = width
+        const blob = await fetch(canvas.toDataURL()).then((response) => response.blob())
+        const clipboardData = new DataTransfer()
+        clipboardData.items.add(new File([blob], `${width}.png`, { type: "image/png" }))
+        element.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }))
+      }, width)
+      await expect(input.locator('[contenteditable="false"]')).toHaveCount(width)
+    }
+    await page.keyboard.type("c")
+    await expect(input).toHaveText("a[Attachment 1][Attachment 2]cb")
+    const remove = page.getByRole("button", { name: "Remove attachment" })
+    await remove.first().click()
+    await expect(input).toHaveText("a[Attachment 1]cb")
+    await expect(page.getByRole("img", { name: "2.png" })).toBeVisible()
+    await remove.click()
+    await expect(input).toHaveText("acb")
+  })
+
   for (const mode of ["nearest", "bilinear", "restored"]) {
     test(`prompt image ${design ? "v2" : "legacy"} sends ${mode} PNG`, async ({ page }) => {
       const input = await openPrompt(page, design)
@@ -42,8 +67,13 @@ for (const design of [false, true]) {
       const sampling = dialog.getByRole("combobox", { name: "Sampling" })
       const canvas = dialog.locator("canvas")
       await expect(scale).toHaveValue("100")
-      await dialog.getByRole("button", { name: "Actual size" }).click()
+      const slider = await scale.boundingBox()
+      const preview = dialog.locator('[data-slot="attachment-viewport"] img')
+      await expect(preview).toHaveCSS("height", "912px")
       await dialog.getByRole("button", { name: "Fit image" }).click()
+      const fitted = (await preview.boundingBox())!.height
+      expect(fitted).toBeLessThan(912)
+      expect(fitted).toBeGreaterThan(456)
       const method = mode === "nearest" ? "nearest" : "bilinear"
       await sampling.selectOption(method === "nearest" ? "bilinear" : "nearest")
       await scale.fill("50")
@@ -52,6 +82,10 @@ for (const design of [false, true]) {
       await expect(canvas).toBeVisible()
       await expect(canvas).toHaveJSProperty("width", 123)
       await expect(canvas).toHaveJSProperty("height", 456)
+      expect((await canvas.boundingBox())!.height).toBeCloseTo(fitted)
+      await dialog.getByRole("button", { name: "Actual size" }).click()
+      await expect(canvas).toHaveCSS("height", "456px")
+      expect(await scale.boundingBox()).toEqual(slider)
       // Astra bills 4 × 15 patches at 1.2 tokens each, unlike the saved Claude model.
       if (mode === "bilinear") await expect(dialog).toContainText(/\b72\b/)
       await page.keyboard.press("Escape")
@@ -66,12 +100,13 @@ for (const design of [false, true]) {
       }
       await page.keyboard.press("Escape")
       await expect(dialog).toBeHidden()
-      await expect(input).toHaveText(mode === "bilinear" ? "@model:GPT-6 Astradescribe" : "describe")
+      await expect(input).toHaveText(`${mode === "bilinear" ? "@model:GPT-6 Astra" : ""}describe[Attachment 1]`)
       const request = page.waitForRequest(
         (req) => req.method() === "POST" && new URL(req.url()).pathname === `/session/${sessionID}/prompt_async`,
       )
       await page.getByRole("button", { name: "Send", exact: true }).click()
       const body = (await request).postDataJSON()
+      expect(body.parts).toContainEqual(expect.objectContaining({ type: "text", text: "describe[Attachment 1]" }))
       if (mode === "bilinear") expect(body.selection.model).toEqual({ providerID: "opencode", modelID: "gpt-6-astra" })
       const files = body.parts.filter((part: { type: string }) => part.type === "file")
       expect(files).toMatchObject([

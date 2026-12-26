@@ -10,7 +10,6 @@ export const dict = {
   "prompt.image.sampling": "Sampling",
   "prompt.image.bilinear": "Bilinear",
   "prompt.image.nearest": "Nearest neighbor",
-  "prompt.image.still": "Resizing sends a single frame as PNG.",
   "prompt.image.estimate": "Tokens: ≈{{count}}",
   "prompt.image.unavailable": "Token estimate unavailable",
   "prompt.image.rejected": "Image exceeds limits",

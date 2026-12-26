@@ -5,7 +5,7 @@ import { useLocation, useNavigate, useParams } from "@solidjs/router"
 import { type Accessor, createEffect, createMemo, createResource, onCleanup, type ParentProps, Show } from "solid-js"
 import { useLanguage } from "@/context/language"
 import { LocalProvider } from "@/context/local"
-import { SDKProvider } from "@/context/sdk"
+import { SDKProvider, useSDK } from "@/context/sdk"
 import { useSync } from "@/context/sync"
 import { decode64 } from "@/utils/base64"
 import { Schema } from "effect"
@@ -26,6 +26,7 @@ export function DirectoryDataProvider(
   const navigate = useNavigate()
   const params = useParams()
   const sync = useSync()
+  const sdk = useSDK()
   const serverSync = useServerSync()
   const tabs = useTabs()
   const server = useServer()
@@ -68,6 +69,11 @@ export function DirectoryDataProvider(
         <DataProvider
           data={sync().data}
           directory={directory}
+          readImage={async (path) => {
+            const file = (await sdk().client.file.read({ path })).data
+            if (file?.encoding !== "base64" || !file.mimeType?.startsWith("image/")) return
+            return `data:${file.mimeType};base64,${file.content}`
+          }}
           sessionID={params.id}
           onNavigateToSession={(sessionID: string) => navigate(href(sessionID))}
           onOpenSessionTab={async (sessionID: string) => {

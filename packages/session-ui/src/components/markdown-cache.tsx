@@ -24,6 +24,15 @@ const purifier = typeof window !== "undefined" ? DOMPurify(window) : DOMPurify
 
 if (typeof window !== "undefined" && purifier.isSupported) {
   purifier.addHook("beforeSanitizeAttributes", (node) => {
+    if (node instanceof HTMLImageElement) {
+      node.removeAttribute("data-local-image")
+      const path = localLinkPath(node.getAttribute("src") ?? "")
+      if (path === undefined) return
+      node.removeAttribute("src")
+      node.removeAttribute("srcset")
+      if (path) node.setAttribute("data-local-image", path)
+      return
+    }
     if (!(node instanceof HTMLAnchorElement)) return
     node.removeAttribute("data-local-link")
     const path = localLinkPath(node.getAttribute("href") ?? "")

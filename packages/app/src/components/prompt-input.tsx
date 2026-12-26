@@ -615,7 +615,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   const renderEditorWithCursor = (parts: Prompt) => {
     const cursor = currentCursor()
     renderEditor(parts)
-    if (cursor !== null) setCursorPosition(editorRef, cursor)
+    if (cursor !== null) setCursorPosition(editorRef, prompt.cursor() ?? cursor)
   }
 
   createEffect(() => {
@@ -953,6 +953,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     const pill = document.createElement("span")
     pill.textContent = part.content
     pill.setAttribute("data-type", part.type)
+    if (part.type === "attachment") pill.dataset.attachmentId = part.id
     if (part.type === "file") {
       pill.setAttribute("data-path", part.path)
       if (part.mime) pill.setAttribute("data-mime", part.mime)
@@ -984,7 +985,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       // Replacing native paragraph nodes would invalidate the browser's undo entry.
       if (node.tagName === "DIV" || node.tagName === "P" || node.hasAttribute("data-prompt-anchor"))
         return isNormalizedEditor(node)
-      return ["file", "agent", "model", "variant", "skill"].includes(node.dataset.type ?? "")
+      return ["file", "agent", "model", "variant", "skill", "attachment"].includes(node.dataset.type ?? "")
     })
 
   const renderEditor = (parts: Prompt) => {
@@ -1136,6 +1137,19 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       if (node.nodeType !== Node.ELEMENT_NODE) return
 
       const el = node as HTMLElement
+      if (root === editorRef && el.dataset.type === "attachment" && el.dataset.attachmentId) {
+        flushText()
+        const content = el.textContent ?? ""
+        parts.push({
+          type: "attachment",
+          id: el.dataset.attachmentId,
+          content,
+          start: position,
+          end: position + content.length,
+        })
+        position += content.length
+        return
+      }
       if (el.dataset.type === "model" || el.dataset.type === "variant" || el.dataset.type === "skill") {
         flushText()
         const content = el.textContent ?? ""
@@ -1790,7 +1804,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                 "w-full pl-3 pr-2 pt-2 text-14-regular text-text-strong focus:outline-none whitespace-pre-wrap": true,
                 "[&_[data-type=file]]:text-syntax-property": true,
                 "[&_[data-type=agent]]:text-syntax-type": true,
-                "[&_[data-type=model]]:text-syntax-type [&_[data-type=variant]]:text-syntax-type [&_[data-type=skill]]:text-syntax-property": true,
+                "[&_[data-type=model]]:text-syntax-type [&_[data-type=variant]]:text-syntax-type [&_[data-type=skill]]:text-syntax-property [&_[data-type=attachment]]:text-syntax-property": true,
                 "font-mono!": store.mode === "shell",
               }}
               style={{

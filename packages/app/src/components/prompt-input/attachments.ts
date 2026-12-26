@@ -1,4 +1,5 @@
 import { onMount } from "solid-js"
+import { insertPromptAttachment, removePromptAttachment } from "@opencode-ai/session-ui/v2/prompt-input/store"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import { showToast } from "@/utils/toast"
 import { type ContentPart, type ImageAttachmentPart, type usePrompt } from "@/context/prompt"
@@ -11,7 +12,7 @@ import { attachmentMime } from "./files"
 import { normalizePaste, pasteMode } from "./paste"
 
 type PromptTarget = Pick<ReturnType<ReturnType<typeof usePrompt>["capture"]>, "current" | "cursor" | "set">
-type AttachmentTarget = { prompt: PromptTarget; cursor: number | undefined }
+type AttachmentTarget = { prompt: PromptTarget; cursor: number; paste: boolean }
 
 type PromptAttachmentsCoreInput = {
   capture: () => PromptTarget
@@ -36,11 +37,12 @@ export type PromptAttachmentsInput = {
 }
 
 export function createPromptAttachmentsCore(input: PromptAttachmentsCoreInput) {
-  const capture = (): AttachmentTarget | undefined => {
+  const capture = (paste = false): AttachmentTarget | undefined => {
     const prompt = input.capture()
     const editor = input.editor()
     if (!editor) return
-    return { prompt, cursor: prompt.cursor() ?? getCursorPosition(editor) }
+    const live = paste && editor.contains(window.getSelection()?.anchorNode ?? null)
+    return { prompt, paste, cursor: live ? getCursorPosition(editor) : (prompt.cursor() ?? 0) }
   }
 
   const add = async (file: File, toast = true, target = capture()) => {
@@ -58,6 +60,12 @@ export function createPromptAttachmentsCore(input: PromptAttachmentsCoreInput) {
       sourcePath: input.getPathForFile?.(file) || undefined,
       mime,
       blob: input.draftStore ? await input.draftStore.putBlob(file) : await createBlobReference(file),
+    }
+    if (target.paste && mime.startsWith("image/")) {
+      const next = insertPromptAttachment(target.prompt.current(), target.cursor, attachment)
+      target.cursor = next.cursor
+      target.prompt.set(next.prompt, next.cursor)
+      return true
     }
     target.prompt.set([...target.prompt.current(), attachment], target.cursor)
     return true
@@ -77,7 +85,7 @@ export function createPromptAttachmentsCore(input: PromptAttachmentsCoreInput) {
     return found
   }
 
-  const addClipboardAttachment = async (pending: Promise<File | null>, target = capture()) => {
+  const addClipboardAttachment = async (pending: Promise<File | null>, target = capture(true)) => {
     const file = await pending
     if (!file) return false
     return add(file, true, target)
@@ -85,15 +93,14 @@ export function createPromptAttachmentsCore(input: PromptAttachmentsCoreInput) {
 
   const removeAttachment = (id: string) => {
     const target = input.capture()
-    const current = target.current()
-    const next = current.filter((part) => part.type !== "image" || part.id !== id)
-    target.set(next, target.cursor())
+    const next = removePromptAttachment(target.current(), target.cursor(), id)
+    target.set(next.prompt, next.cursor)
   }
 
   const handlePaste = async (event: ClipboardEvent) => {
     const clipboardData = event.clipboardData
     if (!clipboardData) return
-    const target = capture()
+    const target = capture(true)
     if (!target) return
 
     event.preventDefault()

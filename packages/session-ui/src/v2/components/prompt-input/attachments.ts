@@ -1,6 +1,7 @@
 import { onMount } from "solid-js"
 import { makeEventListener } from "@solid-primitives/event-listener"
 import { attachmentID } from "../../../attachment-id"
+import { insertPromptAttachment } from "./store"
 import { editorCursor } from "./editor-dom"
 import type { PromptInputV2Attachment, PromptInputV2Prompt } from "./types"
 
@@ -92,11 +93,12 @@ export function createPromptInputV2Attachments(
     setDraggingType: (type: "image" | "@mention" | null) => void
   },
 ) {
-  const capture = () => {
+  const capture = (paste = false) => {
     const prompt = input.capture()
     const editor = input.editor()
     if (!editor) return
-    return { prompt, cursor: prompt.cursor() ?? editorCursor(editor) }
+    const live = paste && editor.contains(window.getSelection()?.anchorNode ?? null)
+    return { prompt, paste, cursor: live ? editorCursor(editor) : (prompt.cursor() ?? 0) }
   }
   const add = async (file: File, toast = true, target = capture(), clipboard = false) => {
     if (!target) return false
@@ -131,6 +133,12 @@ export function createPromptInputV2Attachments(
       mime,
       blob,
     }
+    if (target.paste && mime.startsWith("image/")) {
+      const next = insertPromptAttachment(target.prompt.current(), target.cursor, attachment)
+      target.cursor = next.cursor
+      target.prompt.set(next.prompt, next.cursor)
+      return true
+    }
     target.prompt.set([...target.prompt.current(), attachment], target.cursor)
     return true
   }
@@ -145,7 +153,7 @@ export function createPromptInputV2Attachments(
   const handlePaste = async (event: ClipboardEvent) => {
     const clipboardData = event.clipboardData
     if (!clipboardData) return
-    const target = capture()
+    const target = capture(true)
     if (!target) return
     event.preventDefault()
     event.stopPropagation()

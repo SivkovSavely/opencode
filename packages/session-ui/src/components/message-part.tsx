@@ -44,6 +44,7 @@ import { ToolErrorCard } from "./tool-error-card"
 import { Checkbox } from "@opencode-ai/ui/checkbox"
 import { DiffChanges } from "@opencode-ai/ui/diff-changes"
 import { Markdown } from "./markdown"
+import { resolveLocalLink } from "./markdown-link"
 import { ImagePreview } from "@opencode-ai/ui/image-preview"
 import { getDirectory as _getDirectory, getFilename } from "@opencode-ai/core/util/path"
 import { AttachmentCardV2 } from "../v2/components/attachment-card-v2"
@@ -339,8 +340,38 @@ function createPacedValue(getValue: () => string, live?: () => boolean) {
   return value
 }
 
-function PacedMarkdown(props: { text: string; cacheKey: string; streaming: boolean; sessionID: string }) {
+function PacedMarkdown(props: {
+  text: string
+  cacheKey: string
+  streaming: boolean
+  sessionID: string
+  messageID: string
+}) {
   const data = useData()
+  const directory = () =>
+    data.store.session.find((session) => session.id === props.sessionID)?.directory ?? data.directory
+  const readImage = async (path: string) => {
+    // Prefer the image the assistant saw, including temporary files outside the project.
+    const messages = data.store.message[props.sessionID] ?? []
+    for (let i = messages.findIndex((message) => message.id === props.messageID); i >= 0; i--) {
+      const message = messages[i]!
+      if (message.role === "user") break
+      const parts = data.store.part[message.id] ?? []
+      const end = message.id === props.messageID ? parts.findIndex((part) => part.id === props.cacheKey) : parts.length
+      for (let j = end - 1; j >= 0; j--) {
+        const part = parts[j]!
+        if (part.type !== "tool" || part.tool !== "read" || part.state.status !== "completed") continue
+        const file = part.state.input.filePath
+        if (typeof file !== "string" || resolveLocalLink(file, directory()) !== path) continue
+        const image = part.state.attachments?.find((item) => item.url.startsWith("data:image/"))
+        if (image) return image.url
+      }
+    }
+    const root = resolveLocalLink(data.directory)
+    if (!root) return
+    const prefix = root.endsWith("/") ? root : root + "/"
+    if (path.startsWith(prefix)) return data.readImage?.(path.slice(prefix.length))
+  }
   const value = createPacedValue(
     () => props.text,
     () => props.streaming,
@@ -352,7 +383,8 @@ function PacedMarkdown(props: { text: string; cacheKey: string; streaming: boole
         text={value()}
         cacheKey={props.cacheKey}
         streaming={props.streaming}
-        directory={data.store.session.find((session) => session.id === props.sessionID)?.directory ?? data.directory}
+        directory={directory()}
+        readImage={readImage}
       />
     </Show>
   )
@@ -1817,6 +1849,7 @@ PART_MAPPING["text"] = function TextPartDisplay(props) {
       <div data-component="text-part" data-timeline-message-id={props.message.id} data-timeline-part-id={part().id}>
         <div data-slot="text-part-body">
           <PacedMarkdown
+            messageID={props.message.id}
             text={text()}
             cacheKey={part().id}
             streaming={streaming()}
@@ -1858,7 +1891,13 @@ PART_MAPPING["reasoning"] = function ReasoningPartDisplay(props) {
         data-timeline-message-id={props.message.id}
         data-timeline-part-id={part().id}
       >
-        <PacedMarkdown text={text()} cacheKey={part().id} streaming={streaming()} sessionID={props.message.sessionID} />
+        <PacedMarkdown
+          messageID={props.message.id}
+          text={text()}
+          cacheKey={part().id}
+          streaming={streaming()}
+          sessionID={props.message.sessionID}
+        />
       </div>
     </Show>
   )

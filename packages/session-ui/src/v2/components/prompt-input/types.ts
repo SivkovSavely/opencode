@@ -10,6 +10,11 @@ export type PromptInputV2TextPart = PromptInputV2PartBase & {
   type: "text"
 }
 
+export type PromptInputV2AttachmentPart = PromptInputV2PartBase & {
+  type: "attachment"
+  id: string
+}
+
 export type PromptInputV2FilePart = PromptInputV2PartBase & {
   type: "file"
   path: string
@@ -60,6 +65,7 @@ export type PromptInputV2Attachment = {
 
 export type PromptInputV2Prompt = (
   | PromptInputV2TextPart
+  | PromptInputV2AttachmentPart
   | PromptInputV2FilePart
   | PromptInputV2AgentPart
   | PromptInputV2Attachment

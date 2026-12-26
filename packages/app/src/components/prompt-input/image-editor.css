@@ -4,34 +4,31 @@
   min-height: 0;
   width: 100%;
   overflow: auto;
+  container-type: size;
+
+  button,
+  [role="alert"] {
+    margin: auto;
+  }
 
   button {
     flex: none;
-    margin: auto;
-    width: 100%;
-    height: 100%;
-    display: grid;
-    place-items: center;
-    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-    cursor: zoom-in;
+    cursor: pointer;
+  }
+
+  button[data-sampling="nearest"] {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
   }
 
   img,
   canvas {
-    max-width: 100%;
-    max-height: 100%;
-    object-fit: contain;
+    max-width: none;
   }
 
-  button[data-actual="true"] {
-    width: max-content;
-    height: max-content;
-    cursor: zoom-out;
-    img,
-    canvas {
-      max-width: none;
-      max-height: none;
-    }
+  button[data-actual="false"] :is(img, canvas) {
+    width: min(100cqw, 100cqh * var(--aspect));
+    height: min(100cqh, 100cqw / var(--aspect));
   }
 }
 
@@ -44,18 +41,41 @@
   padding: 12px 16px;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--text-strong);
   border-top: 1px solid var(--border-base);
+
   input {
     flex: 1 1 160px;
+    min-inline-size: 0;
   }
+
+  /* Wrap by available space, never by the current scale, dimensions or token count. */
+  > span {
+    inline-size: max(20ch, 12.5em);
+    min-block-size: 1lh;
+  }
+
+  input + span {
+    inline-size: 5ch;
+  }
+
   select {
     background: var(--surface-base);
     padding: 4px;
   }
+
+  [data-component="tooltip-trigger"] {
+    inline-size: max(23ch, 14em);
+  }
+
   span {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 4px;
+  }
+
+  span[tabindex] {
+    inline-size: 100%;
+    justify-content: space-between;
   }
 }

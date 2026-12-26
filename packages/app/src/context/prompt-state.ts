@@ -1,5 +1,6 @@
 import { checksum } from "@opencode-ai/core/util/encode"
 import type { FilePartSource } from "@opencode-ai/sdk/v2/client"
+import type { PromptInputV2AttachmentPart } from "@opencode-ai/session-ui/v2/prompt-input/types"
 import { batch, createMemo, type Accessor } from "solid-js"
 import { createStore, type SetStoreFunction } from "solid-js/store"
 import type { FileSelection } from "@/context/file"
@@ -62,6 +63,7 @@ export interface ImageAttachmentPart {
 
 export type ContentPart =
   | TextPart
+  | PromptInputV2AttachmentPart
   | FileAttachmentPart
   | AgentPart
   | ImageAttachmentPart
@@ -117,6 +119,8 @@ function isPartEqual(partA: ContentPart, partB: ContentPart) {
   switch (partA.type) {
     case "text":
       return partB.type === "text" && partA.content === partB.content
+    case "attachment":
+      return partB.type === "attachment" && partA.id === partB.id && partA.content === partB.content
     case "file":
       return (
         partB.type === "file" &&

@@ -103,7 +103,7 @@ export function createPromptInputV2Controller(input: {
     )
   }
   function addPart(part: PromptInputV2PersistedState["prompt"][number]) {
-    if (part.type === "image") return false
+    if (part.type === "image" || part.type === "attachment") return false
     if (part.type !== "text") {
       draft.addMention(part)
       return true
@@ -114,11 +114,7 @@ export function createPromptInputV2Controller(input: {
   const attachments = input.attachments
     ? createPromptInputV2Attachments({
         ...input.attachments,
-        capture: () => ({
-          current: () => draft.state.prompt,
-          cursor: () => draft.state.cursor,
-          set: draft.setPrompt,
-        }),
+        capture: draft.capture,
         editor: () => editor,
         focusEditor: () => editor?.focus(),
         addPart,
