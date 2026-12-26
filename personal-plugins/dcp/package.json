@@ -1,0 +1,10 @@
+{
+  "name": "personal-dcp",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./tui": "./tui.js",
+    "./server": "./server.js",
+    "./rpc": "./rpc.js"
+  }
+}
