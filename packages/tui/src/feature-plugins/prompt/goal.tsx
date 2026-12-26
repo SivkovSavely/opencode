@@ -57,6 +57,10 @@ function goalColor(theme: Plugin.Context["theme"], goal: Goal.State) {
   return theme.text.muted
 }
 
+function goalProgress(goal: Goal.State) {
+  return `${goal.rounds}/${goal.maxRounds}`
+}
+
 function goalLabel(goal: Goal.State) {
   if (goal.status === "paused") return "goal paused"
   if (goal.status === "complete") return "goal met"
@@ -86,7 +90,7 @@ export function GoalStatus(props: {
           onMouseUp={() => showGoal(props.context, props.sessionID, props.goal)}
         >
           <text fg={color(current())} wrapMode="none">
-            ◎ {goalLabel(current())}
+            ◎ {goalLabel(current())} {goalProgress(current())}
           </text>
         </box>
       )}
@@ -199,6 +203,7 @@ export function GoalDialog(props: {
               <box>
                 <text fg={goalColor(theme, current())} wrapMode="none">
                   ◎ {current().status === "active" ? "Active" : current().status === "paused" ? "Paused" : "Met"}
+                  {` · Rounds ${goalProgress(current())}`}
                 </text>
                 <Show when={current().reason}>{(reason) => <text fg={theme.text.muted}>{reason()}</text>}</Show>
               </box>

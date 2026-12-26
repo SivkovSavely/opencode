@@ -25,12 +25,12 @@ test.each([
   async ({ width, height }) => {
     await using temporary = await tmpdir()
     const commands: { sessionID: string; name: string; text: string }[] = []
-    const [goal] = createSignal({
+    const [goal, setGoal] = createSignal({
       id: "goal_1",
       objective,
       status: "active" as const,
       reason: "Waiting on test run",
-      rounds: 1,
+      rounds: 0,
       maxRounds: 10,
       boot: "boot",
       updatedAt: 0,
@@ -100,11 +100,15 @@ test.each([
       const bottom = app.captureCharFrame()
       expect(bottom).toContain("Goal")
       expect(bottom).toContain("ENDMARKER")
-      expect(bottom).toContain("◎ Active")
+      expect(bottom).toContain("◎ Active · Rounds 0/10")
       expect(bottom).toContain("Waiting on test run")
       expect(bottom).toContain("pause p")
       expect(bottom).toContain("clear x")
       expect(bottom).not.toContain("Step 1:")
+
+      setGoal((current) => ({ ...current, rounds: 3, maxRounds: 12 }))
+      await app.renderOnce()
+      expect(app.captureCharFrame()).toContain("◎ Active · Rounds 3/12")
 
       app.mockInput.pressKey("HOME")
       await app.renderOnce()
