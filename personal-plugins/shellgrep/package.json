@@ -1,0 +1,6 @@
+{
+  "name": "personal-shellgrep",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./tui.js" }
+}
