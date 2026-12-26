@@ -1,0 +1,6 @@
+{
+  "name": "personal-model-catalog",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./tui.js" }
+}
