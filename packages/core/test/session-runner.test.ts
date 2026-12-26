@@ -4042,6 +4042,26 @@ describe("SessionRunnerLLM", () => {
     })
   })
 
+  for (const item of [
+    { name: "native compaction", native: true, reloads: 0 },
+    { name: "unknown window", model: unknownContextModel, reloads: 0 },
+    { name: "auto disabled", settings: { auto: false }, reloads: 0 },
+    { name: "background disabled", settings: { background: false }, reloads: 0 },
+    { name: "summary enabled", reloads: 1 },
+  ]) {
+    scenario(`reloads terminal context only for eligible background summaries (${item.name})`, function* (s) {
+      if (item.native) s.compaction = { type: "native" }
+      if (item.model) s.currentModel = item.model
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) => editor.configure(item.settings ?? {}))
+      yield* s.llm.push(TestLLM.text("Done", "text-done"))
+      yield* s.runPrompt("Finish this step")
+
+      expect(s.spans.filter((span) => span.name === "SessionContext.load")).toHaveLength(1)
+      expect(s.spans.filter((span) => span.name === "SessionStore.context")).toHaveLength(item.reloads)
+    })
+  }
+
   scenario("automatically compacts into a completed summary and retained recent turn", function* (s) {
     const store = yield* SessionStore.Service
     yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", 3_950))

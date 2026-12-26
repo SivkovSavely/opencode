@@ -363,9 +363,8 @@ export const layer = Layer.effect(
       const settings = state.get()
       if (!settings.background || !settings.auto) return
       const context = yield* load
-      if (context.model.compaction?.type === "native") return
-      // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
-      // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
+      if (!canPrecompute(context.model)) return
+      // Past the ceiling it still starts: the next prompt can swap it in instead of waiting for a summary.
       const ceiling = calculateCeiling(context.model.limit, settings.buffer)
       const estimate = given ?? estimatePrompt(context)
       const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
@@ -1260,6 +1259,12 @@ const summaryRoom = (limit: SessionContext.Loaded["model"]["limit"], output = RE
  */
 export const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
   limit.input && limit.context ? Math.min(limit.input, limit.context) : limit.input || limit.context
+
+/** An unknown window has no reachable threshold for a background summary. */
+export const canPrecompute = (model: SessionContext.Loaded["model"]) => {
+  const window = inputWindow(model.limit)
+  return model.compaction?.type !== "native" && window > 0 && Number.isFinite(window)
+}
 
 /**
  * Another provider's count may describe a native window this model cannot replay. History then holds the original
