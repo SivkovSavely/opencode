@@ -17,6 +17,7 @@ import type { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionUsage } from "./usage.js"
 import { SessionStore } from "./store.js"
+import { titleActivity } from "./title-activity.js"
 
 const MAX_LENGTH = 100
 const MAX_CONTEXT_LENGTH = 8_000
@@ -55,6 +56,7 @@ export const layer = Layer.effect(
     const llm = yield* AI.Service
     const context = yield* SessionContext.Service
     const store = yield* SessionStore.Service
+    const active = titleActivity(store)
     const db = (yield* Database.Service).db
     // Generations in flight per session; a rename committed meanwhile marks them stale, even when it keeps the same text.
     const inFlight = new Map<SessionSchema.ID, Set<{ renamed: boolean }>>()
@@ -134,10 +136,12 @@ export const layer = Layer.effect(
         Effect.sync(() => {
           const watch = { renamed: false }
           inFlight.set(sessionID, (inFlight.get(sessionID) ?? new Set()).add(watch))
+          active.add(watch)
           return watch
         }),
         (watch) =>
           Effect.sync(() => {
+            active.delete(watch)
             const watches = inFlight.get(sessionID)
             watches?.delete(watch)
             if (watches?.size === 0) inFlight.delete(sessionID)

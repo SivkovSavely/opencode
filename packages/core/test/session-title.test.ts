@@ -19,6 +19,9 @@ import { SessionTitle } from "@opencode/core/session/title"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Location } from "@opencode/core/location"
+import { LocationActivity } from "@opencode/core/location-activity"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { makeLocationServiceMap } from "./fixture/location-service-map"
 import { Session } from "@opencode/core/session"
 import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
@@ -109,9 +112,18 @@ const it = testEffect(
       Agent.node,
       PluginHooks.node,
       SessionTitle.node,
+      LocationActivity.node,
     ]),
     [
       aiClient.replace(client),
+      LocationServiceMap.node.replace(
+        Layer.effect(
+          LocationServiceMap.Service,
+          makeLocationServiceMap<never>(() => {
+            throw new Error("Unexpected location boot")
+          }),
+        ),
+      ),
       Model.node.replace(smallModels),
       SessionRunnerModel.node.replace(models),
       Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
@@ -734,6 +746,32 @@ it.effect("does not rename after a failed title stream", () =>
     const store = yield* SessionStore.Service
     expect(requests).toHaveLength(1)
     expect((yield* store.get(sessionID))?.title).toBeUndefined()
+  }),
+)
+
+it.effect("refuses explicit reload until detached title generation finishes", () =>
+  Effect.gen(function* () {
+    yield* enableTitleAgent
+    const id = Session.ID.make("ses_title_reload")
+    yield* insertSession(id)
+    yield* prompt(id, "Generate this title")
+    const started = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    titleStream = () =>
+      Stream.unwrap(
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.as(successfulTitle()),
+        ),
+      )
+    const title = yield* SessionTitle.Service
+    const activity = yield* LocationActivity.Service
+    const fiber = yield* title.generate(id).pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    expect(yield* Effect.flip(activity.reload)).toBeInstanceOf(LocationServiceMap.ReloadBusy)
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(fiber)
+    yield* activity.reload
   }),
 )
 
