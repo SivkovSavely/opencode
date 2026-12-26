@@ -50,6 +50,8 @@ export function parseInline(text: string): Option.Option<Document> {
 export type IntegrationResult = ConfigIntegration.IntegrationResult
 
 export interface Interface {
+  /** Check fresh local inputs without publishing changes or fetching remote config. */
+  readonly validate?: Effect.Effect<void>
   /** Returns location config documents and discovery sources from lowest to highest priority. */
   readonly entries: () => Effect.Effect<Entry[]>
   /** Compatibility roots consumed by internal compatibility plugins. */
@@ -162,10 +164,15 @@ export const layer = (options?: Options) =>
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
       const reloadLock = Semaphore.makeUnsafe(1)
       const updateLock = Semaphore.makeUnsafe(1)
+      type Remote = { integrationID: string; documents: ConfigIntegration.WellKnownDocument[] }[]
+      const current = Context.Reference<Remote | undefined>("@opencode/Config/Preflight", {
+        defaultValue: () => undefined,
+      })
       const parseInfo = Effect.fn("Config.parseInfo")(function* (text: string, source: string) {
         const errors: ParseError[] = []
         const input: unknown = parse(text, errors, { allowTrailingComma: true })
         if (errors.length) {
+          if (yield* current) return yield* Effect.die(new Error("Invalid configuration"))
           yield* Effect.logWarning("configuration normalization diagnostic", {
             source,
             path: "$",
@@ -175,6 +182,8 @@ export const layer = (options?: Options) =>
           return
         }
         const result = ConfigNormalize.normalize(input)
+        if ((yield* current) && (result.type === "rejected" || result.diagnostics.some((d) => d.kind === "invalid")))
+          return yield* Effect.die(new Error("Invalid configuration"))
         // Every reload repeats routine notes. Rejected configs and dropped malformed or removed settings need a warning.
         yield* Effect.forEach(result.diagnostics, (diagnostic) => {
           const warn = result.type === "rejected" || diagnostic.kind === "invalid" || diagnostic.kind === "removed"
@@ -189,6 +198,7 @@ export const layer = (options?: Options) =>
         if (result.type === "rejected") return
         const info = Option.getOrUndefined(decodeInfo(result.encoded))
         if (info) return info
+        if (yield* current) return yield* Effect.die(new Error("Invalid configuration"))
         yield* Effect.logWarning("configuration normalization diagnostic", {
           source,
           path: "$",
@@ -288,6 +298,7 @@ export const layer = (options?: Options) =>
           })
           .pipe(Effect.flatMap(AppProcess.requireSuccess), Effect.option)
         if (Option.isNone(result)) {
+          if (yield* current) return yield* Effect.die(new Error("Invalid configuration"))
           yield* Effect.logWarning("failed to convert managed preferences", { source: plist })
           return []
         }
@@ -306,10 +317,14 @@ export const layer = (options?: Options) =>
       const loadRegistry = Effect.fn("Config.loadRegistry")(function* (references: Set<string>) {
         const value = yield* Effect.tryPromise({ try: () => ConfigHost.registryConfig(), catch: String }).pipe(
           Effect.catch((error) =>
-            Effect.logWarning("failed to read managed registry config", {
-              source: ConfigDiscovery.registryKey,
-              error,
-            }).pipe(Effect.as(undefined)),
+            Effect.gen(function* () {
+              if (yield* current) return yield* Effect.die(new Error("Invalid configuration"))
+              yield* Effect.logWarning("failed to read managed registry config", {
+                source: ConfigDiscovery.registryKey,
+                error,
+              })
+              return undefined
+            }),
           ),
         )
         if (value === undefined) return []
@@ -407,7 +422,9 @@ export const layer = (options?: Options) =>
             Effect.map((allowed) => ConfigIntegration.result(document, allowed)),
           ),
         )
-        const wellknownDocuments = yield* Effect.forEach(yield* loadWellknown(references).pipe(Effect.orDie), (entry) =>
+        const snapshot = yield* current
+        const remote = snapshot ?? (yield* loadWellknown(references).pipe(Effect.orDie))
+        const wellknownDocuments = yield* Effect.forEach(remote, (entry) =>
           supplies(lockdown, entry.integrationID).pipe(
             Effect.map((allowed) =>
               allowed
@@ -440,6 +457,7 @@ export const layer = (options?: Options) =>
           : undefined
         const effective = overlay ? { ...sources, project: [...sources.project, overlay] } : sources
         return {
+          remote,
           integrationResults: new Map(integrated.map((result) => [result.document.integrationID, result])),
           configs: [
             ...below,
@@ -452,7 +470,7 @@ export const layer = (options?: Options) =>
       })
 
       const initial = yield* ConfigDiscovery.discover(options)
-      let { configs, isInput, sources, integrationResults } = yield* load(initial)
+      let { configs, isInput, sources, integrationResults, remote } = yield* load(initial)
       const updates = yield* PubSub.unbounded<Watcher.Update>()
       const reloads = yield* PubSub.sliding<void>(1)
       // Readiness rescans recover writes made before a watch attached.
@@ -497,6 +515,8 @@ export const layer = (options?: Options) =>
         isInput = next.isInput
         integrationResults = next.integrationResults
         yield* reconcile(next.sources)
+        // Denied settings can change without changing the published policy-only documents.
+        remote = next.remote
         const compatibilityChanged =
           !isDeepStrictEqual(sources.claude, next.sources.claude) ||
           !isDeepStrictEqual(sources.agents, next.sources.agents)
@@ -584,6 +604,16 @@ export const layer = (options?: Options) =>
       )
 
       return Service.of({
+        validate: reloadLock.withPermit(
+          Effect.suspend(() =>
+            ConfigDiscovery.discover(options).pipe(
+              Effect.flatMap(load),
+              Effect.provideService(current, remote),
+              Effect.provide(context),
+              Effect.asVoid,
+            ),
+          ),
+        ),
         entries: Effect.fnUntraced(function* () {
           return configs
         }),

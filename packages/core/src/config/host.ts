@@ -21,9 +21,23 @@ export async function registryConfig() {
     path.win32.join(windowsDirectory(), "System32", "reg.exe"),
     ["query", "HKLM\\SOFTWARE\\Policies\\opencode", "/v", "Config", "/reg:64"],
     { timeout: 10_000, windowsHide: true },
-  ).catch((error: unknown) => {
-    // reg.exe exits 1 when the key or value is missing, which means no policy is deployed.
-    if (isRecord(error) && error.code === 1) return
+  ).catch(async (error: unknown) => {
+    if (!isRecord(error) || error.code !== 1) throw error
+    // Exit 1 also covers access denied. Confirm absence without interpreting localized diagnostics.
+    const probe = await promisify(execFile)(
+      path.win32.join(windowsDirectory(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        String.raw`$ErrorActionPreference = 'Stop'
+          $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+          $key = $hive.OpenSubKey('SOFTWARE\Policies\opencode')
+          if ($null -eq $key -or $key.GetValueNames() -notcontains 'Config') { 'missing' }`,
+      ],
+      { timeout: 10_000, windowsHide: true },
+    )
+    if (probe.stdout.trim() === "missing") return
     throw error
   })
   if (!result) return

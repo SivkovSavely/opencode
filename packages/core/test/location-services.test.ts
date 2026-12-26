@@ -108,6 +108,32 @@ describe("location services", () => {
     }),
   )
 
+  it.live("keeps cached locations usable until malformed private config is corrected", () =>
+    Effect.gen(function* () {
+      const healthy = yield* locationAt()
+      const other = yield* locationAt()
+      const file = `${other.directory}/opencode.json`
+      const fixture = host()
+      const locations = Context.get(yield* Layer.build(fixture.layer), LocationServiceMap.Service)
+      const privates = yield* register(locations, plain)
+      const config = Context.get(yield* boot(locations.get(healthy)), Config.Service)
+      const entries = yield* config.entries()
+      const original = Context.get(yield* boot(privates.get(other, "k")), Config.Service)
+
+      yield* Effect.promise(() => Bun.write(file, "{"))
+      expect(Exit.isFailure(yield* Effect.exit(locations.reload))).toBe(true)
+      expect(fixture.state).toEqual({ opened: 2, closed: 0 })
+      const retained = Context.get(yield* boot(locations.get(healthy)), Config.Service)
+      expect(retained).toBe(config)
+      expect(yield* retained.entries()).toEqual(entries)
+      expect(Context.get(yield* boot(privates.get(other, "k")), Config.Service)).toBe(original)
+
+      yield* Effect.promise(() => Bun.write(file, "{}"))
+      yield* locations.reload
+      expect(fixture.state).toEqual({ opened: 4, closed: 2 })
+    }),
+  )
+
   it.live("refuses reload without evicting siblings while a private instance boots", () =>
     Effect.gen(function* () {
       const ref = yield* locationAt()

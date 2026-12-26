@@ -114,7 +114,8 @@ export function buildLocationServiceMap(
       }
       // Registered when the lookup starts, before any configuration is awaited, so an invalidation that
       // arrives mid-boot detaches it.
-      const builds = MutableHashMap.empty<Key, { close?: Effect.Effect<void> }>()
+      type Build = { close?: Effect.Effect<void>; validate?: Effect.Effect<void> }
+      const builds = MutableHashMap.empty<Key, Build>()
       // Every RcMap entry scope until it closes, including ones invalidation detached while a borrower holds them.
       // Tracking RcMap's own scope (not a child) ensures shutdown also cancels held-warning timers and interrupts
       // detached in-flight builds.
@@ -127,7 +128,7 @@ export function buildLocationServiceMap(
       const inner: LayerMap.LayerMap<Key, LocationServices, Instance.Error> = yield* LayerMap.make(
         (key: Key) => {
           for (const listener of listeners) listener(key.ref)
-          const build: { close?: Effect.Effect<void> } = {}
+          const build: Build = {}
           MutableHashMap.set(builds, key, build)
           const tracked = entryScope(key)
           return Layer.fromBuild((memoMap, scope) =>
@@ -147,10 +148,12 @@ export function buildLocationServiceMap(
                   if (Exit.isSuccess(exit)) {
                     return Effect.gen(function* () {
                       const lifecycle = Context.get(exit.value, LocationLifecycle.Service)
+                      const { Config } = yield* Effect.promise(() => import("./config.js"))
                       // A boot detached while in flight still needs shutdown and cancellation.
                       if (Option.getOrUndefined(MutableHashMap.get(builds, key)) !== build)
                         return yield* lifecycle.shutdown
                       build.close = lifecycle.shutdown
+                      build.validate = Context.get(exit.value, Config.Service).validate
                     })
                   }
                   // An explicitly invalidated build must not evict its replacement.
@@ -251,7 +254,13 @@ export function buildLocationServiceMap(
         reload: Effect.gen(function* () {
           const keys = yield* cached
           // A boot publishes its shutdown effect only after the graph is ready.
-          if (keys.some((key) => !Option.getOrUndefined(MutableHashMap.get(builds, key))?.close))
+          const snapshot = keys.map((key) => Option.getOrUndefined(MutableHashMap.get(builds, key)))
+          if (snapshot.some((build) => !build?.close)) return yield* Effect.fail(new LocationServiceMap.ReloadBusy())
+          for (const build of snapshot) if (build?.validate) yield* build.validate
+          if (
+            (yield* cached).length !== keys.length ||
+            keys.some((key, i) => Option.getOrUndefined(MutableHashMap.get(builds, key)) !== snapshot[i])
+          )
             return yield* Effect.fail(new LocationServiceMap.ReloadBusy())
           yield* evictAll(keys)
           yield* LocationServiceMap.settle(keys.map(contextEffect))
