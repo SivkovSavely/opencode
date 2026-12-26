@@ -1,0 +1,6 @@
+{
+  "name": "personal-subagent-search",
+  "private": true,
+  "type": "module",
+  "exports": { "./tui": "./tui.js" }
+}
