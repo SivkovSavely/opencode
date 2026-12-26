@@ -1,11 +1,18 @@
+import type { SessionMessageInfo } from "@opencode/client"
 import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import { useData } from "../../context/data"
 import { useTheme } from "../../context/theme"
 import { DialogSelect, type DialogSelectOption } from "../../ui/dialog-select"
 import { Locale } from "../../util/locale"
-import { DialogMessage } from "./dialog-message"
 import { DIALOG_LIST_INSET, useDialog } from "../../ui/dialog"
 import { useToast } from "../../ui/toast"
+
+export function timelinePrompts(messages: readonly SessionMessageInfo[], pending: ReadonlySet<string>, revert?: string) {
+  const visible = messages.filter((message) => !pending.has(message.id))
+  const cut = revert ? visible.findIndex((message) => message.id === revert) : -1
+  const rows = !revert ? visible : cut === -1 ? visible.filter((message) => message.id < revert) : visible.slice(0, cut)
+  return rows.filter((message) => message.type === "user")
+}
 
 export function DialogTimeline(props: {
   sessionID: string
@@ -42,18 +49,22 @@ export function DialogTimeline(props: {
     }),
   )
 
-  const options = createMemo((): DialogSelectOption<string>[] => {
+  const normalize = (text: string) => text.trim().replace(/\s+/g, " ")
+  const options = createMemo(() => {
     const messages = data.session.message.list(props.sessionID)
-    const result = [] as DialogSelectOption<string>[]
-    for (const message of messages) {
-      if (message.type !== "user") continue
+    const revert = data.session.get(props.sessionID)?.revert?.messageID
+    const pending = new Set(data.session.pending.list(props.sessionID).flatMap((item) => (item.type === "user" ? [item.id] : [])))
+    const result: (DialogSelectOption<string> & { literal: string })[] = []
+    for (const message of timelinePrompts(messages, pending, revert)) {
+      const text = normalize(message.text)
       result.push({
-        title: message.text.replace(/\n/g, " "),
+        title: text || "[Attachment]",
+        literal: text.toLowerCase(),
         value: message.id,
         footer: Locale.time(message.time.created),
         onSelect: (dialog) => {
           props.onMove(message.id)
-          dialog.replace(() => <DialogMessage messageID={message.id} sessionID={props.sessionID} />)
+          dialog.clear()
         },
       })
     }
@@ -72,6 +83,16 @@ export function DialogTimeline(props: {
       onMove={(option) => props.onMove(option.value)}
       title="Timeline"
       searchInTitle
+      onFilter={(query) => {
+        const needle = normalize(query).toLowerCase()
+        if (!needle) return
+        const match = options().find((option) => option.literal.includes(needle))
+        if (match) props.onMove(match.value)
+      }}
+      search={(query) => {
+        const needle = normalize(query).toLowerCase()
+        return needle ? options().filter((option) => option.literal.includes(needle)) : options()
+      }}
       titlePlaceholder="Search timeline"
       preserveSelection
       footer={

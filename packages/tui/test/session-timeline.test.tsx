@@ -1,8 +1,16 @@
 import { expect, test } from "bun:test"
 import { InputRenderable, ScrollBoxRenderable, TextareaRenderable, type Renderable } from "@opentui/core"
 import type { SessionMessageInfo } from "@opencode/client"
+import { timelinePrompts } from "../src/routes/session/dialog-timeline"
 import { createAppFixture } from "./fixture/app"
 import { directory, json } from "./fixture/tui-client"
+
+test("timeline excludes pending prompts and uses IDs only for an unloaded revert boundary", () => {
+  const messages = ["d", "a", "b", "c"].map((id) => ({ id, type: "user" as const, text: id, time: { created: 0 } }))
+  const pending = new Set(["a"])
+  expect(timelinePrompts(messages, pending, "b").map((row) => row.id)).toEqual(["d"])
+  expect(timelinePrompts(messages, pending, "bb").map((row) => row.id)).toEqual(["b"])
+})
 
 function awaitSignal(promise: Promise<void>, label: string, ms = 5000) {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -126,9 +134,39 @@ test("timeline loads paginated history, preserves scrolled window, and jumps to 
   await fixture.app.mockInput.typeText("History prompt 000")
   await fixture.app.waitForFrame((frame) => frame.includes("History prompt 000"))
   fixture.app.mockInput.pressEnter()
-  await fixture.app.waitForFrame((frame) => frame.includes("Message Actions"))
-  fixture.app.mockInput.pressEnter()
-  await fixture.app.waitForFrame((frame) => !frame.includes("Message Actions") && frame.includes("History prompt 000"))
+  await fixture.app.waitForFrame((frame) => !frame.includes("Timeline") && frame.includes("History prompt 000"))
+  await fixture.app.waitFor(() => fixture.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+}, 30000)
+
+test("timeline searches loaded prompts literally and reveals the match while paging", async () => {
+  await using fixture = await setupTimeline()
+  const { app } = fixture
+  await fixture.open()
+  await app.mockInput.typeText("hstry")
+  await app.waitForFrame((frame) => frame.includes("No matches yet"))
+  for (const _ of "hstry") app.mockInput.pressBackspace()
+  await app.mockInput.typeText("ORY  prompt 230")
+  await app.waitForFrame((frame) => frame.includes("History prompt 230"))
+  await app.waitFor(() => fixture.anchor()?.id === "msg_230")
+  expect(app.renderer.currentFocusedRenderable instanceof InputRenderable).toBe(true)
+  app.mockInput.pressEnter()
+  await awaitSignal(fixture.aborted.promise, "aborted timeline request")
+  await app.waitForFrame((frame) => !frame.includes("Timeline") && frame.includes("History prompt 230"))
+  await app.waitFor(() => app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+}, 30000)
+
+test("a match arriving during pagination does not preview without a query edit", async () => {
+  await using fixture = await setupTimeline()
+  await fixture.open()
+  await fixture.app.mockInput.typeText("000")
+  await fixture.app.waitForFrame((frame) => frame.includes("No matches yet"))
+  await fixture.app.waitForVisualIdle()
+  const before = fixture.anchor()
+  expect(before).toBeDefined()
+  fixture.release.resolve()
+  await fixture.app.waitForFrame((frame) => frame.includes("History prompt 000") && !frame.includes("Loading session"))
+  await fixture.app.waitForVisualIdle()
+  expect(fixture.anchor()).toEqual(before)
 }, 30000)
 
 test("timeline aborts in-flight pagination on close and restores focus", async () => {
