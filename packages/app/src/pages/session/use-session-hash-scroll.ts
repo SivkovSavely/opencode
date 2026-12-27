@@ -64,11 +64,7 @@ export const useSessionHashScroll = (input: {
     const current = version()
     if (
       root &&
-      !searchNavigation.applied &&
-      (!searchNavigation.root ||
-        searchMessageTargetFromHash(searchNavigation.hash) ||
-        messageIdFromHash(searchNavigation.hash) ||
-        input.pendingMessage()) &&
+      (!searchNavigation.applied || input.pendingMessage()) &&
       userInput() === searchNavigation.input
     ) {
       searchNavigation.root = root
@@ -231,6 +227,7 @@ export const useSessionHashScroll = (input: {
     const hash = location.hash.slice(1)
     if (!hash) {
       if (!write("bottom", input.autoScroll.forceScrollToBottom)) return
+      searchNavigation.applied = true
       const el = input.scroller()
       if (el) input.scheduleScrollState(el)
       return
@@ -290,6 +287,11 @@ export const useSessionHashScroll = (input: {
     if (!hash && clearedSession === sessionKey) return
     if (clearing) return
     if (!input.sessionID() || !input.messagesReady()) return
+    if (!hash) {
+      if (searchNavigation.applied || untrack(input.pendingMessage)) return
+      // Registration can happen after the first frame, or replace a suspended viewport.
+      version()
+    }
     const searchTarget = searchMessageTargetFromHash(hash)
     if (searchTarget) {
       // Keep tracking target updates until the seek succeeds; an explicit retry rearms it.

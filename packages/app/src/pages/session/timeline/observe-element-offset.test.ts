@@ -165,6 +165,32 @@ test.each([
   route.remove()
 })
 
+test("scroll settling cannot restore a stale virtual range after the native offset resets", async () => {
+  const viewport = document.createElement("div")
+  document.body.append(viewport)
+  const instance = {
+    scrollElement: viewport,
+    targetWindow: window,
+    scrollOffset: 0,
+    options: { horizontal: false, isRtl: false, isScrollingResetDelay: 10, useScrollendEvent: false },
+  } as unknown as Virtualizer<HTMLDivElement, HTMLDivElement>
+  const settled = Promise.withResolvers<number>()
+  const cleanup = observeElementOffsetReconnectAware(instance, (offset, scrolling) => {
+    instance.scrollOffset = offset
+    if (!scrolling) settled.resolve(offset)
+  })
+  try {
+    viewport.scrollTop = 79_400
+    viewport.dispatchEvent(new Event("scroll"))
+    expect(instance.scrollOffset).toBe(79_400)
+    viewport.scrollTop = 0
+    expect(await settled.promise).toBe(0)
+  } finally {
+    cleanup?.()
+    viewport.remove()
+  }
+})
+
 test("cleanup suppresses an already queued delegated offset callback", async () => {
   const viewport = document.createElement("div")
   document.body.append(viewport)

@@ -979,6 +979,7 @@ export default function Page() {
       sessionKey,
       () => {
         setStore(sessionViewState())
+        setUi("scrollGesture", 0)
         setUi("pendingMessage", undefined)
         setUi("jumpToMessageHistoryLoading", false)
       },
@@ -1561,16 +1562,6 @@ export default function Page() {
     if (!restore.owner.current() || sessionKey() !== restore.key || scroller !== restore.root) return
     autoScroll.writeScroll("bottom", autoScroll.resume, restore.version)
   })
-  createEffect(
-    on(
-      () => params.id,
-      (id, previous) => {
-        if (!id || !previous || id === previous) return
-        if (location.hash || store.messageId || ui.pendingMessage) return
-        autoScroll.resume()
-      },
-    ),
-  )
 
   let scrollStateFrame: number | undefined
   let scrollStateTarget: { element: HTMLDivElement; owner: ReturnType<typeof sessionOwnership.capture> } | undefined
@@ -2166,8 +2157,10 @@ export default function Page() {
                   }}
                   onResumeScroll={resumeScroll}
                   createScrollRegistration={() => {
-                    const owner = sessionOwnership.capture()
-                    return registerTimeline(owner.current)
+                    // A suspended route can still read the old key while the next timeline mounts.
+                    // Registration already orders and retires individual mounts of the same key.
+                    const key = sessionKey()
+                    return registerTimeline(() => sessionKey() === key)
                   }}
                   onScheduleScrollState={scheduleScrollState}
                   onAutoScrollHandleScroll={autoScroll.handleScroll}

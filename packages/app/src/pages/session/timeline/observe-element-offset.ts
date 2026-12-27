@@ -6,12 +6,15 @@ export function observeElementOffsetReconnectAware<TScrollElement extends Elemen
   onConnection?: (connected: boolean) => void,
 ) {
   let active = true
+  const element = instance.scrollElement
+  const readOffset = (el: Element) =>
+    instance.options.horizontal ? el.scrollLeft * (instance.options.isRtl ? -1 : 1) : el.scrollTop
   const deliver = (offset: number, isScrolling: boolean) => {
     if (!active) return
-    callback(offset, isScrolling)
+    // Core's debounced scroll-end replays the last event even if layout reset the viewport.
+    callback(!isScrolling && element?.isConnected ? readOffset(element) : offset, isScrolling)
   }
   const cleanupOffset = observeElementOffset(instance, deliver)
-  const element = instance.scrollElement
   const targetWindow = instance.targetWindow
   const main = element?.closest("main")
   const root = main?.isConnected ? main : element?.ownerDocument.body
@@ -36,10 +39,8 @@ export function observeElementOffsetReconnectAware<TScrollElement extends Elemen
     const check = (time: number) => {
       frame = undefined
       if (element.isConnected) {
-        const offset = instance.options.horizontal
-          ? element.scrollLeft * (instance.options.isRtl ? -1 : 1)
-          : element.scrollTop
-        if (instance.scrollOffset === null || Math.abs(offset - instance.scrollOffset) > 1) deliver(offset, false)
+        const offset = readOffset(element)
+        if (instance.scrollOffset === null || Math.abs(offset - instance.scrollOffset) > 1) callback(offset, false)
       }
       if (time >= deadline) framesAfterDeadline += 1
       if (framesAfterDeadline >= 2) return

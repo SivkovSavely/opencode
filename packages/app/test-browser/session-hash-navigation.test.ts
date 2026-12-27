@@ -172,6 +172,39 @@ function setup(hash: string, initial: UserMessage[], more = false, initialScroll
   }
 }
 
+test("a hashless switch waits for its viewport and follows only once", async () => {
+  const app = setup("", [user("a")], false, false)
+  try {
+    await frame()
+    expect(app.bottoms()).toBe(0)
+    app.setScrollerReady(true)
+    await frame()
+    expect(app.bottoms()).toBe(1)
+    app.replaceScroller()
+    await frame()
+    expect(app.bottoms()).toBe(1)
+  } finally {
+    app.dispose()
+  }
+})
+
+test("a pending switch follows the replacement viewport unless the user intervenes", async () => {
+  const app = setup("", [user("a")])
+  try {
+    app.replaceScroller()
+    await frame()
+    expect(app.bottoms()).toBe(1)
+    app.setSession("b")
+    app.pause()
+    app.replaceScroller()
+    await frame()
+    expect(app.bottoms()).toBe(1)
+    expect(app.following()).toBe(false)
+  } finally {
+    app.dispose()
+  }
+})
+
 test("new messages do not force the timeline to bottom without a hash", async () => {
   const app = setup("", [user("a")])
   try {
