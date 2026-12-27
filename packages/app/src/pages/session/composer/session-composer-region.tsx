@@ -67,6 +67,8 @@ export function SessionComposerRegion(props: {
               }}
               style={{
                 "max-height": `${controller.dockHeight() * controller.dockProgress()}px`,
+                // The composer can be transparent while the dock opens or collapses underneath it.
+                "clip-path": `inset(0 0 ${36 * controller.dockProgress()}px)`,
               }}
             >
               <div ref={controller.setDockBodyRef}>

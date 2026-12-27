@@ -222,9 +222,10 @@ function TodoList(props: { todos: Todo[] }) {
   })
 
   return (
-    <div class="relative">
+    // Reserve the composer lift and tray borders outside the scrollport, within the original height cap.
+    <div class="relative flex flex-col max-h-42 pb-[38px]">
       <div
-        class="px-3 pb-11 flex flex-col gap-1.5 max-h-42 overflow-y-auto no-scrollbar"
+        class="px-3 pb-1.5 flex flex-col gap-1.5 overflow-y-auto no-scrollbar"
         style={{ "overflow-anchor": "none" }}
         onScroll={(e) => {
           setStore("stuck", e.currentTarget.scrollTop > 0)
