@@ -1,0 +1,7 @@
+id = "inbox"
+name = "Pending Inbox"
+version = "0.1.0"
+contract = "1.22"
+capabilities = []
+description = "Inspect pending inbox items for the current session"
+entry = "init.js"
