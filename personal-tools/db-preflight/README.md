@@ -28,3 +28,12 @@ Other retained legacy tables and similar names do not trigger this check.
 **Exit 0 is not permission to start v2 against this file.** The forks share
 migration IDs. This check does not verify the migration journal, all schema
 objects, database integrity or whether existing records can be imported safely.
+
+## Inventory legacy transcripts
+
+Run `node inventory.mjs /absolute/path/to/offline-snapshot.db` under the same
+offline restrictions. This separate command counts legacy sessions, messages
+and parts, not v2 records. It prints aggregate JSON without IDs or payloads.
+Exit 1 reports orphan messages, orphan parts or conflicting part/message session
+IDs. Exit 2 indicates refusal, including missing or unsupported tables. Exit 0
+means only that these ownership checks passed. No data is imported or repaired.

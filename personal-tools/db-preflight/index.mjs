@@ -1,7 +1,5 @@
-import { lstatSync, realpathSync } from "node:fs"
 import { isAbsolute } from "node:path"
-import { DatabaseSync } from "node:sqlite"
-import { pathToFileURL } from "node:url"
+import { withSnapshot } from "./snapshot.mjs"
 
 const shape = {
   session_v2: { id: "TEXT", project_id: "TEXT", doorbell: "INTEGER" },
@@ -78,29 +76,13 @@ function inspect(db) {
   }
 }
 
-function run(file) {
-  const stat = lstatSync(file)
-  if (!stat.isFile() || stat.nlink !== 1 || realpathSync.native(file) !== file) throw new Error("invalid snapshot")
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    if (lstatSync(file + suffix, { throwIfNoEntry: false })) {
-      console.error(`refused: ${suffix} sidecar`)
-      return 2
-    }
-  }
-  // Immutable prevents SQLite from creating sidecars even for a WAL-mode header.
-  const db = new DatabaseSync(`${pathToFileURL(file).href}?mode=ro&immutable=1`, { readOnly: true })
-  try {
+try {
+  if (process.argv.length !== 3 || !isAbsolute(process.argv[2])) throw new Error("invalid arguments")
+  process.exitCode = withSnapshot(process.argv[2], db => {
     const mismatch = inspect(db)
     console.log(mismatch ?? "selected v2 session/inbox structure matched; not a safety certification")
     return mismatch ? 1 : 0
-  } finally {
-    db.close()
-  }
-}
-
-try {
-  if (process.argv.length !== 3 || !isAbsolute(process.argv[2])) throw new Error("invalid arguments")
-  process.exitCode = run(process.argv[2])
+  })
 } catch {
   console.error("refused: expected one readable, canonical absolute offline SQLite snapshot path")
   process.exitCode = 2
