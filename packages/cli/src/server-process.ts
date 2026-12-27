@@ -7,7 +7,8 @@ import { Global } from "@opencode/util/global"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_VERSION } from "./version"
 import { AppProcess } from "@opencode/util/process"
 import { randomBytes, randomUUID } from "node:crypto"
-import { Effect, Option, Redacted, Schema } from "effect"
+import path from "node:path"
+import { Effect, FileSystem, Option, Redacted, Schema } from "effect"
 import { PersistentPty } from "@opencode/schema/persistent-pty"
 import { HttpServer } from "effect/http"
 import { NetAddress } from "effect/net"
@@ -16,6 +17,7 @@ import { PortOwner } from "./services/port-owner"
 import { ServiceConfig } from "./services/service-config"
 import { RetainedImage } from "./services/retained-image"
 import { ServiceRegistration } from "./services/service-registration"
+import { tryServiceLock } from "./services/service-lock"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
 import { databasePath } from "./database-path"
@@ -75,7 +77,22 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         registrationFile !== undefined && port !== undefined
           ? Service.incumbent({ file: registrationFile, url: serviceURL(hostname, port) })
           : undefined
-      if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
+      if (registrationFile !== undefined) {
+        if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
+        const fs = yield* FileSystem.FileSystem
+        yield* fs.makeDirectory(path.dirname(registrationFile), { recursive: true })
+        // Acquire before launch so the server and registration finalizers run before unlock.
+        const acquire = Effect.acquireRelease(
+          Effect.tryPromise(() => tryServiceLock(registrationFile)),
+          (db) => Effect.sync(() => db?.close()),
+        )
+        const deadline = Date.now() + 15_000
+        while ((yield* acquire) === undefined) {
+          if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
+          if (Date.now() >= deadline) return yield* Effect.fail(new Error("Managed service registration is locked"))
+          yield* Effect.sleep("100 millis")
+        }
+      }
       // Older Desktop builds launch the service without its saved environment. This covers variables read at runtime;
       // startup-only ones such as NODE_EXTRA_CA_CERTS must already be in the spawn environment.
       Object.assign(process.env, ServiceConfig.processEnv(config.env))

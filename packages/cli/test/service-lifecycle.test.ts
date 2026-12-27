@@ -243,13 +243,13 @@ async function until<A>(read: () => Promise<A | undefined>, timeout = 30_000) {
   }
 }
 
-/** Stopping leaves no server, no state files, and a free port. */
+/** Stopping leaves only the persistent lock file and a free port. */
 async function stopped(home: Home) {
   await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
   // Allow the OS a moment to reap exited processes; `stop` itself waits for the owner to exit.
   await until(async () => ((await servers(home)).length === 0 ? true : undefined), 2_000).catch(() => undefined)
   expect(await servers(home)).toEqual([])
-  expect(await fs.readdir(path.dirname(home.registration)).catch(() => [])).toEqual([])
+  expect(await fs.readdir(path.dirname(home.registration))).toEqual([`${path.basename(home.registration)}.lock.sqlite`])
   const server = Bun.serve({ hostname: "127.0.0.1", port: home.port, fetch: () => new Response() })
   await server.stop(true)
 }
