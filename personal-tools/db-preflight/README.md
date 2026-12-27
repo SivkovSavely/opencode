@@ -57,3 +57,12 @@ of parts, not predictions of how many messages will disappear. Exit 0 allows
 these advisories; exit 2 means the check was refused or failed. The report
 contains counts only. It does not validate complete message schemas or perform
 a conversion.
+
+For each distinct user message with an owned compaction marker, the probe
+selects the first parsed assistant in the same session with matching `parentID`
+and `summary === true`. As in v2.6.7, it requires `message.time_created` and
+orders by that column ascending, then `id.localeCompare`. Later retries do
+not replace an earlier failure. The advisory counts are mutually exclusive:
+`missingCompactionSummaries` (no match), `failedCompactionSummaries` (truthy
+`error`), or `incompleteCompactionSummaries` (absent `time.completed` without
+an error). Zero counts do not certify conversion.

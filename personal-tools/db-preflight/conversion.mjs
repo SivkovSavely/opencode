@@ -33,14 +33,26 @@ function inspect(db) {
     userFilePlaceholders: 0,
     subtaskCandidates: 0,
     compactionCandidates: 0,
+    missingCompactionSummaries: 0,
+    failedCompactionSummaries: 0,
+    incompleteCompactionSummaries: 0,
     unsupportedAssistantParts: 0,
   }
   const owners = new Map()
-  for (const row of db.prepare("SELECT id, session_id, data FROM message").iterate()) {
+  const summaries = new Map()
+  for (const row of db.prepare("SELECT id, session_id, time_created, data FROM message").iterate()) {
     const message = parse(row.data)
     if (message === undefined) counts.malformedMessages++
     else if (message?.role !== "user" && message?.role !== "assistant") counts.unknownRoles++
     else owners.set(row.id, { session: row.session_id, role: message.role })
+    if (message?.role !== "assistant" || message.summary !== true || typeof message.parentID !== "string") continue
+    if (!summaries.has(row.session_id)) summaries.set(row.session_id, new Map())
+    const session = summaries.get(row.session_id)
+    const first = session.get(message.parentID)
+    if (first && (row.time_created - first.created || row.id.localeCompare(first.id)) >= 0) continue
+    session.set(message.parentID, {
+      id: row.id, created: row.time_created, failed: !!message.error, incomplete: message.time?.completed === undefined,
+    })
   }
   for (const row of db.prepare("SELECT message_id, session_id, data FROM part").iterate()) {
     const part = parse(row.data)
@@ -57,7 +69,14 @@ function inspect(db) {
     if (part?.type === "text" && part.ignored === true) counts.ignoredUserText++
     if (part?.type === "file" && typeof part.url === "string" && !part.url.startsWith("data:")) counts.userFilePlaceholders++
     if (part?.type === "subtask") counts.subtaskCandidates++
-    if (part?.type === "compaction") counts.compactionCandidates++
+    if (part?.type !== "compaction") continue
+    counts.compactionCandidates++
+    if (owner.compaction) continue
+    owner.compaction = true
+    const summary = summaries.get(owner.session)?.get(row.message_id)
+    if (!summary) counts.missingCompactionSummaries++
+    else if (summary.failed) counts.failedCompactionSummaries++
+    else if (summary.incomplete) counts.incompleteCompactionSummaries++
   }
   console.log(JSON.stringify(counts))
   return counts.malformedMessages || counts.malformedParts || counts.unknownRoles || counts.unsupportedAssistantParts ? 1 : 0

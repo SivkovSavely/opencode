@@ -12,9 +12,9 @@ function run(t, sql, status) {
   const file = join(dir, "private.db")
   const db = new DatabaseSync(file)
   try {
-    db.exec(`CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+    db.exec(`CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER DEFAULT 0);
       CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
-      INSERT INTO message VALUES ('private-user','s','{"role":"user"}'),('a','s','{"role":"assistant"}');
+      INSERT INTO message(id,session_id,data) VALUES ('private-user','s','{"role":"user"}'),('a','s','{"role":"assistant"}');
       ${sql}`)
   } finally {
     db.close()
@@ -41,7 +41,27 @@ test("counts owned user markers per part without flagging assistant metadata", t
   assert.deepEqual(JSON.parse(out), {
     malformedMessages: 0, malformedParts: 0, unknownRoles: 0, ignoredUserText: 1,
     userFilePlaceholders: 0, subtaskCandidates: 2, compactionCandidates: 1, unsupportedAssistantParts: 0,
+    missingCompactionSummaries: 1, failedCompactionSummaries: 0, incompleteCompactionSummaries: 0,
   })
+})
+
+test("counts the first same-session summary per compaction user by creation time then locale ID", t => {
+  const out = run(t, `INSERT INTO message VALUES
+    ('u','s','{"role":"user"}',0),('v','s','{"role":"user"}',0),('w','s','{"role":"user"}',0),
+    ('b','s','{"role":"assistant","parentID":"private-user","summary":true,"time":{"completed":1}}',3),
+    ('z','s','{"role":"assistant","parentID":"private-user","summary":true,"error":"private"}',2),
+    ('Z','s','{"role":"assistant","parentID":"u","summary":true,"time":{"completed":1}}',1),
+    ('c','s','{"role":"assistant","parentID":"u","summary":true,"time":{}}',1),
+    ('d','other','{"role":"assistant","parentID":"v","summary":true,"time":{"completed":1}}',1),
+    ('e','s','{"role":"assistant","parentID":"v","summary":1}',1),
+    ('f','s','{"role":"assistant","parentID":"w","summary":true,"time":{"completed":0}}',1);
+    INSERT INTO part SELECT key,value,'s','{"type":"compaction"}' FROM
+      json_each('["private-user","private-user","u","v","w"]');`, 0)
+  const counts = JSON.parse(out)
+  assert.equal(counts.compactionCandidates, 5)
+  assert.equal(counts.missingCompactionSummaries, 1)
+  assert.equal(counts.failedCompactionSummaries, 1)
+  assert.equal(counts.incompleteCompactionSummaries, 1)
 })
 
 test("counts only owned user files without a literal data: prefix as advisory placeholders", t => {
@@ -59,12 +79,13 @@ test("counts only owned user files without a literal data: prefix as advisory pl
 })
 
 test("separates malformed rows including orphans from unknown roles and unsupported parts", t => {
-  const out = run(t, `INSERT INTO message VALUES ('b','s','private'),('c','s','null'),('d','s','{"role":"private"}');
+  const out = run(t, `INSERT INTO message(id,session_id,data) VALUES ('b','s','private'),('c','s','null'),('d','s','{"role":"private"}');
     INSERT INTO part VALUES ('1','a','s','private'),('2','missing','s','{'),
       ('3','a','s','{"type":"file","url":"private"}'),('4','d','s','{"type":"subtask"}');`, 1)
   assert.deepEqual(JSON.parse(out), {
     malformedMessages: 1, malformedParts: 2, unknownRoles: 2, ignoredUserText: 0,
     userFilePlaceholders: 0, subtaskCandidates: 0, compactionCandidates: 0, unsupportedAssistantParts: 1,
+    missingCompactionSummaries: 0, failedCompactionSummaries: 0, incompleteCompactionSummaries: 0,
   })
 })
 
