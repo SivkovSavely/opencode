@@ -591,7 +591,9 @@ const layer = Layer.effect(
             id: tool.id,
             error: {
               type: "aborted",
-              message: `Tool execution interrupted: ${tool.name}${childID ? ` (sessionID: ${childID})` : ""}`,
+              message: `Tool execution interrupted: ${tool.name}${childID ? ` (sessionID: ${childID})` : ""}${
+                tool.state.status === "running" ? ". External effects are unknown. Verify them before retrying." : ""
+              }`,
             },
             ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
             executed: tool.executed === true,

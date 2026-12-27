@@ -5749,7 +5749,12 @@ describe("SessionRunnerLLM", () => {
       Expected.assistant({}, [
         Expected.failedTool(
           { id: "call-interrupted" },
-          { error: { type: "aborted", message: "Tool execution interrupted: echo" } },
+          {
+            error: {
+              type: "aborted",
+              message: "Tool execution interrupted: echo. External effects are unknown. Verify them before retrying.",
+            },
+          },
         ),
       ]),
     ])
@@ -5814,7 +5819,8 @@ describe("SessionRunnerLLM", () => {
           {
             error: {
               type: "aborted",
-              message: "Tool execution interrupted: subagent (sessionID: ses_existing_child)",
+              message:
+                "Tool execution interrupted: subagent (sessionID: ses_existing_child). External effects are unknown. Verify them before retrying.",
             },
             metadata: { sessionID: "ses_existing_child", status: "running", internal: "private" },
           },
@@ -5910,7 +5916,11 @@ describe("SessionRunnerLLM", () => {
         sessionID,
         assistantMessageID: crashed,
         id: "call-running",
-        error: { type: "aborted", message: "Tool execution interrupted: subagent (sessionID: ses_child)" },
+        error: {
+          type: "aborted",
+          message:
+            "Tool execution interrupted: subagent (sessionID: ses_child). External effects are unknown. Verify them before retrying.",
+        },
         metadata: { sessionID: "ses_child" },
         executed: true,
       },
