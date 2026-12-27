@@ -46,6 +46,11 @@ Run `node conversion.mjs /absolute/path/to/offline-snapshot.db` on the same
 offline snapshot. Run the ownership inventory separately: role-specific part
 counts require matching message and session IDs.
 
+`userFilePlaceholders` counts user file parts whose string URL does not start
+with literal `data:`. Stock migration substitutes unavailable-attachment text
+for these files. The check skips missing or non-string URLs and does not
+validate or decode data URLs. This advisory alone leaves exit status 0.
+
 Exit 1 reports malformed JSON, unknown message roles or unsupported assistant
 parts. Ignored user text and subtask and compaction markers are advisory counts
 of parts, not predictions of how many messages will disappear. Exit 0 allows

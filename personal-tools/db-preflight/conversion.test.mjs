@@ -40,17 +40,31 @@ test("counts owned user markers per part without flagging assistant metadata", t
       json_each('["text","reasoning","tool","step-start","step-finish","snapshot","patch"]');`, 0)
   assert.deepEqual(JSON.parse(out), {
     malformedMessages: 0, malformedParts: 0, unknownRoles: 0, ignoredUserText: 1,
-    subtaskCandidates: 2, compactionCandidates: 1, unsupportedAssistantParts: 0,
+    userFilePlaceholders: 0, subtaskCandidates: 2, compactionCandidates: 1, unsupportedAssistantParts: 0,
   })
+})
+
+test("counts only owned user files without a literal data: prefix as advisory placeholders", t => {
+  const out = run(t, `INSERT INTO part VALUES
+    ('1','private-user','s','{"type":"file","url":"file:///private","filename":"private.txt"}'),
+    ('2','private-user','s','{"type":"file","url":"DATA:,private"}'),
+    ('3','private-user','s','{"type":"file","url":""}'),
+    ('4','private-user','s','{"type":"file","url":"data:,private"}'),
+    ('5','private-user','s','{"type":"file","url":"data:private"}'),
+    ('6','private-user','s','{"type":"file"}'),
+    ('7','private-user','s','{"type":"file","url":42}'),
+    ('8','private-user','other','{"type":"file","url":"private"}'),
+    ('9','missing','s','{"type":"file","url":"private"}');`, 0)
+  assert.equal(JSON.parse(out).userFilePlaceholders, 3)
 })
 
 test("separates malformed rows including orphans from unknown roles and unsupported parts", t => {
   const out = run(t, `INSERT INTO message VALUES ('b','s','private'),('c','s','null'),('d','s','{"role":"private"}');
     INSERT INTO part VALUES ('1','a','s','private'),('2','missing','s','{'),
-      ('3','a','s','{"type":"private"}'),('4','d','s','{"type":"subtask"}');`, 1)
+      ('3','a','s','{"type":"file","url":"private"}'),('4','d','s','{"type":"subtask"}');`, 1)
   assert.deepEqual(JSON.parse(out), {
     malformedMessages: 1, malformedParts: 2, unknownRoles: 2, ignoredUserText: 0,
-    subtaskCandidates: 0, compactionCandidates: 0, unsupportedAssistantParts: 1,
+    userFilePlaceholders: 0, subtaskCandidates: 0, compactionCandidates: 0, unsupportedAssistantParts: 1,
   })
 })
 

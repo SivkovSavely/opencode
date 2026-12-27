@@ -30,6 +30,7 @@ function inspect(db) {
     malformedParts: 0,
     unknownRoles: 0,
     ignoredUserText: 0,
+    userFilePlaceholders: 0,
     subtaskCandidates: 0,
     compactionCandidates: 0,
     unsupportedAssistantParts: 0,
@@ -54,6 +55,7 @@ function inspect(db) {
       continue
     }
     if (part?.type === "text" && part.ignored === true) counts.ignoredUserText++
+    if (part?.type === "file" && typeof part.url === "string" && !part.url.startsWith("data:")) counts.userFilePlaceholders++
     if (part?.type === "subtask") counts.subtaskCandidates++
     if (part?.type === "compaction") counts.compactionCandidates++
   }
