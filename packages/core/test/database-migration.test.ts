@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { $ } from "bun"
+import SQLite from "bun:sqlite"
 import { fileURLToPath } from "url"
 import path from "path"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
@@ -147,6 +148,25 @@ describe("DatabaseMigration", () => {
         }),
       ),
     ).rejects.toThrow("does not match any known migration")
+  })
+
+  test("rejects a V1 fork before enabling WAL on startup", async () => {
+    await using tmp = await tmpdir()
+    const filename = path.join(tmp.path, "fork.sqlite")
+    {
+      using db = new SQLite(filename)
+      db.run("PRAGMA journal_mode = DELETE")
+      db.run("CREATE TABLE session_goal (id TEXT PRIMARY KEY)")
+    }
+    await expect(
+      Effect.runPromise(
+        Effect.scoped(Layer.build(Database.layer({ path: filename }))).pipe(
+          Effect.provideService(Global.Service, Global.make({ data: tmp.path })),
+        ),
+      ),
+    ).rejects.toThrow("Incompatible V1 fork table: session_goal")
+    using db = new SQLite(filename, { readonly: true })
+    expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" })
   })
 
   test("serializes concurrent embedded initialization for one database path", async () => {

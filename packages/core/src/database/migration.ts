@@ -38,7 +38,7 @@ export function execute(migration: Migration, tx: Transaction) {
 
 // Not serialized here: the Database layer holds a lock scoped to the database
 // it is bootstrapping, since two instances over one file must not race.
-export function apply(db: Database, options = { legacyCredentials: true }) {
+export function apply(db: Database, options: { legacyCredentials: boolean; tune?: boolean } = { legacyCredentials: true }) {
   return Effect.gen(function* () {
     // OpenCode owns the unprefixed table namespace. Embedders sharing this
     // database may own underscore-prefixed tables, which bootstrap ignores.
@@ -74,6 +74,14 @@ export function apply(db: Database, options = { legacyCredentials: true }) {
     ])
     const match = tables.find((table) => fork.has(table.name))
     if (match) return yield* Effect.die(new Error(`Incompatible V1 fork table: ${match.name}`))
+    // WAL persists on disk, so only enable it after ruling out known fork tables.
+    if (options.tune) {
+      yield* db.run("PRAGMA journal_mode = WAL")
+      yield* db.run("PRAGMA synchronous = NORMAL")
+      yield* db.run("PRAGMA busy_timeout = 5000")
+      yield* db.run("PRAGMA cache_size = -64000")
+      yield* db.run("PRAGMA foreign_keys = ON")
+    }
     if (tables.some((table) => table.name === "session" || table.name === "session_v2"))
       return yield* applyOnly(db, migrations)
     if (tables.length > 0) return yield* Effect.die(new Error("Database is not empty and has no session table"))
