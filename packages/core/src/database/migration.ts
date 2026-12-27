@@ -36,9 +36,7 @@ export function execute(migration: Migration, tx: Transaction) {
   return migration.up(tx)
 }
 
-// Not serialized here: the Database layer holds a lock scoped to the database
-// it is bootstrapping, since two instances over one file must not race.
-export function apply(db: Database, options: { legacyCredentials: boolean; tune?: boolean } = { legacyCredentials: true }) {
+export function inspectTables(db: Database) {
   return Effect.gen(function* () {
     // OpenCode owns the unprefixed table namespace. Embedders sharing this
     // database may own underscore-prefixed tables, which bootstrap ignores.
@@ -74,6 +72,15 @@ export function apply(db: Database, options: { legacyCredentials: boolean; tune?
     ])
     const match = tables.find((table) => fork.has(table.name))
     if (match) return yield* Effect.die(new Error(`Incompatible V1 fork table: ${match.name}`))
+    return tables
+  })
+}
+
+// Not serialized here: the Database layer holds a lock scoped to the database
+// it is bootstrapping, since two instances over one file must not race.
+export function apply(db: Database, options: { legacyCredentials: boolean; tune?: boolean } = { legacyCredentials: true }) {
+  return Effect.gen(function* () {
+    const tables = yield* inspectTables(db)
     // WAL persists on disk, so only enable it after ruling out known fork tables.
     if (options.tune) {
       yield* db.run("PRAGMA journal_mode = WAL")

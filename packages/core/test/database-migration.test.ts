@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { $ } from "bun"
 import SQLite from "bun:sqlite"
+import { chmod, stat } from "node:fs/promises"
 import { fileURLToPath } from "url"
 import path from "path"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
@@ -150,7 +151,7 @@ describe("DatabaseMigration", () => {
     ).rejects.toThrow("does not match any known migration")
   })
 
-  test("rejects a V1 fork before enabling WAL on startup", async () => {
+  test("rejects a V1 fork before changing permissions or enabling WAL on startup", async () => {
     await using tmp = await tmpdir()
     const filename = path.join(tmp.path, "fork.sqlite")
     {
@@ -158,6 +159,7 @@ describe("DatabaseMigration", () => {
       db.run("PRAGMA journal_mode = DELETE")
       db.run("CREATE TABLE session_goal (id TEXT PRIMARY KEY)")
     }
+    if (process.platform !== "win32") await chmod(filename, 0o640)
     await expect(
       Effect.runPromise(
         Effect.scoped(Layer.build(Database.layer({ path: filename }))).pipe(
@@ -165,6 +167,7 @@ describe("DatabaseMigration", () => {
         ),
       ),
     ).rejects.toThrow("Incompatible V1 fork table: session_goal")
+    if (process.platform !== "win32") expect((await stat(filename)).mode & 0o777).toBe(0o640)
     using db = new SQLite(filename, { readonly: true })
     expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" })
   })

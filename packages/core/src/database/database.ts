@@ -69,6 +69,15 @@ export function layer(options: Options = { path: ":memory:" }) {
       const filename = options.path ?? ":memory:"
       if (filename === ":memory:") return provide(filename)
       const file = isAbsolute(filename) ? filename : join((yield* Global.Service).data, filename)
+      if (existsSync(file)) {
+        const probe = { filename: file, readonly: true, create: false, disableWAL: true }
+        yield* makeDatabase.pipe(
+          Effect.flatMap(DatabaseMigration.inspectTables),
+          Effect.provide(sqliteLayer(probe)),
+          Effect.scoped,
+          Effect.orDie,
+        )
+      }
       yield* Effect.promise(() => restrictToOwner(file))
       return provide(file)
     }),
