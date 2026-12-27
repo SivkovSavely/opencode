@@ -13,7 +13,6 @@ import type {
   AgentListInput,
   AgentListOutput,
   CatalogApi,
-  CommandInfo,
   CommandListInput,
   CommandListOutput,
   ProjectCurrentInput,
@@ -274,7 +273,7 @@ export const loadCommands = (
   api: CommandListApi,
   legacy?: OpencodeClient,
   protocol?: ServerProtocolSource,
-): Promise<(CommandInfo & { source?: "command" | "mcp" | "skill" })[]> =>
+): Promise<State["command"]> =>
   retry(async () => {
     if ((await resolveServerProtocol(protocol)) === "v1" && legacy) {
       return ((await legacy.command.list()).data ?? []).map((command) => {
@@ -283,6 +282,7 @@ export const loadCommands = (
         return {
           name: command.name,
           template: command.template,
+          hints: command.hints,
           description: command.description,
           agent: command.agent,
           model: providerID && id ? { providerID, id } : undefined,

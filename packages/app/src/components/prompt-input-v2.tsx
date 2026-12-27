@@ -45,6 +45,7 @@ import {
   type PromptInputV2Interaction,
 } from "@opencode-ai/session-ui/v2/prompt-input/interaction"
 
+import { CommandArguments } from "./prompt-input/command-arguments"
 import { GoalPanel } from "./prompt-input/goal-panel"
 
 export type PromptInputV2ComposerProps = {
@@ -72,6 +73,13 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
   return (
     <div ref={resize.setRoot} class="relative flex flex-col gap-3">
       <GoalPanel id={props.controller.sessionID} />
+      <CommandArguments
+        prompt={
+          props.controller.state.mode === "normal" && props.controller.state.popover.type === "closed"
+            ? props.controller.parts()
+            : undefined
+        }
+      />
       <PromptInputV2
         controller={props.controller}
         editorHeight={resize.height()}

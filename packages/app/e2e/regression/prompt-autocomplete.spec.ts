@@ -23,7 +23,13 @@ async function open(page: Page, newLayoutDesigns: boolean, enterNewline: boolean
         (route) =>
           route.fulfill({
             headers,
-            json: [{ name: "audit-draft", template: "Audit $ARGUMENTS", hints: [], source: "command" }],
+            json: [
+              { name: "audit-draft", template: "Audit $ARGUMENTS", hints: ["$ARGUMENTS"], source: "command" },
+              { name: "goal", template: "", hints: [], source: "command" },
+              { name: "compare", template: "", hints: ["$1", "$2"], source: "mcp" },
+              { name: "swap", template: "Swap $2 with $1, then check $2", hints: [], source: "command" },
+              { name: "explain", template: "Explain this", hints: [], source: "skill" },
+            ],
           }),
       )
     },
@@ -64,6 +70,66 @@ test("new: Enter after undoing a pasted slash command keeps the restored draft",
 })
 
 for (const design of [true, false]) {
+  test.describe(`${design ? "new" : "legacy"} layout command arguments`, () => {
+    test("Space reveals goal forms without changing the draft or intercepting Enter", async ({ page }) => {
+      const { input, posts } = await open(page, design, false)
+      const hints = page.getByRole("status", { name: "Command arguments" })
+      await input.pressSequentially("/goal")
+      await expect(page.getByRole("button", { name: /\/goal\b/ })).toBeVisible()
+      await expect(hints).toBeHidden()
+      await input.press("Space")
+      await expect(hints).toBeVisible()
+      await expect(hints.getByRole("code")).toHaveText([
+        "<objective>",
+        "edit <objective>",
+        "pause",
+        "resume",
+        "cancel",
+        "-- <objective>",
+      ])
+      await expect(input).toBeFocused()
+      await input.press("Backspace")
+      await expect(hints).toBeHidden()
+      await input.pressSequentially(" edit Use JWT")
+      await expect(input).toHaveText("/goal edit Use JWT")
+      await input.press("Enter")
+      await expect
+        .poll(() => posts)
+        .toMatchObject([
+          { path: `/session/${sessionID}/command`, body: { command: "goal", arguments: "edit Use JWT" } },
+        ])
+      await expect(input).toHaveText("")
+      await expect(hints).toBeHidden()
+    })
+
+    test("shows MCP positions and derives missing hints from command templates", async ({ page }) => {
+      const { input } = await open(page, design, false)
+      const hints = page.getByRole("status", { name: "Command arguments" })
+      await input.pressSequentially("/compare ")
+      await expect(hints.getByRole("code")).toHaveText("$1 $2")
+      await input.press("ControlOrMeta+a")
+      await input.pressSequentially("/swap ")
+      await expect(hints).toContainText("/swap")
+      await expect(hints.getByRole("code")).toHaveText("$1 $2")
+    })
+
+    test("distinguishes queue options and menu actions from ordinary text", async ({ page }) => {
+      const { input } = await open(page, design, false)
+      const hints = page.getByRole("status", { name: "Command arguments" })
+      await input.pressSequentially("/queue ")
+      await expect(hints.getByText("front <message>", { exact: true })).toBeVisible()
+      await expect(hints.getByText("clear [numbers]", { exact: true })).toBeVisible()
+      await input.press("ControlOrMeta+a")
+      await input.pressSequentially("/model ")
+      await expect(hints).toContainText("No arguments")
+      for (const text of ["/explain ", "/unknown ", "see /goal "]) {
+        await input.press("ControlOrMeta+a")
+        await input.pressSequentially(text)
+        await expect(hints).toBeHidden()
+      }
+    })
+  })
+
   for (const newline of [true, false]) {
     test.describe(`V1 ${design ? "new" : "legacy"} layout, Enter ${newline ? "inserts newline" : "sends"}`, () => {
       for (const query of ["/mod", "/model"]) {
@@ -83,6 +149,7 @@ for (const design of [true, false]) {
         await input.pressSequentially("/audit")
         await expect(page.getByRole("button", { name: /\/audit-draft/ })).toBeVisible()
         await page.keyboard.press("Enter")
+        await expect(page.getByRole("status", { name: "Command arguments" })).toContainText("[text]")
         await page.keyboard.type("changed files")
         await expect(input).toHaveJSProperty("innerText", "/audit-draft changed files")
         expect(posts).toEqual([])

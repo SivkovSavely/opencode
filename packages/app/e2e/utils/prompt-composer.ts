@@ -46,7 +46,13 @@ export async function openComposer(
     (url) => url.pathname.startsWith(`/session/${sessionID}/`),
     (route) => {
       if (route.request().method() !== "POST") return route.fallback()
-      posts.push({ path: new URL(route.request().url()).pathname, body: route.request().postDataJSON() })
+      const path = new URL(route.request().url()).pathname
+      const body = route.request().postDataJSON()
+      // The goal panel polls status via POST. Composer submissions include a message ID.
+      if (path.endsWith("/command") && body.command === "goal" && body.arguments === "" && !body.messageID) {
+        return route.fulfill({ headers, json: { parts: [] } })
+      }
+      posts.push({ path, body })
       return route.fulfill({ headers, json: {} })
     },
   )

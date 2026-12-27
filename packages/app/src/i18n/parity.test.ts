@@ -66,6 +66,15 @@ const appLocales = [
 ] as const
 const desktopLocales = appLocales
 const appFallbackKeys = new Set([
+  "prompt.slash.arguments",
+  "prompt.slash.text",
+  "prompt.slash.objective",
+  "prompt.slash.message",
+  "prompt.slash.command",
+  "prompt.slash.shell",
+  "prompt.slash.numbers",
+  "prompt.slash.none",
+  "prompt.slash.action",
   "prompt.toast.imageResizeFailed.description",
   "app.server.protocolUnavailable",
   "app.server.protocolHelp",
