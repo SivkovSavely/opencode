@@ -285,6 +285,7 @@ const layer = Layer.effect(
     const taskBarrier = () => ({
       deliveries: new Map<MessageID, NonNullable<TaskAdmission["admission"]>>(),
       pending: new Map<MessageID, string>(),
+      edit: Deferred.makeUnsafe<void>(),
     })
     const goalTasks = new Map<string, ReturnType<typeof taskBarrier>>()
     const executors = new Map<MessageID, { sessionID: SessionID; target: SessionID; goal: Goal; proposal?: Proposal }>()
@@ -386,6 +387,69 @@ const layer = Layer.effect(
     function supersedeReviews(goal: Goal) {
       for (const review of goal.history) if (review.verdict === "pending") review.verdict = "superseded"
     }
+
+    function replaceGoal(old: Goal, epoch: string, steer: string, edit: Pick<Goal, "objective" | "agent" | "model" | "variant">) {
+      supersedeReviews(old)
+      return {
+        ...edit, epoch, steer, requests: old.requests, history: old.history, root: old.root, stopped: old.stopped,
+        status: old.status === "active" ? "active" : "paused", stage: "executor", ledger: [], failures: 0, stale: false,
+        process: RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage,
+      } satisfies Goal & { stale: boolean }
+    }
+
+    const pendingEdit = (item: SessionQueueV1.Entry) => item.state === "pending" && SessionQueue.isGoalEdit(item)
+    const goalSteers = Effect.fnUntraced(function* (sessionID: SessionID, items: readonly SessionQueueV1.Entry[]) {
+      const ids = new Set(items.filter(pendingEdit).map(item => item.id))
+      if (items.some(item => item.delivery === "steer" && item.state === "pending" && item.messageID)) {
+        const marked = yield* db.all<{id: string}>(sql`
+          SELECT q.id FROM session_queue q JOIN part p ON p.message_id = q.message_id AND p.session_id = q.session_id
+          WHERE q.session_id = ${sessionID} AND q.delivery = 'steer' AND q.state = 'pending'
+            AND json_extract(p.data, '$.metadata.opencode_goal_pending') = q.message_id`).pipe(Effect.orDie)
+        for (const row of marked) ids.add(row.id)
+      }
+      return ids
+    })
+    const editable = (goal?: Goal) => goal?.status === "active" && goal.owner === runtime.identity.instance &&
+      goal.lineage === runtime.identity.lineage && !goal.stopped
+
+    // Called in the same writer transaction as claimSteers. A batch produces one
+    // continuation even when the owner interleaves edits with ordinary steers.
+    const amendGoal = Effect.fnUntraced(function* (
+      sessionID: SessionID, claimed: SessionQueueV1.Entry[], texts = new Map<MessageID, string>(),
+    ) {
+      const amendments: string[] = []
+      let replacement: Pick<Goal, "objective" | "agent" | "model" | "variant"> | undefined
+      for (const entry of claimed) {
+        if (SessionQueue.isGoalEdit(entry)) {
+          const { arguments: args, agent, model, variant } = entry.payload
+          const objective = args.slice("edit ".length)
+          replacement = { objective, agent, model: `${model.providerID}/${model.modelID}`, variant: variant ?? "default" }
+          amendments.push(objective)
+        } else if (entry.messageID) {
+          const text = texts.get(entry.messageID)
+          if (text) amendments.push(text)
+          texts.delete(entry.messageID)
+        }
+      }
+      amendments.push(...texts.values())
+      if (!amendments.length) return
+      const previous = yield* goals.read(sessionID)
+      if (!previous || previous.status !== "active") return
+      const epoch = ulid()
+      const steer = [previous.steer, ...amendments].filter(Boolean).join("\n")
+      const next = yield* goals.change(sessionID, () => {
+        if (replacement) return replaceGoal(previous, epoch, steer, replacement)
+        supersedeReviews(previous)
+        return {...previous, epoch, stage:"executor", running:undefined, votes:[], dispute:undefined, feedback:undefined, failures:0, stalled:0, stale:false, steer}
+      })
+      if (!next) return
+      // The original Task callback still signals the old runner's delivery map.
+      const tasks = goalTasks.get(previous.epoch)
+      return cancelOwned(previous, true).pipe(
+        Effect.andThen(sessions.touch(sessionID).pipe(Effect.orDie)),
+        Effect.andThen(launchGoal(sessionID, next, tasks)),
+      )
+    })
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
       const stopped = yield* goals.change(sessionID, goal => {
@@ -2110,7 +2174,8 @@ const layer = Layer.effect(
             .pipe(Effect.orDie)
           const saved = yield* (control ? runtime.withDurableAdmission(persist) : persist).pipe(Effect.orDie)
           if (wakeGoal) {
-            const restart = wakeQueue(input.sessionID).pipe(Effect.forkIn(scope), Effect.asVoid)
+            // Advisory only: a stale wake must not re-block a queue restored after Stop.
+            const restart = wakeQueue(input.sessionID, false, true, true).pipe(Effect.forkIn(scope), Effect.asVoid)
             if (afterCommit) afterCommit.push(restart)
             else yield* restart
           }
@@ -2639,12 +2704,16 @@ const layer = Layer.effect(
       const prepare = yield* Effect.cached(
         Effect.gen(function* () {
           const snapshot = yield* queue.list(sessionID).pipe(Effect.orDie)
+          const goal = snapshot.items.some(item => item.delivery === "steer") ? yield* goals.read(sessionID) : undefined
+          const deferred = goal?.status === "paused" ? yield* goalSteers(sessionID, snapshot.items) : undefined
           const steer = snapshot.items.some(
-            (item) => item.delivery === "steer" && item.state === "pending" && item.messageID,
+            (item) => item.delivery === "steer" && item.state === "pending" && item.messageID && !deferred?.has(item.id),
           )
+          const edit = !snapshot.paused && !snapshot.blocked && snapshot.items.some(pendingEdit) &&
+            editable(goal)
           if (orchestration && (snapshot.paused || snapshot.blocked)) return
           if (
-            !steer &&
+            !steer && !edit &&
             (!snapshot.items.some((item) => item.delivery === "queue" && item.state === "pending") ||
               (!flush.get(sessionID)?.size && (snapshot.paused || snapshot.blocked)))
           ) {
@@ -2703,6 +2772,20 @@ const layer = Layer.effect(
             )
           if (!admission) return
           if (steer) return { steer: true, fence: admission.fence }
+          // A command-only wake has no conversation turn to run (possibly not
+          // even a first user message). Recheck withdrawal under the writer lock.
+          if (edit) {
+            const restart = yield* db.transaction(() => Effect.gen(function* () {
+              if (!(yield* ownsQueue(sessionID)) || !editable(yield* goals.read(sessionID))) return
+              const latest = yield* queue.list(sessionID)
+              if (latest.blocked || latest.paused || (yield* SessionHandoffRecovery.held(database, sessionID))) return
+              if (latest.items.some(item => item.delivery === "steer" && item.state === "pending" && item.messageID)) return "history" as const
+              return yield* amendGoal(sessionID, yield* queue.claimSteers(sessionID, [], true))
+            }), { behavior: "immediate" }).pipe(Effect.orDie)
+            if (restart === "history") return { steer: true, fence: admission.fence }
+            if (restart) yield* restart.pipe(Effect.andThen(notifyQueue(sessionID).pipe(Effect.orDie)))
+            return
+          }
           const entry = yield* claimQueue(sessionID, flush.get(sessionID))
           if (entry) {
             flush.get(sessionID)?.delete(entry.id)
@@ -2995,15 +3078,15 @@ const layer = Layer.effect(
                 const current = yield* queue.list(sessionID)
                 if (goalEpoch) {
                   const goal = yield* goals.read(sessionID)
-                  if (goal?.epoch !== goalEpoch || goal.status !== "active" || !goal.stopped || !current.blocked ||
-                    current.paused || current.items.length || (yield* SessionHandoffRecovery.held(database, sessionID).pipe(Effect.orDie)))
+                  if (goal?.epoch !== goalEpoch || goal.status !== "active" || !goal.stopped ||
+                    current.paused || (yield* goalSteers(sessionID, current.items)).size !== current.items.length || (yield* SessionHandoffRecovery.held(database, sessionID).pipe(Effect.orDie)))
                     return yield* new SessionQueue.QueueError({ reason: "conflict", message: "Goal resume superseded" })
                   yield* goals.change(sessionID, () => ({ ...goal, stopped: false }))
                 }
                 if (current.blocked && (current.items.some((item) => item.state === "claimed") ||
                   (current.items.length > 0 && !current.items.some((item) => item.state === "pending"))))
                   return yield* new SessionQueue.QueueError({ reason: "conflict", message: "Queue has unsettled deliveries" })
-                yield* restore(current.items.length === 0)
+                yield* restore(current.items.length === 0 || !!goalEpoch)
                 if (update) yield* queue.update(sessionID, update)
                 const snapshot = yield* queue.unblock(sessionID)
                 if (snapshot.paused)
@@ -3011,7 +3094,7 @@ const layer = Layer.effect(
                     revision: snapshot.revision,
                     mutation: { action: "pause", paused: false },
                   })
-                if (snapshot.items.some((item) => item.state === "pending" && (item.delivery === "queue" || item.messageID)))
+                if (!goalEpoch && snapshot.items.some((item) => item.state === "pending" && (item.delivery === "queue" || item.messageID)))
                   return true
                 return false
               }),
@@ -3063,13 +3146,31 @@ const layer = Layer.effect(
                       sql`SELECT json_extract(metadata,'$.task.messageID') AS messageID FROM session WHERE id=${sessionID}`,
                     )
                   : undefined
+              const held = yield* SessionHandoffRecovery.held(database, sessionID)
+              // A hold can land after admission. End this turn rather than retrying
+              // provider dispatch or letting a later amendment pass the edit.
+              const goal = entries.items.some(item => item.delivery === "steer") ? yield* goals.read(sessionID) : undefined
+              if (entries.items.some(pendingEdit) && (held || entries.paused || entries.blocked || (goal?.status === "active" && !editable(goal)))) return
+              // Queue resume alone must not deliver the paused goal's amendments
+              // as conversation. New prompts sent while paused have no marker.
+              if (goal?.status === "paused") {
+                const pending = new Set(entries.items.filter(item => item.state === "pending").map(item => item.messageID))
+                const latest = msgs.findLast(msg => msg.info.role === "user")
+                for (let i = msgs.length - 1; i >= 0; i--) {
+                  const msg = msgs[i]
+                  if (!pending.has(msg.info.id) || !msg.parts.some(p => p.type === "text" && p.metadata?.opencode_goal_pending === msg.info.id)) continue
+                  if (msg === latest) return
+                  msgs.splice(i, 1)
+                }
+              }
               const claimed = yield* queue.claimSteers(
                 sessionID,
-                (yield* SessionHandoffRecovery.held(database, sessionID))
+                held
                   ? initialTask
                     ? [initialTask.messageID]
                     : []
                   : msgs.map((msg) => msg.info.id),
+                editable(goal),
               )
               const ids = claimed.flatMap((entry) => (entry.messageID ? [entry.messageID] : []))
               for (const messageID of ids) {
@@ -3128,27 +3229,16 @@ const layer = Layer.effect(
               const latest = MessageV2.latest(msgs)
               if (latest.user) latest.user = selected.get(latest.user.id) ?? latest.user
               // Pending steers are retractable until claim. Consume their text once, in delivery order.
-              const amendments: string[] = []
+              const amendments = new Map<MessageID, string>()
               for (const id of new Set([...ids, latest.user?.id])) {
                 if (!id || (!ids.includes(id) && entries.items.some(item => item.messageID === id && item.state === "pending"))) continue
                 const message = msgs.find(msg => msg.info.id === id)
                 const marker = message?.parts.find(p => p.type === "text" && p.metadata?.opencode_goal_pending === id)
                 if (!message || marker?.type !== "text") continue
-                amendments.push(...message.parts.flatMap(p => p.type === "text" && !p.synthetic && !p.ignored ? [p.text] : []))
+                amendments.set(id, message.parts.flatMap(p => p.type === "text" && !p.synthetic && !p.ignored ? [p.text] : []).join("\n"))
                 yield* sessions.updatePart({...marker, metadata: {...marker.metadata, opencode_goal_pending: undefined}})
               }
-              let previous: Goal | undefined
-              const epoch = ulid()
-              const next = amendments.length ? yield* goals.change(sessionID, old => {
-                if (old?.status !== "active") return
-                previous = old
-                supersedeReviews(old)
-                return {...old, epoch, stage:"executor", running:undefined, votes:[], dispute:undefined, feedback:undefined, failures:0, stalled:0, stale:false, steer:[old.steer, ...amendments].filter(Boolean).join("\n")}
-              }) : undefined
-              // The original Task callback still signals the old runner's delivery map.
-              const restart = previous && next?.epoch === epoch ? cancelOwned(previous, true).pipe(
-                Effect.andThen(launchGoal(sessionID, next, goalTasks.get(previous.epoch))),
-              ) : undefined
+              const restart = yield* amendGoal(sessionID, claimed, amendments)
               const action = latest.user
                 ? yield* SessionHandoffNotification.context(database, sessionID, latest.user.id)
                 : undefined
@@ -3331,7 +3421,8 @@ const layer = Layer.effect(
         if (reconcile) yield* reconcileCrashTools(sessionID, manualRecovery)
         let userID: MessageID | undefined
         const owner = initialID && executors.get(initialID)
-        const { deliveries, pending } = (owner && owner.sessionID === sessionID && goalTasks.get(owner.goal.epoch)) || taskBarrier()
+        const barrier = (owner && owner.sessionID === sessionID && goalTasks.get(owner.goal.epoch)) || taskBarrier()
+        const { deliveries, pending } = barrier
         const delivery = (id: MessageID) => {
           const signal = deliveries.get(id) ?? Deferred.makeUnsafe<void, RuntimeLifecycle.RuntimeDrainingError | InputError>()
           deliveries.set(id, signal)
@@ -3359,6 +3450,7 @@ const layer = Layer.effect(
           let lastUser = historyUser
 
           for (const entry of snapshot.claimed) {
+            if (SessionQueue.isGoalEdit(entry)) continue
             if (entry.payload.kind === "command") {
               yield* materialize(entry).pipe(Effect.orDie)
               continue
@@ -3470,7 +3562,13 @@ const layer = Layer.effect(
             // Job completion precedes notification admission. Refresh the snapshot before closing the turn.
             if ((goalTurn || unattendedTasks.has(lastUser.id)) && pending.size) {
               for (const [id, job] of pending) {
-                const result = yield* jobs.wait({ id: job })
+                // Wake only the wait, never the child job. Claim (or observe withdrawal)
+                // at the usual history boundary before waiting on the same maps again.
+                const result = yield* jobs.wait({ id: job }).pipe(Effect.raceFirst(Deferred.await(barrier.edit)))
+                if (!result) {
+                  barrier.edit = Deferred.makeUnsafe<void>()
+                  continue turns
+                }
                 if (result.info?.status !== "completed" && result.info?.status !== "error") continue
                 const failure = yield* Deferred.await(delivery(id)).pipe(
                   Effect.timeout("30 seconds"),
@@ -3871,6 +3969,9 @@ const layer = Layer.effect(
                       if (goalTurn) {
                         const active = yield* goals.read(goalTurn.sessionID)
                         if (active?.status !== "active" || active.epoch !== goalTurn.goal.epoch || active.running !== goalTurn.goal.running) return false
+                        if (goalTurn.target === goalTurn.sessionID && (yield* db.get(sql`
+                          SELECT 1 FROM session_queue WHERE session_id = ${sessionID} AND state = 'pending'
+                            AND delivery = 'steer' AND message_id IS NULL AND json_extract(submission, '$.goalEdit') = 1`))) return false
                       }
                       if (!recovery && !manualRecovery && !reconcile && (yield* ownsQueue(sessionID)) &&
                         !(yield* SessionHandoffRecovery.heldAny(database, session.parentID ? [sessionID, session.parentID] : [sessionID])) &&
@@ -4106,7 +4207,8 @@ const layer = Layer.effect(
               if (Exit.isFailure(exit)) {
                 const controlled = initialID && replacing.has(initialID) && Cause.hasInterruptsOnly(exit.cause) &&
                   !recovery && !reconcile && !manualRecovery
-                if (!controlled || (yield* queue.list(sessionID).pipe(Effect.orDie)).items.length)
+                const items = (yield* queue.list(sessionID).pipe(Effect.orDie)).items
+                if (!controlled || (yield* goalSteers(sessionID, items)).size !== items.length)
                   yield* queue.abandon(sessionID).pipe(Effect.orDie)
               }
               if (Exit.isSuccess(exit) && (recovery || reconcile || manualRecovery))
@@ -4302,10 +4404,10 @@ const layer = Layer.effect(
     }
 
     // Read inside the same immediate transaction that writes the verdict.
-    const goalBlocked = Effect.fnUntraced(function* (sessionID: SessionID) {
-      const admission = yield* queue.list(sessionID)
+    const goalBlocked = Effect.fnUntraced(function* (sessionID: SessionID, recovering?: SessionQueueV1.Snapshot) {
+      const admission = recovering ?? (yield* queue.list(sessionID))
       return admission.blocked || admission.paused ||
-        admission.items.some(item => item.state === "pending" || item.state === "claimed") ||
+        admission.items.some(item => item.state === "claimed" || (item.state === "pending" && !(recovering && pendingEdit(item)))) ||
         (yield* SessionHandoffRecovery.held(database, sessionID)) || (yield* goals.unsettled(sessionID))
     })
 
@@ -4313,7 +4415,7 @@ const layer = Layer.effect(
       const current = (row?: Goal) => row?.status === "active" && row.epoch === goal.epoch &&
         row.owner === goal.owner && row.lineage === goal.lineage
       const pause = (reason: string) => goals.pause(sessionID, reason, goal.epoch).pipe(Effect.as(false))
-      const idle = Effect.fnUntraced(function* () {
+      const idle = Effect.fnUntraced(function* (): Effect.fn.Return<boolean, SessionQueue.QueueError> {
         if (!current(yield* goals.read(sessionID))) return false
         const snapshot = yield* queue.list(sessionID)
         if (snapshot.paused || snapshot.blocked) return yield* pause(snapshot.paused ? "Queue is paused" : "Queue recovery required")
@@ -4327,8 +4429,10 @@ const layer = Layer.effect(
         yield* runtime.waitForIdle(sessionID)
         const latest = yield* queue.list(sessionID)
         if (latest.paused || latest.blocked) return yield* pause(latest.paused ? "Queue is paused" : "Queue recovery required")
+        // Admission can land after the wake check, while the old turn is settling.
+        if (latest.revision !== snapshot.revision && latest.items.some(pendingEdit)) return yield* idle()
         if (latest.items.some(item => item.state === "pending" || item.state === "claimed")) return yield* pause("Queue is not idle")
-        if (yield* SessionHandoffRecovery.held(database,sessionID)) return yield* pause("Handoff recovery required")
+        if (yield* SessionHandoffRecovery.held(database,sessionID).pipe(Effect.orDie)) return yield* pause("Handoff recovery required")
         if (yield* goals.unsettled(sessionID)) return yield* pause("Recover the unfinished session execution before /goal resume")
         return current(yield* goals.read(sessionID))
       })
@@ -4404,7 +4508,7 @@ const layer = Layer.effect(
     })
 
     const launchGoal: (sessionID: SessionID, goal: Goal, tasks?: ReturnType<typeof taskBarrier>) => Effect.Effect<void> = (sessionID, goal, tasks) => Effect.gen(function* () {
-      goalTasks.set(goal.epoch, tasks ?? taskBarrier())
+      goalTasks.set(goal.epoch, tasks ? { ...tasks, edit: Deferred.makeUnsafe<void>() } : taskBarrier())
       yield* runGoal(sessionID, goal)
     }).pipe(
       Effect.ensuring(Effect.sync(() => goalTasks.delete(goal.epoch))),
@@ -4433,7 +4537,7 @@ const layer = Layer.effect(
       const matches = !executor && !problem && (yield* snapshotMatches(previous.tree, tree))
       const next = ulid()
       const commit = (blocked?: SessionID) => goals.change(sessionID, old => {
-        if (old?.epoch !== epoch || old.status !== "active" || old.owner !== previous.owner || old.lineage !== runtime.identity.lineage || old.running !== previous.running || old.stage !== previous.stage || old.history.at(-1)?.sessionID !== child?.sessionID) return
+        if (!old) return
         if (blocked) return {...old, status: "paused", reason: `Inspect queued or unsettled work in ${blocked} before /goal resume`}
         if (!old.stage || old.root !== ctx.worktree) return {...old, status: "paused", reason: "Check the goal stage and worktree before /goal resume"}
         if (problem && (old.running || (!executor && child?.verdict === "pending")))
@@ -4450,10 +4554,19 @@ const layer = Layer.effect(
       })
       // Snapshot tracking yields. Fence both sessions and the ownership check against admission.
       const goal = yield* db.transaction(() => Effect.gen(function* () {
-        if (yield* goalBlocked(sessionID)) return yield* commit(sessionID)
+        const old = yield* goals.read(sessionID)
+        if (old?.epoch !== epoch || old.status !== "active" || old.owner !== previous.owner || old.lineage !== runtime.identity.lineage || old.running !== previous.running || old.stage !== previous.stage || old.history.at(-1)?.sessionID !== child?.sessionID) return
+        const snapshot = yield* queue.list(sessionID)
+        if (yield* goalBlocked(sessionID, snapshot)) return yield* commit(sessionID)
         if (target && target !== sessionID && (yield* goalBlocked(target))) return yield* commit(target)
+        if (snapshot.items.some(pendingEdit)) {
+          if (!old.stage || old.root !== ctx.worktree || old.stopped || (yield* SessionCooperativePause.active(database, sessionID)))
+            return yield* commit(sessionID)
+          return yield* amendGoal(sessionID, yield* queue.claimSteers(sessionID, [], true))
+        }
         return yield* commit()
       }), { behavior: "immediate" }).pipe(Effect.orDie)
+      if (Effect.isEffect(goal)) return yield* goal.pipe(Effect.andThen(notifyQueue(sessionID).pipe(Effect.orDie)))
       if (goal?.epoch === next && goal.status === "active") yield* launchGoal(sessionID, goal)
       else if (goal) yield* sessions.touch(sessionID)
     })
@@ -4480,7 +4593,11 @@ const layer = Layer.effect(
         (info.model?.providerID === selected.providerID && info.model.modelID === selected.modelID ? info.variant : undefined) ?? "default"
       const conflict: {message?:string} = {}
       const reject = (message:string) => { conflict.message = message; return undefined }
-      const goal = !args.trim() ? yield* goals.read(sessionID) : yield* goals.change(sessionID, old => {
+      const objective = args.replace(/^(?:edit|--)(?:\s|$)/, "")
+      let accepted = false
+      let removed = false
+      let previousSteer: string | undefined
+      const change = goals.change(sessionID, old => {
         if (old && Object.hasOwn(old.requests, key)) {
           if (old.requests[key] !== args) return reject("Conflicting goal retry")
           return
@@ -4496,14 +4613,70 @@ const layer = Layer.effect(
           }
           return {...old, requests}
         }
-        const objective = args.replace(/^(?:edit|--)(?:\s|$)/, "")
         if (!objective.trim() || (edit && !old)) return reject("Missing goal or objective")
         if (!edit && (old?.status === "active" || old?.status === "paused")) return reject("A goal already exists; edit or cancel it first")
-        const steer = edit ? [old?.steer, objective].filter(Boolean).join("\n") : undefined
-        if (edit && old) supersedeReviews(old)
-        return {objective, steer, stopped:edit && old?.stopped, requests, epoch, root:ctx.worktree, stage:"executor", ledger:[], failures:0, stale:false, process:RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage, status: edit && old?.status !== "active" ? "paused" : "active", history: edit && old ? old.history : [], agent, model, variant}
+        if (edit && old) {
+          if (old.status === "active") {
+            accepted = true
+            return { ...old, requests }
+          }
+          previousSteer = old.steer
+          return replaceGoal({ ...old, requests, root: ctx.worktree }, epoch, [old.steer, objective].filter(Boolean).join("\n"), { objective, agent, model, variant })
+        }
+        return {objective, requests, epoch, root:ctx.worktree, stage:"executor", ledger:[], failures:0, stale:false, process:RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage, status: "active", history: [], agent, model, variant}
       })
+      const persist = db.transaction(() => Effect.gen(function* () {
+        const row = yield* change
+        if (accepted && row) {
+          if (!editable(row) || row.root !== ctx.worktree || row.epoch !== prior?.epoch)
+            return yield* new InputError({ message: "Goal changed or is owned by another runtime" })
+          if (runtime.identity.instance !== "unavailable")
+            yield* runtime.checkSteeringAdmission({ sessionID, directory: session.directory, parentSessionID: session.parentID })
+          const snapshot = yield* queue.list(sessionID)
+          if (snapshot.paused || snapshot.blocked || (yield* SessionHandoffRecovery.held(database, sessionID).pipe(Effect.orDie)))
+            return yield* new InputError({ message: "Goal steering is held for pause or recovery" })
+          yield* queue.registerSteer(sessionID, key, {
+            kind: "command", command: "goal", arguments: args, agent, model: selected, variant,
+          }, { goalEdit: true })
+        } else if (row?.epoch === epoch && (edit || args === "cancel")) {
+          const snapshot = yield* queue.list(sessionID)
+          const ids = yield* goalSteers(sessionID, snapshot.items)
+          removed = ids.size > 0
+          if (!edit) {
+            for (const id of ids) {
+              yield* queue.update(sessionID, { revision: (yield* queue.list(sessionID)).revision, mutation: { action: "delete", id } })
+            }
+          } else if (removed) {
+            // A paused edit is synchronous, but still follows all earlier owner input.
+            const messages = snapshot.items.flatMap(item => ids.has(item.id) && item.messageID ? [item.messageID] : [])
+            const batch = yield* queue.claimSteers(sessionID, messages, true)
+            const amendments: string[] = []
+            for (const item of batch) {
+              if (SessionQueue.isGoalEdit(item)) amendments.push(item.payload.arguments.slice("edit ".length))
+              else if (item.messageID) {
+                const parts = yield* MessageV2.parts(item.messageID).pipe(Effect.provideService(Database.Service, database))
+                amendments.push(parts.flatMap(p => p.type === "text" && !p.synthetic && !p.ignored ? [p.text] : []).join("\n"))
+                const marker = parts.find(p => p.type === "text" && p.metadata?.opencode_goal_pending === item.messageID)
+                if (marker?.type === "text") yield* sessions.updatePart({...marker, metadata: {...marker.metadata, opencode_goal_pending: undefined}})
+              }
+            }
+            return yield* goals.change(sessionID, () => ({ ...row, steer: [previousSteer, ...amendments, objective].filter(Boolean).join("\n") }))
+          }
+        }
+        return row
+      }), { behavior: "immediate" }).pipe(
+        Effect.catchTag("SqlError", Effect.die),
+        Effect.catchTag("SessionQueueError", error => Effect.fail(new InputError({ message: error.message }))),
+      )
+      const goal = !args.trim() ? yield* goals.read(sessionID) : edit ? yield* runtime.withDurableAdmission(persist) :
+        args === "cancel" ? yield* persist : yield* change
       if (conflict.message) return yield* new InputError({message:conflict.message})
+      if (accepted || removed) yield* notifyQueue(sessionID).pipe(Effect.orDie)
+      if (accepted && goal) {
+        const tasks = goalTasks.get(goal.epoch)
+        if (tasks) yield* Deferred.succeed(tasks.edit, undefined)
+        yield* wakeQueue(sessionID, false, true, true).pipe(Effect.forkIn(scope))
+      }
       if (goal?.epoch === epoch) yield* sessions.touch(sessionID)
       if (goal?.epoch === epoch && prior) {
         const id = prior.running
@@ -4526,12 +4699,12 @@ const layer = Layer.effect(
           })
           const snapshot = yield* queue.list(sessionID).pipe(Effect.orDie)
           const held = yield* SessionHandoffRecovery.held(database,sessionID).pipe(Effect.orDie)
-          if (held || snapshot.paused || (snapshot.blocked && (!prior?.stopped || snapshot.items.length))) {
+          if (held || snapshot.paused || (snapshot.blocked && !prior?.stopped)) {
             const message = held ? "Handoff recovery required" : snapshot.paused ? "Queue is paused" : "Queue recovery required"
             yield* rejectResume(message)
             return yield* new InputError({message})
           }
-          if (snapshot.blocked) {
+          if (prior?.stopped) {
             const restored = yield* queueResume(sessionID, undefined, epoch).pipe(Effect.exit)
             if (Exit.isFailure(restored)) {
               yield* rejectResume("Queue recovery required")

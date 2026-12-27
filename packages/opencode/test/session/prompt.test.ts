@@ -447,7 +447,9 @@ for (const operation of ["steer", "prompt", "queue", "edit", "cancel", "stop"]) 
       if (operation === "cancel") yield* prompt.command({...input, arguments:"cancel"})
       if (operation === "stop") yield* prompt.cancel(chat.id)
       if (operation === "edit") {
+        yield* llm.hang
         yield* prompt.command({...input, arguments:"edit new objective"})
+        yield* llm.wait(3)
         yield* prompt.command({...input, arguments:"pause"})
       }
       release.resolve()
@@ -460,7 +462,7 @@ for (const operation of ["steer", "prompt", "queue", "edit", "cancel", "stop"]) 
       expect(final?.objective).toBe(operation === "edit" ? "new objective" : "old objective")
       expect(final?.history.some(item => item.verdict === "complete")).toBe(false)
       const hits = yield* llm.hits
-      expect(hits.filter(hit => JSON.stringify(hit.body.tools ?? []).includes("update_goal"))).toHaveLength(steering ? 2 : 1)
+      expect(hits.filter(hit => JSON.stringify(hit.body.tools ?? []).includes("update_goal"))).toHaveLength(steering || operation === "edit" ? 2 : 1)
       expect(hits.filter(hit => hit.body.model === "deepseek-v4.1-flash")).toHaveLength(1)
     }),
   )

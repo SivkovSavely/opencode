@@ -9,6 +9,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { InstanceBootstrap } from "@/project/bootstrap-service"
 import { InstanceStore } from "@/project/instance-store"
+import { InstanceState } from "@/effect/instance-state"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import { Session } from "@/session/session"
 import { SessionPrompt } from "@/session/prompt"
@@ -113,20 +114,195 @@ for (const action of ["pause", "edit replacement"]) {
     const command = (args: string) => prompt.command({ sessionID: id, command: "goal", arguments: args, model: "test/candidate" })
     yield* llm.text("partial", { usage: { input: 99000, output: 100 } })
     yield* llm.text("summary")
-    yield* llm.hang
+    const release = Promise.withResolvers<void>()
+    yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
+    yield* llm.push(reply().wait(release.promise).text("continued successfully").stop())
     yield* llm.hang
     yield* start
     yield* llm.wait(3)
     yield* command(action)
     expect((yield* queue.list(id)).blocked).toBe(false)
     if (action === "pause") yield* command("resume")
+    else {
+      expect((yield* queue.list(id)).items).toHaveLength(1)
+      release.resolve()
+    }
     yield* llm.wait(4).pipe(Effect.timeout("4 seconds"))
+    const hit = (yield* llm.hits)[3]
+    expect(JSON.stringify(hit.body.tools)).toContain("update_goal")
+    if (action !== "pause") expect(JSON.stringify(hit.body.messages)).toContain("continued successfully")
     yield* prompt.cancel(id)
   }), 15000)
 }
 
-for (const mode of ["pending", "withdrawn", "recovery", "compaction"]) {
-  const withdraw = mode === "withdrawn"
+it.instance("goal edits and owner steers share one ordered boundary before an old completion proposal", () => Effect.gen(function* () {
+  const { llm, goals, prompt, start, id } = yield* setup()
+  const release = Promise.withResolvers<void>()
+  yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
+  yield* llm.push(reply().wait(release.promise).tool("update_goal", {status: "complete", reason: "obsolete"}))
+  yield* llm.tool("get_goal", {})
+  yield* llm.hang
+  yield* start
+  yield* llm.wait(1)
+  const before = yield* goals.read(id)
+  const edit = (text: string) => prompt.command({sessionID: id, command: "goal", arguments: `edit ${text}`})
+  const steer = (text: string) => prompt.prompt({sessionID: id, noReply: true,
+    model: {providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("candidate")}, parts: [{type: "text", text}]})
+  yield* steer("keep tests")
+  yield* edit("first")
+  yield* steer("/goal edit literal")
+  yield* edit("final")
+  yield* steer("check docs")
+  expect((yield* goals.read(id))?.epoch).toBe(before?.epoch)
+  release.resolve()
+  yield* llm.wait(3).pipe(Effect.timeout("5 seconds"))
+  const goal = yield* goals.read(id)
+  expect(goal).toMatchObject({status: "active", stage: "executor", objective: "final", history: [],
+    steer: "keep tests\nfirst\n/goal edit literal\nfinal\ncheck docs"})
+  expect(goal?.proposal).toBeUndefined()
+  const hits = yield* llm.hits
+  expect(JSON.stringify(hits[1].body.tools)).toContain("get_goal")
+  expect(JSON.stringify(hits[2].body.messages)).toContain("final\\nOwner amendments in order:")
+  yield* prompt.cancel(id)
+}), 15000)
+
+it.instance("goal edit lets a running bash tool finish before the next provider step", () => Effect.gen(function* () {
+  const { llm, prompt, start, id } = yield* setup()
+  const dir = yield* TestInstance
+  const ready = Bun.file(`${dir.directory}/ready`)
+  const release = () => Effect.promise(() => Bun.write(`${dir.directory}/release`, "go"))
+  yield* Effect.addFinalizer(release)
+  yield* llm.tool("bash", {command: "touch ready; while [ ! -f release ]; do sleep 0.05; done; echo tool-finished", description: "Wait for release"})
+  yield* llm.hang
+  yield* start
+  yield* pollWithTimeout(Effect.promise(async () => (await ready.exists()) || undefined), "bash never started")
+  yield* prompt.command({sessionID: id, command: "goal", arguments: "edit revised"})
+  expect(yield* llm.hits).toHaveLength(1)
+  yield* release()
+  yield* llm.wait(2).pipe(Effect.timeout("5 seconds"))
+  const hit = (yield* llm.hits)[1]
+  expect(JSON.stringify(hit.body.messages)).toContain("tool-finished\\n")
+  expect(JSON.stringify(hit.body.tools)).toContain("update_goal")
+  yield* prompt.cancel(id)
+}), 15000)
+
+it.instance("a queue pause after edit admission holds the whole steering batch", () => Effect.gen(function* () {
+  const { llm, goals, prompt, start, id } = yield* setup()
+  const queue = yield* SessionQueue.Service
+  const release = Promise.withResolvers<void>()
+  yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
+  yield* llm.push(reply().wait(release.promise).tool("get_goal", {}))
+  yield* llm.hang
+  yield* start
+  yield* llm.wait(1)
+  const command = (args: string) => prompt.command({sessionID: id, command: "goal", arguments: args})
+  yield* command("edit revised")
+  yield* prompt.prompt({sessionID: id, noReply: true, parts: [{type: "text", text: "keep tests"}]})
+  const pause = (paused: boolean) => Effect.gen(function* () {
+    yield* prompt.queueUpdate(id, {revision: (yield* queue.list(id)).revision, mutation: {action: "pause", paused}})
+  })
+  yield* pause(true)
+  release.resolve()
+  yield* pollWithTimeout(Effect.gen(function* () {
+    return (yield* goals.read(id))?.status === "paused" || undefined
+  }), "held executor did not settle")
+  expect((yield* queue.list(id)).items).toHaveLength(2)
+  expect(yield* llm.hits).toHaveLength(1)
+  yield* pause(false)
+  expect((yield* queue.list(id)).items).toHaveLength(2)
+  yield* command("resume")
+  yield* llm.wait(2).pipe(Effect.timeout("4 seconds"))
+  expect(yield* goals.read(id)).toMatchObject({objective: "revised", steer: "revised\nkeep tests"})
+  yield* prompt.cancel(id)
+}), 10000)
+
+it.instance("an edit wakes an idle active goal without a conversation prompt", () => Effect.gen(function* () {
+  const { llm, goals, prompt, id } = yield* setup()
+  const runtime = yield* RuntimeLifecycle.Service
+  const ctx = yield* InstanceState.context
+  yield* goals.change(id, () => ({
+    objective: "old", status: "active", stage: "executor", epoch: "before", lineage: runtime.identity.lineage,
+    owner: runtime.identity.instance, root: ctx.worktree, model: "test/candidate", variant: "default", agent: "build",
+    requests: {}, failures: 2, ledger: [], history: [], evidence: ["old evidence"], stalled: 2,
+  }))
+  yield* llm.hang
+  const queue = yield* SessionQueue.Service
+  const rejected = prompt.command({sessionID: id, command: "goal", arguments: "edit rejected"}).pipe(Effect.flip)
+  yield* goals.change(id, old => old && {...old, owner: "foreign"})
+  expect((yield* rejected).message).toContain("owned by another runtime")
+  yield* goals.change(id, old => old && {...old, owner: runtime.identity.instance})
+  const hold = spyOn(SessionHandoffRecovery, "held").mockImplementation(() => Effect.succeed(true))
+  expect((yield* rejected.pipe(Effect.ensuring(Effect.sync(() => hold.mockRestore())))).message).toContain("held")
+  yield* queue.block(id)
+  expect((yield* rejected).message).toContain("held")
+  yield* queue.unblock(id)
+  expect((yield* goals.read(id))?.requests).toEqual({})
+  expect((yield* queue.list(id)).items).toHaveLength(0)
+  yield* prompt.command({sessionID: id, command: "goal", arguments: "edit idle", variant: "high"})
+  yield* llm.wait(1).pipe(Effect.timeout("4 seconds"))
+  const current = yield* goals.read(id)
+  expect(current).toMatchObject({status: "active", objective: "idle", variant: "high", failures: 0})
+  expect(current?.evidence).toBeUndefined()
+  expect(current?.stalled).toBeUndefined()
+  expect(JSON.stringify((yield* llm.hits)[0].body.tools)).toContain("update_goal")
+  yield* prompt.cancel(id)
+}), 10000)
+
+it.instance("an edit admitted during executor settlement is not mistaken for a queue hold", () => Effect.gen(function* () {
+  const { llm, goals, prompt, start, id } = yield* setup()
+  const runtime = yield* RuntimeLifecycle.Service
+  const state = yield* SessionRunState.Service
+  const release = Promise.withResolvers<void>()
+  yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
+  yield* llm.push(reply().wait(release.promise).text("ready").stop())
+  yield* llm.hang
+  yield* start
+  yield* llm.wait(1)
+  const idle = runtime.waitForIdle
+  const wake = state.startIfIdle
+  const entered = yield* Deferred.make<void>()
+  const resume = yield* Deferred.make<void>()
+  const dropped = yield* Deferred.make<void>()
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    Object.assign(runtime, {waitForIdle: idle})
+    Object.assign(state, {startIfIdle: wake})
+  }))
+  Object.assign(runtime, {waitForIdle: () => idle(id).pipe(Effect.andThen(Deferred.succeed(entered, undefined)), Effect.andThen(Deferred.await(resume)))})
+  release.resolve()
+  yield* Deferred.await(entered).pipe(Effect.timeout("3 seconds"))
+  Object.assign(state, {startIfIdle: () => Deferred.succeed(dropped, undefined)})
+  yield* prompt.command({sessionID: id, command: "goal", arguments: "edit revised"})
+  yield* Deferred.await(dropped).pipe(Effect.timeout("2 seconds"))
+  Object.assign(state, {startIfIdle: wake})
+  yield* Deferred.succeed(resume, undefined)
+  const row = yield* pollWithTimeout(Effect.gen(function* () {
+    const goal = yield* goals.read(id)
+    if (goal?.status !== "active" || goal.steer) return goal
+  }), "Goal did not settle")
+  expect(row).toMatchObject({status: "active", objective: "revised"})
+  yield* llm.wait(2).pipe(Effect.timeout("3 seconds"))
+  yield* prompt.cancel(id)
+}), 15000)
+
+it.instance("goal edit supersedes a live verifier without waiting for its verdict", () => Effect.gen(function* () {
+  const { llm, goals, prompt, start, id } = yield* setup()
+  yield* llm.text("old candidate")
+  yield* llm.hang
+  yield* llm.hang
+  yield* start
+  yield* llm.wait(2)
+  yield* prompt.command({ sessionID: id, command: "goal", arguments: "edit revised" })
+  yield* llm.wait(3).pipe(Effect.timeout("4 seconds"))
+  const goal = yield* goals.read(id)
+  expect(goal).toMatchObject({objective: "revised", status: "active", stage: "executor"})
+  expect(goal?.history.at(-1)?.verdict).toBe("superseded")
+  expect(JSON.stringify((yield* llm.hits)[2].body.tools)).toContain("update_goal")
+  yield* prompt.cancel(id)
+}), 10000)
+
+for (const mode of ["pending", "withdrawn", "recovery", "compaction", "edit", "withdrawn edit"]) {
+  const withdraw = mode.startsWith("withdrawn")
+  const edit = mode.endsWith("edit")
   it.instance(
     mode === "compaction" ? "recover blind verdict after automatic compaction" : `final snapshot fences ${mode} steer`,
     () =>
@@ -208,7 +384,7 @@ for (const mode of ["pending", "withdrawn", "recovery", "compaction"]) {
           }),
         )
         Object.assign(state, { startIfIdle: () => Deferred.succeed(wake, undefined) })
-        const admitted = yield* prompt.prompt({
+        const admitted = edit ? yield* prompt.command({sessionID: id, command: "goal", arguments: "edit change direction"}) : yield* prompt.prompt({
           sessionID: id,
           noReply: true,
           model,
@@ -217,8 +393,9 @@ for (const mode of ["pending", "withdrawn", "recovery", "compaction"]) {
         yield* Deferred.await(wake).pipe(Effect.timeout("2 seconds"))
         Object.assign(state, { startIfIdle })
         const pending = yield* queue.list(id)
-        const steer = pending.items.find((item) => item.messageID === admitted.info.id)
+        const steer = pending.items.find((item) => edit ? item.payload.kind === "command" : item.messageID === admitted.info.id)
         if (!steer || steer.delivery !== "steer" || steer.state !== "pending") throw new Error("Missing pending steer")
+        if (edit) expect(yield* Effect.isFailure(prompt.queueUpdate(id, {revision: pending.revision, mutation: {action: "convert", id: steer.id, delivery: "queue"}}))).toBe(true)
         if (withdraw)
           yield* prompt.queueUpdate(id, { revision: pending.revision, mutation: { action: "delete", id: steer.id } })
         // Keep the live runner suspended until recovery alone has made its decision.
@@ -241,13 +418,14 @@ for (const mode of ["pending", "withdrawn", "recovery", "compaction"]) {
         }
         expect(result.status, result.reason).toBe(withdraw ? "complete" : "active")
         expect(result.steer).toBe(withdraw ? undefined : "change direction")
+        expect(result.objective).toBe(edit && !withdraw ? "change direction" : "implement")
         expect(result.history.at(-1)?.verdict).toBe(withdraw ? "complete" : "superseded")
         if (!withdraw) {
-          expect(result.history[0]?.verdict).toBe("stale")
+          if (!edit) expect(result.history[0]?.verdict).toBe("stale")
           expect(result).toMatchObject({ stale: false })
           yield* llm.wait(4).pipe(Effect.timeout("4 seconds"))
           expect(JSON.stringify((yield* llm.hits)[3].body.tools)).toContain("update_goal")
-          expect(JSON.stringify((yield* llm.hits)[3].body.messages)).toContain("change direction")
+          if (!edit) expect(JSON.stringify((yield* llm.hits)[3].body.messages)).toContain("change direction")
           yield* prompt.command({ sessionID: id, command: "goal", arguments: "pause", model: "test/candidate" })
           hold.resolve()
         }
@@ -261,7 +439,7 @@ for (const mode of ["pending", "withdrawn", "recovery", "compaction"]) {
   )
 }
 
-for (const mode of ["background", "promoted", "steer", "pause", "held", "cooperative"] as const) {
+for (const mode of ["background", "promoted", "steer", "edit", "waiting edit", "pause", "held", "cooperative"] as const) {
   const background = mode !== "promoted"
   const blocked = mode === "held" || mode === "cooperative"
   it.instance(
@@ -294,7 +472,18 @@ for (const mode of ["background", "promoted", "steer", "pause", "held", "coopera
         )
         const hold = Promise.withResolvers<void>()
         yield* Effect.addFinalizer(() => Effect.sync(() => hold.resolve()))
-        if (mode === "steer") yield* llm.push(reply().wait(hold.promise).text("original work").stop())
+        const waiting = yield* Deferred.make<void>()
+        if (mode === "waiting edit") {
+          const wait = jobs.wait
+          // Both the Task notification watcher and the executor wait on this job.
+          let waits = 0
+          const spy = spyOn(jobs, "wait").mockImplementation(input => Effect.gen(function* () {
+            if (++waits === 2) yield* Deferred.succeed(waiting, undefined)
+            return yield* wait(input)
+          }))
+          yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+          yield* llm.text("ready to wait")
+        } else if (mode === "steer" || mode === "edit") yield* llm.push(reply().wait(hold.promise).text("original work").stop())
         else yield* llm.tool("get_goal", {})
         yield* llm.text("independent work finished")
         if (mode === "pause") yield* llm.hang
@@ -308,9 +497,15 @@ for (const mode of ["background", "promoted", "steer", "pause", "held", "coopera
         if (!job) throw new Error("Missing child job")
         if (!background) yield* jobs.promote(job.id)
         expect((yield* jobs.get(job.id))?.metadata?.background).toBe(true)
-        if (mode === "steer") {
+        if (mode === "waiting edit") {
+          yield* Deferred.await(waiting).pipe(Effect.timeout("5 seconds"))
+          yield* llm.wait(3).pipe(Effect.timeout("5 seconds"))
+          expect(yield* llm.hits).toHaveLength(3)
+          yield* prompt.command({sessionID: id, command: "goal", arguments: "edit change direction"})
+        } else if (mode === "steer" || mode === "edit") {
           yield* llm.wait(3).pipe(Effect.timeout("3 seconds"))
-          yield* prompt.prompt({
+          if (mode === "edit") yield* prompt.command({sessionID: id, command: "goal", arguments: "edit change direction"})
+          else yield* prompt.prompt({
             sessionID: id,
             noReply: true,
             model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("candidate") },
@@ -319,7 +514,7 @@ for (const mode of ["background", "promoted", "steer", "pause", "held", "coopera
           hold.resolve()
         }
         yield* llm.wait(4).pipe(Effect.timeout("3 seconds"))
-        if (mode === "steer") {
+        if (mode === "steer" || mode === "edit" || mode === "waiting edit") {
           expect((yield* goals.read(id))?.steer).toBe("change direction")
           expect(JSON.stringify((yield* llm.hits)[3].body.tools)).toContain("update_goal")
           expect((yield* jobs.get(job.id))?.status).toBe("running")

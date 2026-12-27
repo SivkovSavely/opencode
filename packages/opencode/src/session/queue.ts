@@ -40,10 +40,10 @@ export interface Interface {
     sessionID: SessionID,
     id: string,
     payload: SessionQueueV1.Payload,
-    messageID: MessageID,
+    source: MessageID | { goalEdit: true },
   ) => Result<SessionQueueV1.Entry>
   readonly attachSteer: (sessionID: SessionID, id: string, messageID: MessageID) => Result<SessionQueueV1.Entry>
-  readonly claimSteers: (sessionID: SessionID, messageIDs: readonly MessageID[]) => Result<SessionQueueV1.Entry[]>
+  readonly claimSteers: (sessionID: SessionID, messageIDs: readonly MessageID[], goalEdits?: boolean) => Result<SessionQueueV1.Entry[]>
   readonly watchSteers: (sessionID: SessionID, messageID: MessageID) => Result<string[]>
   readonly claimNext: (
     sessionID: SessionID,
@@ -60,6 +60,14 @@ export interface Interface {
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionQueue") {}
+
+// Only goal edits are admitted as steers without a transcript message. Claim also
+// checks the immutable admission, not just the current delivery or command name.
+export function isGoalEdit(item: SessionQueueV1.Entry): item is SessionQueueV1.Entry & {
+  payload: Extract<SessionQueueV1.Payload, { kind: "command" }>
+} {
+  return item.delivery === "steer" && !item.messageID && item.payload.kind === "command" && item.payload.command === "goal"
+}
 
 // A service/layer rebuild is not a process restart. Never automatically retry an
 // entry reserved by another process, even when explicitly bypassing pause/block.
@@ -287,11 +295,12 @@ export const layer = Layer.effect(
       sessionID: SessionID,
       input: SessionQueueV1.Submit,
       delivery: SessionQueueV1.Delivery,
-      messageID?: MessageID,
+      source?: MessageID | { goalEdit: true },
       origin?: SessionV1.ScheduledOrigin,
       prepared = false,
       watchDeliveryID?: string,
     ) {
+      const messageID = typeof source === "string" ? source : undefined
       const encoded = yield* Schema.encodeEffect(SessionQueueV1.Payload)(input.payload).pipe(
         Effect.mapError((error) => new QueueError({ reason: "invalid", message: error.message })),
       )
@@ -301,7 +310,7 @@ export const layer = Layer.effect(
             payload: encoded,
             front: input.front ?? false,
             delivery,
-            ...(messageID ? { messageID } : {}),
+            ...(typeof source === "string" ? { messageID } : source),
             ...(origin ? { origin } : {}),
             ...(watchDeliveryID ? { watchDeliveryID } : {}),
           }),
@@ -417,9 +426,9 @@ export const layer = Layer.effect(
       sessionID: SessionID,
       id: string,
       payload: SessionQueueV1.Payload,
-      messageID: MessageID,
+      source: MessageID | { goalEdit: true },
     ) {
-      return (yield* admit(sessionID, { id, payload }, "steer", messageID)).value
+      return (yield* admit(sessionID, { id, payload }, "steer", source)).value
     })
 
     const update = Effect.fn("SessionQueue.update")(function* (sessionID: SessionID, input: SessionQueueV1.Update) {
@@ -471,6 +480,8 @@ export const layer = Layer.effect(
               : [yield* requireRow(sessionID, mutation.id)]
           if (targets.some((row) => row.state !== "pending"))
             return yield* new QueueError({ reason: "conflict", message: "Only pending entries can be changed" })
+          if (mutation.action === "convert" && targets.some((row) => isGoalEdit(entry(row))))
+            return yield* new QueueError({ reason: "conflict", message: "Goal edits cannot change delivery" })
           const changed = targets.filter((row) => mutation.action !== "convert" || row.delivery !== mutation.delivery)
           yield* Effect.forEach(changed, (row) =>
             Effect.gen(function* () {
@@ -531,6 +542,7 @@ export const layer = Layer.effect(
     const claimSteers = Effect.fn("SessionQueue.claimSteers")(function* (
       sessionID: SessionID,
       messageIDs: readonly MessageID[],
+      goalEdits = false,
     ) {
       return (yield* transaction(sessionID, () =>
         Effect.gen(function* () {
@@ -538,14 +550,13 @@ export const layer = Layer.effect(
             (row) =>
               row.delivery === "steer" &&
               row.state === "pending" &&
-              row.message_id &&
-              messageIDs.includes(row.message_id),
+              (row.message_id ? messageIDs.includes(row.message_id) :
+                goalEdits && isGoalEdit(entry(row)) && JSON.parse(row.submission).goalEdit === true),
           )
           const claimed = yield* Effect.forEach(pending, (row) =>
             Effect.gen(function* () {
-              if (!row.message_id) return yield* Effect.die("Missing steer message")
-              yield* requireMessage(sessionID, row.message_id, row.id)
-              const state = row.payload.kind === "command" ? "claimed" : "delivered"
+              if (row.message_id) yield* requireMessage(sessionID, row.message_id, row.id)
+              const state = row.message_id && row.payload.kind === "command" ? "claimed" : "delivered"
               yield* db
                 .update(SessionQueueTable)
                 .set({ state, owner: state === "claimed" ? owner : row.owner })
