@@ -18,8 +18,12 @@ repair data or intercept application startup.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Selected `session_v2` and `session_inbox` columns, primary keys and the inbox ownership reference matched. |
-| 1 | Schema mismatch, including a legacy `session` table without `session_v2`. |
+| 1 | Schema mismatch, including a known V1 fork table or a legacy `session` table without `session_v2`. |
 | 2 | Refused input or read failure. Check for an absolute canonical path, a regular file with no other links, and no `-wal`, `-shm` or `-journal` siblings. |
+
+The tool reports the offending table even when the sampled v2 schema matches.
+It checks 40 exact V1 fork-only table names without loading Core.
+Other retained legacy tables and similar names do not trigger this check.
 
 **Exit 0 is not permission to start v2 against this file.** The forks share
 migration IDs. This check does not verify the migration journal, all schema

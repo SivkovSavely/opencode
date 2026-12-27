@@ -69,6 +69,22 @@ export function inspectTables(db: Database) {
       "session_watch_event",
       "session_watch_execution",
       "session_cooperative_pause",
+      "runtime_execution",
+      "runtime_retirement",
+      "runtime_retirement_member",
+      "session_queue",
+      "session_queue_state",
+      "session_queue_import",
+      "transcript_search",
+      "transcript_search_state",
+      "managed_command",
+      "managed_command_coverage",
+      "managed_session_member",
+      "historical_fence_identity",
+      "historical_fence_evidence",
+      "historical_fence_prune",
+      "session_schedule",
+      "session_schedule_occurrence",
     ])
     const match = tables.find((table) => fork.has(table.name))
     if (match) return yield* Effect.die(new Error(`Incompatible V1 fork table: ${match.name}`))

@@ -325,6 +325,22 @@ describe("DatabaseMigration", () => {
     "session_control_request",
     "session_watch_delivery",
     "session_cooperative_pause",
+    "runtime_execution",
+    "runtime_retirement",
+    "runtime_retirement_member",
+    "session_queue",
+    "session_queue_state",
+    "session_queue_import",
+    "transcript_search",
+    "transcript_search_state",
+    "managed_command",
+    "managed_command_coverage",
+    "managed_session_member",
+    "historical_fence_identity",
+    "historical_fence_evidence",
+    "historical_fence_prune",
+    "session_schedule",
+    "session_schedule_occurrence",
   ])("rejects fork-only V1 table %s despite a complete journal", async (name) => {
     await expect(
       run(

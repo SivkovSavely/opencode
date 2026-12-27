@@ -32,6 +32,29 @@ const current = `CREATE TABLE session_v2(id TEXT PRIMARY KEY, project_id TEXT NO
     type TEXT NOT NULL, payload TEXT NOT NULL, delivery TEXT NOT NULL, wake_on_restart INTEGER NOT NULL,
     enqueued_seq INTEGER NOT NULL, time_created INTEGER NOT NULL);`
 
+for (const table of [
+  "session_goal", "session_goal_verifier", "session_handoff_action", "session_handoff_assistant",
+  "session_handoff_attempt", "session_handoff_boundary", "session_handoff_compaction", "session_handoff_context",
+  "session_handoff_control", "session_handoff_notification", "session_handoff_receipt", "session_handoff_recovery_child",
+  "session_handoff_recovery_history", "session_handoff_recovery_hold", "session_handoff_recovery_queue_block",
+  "session_handoff_recovery_settlement", "session_handoff_request", "session_handoff_root", "session_control_request",
+  "session_watch", "session_watch_delivery", "session_watch_event", "session_watch_execution", "session_cooperative_pause",
+  "runtime_execution", "runtime_retirement", "runtime_retirement_member",
+  "session_queue", "session_queue_state", "session_queue_import", "transcript_search", "transcript_search_state",
+  "managed_command", "managed_command_coverage", "managed_session_member",
+  "historical_fence_identity", "historical_fence_evidence", "historical_fence_prune",
+  "session_schedule", "session_schedule_occurrence",
+]) {
+  test(`reject ${table} alongside matching v2 tables`, (t) => {
+    check(1, new RegExp(`\\b${table}\\b`), fixture(t, legacy + current + `CREATE TABLE ${table}(id TEXT);`).file)
+  })
+}
+
+test("allow similarly named legacy and embedder tables", (t) => {
+  const sql = legacy + current + "CREATE TABLE session_goal_archive(id TEXT); CREATE TABLE _session_watch(id TEXT);"
+  check(0, /selected v2/, fixture(t, sql).file)
+})
+
 test("shared migration ID does not promote legacy session", (t) => {
   check(1, /v1-like/, fixture(t, legacy).file)
 })
