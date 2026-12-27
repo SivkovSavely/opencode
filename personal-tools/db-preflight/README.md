@@ -1,0 +1,26 @@
+# Offline SQLite preflight for OpenCode v2.6.7
+
+Use a **standalone, consistent offline snapshot** in a trusted directory. Never
+point this tool or the v2 server at the live `opencode-fork` database. A copy
+of the main file alone can be incomplete when SQLite uses WAL. Do not remove
+sidecars to make a snapshot pass.
+
+From this directory, using Node with built-in `node:sqlite` (verified on Node 26):
+
+```sh
+node index.mjs /absolute/path/to/offline-snapshot.db
+```
+
+The tool opens the snapshot read-only and immutable. Nothing else may change
+the snapshot during inspection. It does not discover databases, run migrations,
+repair data or intercept application startup.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Selected `session_v2` and `session_inbox` columns, primary keys and the inbox ownership reference matched. |
+| 1 | Schema mismatch, including a legacy `session` table without `session_v2`. |
+| 2 | Refused input or read failure. Check for an absolute canonical path, a regular file with no other links, and no `-wal`, `-shm` or `-journal` siblings. |
+
+**Exit 0 is not permission to start v2 against this file.** The forks share
+migration IDs. This check does not verify the migration journal, all schema
+objects, database integrity or whether existing records can be imported safely.
