@@ -34,6 +34,8 @@ objects, database integrity or whether existing records can be imported safely.
 Run `node inventory.mjs /absolute/path/to/offline-snapshot.db` under the same
 offline restrictions. This separate command counts legacy sessions, messages
 and parts, not v2 records. It prints aggregate JSON without IDs or payloads.
-Exit 1 reports orphan messages, orphan parts or conflicting part/message session
-IDs. Exit 2 indicates refusal, including missing or unsupported tables. Exit 0
+Exit 1 reports sessions with missing projects, orphan messages, orphan parts
+or conflicting part/message session IDs. `missingParents` and `crossProjectParents`
+are advisory counts only: V1 permits these links. A null parent denotes a root.
+Exit 2 indicates refusal, including missing or unsupported tables. Exit 0
 means only that these ownership checks passed. No data is imported or repaired.

@@ -2,7 +2,8 @@ import { isAbsolute } from "node:path"
 import { withSnapshot } from "./snapshot.mjs"
 
 const shape = {
-  session: ["id"],
+  project: ["id"],
+  session: ["id", "project_id", "parent_id"],
   message: ["id", "session_id"],
   part: ["id", "message_id", "session_id"],
 }
@@ -23,6 +24,12 @@ function inspect(db) {
     (SELECT count(*) FROM session) AS sessions,
     (SELECT count(*) FROM message) AS messages,
     (SELECT count(*) FROM part) AS parts,
+    (SELECT count(*) FROM session s WHERE NOT EXISTS
+      (SELECT 1 FROM project p WHERE p.id = s.project_id)) AS orphanSessions,
+    (SELECT count(*) FROM session s WHERE s.parent_id IS NOT NULL AND NOT EXISTS
+      (SELECT 1 FROM session parent WHERE parent.id = s.parent_id)) AS missingParents,
+    (SELECT count(*) FROM session s JOIN session parent ON parent.id = s.parent_id
+      WHERE s.project_id IS NOT parent.project_id) AS crossProjectParents,
     (SELECT count(*) FROM message m WHERE NOT EXISTS
       (SELECT 1 FROM session s WHERE s.id = m.session_id)) AS orphanMessages,
     (SELECT count(*) FROM part p WHERE NOT EXISTS
@@ -30,7 +37,7 @@ function inspect(db) {
     (SELECT count(*) FROM part p JOIN message m ON m.id = p.message_id
       WHERE p.session_id IS NOT m.session_id) AS mismatchedParts`).get()
   console.log(JSON.stringify(counts))
-  return counts.orphanMessages || counts.orphanParts || counts.mismatchedParts ? 1 : 0
+  return counts.orphanSessions || counts.orphanMessages || counts.orphanParts || counts.mismatchedParts ? 1 : 0
 }
 
 try {

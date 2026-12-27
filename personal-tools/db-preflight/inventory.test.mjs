@@ -5,7 +5,9 @@ import { resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import test from "node:test"
 
-const schema = `CREATE TABLE session(id TEXT PRIMARY KEY);
+const schema = `CREATE TABLE project(id TEXT PRIMARY KEY);
+  INSERT INTO project VALUES ('private-project');
+  CREATE TABLE session(id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT);
   CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT);
   CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);`
 
@@ -31,20 +33,22 @@ function check(status, ...args) {
 }
 
 test("clean snapshot emits only aggregate counts", t => {
-  const file = fixture(t, `INSERT INTO session VALUES ('private-session');
+  const file = fixture(t, `INSERT INTO session VALUES ('private-session', 'private-project', NULL);
     INSERT INTO message VALUES ('private-message', 'private-session');
     INSERT INTO part VALUES ('private-part', 'private-message', 'private-session', 'private-data');`)
   assert.deepEqual(check(0, file), {
     sessions: 1, messages: 1, parts: 1, orphanMessages: 0, orphanParts: 0, mismatchedParts: 0,
+    orphanSessions: 0, missingParents: 0, crossProjectParents: 0,
   })
 })
 
 test("counts both orphan types and conflicting owners independently", t => {
-  const file = fixture(t, `INSERT INTO session VALUES ('a'), ('b');
+  const file = fixture(t, `INSERT INTO session VALUES ('a', 'private-project', NULL), ('b', 'private-project', 'a');
     INSERT INTO message VALUES ('m', 'a'), ('n', 'missing');
     INSERT INTO part VALUES ('p', 'm', 'a', NULL), ('q', 'm', 'b', NULL), ('r', 'absent', 'b', NULL);`)
   assert.deepEqual(check(1, file), {
     sessions: 2, messages: 2, parts: 3, orphanMessages: 1, orphanParts: 1, mismatchedParts: 1,
+    orphanSessions: 0, missingParents: 0, crossProjectParents: 0,
   })
 })
 
@@ -53,10 +57,38 @@ test("compares nullable owners even when the message is orphaned", t => {
     INSERT INTO part VALUES ('p', 'm', NULL, NULL), ('q', 'm', 'a', NULL);`)
   assert.deepEqual(check(1, file), {
     sessions: 0, messages: 1, parts: 2, orphanMessages: 1, orphanParts: 0, mismatchedParts: 1,
+    orphanSessions: 0, missingParents: 0, crossProjectParents: 0,
+  })
+})
+
+test("missing and cross-project parents are advisory", t => {
+  const file = fixture(t, `INSERT INTO project VALUES ('other');
+    INSERT INTO session VALUES ('root', 'private-project', NULL), ('child', 'other', 'root'),
+      ('a', 'other', 'private-missing'), ('b', 'other', 'private-missing');`)
+  assert.deepEqual(check(0, file), {
+    sessions: 4, messages: 0, parts: 0, orphanMessages: 0, orphanParts: 0, mismatchedParts: 0,
+    orphanSessions: 0, missingParents: 2, crossProjectParents: 1,
+  })
+})
+
+test("missing projects fail independently of parent findings", t => {
+  const file = fixture(t, `INSERT INTO session VALUES ('root', 'private-project', NULL),
+    ('a', 'absent', 'root'), ('b', 'absent', 'missing'), ('c', 'absent', NULL);`)
+  assert.deepEqual(check(1, file), {
+    sessions: 4, messages: 0, parts: 0, orphanMessages: 0, orphanParts: 0, mismatchedParts: 0,
+    orphanSessions: 3, missingParents: 1, crossProjectParents: 1,
   })
 })
 
 for (const sql of [
+  "DROP TABLE project",
+  "DROP TABLE project; CREATE TABLE project(id INTEGER PRIMARY KEY)",
+  "DROP TABLE project; CREATE TABLE project(id TEXT)",
+  "INSERT INTO project VALUES (NULL)",
+  "ALTER TABLE session DROP COLUMN project_id",
+  "ALTER TABLE session DROP COLUMN parent_id",
+  "ALTER TABLE session DROP COLUMN project_id; ALTER TABLE session ADD project_id INTEGER",
+  "ALTER TABLE session DROP COLUMN parent_id; ALTER TABLE session ADD parent_id INTEGER",
   "DROP TABLE part",
   "ALTER TABLE session RENAME TO original; CREATE VIEW session AS SELECT * FROM original",
   "ALTER TABLE message DROP COLUMN session_id",
@@ -64,7 +96,7 @@ for (const sql of [
   "ALTER TABLE part DROP COLUMN session_id",
   "DROP TABLE message; CREATE TABLE message(id TEXT, session_id TEXT, PRIMARY KEY(id, session_id))",
   "DROP TABLE part; CREATE TABLE part(id TEXT, message_id TEXT, session_id TEXT)",
-  "INSERT INTO session VALUES (NULL)",
+  "INSERT INTO session VALUES (NULL, 'private-project', NULL)",
 ]) {
   test(`refuses ${sql}`, t => check(2, fixture(t, sql)))
 }
