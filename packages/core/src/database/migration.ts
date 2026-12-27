@@ -45,6 +45,35 @@ export function apply(db: Database, options = { legacyCredentials: true }) {
     const tables = yield* db.all<{ name: string }>(
       sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 1) <> '_'`,
     )
+    // The V1 fork shares early migration IDs with upstream, so check before trusting the journal.
+    const fork = new Set([
+      "session_goal",
+      "session_goal_verifier",
+      "session_handoff_action",
+      "session_handoff_assistant",
+      "session_handoff_attempt",
+      "session_handoff_boundary",
+      "session_handoff_compaction",
+      "session_handoff_context",
+      "session_handoff_control",
+      "session_handoff_notification",
+      "session_handoff_receipt",
+      "session_handoff_recovery_child",
+      "session_handoff_recovery_history",
+      "session_handoff_recovery_hold",
+      "session_handoff_recovery_queue_block",
+      "session_handoff_recovery_settlement",
+      "session_handoff_request",
+      "session_handoff_root",
+      "session_control_request",
+      "session_watch",
+      "session_watch_delivery",
+      "session_watch_event",
+      "session_watch_execution",
+      "session_cooperative_pause",
+    ])
+    const match = tables.find((table) => fork.has(table.name))
+    if (match) return yield* Effect.die(new Error(`Incompatible V1 fork table: ${match.name}`))
     if (tables.some((table) => table.name === "session" || table.name === "session_v2"))
       return yield* applyOnly(db, migrations)
     if (tables.length > 0) return yield* Effect.die(new Error("Database is not empty and has no session table"))

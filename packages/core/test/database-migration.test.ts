@@ -295,6 +295,38 @@ describe("DatabaseMigration", () => {
     )
   })
 
+  test.each([
+    "session_goal",
+    "session_goal_verifier",
+    "session_handoff_recovery_queue_block",
+    "session_control_request",
+    "session_watch_delivery",
+    "session_cooperative_pause",
+  ])("rejects fork-only V1 table %s despite a complete journal", async (name) => {
+    await expect(
+      run(
+        Effect.gen(function* () {
+          const db = yield* makeDb
+          yield* DatabaseMigration.apply(db, { legacyCredentials: false })
+          yield* db.run(sql`CREATE TABLE ${sql.identifier(name)} (id text PRIMARY KEY)`)
+          yield* DatabaseMigration.apply(db)
+        }),
+      ),
+    ).rejects.toThrow(`Incompatible V1 fork table: ${name}`)
+  })
+
+  test("upgrades upstream session without session_v2 alongside an embedder table", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.applyOnly(db, migrations.slice(0, 1))
+        yield* db.run(sql`CREATE TABLE _session_goal (id text PRIMARY KEY)`)
+        yield* DatabaseMigration.apply(db)
+        expect(yield* db.get(sql`SELECT name FROM sqlite_master WHERE name = 'session_v2'`)).toEqual({ name: "session_v2" })
+      }),
+    )
+  })
+
   test("rejects a non-empty database without a session table", async () => {
     await expect(
       run(
