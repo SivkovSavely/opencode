@@ -1,0 +1,7 @@
+id = "retry-now"
+name = "Retry Now"
+version = "0.1.0"
+contract = "1.22"
+capabilities = ["server-rpc"]
+description = "Release the current session's retry delay on demand"
+entry = "init.js"
