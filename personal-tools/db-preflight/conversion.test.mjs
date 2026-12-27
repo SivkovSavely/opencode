@@ -1,0 +1,59 @@
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import test from "node:test"
+
+function run(t, sql, status) {
+  const dir = mkdtempSync(join(tmpdir(), "conversion-"))
+  t.after(() => rmSync(dir, { recursive: true }))
+  const file = join(dir, "private.db")
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(`CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+      INSERT INTO message VALUES ('private-user','s','{"role":"user"}'),('a','s','{"role":"assistant"}');
+      ${sql}`)
+  } finally {
+    db.close()
+  }
+  const before = readFileSync(file)
+  const result = spawnSync(process.execPath, ["--no-warnings", "conversion.mjs", file], { encoding: "utf8", cwd: import.meta.dirname })
+  assert.doesNotMatch(result.stderr + result.stdout, /private/)
+  assert.equal(result.status, status, result.stderr)
+  assert.deepEqual(readFileSync(file), before)
+  assert.deepEqual(readdirSync(dir), ["private.db"])
+  return result.stdout
+}
+
+test("counts owned user markers per part without flagging assistant metadata", t => {
+  const out = run(t, `INSERT INTO part VALUES
+    ('1','private-user','s','{"type":"text","ignored":true}'),
+    ('2','private-user','s','{"type":"text","ignored":1}'),
+    ('3','private-user','s','{"type":"subtask"}'),
+    ('4','private-user','s','{"type":"subtask"}'),
+    ('5','private-user','s','{"type":"compaction"}'),
+    ('6','private-user','other','{"type":"compaction"}');
+    INSERT INTO part SELECT value,'a','s',json_object('type',value) FROM
+      json_each('["text","reasoning","tool","step-start","step-finish","snapshot","patch"]');`, 0)
+  assert.deepEqual(JSON.parse(out), {
+    malformedMessages: 0, malformedParts: 0, unknownRoles: 0, ignoredUserText: 1,
+    subtaskCandidates: 2, compactionCandidates: 1, unsupportedAssistantParts: 0,
+  })
+})
+
+test("separates malformed rows including orphans from unknown roles and unsupported parts", t => {
+  const out = run(t, `INSERT INTO message VALUES ('b','s','private'),('c','s','null'),('d','s','{"role":"private"}');
+    INSERT INTO part VALUES ('1','a','s','private'),('2','missing','s','{'),
+      ('3','a','s','{"type":"private"}'),('4','d','s','{"type":"subtask"}');`, 1)
+  assert.deepEqual(JSON.parse(out), {
+    malformedMessages: 1, malformedParts: 2, unknownRoles: 2, ignoredUserText: 0,
+    subtaskCandidates: 0, compactionCandidates: 0, unsupportedAssistantParts: 1,
+  })
+})
+
+test("refuses missing data column without a partial report", t => {
+  assert.equal(run(t, "ALTER TABLE part DROP COLUMN data", 2), "")
+})

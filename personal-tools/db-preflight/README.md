@@ -39,3 +39,16 @@ or conflicting part/message session IDs. `missingParents` and `crossProjectParen
 are advisory counts only: V1 permits these links. A null parent denotes a root.
 Exit 2 indicates refusal, including missing or unsupported tables. Exit 0
 means only that these ownership checks passed. No data is imported or repaired.
+
+## Check for conversion risks
+
+Run `node conversion.mjs /absolute/path/to/offline-snapshot.db` on the same
+offline snapshot. Run the ownership inventory separately: role-specific part
+counts require matching message and session IDs.
+
+Exit 1 reports malformed JSON, unknown message roles or unsupported assistant
+parts. Ignored user text and subtask and compaction markers are advisory counts
+of parts, not predictions of how many messages will disappear. Exit 0 allows
+these advisories; exit 2 means the check was refused or failed. The report
+contains counts only. It does not validate complete message schemas or perform
+a conversion.
