@@ -66,3 +66,21 @@ not replace an earlier failure. The advisory counts are mutually exclusive:
 `missingCompactionSummaries` (no match), `failedCompactionSummaries` (truthy
 `error`), or `incompleteCompactionSummaries` (absent `time.completed` without
 an error). Zero counts do not certify conversion.
+
+## Synthetic text transfer
+
+`text-transfer.mjs` exports `convert(input, directory)` for synthetic V1 root
+conversations with settled plain-text messages. It returns a candidate V2
+import payload in memory. It does not open a database or submit an import.
+Unlike the aggregate diagnostics, the result contains transcript content.
+Do not log it or treat it as a sanitized export.
+
+Run `node --test text-transfer.test.mjs` here to check the projection. These
+fixtures do not exercise the server's protocol decoder or storage layer.
+
+For a future round trip, use a disposable destination with an explicit location.
+Compare the exported messages in order, including IDs, text and usage. Check
+session ID, title, creation time, cost and token totals separately. The server
+resolves the destination project and subpath, generates the slug and version,
+and sets the update time at import. A duplicate ID conflict does not establish
+that a previous import succeeded.
