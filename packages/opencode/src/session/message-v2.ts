@@ -191,6 +191,34 @@ function withTaskID(part: SessionV1.ToolPart, text: string, noResult = false) {
   return interrupted ? `${tagged}. ${TASK_RESUME_HINT}` : tagged
 }
 
+export function contextParts(parts: SessionV1.Part[]) {
+  if (!parts.some((part) => part.type === "file" && part.excluded)) return parts
+  const result: SessionV1.Part[] = []
+  for (const part of parts) {
+    if (part.type !== "file" || !part.excluded) {
+      result.push(part)
+      continue
+    }
+    // Text uploads expand into a synthetic Read and its contents before the file.
+    if (part.mime === "text/plain" && part.url.startsWith("data:")) {
+      const read = result.at(-2)
+      const body = result.at(-1)
+      if (body?.type === "text" && body.synthetic && read?.type === "text" && read.synthetic &&
+        read.text === `Called the Read tool with the following input: ${JSON.stringify({ filePath: part.filename })}`) {
+        result.splice(-2)
+      }
+    }
+    result.push({
+      id: part.id,
+      sessionID: part.sessionID,
+      messageID: part.messageID,
+      type: "text",
+      text: `[${part.mime.startsWith("image/") ? "Image" : "Attachment"} removed by user to save tokens]`,
+    })
+  }
+  return result
+}
+
 export const toModelMessagesEffect = Effect.fnUntraced(function* (
   input: WithParts[],
   model: Provider.Model,
@@ -270,7 +298,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         role: "user",
         parts: [],
       }
-      for (const part of msg.parts) {
+      for (const part of contextParts(msg.parts)) {
         // User message parts should never be empty
         if (part.type === "text" && !part.ignored && part.text !== "")
           userMessage.parts.push({

@@ -60,12 +60,13 @@ const truncate = (value: string) =>
 
 const serialize = (message: SessionV1.WithParts) => {
   if (message.info.role === "user") {
-    const text = message.parts
+    const parts = MessageV2.contextParts(message.parts)
+    const text = parts
       .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
       .map((part) => part.text)
       .filter(Boolean)
       .join("\n")
-    const files = message.parts.flatMap((part) =>
+    const files = parts.flatMap((part) =>
       part.type === "file" ? [`[Attached ${part.mime}: ${part.filename ?? "file"}]`] : [],
     )
     return [...(text ? [`[User]: ${text}`] : []), ...files].join("\n")
@@ -573,7 +574,7 @@ const layer = Layer.effect(
                     compactionPart && selected.tail_start_id
                       ? []
                       : replay.notices.map((text) => ({ type: "text" as const, synthetic: true, text }))
-                  for (const part of [...replay.parts, ...notices]) {
+                  for (const part of [...MessageV2.contextParts(replay.parts), ...notices]) {
                     if (part.type === "compaction") continue
                     const replayPart =
                       part.type === "file" && MessageV2.isMedia(part.mime)

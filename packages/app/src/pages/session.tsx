@@ -1967,7 +1967,21 @@ export default function Page() {
     download()
   }
 
-  const actions = { revert, openAttachment }
+  const actions = {
+    revert,
+    openAttachment,
+    async setExcluded(file: FilePart, excluded: boolean) {
+      await sdk().client.part.update(
+        {
+          sessionID: file.sessionID,
+          messageID: file.messageID,
+          partID: file.id,
+          part: { ...file, excluded },
+        },
+        { throwOnError: true },
+      )
+    },
+  }
 
   createResizeObserver(
     () => promptDock,

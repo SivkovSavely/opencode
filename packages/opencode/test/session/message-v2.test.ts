@@ -246,6 +246,59 @@ describe("session.message-v2.toModelMessage", () => {
     ])
   })
 
+  test("excluded text attachments omit the generated read and contents", async () => {
+    const input: SessionV1.WithParts[] = [
+      {
+        info: userInfo("m-user"),
+        parts: [
+          { ...basePart("m-user", "p1"), type: "text", text: "hello" },
+          {
+            ...basePart("m-user", "p2"),
+            type: "text",
+            synthetic: true,
+            text: 'Called the Read tool with the following input: {"filePath":"a.txt"}',
+          },
+          { ...basePart("m-user", "p3"), type: "text", synthetic: true, text: "secret" },
+          {
+            ...basePart("m-user", "p4"),
+            type: "file",
+            mime: "text/plain",
+            filename: "a.txt",
+            url: "data:text/plain,secret",
+            excluded: true,
+          },
+        ],
+      },
+    ]
+    expect(await MessageV2.toModelMessages(input, model)).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "hello" },
+          { type: "text", text: "[Attachment removed by user to save tokens]" },
+        ],
+      },
+    ])
+  })
+
+  test("excluded images become placeholders until restored", async () => {
+    const file: SessionV1.FilePart = {
+      ...basePart("m-user", "p1"),
+      type: "file",
+      mime: "image/png",
+      url: "https://example.com/image.png",
+      excluded: true,
+    }
+    const input = [{ info: userInfo("m-user"), parts: [file] }]
+    expect(await MessageV2.toModelMessages(input, model)).toEqual([
+      { role: "user", content: [{ type: "text", text: "[Image removed by user to save tokens]" }] },
+    ])
+    file.excluded = false
+    expect(await MessageV2.toModelMessages(input, model)).toMatchObject([
+      { role: "user", content: [{ type: "file", data: "https://example.com/image.png" }] },
+    ])
+  })
+
   test("converts user text/file parts and injects compaction/subtask prompts", async () => {
     const messageID = "m-user"
 

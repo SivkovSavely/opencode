@@ -46,6 +46,7 @@ import { DiffChanges } from "@opencode-ai/ui/diff-changes"
 import { Markdown } from "./markdown"
 import { resolveLocalLink } from "./markdown-link"
 import { ImagePreview } from "@opencode-ai/ui/image-preview"
+import { Button } from "@opencode-ai/ui/button"
 import { getDirectory as _getDirectory, getFilename } from "@opencode-ai/core/util/path"
 import { AttachmentCardV2 } from "../v2/components/attachment-card-v2"
 import { CommentCardV2 } from "../v2/components/comment-card-v2"
@@ -186,6 +187,7 @@ export type UserActions = {
   fork?: SessionAction
   revert?: SessionAction
   openAttachment?: (file: FilePart) => void
+  setExcluded?: (file: FilePart, excluded: boolean) => Promise<void>
 }
 
 export type UserMessageComment = {
@@ -1334,8 +1336,62 @@ export function UserMessageDisplay(props: {
     return source.end <= part.text.length && part.text.slice(source.start, source.end) === source.value
   }
 
-  const openImagePreview = (url: string, alt?: string) => {
-    dialog.show(() => <ImagePreview src={url} alt={alt} />)
+  const preview = (file: FilePart, name: string) => {
+    const image = kind(file) === "image"
+    const update = props.actions?.setExcluded
+    if (!update && !image) return props.actions?.openAttachment?.(file)
+    const excluded = !!file.excluded
+    dialog.show(() => {
+      const [state, set] = createStore({ confirm: false, saving: false, failed: false })
+      const save = () => {
+        if (!update || state.saving) return
+        set({ saving: true, failed: false })
+        void update(file, !excluded).then(
+          () => dialog.close(),
+          () => set({ saving: false, failed: true }),
+        )
+      }
+      return (
+        <ImagePreview
+          src={image ? file.url : undefined}
+          alt={name}
+          footer={
+            <Show when={update}>
+              <div data-slot="attachment-actions">
+                <Show
+                  when={state.confirm}
+                  fallback={
+                    <>
+                      <Show when={!image && props.actions?.openAttachment}>
+                        <Button onClick={() => props.actions?.openAttachment?.(file)}>
+                          {i18n.t("ui.message.attachment.open")}
+                        </Button>
+                      </Show>
+                      <Button onClick={() => set("confirm", true)}>
+                        {i18n.t(excluded ? "ui.message.attachment.restore" : "ui.message.attachment.remove")}
+                      </Button>
+                    </>
+                  }
+                >
+                  <span>
+                    {i18n.t(excluded ? "ui.message.attachment.restoreConfirm" : "ui.message.attachment.removeConfirm")}
+                  </span>
+                  <Button disabled={state.saving} onClick={() => set({ confirm: false, failed: false })}>
+                    {i18n.t("ui.common.cancel")}
+                  </Button>
+                  <Button disabled={state.saving} variant="primary" onClick={save}>
+                    {i18n.t("ui.common.confirm")}
+                  </Button>
+                  <Show when={state.failed}>
+                    <span role="alert">{i18n.t("ui.message.attachment.failed")}</span>
+                  </Show>
+                </Show>
+              </div>
+            </Show>
+          }
+        />
+      )
+    })
   }
 
   const handleCopy = async () => {
@@ -1378,11 +1434,9 @@ export function UserMessageDisplay(props: {
                     data-timeline-message-id={props.message.id}
                     data-timeline-part-id={file.id}
                     data-type={type}
-                    data-clickable={type === "image" ? "true" : undefined}
+                    data-clickable="true"
                     title={type === "file" ? name : undefined}
-                    onClick={() => {
-                      if (type === "image") openImagePreview(file.url, name)
-                    }}
+                    onClick={() => preview(file, name)}
                   >
                     <Show
                       when={type === "image"}
@@ -1395,6 +1449,11 @@ export function UserMessageDisplay(props: {
                     >
                       <img data-slot="user-message-attachment-image" src={file.url} alt={name} />
                     </Show>
+                    <Show when={file.excluded}>
+                      <span data-slot="attachment-excluded">
+                        <Icon name="eye" />
+                      </span>
+                    </Show>
                   </div>
                 }
               >
@@ -1404,8 +1463,11 @@ export function UserMessageDisplay(props: {
                   messageID={props.message.id}
                   partID={file.id}
                   clickable={!!props.actions?.openAttachment}
-                  onClick={() => props.actions?.openAttachment?.(file)}
+                  onClick={() => preview(file, name)}
                 >
+                  <Show when={file.excluded}>
+                    <Icon name="eye" />
+                  </Show>
                   {typeLabel(name, file.mime, i18n.t("ui.common.file"))}
                 </AttachmentCardV2>
               </Show>

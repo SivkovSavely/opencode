@@ -34,6 +34,16 @@
   }
 
   [data-slot="user-message-attachment"] {
+    position: relative;
+    [data-slot="attachment-excluded"] {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      background: rgb(0 0 0 / 50%);
+      color: white;
+      pointer-events: none;
+    }
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -57,7 +67,6 @@
     }
 
     &[data-type="image"] {
-      position: relative;
       width: 58px;
       height: 46px;
       border: none;

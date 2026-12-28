@@ -171,6 +171,7 @@ export const FilePartSource = Schema.Union([FileSource, SymbolSource, ResourceSo
 export const FilePart = Schema.Struct({
   ...partBase,
   type: Schema.Literal("file"),
+  excluded: Schema.optional(Schema.Boolean),
   mime: Schema.String,
   filename: Schema.optional(Schema.String),
   url: Schema.String,

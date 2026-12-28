@@ -52,6 +52,16 @@
         align-self: stretch;
       }
 
+      [data-slot="attachment-actions"] {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 0 16px 16px;
+        font-size: 14px;
+      }
+
       [data-slot="image-preview-body"] {
         width: 100%;
         display: flex;

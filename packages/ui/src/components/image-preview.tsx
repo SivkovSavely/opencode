@@ -4,9 +4,10 @@ import { IconButton } from "./icon-button"
 import type { JSX } from "solid-js"
 
 export interface ImagePreviewProps {
-  src: string
+  src?: string
   alt?: string
   children?: JSX.Element
+  footer?: JSX.Element
 }
 
 export function ImagePreview(props: ImagePreviewProps) {
@@ -16,7 +17,7 @@ export function ImagePreview(props: ImagePreviewProps) {
       <div data-slot="image-preview-container">
         <Kobalte.Content
           data-slot="image-preview-content"
-          aria-label={`${i18n.t("ui.imagePreview.alt")} ${props.alt ?? ""}`}
+          aria-label={props.src ? `${i18n.t("ui.imagePreview.alt")} ${props.alt ?? ""}` : props.alt}
         >
           <div data-slot="image-preview-header">
             <Kobalte.CloseButton
@@ -29,9 +30,14 @@ export function ImagePreview(props: ImagePreviewProps) {
           </div>
           {props.children ?? (
             <div data-slot="image-preview-body">
-              <img src={props.src} alt={props.alt ?? i18n.t("ui.imagePreview.alt")} data-slot="image-preview-image" />
+              {props.src ? (
+                <img src={props.src} alt={props.alt ?? i18n.t("ui.imagePreview.alt")} data-slot="image-preview-image" />
+              ) : (
+                props.alt
+              )}
             </div>
           )}
+          {props.footer}
         </Kobalte.Content>
       </div>
     </div>

@@ -224,6 +224,12 @@ export const dict: Record<string, string> = {
   "ui.message.interrupted": "Interrupted",
   "ui.message.queued": "Queued",
   "ui.message.attachment.alt": "attachment",
+  "ui.message.attachment.remove": "Remove from context",
+  "ui.message.attachment.restore": "Restore to context",
+  "ui.message.attachment.removeConfirm": "Replace this attachment with a short note in future requests?",
+  "ui.message.attachment.restoreConfirm": "Send this attachment with future requests again?",
+  "ui.message.attachment.failed": "Could not update attachment. Please try again.",
+  "ui.message.attachment.open": "Open or download",
 
   "ui.patch.action.deleted": "Deleted",
   "ui.patch.action.created": "Created",

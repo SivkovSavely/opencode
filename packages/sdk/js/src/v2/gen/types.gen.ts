@@ -481,6 +481,7 @@ export type FilePart = {
   sessionID: string
   messageID: string
   type: "file"
+  excluded?: boolean
   mime: string
   filename?: string
   url: string
