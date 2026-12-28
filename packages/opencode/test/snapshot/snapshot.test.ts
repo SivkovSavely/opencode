@@ -3,6 +3,7 @@ import { $ } from "bun"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { ProjectV2 } from "@opencode-ai/core/project"
 import fs from "fs/promises"
 import path from "path"
 import { Effect, Fiber, Layer } from "effect"
@@ -15,6 +16,8 @@ import {
   tmpdirScoped,
 } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { InstanceState } from "../../src/effect/instance-state"
+import { containsPath } from "../../src/project/instance-context"
 
 const it = testEffect(
   Layer.mergeAll(LayerNode.compile(LayerNode.group([Snapshot.node, FSUtil.node])), testInstanceStoreLayer),
@@ -105,6 +108,64 @@ const withGitConfigGlobal = <A, E, R>(config: string, self: Effect.Effect<A, E, 
         else delete process.env.GIT_CONFIG_GLOBAL
       }),
   )
+
+it.instance("tracks a late git init across the first commit without changing instance ownership", () =>
+  Effect.gen(function* () {
+    const ctx = yield* InstanceState.context
+    const snapshot = yield* Snapshot.Service
+    expect(yield* snapshot.track()).toBeUndefined()
+    yield* exec(ctx.directory, ["git", "init"])
+    const file = path.join(ctx.directory, "file.txt")
+    yield* write(file, "original")
+    const before = yield* snapshot.track()
+    expect(before).toBeTruthy()
+    yield* exec(ctx.directory, ["git", "add", "file.txt"])
+    yield* exec(ctx.directory, [
+      "git",
+      "-c",
+      "user.name=test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "first",
+    ])
+    expect(yield* snapshot.track()).toBe(before)
+    yield* write(file, "changed")
+    expect((yield* snapshot.patch(before!)).files).toEqual([fwd(file)])
+    expect(ctx.project.id).toBe(ProjectV2.ID.global)
+    expect(ctx.project.vcs).toBeUndefined()
+    expect(ctx.worktree).toBe("/")
+    expect(containsPath(path.dirname(ctx.directory), ctx)).toBe(false)
+  }),
+)
+
+it.instance("ignores a late git init in an ancestor", () =>
+  Effect.gen(function* () {
+    const tmp = yield* TestInstance
+    const child = path.join(tmp.directory, "child")
+    yield* mkdirp(child)
+    yield* Effect.gen(function* () {
+      const snapshot = yield* Snapshot.Service
+      expect(yield* snapshot.track()).toBeUndefined()
+      yield* exec(tmp.directory, ["git", "init"])
+      expect(yield* snapshot.track()).toBeUndefined()
+    }).pipe(provideInstance(child))
+  }),
+)
+
+it.instance(
+  "respects disabled snapshots after late git init",
+  () =>
+    Effect.gen(function* () {
+      const tmp = yield* TestInstance
+      const snapshot = yield* Snapshot.Service
+      yield* snapshot.init()
+      yield* exec(tmp.directory, ["git", "init"])
+      expect(yield* snapshot.track()).toBeUndefined()
+    }),
+  { config: { snapshot: false } },
+)
 
 it.instance(
   "tracks deleted files correctly",

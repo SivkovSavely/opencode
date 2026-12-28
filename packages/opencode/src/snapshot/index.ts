@@ -81,11 +81,14 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("Snapshot.state")(function* (ctx) {
+        // A no-VCS instance uses "/" as a sentinel. Keep late discovery local to
+        // snapshots, without changing project ownership or permission scope.
+        const worktree = ctx.project.vcs === "git" ? ctx.worktree : ctx.directory
         const state = {
           directory: ctx.directory,
-          worktree: ctx.worktree,
+          worktree,
           projectID: ctx.project.id,
-          gitdir: path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree)),
+          gitdir: path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(worktree)),
           vcs: ctx.project.vcs,
         }
 
@@ -182,8 +185,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         const locked = <A, E, R>(fx: Effect.Effect<A, E, R>) => lock(state.gitdir).withPermits(1)(fx)
 
         const enabled = Effect.fnUntraced(function* () {
-          if (state.vcs !== "git") return false
-          return (yield* config.get()).snapshot !== false
+          if (path.dirname(worktree) === worktree || (yield* config.get()).snapshot === false) return false
+          if (state.vcs === "git") return true
+          if (state.projectID !== "global" || !(yield* fs.existsSafe(path.join(worktree, ".git")))) return false
+          const top = yield* git(["rev-parse", "--show-toplevel"], { cwd: worktree })
+          return top.code === 0 && path.relative(worktree, top.text.trimEnd()) === ""
         })
 
         const excludes = Effect.fnUntraced(function* () {
