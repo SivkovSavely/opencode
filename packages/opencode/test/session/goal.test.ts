@@ -42,6 +42,32 @@ test("stale blind votes allow only one reassessment across valid first votes", (
 const finding = "empty input unsupported"
 const objection = { verdict: "continue", finding, reason: "Empty input fails", action: "Handle empty input in parser" }
 
+test("a verifier's findingId becomes the canonical finding for feedback and repeat checks", () => {
+  const goal = start()
+  settle(goal, { text: "ready", tree: "before" })
+  review(goal, {
+    verdict: "continue", findingId: "F034", action: "Run the round trip", reason: "Missing test run",
+    evidence: "No test results", violation: "Unverified migration",
+  })
+  expect(goal.stage).toBe("executor")
+  expect(goal.history[0].finding).toBe("F034")
+  expect(goal.history[0]).not.toHaveProperty("findingId")
+  expect(goal.ledger[0].finding).toBe("F034")
+  for (const text of ["F034", "Run the round trip", "No test results", "Unverified migration"]) expect(goal.feedback).toContain(text)
+  settle(goal, { text: "updated", tree: "after" })
+  review(goal, { ...objection, finding: "F034", action: "Check the imported records" })
+  expect(goal.stage).toBe("blind")
+})
+
+test("conflicting finding IDs cannot send guidance to the executor", () => {
+  const goal = start()
+  settle(goal, { text: "ready" })
+  review(goal, { ...objection, findingId: "different" })
+  expect(goal.history[0].verdict).toBe("invalid")
+  expect(goal.ledger).toHaveLength(0)
+  expect(goal.feedback).toBeUndefined()
+})
+
 test("fresh IDs and tree churn cannot renew identical guidance", () => {
   const goal = start()
   for (let i = 0; i < 10 && goal.status === "active"; i++) {

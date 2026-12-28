@@ -95,6 +95,7 @@ const decodeQueueOrder = Schema.decodeUnknownOption(
   Schema.Struct({ after: Schema.optional(MessageID), ids: Schema.Array(MessageID) }),
 )
 const MAX_MCP_RESOURCE_BLOB_BYTES = 10 * 1024 * 1024
+const MAX_VERIFIER_STEPS = 20
 function hasManagedFileAttachment(parts: readonly { type: string; url?: string }[]) {
   return (
     ManagedWorkspace.profile &&
@@ -3634,8 +3635,8 @@ const layer = Layer.effect(
                 variant: action.selection.variant,
               },
             }
-          if (goalTurn && goalTurn.target !== goalTurn.sessionID && step >= 12)
-            throw new Error("Verifier step limit reached")
+          const verifier = goalTurn && goalTurn.target !== goalTurn.sessionID
+          if (verifier && step >= MAX_VERIFIER_STEPS) throw new Error("Verifier step limit reached")
           step++
           if (step === 1 && process.env.OPENCODE_MANAGED_PROFILE !== "1")
             yield* title({
@@ -3714,6 +3715,7 @@ const layer = Layer.effect(
           }
           const maxSteps = agent.steps ?? Infinity
           const isLastStep = step >= maxSteps
+          const verdictOnly = verifier && (isLastStep || step === MAX_VERIFIER_STEPS)
           msgs = yield* SessionReminders.apply({ messages: msgs, agent, session }).pipe(
             Effect.provideService(RuntimeFlags.Service, flags),
             Effect.provideService(FSUtil.Service, fsys),
@@ -3941,6 +3943,7 @@ const layer = Layer.effect(
               )
             }
             const format = lastUser.format ?? { type: "text" as const }
+            if (verdictOnly) system.push("Final verification step. No more tools. Return only the requested JSON verdict based on the evidence gathered. Do not claim completion without proof.")
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
             // Preparation can yield for plugins or system context. Admit the provider
             // turn only now, serialized with pause admission, before persisting its assistant.
@@ -4033,9 +4036,9 @@ const layer = Layer.effect(
                 messages: [
                   ...modelMsgs,
                   ...notifications.map((content) => ({ role: "user" as const, content })),
-                  ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
+                  ...(isLastStep && !verdictOnly ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
                 ],
-                tools,
+                tools: verdictOnly ? {} : tools,
                 model,
                 ...(action?.enrolled && action.epochSequence > 0
                   ? {

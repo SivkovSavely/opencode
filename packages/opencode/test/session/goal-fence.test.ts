@@ -84,6 +84,27 @@ const setup = Effect.fnUntraced(function* () {
   return { llm, goals, prompt, start, id: chat.id }
 })
 
+it.instance("a verifier that keeps investigating gets a verdict-only final step", () => Effect.gen(function* () {
+  const { llm, goals, start, id } = yield* setup()
+  const dir = yield* TestInstance
+  yield* llm.text("implemented")
+  for (let limit = 1; limit <= 20; limit++) {
+    yield* llm.toolMatch(
+      ({ body }) => body.model === "deepseek-v4.1-flash" && !!body.tools && body.tool_choice !== "none",
+      "read", { filePath: `${dir.directory}/opencode.json`, limit },
+    )
+  }
+  for (const reason of ["verified", "confirmed"]) yield* llm.text(JSON.stringify({ verdict: "complete", reason }))
+  yield* start
+  const result = yield* pollWithTimeout(Effect.gen(function* () {
+    const row = yield* goals.read(id)
+    if (row?.status !== "active") return row
+  }), "goal never settled", "20 seconds")
+  expect(result.status, result.reason).toBe("complete")
+  expect(result.history.map(row => row.verdict)).toEqual(["complete", "complete"])
+  expect((yield* llm.hits).filter(hit => hit.body.model === "deepseek-v4.1-flash")).toHaveLength(20)
+}), 25000)
+
 it.instance("goal accepts owned automatic compaction continuation", () => Effect.gen(function* () {
   const { llm, goals, start, id } = yield* setup()
   const sessions = yield* Session.Service
