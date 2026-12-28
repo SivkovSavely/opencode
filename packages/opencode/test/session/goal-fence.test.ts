@@ -84,6 +84,54 @@ const setup = Effect.fnUntraced(function* () {
   return { llm, goals, prompt, start, id: chat.id }
 })
 
+it.instance("a checkpoint missing progress can be corrected before settlement", () => Effect.gen(function* () {
+  const { llm, goals, prompt, start, id } = yield* setup()
+  yield* llm.tool("update_goal", { status: "checkpoint", reason: "first attempt" })
+  yield* llm.tool("update_goal", { status: "checkpoint", reason: "tests pass", progress: "fixed parser" })
+  yield* llm.text("finished milestone")
+  yield* llm.hang
+  yield* start
+  yield* llm.wait(4).pipe(Effect.timeout("6 seconds"))
+  const row = yield* goals.read(id)
+  yield* prompt.cancel(id)
+  expect(row?.evidence?.at(-1)).toContain("fixed parser")
+  expect(row?.evidence?.at(-1)).not.toContain("first attempt")
+}), 10000)
+
+it.instance("explicit resume recognizes Git at the former global session directory", () => Effect.gen(function* () {
+  const { llm, goals, prompt, id } = yield* setup()
+  const ctx = yield* InstanceState.context
+  yield* goals.change(id, () => ({
+    objective: "implement", status: "paused", stage: "executor", epoch: "before", lineage: "old",
+    owner: "old", root: "/other", model: "test/candidate", variant: "default", agent: "build",
+    requests: {}, failures: 0, ledger: [], history: [], stalled: 3,
+  }))
+  const resume = prompt.command({ sessionID: id, command: "goal", arguments: "resume" })
+  expect((yield* resume.pipe(Effect.flip)).message).toContain("worktree changed")
+  yield* goals.change(id, old => old && { ...old, root: "/" })
+  yield* llm.hang
+  yield* resume
+  const row = yield* goals.read(id)
+  yield* prompt.cancel(id)
+  expect(row?.root).toBe(ctx.worktree)
+}), { git: true })
+
+it.instance("verification accepts live snapshots after Git initialization in a global session", () => Effect.gen(function* () {
+  const { llm, goals, start, id } = yield* setup()
+  const ctx = yield* InstanceState.context
+  expect(ctx.project.vcs).toBeUndefined()
+  yield* Effect.promise(() => Bun.$`git init -q`.cwd(ctx.directory))
+  yield* llm.text("implemented")
+  for (const reason of ["verified", "confirmed"]) yield* llm.text(JSON.stringify({ verdict: "complete", reason }))
+  yield* start
+  const result = yield* pollWithTimeout(Effect.gen(function* () {
+    const row = yield* goals.read(id)
+    if (row?.status !== "active") return row
+  }), "goal never settled", "8 seconds")
+  expect(result.tree).toBeTruthy()
+  expect(result.status, result.reason).toBe("complete")
+}), 10000)
+
 it.instance("a verifier that keeps investigating gets a verdict-only final step", () => Effect.gen(function* () {
   const { llm, goals, start, id } = yield* setup()
   const dir = yield* TestInstance

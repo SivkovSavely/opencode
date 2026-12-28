@@ -69,7 +69,7 @@ import { SessionQueue } from "./queue"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
 import { SessionQueueTable } from "@opencode-ai/core/session/queue.sql"
 import { makeGoals, type Proposal, type Goal, type Review } from "./goal"
-import { decide, overflow, request, settle } from "./goal-policy"
+import { checkpointInstructions, decide, overflow, request, settle } from "./goal-policy"
 import { SessionControlRequestTable } from "@opencode-ai/core/session/control.sql"
 import { requireUnmanagedShell } from "@/util/managed-shell"
 import { ManagedCommand } from "@opencode-ai/core/managed-command"
@@ -3844,9 +3844,22 @@ const layer = Layer.effect(
                 },
               })
               tools.update_goal = tool({
-                description: "Propose progress after work settles. Include concrete evidence in reason.",
-                inputSchema: jsonSchema<Proposal>({type: "object", properties: {status: {type: "string", enum: ["checkpoint", "complete", "blocked"]}, reason: {type: "string", minLength: 1}, progress:{type:"string"}}, required: ["status", "reason"], additionalProperties: false}),
+                description: checkpointInstructions,
+                inputSchema: jsonSchema<Proposal>({
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["checkpoint", "complete", "blocked"] },
+                    reason: { type: "string", minLength: 1 },
+                    progress: { type: "string", description: "Required for checkpoint: new verifiable result" },
+                  },
+                  required: ["status", "reason"],
+                  if: { properties: { status: { const: "checkpoint" } } },
+                  then: { required: ["progress"], properties: { progress: { pattern: "\\S" } } },
+                  additionalProperties: false,
+                }),
                 async execute(proposal) {
+                  if (proposal.status === "checkpoint" && !proposal.progress?.trim())
+                    throw new Error("Retry update_goal with progress describing the new verifiable checkpoint result.")
                   if (!proposal.reason.trim() || executor.proposal) throw new Error("Expected one concrete proposal")
                   executor.proposal = proposal
                   return {title: "Proposal", output: "Provisional only. Finish this turn now.", metadata: {}}
@@ -4390,8 +4403,8 @@ const layer = Layer.effect(
     const snapshotMatches = Effect.fnUntraced(function* (candidate?: string, verifier?: string) {
       if (candidate !== verifier) return false
       const ctx = yield* InstanceState.context
-      if (ctx.project.vcs !== "git" || (yield* config.get()).snapshot === false) return candidate === undefined
-      if (!candidate) return false
+      if ((yield* config.get()).snapshot === false) return candidate === undefined
+      if (ctx.project.vcs === "git" && !candidate) return false
       const { Snapshot } = yield* Effect.promise(() => import("../snapshot"))
       const live = yield* Snapshot.Service.pipe(Effect.flatMap(service => service.track()), Effect.provide(LayerNode.compile(Snapshot.node)), Effect.orDie)
       return live === candidate
@@ -4479,7 +4492,7 @@ const layer = Layer.effect(
         const stage = goal.stage
         if (stage === "executor") {
           const answer = yield* turn(sessionID, goal.model, goal.variant,
-            "Continue the goal. Call get_goal first for the objective, owner amendments and feedback. Work under normal permissions. After tools settle, call update_goal once with evidence: checkpoint for progress, complete or blocked. For non-file work include a new verifiable result in progress.")
+            `Continue the goal. Call get_goal first for the objective, owner amendments and feedback. Work under normal permissions. ${checkpointInstructions}`)
           if (!answer) return yield* pause("Goal executor failed")
           if (!(yield* idle())) return
           settle(goal, answer)
@@ -4611,8 +4624,11 @@ const layer = Layer.effect(
           if (args === "cancel") return {...old, requests, epoch, status: "cancelled", reason: undefined}
           if (args === "pause" && old.status === "active") return {...old, requests, epoch, status: "paused"}
           if (args === "resume" && old.status === "paused") {
+            // Project discovery migrates global sessions only at the exact repository directory.
+            if (old.root !== ctx.worktree && !(old.root === "/" && ctx.project.vcs === "git" && ctx.worktree === session.directory))
+              return reject("Goal worktree changed; check the session directory before resuming")
             supersedeReviews(old)
-            return {...old, requests, epoch, process:RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage, status: "active", stage:"executor", failures:0, stalled:0, running:undefined, reason: undefined}
+            return {...old, root: ctx.worktree, requests, epoch, process:RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage, status: "active", stage:"executor", failures:0, stalled:0, checking:false, running:undefined, reason: undefined}
           }
           return {...old, requests}
         }

@@ -610,9 +610,33 @@ test("one independent progress check per three non-file checkpoints", () => {
   expect(goal.evidence?.at(-1)).toContain("Verified requirement 19")
 })
 
+test("snapshotless legacy checkpoint reasons trigger an audit, not automatic progress", () => {
+  const goal = start()
+  for (const id of ["d0e4fcc", "a5b22df", "47b26ca"]) {
+    settle(goal, { text: "", proposal: { status: "checkpoint", reason: `Committed ${id}` } })
+  }
+  expect(goal.status).toBe("active")
+  expect(goal.stage).toBe("first")
+  expect(request(goal)).toContain("Committed 47b26ca")
+  review(goal, { ...objection, audit: "git show 47b26ca confirms disk budget enforcement" })
+  expect(goal.stalled).toBe(0)
+  expect(goal.stage).toBe("executor")
+})
+
+test("an unavailable snapshot does not reuse an old tree as the verification target", () => {
+  const goal = start()
+  settle(goal, { tree: "old", text: "", proposal: { status: "checkpoint", reason: "work" } })
+  settle(goal, { text: "finished" })
+  expect(goal.tree).toBeUndefined()
+  expect(goal.stage).toBe("first")
+})
+
 test("goal bounds evidence and pauses reworded checkpoints without material progress", () => {
   const goal = start()
-  for (let n = 0; n < 5; n++) settle(goal, {text: "x".repeat(20000), proposal:{status:"checkpoint", reason:`still working ${n}`}})
+  for (let n = 0; n < 3; n++) settle(goal, {text: "x".repeat(20000), proposal:{status:"checkpoint", reason:`still working ${n}`}})
+  review(goal, objection)
   expect(goal.status).toBe("paused")
+  expect(goal.reason).toContain("snapshot unavailable")
+  expect(goal.reason).toContain("audit")
   expect(JSON.stringify(goal.evidence).length).toBeLessThan(32769)
 })
