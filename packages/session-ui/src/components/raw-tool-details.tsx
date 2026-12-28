@@ -1,4 +1,6 @@
-import { createMemo, createSignal, Show, type JSX } from "solid-js"
+import { createMemo, createSignal, For, Show, type JSX } from "solid-js"
+import { useDialog } from "@opencode-ai/ui/context/dialog"
+import { ImagePreview } from "@opencode-ai/ui/image-preview"
 import { createStore } from "solid-js/store"
 import type { ToolPart } from "@opencode-ai/sdk/v2"
 import { useI18n } from "@opencode-ai/ui/context/i18n"
@@ -16,6 +18,7 @@ type AttachmentInfo = {
 
 export type RawToolResponse = {
   value: unknown
+  images?: { url: string; filename?: string }[]
   attachments?: AttachmentInfo[]
   outputPaths?: string[]
 }
@@ -175,6 +178,8 @@ export function rawToolResponse(part: ToolPart): RawToolResponse | undefined {
         : state.output
   return {
     value,
+    images:
+      part.tool === "read" ? part.state.attachments?.filter((item) => item.url.startsWith("data:image/")) : undefined,
     attachments: allAttachments.length ? allAttachments : undefined,
     outputPaths: paths.length ? paths : undefined,
   }
@@ -555,6 +560,7 @@ export function RawToolDetails(props: {
   const i18n = useI18n()
   const [formattedRequest, setFormattedRequest] = createSignal<FormattedRawValue>()
   const [formattedResponse, setFormattedResponse] = createSignal<FormattedRawValue>()
+  const dialog = useDialog()
 
   return (
     <div data-component="raw-tool-details">
@@ -594,6 +600,21 @@ export function RawToolDetails(props: {
                     onFormat={setFormattedResponse}
                     onRaw={() => setFormattedResponse(undefined)}
                   />
+                  <For each={value().images}>
+                    {(image) => {
+                      const alt = () => image.filename || i18n.t("ui.imagePreview.alt")
+                      return (
+                        <button
+                          type="button"
+                          data-slot="raw-tool-image"
+                          aria-haspopup="dialog"
+                          onClick={() => dialog.show(() => <ImagePreview src={image.url} alt={alt()} />)}
+                        >
+                          <img src={image.url} alt={alt()} />
+                        </button>
+                      )
+                    }}
+                  </For>
                   <Show when={value().attachments?.length || value().outputPaths?.length}>
                     <pre
                       data-slot="raw-tool-details-body"

@@ -15,6 +15,22 @@ function part(state: unknown, tool = "custom") {
 }
 
 describe("raw tool details", () => {
+  test("previews embedded Read images without putting image data in attachment metadata", () => {
+    const image = { mime: "image/png", url: "data:image/png;base64,AAAA" }
+    const read = part(
+      {
+        status: "completed",
+        input: { filePath: "/tmp/s.png" },
+        output: "Image read successfully",
+        attachments: [image, { mime: "image/png", url: "https://example.com/image.png" }],
+      },
+      "read",
+    )
+    const response = rawToolResponse(read)
+    expect(response?.images).toEqual([image])
+    expect(response?.attachments).toEqual([{ mime: "image/png" }])
+  })
+
   test("formats complete objects without reducing their fields", () => {
     expect(formatRawToolValue({ path: "/repo", pattern: "*.ts", include: "src/**" })).toBe(
       '{\n  "path": "/repo",\n  "pattern": "*.ts",\n  "include": "src/**"\n}',
