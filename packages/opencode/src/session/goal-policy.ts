@@ -144,6 +144,14 @@ function pause(goal: Goal, reason: string) {
   goal.reason = reason
 }
 
+function attempts(goal: Goal) {
+  return (goal.stalled ?? 0) + (goal.untracked ?? 0)
+}
+
+function tracking(goal: Goal) {
+  return `${attempts(goal)} executor turns (snapshot repeated: ${goal.stalled ?? 0}, snapshot unavailable: ${goal.untracked ?? 0})`
+}
+
 function fingerprint(text: string) {
   return createHash("sha256").update(text).digest("hex")
 }
@@ -169,16 +177,18 @@ export function settle(goal: State, answer: Evidence) {
   const fresh = claim && !goal.claims?.includes(claim)
   // Replay checks must outlive evidence compaction.
   if (fresh) (goal.claims ??= []).push(claim)
-  goal.stalled = advanced ? 0 : (goal.stalled ?? 0) + 1
+  // Both count toward the audit interval, but only observed repeats are stalls.
+  goal.stalled = advanced ? 0 : (goal.stalled ?? 0) + (answer.tree ? 1 : 0)
+  goal.untracked = advanced ? 0 : (goal.untracked ?? 0) + (answer.tree ? 0 : 1)
   goal.tree = answer.tree
   goal.feedback = undefined
   goal.votes = []
   goal.dispute = undefined
-  goal.checking = checkpoint && goal.stalled >= 3
+  goal.checking = checkpoint && attempts(goal) >= 3
   goal.evidence = context([...goal.evidence ?? [], summary])
   if (goal.checking && !fresh) {
     goal.checking = false
-    return pause(goal, `No new evidence after ${goal.stalled} checkpoints (${goal.tree ? "snapshot repeated" : "snapshot unavailable"}); ${claim ? "repeated" : "missing"} claim, audit not attempted`)
+    return pause(goal, `No new evidence after ${tracking(goal)}; ${claim ? "repeated" : "missing"} claim, audit not attempted`)
   }
   goal.stage = checkpoint && !goal.checking ? "executor" : "first"
   if (request(goal) === overflow) pause(goal, overflow)
@@ -227,11 +237,12 @@ export function decide(goal: State, review: Review, text: string | { stale: true
     if (decision?.verdict !== "continue" || !decision.reason.trim() || !audit || !finding || !action || action === finding ||
         goal.history.some(row => row.audit === audit) || goal.claims?.includes(goal.hashedClaims ? fingerprint(audit) : audit)) {
       review.verdict = "invalid"
-      return pause(goal, `No verified progress: audit missing, invalid or repeated after ${goal.stalled} checkpoints (${goal.tree ? "snapshot repeated" : "snapshot unavailable"})`)
+      return pause(goal, `No verified progress: audit missing, invalid or repeated after ${tracking(goal)}`)
     }
     Object.assign(review, {verdict:"progress", audit, finding, action, reason: decision.reason})
     goal.stale = false
     goal.stalled = 0
+    goal.untracked = 0
     goal.feedback = feedback(review)
     goal.stage = "executor"
     return
@@ -254,7 +265,7 @@ export function decide(goal: State, review: Review, text: string | { stale: true
       goal.ledger.findLast(item => action && remedyKey(item.action) === remedyKey(action))
   if (prior && !adjudicate && decision.verdict === "continue") review.finding = prior.finding
   if (!adjudicate && decision.verdict === "continue" && !prior) {
-    if ((goal.stalled ?? 0) >= 3 && goal.ledger.length) return pause(goal, "Repeated work without progress")
+    if (attempts(goal) >= 3 && goal.ledger.length) return pause(goal, `New verifier finding after ${tracking(goal)}: ${finding}`)
     if (!finding || !action) return pause(goal, "Missing finding")
     goal.ledger.push({finding, action, tree: goal.tree, attempt: goal.history.length, guided: true})
     goal.stale = false
@@ -285,7 +296,7 @@ export function decide(goal: State, review: Review, text: string | { stale: true
     prior.evidence = decision.refutation?.trim() || decision.reason
   }
   if (decision.verdict === "continue") {
-    if ((goal.stalled ?? 0) >= 3) return pause(goal, "Repeated work without progress")
+    if (attempts(goal) >= 3) return pause(goal, `Matching verifier votes require more work after ${tracking(goal)}`)
     const guidance: Review[] = []
     for (const vote of adjudicate ? [review] : matching) {
       if (!vote.action || !vote.finding) return pause(goal, "Missing finding")

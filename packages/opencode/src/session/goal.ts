@@ -38,6 +38,7 @@ export type Goal = {
   stage: "executor" | Review["stage"]
   evidence?: string[]
   stalled?: number
+  untracked?: number
   steer?: string
   ledger: Finding[]
   dispute?: string

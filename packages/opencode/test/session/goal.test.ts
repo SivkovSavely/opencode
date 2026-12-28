@@ -610,6 +610,29 @@ test("one independent progress check per three non-file checkpoints", () => {
   expect(goal.evidence?.at(-1)).toContain("Verified requirement 19")
 })
 
+test("missing snapshots schedule audits without counting as repeated trees", () => {
+  const goal = start()
+  for (const tree of ["a", "a", undefined]) settle(goal, { tree, text: "", proposal: { status: "checkpoint", reason: "work" } })
+  expect(goal.stalled).toBe(1)
+  settle(goal, { text: "", proposal: { status: "checkpoint", reason: "new evidence" } })
+  expect(goal.stage).toBe("first")
+  review(goal, { ...objection, audit: "confirmed parser changes" })
+  settle(goal, { text: "", proposal: { status: "checkpoint", reason: "more work" } })
+  expect(goal.stage).toBe("executor")
+  expect(goal.stalled).toBe(0)
+})
+
+test("snapshotless terminal retries report verifier feedback rather than a worktree stall", () => {
+  const goal = start()
+  for (let i = 0; i < 3; i++) {
+    settle(goal, { text: "ready" })
+    review(goal, { ...objection, finding: `gap ${i}`, action: `fix gap ${i}` })
+  }
+  expect(goal.status).toBe("paused")
+  expect(goal.reason).toContain("snapshot unavailable")
+  expect(goal.reason).toContain("verifier")
+})
+
 test("snapshotless legacy checkpoint reasons trigger an audit, not automatic progress", () => {
   const goal = start()
   for (const id of ["d0e4fcc", "a5b22df", "47b26ca"]) {

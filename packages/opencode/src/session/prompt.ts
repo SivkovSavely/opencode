@@ -441,7 +441,7 @@ const layer = Layer.effect(
       const next = yield* goals.change(sessionID, () => {
         if (replacement) return replaceGoal(previous, epoch, steer, replacement)
         supersedeReviews(previous)
-        return {...previous, epoch, stage:"executor", running:undefined, votes:[], dispute:undefined, feedback:undefined, failures:0, stalled:0, stale:false, steer}
+        return {...previous, epoch, stage:"executor", running:undefined, votes:[], dispute:undefined, feedback:undefined, failures:0, stalled:0, untracked:0, stale:false, steer}
       })
       if (!next) return
       // The original Task callback still signals the old runner's delivery map.
@@ -4628,7 +4628,7 @@ const layer = Layer.effect(
             if (old.root !== ctx.worktree && !(old.root === "/" && ctx.project.vcs === "git" && ctx.worktree === session.directory))
               return reject("Goal worktree changed; check the session directory before resuming")
             supersedeReviews(old)
-            return {...old, root: ctx.worktree, requests, epoch, process:RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage, status: "active", stage:"executor", failures:0, stalled:0, checking:false, running:undefined, reason: undefined}
+            return {...old, root: ctx.worktree, requests, epoch, process:RuntimeLifecycle.processIdentity(), owner: runtime.identity.instance, lineage: runtime.identity.lineage, status: "active", stage:"executor", failures:0, stalled:0, untracked:0, checking:false, running:undefined, reason: undefined}
           }
           return {...old, requests}
         }
