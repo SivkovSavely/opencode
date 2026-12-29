@@ -34,7 +34,7 @@ Use package directories. The TUI resolves each package's `./tui` export.
 
 ## Server: `opencode.json`
 
-Use directories. The first two resolve to `index.js`; DCP exports `./server`.
+Use directories. DCP exports `./server`; the other entries resolve to `index.js`.
 
 ```json
 {
@@ -48,6 +48,7 @@ Use directories. The first two resolve to `index.js`; DCP exports `./server`.
       }
     },
     "/path/to/opencode/personal-plugins/hang-diagnostics",
+    "/path/to/opencode/personal-plugins/quota-retry",
     "/path/to/opencode/personal-plugins/dcp"
   ]
 }
@@ -55,6 +56,7 @@ Use directories. The first two resolve to `index.js`; DCP exports `./server`.
 
 - Tool customization needs `options.agents` keyed by exact agent IDs to have any effect. Omit `allow` to keep all tools or use `allow: []` to keep none. `hide` wins. Rules change request-local tool definitions, not permissions.
 - Hang diagnostics stays off unless the server starts with `OPENCODE_HANG_DIAGNOSTICS=1`. It writes diagnostics under the system temporary directory.
+- Quota retry extends an already enabled HTTP 429 retry when the JSON error type is `usage_limit_reached` and `resets_in_seconds` is valid. It waits at least the reported interval plus one second (capped at 2,147,483,647 ms), preserving longer delays. It cannot see raw bucket headers or enable retries that Core declined. Use `/retry-now` to release a pending delay early.
 - Enable DCP in **both files**. It only displays existing snapshots for sessions in the current location; it neither prunes nor measures live usage. The Linux server reads files up to 8 MiB from `$XDG_DATA_HOME/opencode/storage/plugin/dcp/<sessionID>.json` (`XDG_DATA_HOME` defaults to `~/.local/share`).
 
 Do not register `managed-workqueue`, `queue/solid.fixture.js` or `*.test.js`. They are fixtures and tests, not plugin entry points.
