@@ -10,6 +10,11 @@ its pending edits. `/goal pause` keeps edits already delivered. Resume a paused
 goal before editing it. Wait for the start or resume to be delivered, even
 when steering. Interrupting the session also cancels pending edits.
 
+After a server restart, check the stored objective with `/goal` before
+resuming. Pending edit tracking is process-local, so a replacement delivered
+just before shutdown may not be reflected in the saved objective. Unlike an
+edit, `/goal resume` starts a fresh round budget at round 1.
+
 ## Opt-in plugins
 
 Opt in by merging only the entries you want into each file's `plugins` array.
