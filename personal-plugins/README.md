@@ -1,5 +1,17 @@
 # Personal plugins for OpenCode v2.6.7
 
+## Built-in goal editing
+
+Use `/goal edit <objective>` to replace an active goal's objective without
+changing its ID or resetting its round budget. The edit is sent as a steer
+and takes effect on delivery, not immediately. Cancelling a pending edit
+leaves the objective unchanged. Pausing, clearing, or replacing a goal cancels
+its pending edits. `/goal pause` keeps edits already delivered. Resume a paused
+goal before editing it. Wait for the start or resume to be delivered, even
+when steering. Interrupting the session also cancels pending edits.
+
+## Opt-in plugins
+
 Opt in by merging only the entries you want into each file's `plugins` array.
 Replace `/path/to/opencode` with the absolute checkout path on the machine
 running that component. Remove an entry to opt out.
