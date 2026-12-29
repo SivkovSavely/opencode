@@ -126,7 +126,7 @@ export class WorktreeError extends Schema.TaggedError<WorktreeError>()("Git.Work
 
 export interface Interface {
   readonly repo: {
-    readonly discover: (input: AbsolutePath) => Effect.Effect<Repository | undefined>
+    readonly discover: (input: AbsolutePath, options?: { requireWorktree: boolean }) => Effect.Effect<Repository | undefined>
     /**
      * Spawn-free stamp of the metadata that `discover`, `remote.get` and `history.rootCommits`
      * read for the `.git` entry at `dotGit`: undefined when it isn't a readable repository.
@@ -230,7 +230,7 @@ const layer = Layer.effect(
     const locked = <A, E, R>(repository: Repository, effect: Effect.Effect<A, E, R>) =>
       locks.withLock(repository.gitDirectory)(effect)
 
-    const discover = Effect.fn("Git.repo.discover")(function* (input: AbsolutePath) {
+    const discover = Effect.fn("Git.repo.discover")(function* (input: AbsolutePath, options?: { requireWorktree: boolean }) {
       const dotgit = yield* fs.up({ targets: [".git"], start: input, mode: "first" }).pipe(
         Effect.map((matches) => matches[0]),
         Effect.orElseSucceed(() => undefined),
@@ -250,6 +250,7 @@ const layer = Layer.effect(
           )
         : lines
       if (!gitDir || !commonDir) return undefined
+      if (options?.requireWorktree && (result.exitCode !== 0 || !topLevel)) return undefined
 
       return new Repository({
         worktree: AbsolutePath.make(topLevel ? resolvePath(cwd, topLevel) : cwd),

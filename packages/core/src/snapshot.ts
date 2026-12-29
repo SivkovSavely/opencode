@@ -2,7 +2,7 @@ export * as Snapshot from "./snapshot.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import path from "path"
-import { Clock, Context, Effect, Fiber, Layer, Schema, Scope } from "effect"
+import { Clock, Context, Effect, Fiber, Layer, Schema, Scope, Semaphore } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Environment } from "./environment/index.js"
 import { Git } from "./git.js"
@@ -101,10 +101,28 @@ const layer = Layer.effect(
         },
       }),
     })
+    let late: Git.Repository | undefined
+    const lock = Semaphore.makeUnsafe(1)
+    const discover = Effect.fnUntraced(function* () {
+      if (late) return true
+      if (location.vcs) return false
+      if (!(yield* fs.existsSafe(path.join(location.directory, ".git")))) return false
+      const real = (value: string) => fs.realPath(value).pipe(Effect.orElseSucceed(() => undefined))
+      const directory = yield* real(location.directory)
+      const project = yield* real(location.project.directory)
+      if (!directory || !project || path.relative(project, directory) !== "") return false
+      const source = yield* git.repo.discover(location.directory, { requireWorktree: true })
+      if (!source) return false
+      const root = yield* real(source.worktree)
+      if (!root || path.relative(root, directory) !== "") return false
+      late = source
+      return true
+    }, lock.withPermits(1))
+
     // Cache a scope-owned fiber so caller cancellation stops waiting without poisoning shared initialization.
     const repositoryFiber = yield* Effect.cached(
       Effect.gen(function* () {
-        const source = yield* git.repo.discover(location.project.directory)
+        const source = late ?? (yield* git.repo.discover(location.project.directory))
         if (!source) return yield* new Error({ operation: "capture", message: "Project is not a Git repository" })
         const worktree = AbsolutePath.make(yield* fs.realPath(source.worktree).pipe(Effect.orDie))
         const gitDirectory = AbsolutePath.make(
@@ -118,7 +136,10 @@ const layer = Layer.effect(
         return { source, worktree, snapshotRepository }
       }).pipe(Effect.forkIn(lifetime)),
     )
-    const repository = repositoryFiber.pipe(Effect.uninterruptible, Effect.flatMap(Fiber.join))
+    const repository = Effect.gen(function* () {
+      if (!location.vcs && !late) return yield* new Error({ operation: "capture", message: "Project is not a Git repository" })
+      return yield* repositoryFiber.pipe(Effect.uninterruptible, Effect.flatMap(Fiber.join))
+    })
 
     // The worktree is a real path, so the Location must be one too: a symlinked or junctioned path would fall outside
     // it, and a path in another letter case would become a pathspec that matches nothing.
@@ -131,7 +152,7 @@ const layer = Layer.effect(
       return RelativePath.make(path.relative(worktree, directory).replaceAll("\\", "/") || ".")
     })
 
-    const enabled = () => location.vcs?.type === "git" && state.get().enabled
+    const enabled = () => (location.vcs?.type === "git" || !!late) && state.get().enabled
 
     // A home folder or the filesystem root, opened as a Git worktree (a dotfiles repository), would be copied into the
     // store on every turn, the store's own files included. Such a folder isn't snapshotted.
@@ -165,7 +186,8 @@ const layer = Layer.effect(
     })
 
     const capture = Effect.fn("Snapshot.capture")(function* () {
-      if (!enabled() || (yield* tooBroad)) return undefined
+      if (!state.get().enabled || (yield* tooBroad)) return undefined
+      if (!enabled() && !(yield* discover())) return undefined
       return yield* Effect.gen(function* () {
         const repo = yield* repository
         const tree = yield* git.tree.capture({

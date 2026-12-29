@@ -227,11 +227,10 @@ export const Plugin = define({
         work.kind === "shell" && work.sessionID === sessionID ? [work.command] : [],
       )
       const verdict = yield* judge(sessionID, goal, shells, current.users)
-      const stale =
-        verdict !== "overflow" &&
-        verdict?.verdict === "done" &&
-        snapshots.enabled() &&
-        (!current.end || (yield* snapshots.capture()) !== current.end)
+      const done = verdict !== "overflow" && verdict?.verdict === "done"
+      // Capture discovers Git initialized during review.
+      const captured = done ? yield* snapshots.capture() : undefined
+      const stale = done && snapshots.enabled() && (!current.end || captured !== current.end)
       // Capture can yield, so fence both completion and rejection after it.
       if (yield* pending(sessionID, goal.id)) return
       // A pause and resume can preserve the goal ID while invalidating the review.

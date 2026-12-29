@@ -65,21 +65,22 @@ const it = testEffect(
 const model = Model.Ref.make({ id: Model.ID.make("goal"), providerID: Provider.ID.make("test") })
 
 describe("goal plugin", () => {
-  for (const mode of ["unchanged", "changed", "missing", "disabled"]) {
+  for (const mode of ["unchanged", "changed", "missing", "disabled", "late"]) {
     it.live(`checks completion with ${mode} Git snapshot evidence`, () =>
       Effect.gen(function* () {
-        const session = yield* project(true)
+        const session = yield* project(mode !== "late")
         const sessions = yield* Session.Service
         const locations = yield* LocationServiceMap.Service
         const snapshots = yield* Snapshot.Service.pipe(Effect.provide(locations.get(session.location)))
         const setting = yield* snapshots.transform((editor) => editor.configure(mode !== "missing" && mode !== "disabled"))
         const release = yield* holdReview(session.id, "done")
+        if (mode === "late") yield* Effect.promise(() => initGit(session.location.directory))
         if (mode === "missing") yield* setting.dispose
         if (mode === "changed") yield* Effect.promise(() => Bun.write(`${session.location.directory}/edit.txt`, "new"))
         yield* release
         yield* sessions.wait(session.id)
 
-        const paused = mode === "changed" || mode === "missing"
+        const paused = mode === "changed" || mode === "missing" || mode === "late"
         expect(yield* goal(session.id)).toMatchObject({ status: paused ? "paused" : "complete", rounds: 0 })
       }),
     )

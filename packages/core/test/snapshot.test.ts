@@ -442,6 +442,138 @@ describe.concurrent("Snapshot", () => {
     ),
   )
 
+  testEffect(Layer.empty).live("discovers Git initialized in the open directory but not its parent", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const project = path.join(tmp.path, "project")
+        const file = path.join(project, "tracked.txt")
+        yield* Effect.promise(() => fs.mkdir(project))
+        yield* Effect.gen(function* () {
+          const snapshot = yield* Snapshot.Service
+          expect(yield* snapshot.capture()).toBeUndefined()
+          yield* Effect.promise(() => initGit(tmp.path))
+          expect(yield* snapshot.capture()).toBeUndefined()
+          expect(snapshot.enabled()).toBe(false)
+
+          yield* Effect.promise(() => fs.writeFile(file, "one\n"))
+          yield* Effect.promise(() => initGit(project))
+          const registration = yield* snapshot.transform((editor) => editor.configure(false))
+          expect(yield* snapshot.capture()).toBeUndefined()
+          yield* registration.dispose
+          const first = yield* snapshot.capture()
+          expect(first).toBeDefined()
+          expect(snapshot.enabled()).toBe(true)
+          yield* Effect.promise(() => fs.writeFile(file, "two\n"))
+          const second = yield* snapshot.capture()
+          expect(second).toBeDefined()
+          expect(second).not.toBe(first)
+          yield* snapshot.restore({ files: new Map([[RelativePath.make("tracked.txt"), first!]]) })
+          expect(yield* read(file)).toBe("one\n")
+        }).pipe(Effect.provide(snapshotLayer(tmp.path, project)))
+      }),
+    ),
+  )
+
+  testEffect(Layer.empty).live("retries an incomplete .git immediately after initialization", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const project = path.join(tmp.path, "project")
+        yield* Effect.promise(() => fs.mkdir(project))
+        yield* Effect.gen(function* () {
+          const snapshot = yield* Snapshot.Service
+          yield* Effect.promise(() => fs.mkdir(path.join(project, ".git")))
+          expect(yield* snapshot.capture()).toBeUndefined()
+          yield* Effect.promise(() => initGit(project))
+          expect(yield* snapshot.capture()).toBeDefined()
+          expect(snapshot.enabled()).toBe(true)
+        }).pipe(Effect.provide(snapshotLayer(tmp.path, project)))
+      }),
+    ),
+  )
+
+  testEffect(Layer.empty).live("concurrent captures wait for the same late Git discovery", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const project = path.join(tmp.path, "project")
+        yield* Effect.promise(() => fs.mkdir(project))
+        const git = yield* Git.Service.pipe(Effect.provide(AppNodeBuilder.build(Git.node)))
+        const started = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        let discoveries = 0
+        const instrumented = Git.Service.of({
+          ...git,
+          repo: {
+            ...git.repo,
+            discover: (input, options) =>
+              Effect.gen(function* () {
+                if (options?.requireWorktree) {
+                  discoveries++
+                  yield* Deferred.succeed(started, undefined)
+                  yield* Deferred.await(release)
+                }
+                return yield* git.repo.discover(input, options)
+              }),
+          },
+        })
+        const layer = AppNodeBuilder.build(Snapshot.node, [
+          Location.node.replace(Location.boundNode(Location.Ref.make({ directory: AbsolutePath.make(project) }))),
+          Global.node.replace(Global.layerWith({ data: tmp.path, config: path.join(tmp.path, "config") })),
+          Git.node.replace(Layer.succeed(Git.Service, instrumented)),
+        ])
+        yield* Effect.gen(function* () {
+          const snapshot = yield* Snapshot.Service
+          yield* Effect.promise(() => initGit(project))
+          const first = yield* snapshot.capture().pipe(Effect.forkChild)
+          yield* Deferred.await(started)
+          const second = yield* snapshot.capture().pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.succeed(release, undefined)
+          const tree = yield* Fiber.join(second)
+          expect(tree).toBeDefined()
+          expect(snapshot.enabled()).toBe(true)
+          expect(yield* Fiber.join(first)).toBe(tree)
+          expect(discoveries).toBe(1)
+        }).pipe(Effect.provide(layer))
+      }),
+    ),
+  )
+
+  testEffect(Layer.empty).live("discovers late Git through a link to the canonical project", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const project = path.join(tmp.path, "project")
+        const link = path.join(tmp.path, "link")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(project)
+          await fs.symlink(project, link, "junction")
+        })
+        yield* Effect.gen(function* () {
+          const snapshot = yield* Snapshot.Service
+          expect(yield* snapshot.capture()).toBeUndefined()
+          yield* Effect.promise(() => initGit(project))
+          expect(yield* snapshot.capture()).toBeDefined()
+          expect(snapshot.enabled()).toBe(true)
+        }).pipe(Effect.provide(snapshotLayer(tmp.path, link)))
+      }),
+    ),
+  )
+
+  testEffect(Layer.empty).live("rejects a late bare .git without a worktree", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const project = path.join(tmp.path, "project")
+        yield* Effect.promise(() => fs.mkdir(project))
+        yield* Effect.gen(function* () {
+          const snapshot = yield* Snapshot.Service
+          expect(yield* snapshot.capture()).toBeUndefined()
+          yield* Effect.promise(() => $`git init --bare .git`.cwd(project).quiet())
+          expect(yield* snapshot.capture()).toBeUndefined()
+          expect(snapshot.enabled()).toBe(false)
+          expect(yield* exists(path.join(tmp.path, "snapshot"))).toBe(false)
+        }).pipe(Effect.provide(snapshotLayer(tmp.path, project)))
+      }),
+    ),
+  )
+
   testEffect(Layer.empty).live("treats capture outside Git as unavailable", () =>
     withTempDir((tmp) =>
       Effect.gen(function* () {
