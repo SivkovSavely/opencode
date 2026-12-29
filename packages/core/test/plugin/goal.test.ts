@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Deferred, Effect, Layer, Option, Schedule, Schema, Stream } from "effect"
 import { AIError, type LLMRequest, Message } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -1071,6 +1071,138 @@ describe("goal plugin", () => {
     }),
   )
 
+  it.live("keeps the restart pause after edit cancellation without process-local boundaries", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessionID = session.id
+      const sessions = yield* Session.Service
+      const storage = yield* goals
+      const other = yield* sessions.create({ location: session.location, agent: Agent.ID.make("build"), model })
+      const release = yield* holdReview(other.id, "done")
+      yield* sessions.synthetic({ sessionID, text: "Edit", delivery: "steer", resume: false })
+      const [item] = yield* sessions.inbox(sessionID)
+      if (!item) throw new Error("Missing pending edit")
+      yield* storage.set(`session:${sessionID}`, {
+        id: "old",
+        status: "active",
+        boot: "previous",
+        updatedAt: 1,
+        rounds: 0,
+        maxRounds: 5,
+        objective: "Original",
+        edits: { sessionID, goalID: "old", updatedAt: 1, items: [{ id: item.id, objective: "Replacement" }] },
+      })
+      yield* sessions.command({ sessionID, command: "goal", text: "" }).pipe(Effect.exit)
+      expect(yield* sessions.inbox(sessionID)).toEqual([])
+      yield* drainCancellation(other.id)
+      yield* release
+      yield* sessions.wait(other.id)
+      expect(yield* goal(sessionID)).toMatchObject({ status: "paused", objective: "Original" })
+    }),
+  )
+
+  for (const status of ["active", "paused"]) {
+    it.live(`keeps a recovered ${status} goal when its queued resume is cancelled`, () =>
+      Effect.gen(function* () {
+        const session = yield* project()
+        const sessionID = session.id
+        const sessions = yield* Session.Service
+        const llm = yield* TestLLM.Test
+        const gate = yield* llm.gate()
+        yield* sessions.prompt({ sessionID, text: "Working" })
+        yield* gate.started
+        yield* setGoal(sessionID, {
+          id: "old",
+          status: "active",
+          boot: "previous",
+          updatedAt: 1,
+          rounds: 0,
+          maxRounds: 5,
+          objective: "Original",
+        })
+        yield* sessions.command({ sessionID, command: "goal", text: "resume", delivery: "queue" })
+        const [resume] = yield* sessions.inbox(sessionID)
+        if (!resume) throw new Error("Missing queued resume")
+        if (status === "paused") yield* sessions.command({ sessionID, command: "goal", text: "pause" })
+        yield* sessions.cancelInbox({ sessionID, inboxID: resume.id })
+        yield* gate.release
+        yield* sessions.wait(sessionID)
+        const other = yield* sessions.create({ location: session.location, agent: Agent.ID.make("build"), model })
+        const release = yield* holdReview(other.id, "done")
+        yield* drainCancellation(other.id)
+        yield* release
+        yield* sessions.wait(other.id)
+        expect(yield* goal(sessionID)).toMatchObject({ id: "old", status, objective: "Original" })
+      }),
+    )
+  }
+
+  it.live("keeps an edit admitted during the round-limit history read", () =>
+    Effect.gen(function* () {
+      const { id: sessionID } = yield* project()
+      const sessions = yield* Session.Service
+      const active = yield* startGoal(sessionID)
+      yield* setGoal(sessionID, { ...active, rounds: active.maxRounds })
+      const messages = sessions.messages
+      const spy = spyOn(sessions, "messages").mockImplementation((input) => {
+        if (input.order !== "desc" || input.limit !== 20) return messages(input)
+        spy.mockRestore()
+        return sessions.command({ sessionID, command: "goal", text: "edit Keep the module" }).pipe(
+          Effect.orDie,
+          Effect.andThen(messages(input)),
+        )
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      yield* sessions.prompt({ sessionID, text: "Continue" })
+      yield* sessions.wait(sessionID)
+      expect(yield* goal(sessionID)).toMatchObject({
+        objective: "Keep the module",
+        status: "paused",
+        reason: `Reached the limit of ${active.maxRounds} rounds`,
+      })
+    }),
+  )
+
+  for (const delivery of ["delivered", "pending", "stale"]) {
+    it.live(`reconciles a ${delivery} command edit before restart pause`, () =>
+      Effect.gen(function* () {
+        const { id: sessionID } = yield* project()
+        const sessions = yield* Session.Service
+        const storage = yield* goals
+        const release = yield* holdReview(sessionID, "done")
+        yield* serve(reviewer('{"verdict":"blocked","reason":"Check changes."}').respond)
+        yield* sessions.command({ sessionID, command: "goal", text: "edit Keep the module" })
+        const [item] = yield* sessions.inbox(sessionID)
+        if (!item) throw new Error("Missing pending edit")
+        const key = `session:${sessionID}`
+        const saved = (yield* storage.get(key)) as Goal.State
+        // Restore the pre-reconciliation record over the actual message or inbox projection.
+        if (delivery !== "pending") {
+          yield* release
+          yield* sessions.wait(sessionID)
+          expect(yield* sessions.message({ sessionID, messageID: item.id })).toBeDefined()
+        }
+        yield* storage.set(key, {
+          ...saved,
+          boot: "an-earlier-process",
+          updatedAt: saved.updatedAt + Number(delivery === "stale"),
+        })
+        yield* sessions.command({ sessionID, command: "goal", text: "" }).pipe(Effect.exit)
+        if (delivery === "pending") {
+          yield* release
+          yield* sessions.wait(sessionID)
+          expect(yield* sessions.message({ sessionID, messageID: item.id })).toBeUndefined()
+          expect(yield* sessions.inbox(sessionID)).toEqual([])
+        }
+        expect(yield* goal(sessionID)).toMatchObject({
+          status: "paused",
+          reason: "The server restarted while the goal was active",
+          objective: delivery === "delivered" ? "Keep the module" : "Rename the module",
+        })
+      }),
+    )
+  }
+
   it.live("pauses a goal set by an earlier server process instead of continuing it", () =>
     Effect.gen(function* () {
       const session = yield* project()
@@ -1207,6 +1339,16 @@ function isReview(request: LLMRequest) {
 function serve(respond: (request: LLMRequest) => TestLLM.Response) {
   return TestLLM.Test.use((llm) => llm.serve(respond))
 }
+
+// A later kickoff cancellation on the same Location drains the serial event subscriber.
+const drainCancellation = Effect.fnUntraced(function* (sessionID: Session.ID) {
+  const sessions = yield* Session.Service
+  yield* sessions.command({ sessionID, command: "goal", text: "Replacement", delivery: "steer" })
+  const [kickoff] = yield* sessions.inbox(sessionID)
+  if (!kickoff) throw new Error("Missing kickoff")
+  yield* sessions.cancelInbox({ sessionID, inboxID: kickoff.id })
+  yield* eventually(goal(sessionID), (state) => !state)
+})
 
 const holdReview = Effect.fnUntraced(function* (sessionID: Session.ID, result: "done" | "continue" | "overflow" | "failure") {
   const sessions = yield* Session.Service

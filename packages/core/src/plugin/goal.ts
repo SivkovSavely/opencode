@@ -13,7 +13,7 @@ import { Session } from "../session.js"
 import { SessionContext } from "../session/context.js"
 import { SessionHistory } from "../session/history.js"
 import { SessionInbox } from "../session/inbox.js"
-import type { SessionMessage } from "../session/message.js"
+import { SessionMessage } from "../session/message.js"
 import { Snapshot } from "../snapshot.js"
 import CONTINUATION from "./goal/continuation.txt"
 import JUDGE from "./goal/judge.txt"
@@ -34,8 +34,19 @@ const boot = () => (processBoot ??= crypto.randomUUID())
 const locks = KeyedMutex.makeUnsafe<Session.ID>()
 type State = Goal.State
 // Metadata is caller-controlled. Only IDs returned by our command authorize a replacement.
-const edits = new Map<Session.ID, { base: State; items: Map<SessionMessage.ID, string> }>()
-const boundaries = new Map<Session.ID, { start: SessionMessage.ID; ids: Set<SessionMessage.ID> }>()
+const EditItems = Schema.Array(Schema.Struct({ id: SessionMessage.ID, objective: Schema.String }))
+const decodeBatch = Schema.decodeUnknownOption(
+  Schema.Struct({
+    edits: Schema.Struct({ sessionID: Schema.String, goalID: Schema.String, updatedAt: Schema.Number, items: EditItems }),
+  }),
+)
+function items(value: unknown, sessionID: string, goal: State) {
+  const batch = Option.getOrUndefined(decodeBatch(value))?.edits
+  return goal.status === "active" && batch?.sessionID === sessionID && batch.goalID === goal.id && batch.updatedAt === goal.updatedAt
+    ? batch.items
+    : []
+}
+const boundaries = new Map<Session.ID, { start: SessionMessage.ID; ids: Set<SessionMessage.ID>; localKickoff: boolean }>()
 const decodeState = Schema.decodeUnknownOption(Goal.State)
 // Storage key prefix of a Session's goal. Plugin storage is the plugin's own, so children and forks start without one.
 const PREFIX = "session:"
@@ -68,9 +79,13 @@ export const Plugin = define({
       })
       .pipe(Effect.orDie)
 
-    // Clients read the goal through `get` and follow `changed`, so every write publishes the new value.
-    const write = Effect.fn("GoalPlugin.write")(function* (sessionID: string, goal: State | undefined) {
-      yield* goal ? ctx.storage.set(PREFIX + sessionID, goal) : ctx.storage.remove(PREFIX + sessionID)
+    // Keep outstanding edits and their revision in one KV write, outside the RPC and event payloads.
+    const store = (sessionID: string, goal: State, pending: typeof EditItems.Type = []) => {
+      const edits = { sessionID, goalID: goal.id, updatedAt: goal.updatedAt, items: pending }
+      return ctx.storage.set(PREFIX + sessionID, pending.length ? { ...goal, edits } : goal)
+    }
+    const write = Effect.fn("GoalPlugin.write")(function* (sessionID: string, goal: State | undefined, pending?: typeof EditItems.Type) {
+      yield* goal ? store(sessionID, goal, pending) : ctx.storage.remove(PREFIX + sessionID)
       if (!goal) boundaries.delete(sessionID)
       yield* rpc.events
         .emit("changed", { sessionID, goal: goal ?? null })
@@ -162,40 +177,43 @@ export const Plugin = define({
       }
     })
 
-    const reconcile = Effect.fn("GoalPlugin.reconcile")(function* (sessionID: Session.ID) {
-      const goal = yield* read(sessionID)
-      const batch = edits.get(sessionID)
-      if (!batch) return goal
-      if (goal?.status !== "active" || goal.boot !== boot() || !sameRevision(goal, batch.base)) {
-        edits.delete(sessionID)
+    const reconcile = Effect.fn("GoalPlugin.reconcile")(function* (sessionID: Session.ID, withdraw = false) {
+      const value = yield* ctx.storage.get(PREFIX + sessionID)
+      const goal = Option.getOrUndefined(decodeState(value))
+      if (goal?.status !== "active") return goal
+      const restart = goal.boot !== boot()
+      const batch = items(value, sessionID, goal)
+      const remaining: Array<(typeof EditItems.Type)[number]> = []
+      let objective: string | undefined
+      for (const item of batch) {
+        if (yield* SessionInbox.find(database.db, item.id)) {
+          if (!restart && !withdraw) {
+            remaining.push(item)
+            continue
+          }
+          yield* sessions.cancelInbox({ sessionID, inboxID: item.id }).pipe(
+            Effect.catchTag("Session.InboxConflictError", () => Effect.void),
+          )
+        }
+        // Promotion can win the race with cancellation.
+        if ((yield* sessions.message({ sessionID, messageID: item.id }))?.type === "synthetic") objective = item.objective
+      }
+      if (!restart && objective === undefined) {
+        if (remaining.length !== batch.length) yield* store(sessionID, goal, remaining)
         return goal
       }
-      const remaining = new Map<SessionMessage.ID, string>()
-      let objective: string | undefined
-      for (const [id, text] of batch.items) {
-        if (yield* SessionInbox.find(database.db, id)) remaining.set(id, text)
-        else if ((yield* sessions.message({ sessionID, messageID: id }))?.type === "synthetic") objective = text
+      const next: State = {
+        ...goal,
+        objective: objective ?? goal.objective,
+        updatedAt: yield* updatedAt(goal),
+        ...(restart && { status: "paused", reason: "The server restarted while the goal was active" }),
       }
-      if (objective !== undefined) {
-        const edited = { ...goal, objective, updatedAt: yield* updatedAt(goal) }
-        yield* write(sessionID, edited)
-        batch.base = edited
-      }
-      if (remaining.size) batch.items = remaining
-      else edits.delete(sessionID)
-      return batch.base
+      yield* write(sessionID, next, remaining)
+      return next
     })
 
     const withdraw = Effect.fn("GoalPlugin.withdraw")(function* (sessionID: Session.ID, goal: State) {
-      const batch = edits.get(sessionID)
-      if (!batch) return goal
-      for (const inboxID of batch.items.keys()) {
-        yield* sessions.cancelInbox({ sessionID, inboxID }).pipe(
-          Effect.catchTag("Session.InboxConflictError", () => Effect.void),
-        )
-      }
-      // Promotion can win the race with cancellation. Preserve that delivery on pause.
-      return (yield* reconcile(sessionID)) ?? goal
+      return (yield* reconcile(sessionID, true)) ?? goal
     })
 
     const judge = Effect.fn("GoalPlugin.judge")(function* (
@@ -252,8 +270,6 @@ export const Plugin = define({
       review: { expected: State },
     ) {
       const goal = review.expected
-      if (goal.boot !== boot())
-        return yield* settle(sessionID, goal, "paused", "The server restarted while the goal was active")
       // The Session's own running subagent, image, video or script wakes it with its notice, and the hook runs again then. A
       // grandchild reports to its own parent, so it would never wake this Session.
       if (
@@ -268,7 +284,7 @@ export const Plugin = define({
       const current = yield* round(sessionID, goal.id)
       if (!current.found) return
       if (goal.rounds >= goal.maxRounds)
-        return yield* settle(sessionID, goal, "paused", `Reached the limit of ${goal.maxRounds} rounds`)
+        return yield* pauseActive(sessionID, `Reached the limit of ${goal.maxRounds} rounds`, goal)
 
       // Only the Session's own shells wake it when they finish. A subagent's leftover shell wakes the subagent, so
       // waiting on it would leave this Session idle until the wait limit pauses the goal.
@@ -430,13 +446,14 @@ export const Plugin = define({
         Stream.runForEach((event) => {
           const sessionID = event.data.sessionID
           if (event.type === "session.deleted") {
-            edits.delete(sessionID)
             boundaries.delete(sessionID)
             return FiberMap.remove(timers, sessionID).pipe(Effect.andThen(ctx.storage.remove(PREFIX + sessionID)))
           }
           if (event.type === "session.revert.committed" || event.type === "session.inbox.cancelled")
             return Effect.gen(function* () {
               const goal = yield* snapshot(sessionID)
+              // After restart, resume IDs alone cannot prove the original kickoff was removed.
+              if (!boundaries.get(sessionID)?.localKickoff) return
               if (!goal || (yield* pending(sessionID, goal.id))) return
               // Cancelling a continuation or reverting only later work leaves the kickoff in history.
               if ((yield* round(sessionID, goal.id)).found) return
@@ -482,7 +499,7 @@ export const Plugin = define({
             if (Option.isNone(session)) return yield* ctx.storage.remove(entry.key)
             const goal = Option.getOrUndefined(decodeState(entry.value))
             if (goal?.status !== "active" || goal.boot === boot()) return
-            yield* settle(session.value.id, goal, "paused", "The server restarted while the goal was active")
+            yield* snapshot(session.value.id)
           }),
         { discard: true },
       )
@@ -531,9 +548,9 @@ export const Plugin = define({
                 text: continuation(resumed, ["The user resumed the goal."]),
                 metadata: { source: "goal", goalID: resumed.id },
               })
-              const ids = boundaries.get(input.sessionID)?.ids ?? new Set<SessionMessage.ID>()
-              ids.add(item.id)
-              boundaries.set(input.sessionID, { start: item.id, ids })
+              const prior = boundaries.get(input.sessionID) ?? { ids: new Set<SessionMessage.ID>(), localKickoff: false }
+              prior.ids.add(item.id)
+              boundaries.set(input.sessionID, { ...prior, start: item.id })
               return yield* write(input.sessionID, resumed)
             }
             if (control === "clear") {
@@ -549,16 +566,14 @@ export const Plugin = define({
               const start = boundaries.get(input.sessionID)?.start
               if (!start || !(yield* sessions.message({ sessionID: input.sessionID, messageID: start })))
                 return yield* Effect.fail(new Error("Wait for the goal to start before editing it."))
+              const batch = items(yield* ctx.storage.get(PREFIX + input.sessionID), input.sessionID, goal)
               const item = yield* ctx.session.synthetic({
                 sessionID: input.sessionID,
                 delivery: "steer",
                 text: `The user replaced the previous objective.\n${render(REMINDER, { objective: escape(objective) })}`,
                 metadata: { source: "goal", goalID: goal.id, goalEdit: true },
               })
-              const batch = edits.get(input.sessionID) ?? { base: goal, items: new Map<SessionMessage.ID, string>() }
-              batch.items.set(item.id, objective)
-              edits.set(input.sessionID, batch)
-              return
+              return yield* store(input.sessionID, goal, [...batch, { id: item.id, objective }])
             }
             if (text.length > MAX_OBJECTIVE)
               return yield* Effect.fail(
@@ -594,7 +609,7 @@ export const Plugin = define({
             const item = yield* attached
               ? ctx.session.prompt({ ...input.prompt, ...message })
               : ctx.session.synthetic({ ...message, description: `Goal: ${truncate(text, 120)}` })
-            boundaries.set(input.sessionID, { start: item.id, ids: new Set([item.id]) })
+            boundaries.set(input.sessionID, { start: item.id, ids: new Set([item.id]), localKickoff: true })
             yield* write(input.sessionID, created)
           }).pipe(locks.withLock(input.sessionID), Effect.asVoid),
       })
