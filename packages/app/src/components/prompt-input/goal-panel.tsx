@@ -50,6 +50,9 @@ export function GoalPanel(props: { id?: string }) {
                   <bdi dir="ltr">{[row.stage, row.model, row.variant, row.verdict, row.sessionID].join(" ")}</bdi>
                   <button type="button" class="underline" onClick={() => navigator.clipboard.writeText(row.sessionID).catch(failed)}>{language.t("ui.message.copy")} ID</button>
                   <a class="underline" href={sessionHref(ServerConnection.key(server().server), row.sessionID)}>{language.t("common.open")}</a>
+                  <Show when={row.verdict === "invalid" && row.reason}>
+                    <p dir="auto" class="basis-full whitespace-pre-wrap">{row.reason}</p>
+                  </Show>
                   <Show when={row.finding}>
                     <blockquote dir="auto" class="basis-full whitespace-pre-wrap border-s-2 ps-2">{row.finding}</blockquote>
                   </Show>

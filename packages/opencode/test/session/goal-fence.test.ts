@@ -2,6 +2,7 @@ import { expect, spyOn } from "bun:test"
 import { SessionCooperativePause } from "@opencode-ai/core/session/cooperative-pause"
 import { SessionHandoffRecovery } from "@opencode-ai/core/session/handoff-recovery"
 import { Deferred, Effect, Layer, Scope } from "effect"
+import { TestClock } from "effect/testing"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -132,7 +133,7 @@ it.instance("verification accepts live snapshots after Git initialization in a g
   expect(result.status, result.reason).toBe("complete")
 }), 10000)
 
-it.instance("a verifier that keeps investigating gets a verdict-only final step", () => Effect.gen(function* () {
+it.instance("a verifier can correct tool markup with the same evidence within its 20 steps", () => Effect.gen(function* () {
   const { llm, goals, start, id } = yield* setup()
   const dir = yield* TestInstance
   yield* llm.text("implemented")
@@ -142,6 +143,7 @@ it.instance("a verifier that keeps investigating gets a verdict-only final step"
       "read", { filePath: `${dir.directory}/opencode.json`, limit },
     )
   }
+  yield* llm.text('<｜DSML｜ calls><｜DSML｜ invoke name="bash"></｜DSML｜ invoke></｜DSML｜ calls>')
   for (const reason of ["verified", "confirmed"]) yield* llm.text(JSON.stringify({ verdict: "complete", reason }))
   yield* start
   const result = yield* pollWithTimeout(Effect.gen(function* () {
@@ -150,8 +152,76 @@ it.instance("a verifier that keeps investigating gets a verdict-only final step"
   }), "goal never settled", "20 seconds")
   expect(result.status, result.reason).toBe("complete")
   expect(result.history.map(row => row.verdict)).toEqual(["complete", "complete"])
-  expect((yield* llm.hits).filter(hit => hit.body.model === "deepseek-v4.1-flash")).toHaveLength(20)
+  const checks = (yield* llm.hits).filter(hit => hit.body.model === "deepseek-v4.1-flash")
+  expect(checks).toHaveLength(20)
+  for (const { body } of checks.slice(-2)) {
+    expect(body.tools ?? []).toHaveLength(0)
+    expect(JSON.stringify(body.messages)).toContain("opencode.json")
+  }
+  expect(JSON.stringify(checks[19].body.messages)).toContain("DSML")
 }), 25000)
+
+it.instance("only one tool-free format correction per reviewer before pausing", () => Effect.gen(function* () {
+  const { llm, goals, start, id } = yield* setup()
+  yield* llm.text("implemented")
+  yield* llm.text("not JSON")
+  yield* llm.push(reply().toolCalls())
+  yield* llm.text("not JSON")
+  yield* llm.text("still not JSON")
+  yield* llm.text("unexpected extra attempt")
+  yield* start
+  const result = yield* pollWithTimeout(Effect.gen(function* () {
+    const row = yield* goals.read(id)
+    if (row?.status === "paused") return row
+  }), "goal never paused", "8 seconds")
+  const checks = (yield* llm.hits).filter(hit => hit.body.model === "deepseek-v4.1-flash")
+  expect(checks.map(hit => !!hit.body.tools)).toEqual([true, false, true, false])
+  expect(result.failures).toBe(2)
+  expect(result.history.map(row => row.verdict)).toEqual(["invalid", "invalid"])
+  expect(result.history[0].reason).toContain("tool-calls")
+  expect(result.history[1].reason).toContain("JSON")
+}), 10000)
+
+it.instance("an inconclusive verdict does not get a format retry", () => Effect.gen(function* () {
+  const { llm, goals, start, id } = yield* setup()
+  yield* llm.text("implemented")
+  for (let n = 0; n < 2; n++) {
+    yield* llm.text(JSON.stringify({ verdict: "complete", reason: "uncertain", resolution: "inconclusive" }))
+  }
+  yield* start
+  const result = yield* pollWithTimeout(Effect.gen(function* () {
+    const row = yield* goals.read(id)
+    if (row?.status === "paused") return row
+  }), "goal never paused", "8 seconds")
+  expect(yield* llm.calls).toBe(3)
+  expect(result.history.map(row => row.verdict)).toEqual(["invalid", "invalid"])
+  expect(result.history[0].reason).toContain("inconclusive")
+}), 10000)
+
+it.instance("at eight minutes even a hanging investigation yields to a verdict within the ten-minute deadline", () => Effect.gen(function* () {
+  const { llm, goals, start, prompt, id } = yield* setup()
+  yield* llm.text("implemented")
+  yield* llm.hang
+  yield* llm.hang
+  yield* llm.hang
+  yield* Effect.gen(function* () {
+    const wait = (n: number) => llm.wait(n).pipe(Effect.timeout("5 seconds"), TestClock.withLive)
+    yield* start
+    yield* wait(2)
+    yield* TestClock.adjust("8 minutes")
+    yield* wait(3)
+    const row = yield* goals.read(id)
+    expect(row?.history).toHaveLength(1)
+    expect((yield* llm.hits)[2].body.tools ?? []).toHaveLength(0)
+    yield* TestClock.adjust("119 seconds")
+    expect(yield* llm.calls).toBe(3)
+    yield* TestClock.adjust("1 second")
+    yield* wait(4)
+    const result = yield* goals.read(id)
+    expect(result?.history.map(row => row.verdict)).toEqual(["invalid", "pending"])
+    expect(result?.history[0].reason).toContain("10 minutes")
+  }).pipe(Effect.provide(TestClock.layer()), Effect.ensuring(prompt.cancel(id)))
+}), 16000)
 
 it.instance("goal accepts owned automatic compaction continuation", () => Effect.gen(function* () {
   const { llm, goals, start, id } = yield* setup()

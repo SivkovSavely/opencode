@@ -46,7 +46,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
 import { decodeDataUrl } from "@/util/data-url"
-import { Cause, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { withInstanceActivity } from "@/effect/instance-registry"
 import { WorkspaceRef } from "@/effect/instance-ref"
@@ -69,7 +69,7 @@ import { SessionQueue } from "./queue"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
 import { SessionQueueTable } from "@opencode-ai/core/session/queue.sql"
 import { makeGoals, type Proposal, type Goal, type Review } from "./goal"
-import { checkpointInstructions, decide, overflow, request, settle } from "./goal-policy"
+import { checkpointInstructions, decide, overflow, parseVerdict, request, settle } from "./goal-policy"
 import { SessionControlRequestTable } from "@opencode-ai/core/session/control.sql"
 import { requireUnmanagedShell } from "@/util/managed-shell"
 import { ManagedCommand } from "@opencode-ai/core/managed-command"
@@ -96,6 +96,11 @@ const decodeQueueOrder = Schema.decodeUnknownOption(
 )
 const MAX_MCP_RESOURCE_BLOB_BYTES = 10 * 1024 * 1024
 const MAX_VERIFIER_STEPS = 20
+const VERIFIER_TIMEOUT = 10 * 60_000
+const VERDICT_RESERVE = 2 * 60_000
+type Verification = { review: Review; investigateUntil: number; steps: number; corrected?: boolean; interrupted?: MessageID }
+type GoalTurn = { sessionID: SessionID; target: SessionID; goal: Goal; proposal?: Proposal; verifier?: Verification }
+
 function hasManagedFileAttachment(parts: readonly { type: string; url?: string }[]) {
   return (
     ManagedWorkspace.profile &&
@@ -289,7 +294,7 @@ const layer = Layer.effect(
       edit: Deferred.makeUnsafe<void>(),
     })
     const goalTasks = new Map<string, ReturnType<typeof taskBarrier>>()
-    const executors = new Map<MessageID, { sessionID: SessionID; target: SessionID; goal: Goal; proposal?: Proposal }>()
+    const executors = new Map<MessageID, GoalTurn>()
     const cancelOwned = Effect.fnUntraced(function* (goal: Goal, verifierOnly = false) {
       const live = goal.running && executors.get(goal.running)
       if (!live || live.goal.epoch !== goal.epoch || (verifierOnly && live.target === live.sessionID)) return
@@ -3516,6 +3521,7 @@ const layer = Layer.effect(
             if (previousTask) unattendedTasks.set(lastUser.id, previousTask)
           }
           const goalTurn = executors.get(lastUser.id)
+          const verifier = goalTurn?.verifier
           if (goalTurn) {
             const active = yield* goals.read(goalTurn.sessionID)
             if (active?.status !== "active" || active.epoch !== goalTurn.goal.epoch || active.running !== goalTurn.goal.running) break
@@ -3553,8 +3559,11 @@ const layer = Layer.effect(
             lastAssistant &&
             (!lastAssistant.time.completed || ((agentInvestigation || interruptedToolNotice) && step === 0))
 
+          const correction = goalTurn?.verifier && lastAssistantMsg && lastAssistant?.parentID === lastUser.id && !hasToolCalls
+            ? verdictCorrection(goalTurn.verifier, goalTurn.goal.tree, lastAssistantMsg)
+            : undefined
           if (
-            lastAssistant?.finish &&
+            lastAssistant?.finish && !correction && verifier?.interrupted !== lastAssistant.id &&
             (isStructuredOutputComplete(lastAssistant) ||
               (!["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)) &&
             !interruptedAssistant &&
@@ -3635,8 +3644,11 @@ const layer = Layer.effect(
                 variant: action.selection.variant,
               },
             }
-          const verifier = goalTurn && goalTurn.target !== goalTurn.sessionID
-          if (verifier && step >= MAX_VERIFIER_STEPS) throw new Error("Verifier step limit reached")
+          if (verifier?.corrected) break
+          if (verifier && verifier.steps >= MAX_VERIFIER_STEPS) {
+            verifier.review.reason = `Verifier reached the ${MAX_VERIFIER_STEPS}-step limit without a verdict.`
+            break
+          }
           step++
           if (step === 1 && process.env.OPENCODE_MANAGED_PROFILE !== "1")
             yield* title({
@@ -3715,7 +3727,6 @@ const layer = Layer.effect(
           }
           const maxSteps = agent.steps ?? Infinity
           const isLastStep = step >= maxSteps
-          const verdictOnly = verifier && (isLastStep || step === MAX_VERIFIER_STEPS)
           msgs = yield* SessionReminders.apply({ messages: msgs, agent, session }).pipe(
             Effect.provideService(RuntimeFlags.Service, flags),
             Effect.provideService(FSUtil.Service, fsys),
@@ -3956,7 +3967,6 @@ const layer = Layer.effect(
               )
             }
             const format = lastUser.format ?? { type: "text" as const }
-            if (verdictOnly) system.push("Final verification step. No more tools. Return only the requested JSON verdict based on the evidence gathered. Do not claim completion without proof.")
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
             // Preparation can yield for plugins or system context. Admit the provider
             // turn only now, serialized with pause admission, before persisting its assistant.
@@ -4038,7 +4048,15 @@ const layer = Layer.effect(
             if (executor?.proposal) {
               yield* goals.change(sessionID, old => old?.epoch === executor.goal.epoch && old.status === "active" && old.running === executor.goal.running ? {...old, proposal:executor.proposal} : undefined)
             }
-            const result = yield* handle
+            // Reserve one step for a verdict and one for a single format correction, even across compaction.
+            const remaining = verifier ? verifier.investigateUntil - (yield* Clock.currentTimeMillis) : Infinity
+            if (verifier) {
+              verifier.steps++
+              if (correction) verifier.corrected = true
+            }
+            const verdictOnly = verifier && (isLastStep || verifier.steps >= MAX_VERIFIER_STEPS - 1 || remaining <= 0 || !!correction)
+            if (verdictOnly) system.push("Final verification step. No more tools. Return only the requested JSON verdict based on the evidence gathered. Do not claim completion without proof.")
+            const run = handle
               .process({
                 user: lastUser,
                 agent,
@@ -4049,6 +4067,7 @@ const layer = Layer.effect(
                 messages: [
                   ...modelMsgs,
                   ...notifications.map((content) => ({ role: "user" as const, content })),
+                  ...(correction ? [{ role: "user" as const, content: `Correct the previous response: ${correction} Return only the requested JSON object using existing evidence. No tool calls or markup.` }] : []),
                   ...(isLastStep && !verdictOnly ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
                 ],
                 tools: verdictOnly ? {} : tools,
@@ -4064,9 +4083,14 @@ const layer = Layer.effect(
                         SessionHandoffControl.unsupportedDispatch(database, action).pipe(Effect.orDie),
                     }
                   : {}),
-                toolChoice: format.type === "json_schema" ? "required" : undefined,
+                toolChoice: verdictOnly ? "none" : format.type === "json_schema" ? "required" : undefined,
               })
               .pipe(RuntimeLifecycle.withRecoveryPhase("provider-turn"))
+            const result = verifier && !verdictOnly ? Option.getOrUndefined(yield* run.pipe(Effect.timeoutOption(remaining))) : yield* run
+            if (verifier && !result) {
+              verifier.interrupted = msg.id
+              return "continue" as const
+            }
 
             if (structured !== undefined) {
               handle.message.structured = structured
@@ -4400,6 +4424,15 @@ const layer = Layer.effect(
       if ((info.variant ?? "default") !== variant) return `expected variant ${variant}`
     }
 
+    // Keep a format correction in the same child, with the original evidence and no new vote.
+    function verdictCorrection(verifier: Verification, tree: string | undefined, result: SessionV1.WithParts) {
+      if (verifier.corrected || verifier.steps >= MAX_VERIFIER_STEPS || verifier.interrupted === result.info.id) return
+      if (turnProblem(result, verifier.review.model, verifier.review.variant)) return
+      if (result.parts.findLast(p => p.type === "step-finish")?.snapshot !== tree) return
+      const decision = parseVerdict(result.parts.flatMap(p => p.type === "text" ? [p.text] : []).join("\n"))
+      if (typeof decision === "string") return decision
+    }
+
     const snapshotMatches = Effect.fnUntraced(function* (candidate?: string, verifier?: string) {
       if (candidate !== verifier) return false
       const ctx = yield* InstanceState.context
@@ -4467,12 +4500,13 @@ const layer = Layer.effect(
           if (!(yield* idle())) return false
         }
       })
-      const turn = Effect.fnUntraced(function* (id: SessionID, model: string, variant: string, text: string) {
+      const turn = Effect.fnUntraced(function* (id: SessionID, model: string, variant: string, text: string, review?: Review) {
+        const verifier = review && { review, steps: 0, investigateUntil: (yield* Clock.currentTimeMillis) + VERIFIER_TIMEOUT - VERDICT_RESERVE }
         const messageID = MessageID.ascending()
         goal.running = messageID
         goal.proposal = undefined
         if (!(yield* save())) return
-        const executor: {sessionID: SessionID; target: SessionID; goal: Goal; proposal?: Proposal} = {sessionID, target:id, goal}
+        const executor: GoalTurn = {sessionID, target:id, goal, verifier}
         executors.set(messageID, executor)
         const result = yield* prompt({sessionID: id, messageID, agent: goal.agent, model: Provider.parseModel(model), variant, parts: [{type: "text", text, synthetic: true}]}, {goal:true}).pipe(
           // Automatic compaction transfers the executor to a new synthetic parent.
@@ -4482,7 +4516,11 @@ const layer = Layer.effect(
             for (const [key, active] of executors) if (active === executor) executors.delete(key)
           })),
         )
-        if (turnProblem(result, model, variant)) return
+        const problem = turnProblem(result, model, variant)
+        if (problem) {
+          if (review) review.reason ??= problem
+          return
+        }
         const finish = result.parts.findLast(p => p.type === "step-finish")
         return {proposal: executor.proposal, tree:finish?.snapshot, text: result.parts.flatMap(p => p.type === "text" ? [p.text] : []).join("\n")}
       })
@@ -4508,13 +4546,18 @@ const layer = Layer.effect(
           ]})
           const review: Review = {stage, sessionID: child.id, model: stage === "first" ? "opencode-go/deepseek-v4.1-flash" : stage === "blind" ? goal.model : "opencode-go/glm-5.3-flash", variant: stage === "blind" ? goal.variant : "high", verdict: "pending"}
           goal.history.push(review)
-          const response = yield* turn(child.id, review.model, review.variant, verification).pipe(
-            Effect.timeoutOption("5 minutes"),
-            Effect.flatMap(value => Option.isSome(value) ? Effect.succeed(value.value) : state.cancel(child.id).pipe(Effect.as(undefined))),
+          const response = yield* turn(child.id, review.model, review.variant, verification, review).pipe(
+            Effect.timeoutOption(VERIFIER_TIMEOUT),
+            Effect.flatMap(value => {
+              if (Option.isSome(value)) return Effect.succeed(value.value)
+              review.reason = "Verifier timed out after 10 minutes."
+              return state.cancel(child.id).pipe(Effect.as(undefined))
+            }),
             Effect.exit,
           )
           if (!(yield* idle())) return
           const result = Exit.isSuccess(response) ? response.value : undefined
+          if (!result) review.reason ??= "Verifier execution failed before returning a verdict."
           if (result && !(yield* snapshotMatches(goal.tree, result.tree))) {
             invalidate(goal, review)
           } else decide(goal, review, result?.text ?? "")

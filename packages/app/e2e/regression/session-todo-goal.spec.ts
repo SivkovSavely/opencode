@@ -13,6 +13,37 @@ const todos = Array.from({ length: 18 }, (_, i) => ({
 }))
 
 for (const v2 of [false, true]) {
+  test(`goal history shows reasons only on their invalid reviews (${v2 ? "v2" : "legacy"})`, async ({ page }) => {
+    const goal = {
+      objective: "Ship the release",
+      status: "active",
+      history: [
+        { stage: 1, model: "test", verdict: "invalid", sessionID: "ses_old" },
+        { stage: 2, model: "test", verdict: "invalid", sessionID: "ses_empty", reason: "Empty response" },
+        { stage: 3, model: "test", verdict: "invalid", sessionID: "ses_bad", reason: "Malformed verdict" },
+        { stage: 4, model: "test", verdict: "failed", sessionID: "ses_check", reason: "Reviewer rationale" },
+      ],
+    }
+    await openComposer(page, v2, {
+      routes: () => page.route(
+        (url) => url.pathname === `/session/${sessionID}/command`,
+        (route) => route.fulfill({
+          headers: { "access-control-allow-origin": "*" },
+          json: { parts: [{ type: "text", text: JSON.stringify(goal) }] },
+        }),
+      ),
+    })
+
+    const panel = page.locator('[data-component="session-prompt-dock"] section').filter({ hasText: goal.objective })
+    await panel.getByText("History", { exact: true }).click()
+    const rows = panel.locator("details > div")
+    await expect(rows.filter({ hasText: "ses_old" })).toBeVisible()
+    await expect(rows.filter({ hasText: "ses_empty" }).getByText("Empty response", { exact: true })).toBeVisible()
+    await expect(rows.filter({ hasText: "ses_bad" }).getByText("Malformed verdict", { exact: true })).toBeVisible()
+    await expect(rows.filter({ hasText: "ses_check" })).toBeVisible()
+    await expect(panel).not.toContainText("Reviewer rationale")
+  })
+
   test(`expanded todos scroll clear of goal history (${v2 ? "v2" : "legacy"})`, async ({ page }) => {
     const goal = {
       objective: "Ship the release.\nCheck the deployment report.",

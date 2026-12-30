@@ -17,13 +17,22 @@ const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
   resolution: Schema.optional(Schema.Literals(["refuted", "upheld", "reconciled", "inconclusive"])),
 })))
 
-function parseVerdict(text: string) {
-  if (text.length > maxVerdict) return
+// Only format errors get a correction. Missing proof or an inconclusive vote
+// must still go through the normal decision policy.
+export function parseVerdict(text: string) {
+  if (text.length > maxVerdict) return `Verdict exceeds ${maxVerdict} characters.`
+  if (!text.trim()) return "No JSON verdict returned."
   const value = Option.getOrUndefined(decode(text))
-  if (!value) return
+  if (!value) return "Expected one JSON verdict with a valid verdict, reason and field types."
   const { findingId, ...decision } = value
-  if (findingId !== undefined && decision.finding !== undefined && findingId.trim() !== decision.finding.trim()) return
-  return { ...decision, finding: decision.finding ?? findingId }
+  if (findingId !== undefined && decision.finding !== undefined && findingId.trim() !== decision.finding.trim())
+    return "Verdict contains conflicting finding and findingId values."
+  const finding = (decision.finding ?? findingId)?.trim()
+  const action = decision.action?.trim()
+  if (!decision.reason.trim()) return "Missing verdict reason."
+  if (decision.verdict === "continue" && (!action || !finding || action === finding))
+    return "A continue verdict requires a finding and a distinct action."
+  return { ...decision, finding, action }
 }
 
 type State = Goal & { trees?: string[]; claims?: string[]; hashedClaims?: boolean; checking?: boolean; incompleteEvidence?: boolean; stale?: boolean }
@@ -209,6 +218,7 @@ export function decide(goal: State, review: Review, text: string | { stale: true
   const prepared = prepare(goal)
   if (prepared.prompt === overflow) {
     review.verdict = "invalid"
+    review.reason = overflow
     return pause(goal, overflow)
   }
   if (typeof text !== "string") {
@@ -223,22 +233,30 @@ export function decide(goal: State, review: Review, text: string | { stale: true
     if (repeated) pause(goal, "Worktree repeatedly changed during verification")
     return
   }
-  const decision = parseVerdict(text)
   const votes = goal.votes ??= []
   const adjudicate = review.stage === "adjudication"
-  const action = decision?.action?.trim()
-  const finding = decision?.finding?.trim()
-  const resolution = decision?.resolution
   if (review.stage !== goal.stage || votes.length !== ["first", "blind", "adjudication"].indexOf(review.stage))
     return pause(goal, "Missing or stale voter state")
-  if (goal.checking) {
-    goal.checking = false
-    const audit = decision?.audit?.trim()
-    if (decision?.verdict !== "continue" || !decision.reason.trim() || !audit || !finding || !action || action === finding ||
-        goal.history.some(row => row.audit === audit) || goal.claims?.includes(goal.hashedClaims ? fingerprint(audit) : audit)) {
-      review.verdict = "invalid"
+  function invalid(reason: string) {
+    review.verdict = "invalid"
+    review.reason = reason
+    if (goal.checking) {
+      goal.checking = false
       return pause(goal, `No verified progress: audit missing, invalid or repeated after ${tracking(goal)}`)
     }
+    if (++goal.failures >= 2 || adjudicate) pause(goal, "No conclusive verification")
+  }
+  const decision = parseVerdict(text)
+  if (typeof decision === "string") return invalid(review.reason ?? decision)
+  const action = decision.action
+  const finding = decision.finding
+  const resolution = decision.resolution
+  if (goal.checking) {
+    const audit = decision.audit?.trim()
+    if (decision.verdict !== "continue" || !audit) return invalid("Expected a continue verdict with an independent progress audit.")
+    if (goal.history.some(row => row.audit === audit) || goal.claims?.includes(goal.hashedClaims ? fingerprint(audit) : audit))
+      return invalid("Progress audit repeated a previous audit or claim.")
+    goal.checking = false
     Object.assign(review, {verdict:"progress", audit, finding, action, reason: decision.reason})
     goal.stale = false
     goal.stalled = 0
@@ -247,14 +265,14 @@ export function decide(goal: State, review: Review, text: string | { stale: true
     goal.stage = "executor"
     return
   }
-  if (!decision?.reason.trim() || resolution === "inconclusive" ||
-      (decision.verdict === "complete" && prepared.incomplete && !hasProof(decision.gapProof)) ||
-      (decision.verdict === "continue" && (!action || !finding || action === finding)) ||
-      (adjudicate && (!decision.audit?.trim() || finding !== (goal.dispute ?? "conflicting terminal verdicts") ||
-        (goal.dispute ? resolution !== "refuted" && resolution !== "upheld" : resolution !== "reconciled")))) {
-    review.verdict = "invalid"
-    if (++goal.failures >= 2 || adjudicate) pause(goal, "No conclusive verification")
-    return
+  if (resolution === "inconclusive") return invalid("Verifier reported an inconclusive resolution.")
+  if (decision.verdict === "complete" && prepared.incomplete && !hasProof(decision.gapProof))
+    return invalid("Incomplete evidence requires gapProof with source, check and result.")
+  if (adjudicate) {
+    if (!decision.audit?.trim()) return invalid("Missing adjudication audit.")
+    if (finding !== (goal.dispute ?? "conflicting terminal verdicts")) return invalid("Adjudication finding does not match the dispute.")
+    if (goal.dispute ? resolution !== "refuted" && resolution !== "upheld" : resolution !== "reconciled")
+      return invalid("Missing or invalid dispute resolution.")
   }
   goal.failures = 0
   Object.assign(review, decision, {finding, action: decision.verdict === "continue" ? action : undefined})

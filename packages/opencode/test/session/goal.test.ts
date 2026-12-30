@@ -64,6 +64,7 @@ test("conflicting finding IDs cannot send guidance to the executor", () => {
   settle(goal, { text: "ready" })
   review(goal, { ...objection, findingId: "different" })
   expect(goal.history[0].verdict).toBe("invalid")
+  expect(goal.history[0].reason).toContain("conflicting")
   expect(goal.ledger).toHaveLength(0)
   expect(goal.feedback).toBeUndefined()
 })
@@ -285,6 +286,7 @@ test("two assertions cannot complete an excerpt with a missing middle failure", 
   expect(request(goal)).toContain("Evidence is incomplete")
   for (let i = 0; i < 2; i++) review(goal, { verdict: "complete", reason: "verified", evidence: "visible tail" })
   expect(goal.status).toBe("paused")
+  expect(goal.history[1].reason).toContain("gapProof")
   expect(goal.votes).toHaveLength(0)
 })
 
@@ -435,6 +437,7 @@ for (const [resolution, action] of [["refuted", "Document the parser API"], ["up
 test("goal inconclusive C cannot vote or trigger a fourth reviewer", () => {
   const goal = disputed()
   review(goal, {...audit, verdict: "complete", resolution: "inconclusive"})
+  expect(goal.history.at(-1)?.reason).toContain("inconclusive")
   expect(goal.votes).toHaveLength(2)
   expect(goal.status).toBe("paused")
   expect(goal.history).toHaveLength(4)
@@ -587,6 +590,7 @@ for (const replay of ["progress", "audit"]) {
     if (replay === "audit") {
       review(goal, { ...objection, audit: "result 0" })
       expect(goal.history.at(-1)?.verdict).toBe("invalid")
+      expect(goal.history.at(-1)?.reason).toContain("repeated")
     }
     expect(goal.status).toBe("paused")
   })

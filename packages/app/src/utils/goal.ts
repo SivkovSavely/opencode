@@ -12,6 +12,7 @@ const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
     model: Schema.String,
     variant: Schema.optional(Schema.NullOr(Schema.String)),
     verdict: Schema.String,
+    reason: Schema.optional(Schema.String),
     finding: Schema.optional(Schema.String),
     resolution: Schema.optional(Schema.String),
     sessionID: Schema.String,
