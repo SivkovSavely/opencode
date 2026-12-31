@@ -115,8 +115,12 @@ does not override either decision. Exhausted retry schedules bypass the hook.
 
 ## Offline verification
 
-From `personal-plugins`, run `node --test */*.test.js` for the isolated
-plugin and fixture suites. The fixtures exercise command behavior, not
+From `personal-plugins`, run `node --test */*.test.js */*.test.mjs` for the isolated
+plugin and fixture suites. Use Node with TypeScript stripping (verified on
+Node 26) in this checkout. The quota suite passes synthetic HTTP headers
+through Core's reset helper and invokes the plugin hook without calling a
+provider. These checks cover
+command behavior, not
 actual host loading, rendering or server RPC integration. The separate
 [database checks](../personal-tools/db-preflight/README.md) use synthetic
 fixtures when run with `node --test` from `personal-tools/db-preflight`.
