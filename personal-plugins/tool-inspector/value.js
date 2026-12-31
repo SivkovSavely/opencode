@@ -1,4 +1,13 @@
+export function expandBoth(options) {
+  return options?.expandBoth === true
+}
+
 export function disclosure(part, side) {
+  if (side === "both") {
+    const request = disclosure(part, "request")
+    const result = disclosure(part, "response")
+    return (pretty) => `Request\n${request(pretty)}\n\nResponse\n${result(pretty)}`
+  }
   let partial
   return (pretty) => {
     const state = part.state

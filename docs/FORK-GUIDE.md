@@ -84,7 +84,7 @@ below span `c17c80f99a` through `0a90ee9921` inclusive.
 | `f246dfac6c` | Partial | Worktree removal exists; linked-session archival not established. |
 | `937368c8bc` | Unverified | Inactive-session startup loading in Rune. |
 | `6961c118c1` | Adapted | Bun and Node CLI builds embed Git HEAD for `experimental.buildInfo.get`. The stock `/api/info` response stays unchanged. |
-| `b92b8f4d43` | Partial | Tool Inspector requires explicit reveal, not automatic expansion. |
+| `b92b8f4d43` | Partial | TUI Tool Inspector offers **Reveal both** and opt-in `expandBoth` on selection. Rune still requires explicit reveal. |
 | `78105cd35c` | Implemented | Caller model and variant inheritance in `session-control.ts`. |
 | `35179faaa2` | Partial | `65ea9d4fb1` adds cached single-line labels, not project avatars. |
 | `fd52eb711d` | Implemented | `d738418319` adds conditional resume guidance for preserved child IDs. |

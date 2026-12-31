@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createSignal } from "solid-js"
-import { disclosure } from "./value.js"
+import { disclosure, expandBoth } from "./value.js"
 
 export default Plugin.define({
   id: "tool-inspector",
@@ -26,13 +26,16 @@ export default Plugin.define({
       if (index === undefined || session() !== id) return
       const part = calls[index]
       const title = `#${index + 1} ${part.name}`
-      const side = await dialog.select<"request" | "response">({
-        title,
-        options: [
-          { title: "Reveal request", value: "request" },
-          { title: "Reveal response", value: "response" },
-        ],
-      })
+      const side = expandBoth(ctx.options)
+        ? "both"
+        : await dialog.select<"request" | "response" | "both">({
+            title,
+            options: [
+              { title: "Reveal request", value: "request" },
+              { title: "Reveal response", value: "response" },
+              { title: "Reveal both", value: "both" },
+            ],
+          })
       if (!side || session() !== id) return
 
       dialog.show(() => {

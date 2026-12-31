@@ -1,6 +1,21 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { disclosure, renderValue } from "./value.js"
+import { disclosure, expandBoth, renderValue } from "./value.js"
+
+test("only boolean true skips side selection", () => {
+  for (const options of [undefined, {}, { expandBoth: false }, { expandBoth: "true" }, { expandBoth: 1 }])
+    assert.equal(expandBoth(options), false)
+  assert.equal(expandBoth({ expandBoth: true }), true)
+})
+
+test("both keeps partial input through failure and formats the response independently", () => {
+  const part = call({ status: "streaming", input: '{"x":' })
+  const show = disclosure(part, "both")
+  assert.equal(show(false), 'Request\n{"x":\n\nResponse\nResponse pending')
+  part.state = { status: "error", input: {}, error: { message: "failed" } }
+  assert.equal(show(true), 'Request\n{"x":\n\nResponse\n{\n  "message": "failed"\n}')
+  assert.equal(show(false), 'Request\n{"x":\n\nResponse\n{"message":"failed"}')
+})
 
 test("only the open request retains partial input discarded on failure", () => {
   const part = call({ status: "streaming", input: '{"x":' })
