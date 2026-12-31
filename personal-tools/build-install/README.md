@@ -19,7 +19,8 @@ skips the web bundle and explicit dependency installation but may populate
 caches or download build assets. The release plus eight HEAD digits is a
 build label, not a signature or proof of a clean checkout.
 
-Only the artifact's `--version` check runs with a cleared environment, a
+The revision lookup ignores inherited Git overrides and uses this checkout's
+`.git`, including in linked worktrees. The artifact's `--version` check uses a cleared environment, a
 fixed system PATH and private working, home, temporary and XDG directories.
 It does not inherit `OPENCODE_DB` or caller credentials. This is not a
 sandbox. The build itself uses the caller's environment.

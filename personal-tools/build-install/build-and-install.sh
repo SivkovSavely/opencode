@@ -19,7 +19,7 @@ install_dir=$(realpath -m -- "${HOME:?}/.local/bin")
 root=$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../..")
 release=$(bun -e 'console.log((await Bun.file(process.argv[1]).json()).version)' "$root/packages/cli/package.json")
 [[ $release =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "Invalid release: $release"
-commit=$(git -C "$root" rev-parse --short=8 HEAD)
+commit=$(/usr/bin/env -i PATH="$PATH" git -C "$root" --git-dir=.git rev-parse --short=8 HEAD)
 [[ $commit =~ ^[0-9a-f]{8,}$ ]] || die "Invalid revision: $commit"
 version="$release+${commit:0:8}"
 

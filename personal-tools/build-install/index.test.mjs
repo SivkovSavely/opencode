@@ -25,7 +25,8 @@ function fixture(t, fault = "") {
     writeFileSync(`${root}/${name}`, `#!/bin/bash\nset -eu\n${body}\n`, { mode: 0o755 })
   }
   stub("node", "exit 127")
-  stub("git", `[[ "$*" == "-C \${HOME%/*} rev-parse --short=8 HEAD" ]]
+  stub("git", `[[ -z \${GIT_DIR+x} && -z \${GIT_WORK_TREE+x} && -z \${GIT_COMMON_DIR+x} ]]
+[[ "$*" == "-C \${0%/*} --git-dir=.git rev-parse --short=8 HEAD" ]]
 echo a123bc45f`)
   stub("bun", `echo "$*" >> "\${HOME%/*}/calls"
 if [[ $1 == -e ]]; then
@@ -121,6 +122,14 @@ test("headless builds use fresh output, verify and retain the artifact without i
   for (const path of paths) assert.ok(existsSync(path))
   assert.ok(existsSync(`${f.root}/probed`))
   assert.deepEqual(readdirSync(f.home), [])
+})
+
+test("version uses the build checkout despite inherited Git overrides", (t) => {
+  const f = fixture(t)
+  Object.assign(f.env, { GIT_DIR: "/wrong", GIT_WORK_TREE: "/wrong", GIT_COMMON_DIR: "/wrong" })
+  const result = f.run("--build-only")
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /9\.4\.1\+a123bc45/)
 })
 
 test("install refuses a missing destination directory", (t) => {
