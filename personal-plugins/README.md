@@ -1,5 +1,7 @@
 # Personal plugins for OpenCode v2.6.7
 
+See the [fork guide](../docs/FORK-GUIDE.md) for a TUI and Rune command comparison and migration limits.
+
 ## Built-in goal editing
 
 Use `/goal edit <objective>` to replace an active goal's objective without

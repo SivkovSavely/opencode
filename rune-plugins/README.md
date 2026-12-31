@@ -1,5 +1,7 @@
 # Rune desktop panels
 
+See the [fork guide](../docs/FORK-GUIDE.md) for corresponding TUI commands and migration limits.
+
 Use a desktop host supporting plugin contract `1.22`. Choose one loading method:
 
 - **One launch:** Start Rune with `--plugin-dir /absolute/path/to/rune-plugins` for all panels, or point it at one child directory. This skips trust prompts, so use only reviewed code.
