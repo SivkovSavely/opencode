@@ -124,6 +124,14 @@ below span `c17c80f99a` through `0a90ee9921` inclusive.
 
 ## Limits before switching from V1
 
+For Linux x86-64, use the [headless build helper](../personal-tools/build-install/README.md)
+with `--build-only` first. Compare the candidate's version suffix with the
+first eight digits of the build checkout's HEAD. After a separately managed
+restart, check the responding server's full revision with `/server-version`
+or the Rune Server Version panel. Replacing the executable does not restart
+an existing process. An unavailable revision does not confirm an upgrade.
+The helper does not back up the old binary or migrate the database.
+
 F034 converts only synthetic, settled plain-text root conversations. Native
 import/export rehearsal is blocked by missing workspace dependencies. F026
 refuses 40 known fork table names, but cannot prove a database is compatible.
