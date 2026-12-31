@@ -67,6 +67,12 @@ module.exports = plugin.defineWindow((ctx) => {
                 panel.Refresh();
             }
 
+            function disclose(selected, request, response) {
+                if (!valid(state)) return;
+                current = { ...state, selected, request, response };
+                panel.Refresh();
+            }
+
             const rows = [
                 ui.button({ key: "load", text: "Load latest 20 messages", disabled: state.phase === "loading", onPress: load }),
                 ui.button({ key: "clear", text: "Clear snapshot", disabled: state.phase === "idle", onPress: invalidate }),
@@ -79,18 +85,24 @@ module.exports = plugin.defineWindow((ctx) => {
                 const { status, input, content, error } = call.state;
                 rows.push(ui.button({
                     key: `call-${index}`,
-                    text: `${open ? "Hide" : "Reveal"} ${index + 1}. ${call.name} (${status})`,
-                    onPress() {
-                        if (!valid(state)) return;
-                        current = { ...state, selected: open ? null : index };
-                        panel.Refresh();
-                    },
+                    text: `${open ? "Hide both" : "Reveal both"}: ${index + 1}. ${call.name} (${status})`,
+                    onPress: () => disclose(open ? null : index, !open, !open),
                 }));
                 if (!open) continue;
-                rows.push(ui.text(status === "streaming" ? "Request (partial)" : "Request"));
-                rows.push(ui.text(JSON.stringify(input, null, 2) ?? "Unavailable"));
-                rows.push(ui.text("Response"));
-                rows.push(ui.text(content === undefined && error === undefined ? "Unavailable" : JSON.stringify({ content, error }, null, 2)));
+                rows.push(ui.button({
+                    key: `request-${index}`,
+                    text: `${state.request ? "Collapse" : "Expand"} request${status === "streaming" ? " (partial)" : ""}`,
+                    onPress: () => disclose(index, !state.request, state.response),
+                }));
+                if (state.request) rows.push(ui.text(JSON.stringify(input, null, 2) ?? "Unavailable"));
+                rows.push(ui.button({
+                    key: `response-${index}`,
+                    text: `${state.response ? "Collapse" : "Expand"} response`,
+                    onPress: () => disclose(index, state.request, !state.response),
+                }));
+                if (state.response) {
+                    rows.push(ui.text(content === undefined && error === undefined ? "Unavailable" : JSON.stringify({ content, error }, null, 2)));
+                }
             }
             return ui.col({ scrollY: true, scrollX: true, pad: 12, gap: 8 }, rows);
         },

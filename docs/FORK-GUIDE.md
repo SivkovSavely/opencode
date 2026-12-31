@@ -31,7 +31,7 @@ not load a Rune panel or enable the corresponding server plugin.
 | Find a child | `/subagent-search` | Subagent Search | Rune searches by title or ID across up to 200 recent unarchived sessions on this server. It rechecks ancestry before opening a child. Results can be partial. |
 | Inspect pending input | `/queue` | Pending Inbox | Read-only. Rune shows shortened previews oldest first. Previews may expose prompt text. |
 | Manage pending user prompts | `/queues` | No panel | Switch between queue and steer or request cancellation before delivery. Steering may wake the session. |
-| Inspect a tool call | Command palette, **Inspect loaded tool call** | Tool Inspector | Rune loads the latest 20 messages. **Reveal** can expose secrets in inputs, results and errors. Use **Clear snapshot** before switching panels. |
+| Inspect a tool call | Command palette, **Inspect loaded tool call** | Tool Inspector | Rune loads the latest 20 messages. **Reveal both** can expose secrets in inputs, results and errors. Use **Clear snapshot** before switching panels. |
 | Search shell output | `/shellgrep` | Shellgrep | Rune searches up to 10 running shells in this session, first 64 KiB each, 50 matches total. It never runs or cancels commands. |
 | Shorten a retry delay | `/retry-now` | Retry Now | The built-in `retry-now` RPC releases an active delay without resubmitting the prompt. |
 | Exclude or restore a sent file | `/attachment-context` | Attachment Context | Rune lists files from the latest 20 user messages. The built-in `experimental.attachmentContext` RPC affects future requests only, not history, prior transmissions or existing summaries. |
@@ -84,7 +84,7 @@ below span `c17c80f99a` through `0a90ee9921` inclusive.
 | `f246dfac6c` | Partial | Worktree removal exists; linked-session archival not established. |
 | `937368c8bc` | Unverified | Inactive-session startup loading in Rune. |
 | `6961c118c1` | Adapted | Bun and Node CLI builds embed Git HEAD for `experimental.buildInfo.get`. The stock `/api/info` response stays unchanged. |
-| `b92b8f4d43` | Partial | TUI Tool Inspector offers **Reveal both** and opt-in `expandBoth` on selection. Rune still requires explicit reveal. |
+| `b92b8f4d43` | Partial | Both inspectors offer **Reveal both**. Rune lets you collapse each side independently. Only the TUI supports opt-in `expandBoth` on selection. |
 | `78105cd35c` | Implemented | Caller model and variant inheritance in `session-control.ts`. |
 | `35179faaa2` | Partial | `65ea9d4fb1` adds cached single-line labels, not project avatars. |
 | `fd52eb711d` | Implemented | `d738418319` adds conditional resume guidance for preserved child IDs. |

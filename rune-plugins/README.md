@@ -23,7 +23,7 @@ does not require granting `network` or `server-write`.
 | Shellgrep | Search output from up to 10 running shells in the current session, up to 64 KiB each and 50 matches total. Results may contain sensitive text. This panel never runs or cancels commands. |
 | Subagent Search | Search recent descendants by title or session ID on the current server. The panel rechecks ancestry before display and again before opening a child. Results can be partial. If verification fails when opening, search again to refresh the list. |
 | Transcript Search | Enter a literal phrase to search user and assistant text on the current server. Scans up to 20 recent nonarchived root sessions and 30 messages per session, skipping reverted sessions. Results open the session, not the exact message. Excerpts may contain sensitive text. |
-| Tool Inspector | Loads a snapshot of the latest 20 messages. **Reveal** shows tool inputs, responses and errors, which may contain secrets. |
+| Tool Inspector | Loads the latest 20 messages with payloads hidden. **Reveal both** shows one call's request and response. Hide either side independently or use **Hide both**. Inputs, results and errors may contain secrets. |
 | Retry Now | Releases an active retry delay without resubmitting the prompt. Requires the server's built-in `retry-now` RPC, not a separate plugin. |
 | DCP Context | Shows saved DCP statistics and last reported token usage. It neither prunes context nor measures live usage. |
 
