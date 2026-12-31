@@ -30,6 +30,9 @@ running that component. Remove an entry to opt out.
 ## TUI: `cli.json`
 
 Use package directories. The TUI resolves each package's `./tui` export.
+Queue and Tool Inspector use the host's `solid-js` runtime. Tool Inspector
+also needs TSX loading and `@opencode/plugin/tui`. Run them through the TUI,
+not as standalone Node scripts.
 
 ```json
 {
@@ -85,3 +88,13 @@ Use directories. DCP exports `./server`; the other entries resolve to `index.js`
 - Enable DCP in **both files**. It only displays existing snapshots for sessions in the current location; it neither prunes nor measures live usage. The Linux server reads files up to 8 MiB from `$XDG_DATA_HOME/opencode/storage/plugin/dcp/<sessionID>.json` (`XDG_DATA_HOME` defaults to `~/.local/share`).
 
 Do not register `managed-workqueue`, `queue/solid.fixture.js` or `*.test.js`. They are fixtures and tests, not plugin entry points.
+
+## Offline verification
+
+From `personal-plugins`, run `node --test */*.test.js` for the isolated
+plugin and fixture suites. The fixtures exercise command behavior, not
+actual host loading, rendering or server RPC integration. The separate
+[database checks](../personal-tools/db-preflight/README.md) use synthetic
+fixtures when run with `node --test` from `personal-tools/db-preflight`.
+The native Bun round-trip spec requires workspace dependencies and is not
+part of that Node run.
