@@ -2,13 +2,14 @@
 
 Use a desktop host supporting plugin contract `1.22`. Choose one loading method:
 
-- **One launch:** Start Rune with `--plugin-dir /absolute/path/to/rune-plugins` for all five panels, or point it at one child directory. This skips trust prompts, so use only reviewed code.
+- **One launch:** Start Rune with `--plugin-dir /absolute/path/to/rune-plugins` for all panels, or point it at one child directory. This skips trust prompts, so use only reviewed code.
 - **Persistent:** Copy each wanted directory directly into `~/.config/opencode/plugins/` (or `$OPENCODE_CONFIG_DIR/plugins/` when set). Keep `plugin.toml` and `init.js` together, e.g. `plugins/inbox/plugin.toml`. Restart Rune and review any trust prompts.
 
-Open a session, select a panel from the launcher, then use **Refresh** or **Load latest 20 messages**. Only Retry Now and DCP Context request `server-rpc`; the others declare no privileged capabilities.
+Open a session, select a panel from the launcher, then refresh it. Attachment Context, Retry Now and DCP Context request `server-rpc`; the others declare no privileged capabilities.
 
 | Panel | What it does |
 | --- | --- |
+| Attachment Context | Exclude or restore individual files from the latest 20 user messages. Requires the built-in `experimental.attachmentContext` RPC. Refresh can fetch file data but displays only labels. Changes affect future requests, not history, existing summaries or prior transmissions. |
 | Bookmarks | Saves root sessions locally in `bookmarks.json` and reopens them across projects on the same server. |
 | Pending Inbox | Shows pending items oldest first, with shortened previews. Read-only. |
 | Tool Inspector | Loads a snapshot of the latest 20 messages. **Reveal** shows tool inputs, responses and errors, which may contain secrets. |

@@ -1,0 +1,7 @@
+id = "attachment-context"
+name = "Attachment Context"
+version = "0.1.0"
+contract = "1.22"
+capabilities = ["server-rpc"]
+description = "Exclude or restore sent attachments in future model context"
+entry = "init.js"
