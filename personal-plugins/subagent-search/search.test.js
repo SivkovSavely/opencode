@@ -60,6 +60,30 @@ test('skips archived, broken and cyclic paths and retains results after page fai
   assert.deepEqual(s.dialogs[0].options.map(o => o.value), ['child'])
 })
 
+for (const change of ['archived', 'reparented']) test(`hides paths ${change} during pagination`, async () => {
+  const s = await fixture()
+  s.list = input => {
+    if (!input.cursor) return page([...s.rows], 'next')
+    s.rows.push(row('other'))
+    s.rows[1] = change === 'archived' ? { ...s.rows[1], time: { archived: 0 } } : row('middle', 'other')
+    return page([])
+  }
+  await s.run()
+  assert.equal(s.dialogs.length, 0)
+  assert.match(s.alerts[0].message, /partial/i)
+})
+
+test('shares a bounded display check across siblings', async () => {
+  const s = await fixture()
+  const children = Array.from({ length: 70 }, (_, i) => row(`c${i}`, 'root'))
+  s.rows.push(...children)
+  s.list = input => input.cursor ? page(children.slice(49)) : page([row('root'), ...children.slice(0, 49)], 'next')
+  await s.run()
+  assert.equal(s.gets.length, 64)
+  assert.equal(s.dialogs[0].options.length, 63)
+  assert.match(s.dialogs[0].title, /partial/i)
+})
+
 test('caps pages and failed ancestor requests', async () => {
   const s = await fixture()
   s.list = () => page(Array.from({ length: 50 }, (_, i) => row(`${s.calls.length}-${i}`, `missing-${s.calls.length}-${i}`)), String(s.calls.length))

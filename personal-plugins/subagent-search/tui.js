@@ -27,7 +27,6 @@ export default {
       if (cursor) partial = true
 
       const paths = new Map()
-      const options = []
       const resolve = resolver(session, current, rows, 64)
       for (const child of [...rows.values()]) {
         if (!child.parentID || child.time.archived !== undefined) continue
@@ -38,6 +37,19 @@ export default {
           continue
         }
         paths.set(child.id, path.map(row => row.id))
+      }
+
+      const options = []
+      const verify = resolver(session, current, new Map(), 64)
+      for (const [id, expected] of paths) {
+        const path = await verify(id)
+        if (!current()) return
+        if (!matches(path, expected)) {
+          paths.delete(id)
+          partial = true
+          continue
+        }
+        const child = path[0]
         const ancestors = path.slice(1).reverse().map(row => row.title || row.id)
         options.push({
           title: child.title || "Untitled session",
@@ -59,7 +71,7 @@ export default {
       if (!current() || !expected) return
       const fresh = await resolver(session, current, new Map(), 32)(sessionID)
       if (!current()) return
-      if (fresh?.length !== expected.length || fresh.some((row, i) => row.id !== expected[i])) {
+      if (!matches(fresh, expected)) {
         return alert("Subagent path changed or is no longer available.")
       }
       ctx.ui.router.navigate({ type: "session", sessionID })
@@ -77,6 +89,10 @@ export default {
     }))
     return () => { active = false }
   },
+}
+
+function matches(path, expected) {
+  return path?.length === expected.length && path.every((row, i) => row.id === expected[i])
 }
 
 function resolver(session, current, cache, remaining) {

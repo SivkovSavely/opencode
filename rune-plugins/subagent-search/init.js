@@ -38,6 +38,11 @@ module.exports = plugin.defineWindow((ctx) => {
         };
     }
 
+    function matches(path, item) {
+        return path?.length === item.ids.length && path.every((row, i) => row.id === item.ids[i])
+            && path[0].location?.directory === item.directory;
+    }
+
     async function search() {
         const key = servers.Current();
         if (!key || current?.busy) return;
@@ -64,6 +69,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (!cursor) break;
             }
             const resolve = resolver(state, rows, 64);
+            const candidates = [];
             for (const child of [...rows.values()]) {
                 if (child.parentID == null || child.time?.archived != null) continue;
                 const title = child.title || "Untitled session";
@@ -75,8 +81,20 @@ module.exports = plugin.defineWindow((ctx) => {
                     state.partial = true;
                     continue;
                 }
+                candidates.push({ id: child.id, directory, ids: path.map(row => row.id) });
+            }
+            const verify = resolver(state, new Map(), 64);
+            for (const item of candidates) {
+                const path = await verify(item.id, item.directory).catch(() => null);
+                if (!valid(state)) return;
+                if (!matches(path, item)) {
+                    state.partial = true;
+                    continue;
+                }
+                const title = path[0].title || "Untitled session";
+                if (!title.toLowerCase().includes(query) && !item.id.toLowerCase().includes(query)) continue;
                 const ancestors = path.slice(1).reverse().map(row => row.title || row.id).join(" > ");
-                state.items.push({ id: child.id, title, directory, ancestors, ids: path.map(row => row.id) });
+                state.items.push({ ...item, title, ancestors });
             }
         } catch {
             state.error = "Could not finish searching recent sessions.";
@@ -92,17 +110,16 @@ module.exports = plugin.defineWindow((ctx) => {
         state.error = null;
         panel.Refresh();
         try {
-            const path = await resolver(state, new Map(), 32)(item.id, item.directory);
+            const path = await resolver(state, new Map(), 32)(item.id, item.directory).catch(() => null);
             if (!valid(state)) return;
-            if (path?.length !== item.ids.length || path.some((row, i) => row.id !== item.ids[i])
-                || path[0].location?.directory !== item.directory) {
-                state.items = state.items.filter(row => row !== item);
+            if (!matches(path, item)) {
+                state.items = [];
                 state.error = "Subagent path changed or is unavailable. Search again.";
                 return;
             }
             if (!tabs.Open({ server: state.key, sessionId: item.id })) state.error = "Could not open subagent.";
         } catch {
-            state.error = "Could not verify or open subagent. Try again.";
+            state.error = "Could not open subagent.";
         } finally {
             state.busy = false;
             if (valid(state)) panel.Refresh();
