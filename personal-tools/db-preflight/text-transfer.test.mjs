@@ -57,6 +57,25 @@ function stepped() {
   return input
 }
 
+for (const [field, set] of Object.entries({
+  timestamp: (session, info, end, n) => session.time.created = n,
+  sessionCost: (session, info, end, n) => session.cost = n,
+  assistantCost: (session, info, end, n) => info.cost = end.cost = n,
+  stepCost: (session, info, end, n) => end.cost = n,
+  tokens: (session, info, end, n) => info.tokens.input = end.tokens.input = n,
+})) {
+  test(`rejects negative zero but accepts zero: ${field}`, () => {
+    const input = stepped()
+    const { info, parts } = input.messages[1]
+    const end = parts.at(-1)
+    info.cost = end.cost = 0
+    set(input.info, info, end, 0)
+    convert(input, '/new')
+    set(input.info, info, end, -0)
+    assert.throws(() => convert(input, '/new'), /unsupported/)
+  })
+}
+
 test('discards empty assistant text metadata', () => {
   for (const input of [fixture(), stepped()]) {
     const expected = convert(input, '/new')

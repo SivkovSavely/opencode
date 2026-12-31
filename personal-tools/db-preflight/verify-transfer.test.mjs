@@ -25,6 +25,42 @@ function fixture() {
   return { info, messages }
 }
 
+test('verifies a stepped V1 exchange after JSON transfer and rejects reordered messages', () => {
+  const sessionID = 'ses_step'
+  const owner = { sessionID, messageID: 'msg_a' }
+  const tokens = { input: 5, output: 4, reasoning: 3, cache: { read: 2, write: 1 } }
+  const usage = { cost: 0.25, tokens }
+  const source = {
+    info: { id: sessionID, projectID: 'source', title: 'Example', time: { created: 1, updated: 5 },
+      summary: { additions: 0, deletions: 0, files: 0 }, ...usage },
+    messages: [
+      { info: { sessionID, id: 'msg_u', role: 'user', time: { created: 2 }, summary: { diffs: [] } },
+        parts: [{ sessionID, messageID: 'msg_u', id: 'prt_u', type: 'text', text: 'Caf\u00e9?' }] },
+      { info: { sessionID, id: 'msg_a', role: 'assistant', parentID: 'msg_u', agent: 'plan', providerID: 'local',
+          modelID: 'tiny', variant: 'low', finish: 'stop', time: { created: 3, completed: 4 }, ...usage },
+        parts: [
+          { ...owner, id: 'prt_start', type: 'step-start', snapshot: 'before' },
+          { ...owner, id: 'prt_text', type: 'text', text: 'S\u00ed', metadata: {} },
+          { ...owner, id: 'prt_end', type: 'step-finish', snapshot: 'after', reason: 'stop', ...usage },
+        ] },
+    ],
+  }
+  const converted = convert(JSON.parse(JSON.stringify(source)), '/target')
+  const { info, messages } = JSON.parse(JSON.stringify(converted))
+  info.projectID = expected.projectID
+  info.time.updated = expected.updatedMin
+  assert.equal(messages[0].text, 'Caf\u00e9?')
+  assert.deepEqual(messages[1].content, [{ type: 'text', text: 'S\u00ed' }])
+  assert.equal(messages[1].model.variant, 'low')
+  for (const item of [info, messages[1]]) {
+    assert.equal(item.cost, usage.cost)
+    assert.deepEqual(item.tokens, tokens)
+  }
+  assert.deepEqual(verify(converted, { info, messages }, expected), [])
+  messages.reverse()
+  assert.deepEqual(verify(converted, { info, messages }, expected), ['messages'])
+})
+
 test('accepts inclusive import bounds without mutating inputs', () => {
   const data = fixture()
   for (const updated of [10, 20]) {

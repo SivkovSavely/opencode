@@ -15,7 +15,7 @@ function text(value) {
 }
 
 function timestamp(value, minimum) {
-  check(Number.isSafeInteger(value) && value >= minimum && value <= 8640000000000000)
+  check(Number.isSafeInteger(value) && !Object.is(value, -0) && value >= minimum && value <= 8640000000000000)
 }
 
 function usage(tokens) {
@@ -23,7 +23,7 @@ function usage(tokens) {
   fields(tokens.cache, ['read', 'write'])
   const { input, output, reasoning, cache } = tokens
   for (const count of [input, output, reasoning, cache.read, cache.write, tokens.total ?? 0]) {
-    check(Number.isSafeInteger(count) && count >= 0)
+    check(Number.isSafeInteger(count) && count >= 0 && !Object.is(count, -0))
   }
   check(tokens.total !== null)
   return { input, output, reasoning, cache: { read: cache.read, write: cache.write } }
@@ -37,7 +37,7 @@ function step(info, parts) {
   check(parts.length >= 3 && last.type === 'step-finish' && last.reason === 'stop')
   fields(first, [...partFields, 'snapshot'])
   fields(last, [...partFields, 'snapshot', 'reason', 'tokens', 'cost'])
-  check(info.cost !== undefined && last.cost === info.cost && isDeepStrictEqual(last.tokens, info.tokens))
+  check(info.cost !== undefined && Object.is(last.cost, info.cost) && isDeepStrictEqual(last.tokens, info.tokens))
   const snapshot = {}
   if ('snapshot' in first) {
     check(text(first.snapshot))
@@ -126,7 +126,7 @@ export function convert(input, directory) {
       model.variant = info.variant
     }
     if ('cost' in info || 'tokens' in info) {
-      check(Number.isFinite(info.cost) && info.cost >= 0)
+      check(Number.isFinite(info.cost) && info.cost >= 0 && !Object.is(info.cost, -0))
       details.cost = info.cost
       details.tokens = usage(info.tokens)
       cost += info.cost
@@ -145,7 +145,7 @@ export function convert(input, directory) {
   })
   check(Number.isFinite(cost))
   if ('cost' in session) {
-    check(Number.isFinite(session.cost) && session.cost >= 0)
+    check(Number.isFinite(session.cost) && session.cost >= 0 && !Object.is(session.cost, -0))
     check(Math.abs(session.cost - cost) <= 1e-12 * Math.max(session.cost, cost))
   }
   check(!('tokens' in session) || isDeepStrictEqual(session.tokens, tokens))

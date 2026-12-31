@@ -91,6 +91,10 @@ part IDs or equal-time messages with a locale comparator. SQLite's binary
 ordering and locale ordering can disagree even for `prt_A` and `prt_a`.
 Only completed `stop` replies are supported. A V1 command response without
 a finish reason is not evidence of a normal model completion.
+Negative zero is rejected for timestamps, costs and token counts because
+JSON serialization changes it to ordinary zero. The optional assistant
+`tokens.total` is checked for numeric validity but is not transferred or
+used to calculate totals. V2 sums the individual usage counters instead.
 
 Run the same projection and comparison fixtures here with either runtime:
 
