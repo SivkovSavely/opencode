@@ -119,9 +119,10 @@ From `personal-plugins`, run `node --test */*.test.js */*.test.mjs` for the isol
 plugin and fixture suites. Use Node with TypeScript stripping (verified on
 Node 26) in this checkout. The quota suite passes synthetic HTTP headers
 through Core's reset helper and invokes the plugin hook without calling a
-provider. These checks cover
-command behavior, not
-actual host loading, rendering or server RPC integration. The separate
+provider. To check the two configuration examples above against local plugin
+entrypoints, run `node --test plugin-config.test.mjs` from
+`personal-tools/fork-guide`. These checks do not exercise host loading,
+rendering or server RPC integration. The separate
 [database checks](../personal-tools/db-preflight/README.md) use synthetic
 fixtures when run with `node --test` from `personal-tools/db-preflight`.
 The native Bun round-trip spec requires workspace dependencies and is not
