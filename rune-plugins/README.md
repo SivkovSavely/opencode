@@ -9,6 +9,11 @@ Use a desktop host supporting plugin contract `1.22`. Choose one loading method:
 
 Open a session, select a panel from the launcher, then refresh it. Attachment Context, Retry Now and DCP Context request `server-rpc`; the others declare no privileged capabilities.
 
+**Trust boundary:** An empty capability list does not prevent a plugin from
+reading connected-server data with GET or HEAD, or saving data in its own
+local directory. Only enable plugins you trust. Reading server information
+does not require granting `network` or `server-write`.
+
 | Panel | What it does |
 | --- | --- |
 | Attachment Context | Exclude or restore individual files from the latest 20 user messages. Requires the built-in `experimental.attachmentContext` RPC. Refresh can fetch file data but displays only labels. Changes affect future requests, not history, existing summaries or prior transmissions. |
@@ -27,3 +32,7 @@ Open a session, select a panel from the launcher, then refresh it. Attachment Co
 ## DCP server setup
 
 In addition to loading `rune-plugins/dcp` in Rune, append the absolute server-side directory `/path/to/opencode/personal-plugins/dcp` to `plugins` in the server's `opencode.json`. Restart the server and refresh the panel. The `dcp` RPC reads existing snapshots for the current location; enabling it does not create them. See [server configuration](../personal-plugins/README.md) for storage details.
+
+Server plugins load asynchronously. If the RPC is unavailable immediately
+after startup, refresh again once the plugin has loaded. An unavailable RPC
+does not mean the session has no saved snapshot.
