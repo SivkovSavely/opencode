@@ -1,18 +1,10 @@
 import assert from "node:assert/strict"
-import { registerHooks } from "node:module"
 import test from "node:test"
-
-const hooks = registerHooks({
-  resolve(name, context, next) {
-    if (name !== "./rpc.js") return next(name, context)
-    return { shortCircuit: true, url: "data:text/javascript,export const Definition = 'fixture'" }
-  },
-})
-const { default: plugin } = await import("./tui.js")
-hooks.deregister()
+import { Definition } from "./rpc.js"
+import plugin from "./tui.js"
 
 const snapshot = {
-  sessionID: "s", state: "available",
+  sessionID: "ses_tui", state: "available",
   stats: { activeSummaryTokens: 0, historicalRemovedTokens: 12 },
   blocks: [{ blockId: 3, status: "nested", topic: "a\nb", summary: "hello\x1b\u202eworld", directMessageIds: ["secret"] }],
   operations: [{ id: 2, type: "compress", savings: { saved: -3, reductionPercent: -1.25 } }],
@@ -21,7 +13,7 @@ const snapshot = {
 function fixture(result = snapshot, picks = []) {
   const calls = []
   const dialogs = []
-  const route = { type: "session", sessionID: "s" }
+  const route = { type: "session", sessionID: snapshot.sessionID }
   const ctx = {
     location: { directory: "/fixture", workspaceID: "w" },
     keymap: { layer: (fn) => { ctx.command = fn().commands[0] } },
@@ -49,7 +41,8 @@ function fixture(result = snapshot, picks = []) {
 test("one scoped read supports saved stats, block and operation inspection", async () => {
   const f = fixture(snapshot, [0, 1, 2])
   await f.run()
-  assert.deepEqual(f.calls, [["fixture", { sessionID: "s" }, { location: f.ctx.location }]])
+  assert.equal(f.calls[0][0], Definition)
+  assert.deepEqual(f.calls, [[Definition, { sessionID: "ses_tui" }, { location: f.ctx.location }]])
   const messages = f.dialogs.filter((d) => d.message).map((d) => d.message)
   assert.match(messages[0], /active summary tokens: 0/i)
   assert.match(messages[0], /gross.*12/i)
@@ -112,7 +105,7 @@ test("absent history differs from empty history", async () => {
 
 test("states and RPC failures do not expose errors", async () => {
   for (const state of ["missing", "invalid", "unavailable"]) {
-    const f = fixture({ sessionID: "s", state })
+    const f = fixture({ sessionID: snapshot.sessionID, state })
     await f.run()
     assert.match(f.dialogs[0].message, new RegExp(state))
   }
@@ -132,7 +125,7 @@ test("no read outside a located session", async () => {
 })
 
 test("discard stale reads and selections", async () => {
-  for (const change of [f => f.route.sessionID = "other", f => f.ctx.location.workspaceID = "x",
+  for (const change of [f => f.route.sessionID = "ses_other", f => f.ctx.location.workspaceID = "x",
     f => f.ctx.location.directory = "/other", f => f.unload()]) {
     const f = fixture()
     const pending = f.run()

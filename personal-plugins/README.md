@@ -139,14 +139,16 @@ For a second runtime check on Linux, run this subset from `personal-plugins`:
 
 ```sh
 bun test --config=/dev/null --no-install ./attachment-context/*.test.js ./bookmarks/*.test.js \
-  ./dcp/projection.test.js ./dcp/reader.test.js ./image-tokens/*.test.js ./managed-workqueue/*.test.js \
+  ./dcp/{projection,reader,tui,integration}.test.js ./image-tokens/*.test.js ./managed-workqueue/*.test.js \
   ./model-catalog/*.test.js ./quota-retry/*.test.* ./retry-now/*.test.js \
   ./server-version/*.test.js ./shellgrep/*.test.js ./subagent-search/*.test.js \
   ./tool-customization/*.test.js ./tool-inspector/*.test.js ./transcript-search/*.test.js
 ```
 
 Use the full Node run above for coverage. Bun 1.5.0 lacks the `node:module`
-`registerHooks` export used by the DCP server, DCP TUI and queue fixtures.
+`registerHooks` export used by the mocked DCP reader in `dcp/server.test.js`
+and the queue fixture. The DCP integration fixture exercises the actual reader
+and server handler with synthetic snapshots, not a live RPC transport.
 The subset also leaves the hang diagnostics fixtures to Node for their
 mocking APIs. These are fixture dependencies,
 not requirements for loading the plugins.
