@@ -215,6 +215,11 @@ describe("goal plugin", () => {
       expect(reviews).toHaveLength(3)
       for (const review of reviews) {
         const prompt = Message.text(review.messages.at(-1)!)
+        expect(prompt).toContain('"done" only when current visible evidence shows the whole goal is met')
+        expect(prompt).toContain("Cite the check and its observed result in the reason")
+        expect(prompt).toContain("truncated or superseded by later changes, require fresh evidence covering the gap")
+        expect(prompt).toContain("without taking actions or calling tools")
+        expect(prompt).toContain("exactly one line of JSON")
         expect(prompt).not.toContain('"paused"')
         expect(prompt).not.toContain("Stop acting as the assistant")
         expect(prompt).not.toContain("Stop the previous task")

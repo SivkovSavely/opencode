@@ -21,6 +21,11 @@ the last validation error without displaying the rejected reply. Both attempts
 and their provider retries share a ten-minute budget. If it expires and the
 review is still current, the goal pauses rather than assuming success.
 
+The reviewer cannot run tools. It is instructed to cite current evidence for
+completion. If a log cuts off before the result or later edits invalidate a
+check, include a fresh result that covers the gap. A passing check from an
+earlier revision alone is not enough.
+
 ## Opt-in plugins
 
 Opt in by merging only the entries you want into each file's `plugins` array.

@@ -14,5 +14,6 @@ Reply with exactly one line of JSON (at most 8192 characters) and nothing else. 
 {"verdict":"blocked","reason":"<what the assistant needs from the user, or why the goal is impossible>"}
 ${paused}${wait}
 Rules:
-- "done" only when the evidence shows the whole goal is met. When in doubt, answer "continue".
+- "done" only when current visible evidence shows the whole goal is met. Cite the check and its observed result in the reason.
+- If a check's output is truncated or superseded by later changes, require fresh evidence covering the gap before answering "done". If evidence is insufficient, answer "continue" and identify the gap unless another verdict applies.
 ${pauseRule}- "blocked" only when the assistant cannot make progress without the user, such as a decision, credentials or a manual step, or when the goal cannot be achieved at all. Slow progress is not a blocker.
