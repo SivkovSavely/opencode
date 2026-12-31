@@ -1,6 +1,22 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import plugin from "personal-retry-now/tui"
+import { Definition } from "./rpc.js"
+
+test("release requires only the Core session prefix", () => {
+  const { sessionID } = Definition.methods.release.input.properties
+  assert.equal(sessionID.type, "string")
+  const pattern = new RegExp(sessionID.pattern)
+  assert.match("ses", pattern)
+  assert.match("ses.test", pattern)
+  assert.doesNotMatch("xses_a", pattern)
+})
+
+test("release declares integers without TUI minimums", () => {
+  const { attempt, at } = Definition.methods.release.input.properties
+  assert.deepEqual(attempt, { type: "integer" })
+  assert.deepEqual(at, { type: "integer" })
+})
 
 function fixture(accepted = true) {
   const route = { type: "session", sessionID: "ses_a" }
@@ -56,8 +72,16 @@ test("lets the server decide expiry when the client clock is ahead", async () =>
   assert.match(f.notices[0], /released/i)
 })
 
+test("forwards the first attempt with a zero deadline", async () => {
+  const f = fixture()
+  f.messages[1].retry = { attempt: 1, at: 0 }
+  await f.run()
+  assert.deepEqual(f.calls.map(call => call[1]), [{ sessionID: "ses_a", attempt: 1, at: 0 }])
+})
+
 test("never falls back to a historical retry", async () => {
   for (const change of [
+    { retry: { attempt: 0, at: 1 } }, { retry: { attempt: -1, at: 1 } },
     { retry: undefined }, { type: "user" }, { retry: { attempt: 1, at: -1 } },
     { retry: { attempt: 1, at: 1.5 } }, { retry: { attempt: 1.5, at: 4000000000000 } },
   ]) {

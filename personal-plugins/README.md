@@ -104,6 +104,13 @@ Use directories. DCP exports `./server`; the other entries resolve to `index.js`
 
 Do not register `managed-workqueue`, `queue/solid.fixture.js` or `*.test.js`. They are fixtures and tests, not plugin entry points.
 
+### Retry and attachment RPCs
+
+Use the matching fork server for both commands. The server decides whether
+a retry is still active. If an attachment is unavailable or its identity
+has changed, reopen `/attachment-context` to refresh the selection before
+trying again. Neither command automatically repeats a failed write.
+
 ### Troubleshooting quota retries
 
 The JSON error type is required even if a bucket supplies the reset time.

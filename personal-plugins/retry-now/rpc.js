@@ -6,9 +6,9 @@ export const Definition = {
       input: {
         type: "object",
         properties: {
-          sessionID: { type: "string", pattern: "^ses_[A-Za-z0-9_-]+$" },
-          attempt: { type: "integer", minimum: 1 },
-          at: { type: "integer", minimum: 0 },
+          sessionID: { type: "string", pattern: "^ses" },
+          attempt: { type: "integer" },
+          at: { type: "integer" },
         },
         required: ["sessionID", "attempt", "at"],
         additionalProperties: false,
