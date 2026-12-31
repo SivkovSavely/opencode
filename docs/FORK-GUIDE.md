@@ -22,7 +22,7 @@ not load a Rune panel or enable the corresponding server plugin.
 
 | Task | Solid TUI | Rune desktop | Scope |
 | --- | --- | --- | --- |
-| Check the connected server version | `/server-version` | Server Version | Refresh to see the responding server's version and PID. Stock v2.6.7 does not report a separate commit revision. |
+| Check the connected server version | `/server-version` | Server Version | Shows version and PID, plus the embedded Git revision when the matching server reports it. |
 | Browse models | `/model-catalog` | No panel | Browse models grouped by provider. |
 | Organize providers | `/model-organize` | No panel | Reorder, collapse or expand providers in the catalog. |
 | Estimate image tokens | `/image-tokens` | No panel | Enter pixel dimensions such as `1920x1080`. Estimates depend on the selected model and may be unavailable. |
@@ -83,7 +83,7 @@ below span `c17c80f99a` through `0a90ee9921` inclusive.
 | `6ad3322f05` | Partial | Manual `/image-tokens`; no interactive draft resizing. |
 | `f246dfac6c` | Partial | Worktree removal exists; linked-session archival not established. |
 | `937368c8bc` | Unverified | Inactive-session startup loading in Rune. |
-| `6961c118c1` | Partial | Version and PID only; `/api/info` lacks a dedicated revision field. |
+| `6961c118c1` | Adapted | Bun and Node CLI builds embed Git HEAD for `experimental.buildInfo.get`. The stock `/api/info` response stays unchanged. |
 | `b92b8f4d43` | Partial | Tool Inspector requires explicit reveal, not automatic expansion. |
 | `78105cd35c` | Implemented | Caller model and variant inheritance in `session-control.ts`. |
 | `35179faaa2` | Partial | `65ea9d4fb1` adds cached single-line labels, not project avatars. |

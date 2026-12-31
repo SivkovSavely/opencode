@@ -70,6 +70,7 @@ not as standalone Node scripts.
 
 - Bookmarks and model catalog require `options.namespace`. Choose a stable name unique to each server matching `^[a-z0-9][a-z0-9_-]{0,63}$`. Both plugins can share it.
 - Queue manages pending inbox items. Server version and tool inspector are TUI commands, not server plugins.
+- `/server-version` checks the built-in `experimental.buildInfo.get` RPC against the responding server PID. Builds without Git metadata and servers without the RPC show `unavailable`. The revision identifies build-time HEAD, not uncommitted changes or the current project.
 - `/retry-now` shortens the current session's active model retry delay without resubmitting a prompt. It requires the server's built-in `retry-now` RPC, not a separate server plugin.
 - `/attachment-context` requires the server's built-in `experimental.attachmentContext` RPC. Select a numbered attachment to exclude it from future model context or restore it. Numbers count only loaded user messages and the attachments within each, starting at 1. The dialog shows no file contents. This does not delete the original attachment, undo prior transmissions, change existing summaries, or automatically retry a prompt.
 - Transcript and subagent searches cover recent sessions; shellgrep scans bounded shell output in the current session. Results can be partial.

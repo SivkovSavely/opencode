@@ -5,8 +5,10 @@ import { defineConfig, type Plugin, type UserConfig } from "vite"
 import solid from "vite-plugin-solid"
 import { nodeExecArgv, nodeTarget, type NodeTarget, photonWasmAsset } from "./src/node/target"
 import { verifySimulationGraph } from "./script/verify-artifact"
+import { buildRevision } from "./script/build-revision"
 
 const dir = import.meta.dirname
+const revision = buildRevision(path.resolve(dir, "../.."))
 
 function rawTextPlugin(modelsSnapshot?: string): Plugin {
   return {
@@ -279,6 +281,7 @@ export function mainConfig(input: NodeBuildInput): UserConfig {
     esbuild: { jsx: "automatic" },
     define: {
       OPENCODE_VERSION: JSON.stringify(input.version),
+      OPENCODE_COMMIT: JSON.stringify(revision),
       OPENCODE_CLI_NAME: JSON.stringify("opencode2-node"),
       OPENCODE_CHANNEL: JSON.stringify(input.channel),
       OPENCODE_ARTIFACT: JSON.stringify("cli-node"),

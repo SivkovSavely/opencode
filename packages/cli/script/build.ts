@@ -16,8 +16,10 @@ import { resolveOpencodePty } from "./opencode-pty"
 import { resolveRipgrep } from "./ripgrep"
 import { NativeArch } from "../../../script/native-arch"
 import { bundledModelsSnapshot, modelsSnapshotPlugin } from "../../core/script/models-snapshot"
+import { buildRevision } from "./build-revision"
 
 const dir = path.resolve(import.meta.dirname, "..")
+const revision = buildRevision(path.resolve(dir, "../.."))
 const binary = "opencode"
 const outdir = path.resolve(
   dir,
@@ -241,6 +243,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
     },
     define: {
       OPENCODE_VERSION: `'${Script.version}'`,
+      OPENCODE_COMMIT: JSON.stringify(revision),
       OPENCODE_CLI_NAME: "'opencode'",
       OPENCODE_CHANNEL: `'${Script.channel}'`,
       OPENCODE_ARTIFACT: `'cli'`,

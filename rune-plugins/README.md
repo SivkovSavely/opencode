@@ -7,7 +7,7 @@ Use a desktop host supporting plugin contract `1.22`. Choose one loading method:
 - **One launch:** Start Rune with `--plugin-dir /absolute/path/to/rune-plugins` for all panels, or point it at one child directory. This skips trust prompts, so use only reviewed code.
 - **Persistent:** Copy each wanted directory directly into `~/.config/opencode/plugins/` (or `$OPENCODE_CONFIG_DIR/plugins/` when set). Keep `plugin.toml` and `init.js` together, e.g. `plugins/inbox/plugin.toml`. Restart Rune and review any trust prompts.
 
-Open a session, select a panel from the launcher, then refresh it. Attachment Context, Retry Now and DCP Context request `server-rpc`; the others declare no privileged capabilities.
+Open a session, select a panel from the launcher, then refresh it. Attachment Context, Retry Now, Server Version and DCP Context request `server-rpc`; the others declare no privileged capabilities.
 
 **Trust boundary:** An empty capability list does not prevent a plugin from
 reading connected-server data with GET or HEAD, or saving data in its own
@@ -19,7 +19,7 @@ does not require granting `network` or `server-write`.
 | Attachment Context | Exclude or restore individual files from the latest 20 user messages. Requires the built-in `experimental.attachmentContext` RPC. Refresh can fetch file data but displays only labels. Changes affect future requests, not history, existing summaries or prior transmissions. |
 | Bookmarks | Saves root sessions locally in `bookmarks.json` and reopens them across projects on the same server. |
 | Pending Inbox | Shows pending items oldest first, with shortened previews. Read-only. |
-| Server Version | Select **Refresh** to read the connected server's version and process ID. The panel never substitutes the local checkout revision. |
+| Server Version | Select **Refresh** to read the server version and process ID. The panel shows the embedded build revision only when the fork RPC reports the same PID. Otherwise it shows `unavailable`. |
 | Shellgrep | Search output from up to 10 running shells in the current session, up to 64 KiB each and 50 matches total. Results may contain sensitive text. This panel never runs or cancels commands. |
 | Subagent Search | Search recent descendants by title or session ID on the current server. The panel rechecks ancestry before display and again before opening a child. Results can be partial. If verification fails when opening, search again to refresh the list. |
 | Transcript Search | Enter a literal phrase to search user and assistant text on the current server. Scans up to 20 recent nonarchived root sessions and 30 messages per session, skipping reverted sessions. Results open the session, not the exact message. Excerpts may contain sensitive text. |
