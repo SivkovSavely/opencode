@@ -155,6 +155,7 @@ export interface SessionRetry {
   readonly model: Model.Ref
   readonly error: SessionError.Error
   readonly attempt: number
+  readonly quotaResetSeconds?: number
   decision: SessionRetryDecision
 }
 

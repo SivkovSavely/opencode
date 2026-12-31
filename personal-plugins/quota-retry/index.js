@@ -7,9 +7,9 @@ export default {
         const error = JSON.parse(event.error.response.body)?.error
         if (error?.type !== "usage_limit_reached") return
         const value = error.resets_in_seconds
-        if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return
-        const seconds = Number(value)
-        if (!Number.isFinite(seconds) || seconds < 0) return
+        const body = typeof value === "string" && value.trim() ? Number(value) : value
+        const seconds = Math.max(...[body, event.quotaResetSeconds].filter(Number.isFinite))
+        if (seconds < 0) return
         const delay = Math.min(2_147_483_647, Math.ceil((seconds + 1) * 1000))
         if (delay > event.decision.delay) event.decision = { retry: true, delay }
       } catch (error) {

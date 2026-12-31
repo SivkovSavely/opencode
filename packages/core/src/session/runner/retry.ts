@@ -11,6 +11,7 @@ import type { PluginHooks } from "../../plugin/hooks.js"
 import { SessionEvent } from "../event.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
+import { quotaFields } from "./quota.js"
 
 interface Input {
   readonly cause: AIError
@@ -40,6 +41,7 @@ export const policy = (sessionID: SessionSchema.ID) =>
           model: input.model,
           error: input.error,
           attempt: next.attempt,
+          ...quotaFields(input.cause.reason.http),
           decision: next.retry ? { retry: true, delay: next.delay } : { retry: false },
         }
         yield* input.hook(event)
