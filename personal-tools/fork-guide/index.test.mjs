@@ -8,8 +8,13 @@ test("CLI emits only the offline workflow guide from another cwd", () => {
   assert.equal(result.status, 0)
   assert.equal(result.stderr, "")
   assert.match(result.stdout, /^<!doctype html>/i)
-  assert.equal(result.stdout.match(/<article>/g)?.length, 9)
-  assert.match(result.stdout, /\/bookmark/)
+  assert.equal(result.stdout.match(/<article>/g)?.length, 14)
+  const commands = [...result.stdout.matchAll(/<code>\/(.*?)<\/code>/g)].map(match => match[1])
+  assert.deepEqual(commands.sort(), [
+    "attachment-context", "bookmark", "bookmarks", "dcp", "image-tokens", "model-catalog", "model-organize",
+    "queue", "queues", "retry-now", "server-version", "shellgrep", "subagent-search", "transcript-search", "unbookmark",
+  ])
+  assert.match(result.stdout, /Inspect loaded tool call/)
   assert.match(result.stdout, /DCP Context/)
   assert.doesNotMatch(result.stdout, /Models and allowances|<script[^>]+src|localStorage|fetch\(|console\./)
 })

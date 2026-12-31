@@ -22,15 +22,20 @@ not load a Rune panel or enable the corresponding server plugin.
 
 | Task | Solid TUI | Rune desktop | Scope |
 | --- | --- | --- | --- |
-| Save a root session | `/bookmark`, `/unbookmark`, `/bookmarks` | Bookmarks | Local marks, not synchronized across clients. Use a distinct TUI namespace per server. |
-| Find a conversation | `/transcript-search` | Transcript Search | Recent roots only. Opens the session, not the matching line. |
-| Find a child | `/subagent-search` | Subagent Search | Checks the parent chain before opening the child. |
-| Inspect pending input | `/queue` | Pending Inbox | Read-only. Use `/queues` in the TUI to change delivery or request cancellation. |
-| Inspect a tool call | Command palette, **Inspect loaded tool call** | Tool Inspector | Reveal explicitly. Arguments and results may contain secrets. |
-| Search shell output | `/shellgrep` | Shellgrep | Bounded search, not a permanent archive. |
-| Shorten a retry delay | `/retry-now` | Retry Now | Releases an existing delay, never submits a new prompt. |
-| Exclude a sent file | `/attachment-context` | Attachment Context | Affects future requests. Cannot retract prior transmissions or existing summaries. |
-| Inspect compression | `/dcp` | DCP Context | Requires the DCP server plugin and saved snapshots. Does not prune anything. |
+| Check the connected server version | `/server-version` | No panel | Shows the server version, not the TUI version. |
+| Browse models | `/model-catalog` | No panel | Browse models grouped by provider. |
+| Organize providers | `/model-organize` | No panel | Reorder, collapse or expand providers in the catalog. |
+| Estimate image tokens | `/image-tokens` | No panel | Enter pixel dimensions such as `1920x1080`. Estimates depend on the selected model and may be unavailable. |
+| Save a root session | `/bookmark`, `/unbookmark`, `/bookmarks` | Bookmarks | Marks stay local to each client. Rune reopens roots across projects on the same server. Use a distinct TUI namespace per server. |
+| Find a conversation | `/transcript-search` | Transcript Search | Rune searches literal user and assistant text in up to 20 recent unarchived roots on this server, 30 messages each. It skips reverted sessions and opens the session, not the matching line. |
+| Find a child | `/subagent-search` | Subagent Search | Rune searches by title or ID across up to 200 recent unarchived sessions on this server. It rechecks ancestry before opening a child. Results can be partial. |
+| Inspect pending input | `/queue` | Pending Inbox | Read-only. Rune shows shortened previews oldest first. Previews may expose prompt text. |
+| Manage pending user prompts | `/queues` | No panel | Switch between queue and steer or request cancellation before delivery. Steering may wake the session. |
+| Inspect a tool call | Command palette, **Inspect loaded tool call** | Tool Inspector | Rune loads the latest 20 messages. **Reveal** can expose secrets in inputs, results and errors. Use **Clear snapshot** before switching panels. |
+| Search shell output | `/shellgrep` | Shellgrep | Rune searches up to 10 running shells in this session, first 64 KiB each, 50 matches total. It never runs or cancels commands. |
+| Shorten a retry delay | `/retry-now` | Retry Now | The built-in `retry-now` RPC releases an active delay without resubmitting the prompt. |
+| Exclude or restore a sent file | `/attachment-context` | Attachment Context | Rune lists files from the latest 20 user messages. The built-in `experimental.attachmentContext` RPC affects future requests only, not history, prior transmissions or existing summaries. |
+| Inspect compression | `/dcp` | DCP Context | Requires the DCP server plugin and saved snapshots. Rune shows saved statistics and last reported token usage, not live usage. Neither client prunes context here. |
 
 ## Control work without repeating it
 
