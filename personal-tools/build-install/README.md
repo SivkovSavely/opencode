@@ -19,6 +19,11 @@ skips the web bundle and explicit dependency installation but may populate
 caches or download build assets. The release plus eight HEAD digits is a
 build label, not a signature or proof of a clean checkout.
 
+Only the artifact's `--version` check runs with a cleared environment, a
+fixed system PATH and private working, home, temporary and XDG directories.
+It does not inherit `OPENCODE_DB` or caller credentials. This is not a
+sandbox. The build itself uses the caller's environment.
+
 `--install` instead builds and verifies the ELF and its version, then stages
 beside `$HOME/.local/bin/opencode-fork`, checks bytes and mode 0755, and
 renames over the destination. The final progress message is best-effort;

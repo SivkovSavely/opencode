@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path"
 import test from "node:test"
 
 function fixture(t, fault = "") {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "f023-")))
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "f023-tmp=")))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const home = `${root}/home`
   const bin = `${home}/.local/bin`
@@ -41,9 +41,11 @@ echo "$artifact" > "$TMPDIR/path"
 cp "$TMPDIR/candidate" "$artifact"
 if [[ $fault == permissions ]]; then chmod 600 "$artifact"; fi`)
   stub("candidate", `[[ $* == --version ]]
-touch "$TMPDIR/probed"
-if [[ $fault == version ]]; then echo 'opencode v9.4.1'; exit; fi
-echo 'opencode v9.4.1+a123bc45'`)
+artifact=$(realpath -- "$0")
+printf '%s\\n' "\${CALLER_SECRET+set}" "\${OPENCODE_DB+set}" "$PATH" "$(pwd -P)" "$HOME" \
+  "\${TMPDIR-}" "\${XDG_CONFIG_HOME-}" "\${XDG_DATA_HOME-}" "\${XDG_CACHE_HOME-}" \
+  "\${XDG_STATE_HOME-}" "\${XDG_RUNTIME_DIR-}" > "\${artifact%/opencode-build.*/out/cli-linux-x64/bin/opencode}/probed"
+echo 'opencode v9.4.1${fault === "version" ? "" : "+a123bc45"}'`)
   stub("file", `case $fault in
   architecture) echo 'ELF 64-bit LSB executable, ARM aarch64' ;;
   format) echo 'Mach-O 64-bit executable x86-64' ;;
@@ -61,6 +63,19 @@ if [[ $fault == bytes ]]; then echo corrupt >> "$4"; else chmod 600 "$4"; fi`)
   }
   return { root, home, bin, dest, env, run }
 }
+
+test("version probe excludes caller secrets, database, home and cwd", (t) => {
+  const f = fixture(t)
+  f.env.CALLER_SECRET = "synthetic"
+  f.env.OPENCODE_DB = `${f.home}/caller.db`
+  const result = f.run("--build-only")
+  assert.equal(result.status, 0, result.stderr)
+  const [secret, db, path, ...dirs] = readFileSync(`${f.root}/probed`, "utf8").trimEnd().split("\n")
+  assert.deepEqual([secret, db, path], ["", "", "/usr/bin:/bin"])
+  const workspace = readFileSync(`${f.root}/path`, "utf8").split("/out/cli-linux-x64/")[0]
+  assert.equal(dirs.length, 8)
+  for (const dir of dirs) assert.ok(realpathSync(dir).startsWith(`${workspace}/`), dir)
+})
 
 test("fixtures use the configured temporary parent", (t) => {
   assert.equal(dirname(fixture(t).root), realpathSync(tmpdir()))

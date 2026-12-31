@@ -34,7 +34,14 @@ OPENCODE_CHANNEL=local OPENCODE_VERSION="$version" OPENCODE_TARGET=linux-x64 \
 [[ -f $artifact && -x $artifact ]] || die "Missing or non-executable artifact: $artifact"
 architecture=$(file --brief -- "$artifact")
 [[ $architecture == ELF\ 64-bit*executable,*x86-64* ]] || die "Unexpected build target: $architecture"
-actual=$("$artifact" --version) || die "Failed --version: $artifact"
+mkdir -m 700 -- "$workspace"/{cwd,home,tmp,config,data,cache,state,runtime}
+actual=$(
+  cd -- "$workspace/cwd" &&
+    /usr/bin/env -i PATH=/usr/bin:/bin HOME="$workspace/home" TMPDIR="$workspace/tmp" \
+      XDG_CONFIG_HOME="$workspace/config" XDG_DATA_HOME="$workspace/data" \
+      XDG_CACHE_HOME="$workspace/cache" XDG_STATE_HOME="$workspace/state" \
+      XDG_RUNTIME_DIR="$workspace/runtime" "../${artifact#"$workspace/"}" --version
+) || die "Failed --version: $artifact"
 [[ $actual == "opencode v$version" ]] || die "Expected opencode v$version, got: $actual"
 
 if [[ $1 == --build-only ]]; then
