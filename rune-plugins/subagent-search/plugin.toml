@@ -1,0 +1,7 @@
+id = "subagent-search"
+name = "Subagent Search"
+version = "0.1.0"
+contract = "1.22"
+capabilities = []
+description = "Find recent subagents by title or session ID on the current server"
+entry = "init.js"
