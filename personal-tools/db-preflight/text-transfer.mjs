@@ -96,7 +96,8 @@ export function convert(input, directory) {
     const details = wrapped ? step(info, parts) : {}
     const content = wrapped ? parts.slice(1, -1) : parts
     for (const part of content) {
-      fields(part, [...partFields, 'text', 'time', 'ignored', 'synthetic'])
+      fields(part, [...partFields, 'text', 'time', 'ignored', 'synthetic', 'metadata'])
+      if ('metadata' in part) check(!user && isDeepStrictEqual(part.metadata, {}))
       check(part.type === 'text' && text(part.text))
       check(!('ignored' in part) || part.ignored === false)
       check(!('synthetic' in part) || part.synthetic === false)

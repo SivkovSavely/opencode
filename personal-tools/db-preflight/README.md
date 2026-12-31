@@ -80,6 +80,9 @@ V1 can include change summaries even when no files changed. The converter
 accepts a session summary with zero additions, deletions and files, and a
 user summary with an empty `diffs` array. It rejects nonempty diffs and
 unexpected summary fields rather than silently discarding them.
+Assistant text parts may include an empty provider `metadata` object. The
+converter omits that empty object. It rejects populated provider metadata,
+including item IDs, rather than silently losing it or replaying provider state.
 Unlike the aggregate diagnostics, the result contains transcript content.
 Do not log it or treat it as a sanitized export.
 

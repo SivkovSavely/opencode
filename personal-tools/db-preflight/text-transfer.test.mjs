@@ -57,6 +57,30 @@ function stepped() {
   return input
 }
 
+test('discards empty assistant text metadata', () => {
+  for (const input of [fixture(), stepped()]) {
+    const expected = convert(input, '/new')
+    input.messages[1].parts.find(part => part.type === 'text').metadata = {}
+    assert.deepEqual(convert(input, '/new'), expected)
+  }
+})
+
+test('rejects malformed assistant text metadata', () => {
+  for (const metadata of [null, undefined, [], false, 0, '']) {
+    const input = fixture()
+    input.messages[1].parts[0].metadata = metadata
+    assert.throws(() => convert(input, '/new'), /unsupported/)
+  }
+})
+
+test('rejects empty metadata on user text and step boundaries', () => {
+  for (const [message, part] of [[0, 0], [1, 0], [1, 3]]) {
+    const input = stepped()
+    input.messages[message].parts[part].metadata = {}
+    assert.throws(() => convert(input, '/new'), /unsupported/)
+  }
+})
+
 test('maps one completed step without replaying paths or duplicating usage', () => {
   const input = stepped()
   const result = convert(input, '/new')
