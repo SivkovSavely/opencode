@@ -37,6 +37,10 @@ and parts, not v2 records. It prints aggregate JSON without IDs or payloads.
 Exit 1 reports sessions with missing projects, orphan messages, orphan parts
 or conflicting part/message session IDs. `missingParents` and `crossProjectParents`
 are advisory counts only: V1 permits these links. A null parent denotes a root.
+`cyclicSessions` counts sessions in parent cycles, including self-links, but
+not descendants leading into a cycle. This count is advisory too. V2 requires
+parents to exist before import, so no ordering can import a cycle unchanged
+into an empty destination.
 Exit 2 indicates refusal, including missing or unsupported tables. Exit 0
 means only that these ownership checks passed. No data is imported or repaired.
 

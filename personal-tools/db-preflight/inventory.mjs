@@ -36,6 +36,23 @@ function inspect(db) {
       (SELECT 1 FROM message m WHERE m.id = p.message_id)) AS orphanParts,
     (SELECT count(*) FROM part p JOIN message m ON m.id = p.message_id
       WHERE p.session_id IS NOT m.session_id) AS mismatchedParts`).get()
+  const remaining = new Map()
+  for (const row of db.prepare("SELECT id, parent_id FROM session WHERE parent_id IS NOT NULL").iterate()) {
+    remaining.set(row.id, row.parent_id)
+  }
+  counts.cyclicSessions = 0
+  for (const start of remaining.keys()) {
+    const path = new Map()
+    let id = start
+    while (remaining.has(id)) {
+      path.set(id, path.size)
+      const parent = remaining.get(id)
+      remaining.delete(id)
+      id = parent
+    }
+    // Only a repeat within this walk closes a cycle; skip the prefix before it.
+    if (path.has(id)) counts.cyclicSessions += path.size - path.get(id)
+  }
   console.log(JSON.stringify(counts))
   return counts.orphanSessions || counts.orphanMessages || counts.orphanParts || counts.mismatchedParts ? 1 : 0
 }

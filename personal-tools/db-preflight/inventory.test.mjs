@@ -38,7 +38,7 @@ test("clean snapshot emits only aggregate counts", t => {
     INSERT INTO part VALUES ('private-part', 'private-message', 'private-session', 'private-data');`)
   assert.deepEqual(check(0, file), {
     sessions: 1, messages: 1, parts: 1, orphanMessages: 0, orphanParts: 0, mismatchedParts: 0,
-    orphanSessions: 0, missingParents: 0, crossProjectParents: 0,
+    orphanSessions: 0, missingParents: 0, crossProjectParents: 0, cyclicSessions: 0,
   })
 })
 
@@ -48,7 +48,7 @@ test("counts both orphan types and conflicting owners independently", t => {
     INSERT INTO part VALUES ('p', 'm', 'a', NULL), ('q', 'm', 'b', NULL), ('r', 'absent', 'b', NULL);`)
   assert.deepEqual(check(1, file), {
     sessions: 2, messages: 2, parts: 3, orphanMessages: 1, orphanParts: 1, mismatchedParts: 1,
-    orphanSessions: 0, missingParents: 0, crossProjectParents: 0,
+    orphanSessions: 0, missingParents: 0, crossProjectParents: 0, cyclicSessions: 0,
   })
 })
 
@@ -57,7 +57,7 @@ test("compares nullable owners even when the message is orphaned", t => {
     INSERT INTO part VALUES ('p', 'm', NULL, NULL), ('q', 'm', 'a', NULL);`)
   assert.deepEqual(check(1, file), {
     sessions: 0, messages: 1, parts: 2, orphanMessages: 1, orphanParts: 0, mismatchedParts: 1,
-    orphanSessions: 0, missingParents: 0, crossProjectParents: 0,
+    orphanSessions: 0, missingParents: 0, crossProjectParents: 0, cyclicSessions: 0,
   })
 })
 
@@ -67,8 +67,23 @@ test("missing and cross-project parents are advisory", t => {
       ('a', 'other', 'private-missing'), ('b', 'other', 'private-missing');`)
   assert.deepEqual(check(0, file), {
     sessions: 4, messages: 0, parts: 0, orphanMessages: 0, orphanParts: 0, mismatchedParts: 0,
-    orphanSessions: 0, missingParents: 2, crossProjectParents: 1,
+    orphanSessions: 0, missingParents: 2, crossProjectParents: 1, cyclicSessions: 0,
   })
+})
+
+test("cycles count each member once including self-links but not incoming tails", t => {
+  const file = fixture(t, `INSERT INTO session VALUES
+    ('tail', 'private-project', 'a'), ('a', 'private-project', 'b'),
+    ('b', 'private-project', 'c'), ('c', 'private-project', 'a'),
+    ('other', 'private-project', 'b'), ('private-self', 'private-project', 'private-self');`)
+  assert.equal(check(0, file).cyclicSessions, 4)
+})
+
+test("cycles exclude a long chain leading into a pair", t => {
+  const file = fixture(t, `WITH RECURSIVE chain(n) AS (
+    VALUES (1) UNION ALL SELECT n + 1 FROM chain WHERE n < 20000
+  ) INSERT INTO session SELECT n, 'private-project', CASE WHEN n = 20000 THEN 19999 ELSE n + 1 END FROM chain;`)
+  assert.equal(check(0, file).cyclicSessions, 2)
 })
 
 test("missing projects fail independently of parent findings", t => {
@@ -76,7 +91,7 @@ test("missing projects fail independently of parent findings", t => {
     ('a', 'absent', 'root'), ('b', 'absent', 'missing'), ('c', 'absent', NULL);`)
   assert.deepEqual(check(1, file), {
     sessions: 4, messages: 0, parts: 0, orphanMessages: 0, orphanParts: 0, mismatchedParts: 0,
-    orphanSessions: 3, missingParents: 1, crossProjectParents: 1,
+    orphanSessions: 3, missingParents: 1, crossProjectParents: 1, cyclicSessions: 0,
   })
 })
 
