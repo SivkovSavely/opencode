@@ -69,7 +69,65 @@ Removing `--dry-run` enters the redemption flow and can spend a credit.
 If the outcome is uncertain, keep the original account and redemption history
 intact. Do not select another credit to retry the same operation.
 
+## Migration inventory at V1 `0a90ee9921`
+
+This compares behavior, not identical commits. Implemented means the named
+behavior exists in this fork, not production certification. The 24 changes
+below span `c17c80f99a` through `0a90ee9921` inclusive.
+
+| V1 | Status | V2 counterpart or gap |
+| --- | --- | --- |
+| `c17c80f99a` | Implemented | Per-agent description edits in `tool-customization`, via the request context hook. |
+| `21ce78bbbc` | Implemented | Explicit hiding overrides allowlisting in the same plugin. |
+| `ba9d4bbda0` | Outstanding | Structured follow-up toggle and enforced schema reuse. |
+| `6ad3322f05` | Partial | Manual `/image-tokens`; no interactive draft resizing. |
+| `f246dfac6c` | Partial | Worktree removal exists; linked-session archival not established. |
+| `937368c8bc` | Unverified | Inactive-session startup loading in Rune. |
+| `6961c118c1` | Partial | Version and PID only; `/api/info` lacks a dedicated revision field. |
+| `b92b8f4d43` | Partial | Tool Inspector requires explicit reveal, not automatic expansion. |
+| `78105cd35c` | Implemented | Caller model and variant inheritance in `session-control.ts`. |
+| `35179faaa2` | Partial | `65ea9d4fb1` adds cached single-line labels, not project avatars. |
+| `fd52eb711d` | Implemented | `d738418319` adds conditional resume guidance for preserved child IDs. |
+| `3b9f4de820` | Unverified | Local Markdown and pasted image preview parity. |
+| `230761823a` | Unverified | Latest-message positioning on session switches. |
+| `6182c7e228` | Partial | Argument forwarding exists; composer argument hints unverified. |
+| `c51b46c9f2` | Partial | `3cde7d49eb` and `006fc3a7b0` steer and recover edits; admission and recording are separate writes. |
+| `db90723168` | Unverified | Scrolling todo clearance around the goal panel. |
+| `b3c3068176` | Implemented | `18a17b3bf9` and `e26683cb89` exclude and restore sent files through TUI and Rune controls. |
+| `fe631f6724` | Partial | Two verdict attempts, no independent verifier final step. |
+| `ea5a913a0f` | Unverified | Overlay icon contrast in Rune. |
+| `64dcde38c3` | Unverified | Embedded image previews specifically in Read responses. |
+| `2f62a866c0` | Implemented | `0ced1159ba` detects Git initialized in an open session. |
+| `106a0f676f` | Partial | Fresh capture before completion; stale goals pause instead of automatically resuming. |
+| `abe092c780` | Partial | Missing evidence checked; repeated-tree accounting differs. |
+| `0a90ee9921` | Partial | `925555ba62`, `f2a59ad138`, `fc94cefb71` bound verdicts and time and require evidence in instructions, not independent investigation. |
+
+### Earlier migration scope
+
+| IDs | Status and remaining work |
+| --- | --- |
+| F001-F008 | Partial. Local bookmarks, bounded search, tool inspection, user clocks and inbox actions. Server synchronization, indexing, full clocks and durable queue controls remain. |
+| F009-F012 | Partial. Managed startup exclusion, diagnostics, quota timing and manual retry. Per-claim ownership, drain and full automatic retry policy remain. |
+| F013-F015 | Outstanding MCP activation, OAuth isolation and checkout enforcement beyond literal path discovery. |
+| F016 | Partial. Bounded descendant navigation, not exhaustive discovery. |
+| F017-F021 | Native workspace selector (F019); shared project overrides, keyboard behavior, draft recovery and CLI routing parity outstanding. |
+| F022-F023 | Partial. Diagnostics and atomic helper exist; internal tracing and deployment rehearsal remain. |
+| F024-F026 | Retirement and managed Linux commands outstanding. Database refusal checks are not an upgrade path. |
+| F027, F037-F039 | Retired lease mechanism and reserved IDs, not port targets. |
+| F028-F031 | Outstanding. Synthetic WorkQueue read only; no real dispatch authority, historical fences, managed Task recovery or dedicated workspace enforcement. |
+| F032-F036 | Partial shell search, inventory and scheduler limits. SQLite contention, event import provenance, delivery accounting and inline controls remain. |
+| F040-F043 | Local controls and one-shot watches only. Durable receipts, handoff, cooperative pause and wait evidence outstanding. |
+| F044-F049 | Task selection, discovery, Codex commands and Skill reasons implemented. Catalog organizer separate from picker; priority transport and credit recovery need integrated verification. |
+| F050-F051 | Partial reload guards and saved DCP reads. Atomic admission, rollback and live host verification remain. |
+| F052-F057 | Partial labels and path copying. Tab groups, draft placement, sizing, attachment identity and scroll interaction parity unverified or outstanding. |
+| F058-F060 | Partial history and snapshot limits and offline guide. Historical reads and authenticated Web guide parity remain. |
+
 ## Limits before switching from V1
+
+F034 converts only synthetic, settled plain-text root conversations. Native
+import/export rehearsal is blocked by missing workspace dependencies. F026
+refuses 40 known fork table names, but cannot prove a database is compatible.
+Never point V2 at the live V1 database. See [offline checks](../personal-tools/db-preflight/README.md).
 
 The managed WorkQueue fixture is not a gateway. Durable managed handoff,
 cooperative pause, wait evidence and verified production data transfer are
