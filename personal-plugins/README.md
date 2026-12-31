@@ -139,7 +139,8 @@ For a second runtime check on Linux, run this subset from `personal-plugins`:
 
 ```sh
 bun test --config=/dev/null --no-install ./attachment-context/*.test.js ./bookmarks/*.test.js \
-  ./dcp/{projection,reader,tui,integration}.test.js ./image-tokens/*.test.js ./managed-workqueue/*.test.js \
+  ./dcp/projection.test.js ./dcp/reader.test.js ./dcp/tui.test.js ./dcp/integration.test.js \
+  ./image-tokens/*.test.js ./managed-workqueue/*.test.js \
   ./model-catalog/*.test.js ./quota-retry/*.test.* ./retry-now/*.test.js \
   ./server-version/*.test.js ./shellgrep/*.test.js ./subagent-search/*.test.js \
   ./tool-customization/*.test.js ./tool-inspector/*.test.js ./transcript-search/*.test.js
