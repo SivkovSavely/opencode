@@ -279,7 +279,11 @@ export const Plugin = define({
       const shells = background.flatMap((work) =>
         work.kind === "shell" && work.sessionID === sessionID ? [work.command] : [],
       )
-      const verdict = yield* judge(sessionID, goal, shells, current.users)
+      const reviewResult = yield* judge(sessionID, goal, shells, current.users).pipe(Effect.timeoutOption("10 minutes"))
+      const verdict = Option.getOrElse(reviewResult, () => ({
+        verdict: "paused" as const,
+        reason: "The goal reviewer timed out after 10 minutes",
+      }))
       const done = verdict !== "overflow" && "verdict" in verdict && verdict.verdict === "done"
       // Capture discovers Git initialized during review.
       const captured = done ? yield* snapshots.capture() : undefined

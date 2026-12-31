@@ -1,5 +1,6 @@
 import { describe, expect, spyOn } from "bun:test"
 import { Deferred, Effect, Layer, Option, Schedule, Schema, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import { AIError, type LLMRequest, Message } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
@@ -218,6 +219,40 @@ describe("goal plugin", () => {
         expect(prompt).not.toContain("Stop acting as the assistant")
         expect(prompt).not.toContain("Stop the previous task")
       }
+    }),
+  )
+
+  it.effect("shares ten minutes across both reviewer attempts", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      const first = yield* Deferred.make<void>()
+      const retry = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let attempts = 0
+      yield* serve((request) => {
+        if (!isReview(request)) return TestLLM.text("Working.", "work")
+        if (++attempts === 2)
+          return Stream.fromEffect(Deferred.succeed(retry, undefined).pipe(Effect.andThen(Effect.never)))
+        return Stream.fromEffect(Deferred.succeed(first, undefined).pipe(Effect.andThen(Deferred.await(release)))).pipe(
+          Stream.flatMap(() => Stream.fromIterable(TestLLM.text("Not JSON", "review"))),
+        )
+      })
+
+      yield* sessions.command({ sessionID: session.id, command: "goal", text: "Ship it" })
+      yield* Deferred.await(first)
+      yield* TestClock.adjust("9 minutes")
+      yield* Deferred.succeed(release, undefined)
+      yield* Deferred.await(retry)
+      yield* TestClock.adjust("1 minute")
+      yield* sessions.wait(session.id)
+
+      expect(attempts).toBe(2)
+      expect(yield* goal(session.id)).toMatchObject({
+        status: "paused",
+        reason: "The goal reviewer timed out after 10 minutes",
+        rounds: 0,
+      })
     }),
   )
 

@@ -17,7 +17,9 @@ after a crash. Unlike an edit, `/goal resume` starts a fresh budget at round 1.
 
 The built-in reviewer gets two attempts to return one JSON verdict of at most
 8,192 characters. If both replies are invalid, the goal pauses and reports
-the last validation error without displaying the rejected reply.
+the last validation error without displaying the rejected reply. Both attempts
+and their provider retries share a ten-minute budget. If it expires and the
+review is still current, the goal pauses rather than assuming success.
 
 ## Opt-in plugins
 
