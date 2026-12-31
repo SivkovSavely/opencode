@@ -12,6 +12,7 @@ Open a session, select a panel from the launcher, then refresh it. Attachment Co
 | Attachment Context | Exclude or restore individual files from the latest 20 user messages. Requires the built-in `experimental.attachmentContext` RPC. Refresh can fetch file data but displays only labels. Changes affect future requests, not history, existing summaries or prior transmissions. |
 | Bookmarks | Saves root sessions locally in `bookmarks.json` and reopens them across projects on the same server. |
 | Pending Inbox | Shows pending items oldest first, with shortened previews. Read-only. |
+| Transcript Search | Enter a literal phrase to search user and assistant text on the current server. Scans up to 20 recent nonarchived root sessions and 30 messages per session, skipping reverted sessions. Results open the session, not the exact message. Excerpts may contain sensitive text. |
 | Tool Inspector | Loads a snapshot of the latest 20 messages. **Reveal** shows tool inputs, responses and errors, which may contain secrets. |
 | Retry Now | Releases an active retry delay without resubmitting the prompt. Requires the server's built-in `retry-now` RPC, not a separate plugin. |
 | DCP Context | Shows saved DCP statistics and last reported token usage. It neither prunes context nor measures live usage. |

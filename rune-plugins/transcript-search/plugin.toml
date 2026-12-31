@@ -1,0 +1,7 @@
+id = "transcript-search"
+name = "Transcript Search"
+version = "0.1.0"
+contract = "1.22"
+capabilities = []
+description = "Search recent user and assistant text on the current server"
+entry = "init.js"
