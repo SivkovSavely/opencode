@@ -17,6 +17,7 @@ import { SessionMessage } from "../session/message.js"
 import { Snapshot } from "../snapshot.js"
 import CONTINUATION from "./goal/continuation.txt"
 import JUDGE from "./goal/judge.txt"
+import { parseVerdict } from "./goal/verdict.js"
 import KICKOFF from "./goal/kickoff.txt"
 import REMINDER from "./goal/reminder.txt"
 
@@ -50,14 +51,6 @@ const boundaries = new Map<Session.ID, { start: SessionMessage.ID; ids: Set<Sess
 const decodeState = Schema.decodeUnknownOption(Goal.State)
 // Storage key prefix of a Session's goal. Plugin storage is the plugin's own, so children and forks start without one.
 const PREFIX = "session:"
-
-const Verdict = Schema.Struct({
-  verdict: Schema.Literals(["done", "continue", "blocked", "paused", "wait"]),
-  reason: Schema.String,
-  next_step: Schema.optionalKey(Schema.String),
-})
-type Verdict = typeof Verdict.Type
-const decodeVerdict = Schema.decodeUnknownOption(Schema.fromJsonString(Verdict))
 
 const USAGE = "Usage: /goal <objective> | edit <objective> | pause | resume | clear"
 
@@ -244,12 +237,7 @@ export const Plugin = define({
           shells.length === 0 ? "" : '{"verdict":"wait","reason":"<the running shell whose result the goal needs>"}\n',
       })
       const attempt = ctx.session.generate({ sessionID, prompt }).pipe(
-        Effect.map((result) => {
-          const verdict = parseVerdict(result.text)
-          if (verdict?.verdict === "paused" && !users) return undefined
-          // "wait" is only offered while a shell runs; without one, nothing would wake the Session to judge again.
-          return verdict?.verdict === "wait" && shells.length === 0 ? undefined : verdict
-        }),
+        Effect.map((result) => parseVerdict(result.text, { users: !!users, shells: shells.length > 0 })),
         // The reviewer runs right after the last step, before the next step's automatic compaction, so a long final
         // step can leave more history than the model takes.
         Effect.catchIf(
@@ -258,7 +246,7 @@ export const Plugin = define({
         ),
       )
       const first = yield* attempt
-      if (first !== undefined) return first
+      if (first === "overflow" || !("invalid" in first)) return first
       return yield* attempt
     })
 
@@ -292,7 +280,7 @@ export const Plugin = define({
         work.kind === "shell" && work.sessionID === sessionID ? [work.command] : [],
       )
       const verdict = yield* judge(sessionID, goal, shells, current.users)
-      const done = verdict !== "overflow" && verdict?.verdict === "done"
+      const done = verdict !== "overflow" && "verdict" in verdict && verdict.verdict === "done"
       // Capture discovers Git initialized during review.
       const captured = done ? yield* snapshots.capture() : undefined
       const stale = done && snapshots.enabled() && (!current.end || captured !== current.end)
@@ -314,7 +302,8 @@ export const Plugin = define({
           yield* ctx.session.compact({ sessionID })
           return
         }
-        if (verdict === undefined) return yield* finish("paused", "The goal reviewer gave no usable verdict")
+        if ("invalid" in verdict)
+          return yield* finish("paused", `The goal reviewer gave no usable verdict: ${verdict.invalid}`)
         if (verdict.verdict === "wait") return
         if (stale) return yield* finish("paused", "Workspace snapshot changed or unavailable. Use /goal resume to retry.")
         if (verdict.verdict === "done") return yield* finish("complete", verdict.reason)
@@ -653,14 +642,6 @@ function sameReason(previous: string | undefined, next: string) {
 function describe(goal: State) {
   const status = goal.status === "active" ? "Goal active" : goal.status === "paused" ? "Goal paused" : "Goal achieved"
   return [`${status}: ${goal.objective}`, goal.reason].filter(Boolean).join("\n")
-}
-
-// Reviewers sometimes wrap the JSON in a code fence or add a sentence around it.
-function parseVerdict(text: string): Verdict | undefined {
-  const start = text.indexOf("{")
-  const end = text.lastIndexOf("}")
-  if (start === -1 || end < start) return undefined
-  return Option.getOrUndefined(decodeVerdict(text.slice(start, end + 1)))
 }
 
 // `/goal "Ship the release"` and `/goal Ship the release` set the same objective.

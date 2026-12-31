@@ -8,7 +8,7 @@ ${objective}
 
 ${background}
 
-Reply with exactly one line of JSON and nothing else, in one of these shapes:
+Reply with exactly one line of JSON (at most 8192 characters) and nothing else. Use a nonempty reason, omit next_step if unavailable, and include no extra fields. Use one of these shapes:
 {"verdict":"done","reason":"<the evidence that the goal is met>"}
 {"verdict":"continue","reason":"<what is missing or wrong>","next_step":"<the next concrete step>"}
 {"verdict":"blocked","reason":"<what the assistant needs from the user, or why the goal is impossible>"}

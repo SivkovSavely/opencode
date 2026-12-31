@@ -225,7 +225,7 @@ describe("goal plugin", () => {
     Effect.gen(function* () {
       const session = yield* project()
       const sessions = yield* Session.Service
-      const verdicts = reviewer("Looks good to me.", "I think so.")
+      const verdicts = reviewer("Looks good to me.", '{"verdict":"done","reason":" "}')
       yield* serve(verdicts.respond)
 
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "Ship it" })
@@ -234,7 +234,7 @@ describe("goal plugin", () => {
       expect(verdicts.asked()).toBe(2)
       expect(yield* goal(session.id)).toMatchObject({
         status: "paused",
-        reason: "The goal reviewer gave no usable verdict",
+        reason: "The goal reviewer gave no usable verdict: Missing verdict reason.",
       })
     }),
   )
