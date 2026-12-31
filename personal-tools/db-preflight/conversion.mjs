@@ -32,6 +32,8 @@ function inspect(db) {
     ignoredUserText: 0,
     userFilePlaceholders: 0,
     subtaskCandidates: 0,
+    omittedSubtaskUsers: 0,
+    pairedAssistantTaskMessages: 0,
     compactionCandidates: 0,
     missingCompactionSummaries: 0,
     failedCompactionSummaries: 0,
@@ -44,7 +46,7 @@ function inspect(db) {
     const message = parse(row.data)
     if (message === undefined) counts.malformedMessages++
     else if (message?.role !== "user" && message?.role !== "assistant") counts.unknownRoles++
-    else owners.set(row.id, { session: row.session_id, role: message.role })
+    else owners.set(row.id, { session: row.session_id, role: message.role, parent: message.parentID })
     if (message?.role !== "assistant" || message.summary !== true || typeof message.parentID !== "string") continue
     if (!summaries.has(row.session_id)) summaries.set(row.session_id, new Map())
     const session = summaries.get(row.session_id)
@@ -63,12 +65,17 @@ function inspect(db) {
     const owner = owners.get(row.message_id)
     if (!owner || owner.session !== row.session_id) continue
     if (owner.role === "assistant") {
+      if (part?.type === "tool" && part.tool === "task") owner.task = true
       if (!supported.has(part?.type)) counts.unsupportedAssistantParts++
       continue
     }
     if (part?.type === "text" && part.ignored === true) counts.ignoredUserText++
     if (part?.type === "file" && typeof part.url === "string" && !part.url.startsWith("data:")) counts.userFilePlaceholders++
-    if (part?.type === "subtask") counts.subtaskCandidates++
+    if (part?.type === "file" || part?.type === "agent" || (part?.type === "text" && !part.ignored)) owner.visible = true
+    if (part?.type === "subtask") {
+      counts.subtaskCandidates++
+      owner.subtask = true
+    }
     if (part?.type !== "compaction") continue
     counts.compactionCandidates++
     if (owner.compaction) continue
@@ -77,6 +84,12 @@ function inspect(db) {
     if (!summary) counts.missingCompactionSummaries++
     else if (summary.failed) counts.failedCompactionSummaries++
     else if (summary.incomplete) counts.incompleteCompactionSummaries++
+  }
+  for (const owner of owners.values()) {
+    if (owner.subtask && !owner.visible && !owner.compaction) counts.omittedSubtaskUsers++
+    if (!owner.task || typeof owner.parent !== "string") continue
+    const parent = owners.get(owner.parent)
+    if (parent?.subtask && parent.session === owner.session) counts.pairedAssistantTaskMessages++
   }
   console.log(JSON.stringify(counts))
   return counts.malformedMessages || counts.malformedParts || counts.unknownRoles || counts.unsupportedAssistantParts ? 1 : 0

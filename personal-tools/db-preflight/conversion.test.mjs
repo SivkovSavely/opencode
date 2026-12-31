@@ -41,8 +41,35 @@ test("counts owned user markers per part without flagging assistant metadata", t
   assert.deepEqual(JSON.parse(out), {
     malformedMessages: 0, malformedParts: 0, unknownRoles: 0, ignoredUserText: 1,
     userFilePlaceholders: 0, subtaskCandidates: 2, compactionCandidates: 1, unsupportedAssistantParts: 0,
+    omittedSubtaskUsers: 0, pairedAssistantTaskMessages: 0,
     missingCompactionSummaries: 1, failedCompactionSummaries: 0, incompleteCompactionSummaries: 0,
   })
+})
+
+test("counts distinct omissions and task replies even for retained parents, within session", t => {
+  const out = run(t, `INSERT INTO message(id,session_id,data) VALUES
+    ('mixed','s','{"role":"user"}'),
+    ('b','s','{"role":"assistant","parentID":"private-user"}'),
+    ('c','s','{"role":"assistant","parentID":"mixed"}'),
+    ('d','other','{"role":"assistant","parentID":"mixed"}'),
+    ('e','s','{"role":"assistant","parentID":"mixed"}');
+    INSERT INTO part VALUES
+    ('1','b','s','{"type":"tool","tool":"task"}'),
+    ('2','b','s','{"type":"tool","tool":"task"}'),
+    ('3','c','s','{"type":"tool","tool":"task"}'),
+    ('4','d','other','{"type":"tool","tool":"task"}'),
+    ('5','e','other','{"type":"tool","tool":"task"}'),
+    ('6','e','s','{"type":"tool","tool":"read"}'),
+    ('7','mixed','s','{"type":"text","synthetic":true}'),
+    ('8','mixed','s','{"type":"subtask"}'),
+    ('9','private-user','s','{"type":"subtask"}'),
+    ('10','private-user','s','{"type":"subtask"}'),
+    ('11','private-user','s','{"type":"text","ignored":true}'),
+    ('12','private-user','other','{"type":"file"}');`, 0)
+  const counts = JSON.parse(out)
+  assert.equal(counts.subtaskCandidates, 3)
+  assert.equal(counts.omittedSubtaskUsers, 1)
+  assert.equal(counts.pairedAssistantTaskMessages, 2)
 })
 
 test("counts the first same-session summary per compaction user by creation time then locale ID", t => {
@@ -85,6 +112,7 @@ test("separates malformed rows including orphans from unknown roles and unsuppor
   assert.deepEqual(JSON.parse(out), {
     malformedMessages: 1, malformedParts: 2, unknownRoles: 2, ignoredUserText: 0,
     userFilePlaceholders: 0, subtaskCandidates: 0, compactionCandidates: 0, unsupportedAssistantParts: 1,
+    omittedSubtaskUsers: 0, pairedAssistantTaskMessages: 0,
     missingCompactionSummaries: 0, failedCompactionSummaries: 0, incompleteCompactionSummaries: 0,
   })
 })

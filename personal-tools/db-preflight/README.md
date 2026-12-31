@@ -62,6 +62,14 @@ these advisories; exit 2 means the check was refused or failed. The report
 contains counts only. It does not validate complete message schemas or perform
 a conversion.
 
+`subtaskCandidates` counts individual subtask markers. `omittedSubtaskUsers`
+counts distinct users with those markers but no compaction, non-ignored text
+(including synthetic text), file or agent. `pairedAssistantTaskMessages`
+counts assistant messages containing a `task` tool whose user parent in the
+same session has a subtask marker. Stock conversion can drop the entire reply,
+including other text, even when it keeps the parent. These advisory counts do
+not simulate summary consumption or change the exit status.
+
 For each distinct user message with an owned compaction marker, the probe
 selects the first parsed assistant in the same session with matching `parentID`
 and `summary === true`. As in v2.6.7, it requires `message.time_created` and
