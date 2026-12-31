@@ -104,6 +104,15 @@ Use directories. DCP exports `./server`; the other entries resolve to `index.js`
 
 Do not register `managed-workqueue`, `queue/solid.fixture.js` or `*.test.js`. They are fixtures and tests, not plugin entry points.
 
+### Troubleshooting quota retries
+
+The JSON error type is required even if a bucket supplies the reset time.
+For example, a 30-second exhausted bucket and a 5-second body reset give a
+31-second minimum delay. An existing 90-second delay stays at 90 seconds.
+If the provider marks the error nonretryable or another plugin vetoes the
+retry, the hook sees the same `retry: false` decision in both cases. It
+does not override either decision. Exhausted retry schedules bypass the hook.
+
 ## Offline verification
 
 From `personal-plugins`, run `node --test */*.test.js` for the isolated
