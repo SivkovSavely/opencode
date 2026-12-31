@@ -1,0 +1,7 @@
+id = "shellgrep"
+name = "Shellgrep"
+version = "0.1.0"
+contract = "1.22"
+capabilities = []
+description = "Search retained output of running shells in the current session"
+entry = "init.js"
