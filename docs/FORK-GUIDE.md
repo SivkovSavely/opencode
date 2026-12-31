@@ -8,6 +8,13 @@ inspect standalone snapshots. They are not a production importer.
 
 ## Choose a client
 
+For a searchable offline copy of the workflow table, run this from the checkout
+root and open the resulting HTML file in a browser. No server is needed.
+
+```sh
+node personal-tools/fork-guide/index.mjs > fork-guide.html
+```
+
 The commands below are opt-in unless marked built-in. Follow the
 [TUI and server setup](../personal-plugins/README.md) or the
 [Rune desktop panel setup](../rune-plugins/README.md). A TUI plugin does
