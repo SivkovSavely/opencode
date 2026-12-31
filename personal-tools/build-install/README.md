@@ -1,7 +1,11 @@
 # Headless Linux x86-64 build (F023)
 
 Use a trusted, clean checkout with its Bun workspace dependencies available,
-GNU coreutils, Git and `file`. From the checkout root:
+GNU coreutils, Git, `cmp` (diffutils) and `file`. The target is glibc Linux
+x86-64. Native OpenTUI and PTY dependencies must already be installed.
+An uncached ripgrep download needs GitHub access and `tar`; setting
+`BUN_COMPILE_RELEASE` can also require GitHub access and `unzip`.
+From the checkout root:
 
 ```sh
 ./personal-tools/build-install/build-and-install.sh --build-only
@@ -25,3 +29,5 @@ or point V2 at its database. See [offline preflight](../db-preflight/README.md).
 
 Run `node --test` from this directory for isolated fixtures. They do not
 compile OpenCode or establish production readiness.
+From `personal-tools`, `node --test */*.test.mjs` runs these fixtures alongside
+the offline database and guide tests. It excludes the native Bun rehearsal.

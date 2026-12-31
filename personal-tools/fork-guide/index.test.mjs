@@ -4,7 +4,7 @@ import test from "node:test"
 import { runInNewContext } from "node:vm"
 
 test("CLI emits only the offline workflow guide from another cwd", () => {
-  const result = spawnSync(process.execPath, ["personal-tools/fork-guide/index.mjs"], { cwd: "../..", encoding: "utf8" })
+  const result = spawnSync(process.execPath, ["personal-tools/fork-guide/index.mjs"], { cwd: new URL("../../", import.meta.url), encoding: "utf8" })
   assert.equal(result.status, 0)
   assert.equal(result.stderr, "")
   assert.match(result.stdout, /^<!doctype html>/i)

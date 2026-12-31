@@ -19,7 +19,7 @@ function fixture(t, sql) {
 }
 
 function check(status, pattern, ...args) {
-  const result = spawnSync(process.execPath, ["index.mjs", ...args], { encoding: "utf8" })
+  const result = spawnSync(process.execPath, ["index.mjs", ...args], { cwd: import.meta.dirname, encoding: "utf8" })
   assert.equal(result.status, status)
   assert.match(result.stdout + result.stderr, pattern)
 }
