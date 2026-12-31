@@ -86,8 +86,20 @@ including item IDs, rather than silently losing it or replaying provider state.
 Unlike the aggregate diagnostics, the result contains transcript content.
 Do not log it or treat it as a sanitized export.
 
-Run `node --test text-transfer.test.mjs` here to check the projection. These
-fixtures do not exercise the server's protocol decoder or storage layer.
+The converter preserves the order of the V1 CLI export arrays. Do not re-sort
+part IDs or equal-time messages with a locale comparator. SQLite's binary
+ordering and locale ordering can disagree even for `prt_A` and `prt_a`.
+Only completed `stop` replies are supported. A V1 command response without
+a finish reason is not evidence of a normal model completion.
+
+Run the same projection and comparison fixtures here with either runtime:
+
+```sh
+node --test text-transfer.test.mjs verify-transfer.test.mjs
+bun test --config=/dev/null --no-install ./text-transfer.test.mjs ./verify-transfer.test.mjs
+```
+
+Neither run exercises the server's protocol decoder or storage layer.
 
 For a future round trip, use a disposable destination with an explicit location.
 Compare the exported messages in order, including IDs, text and usage. Check
