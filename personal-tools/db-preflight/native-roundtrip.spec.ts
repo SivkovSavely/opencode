@@ -1,14 +1,29 @@
 import { expect, test } from "bun:test"
-import { Effect } from "effect"
-import { tmpdir } from "../../packages/core/test/fixture/tmpdir"
+import path from "node:path"
 import { Hash } from "../../packages/util/src/hash"
 import { convert } from "./text-transfer.mjs"
 import { verify } from "./verify-transfer.mjs"
 
 test("stock import and export preserve a converted v1 text exchange at its new destination", async () => {
-  if (!process.env.OPENCODE_TEST_HOME || process.env.HOME !== process.env.OPENCODE_TEST_HOME) {
+  const env = process.env
+  const home = env.OPENCODE_TEST_HOME
+  if (
+    !home ||
+    !path.isAbsolute(home) ||
+    env.HOME !== home ||
+    env.XDG_CONFIG_HOME !== path.join(home, ".config") ||
+    env.XDG_DATA_HOME !== path.join(home, ".local", "share") ||
+    env.XDG_CACHE_HOME !== path.join(home, ".cache") ||
+    env.XDG_STATE_HOME !== path.join(home, ".local", "state") ||
+    env.TMPDIR !== path.join(home, "tmp") ||
+    env.OPENCODE_CONFIG_DIR !== path.join(home, ".config", "opencode") ||
+    env.OPENCODE_CONFIG !== undefined ||
+    env.OPENCODE_CONFIG_CONTENT !== undefined
+  ) {
     throw new Error("Run through packages/core/script/test.ts for an isolated home")
   }
+  const { Effect } = await import(Bun.resolveSync("effect", path.resolve(import.meta.dir, "../../packages/core")))
+  const { tmpdir } = await import("../../packages/core/test/fixture/tmpdir")
   const { serveRoutes } = await import("../../packages/server/test/fixture/routes")
   await using destination = await tmpdir()
   const directory = destination.path

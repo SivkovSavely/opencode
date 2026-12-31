@@ -105,6 +105,18 @@ bun test --config=/dev/null --no-install ./text-transfer.test.mjs ./verify-trans
 
 Neither run exercises the server's protocol decoder or storage layer.
 
+With workspace dependencies already present, run the synthetic native rehearsal
+from `packages/core` on Linux in a clean environment:
+
+```sh
+env -i PATH="$PATH" HOME=/nonexistent bun --no-install run script/test.ts ../../personal-tools/db-preflight/native-roundtrip.spec.ts
+```
+
+The Core runner creates private home, configuration and temporary paths. The
+spec checks those paths before loading the server fixture, resolves Effect
+from Core and uses in-process routes with in-memory SQLite. It takes no input
+database. A failure before test collection is not a successful rehearsal.
+
 For a future round trip, use a disposable destination with an explicit location.
 Compare the exported messages in order, including IDs, text and usage. Check
 session ID, title, creation time, cost and token totals separately. The server
