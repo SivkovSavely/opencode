@@ -71,27 +71,60 @@ test('bounds continuing cursors and labels incomplete misses', async () => {
   assert.match(f.events[0], /partial/i)
 })
 
+test('checks each matched session once after scanning and preserves eligible hit order', async () => {
+  const f = fixture()
+  const reads = []
+  const ids = ['old', 'a', 'undo', 'wrong', 'failed', 'b', 'empty']
+  f.session.list = async () => page(ids.map(id => ({ ...root, id })))
+  f.message.list = async ({ sessionID }) => {
+    reads.push(sessionID)
+    return page(sessionID === 'empty' ? [] : [1, 2].map(n => ({ ...hit, text: `a.b ${sessionID}${n}` })))
+  }
+  f.session.get = async ({ sessionID }) => {
+    reads.push(`get ${sessionID}`)
+    if (sessionID === 'failed') throw Error('private')
+    if (sessionID === 'wrong') return root
+    return { id: sessionID, time: { archived: sessionID === 'old' ? 1 : undefined }, revert: sessionID === 'undo' ? {} : undefined }
+  }
+  await f.run()
+  assert.deepEqual(f.events[0].options.map(item => item.title), ['a.b a1', 'a.b a2', 'a.b b1', 'a.b b2'])
+  assert.match(f.events[0].title, /partial/i)
+  assert.deepEqual(reads, [...ids, 'get old', 'get a', 'get undo', 'get wrong', 'get failed', 'get b', 'get a'])
+  assert.deepEqual(f.events[1], { type: 'session', sessionID: 'a' })
+})
+
+test('reports a partial miss when all hits were reverted', async () => {
+  const f = fixture()
+  f.session.get = async () => ({ ...root, revert: {} })
+  await f.run()
+  assert.match(f.events[0], /partial.*no matches/i)
+})
+
 test('keeps hits on failure and refuses newly reverted destinations', async () => {
   const f = fixture()
   f.message.list = async ({ cursor }) => cursor ? Promise.reject(Error('private')) : page([hit], 'next')
-  f.session.get = async () => ({ ...root, revert: {} })
+  let checks = 0
+  f.session.get = async () => ++checks === 1 ? root : { ...root, revert: {} }
   await f.run()
   assert.match(f.events[0].title, /partial/i)
   assert.match(f.events[1], /unavailable/i)
   assert.doesNotMatch(JSON.stringify(f.events), /private/)
 })
 
-test('replacement and disposal suppress late navigation', async () => {
+for (const stage of ['publication', 'navigation']) {
+test(`replacement and disposal suppress late ${stage}`, async () => {
   for (const dispose of [true, false]) {
     const f = fixture()
     f.session.get = async () => {
+      if (stage === 'navigation' && !f.events.length) return root
       f.dialog.prompt = async () => undefined
       if (dispose) f.dispose()
       else await f.run()
       return root
     }
     await f.run()
-    assert.equal(f.events.length, 1)
-    assert.ok(f.events[0].options)
+    assert.equal(f.events.length, stage === 'publication' ? 0 : 1)
+    if (stage === 'navigation') assert.ok(f.events[0].options)
   }
 })
+}

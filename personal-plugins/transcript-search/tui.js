@@ -2,6 +2,15 @@ function eligible(row) {
   return row?.id && !row.parentID && row.time.archived == null && !row.revert
 }
 
+async function available(client, sessionID) {
+  try {
+    const row = await client.session.get({ sessionID })
+    return row?.id === sessionID && eligible(row)
+  } catch {
+    return false
+  }
+}
+
 function visible(item) {
   return [item, item.metadata].every(value => !value?.hidden && !value?.synthetic && !value?.pending && value?.status !== "pending")
 }
@@ -81,14 +90,20 @@ export default {
         if (!current() || !input?.trim()) return
         const result = await scan(ctx.client, input, current)
         if (!current()) return
-        const notice = result.partial ? "Partial scan (limit or read failure). " : ""
-        if (!result.options.length) return alert(`${notice}No matches in scanned text.`)
-        const choice = await dialog.select({ title: `${notice}Open containing session`, options: result.options })
+        const allowed = new Set()
+        for (const id of new Set(result.sessions.values())) {
+          if (await available(ctx.client, id)) allowed.add(id)
+          if (!current()) return
+        }
+        const options = result.options.filter(item => allowed.has(result.sessions.get(item.value)))
+        const notice = result.partial || options.length !== result.options.length ? "Partial scan (limit or unavailable sessions/messages). " : ""
+        if (!options.length) return alert(`${notice}No matches in scanned text.`)
+        const choice = await dialog.select({ title: `${notice}Open containing session`, options })
         const sessionID = result.sessions.get(choice)
-        if (!current() || !sessionID) return
-        const row = await ctx.client.session.get({ sessionID }).catch(() => undefined)
+        if (!current() || !allowed.has(sessionID)) return
+        const open = await available(ctx.client, sessionID)
         if (!current()) return
-        if (!eligible(row) || row.id !== sessionID) return alert("Session unavailable.")
+        if (!open) return alert("Session unavailable.")
         ctx.ui.router.navigate({ type: "session", sessionID })
       } catch {
         if (current()) return alert("Could not complete transcript search.")
