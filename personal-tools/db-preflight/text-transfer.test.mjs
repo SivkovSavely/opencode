@@ -34,6 +34,16 @@ test('projects ordered text without source placement, permissions or user agent'
   assert.deepEqual(input, fixture())
 })
 
+const zero = { additions: 0, deletions: 0, files: 0 }
+for (const role of ['session', 'user', 'both']) {
+  test(`drops empty V1 summaries: ${role}`, () => {
+    const input = fixture()
+    if (role !== 'user') input.info.summary = zero
+    if (role !== 'session') input.messages[0].info.summary = { diffs: [] }
+    assert.deepEqual(convert(input, '/new'), convert(fixture(), '/new'))
+  })
+}
+
 function stepped() {
   const input = fixture()
   input.info.bookmarked = false
@@ -163,6 +173,13 @@ for (const [name, change] of Object.entries({
   backwards: (_, u, a) => a.info.time.completed = 2,
   failed: (_, u, a) => a.info.error = { message: 'private' },
   summary: (_, u, a) => a.info.summary = true,
+  assistantDiffs: (_, u, a) => a.info.summary = { diffs: [] },
+  changedSession: input => input.info.summary = { ...zero, additions: 1 },
+  partialSession: input => input.info.summary = { files: 0 },
+  extraSession: input => input.info.summary = { ...zero, diffs: [] },
+  userDiffs: (_, u) => u.info.summary = { diffs: [{ file: 'a' }] },
+  missingDiffs: (_, u) => u.info.summary = {},
+  extraUser: (_, u) => u.info.summary = { diffs: [], unknown: false },
   truncated: (_, u, a) => a.info.finish = 'length',
   model: (_, u, a) => delete a.info.modelID,
   ignored: (_, u) => u.parts[0].ignored = true,

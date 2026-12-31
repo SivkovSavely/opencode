@@ -56,7 +56,8 @@ export function convert(input, directory) {
   }
   fields(input, ['info', 'messages'])
   const session = input.info
-  fields(session, ['id', 'projectID', 'title', 'directory', 'permission', 'time', 'slug', 'version', 'bookmarked', 'cost', 'tokens'])
+  fields(session, ['id', 'projectID', 'title', 'directory', 'permission', 'time', 'slug', 'version', 'bookmarked', 'cost', 'tokens', 'summary'])
+  if ('summary' in session) check(isDeepStrictEqual(session.summary, { additions: 0, deletions: 0, files: 0 }))
   check(!('bookmarked' in session) || session.bookmarked === false)
   check(text(session.id) && /^ses_[\w-]+$/.test(session.id))
   check(text(session.projectID) && typeof session.title === 'string')
@@ -74,10 +75,11 @@ export function convert(input, directory) {
     const { info, parts } = entry
     const user = index % 2 === 0
     const common = ['id', 'sessionID', 'role', 'time', 'agent']
-    fields(info, user ? [...common, 'model'] : [
+    fields(info, user ? [...common, 'model', 'summary'] : [
       ...common, 'parentID', 'modelID', 'providerID', 'finish', 'mode', 'path', 'summary', 'variant', 'cost', 'tokens',
     ])
     check(info.role === (user ? 'user' : 'assistant') && info.sessionID === session.id)
+    if (user && 'summary' in info) check(isDeepStrictEqual(info.summary, { diffs: [] }))
     check(text(info.id) && /^msg_[\w-]+$/.test(info.id) && !ids.has(info.id))
     ids.add(info.id)
     fields(info.time, user ? ['created'] : ['created', 'completed'])

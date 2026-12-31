@@ -72,6 +72,10 @@ an error). Zero counts do not certify conversion.
 `text-transfer.mjs` exports `convert(input, directory)` for synthetic V1 root
 conversations with settled plain-text messages. It returns a candidate V2
 import payload in memory. It does not open a database or submit an import.
+V1 can include change summaries even when no files changed. The converter
+accepts a session summary with zero additions, deletions and files, and a
+user summary with an empty `diffs` array. It rejects nonempty diffs and
+unexpected summary fields rather than silently discarding them.
 Unlike the aggregate diagnostics, the result contains transcript content.
 Do not log it or treat it as a sanitized export.
 
