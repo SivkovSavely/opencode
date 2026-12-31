@@ -1,0 +1,7 @@
+id = "server-version"
+name = "Server Version"
+version = "0.1.0"
+contract = "1.22"
+capabilities = []
+description = "Inspect the connected server's version and process ID on demand"
+entry = "init.js"

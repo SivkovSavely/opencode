@@ -14,6 +14,7 @@ Open a session, select a panel from the launcher, then refresh it. Attachment Co
 | Attachment Context | Exclude or restore individual files from the latest 20 user messages. Requires the built-in `experimental.attachmentContext` RPC. Refresh can fetch file data but displays only labels. Changes affect future requests, not history, existing summaries or prior transmissions. |
 | Bookmarks | Saves root sessions locally in `bookmarks.json` and reopens them across projects on the same server. |
 | Pending Inbox | Shows pending items oldest first, with shortened previews. Read-only. |
+| Server Version | Select **Refresh** to read the connected server's version and process ID. The panel never substitutes the local checkout revision. |
 | Shellgrep | Search output from up to 10 running shells in the current session, up to 64 KiB each and 50 matches total. Results may contain sensitive text. This panel never runs or cancels commands. |
 | Subagent Search | Search recent descendants by title or session ID on the current server. The panel shows ancestry and rechecks the full path before opening the selected child. Missing, archived or cyclic paths are skipped. Results can be partial. |
 | Transcript Search | Enter a literal phrase to search user and assistant text on the current server. Scans up to 20 recent nonarchived root sessions and 30 messages per session, skipping reverted sessions. Results open the session, not the exact message. Excerpts may contain sensitive text. |

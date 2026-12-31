@@ -22,7 +22,7 @@ not load a Rune panel or enable the corresponding server plugin.
 
 | Task | Solid TUI | Rune desktop | Scope |
 | --- | --- | --- | --- |
-| Check the connected server version | `/server-version` | No panel | Shows the server version, not the TUI version. |
+| Check the connected server version | `/server-version` | Server Version | Refresh to see the responding server's version and PID. Stock v2.6.7 does not report a separate commit revision. |
 | Browse models | `/model-catalog` | No panel | Browse models grouped by provider. |
 | Organize providers | `/model-organize` | No panel | Reorder, collapse or expand providers in the catalog. |
 | Estimate image tokens | `/image-tokens` | No panel | Enter pixel dimensions such as `1920x1080`. Estimates depend on the selected model and may be unavailable. |
