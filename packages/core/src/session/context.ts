@@ -14,6 +14,7 @@ import { CodeModeTool } from "../codemode/tool.js"
 import { BlobStore } from "../blob-store.js"
 import { Config } from "../config.js"
 import { Database } from "../database/database.js"
+import { KV } from "../kv.js"
 import { Environment } from "../environment/index.js"
 import { FileAccess } from "../file-access.js"
 import { FileMutation } from "../file-mutation.js"
@@ -38,6 +39,7 @@ import { SessionCwd } from "./cwd.js"
 import { SessionCwdInstructions } from "./cwd-instructions.js"
 import { AgentNotFoundError } from "./error.js"
 import { SessionHistory } from "./history.js"
+import { attachmentsChangedAt } from "./attachment-exclusions.js"
 import { InstructionEntry } from "./instruction-entry.js"
 import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
@@ -58,6 +60,7 @@ export interface Selection {
 }
 
 export interface Loaded {
+  readonly attachmentsChangedAt?: number
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
   readonly model: SessionRunnerModel.Resolved
@@ -84,6 +87,7 @@ export interface Interface {
   ) => Effect.Effect<ReadonlyArray<Message> | undefined, AgentNotFoundError | SessionRunnerModel.Error>
   /** Resolves the model and active history for that selection. */
   readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
+  readonly preview: (selection: Selection, model: SessionRunnerModel.Resolved) => ReturnType<typeof SessionHistory.preview>
   /**
    * Where the stored file of each pasted attachment in `messages` is, while `media_blob` is on. Every request built
    * from the same history names the same files, so the runner, compaction and generate share a cacheable prefix.
@@ -115,6 +119,7 @@ const layer = Layer.effect(
     const builtins = yield* InstructionBuiltIns.Service
     const model = yield* Model.Service
     const db = (yield* Database.Service).db
+    const kv = yield* KV.Service
     const discovery = yield* InstructionDiscovery.Service
     const entries = yield* InstructionEntry.Service
     const flags = yield* Flag.Service
@@ -298,9 +303,15 @@ const layer = Layer.effect(
       instructions?: Instructions.List,
     ) {
       const model = yield* resolveModel(session, { kind: "primary", agent: agent.id })
-      const history = yield* SessionHistory.entriesForRunner(db, session.id, instructions, model)
+      const history = yield* SessionHistory.entriesForRunner(db, session.id, instructions, model, kv)
       const messages = history.entries.map((entry) => entry.message)
-      return { model, initial: history.initial, messages, attachmentPaths: yield* attachmentPaths(messages) }
+      return {
+        model,
+        initial: history.initial,
+        messages,
+        attachmentPaths: yield* attachmentPaths(messages),
+        attachmentsChangedAt: yield* attachmentsChangedAt(kv, session.id),
+      }
     })
 
     const replay = Effect.fn("SessionContext.replay")(function* (
@@ -323,7 +334,9 @@ const layer = Layer.effect(
       }
     })
 
-    return Service.of({ select, load, replay, attachmentPaths, resolveModel, selectTitle, request })
+    const preview: Interface["preview"] = (selection, model) =>
+      SessionHistory.preview(db, selection.session.id, selection.instructions, model, kv)
+    return Service.of({ select, load, preview, replay, attachmentPaths, resolveModel, selectTitle, request })
   }),
 )
 
@@ -353,6 +366,7 @@ export const node = makeLocationNode({
     Config.node,
     Model.node,
     Database.node,
+    KV.node,
     Environment.node,
     FileAccess.node,
     FileMutation.node,

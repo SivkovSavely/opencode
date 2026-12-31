@@ -4,7 +4,6 @@ import type { FileSystem } from "../filesystem.js"
 import { AI, AIError, Message } from "@opencode/ai/effect"
 import { Effect } from "effect"
 import { Bus } from "../bus.js"
-import { Database } from "../database/database.js"
 import { Instance } from "../instance/service.js"
 import { Plugin } from "../plugin/service.js"
 import type { Instructions } from "../instructions/index.js"
@@ -15,7 +14,6 @@ import type { Skill } from "../skill.js"
 import { SessionPrompt } from "./prompt.js"
 import { canInline, userContent } from "./runner/to-llm-message.js"
 import { type AgentNotFoundError, AttachmentError, type SkillNotFoundError } from "./error.js"
-import { SessionHistory } from "./history.js"
 import { SessionModelRequest } from "./model-request.js"
 import { ModelRetry } from "../model-retry.js"
 import type { SessionRunnerModel } from "./runner/model.js"
@@ -64,7 +62,6 @@ const userMessage = Effect.fnUntraced(function* (input: Input) {
  */
 export const generate = Effect.fn("SessionGenerate.generate")(function* (input: Input) {
   const instances = yield* Instance.Service
-  const database = yield* Database.Service
   const llm = yield* AI.Service
   const bus = yield* Bus.Service
 
@@ -75,7 +72,7 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
     const selection = yield* context.select(input.session.id)
     const session = selection.session
     const model = yield* context.resolveModel(session, { kind: "generate", agent: selection.agent.id })
-    const history = yield* SessionHistory.preview(database.db, session.id, selection.instructions, model)
+    const history = yield* context.preview(selection, model)
     const transcript = SessionModelRequest.baseTranscript({
       agent: selection.agent.info,
       model,

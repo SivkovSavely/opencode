@@ -114,6 +114,7 @@ import { WebSearchTool } from "../tool/plugin/websearch.js"
 import { WellKnown } from "../wellknown.js"
 import { WriteTool } from "../tool/plugin/write.js"
 import { AgentPlugin } from "./agent.js"
+import { AttachmentContextPlugin } from "./attachment-context.js"
 import BrowserPlugin from "@opencode/plugin-browser"
 import { BrowserTunnelHost } from "@opencode/plugin-browser/experimental/tunnel-host"
 import { BrowserTunnelGateway } from "../experimental/browser-tunnel.js"
@@ -234,6 +235,7 @@ const pre = [
   WellKnownPlugin.Plugin,
   VcsGitPlugin.Plugin,
   AgentPlugin.Plugin,
+  AttachmentContextPlugin.Plugin,
   ForkNoticePlugin.Plugin,
   HomeMemoryPlugin.Plugin,
   PlanPlugin.Plugin,

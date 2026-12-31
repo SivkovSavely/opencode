@@ -17,6 +17,9 @@ import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Sc
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
+import { KV } from "../kv.js"
+import { createHash } from "node:crypto"
+import { attachmentIdentity } from "./attachment-context.js"
 import { aiClient } from "../effect/app-node-platform.js"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
@@ -109,6 +112,7 @@ type Background = {
 
 /** A background summary of everything before `keepID`, held until automatic compaction is due. */
 type Precomputed = {
+  readonly attachments: string
   readonly firstID: SessionMessage.ID | undefined
   readonly keepID: SessionMessage.ID
   /** The longest tail since `keepID` that compaction still accepts beside this summary. */
@@ -264,6 +268,7 @@ export const layer = Layer.effect(
     const catalog = yield* Model.Service
     const models = yield* SessionRunnerModel.Service
     const db = (yield* Database.Service).db
+    const kv = yield* KV.Service
     const requests = yield* SessionModelRequest.Service
     const store = yield* SessionStore.Service
 
@@ -426,6 +431,7 @@ export const layer = Layer.effect(
         Effect.forkIn(scope),
       )
       precomputed.set(sessionID, {
+        attachments: attachmentStamp(context.messages, anchorIndex),
         firstID: context.messages[0]?.id,
         keepID: anchor.id,
         tailLimit: tailLimit(model.cap),
@@ -625,7 +631,7 @@ export const layer = Layer.effect(
       const send = (request: LLMRequest) => {
         if (ai.canCompact(request, { mechanism: "trigger" })) {
           return Effect.gen(function* () {
-            const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
+            const history = yield* SessionHistory.load(db, context.session.id, "local", kv).pipe(Effect.orDie)
             const retained = recentUserMessages(history, context.model, keep)
             const response = yield* llm
               .compact(request, { ...prepared.options, mechanism: "trigger" })
@@ -1023,6 +1029,7 @@ export const node = makeLocationNode({
     Agent.node,
     Bus.node,
     Database.node,
+    KV.node,
     Flag.node,
     Job.node,
     aiClient,
@@ -1033,13 +1040,25 @@ export const node = makeLocationNode({
   ],
 })
 
-/**
- * Where the messages kept beside a held summary start, or -1 when the summary no longer describes this
- * conversation: a compaction or revert since replaced its start.
- */
+// Message IDs survive attachment changes. Compare only the summarized prefix, not its live tail.
+const attachmentStamp = (messages: readonly SessionMessage.Info[], end: number) => {
+  const hash = createHash("sha256")
+  for (const message of messages.slice(0, end)) {
+    if (message.type === "user") {
+      message.files?.forEach((file, index) => hash.update(attachmentIdentity(message.id, index, file)))
+    }
+    if (message.type === "compaction" && message.status === "completed") {
+      hash.update(JSON.stringify(message.metadata?.recent ?? ""))
+    }
+  }
+  return hash.digest("hex")
+}
+
 const heldIndex = (held: Precomputed, context: SessionContext.Loaded) => {
   if (held.firstID !== context.messages[0]?.id) return -1
-  return context.messages.findIndex((message) => message.id === held.keepID)
+  const index = context.messages.findIndex((message) => message.id === held.keepID)
+  if (index < 0 || held.attachments !== attachmentStamp(context.messages, index)) return -1
+  return index
 }
 
 /** Estimated text a swapped-in summary keeps verbatim: every message from `index` on. */
@@ -1200,7 +1219,12 @@ export const estimateContext = (context: SessionContext.Loaded) => total(estimat
 
 /** The size of the prompt `context` sends. */
 export const estimatePrompt = (context: SessionContext.Loaded): Estimate => {
-  const anchorIndex = context.messages.findLastIndex((message) => hasMeasuredPrompt(message, context.model.ref))
+  const anchorIndex = context.messages.findLastIndex(
+    (message) =>
+      hasMeasuredPrompt(message, context.model.ref) &&
+      (context.attachmentsChangedAt === undefined ||
+        DateTime.toEpochMillis(message.time.created) > context.attachmentsChangedAt),
+  )
   const anchor = context.messages[anchorIndex]
   const base = transcript(context, context.messages.slice(Math.max(0, anchorIndex)))
   // TODO: Pass compaction history the runner has already shaped. This and `recentUserMessages` repeat the

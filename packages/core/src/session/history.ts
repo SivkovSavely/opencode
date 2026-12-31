@@ -7,6 +7,9 @@ import { SessionLegacy } from "@opencode/schema/session-legacy"
 import { isRecord } from "@opencode/util/record"
 import { Database } from "../database/database.js"
 import { DatabaseBatch } from "../database/batch.js"
+import { KV } from "../kv.js"
+import { filterAttachments } from "./attachment-context.js"
+import { attachmentExclusions } from "./attachment-exclusions.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
@@ -281,20 +284,30 @@ const readHistory = Effect.fnUntraced(function* (
   return { stored, hydrated, checkpoint, kept }
 })
 
+export const filterMessage = (message: SessionMessage.Info, excluded: ReadonlyMap<number, string>): SessionMessage.Info => {
+  if (message.type !== "user" || !message.files?.length) return message
+  const files = filterAttachments(message.id, message.files, excluded)
+  return files.length === message.files.length ? message : { ...message, files }
+}
+
 const messageEntries = Effect.fnUntraced(function* (
   history: HistoryRows,
   boundary: Boundary,
   epochStart: number | undefined,
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  kv?: KV.Interface,
 ) {
   const decoded = yield* Effect.forEach(
     history.hydrated,
-    (row, index) =>
-      decodeMessageRow(row).pipe(
-        Effect.map((message) => {
-          SessionBlob.noteStored(history.stored[index]!.data, message)
-          return { seq: row.seq, message }
-        }),
-      ),
+    Effect.fnUntraced(function* (row: MessageRow, index: number) {
+      const message = yield* decodeMessageRow(row)
+      // Bind paths by original ordinal before filtering the request copy.
+      SessionBlob.noteStored(history.stored[index]!.data, message)
+      if (!kv || message.type !== "user" || !message.files?.length) return { seq: row.seq, message }
+      const excluded = yield* attachmentExclusions(sessionID, message.id).pipe(Effect.provideService(KV.Service, kv))
+      return { seq: row.seq, message: filterMessage(message, excluded) }
+    }),
     { concurrency: 1 },
   )
   // Re-expansion may cross a native checkpoint whose completion already advanced the instruction
@@ -314,7 +327,19 @@ const messageEntries = Effect.fnUntraced(function* (
   const first = history.checkpoint
   if (!first) return entries
   if (!history.kept) return [first, ...entries]
-  const kept = yield* Effect.forEach(history.kept, decodeStoredRow, { concurrency: 1 })
+  const kept = yield* Effect.forEach(
+    history.kept,
+    Effect.fnUntraced(function* (row: MessageRow) {
+      const message = yield* decodeStoredRow(row)
+      if (!kv || message.type !== "user" || !message.files?.length) return message
+      const excluded = yield* attachmentExclusions(sessionID, message.id).pipe(Effect.provideService(KV.Service, kv))
+      if (!excluded.size) return message
+      // Only a candidate exclusion needs the same hydrated bytes as SessionStore.message.
+      const [hydrated = row] = yield* SessionBlob.hydrate(db, [row])
+      return filterMessage(yield* decodeMessageRow(hydrated), excluded)
+    }),
+    { concurrency: 1 },
+  )
   const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
   return [{ ...first, message: { ...first.message, metadata: { ...first.message.metadata, recent } } }, ...entries]
 })
@@ -351,7 +376,7 @@ const recentRows = Effect.fnUntraced(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  // The recent text names attachments by mime and name only, so their bytes are never read.
+  // Keep refs until messageEntries knows whether an attachment identity needs checking.
   return yield* withParts(db, rows)
 })
 
@@ -359,10 +384,11 @@ export const load = Effect.fn("SessionHistory.load")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   boundary: Boundary,
+  kv?: KV.Interface,
 ) {
   const history = yield* readHistory(db, sessionID, boundary)
   const epoch = yield* InstructionState.epochStart(db, sessionID)
-  return (yield* messageEntries(history, boundary, epoch)).map((entry) => entry.message)
+  return (yield* messageEntries(history, boundary, epoch, db, sessionID, kv)).map((entry) => entry.message)
 })
 
 /** Message-only replay skips loading and rendering the instruction baseline. */
@@ -371,6 +397,7 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
   sessionID: SessionSchema.ID,
   instructions: Instructions.List | undefined,
   boundary: Boundary,
+  kv?: KV.Interface,
 ) {
   const snapshot = yield* db
     .transaction(
@@ -385,7 +412,9 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
     .pipe(Effect.orDie)
   return {
     initial: snapshot.baseline.initial,
-    entries: yield* messageEntries(snapshot.history, boundary, snapshot.baseline.epochStart).pipe(Effect.orDie),
+    entries: yield* messageEntries(snapshot.history, boundary, snapshot.baseline.epochStart, db, sessionID, kv).pipe(
+      Effect.orDie,
+    ),
   }
 })
 
@@ -394,6 +423,7 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
   sessionID: SessionSchema.ID,
   instructions: Instructions.List,
   boundary: Boundary,
+  kv?: KV.Interface,
 ) {
   const observed = yield* Instructions.read(instructions)
   const snapshot = yield* db
@@ -407,7 +437,9 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
       { behavior: "deferred" },
     )
     .pipe(Effect.catch((error) => (error instanceof Instructions.InitializationBlocked ? error : Effect.die(error))))
-  const messages = yield* messageEntries(snapshot.history, boundary, snapshot.assembled.epochStart).pipe(Effect.orDie)
+  const messages = yield* messageEntries(snapshot.history, boundary, snapshot.assembled.epochStart, db, sessionID, kv).pipe(
+    Effect.orDie,
+  )
   // An active assistant may contain an unresolved tool call, so only preview the settled prefix.
   const unsettled = messages.findIndex(
     (entry) => entry.message.type === "assistant" && entry.message.time.completed === undefined,

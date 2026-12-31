@@ -138,6 +138,7 @@ describe("subagent_join held subagent restart recovery", () => {
               } as unknown as SessionContext.Selection
             }),
           load: () => Effect.die(new Error("unused")),
+          preview: () => Effect.die(new Error("unused")),
           replay: () => Effect.die(new Error("unused")),
           attachmentPaths: () => Effect.succeed(undefined),
           resolveModel: () => Effect.die(new Error("unused")),

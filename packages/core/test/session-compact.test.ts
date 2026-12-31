@@ -5,6 +5,7 @@ import { StreamEvent, type LLMRequest } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
+import { KV } from "@opencode/core/kv"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
@@ -59,6 +60,7 @@ const locations = Layer.effect(
       // The test only needs the compaction location service used by Session.compact.
       // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
       SessionCompaction.layer.pipe(
+        Layer.provide(LayerNode.compile(KV.node)),
         Layer.provide(client),
         Layer.provide(config),
         Layer.provide(models),

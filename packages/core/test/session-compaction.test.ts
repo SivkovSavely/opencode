@@ -13,6 +13,7 @@ import { Instructions } from "@opencode/core/instructions/index"
 import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
 import { SessionCompaction } from "@opencode/core/session/compaction"
+import { attachmentIdentity } from "@opencode/core/session/attachment-context"
 import { SessionCompactionBackground } from "@opencode/core/session/compaction-background"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
 import { SessionCompactionSubagents } from "@opencode/core/session/compaction-subagents"
@@ -503,6 +504,13 @@ it.effect("auto compaction estimates current content against the buffered prompt
       time: { created: 0 },
     })
     expect(SessionCompaction.estimateContext({ ...grown, messages: [...messages, user] })).toBe(96_000)
+    const pdf = user.files?.[1]
+    if (!pdf) throw new Error("Missing PDF fixture")
+    const filtered = SessionModelRequest.filterMessage(user, new Map([[1, attachmentIdentity(user.id, 1, pdf)]]))
+    const replay = (message: SessionMessage.Info) => SessionModelRequest.replay({ model: grown.model, messages: [message] })
+    expect(JSON.stringify(replay(filtered))).not.toContain("application/pdf")
+    expect(SessionCompaction.estimateContext({ ...grown, messages: [...messages, filtered] })).toBe(94_000)
+    expect(JSON.stringify(replay(user))).toContain("application/pdf")
     for (const [modalities, tokens, fallback] of [
       [["text", "image"], 92_040, 1_520],
       [["text", "pdf"], 93_042, 2_021],
@@ -1190,6 +1198,33 @@ const precomputeHistory = () => {
   return { near: [...near, anchor], due, anchor }
 }
 
+it.effect("an attachment toggle invalidates only older prompt measurements, not recorded usage", () =>
+  Effect.gen(function* () {
+    const session = yield* insertSession(Session.ID.make("ses_attachment_estimate"))
+    const answer = measured("answer", 182_000, 10)
+    const user = textUser("question")
+    const original = loaded(session, [user, answer])
+    expect(SessionCompaction.estimatePrompt(original).measured).toBe(182_100)
+    const excluded = { ...original, attachmentsChangedAt: 20 }
+    const small = SessionCompaction.estimatePrompt(excluded)
+    expect(small.measured).toBe(0)
+    expect(small.estimated).toBeLessThan(1_000)
+    const file = {
+      mime: "text/plain",
+      data: Buffer.from("x".repeat(40_000)).toString("base64"),
+      source: { type: "inline" },
+    } as const
+    const restored = {
+      ...excluded,
+      messages: [{ ...user, files: [file] }, measured("short", 100, 30)],
+      attachmentsChangedAt: 40,
+    }
+    expect(SessionCompaction.estimatePrompt(restored).estimated).toBeGreaterThan(5_000)
+    expect(SessionCompaction.estimatePrompt({ ...restored, attachmentsChangedAt: 20 }).measured).toBe(200)
+    expect(answer.tokens?.input).toBe(182_000)
+  }),
+)
+
 const summaryWindow = resolved.limit.context
 const summaryBuffer = summaryWindow / 8
 const summaryCeiling = summaryWindow - summaryBuffer
@@ -1577,6 +1612,26 @@ it.effect("a failed background summary is retried from a newer response, then le
     yield* compaction.precompute(Effect.succeed(loaded(session, latest)))
     expect(requests).toHaveLength(2)
   }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
+)
+
+it.effect("a held summary is discarded when an attachment disappears from the same message", () =>
+  Effect.gen(function* () {
+    requests = []
+    const compaction = yield* SessionCompaction.Service
+    const session = yield* insertSession(Session.ID.make("ses_precompute_attachment"))
+    const history = precomputeHistory()
+    const first = Schema.decodeUnknownSync(SessionMessage.User)({
+      ...history.near[0],
+      files: [{ mime: "text/plain", name: "secret.txt", data: "c2VjcmV0", source: { type: "inline" } }],
+    })
+    yield* compaction.precompute(Effect.succeed(loaded(session, [first, ...history.near.slice(1)])))
+    expect(yield* compaction.compact({ reason: "auto", context: loaded(session, history.due) })).toEqual({
+      status: "completed",
+    })
+    const fresh = JSON.stringify(requests.at(-1)?.messages)
+    expect(fresh).toContain("Third answer")
+    expect(fresh).not.toContain("secret.txt")
+  }),
 )
 
 it.effect("compaction summarizes as usual when the background summary no longer fits the conversation", () =>

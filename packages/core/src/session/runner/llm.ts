@@ -4,6 +4,7 @@ import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
 import { Database } from "../../database/database.js"
+import { KV } from "../../kv.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
 import { ServerHandoff } from "../../codemode/handoff-signal.js"
@@ -21,6 +22,7 @@ import { SessionInbox } from "../inbox.js"
 import { SessionBackground } from "../background.js"
 import { Job } from "../../job.js"
 import { SessionHistory } from "../history.js"
+import { attachmentsChangedAt } from "../attachment-exclusions.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionModelTransport } from "../model-transport.js"
 import { SessionMessage } from "../message.js"
@@ -69,6 +71,7 @@ const layer = Layer.effect(
     const context = yield* SessionContext.Service
     const modelTransport = yield* SessionModelTransport.Service
     const db = (yield* Database.Service).db
+    const kv = yield* KV.Service
     const inbox = yield* SessionInbox.Service
     const compaction = yield* SessionCompaction.Service
     const plugins = yield* Plugin.Service
@@ -168,7 +171,7 @@ const layer = Layer.effect(
                       agent: selected.agent.id,
                     })
                     // Preview updates without admitting them after the already-delivered compaction marker.
-                    const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, model)
+                    const history = yield* context.preview(selected, model)
                     const result = yield* compaction.compact({
                       reason: "manual",
                       inputID,
@@ -179,6 +182,8 @@ const layer = Layer.effect(
                         model,
                         initial: history.initial,
                         messages: history.messages,
+                        attachmentPaths: yield* context.attachmentPaths(history.messages),
+                        attachmentsChangedAt: yield* attachmentsChangedAt(kv, sessionID),
                       },
                     })
                     if (result.status === "completed") mediaLimits.clearSession(sessionID)
@@ -452,7 +457,15 @@ const layer = Layer.effect(
             // The Session is about to go idle, which leaves the background summary time to finish.
             if (!outcome.needsContinuation && SessionCompaction.canPrecompute(loaded.model))
               yield* compaction.precompute(
-                store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
+                Effect.gen(function* () {
+                  const messages = yield* SessionHistory.load(db, sessionID, "latest", kv)
+                  return {
+                    ...loaded,
+                    messages,
+                    attachmentPaths: yield* context.attachmentPaths(messages),
+                    attachmentsChangedAt: yield* attachmentsChangedAt(kv, sessionID),
+                  }
+                }),
               )
             return outcome.needsContinuation
           }),
@@ -636,5 +649,6 @@ export const node = makeLocationNode({
     CodeModeRepl.node,
     ToolOutput.node,
     Database.node,
+    KV.node,
   ],
 })
