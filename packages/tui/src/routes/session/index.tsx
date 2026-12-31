@@ -895,6 +895,23 @@ export function Session(props: {
       if (!(await requestPending("cancel", inboxID, failureLabel))) return
       return { composer: appendToSessionPrompt(sessionID, restored, renderer.widthMethod, { redoable: false }) }
     })
+  const undoFromDialog = (id: string, message: ProjectedPrompt) => {
+    const target = prompt()
+    if (!target) return
+    if (target.mode === "shell" && target.current.text) {
+      toast.show({ message: "Leave shell mode before undoing a pending prompt", variant: "error" })
+      return
+    }
+    void undoPending(id, message, "undo")
+      .then((undone) => {
+        if (!undone || sessionDisposed) return
+        dialog.clear()
+        undone.composer?.focus()
+      })
+      .catch((error) =>
+        toast.show({ title: "Failed to undo pending prompt", message: errorMessage(error), variant: "error" }),
+      )
+  }
   const openQueuedPrompts = () =>
     dialog.replace(() => (
       <DialogSelect
@@ -926,26 +943,8 @@ export function Session(props: {
             command: "queued_prompt.undo",
             title: "undo",
             onTrigger: (option) => {
-              const target = prompt()
               const queued = queuedPrompts().find((item) => item.id === option.value)
-              if (!target || !queued) return
-              if (target.mode === "shell" && target.current.text) {
-                toast.show({ message: "Leave shell mode before undoing a queued prompt", variant: "error" })
-                return
-              }
-              void undoPending(queued.id, queued.payload, "undo")
-                .then((undone) => {
-                  if (!undone || sessionDisposed) return
-                  dialog.clear()
-                  undone.composer?.focus()
-                })
-                .catch((error) =>
-                  toast.show({
-                    title: "Failed to undo pending prompt",
-                    message: errorMessage(error),
-                    variant: "error",
-                  }),
-                )
+              if (queued) undoFromDialog(queued.id, queued.payload)
             },
           },
         ]}
@@ -1830,7 +1829,12 @@ export function Session(props: {
         messageIndex: (messageID) => messageIndexes().get(messageID),
         legacyTurns: legacy,
         config,
-        mutatePending,
+        mutatePending: (action, message) => {
+          if (action === "undo") return undoFromDialog(message.id, message)
+          void mutatePending(action, message.id).then((changed) => {
+            if (changed) dialog.clear()
+          })
+        },
         pendingDelivery: (inboxID) => pendingDeliveries().get(inboxID),
         find: {
           pattern: findActivePattern,
@@ -2825,10 +2829,6 @@ function UserMessage(props: { message: SessionMessageUser }) {
   const dialog = useDialog()
   const renderer = useRenderer()
 
-  const updatePendingSteer = async (action: "queue" | "cancel") => {
-    if (await ctx.mutatePending(action, props.message.id)) dialog.clear()
-  }
-
   return (
     <Show when={props.message.text.trim() || files().length || skills().length}>
       <box
@@ -2852,6 +2852,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
             // The app opens the clicked link.
             if (clickedLink(renderer, event)) return
             if (delivery() === "steer") {
+              const message = props.message
               dialog.replace(() => (
                 <DialogSelect
                   title="Pending steer"
@@ -2860,9 +2861,15 @@ function UserMessage(props: { message: SessionMessageUser }) {
                     { title: "Move to queue", value: "queue" as const },
                     { title: "Delete", value: "cancel" as const },
                   ]}
-                  onSelect={(option) => {
-                    void updatePendingSteer(option.value)
-                  }}
+                  onSelect={(option) => ctx.mutatePending(option.value, message)}
+                  actions={[
+                    {
+                      command: "queued_prompt.undo",
+                      title: "undo",
+                      selection: "none",
+                      onTrigger: () => ctx.mutatePending("undo", message),
+                    },
+                  ]}
                 />
               ))
               return

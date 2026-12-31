@@ -26,6 +26,14 @@ completion. If a log cuts off before the result or later edits invalidate a
 check, include a fresh result that covers the gap. A passing check from an
 earlier revision alone is not enough.
 
+## Pending steer undo
+
+In the Solid TUI, click a pending steer and press `Ctrl+U` (default) to
+withdraw that specific prompt and append it to the draft without stopping
+the session. `/undo` targets the latest prompt instead. Delivery can race
+withdrawal, so check the transcript before resending. This is built in and
+does not require the Queue plugin.
+
 ## Opt-in plugins
 
 Opt in by merging only the entries you want into each file's `plugins` array.

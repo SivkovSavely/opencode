@@ -1,6 +1,6 @@
 import { createContext, useContext } from "solid-js"
 import type { Renderable } from "@opentui/core"
-import type { ModelInfo } from "@opencode/client"
+import type { ModelInfo, SessionMessageUser } from "@opencode/client"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
 import type { useConfig } from "../../config"
 import type { ThinkingMode } from "../../context/thinking"
@@ -31,7 +31,7 @@ export const context = createContext<{
   /** True when the session has no idle markers, so turn footers end at the next prompt. */
   legacyTurns: () => boolean
   config: ReturnType<typeof useConfig>["data"]
-  mutatePending: (action: PendingAction, inboxID: string) => Promise<boolean>
+  mutatePending: (action: "queue" | "cancel" | "undo", message: SessionMessageUser) => void
   pendingDelivery: (inboxID: string) => SessionInbox.Delivery | undefined
   find: {
     /** Set while Find is open with a query. */
