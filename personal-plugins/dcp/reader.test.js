@@ -42,6 +42,16 @@ test("distinguishes missing, malformed and projected saved data", async (t) => {
   assert.deepEqual(await readSnapshot(sessionID), available)
 })
 
+test("accepts Unicode including U+FFFD but rejects malformed UTF-8 inside a JSON string", async (t) => {
+  const file = await fixture(t)
+  await writeFile(file, valid.replace("secret", "\u96ea\ufffd"))
+  assert.deepEqual(await readSnapshot(sessionID), available)
+  const bytes = Buffer.from(valid)
+  bytes[bytes.indexOf("secret")] = 0xff
+  await writeFile(file, bytes)
+  assert.deepEqual(await readSnapshot(sessionID), invalid)
+})
+
 test("accepts exactly 8 MiB but rejects one extra byte of valid JSON", async (t) => {
   const file = await fixture(t)
   await writeFile(file, valid.padEnd(8 * 1024 * 1024))

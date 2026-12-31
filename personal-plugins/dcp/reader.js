@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer"
 import { constants } from "node:fs"
 import { open } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -38,6 +39,7 @@ export async function readSnapshot(sessionID) {
     }
     const after = await file.stat()
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) return invalid
+    if (!isUtf8(buffer)) return invalid
     return project(sessionID, JSON.parse(buffer.toString("utf8")))
   } catch (error) {
     if (error.code === "ENOENT") return { sessionID, state: "missing" }
