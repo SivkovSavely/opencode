@@ -13,6 +13,8 @@ Examples: `session-recovery`, `fix-scroll-state`, `regenerate-sdk`.
 
 ## Commits and PR Titles
 
+After validating your work, commit your changes locally before finishing each task unless the user asks otherwise. Review the staged diff and include only your own task-related changes. Report the commit hash or explain what prevented the commit. Do not push unless explicitly requested.
+
 Use conventional commit-style messages and PR titles: `type(scope): summary`.
 
 Valid types are `feat`, `fix`, `docs`, `chore`, `refactor`, and `test`. Scopes are optional; use the affected package or area when helpful, e.g. `core`, `opencode`, `tui`, `app`, `desktop`, `sdk`, or `plugin`.
