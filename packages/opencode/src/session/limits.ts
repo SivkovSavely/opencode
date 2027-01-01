@@ -15,6 +15,7 @@ type Running = { since: number; watches: Set<Watch>; saved?: string }
 const active = new Map<SessionID, Running>()
 const waiting = new Set<SessionID>()
 let observer: fs.FSWatcher | undefined
+let unsubscribe: (() => void) | undefined
 const timers = new Map<SessionID, ReturnType<typeof setTimeout>>()
 const listeners = new Set<(id: SessionID) => void>()
 const dir = path.join(Global.Path.state, "session-limits")
@@ -150,6 +151,14 @@ function evaluate(id: SessionID, states: State[], changed = false) {
   if (states.some((s) => s.triggered && s.rule.rearm && (s.rule.field === "weekly" || s.rule.field === "fiveHour")))
     waiting.add(id)
   else waiting.delete(id)
+  if (active.size || waiting.size) {
+    unsubscribe ??= CodexRemaining.subscribe(() => {
+      for (const key of new Set([...active.keys(), ...waiting])) refresh(key)
+    })
+  } else {
+    unsubscribe?.()
+    unsubscribe = undefined
+  }
   for (const watch of running?.watches ?? []) {
     const hits = rules.filter((r) => r.triggered && watch.previous.get(r.id) !== r.triggered)
     watch.stop = watch.interrupted || hits.length > 0
@@ -233,6 +242,3 @@ export function watch(id: SessionID, interrupt: () => void) {
     },
   }
 }
-CodexRemaining.subscribe(() => {
-  for (const id of new Set([...active.keys(), ...waiting])) refresh(id)
-})
