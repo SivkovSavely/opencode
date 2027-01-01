@@ -84,6 +84,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     sessionID: input.session.id,
     abort: options.abortSignal!,
     messageID: input.processor.message.id,
+    turnModel: {
+      providerID: input.processor.message.providerID,
+      id: input.processor.message.modelID,
+      variant: input.processor.message.variant ?? "default",
+    },
     callID: options.toolCallId,
     managedRuntime: input.managedRuntime,
     managedReadOnly,

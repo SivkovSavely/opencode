@@ -50,7 +50,7 @@ export const SessionControlTool = Tool.define(
     const db = database.db
     return {
       description:
-        "Control independent root sessions without waiting for execution. Actions: create (directory, title, agent, model provider/model or provider/model#variant, variant, optional prompt; start defaults to whether prompt exists), prompt (durable ordered queue), steer (existing safe-boundary steering), status, read (bounded previews, limit <=20, before message ID), cancel (active execution only). An explicit variant overrides the model suffix. Existing sessions always retain their original directory/project/workspace. Every operation is permission checked; IDs and creator metadata are not grants. Use a stable requestID for retry-safe mutations; reusing it with different arguments fails. Paused, cancelled and recovery-held work is never implicitly resumed. Self-cancellation is forbidden. No transcript or tool output is returned unbounded.",
+        "Control independent root sessions without waiting for execution. Actions: create (directory, title, agent, model provider/model or provider/model#variant, variant, optional prompt; start defaults to whether prompt exists), prompt (durable ordered queue), steer (existing safe-boundary steering), status, read (bounded previews, limit <=20, before message ID), cancel (active execution only). Create inherits the calling turn's model and variant unless a model is supplied. An explicit variant overrides the inherited variant or model suffix. Existing sessions always retain their original directory/project/workspace. Every operation is permission checked; IDs and creator metadata are not grants. Use a stable requestID for retry-safe mutations; reusing it with different arguments fails. Paused, cancelled and recovery-held work is never implicitly resumed. Self-cancellation is forbidden. No transcript or tool output is returned unbounded.",
       parameters: SessionControlV1.Parameters,
       execute: (
         params: typeof SessionControlV1.Parameters.Type,
@@ -386,14 +386,15 @@ export const SessionControlTool = Tool.define(
               if (!isControlOps(ops)) throw new Error("Session admission service is unavailable")
               const agent = params.agent && !prior ? yield* agents.get(params.agent) : undefined
               if (params.agent && !prior && !agent) throw new Error("Agent is unavailable in the target directory")
+              const inherited = params.action === "create" ? (ctx.turnModel ?? caller.model) : undefined
               const reference =
                 params.model !== undefined
                   ? ModelReference.parse(params.model, params.variant)
-                  : params.action === "create" && caller.model
+                  : inherited
                     ? {
-                        providerID: caller.model.providerID,
-                        modelID: caller.model.id,
-                        variant: params.variant ?? caller.model.variant,
+                        providerID: inherited.providerID,
+                        modelID: inherited.id,
+                        variant: params.variant ?? inherited.variant,
                       }
                     : undefined
               const variant = reference?.variant ?? params.variant

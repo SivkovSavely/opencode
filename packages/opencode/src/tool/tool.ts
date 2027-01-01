@@ -5,6 +5,7 @@ import type { JSONSchema7 } from "@ai-sdk/provider"
 import type { MessageV2 } from "../session/message-v2"
 import type { Permission } from "../permission"
 import type { SessionID, MessageID } from "../session/schema"
+import type { Session } from "../session/session"
 import * as Truncate from "./truncate"
 import { Agent } from "@/agent/agent"
 import type { RuntimeLifecycle } from "@/server/runtime-lifecycle"
@@ -37,6 +38,7 @@ export class InvalidArgumentsError extends Schema.TaggedErrorClass<InvalidArgume
 export type Context<M extends Metadata = Metadata> = {
   sessionID: SessionID
   messageID: MessageID
+  turnModel?: Session.Info["model"]
   agent: string
   abort: AbortSignal
   callID?: string

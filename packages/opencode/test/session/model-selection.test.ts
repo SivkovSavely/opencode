@@ -74,12 +74,13 @@ it.live("session_control sends the selected model variant to the provider", () =
         const registry = yield* ToolRegistry.Service
         const caller = yield* sessions.create({
           title: "controller",
-          model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("test-model"), variant: "high" },
+          model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("fallback"), variant: "default" },
         })
         const tool = (yield* registry.all()).find((item) => item.id === "session_control")
         if (!tool) throw new Error("session_control is not registered")
         const ctx: Tool.Context = {
           sessionID: caller.id,
+          turnModel: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("test-model"), variant: "high" },
           messageID: MessageID.ascending(),
           callID: randomUUID(),
           agent: "build",
@@ -89,6 +90,8 @@ it.live("session_control sends the selected model variant to the provider", () =
           extra: { sessionControlOps: prompt },
           ask: () => Effect.void,
         }
+        const saved = yield* tool.execute({ action: "create" }, { ...ctx, turnModel: undefined })
+        expect((yield* sessions.get(SessionID.make(JSON.parse(saved.output).sessionID))).model).toEqual(caller.model)
         for (const [index, selection] of [
           { model: undefined, variant: undefined, expected: "high" },
           { model: undefined, variant: "low", expected: "low" },
