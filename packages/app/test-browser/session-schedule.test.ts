@@ -24,7 +24,7 @@ plugin({
           parserOpts: { plugins: ["typescript", "jsx"] },
         })
       ).code.replace(/(["'])@\/context\/(?:sdk|server-sdk)\1/g, (match: string) =>
-        path.endsWith("/dialog-session-schedule.tsx") ? JSON.stringify(import.meta.path) : match,
+        /\/dialog-session-(schedule|limits)\.tsx$/.test(path) ? JSON.stringify(import.meta.path) : match,
       ),
       loader: "tsx",
     }))
@@ -96,6 +96,155 @@ function editor(
   )
 }
 
+function dialog(component: typeof DialogSessionSchedule, sessionID: string) {
+  return mount(() =>
+    createComponent(PlatformProvider, {
+      value: { platform: "web", openExternal() {}, async restart() {}, async notify() {} },
+      get children() {
+        return createComponent(LanguageProvider, {
+          locale: "en",
+          get children() {
+            return createComponent(KobalteDialog, {
+              open: true,
+              get children() {
+                return createComponent(component, { sessionID })
+              },
+            })
+          },
+        })
+      },
+    }),
+  )
+}
+
+test("session limits pause clears trigger and saves only writable fields through the directory transport", async () => {
+  const { DialogSessionLimits } = await import("../src/components/dialog-session-limits")
+  const rule = {
+    id: "one",
+    field: "weekly",
+    op: "inside",
+    value: 10,
+    upper: 20,
+    mode: "graceful",
+    queue: true,
+    scheduled: false,
+    manual: false,
+    paused: false,
+    rearm: true,
+  }
+  const requests: unknown[] = []
+  scheduleTransport.client = {
+    client: {
+      get: async (req: unknown) => {
+        requests.push(req)
+        return {
+          data: {
+            rules: [{ ...rule, triggered: Date.now() - 60000, updated: Date.now(), current: 12, unavailable: false }],
+          },
+        }
+      },
+      put: async (req: unknown) => {
+        requests.push(req)
+        return { data: { rules: [{ ...rule, paused: true, current: 15 }] } }
+      },
+    },
+  }
+  const host = dialog(DialogSessionLimits, "a/b")
+  await Bun.sleep(0)
+  const route = { url: "/session/a%2Fb/limits", query: { directory: "/tmp" }, throwOnError: true }
+  expect(requests[0]).toMatchObject(route)
+  expect(host.textContent).toContain("1 minute ago")
+  expect(host.textContent).toContain("Weekly remaining (%)")
+  control<HTMLInputElement>(host, "Paused")!.click()
+  expect(host.textContent).not.toContain("Triggered:")
+  host.querySelector<HTMLButtonElement>('button[type="submit"]')!.click()
+  await Bun.sleep(0)
+  expect(requests[1]).toMatchObject(route)
+  expect((requests[1] as { body: unknown }).body).toEqual({ rules: [{ ...rule, paused: true }] })
+  expect(host.textContent).toContain("Current: 15")
+})
+
+test("session limits create a calendar rule with Sunday and explicit dates, then remove it", async () => {
+  const { DialogSessionLimits } = await import("../src/components/dialog-session-limits")
+  const writes: unknown[] = []
+  scheduleTransport.client = {
+    client: {
+      get: async () => ({ data: { rules: [] } }),
+      put: async ({ body }: { body: unknown }) => {
+        writes.push(body)
+        return { data: body }
+      },
+    },
+  }
+  const host = dialog(DialogSessionLimits, "ses")
+  await Bun.sleep(0)
+  const click = (text: string) =>
+    [...host.querySelectorAll("button")].find((item) => item.textContent === text)!.click()
+  click("Add rule")
+  change(control(host, "Metric"), "calendar")
+  change(control(host, "Time"), "09:15")
+  change(control(host, "IANA time zone"), "UTC")
+  control<HTMLInputElement>(host, "Sun")!.click()
+  change(control(host, "Dates (YYYY-MM-DD, comma-separated)"), "2028-02-30")
+  expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true)
+  change(control(host, "Dates (YYYY-MM-DD, comma-separated)"), "2028-02-29, 2029-01-01")
+  click("Save")
+  await Bun.sleep(0)
+  expect(writes[0]).toMatchObject({
+    rules: [{ field: "calendar", time: "09:15", zone: "UTC", days: [0], dates: ["2028-02-29", "2029-01-01"] }],
+  })
+  click("Remove rule")
+  click("Save")
+  expect(writes[1]).toEqual({ rules: [] })
+})
+
+test("deadline ranges use local dates, survive a rejected save and omit obsolete bounds", async () => {
+  const { DialogSessionLimits } = await import("../src/components/dialog-session-limits")
+  const writes: unknown[] = []
+  scheduleTransport.client = {
+    client: {
+      get: async () => ({ data: { rules: [] } }),
+      put: async ({ body }: { body: unknown }) => {
+        writes.push(body)
+        if (writes.length === 1) throw new Error("offline")
+        return { data: body }
+      },
+    },
+  }
+  const host = dialog(DialogSessionLimits, "ses")
+  await Bun.sleep(0)
+  const click = (text: string) =>
+    [...host.querySelectorAll("button")].find((item) => item.textContent === text)!.click()
+  click("Add rule")
+  change(control(host, "Metric"), "deadline")
+  const start = Date.now()
+  change(control(host, "Minutes from now"), "30")
+  expect(Date.parse(control<HTMLInputElement>(host, "Threshold")!.value)).toBeGreaterThan(start + 29 * 60000)
+  change(control(host, "Condition"), "between")
+  change(control(host, "Threshold"), "2030-04-03T08:30")
+  change(control(host, "Upper bound"), "2030-04-02T08:30")
+  expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true)
+  change(control(host, "Upper bound"), "2030-04-04T08:30")
+  click("Save")
+  await Bun.sleep(0)
+  expect(writes[0]).toMatchObject({
+    rules: [
+      {
+        field: "deadline",
+        op: "between",
+        value: new Date(2030, 3, 3, 8, 30).getTime(),
+        upper: new Date(2030, 3, 4, 8, 30).getTime(),
+      },
+    ],
+  })
+  expect(host.querySelector('[role="alert"]')).not.toBeNull()
+  change(control(host, "Condition"), "gte")
+  click("Save")
+  await Bun.sleep(0)
+  expect(writes[1]).toMatchObject({ rules: [{ op: "gte", value: new Date(2030, 3, 3, 8, 30).getTime() }] })
+  expect(JSON.stringify(writes[1])).not.toContain('"upper"')
+})
+
 test("an older list response cannot overwrite a paused schedule", async () => {
   const active = {
     id: "schedule_1",
@@ -125,24 +274,7 @@ test("an older list response cannot overwrite a paused schedule", async () => {
       post: () => Promise.resolve({ data: paused }),
     },
   }
-  const host = mount(() =>
-    createComponent(PlatformProvider, {
-      value: { platform: "web", openExternal() {}, async restart() {}, async notify() {} },
-      get children() {
-        return createComponent(LanguageProvider, {
-          locale: "en",
-          get children() {
-            return createComponent(KobalteDialog, {
-              open: true,
-              get children() {
-                return createComponent(DialogSessionSchedule, { sessionID: "ses_schedule" })
-              },
-            })
-          },
-        })
-      },
-    }),
-  )
+  const host = dialog(DialogSessionSchedule, "ses_schedule")
   await new Promise((resolve) => setTimeout(resolve, 0))
   const button = (text: string) => [...host.querySelectorAll("button")].find((item) => item.textContent === text)!
   expect(host.textContent).toContain("Active")

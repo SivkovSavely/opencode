@@ -2,7 +2,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import { tool } from "ai"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import path from "path"
@@ -13,6 +13,8 @@ import type { Agent } from "../../src/agent/agent"
 import { Provider } from "@/provider/provider"
 
 import { Session } from "@/session/session"
+import { metrics } from "@/session/limit-metrics"
+import { SessionLimits } from "@/session/limits"
 import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { SessionProcessor } from "../../src/session/processor"
@@ -1251,6 +1253,8 @@ it.live("session.processor effect tests complete AI SDK tool calls when native f
         const parent = yield* user(chat.id, "tool")
         const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
         const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const refresh = spyOn(SessionLimits, "refresh")
+        yield* Effect.addFinalizer(() => Effect.sync(() => refresh.mockRestore()))
         const handle = yield* processors.create({
           assistantMessage: msg,
           sessionID: chat.id,
@@ -1291,6 +1295,8 @@ it.live("session.processor effect tests complete AI SDK tool calls when native f
         expect(yield* llm.calls).toBe(1)
         expect(call?.callID).toBe("call_1")
         expect(call?.tool).toBe("lookup")
+        expect(metrics(chat.id)).toMatchObject({ tools: 1, messages: 1, turns: 1 })
+        expect(refresh.mock.calls.filter(([id]) => id === chat.id)).toHaveLength(2)
         expect(call?.state.status).toBe("completed")
         if (call?.state.status !== "completed") return
         expect(call.state.input).toEqual({ query: "weather" })

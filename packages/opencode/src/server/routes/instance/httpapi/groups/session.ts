@@ -6,6 +6,7 @@ import { Session } from "@/session/session"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
+import { SessionLimitsV1 } from "@opencode-ai/schema/v1/session-limits"
 import { SessionHandoffV1 } from "@opencode-ai/schema/v1/session-handoff"
 import { SessionDcpV1 } from "@opencode-ai/schema/v1/session-dcp"
 import { HandoffErrors } from "../handoff-errors"
@@ -100,6 +101,7 @@ export const SessionPaths = {
   dcp: `${root}/:sessionID/dcp`,
   children: `${root}/:sessionID/children`,
   todo: `${root}/:sessionID/todo`,
+  limits: `${root}/:sessionID/limits`,
   diff: `${root}/:sessionID/diff`,
   messages: `${root}/:sessionID/message`,
   message: `${root}/:sessionID/message/:messageID`,
@@ -272,6 +274,19 @@ export const SessionApi = HttpApi.make("session")
             description: "Retrieve all child sessions that were forked from the specified parent session.",
           }),
         ),
+        HttpApiEndpoint.get("limits", SessionPaths.limits, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: SessionLimitsV1.Info,
+          error: [HttpApiError.BadRequest, ApiNotFoundError, ForbiddenError, InvalidRequestError],
+        }).annotateMerge(OpenApi.annotations({ identifier: "session.limits", summary: "Get session limits" })),
+        HttpApiEndpoint.put("setLimits", SessionPaths.limits, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: SessionLimitsV1.Info,
+          success: SessionLimitsV1.Info,
+          error: [HttpApiError.BadRequest, ApiNotFoundError, ForbiddenError, InvalidRequestError],
+        }).annotateMerge(OpenApi.annotations({ identifier: "session.setLimits", summary: "Replace session limits" })),
         HttpApiEndpoint.get("todo", SessionPaths.todo, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,

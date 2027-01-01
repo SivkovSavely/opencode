@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Result } from "effect"
 import { NodeServices } from "@effect/platform-node"
 import { eq, sql } from "drizzle-orm"
@@ -14,6 +14,7 @@ import { RuntimeRetirement } from "@opencode-ai/core/runtime-retirement"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionSchedule } from "@/session/schedule"
+import { SessionLimits } from "@/session/limits"
 import { SessionQueue } from "@/session/queue"
 import { SessionRevert } from "@/session/revert"
 import { Session } from "@/session/session"
@@ -163,6 +164,31 @@ describe("durable schedules", () => {
         })
         .pipe(Effect.result)
       expect(Result.isFailure(preview) && preview.failure.reason).toBe("invalid")
+    }),
+  )
+
+  it.instance("leaves due schedules pending until the scheduled limit clears", () =>
+    Effect.gen(function* () {
+      const s = yield* setup
+      const schedule = yield* s.schedules.create(s.sessionID, input)
+      const limit = spyOn(SessionLimits, "blocked").mockImplementation(
+        (id, kind) => id === s.sessionID && kind === "scheduled",
+      )
+      yield* Effect.addFinalizer(() => Effect.sync(() => limit.mockRestore()))
+      const scheduler = ServerScheduler.engine({
+        database: s.database,
+        startup: 0,
+        dispatch: () => Effect.succeed("idle" as const),
+      })
+      yield* scheduler.drain(() => schedule.anchor).pipe(Effect.timeout("2 seconds"))
+      expect(yield* s.schedules.get(s.sessionID, schedule.id)).toEqual(schedule)
+      expect((yield* s.schedules.history(s.sessionID, schedule.id)).items).toEqual([])
+
+      limit.mockReturnValue(false)
+      yield* scheduler.drain(() => schedule.anchor)
+      expect((yield* s.schedules.history(s.sessionID, schedule.id)).items).toMatchObject([
+        { scheduled: schedule.anchor, state: "accepted" },
+      ])
     }),
   )
 

@@ -4606,6 +4606,56 @@ export type SessionHandoffV1ResumeRequest = {
   expectedPauseRevision: number
 }
 
+export type SessionLimitsV1Rule = {
+  id: string
+  field:
+    | "weekly"
+    | "fiveHour"
+    | "context"
+    | "contextTokens"
+    | "deadline"
+    | "calendar"
+    | "activeMinutes"
+    | "cost"
+    | "tokens"
+    | "turns"
+    | "tools"
+    | "messages"
+  /**
+   * inside includes both endpoints; between excludes both. outside and beyond are their respective complements.
+   */
+  op: "lt" | "lte" | "eq" | "ne" | "gte" | "gt" | "inside" | "outside" | "between" | "beyond"
+  /**
+   * Deadline in epoch milliseconds, active time in minutes.
+   */
+  value: number
+  upper?: number
+  time?: string
+  zone?: string
+  days?: Array<number>
+  dates?: Array<string>
+  mode: "immediate" | "graceful"
+  queue: boolean
+  scheduled: boolean
+  /**
+   * Block manual prompts when triggered.
+   */
+  manual: boolean
+  paused: boolean
+  /**
+   * Release at quota reset or on the next calendar day.
+   */
+  rearm: boolean
+  triggered?: number
+  current?: number
+  updated?: number
+  unavailable?: boolean
+}
+
+export type SessionLimitsV1Info = {
+  rules: Array<SessionLimitsV1Rule>
+}
+
 export type SessionQueueV1Delivery = "queue" | "steer"
 
 export type SessionQueueV1State = "pending" | "claimed" | "delivered" | "deleted" | "uncertain"
@@ -11611,6 +11661,82 @@ export type SessionChildrenResponses = {
 }
 
 export type SessionChildrenResponse = SessionChildrenResponses[keyof SessionChildrenResponses]
+
+export type SessionLimitsData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/limits"
+}
+
+export type SessionLimitsErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * ForbiddenError
+   */
+  403: ForbiddenError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionLimitsError = SessionLimitsErrors[keyof SessionLimitsErrors]
+
+export type SessionLimitsResponses = {
+  /**
+   * SessionLimitsV1.Info
+   */
+  200: SessionLimitsV1Info
+}
+
+export type SessionLimitsResponse = SessionLimitsResponses[keyof SessionLimitsResponses]
+
+export type SessionSetLimitsData = {
+  body?: SessionLimitsV1Info
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/limits"
+}
+
+export type SessionSetLimitsErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * ForbiddenError
+   */
+  403: ForbiddenError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionSetLimitsError = SessionSetLimitsErrors[keyof SessionSetLimitsErrors]
+
+export type SessionSetLimitsResponses = {
+  /**
+   * SessionLimitsV1.Info
+   */
+  200: SessionLimitsV1Info
+}
+
+export type SessionSetLimitsResponse = SessionSetLimitsResponses[keyof SessionSetLimitsResponses]
 
 export type SessionTodoData = {
   body?: never

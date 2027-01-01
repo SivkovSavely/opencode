@@ -28,6 +28,7 @@ import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import { ManagedWorkspace } from "@/server/managed-workspace"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
+import { SessionLimits } from "@/session/limits"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Cause, Deferred, Effect, Option, Schema, Scope } from "effect"
@@ -611,9 +612,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return new ConflictError({ resource: sessionID, message: error.message })
     }
 
-    const queueScope = Effect.fn("SessionHttpApi.queueScope")(function* (sessionID: SessionID) {
-      const snapshot = yield* queueSvc.list(sessionID).pipe(Effect.mapError(queueError(sessionID)))
-      const current = yield* session.get(sessionID).pipe(Effect.orDie)
+    const checkRequestScope = Effect.fnUntraced(function* (current: Session.Info) {
       const request = yield* HttpServerRequest.HttpServerRequest
       const url = new URL(request.url, "http://localhost")
       const directory = yield* Effect.try({
@@ -630,6 +629,22 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         (workspace && workspace !== current.workspaceID)
       )
         return yield* new ForbiddenError({ message: "Session is outside the requested directory/workspace" })
+    })
+
+    const limitsScope = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const current = yield* requireSession(sessionID)
+      if (
+        (yield* InstanceState.directory) !== current.directory ||
+        (yield* InstanceState.workspaceID) !== current.workspaceID
+      )
+        return yield* new ForbiddenError({ message: "Session is outside the requested directory/workspace" })
+      yield* checkRequestScope(current)
+    })
+
+    const queueScope = Effect.fn("SessionHttpApi.queueScope")(function* (sessionID: SessionID) {
+      const snapshot = yield* queueSvc.list(sessionID).pipe(Effect.mapError(queueError(sessionID)))
+      const current = yield* session.get(sessionID).pipe(Effect.orDie)
+      yield* checkRequestScope(current)
       return snapshot
     })
 
@@ -779,6 +794,12 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("dcp", dcp)
       .handle("children", children)
       .handle("todo", todo)
+      .handle("limits", ({ params }) =>
+        limitsScope(params.sessionID).pipe(Effect.map(() => SessionLimits.get(params.sessionID))),
+      )
+      .handle("setLimits", ({ params, payload }) =>
+        limitsScope(params.sessionID).pipe(Effect.map(() => SessionLimits.set(params.sessionID, payload.rules))),
+      )
       .handle("diff", diff)
       .handle("messages", messages)
       .handle("message", message)

@@ -66,6 +66,7 @@ import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import { SessionQueue } from "./queue"
+import { SessionLimits } from "./limits"
 import { SessionQueueV1 } from "@opencode-ai/schema/v1/session-queue"
 import { SessionQueueTable } from "@opencode-ai/core/session/queue.sql"
 import { makeGoals, type Proposal, type Goal, type Review } from "./goal"
@@ -303,7 +304,31 @@ const layer = Layer.effect(
     const queue = yield* SessionQueue.Service
     const jobs = yield* BackgroundJob.Service
     const skillTool = yield* SkillTool
-    const queueState = yield* InstanceState.make(() => Effect.sync(() => new Map<SessionID, Set<string>>()))
+    const queueState = yield* InstanceState.make((ctx) => Effect.gen(function* () {
+      const run = Effect.runForkWith(yield* Effect.context<never>())
+      const unsubscribe = SessionLimits.onRelease((sessionID: SessionID) => {
+        run(Effect.gen(function* () {
+          const session = yield* sessions.get(sessionID).pipe(Effect.option)
+          if (Option.isSome(session) && session.value.directory === ctx.directory)
+            yield* wakeQueue(sessionID, false, true, true)
+        }).pipe(withInstanceActivity, Effect.forkIn(scope)))
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(unsubscribe))
+      return new Map<SessionID, Set<string>>()
+    }))
+    const limiting = new Set<SessionID>()
+    const withLimits = Effect.fnUntraced(function* <A>(sessionID: SessionID, work: (stop: () => boolean) => Effect.Effect<A>) {
+      const run = Effect.runForkWith(yield* Effect.context<never>())
+      const watch = SessionLimits.watch(sessionID, () => {
+        if (limiting.has(sessionID)) return
+        limiting.add(sessionID)
+        run(state.cancel(sessionID).pipe(
+          Effect.ensuring(Effect.sync(() => limiting.delete(sessionID))),
+          Effect.andThen(wakeQueue(sessionID, false, true, true)),
+        ))
+      })
+      return yield* work(watch.stop).pipe(Effect.ensuring(Effect.sync(watch.close)))
+    })
     const runtime = Option.getOrElse(
       yield* Effect.serviceOption(RuntimeLifecycle.Service),
       () => RuntimeLifecycle.current() ?? RuntimeLifecycle.unavailable(),
@@ -2122,6 +2147,11 @@ const layer = Layer.effect(
                   // Still inside the message transaction, before this prompt becomes a live steer.
                   if (options?.ownerFence !== undefined) {
                     const sessionID = input.sessionID
+                    // An idle owner's initiating prompt is manual, not a queued steer.
+                    if (!active && SessionLimits.blocked(sessionID, "queue")) {
+                      yield* SessionHandoffEnrollment.committed(database, sessionID, reservation)
+                      return
+                    }
                     const eligible = yield* db.get(sql`SELECT 1 FROM session_queue_state q
                       JOIN runtime_execution r ON r.session_id = q.session_id
                       WHERE q.session_id = ${sessionID} AND q.blocked AND q.restartable = 1 AND NOT q.paused
@@ -2234,6 +2264,12 @@ const layer = Layer.effect(
         fromCommand = false,
       ) {
         rejectManagedInputParts(input.parts)
+        if (!delivery && !fromCommand && (!task || (task.admission && Object.keys(task).length === 1)) &&
+          SessionLimits.blocked(input.sessionID, "manual")) {
+          const error = new InputError({ message: "Session limit blocks manual prompts" })
+          if (task?.admission) yield* Deferred.fail(task.admission, error)
+          return yield* error
+        }
         if (
           !task?.notification &&
           (yield* SessionCooperativePause.active(database, input.sessionID).pipe(Effect.orDie))
@@ -2444,7 +2480,7 @@ const layer = Layer.effect(
               ).pipe(
                 Effect.onExit((exit) =>
                   Effect.sync(() => {
-                    interrupted = Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+                    interrupted = !limiting.has(input.sessionID) && Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
                     replaced = !!input.messageID && replacing.has(input.messageID) && !admission.manualRecovery &&
                       Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
                   }),
@@ -2585,7 +2621,7 @@ const layer = Layer.effect(
         ).pipe(Effect.catchTag("RuntimeDrainingError", Effect.die))
       if (payload.kind === "shell") {
         if (entry.delivery === "queue")
-          return yield* shellImpl({ ...input, command: payload.command }, undefined, entry)
+          return yield* withLimits(entry.sessionID, () => shellImpl({ ...input, command: payload.command }, undefined, entry))
         return yield* createUserMessage(
           { ...input, parts: [{ type: "text", text: "The following tool was executed by the user", synthetic: true }] },
           entry,
@@ -2707,17 +2743,18 @@ const layer = Layer.effect(
       const prepare = yield* Effect.cached(
         Effect.gen(function* () {
           const snapshot = yield* queue.list(sessionID).pipe(Effect.orDie)
+          const eligible = snapshot.items.filter(item => item.state === "pending" && !SessionQueue.limited(sessionID, item))
           const goal = snapshot.items.some(item => item.delivery === "steer") ? yield* goals.read(sessionID) : undefined
           const deferred = goal?.status === "paused" ? yield* goalSteers(sessionID, snapshot.items) : undefined
-          const steer = snapshot.items.some(
+          const steer = eligible.some(
             (item) => item.delivery === "steer" && item.state === "pending" && item.messageID && !deferred?.has(item.id),
           )
-          const edit = !snapshot.paused && !snapshot.blocked && snapshot.items.some(pendingEdit) &&
+          const edit = !snapshot.paused && !snapshot.blocked && eligible.some(pendingEdit) &&
             editable(goal)
           if (orchestration && (snapshot.paused || snapshot.blocked)) return
           if (
             !steer && !edit &&
-            (!snapshot.items.some((item) => item.delivery === "queue" && item.state === "pending") ||
+            (!eligible.some((item) => item.delivery === "queue") ||
               (!flush.get(sessionID)?.size && (snapshot.paused || snapshot.blocked)))
           ) {
             if (!snapshot.items.some((item) => item.delivery === "queue" && item.state === "pending"))
@@ -2782,7 +2819,7 @@ const layer = Layer.effect(
               if (!(yield* ownsQueue(sessionID)) || !editable(yield* goals.read(sessionID))) return
               const latest = yield* queue.list(sessionID)
               if (latest.blocked || latest.paused || (yield* SessionHandoffRecovery.held(database, sessionID))) return
-              if (latest.items.some(item => item.delivery === "steer" && item.state === "pending" && item.messageID)) return "history" as const
+              if (latest.items.some(item => item.delivery === "steer" && item.state === "pending" && item.messageID && !SessionQueue.limited(sessionID, item))) return "history" as const
               return yield* amendGoal(sessionID, yield* queue.claimSteers(sessionID, [], true))
             }), { behavior: "immediate" }).pipe(Effect.orDie)
             if (restart === "history") return { steer: true, fence: admission.fence }
@@ -2798,7 +2835,7 @@ const layer = Layer.effect(
         }).pipe(
           Effect.onExit((exit) =>
             Effect.gen(function* () {
-              if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) interrupted = true
+              if (!limiting.has(sessionID) && Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) interrupted = true
               if (Exit.isFailure(exit)) yield* queue.abandon(sessionID).pipe(Effect.orDie)
             }),
           ),
@@ -2815,14 +2852,14 @@ const layer = Layer.effect(
         }).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
-              if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) interrupted = true
+              if (!limiting.has(sessionID) && Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) interrupted = true
             }),
           ),
           Effect.onExit((exit) =>
             Effect.gen(function* () {
               if (Exit.isSuccess(exit) && flush.get(sessionID)?.size) return
               flush.delete(sessionID)
-              if (Exit.isFailure(exit)) yield* queue.abandon(sessionID).pipe(Effect.orDie)
+              if (Exit.isFailure(exit) && !limiting.has(sessionID)) yield* queue.abandon(sessionID).pipe(Effect.orDie)
             }),
           ),
         ),
@@ -3130,6 +3167,7 @@ const layer = Layer.effect(
                 entries.items
                   .filter(
                     (entry) =>
+                      (entry.state === "pending" && SessionQueue.limited(sessionID, entry)) ||
                       (recovery && entry.state === "pending" && entry.payload.kind === "shell") ||
                       (entry.payload.kind === "command" && entry.state !== "pending"),
                   )
@@ -3388,8 +3426,12 @@ const layer = Layer.effect(
       executionFence?: number,
       managedChildAuthorization?: object,
       initialID?: MessageID,
-    ) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
+    ) => Effect.Effect<SessionV1.WithParts> = (sessionID, ...args) =>
+      withLimits(sessionID, (stop) => runTurns(stop, sessionID, ...args))
+
+    const runTurns = Effect.fn("SessionPrompt.run")(
       function* (
+        stop: () => boolean,
         sessionID: SessionID,
         recovery = false,
         reconcile = false,
@@ -3433,6 +3475,10 @@ const layer = Layer.effect(
         }
 
         turns: while (true) {
+          if (stop()) {
+            yield* wakeQueue(sessionID, false, true, true)
+            break
+          }
           const beforeTurn = yield* runtime.beforeTurn(sessionID)
           if (!beforeTurn) {
             yield* Effect.logInfo("restart diagnostic loop stopped at beforeTurn", {
@@ -4142,6 +4188,10 @@ const layer = Layer.effect(
           )
           // Successful structured output uses the normal terminal boundary on the next iteration
           // so admitted steers and queued inputs are preserved.
+          if (stop()) {
+            yield* wakeQueue(sessionID, false, true, true)
+            break
+          }
           if (
             outcome === "stop" ||
             (outcome === "break" &&
@@ -4186,6 +4236,7 @@ const layer = Layer.effect(
       },
       (
         effect,
+        _stop,
         sessionID,
         recovery,
         reconcile,
@@ -4232,7 +4283,7 @@ const layer = Layer.effect(
                   hasDefects: Cause.hasDies(exit.cause),
                   interruptors: Array.from(Cause.interruptors(exit.cause)),
                 })
-                if (!deferInterruptedPark && (yield* runtime.ownershipFence(sessionID)) !== undefined)
+                if (!limiting.has(sessionID) && !deferInterruptedPark && (yield* runtime.ownershipFence(sessionID)) !== undefined)
                   yield* runtime
                     .park(sessionID)
                     .pipe(
@@ -4241,7 +4292,7 @@ const layer = Layer.effect(
               }
               if (Exit.isFailure(exit) || recovery || reconcile || manualRecovery || flush.get(sessionID)?.size === 0)
                 flush.delete(sessionID)
-              if (Exit.isFailure(exit)) {
+              if (Exit.isFailure(exit) && !limiting.has(sessionID)) {
                 const controlled = initialID && replacing.has(initialID) && Cause.hasInterruptsOnly(exit.cause) &&
                   !recovery && !reconcile && !manualRecovery
                 const items = (yield* queue.list(sessionID).pipe(Effect.orDie)).items
@@ -4256,6 +4307,7 @@ const layer = Layer.effect(
       // Runner owns this lease, independently of the interruptible caller waiting on enqueue.
       (
         effect,
+        _stop,
         sessionID,
         recovery,
         reconcile,
@@ -4280,7 +4332,7 @@ const layer = Layer.effect(
               (admission, exit) =>
                 recordWatchFailure(sessionID, admission.fence, exit).pipe(
                   Effect.ensuring(
-                    Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+                    !limiting.has(sessionID) && Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
                       ? releaseInterrupted(sessionID, admission.fence)
                       : runtime.release(sessionID, admission.fence),
                   ),
@@ -4363,6 +4415,8 @@ const layer = Layer.effect(
 
     const shell = Effect.fn("SessionPrompt.shell")(function* (input: ShellInput) {
       requireUnmanagedShell()
+      if (SessionLimits.blocked(input.sessionID, "manual"))
+        return yield* new RuntimeLifecycle.RuntimeDrainingError({ message: "Session limit blocks manual shell commands" })
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       return yield* Effect.acquireUseRelease(
         runtime.admit({
@@ -4377,7 +4431,7 @@ const layer = Layer.effect(
             return yield* state.startShell(
               input.sessionID,
               lastAssistant(input.sessionID),
-              shellImpl(input, ready, undefined, (messageID, code) =>
+              withLimits(input.sessionID, () => shellImpl(input, ready, undefined, (messageID, code) =>
                 Effect.gen(function* () {
                   if ((yield* runtime.ownershipFence(input.sessionID)) !== admission.fence) return
                   yield* SessionWatchStore.result(database, input.sessionID, {
@@ -4392,10 +4446,10 @@ const layer = Layer.effect(
                         : `Shell command exited with status ${code}. Inspect session history for output.`,
                   })
                 }),
-              ).pipe(
+              )).pipe(
                 Effect.onExit((exit) =>
                   Effect.gen(function* () {
-                    if (Exit.isSuccess(exit)) return
+                    if (Exit.isSuccess(exit) || limiting.has(input.sessionID)) return
                     const flush = yield* InstanceState.get(queueState)
                     flush.delete(input.sessionID)
                     yield* queue.block(input.sessionID).pipe(Effect.orDie)
@@ -4451,6 +4505,7 @@ const layer = Layer.effect(
 
     // Read inside the same immediate transaction that writes the verdict.
     const goalBlocked = Effect.fnUntraced(function* (sessionID: SessionID, recovering?: SessionQueueV1.Snapshot) {
+      if (SessionLimits.blocked(sessionID, "queue")) return true
       const admission = recovering ?? (yield* queue.list(sessionID))
       return admission.blocked || admission.paused ||
         admission.items.some(item => item.state === "claimed" || (item.state === "pending" && !(recovering && pendingEdit(item)))) ||
@@ -4463,6 +4518,7 @@ const layer = Layer.effect(
       const pause = (reason: string) => goals.pause(sessionID, reason, goal.epoch).pipe(Effect.as(false))
       const idle = Effect.fnUntraced(function* (): Effect.fn.Return<boolean, SessionQueue.QueueError> {
         if (!current(yield* goals.read(sessionID))) return false
+        if (SessionLimits.blocked(sessionID, "queue")) return yield* pause("Session limit reached")
         const snapshot = yield* queue.list(sessionID)
         if (snapshot.paused || snapshot.blocked) return yield* pause(snapshot.paused ? "Queue is paused" : "Queue recovery required")
         if (snapshot.items.some(item => item.state === "pending" || item.state === "claimed"))
@@ -4473,6 +4529,7 @@ const layer = Layer.effect(
             Effect.catchCause(cause => Cause.squash(cause) instanceof Runner.Interrupted ? Effect.void : Effect.failCause(cause)),
           )
         yield* runtime.waitForIdle(sessionID)
+        if (SessionLimits.blocked(sessionID, "queue")) return yield* pause("Session limit reached")
         const latest = yield* queue.list(sessionID)
         if (latest.paused || latest.blocked) return yield* pause(latest.paused ? "Queue is paused" : "Queue recovery required")
         // Admission can land after the wake check, while the old turn is settling.
@@ -4784,6 +4841,8 @@ const layer = Layer.effect(
       input: CommandInput,
       delivery?: SessionQueueV1.Entry,
     ) {
+      if (!delivery && SessionLimits.blocked(input.sessionID, "manual"))
+        return yield* new InputError({ message: "Session limit blocks manual commands" })
       if (input.command === "goal" && !delivery) return yield* goalCommand(input)
       if (delivery) return yield* commandImpl(input, delivery)
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)

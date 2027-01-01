@@ -233,6 +233,9 @@ import type {
   SessionHandoffV1ResumeRequest,
   SessionInitErrors,
   SessionInitResponses,
+  SessionLimitsErrors,
+  SessionLimitsResponses,
+  SessionLimitsV1Info,
   SessionListErrors,
   SessionListResponses,
   SessionMessageErrors,
@@ -281,6 +284,8 @@ import type {
   SessionScheduleUpdateResponses,
   SessionScheduleV1Input,
   SessionScheduleV1Spec,
+  SessionSetLimitsErrors,
+  SessionSetLimitsResponses,
   SessionSettleRecoveryErrors,
   SessionSettleRecoveryResponses,
   SessionShareErrors,
@@ -4396,6 +4401,73 @@ export class Session2 extends HeyApiClient {
       url: "/session/{sessionID}/children",
       ...options,
       ...params,
+    })
+  }
+
+  /**
+   * Get session limits
+   */
+  public limits<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionLimitsResponses, SessionLimitsErrors, ThrowOnError>({
+      url: "/session/{sessionID}/limits",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Replace session limits
+   */
+  public setLimits<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      sessionLimitsV1Info?: SessionLimitsV1Info
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "sessionLimitsV1Info", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).put<SessionSetLimitsResponses, SessionSetLimitsErrors, ThrowOnError>({
+      url: "/session/{sessionID}/limits",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
     })
   }
 

@@ -6,10 +6,66 @@ import WebSocket, { WebSocketServer } from "ws"
 import { APICallError } from "ai"
 import { ProviderError } from "../../src/provider/error"
 import { OpenAIWebSocket } from "../../src/plugin/openai/ws"
+import { reading } from "../../src/plugin/openai/remaining"
 import { OpenAIWebSocketPool, TITLE_HEADER } from "../../src/plugin/openai/ws-pool"
 import { DispatchTransport } from "../../src/provider/dispatch-transport"
 
 describe("plugin.openai.ws", () => {
+  test("reads Codex rate limit frames and mid-stream error headers without consuming the stream", async () => {
+    const previous = process.env.OPENCODE_AUTH_CONTENT
+    const accountId = crypto.randomUUID()
+    process.env.OPENCODE_AUTH_CONTENT = JSON.stringify({
+      openai: { type: "oauth", accountId, access: "a", refresh: "r", expires: 1 },
+    })
+    await using server = await createWebSocketServer((socket) => {
+      socket.once("message", () => {
+        socket.send(
+          JSON.stringify({
+            type: "codex.rate_limits",
+            rate_limits: { primary: { window_minutes: 10080, used_percent: 36, reset_at: 2000000000 } },
+          }),
+        )
+        socket.send(
+          JSON.stringify({
+            type: "error",
+            status: 429,
+            headers: { "x-codex-secondary-window-minutes": 300, "x-codex-secondary-used-percent": 105 },
+            error: { message: "limited" },
+          }),
+        )
+      })
+    })
+    const pool = OpenAIWebSocketPool.createWebSocketFetch()
+    try {
+      const response = await pool(server.url, streamRequest({ "ChatGPT-Account-Id": accountId }))
+      expect(APICallError.isInstance(await readTextError(response.text()))).toBe(true)
+      expect(reading("weekly")).toMatchObject({ current: 64, reset: 2000000000000 })
+      expect(reading("fiveHour").current).toBe(0)
+    } finally {
+      pool.close()
+      if (previous === undefined) delete process.env.OPENCODE_AUTH_CONTENT
+      else process.env.OPENCODE_AUTH_CONTENT = previous
+    }
+  })
+
+  test("does not reuse a session socket across ChatGPT accounts", async () => {
+    const accounts: unknown[] = []
+    await using server = await createWebSocketServer((socket, request) => {
+      accounts.push(request.headers["chatgpt-account-id"])
+      socket.on("message", () => socket.send(JSON.stringify({ type: "response.completed" })))
+    })
+    const pool = OpenAIWebSocketPool.createWebSocketFetch()
+    try {
+      for (const id of ["a", "b"]) {
+        const response = await pool(server.url, streamRequest({ "ChatGPT-Account-Id": id }))
+        await response.text()
+      }
+      expect(accounts).toEqual(["a", "b"])
+    } finally {
+      pool.close()
+    }
+  })
+
   test("controlled busy-lane fallback keeps concurrent request intents separate", async () => {
     const received = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()

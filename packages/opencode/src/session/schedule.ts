@@ -13,6 +13,7 @@ import { SessionScheduleV1 } from "@opencode-ai/schema/v1/session-schedule"
 import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
+import { SessionLimits } from "./limits"
 import { Session } from "./session"
 import { ScheduleTime } from "./schedule-time"
 import type { SessionID } from "./schema"
@@ -37,6 +38,10 @@ export interface Interface {
   ) => Result<SessionScheduleV1.Preview>
 }
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionSchedule") {}
+
+export function blocked(sessionID: SessionID) {
+  return SessionLimits.blocked(sessionID, "scheduled")
+}
 
 function sameGrid(a: SessionScheduleV1.Spec, b: SessionScheduleV1.Spec) {
   if (a.mode === "interval" && b.mode === "interval") return a.amount === b.amount && a.unit === b.unit

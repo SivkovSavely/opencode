@@ -14,6 +14,7 @@ import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
 import { withInstanceActivity } from "@/effect/instance-registry"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionQueue } from "@/session/queue"
+import { SessionSchedule } from "@/session/schedule"
 import { SessionStatus } from "@/session/status"
 import { Session } from "@/session/session"
 import { Agent } from "@/agent/agent"
@@ -333,7 +334,7 @@ export function engine(input: {
                 schedule.completed + (reserved?.count ?? 0) >= schedule.input.limit
               )
                 return { id: schedule.id, blocked: true }
-              if (executionBlocked(execution, input.runtime)) return { id: schedule.id, blocked: true }
+              if (SessionSchedule.blocked(schedule.session_id) || executionBlocked(execution, input.runtime)) return { id: schedule.id, blocked: true }
               const occurrence: Occurrence = selected.occurrence
                 ? ((yield* db
                     .select()
@@ -672,7 +673,7 @@ export const layer = Layer.effect(
                 }>(
                   sql`SELECT state, desired_active, owner_lineage, owner_instance FROM runtime_execution WHERE session_id = ${row.session.id}`,
                 )
-                if (executionBlocked(execution, lifecycle)) return
+                if (SessionSchedule.blocked(row.schedule.session_id) || executionBlocked(execution, lifecycle)) return
                 yield* prompt
                   .queueSubmitScheduled(
                     SessionID.make(row.session.id),

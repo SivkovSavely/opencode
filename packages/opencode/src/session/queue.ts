@@ -14,8 +14,13 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { RuntimeLifecycle } from "@/server/runtime-lifecycle"
 import type { MessageID, SessionID } from "./schema"
 import { SessionQueueMigration } from "./queue-migration"
+import { SessionLimits } from "./limits"
 
 export const Event = SessionQueueV1.Event
+
+export function limited(sessionID: SessionID, item: { origin?: SessionV1.ScheduledOrigin | null }) {
+  return SessionLimits.blocked(sessionID, item.origin ? "scheduled" : "queue")
+}
 
 export class QueueError extends Schema.TaggedErrorClass<QueueError>()("SessionQueueError", {
   reason: Schema.Literals(["not_found", "scope", "archived", "conflict", "invalid"]),
@@ -550,6 +555,7 @@ export const layer = Layer.effect(
             (row) =>
               row.delivery === "steer" &&
               row.state === "pending" &&
+              !limited(sessionID, row) &&
               (row.message_id ? messageIDs.includes(row.message_id) :
                 goalEdits && isGoalEdit(entry(row)) && JSON.parse(row.submission).goalEdit === true),
           )
@@ -577,7 +583,8 @@ export const layer = Layer.effect(
       return (yield* transaction(sessionID, (state) =>
         Effect.gen(function* () {
           const batch: string[] = []
-          if (state.paused || state.blocked) return { value: batch, changed: false }
+          if (state.paused || state.blocked || SessionLimits.blocked(sessionID, "queue"))
+            return { value: batch, changed: false }
           const pending = yield* db.all<{ id: string; delivery: string; text: string }>(sql`
             SELECT q.id, d.id AS delivery, json_extract(q.payload, '$.parts[0].text') AS text
             FROM session_queue q JOIN session_watch_delivery d ON d.queue_id = q.id AND d.destination_id = q.session_id
@@ -610,7 +617,7 @@ export const layer = Layer.effect(
           if ((!explicit && (state.paused || state.blocked)) || items.some((row) => row.state === "claimed"))
             return { value: undefined, changed: false }
           const row = items.find(
-            (row) => row.state === "pending" && row.delivery === "queue" && (!ids || ids.has(row.id)),
+            (row) => row.state === "pending" && row.delivery === "queue" && (!ids || ids.has(row.id)) && !limited(sessionID, row),
           )
           if (!row) return { value: undefined, changed: false }
           yield* SessionHandoffEnrollment.close({ db }, sessionID, "competing").pipe(Effect.orDie)

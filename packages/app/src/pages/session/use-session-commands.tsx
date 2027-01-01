@@ -507,6 +507,19 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       },
     }),
     sessionCommand({
+      id: "session.limits",
+      title: language.t("limits.title"),
+      disabled: !params.id,
+      onSelect: () => {
+        const sessionID = params.id
+        if (!sessionID) return
+        void openDialog(
+          () => import("@/components/dialog-session-limits"),
+          (x) => dialog.show(() => <x.DialogSessionLimits sessionID={sessionID} />),
+        )
+      },
+    }),
+    sessionCommand({
       id: "session.new",
       title: language.t("command.session.new"),
       keybind: "mod+shift+s",

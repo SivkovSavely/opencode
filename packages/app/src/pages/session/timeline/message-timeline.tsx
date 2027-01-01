@@ -315,6 +315,7 @@ export function MessageTimeline(props: {
   }
   const manageQueue = () => dialog.show(() => <DialogSessionQueue queue={queue} />)
   const manageSchedules = () => command.trigger("session.schedule")
+  const manageLimits = () => command.trigger("session.limits")
   const openJumpToMessage = (id: string) => {
     const key = sessionKey()
     let selected = false
@@ -1921,6 +1922,9 @@ export function MessageTimeline(props: {
                                 <DropdownMenu.Item onSelect={manageSchedules}>
                                   <DropdownMenu.ItemLabel>{language.t("schedule.title")}</DropdownMenu.ItemLabel>
                                 </DropdownMenu.Item>
+                                <DropdownMenu.Item onSelect={manageLimits}>
+                                  <DropdownMenu.ItemLabel>{language.t("limits.title")}</DropdownMenu.ItemLabel>
+                                </DropdownMenu.Item>
                                 <DropdownMenu.Item onSelect={() => exportSession(id)}>
                                   <DropdownMenu.ItemLabel>{language.t("common.export")}...</DropdownMenu.ItemLabel>
                                 </DropdownMenu.Item>
@@ -2012,6 +2016,7 @@ export function MessageTimeline(props: {
                               </Show>
                               <MenuV2.Item onSelect={manageQueue}>{queueLabel()}</MenuV2.Item>
                               <MenuV2.Item onSelect={manageSchedules}>{language.t("schedule.title")}</MenuV2.Item>
+                              <MenuV2.Item onSelect={manageLimits}>{language.t("limits.title")}</MenuV2.Item>
                               <MenuV2.Item onSelect={() => exportSession(id)}>
                                 {language.t("common.export")}...
                               </MenuV2.Item>

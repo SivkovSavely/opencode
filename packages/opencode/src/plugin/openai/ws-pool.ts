@@ -2,6 +2,7 @@ import WebSocket from "ws"
 import { ProviderError } from "@/provider/error"
 import { isRecord } from "@/util/record"
 import { OpenAIWebSocket } from "./ws"
+import { CodexRemaining } from "./remaining"
 import { DispatchTransport } from "../../provider/dispatch-transport"
 
 export const TITLE_HEADER = "x-opencode-title"
@@ -16,6 +17,7 @@ export interface CreateWebSocketFetchOptions {
 }
 
 interface PoolEntry {
+  sessionID: string
   socket?: WebSocket
   connectedAt?: number
   lastUsedAt: number
@@ -49,6 +51,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
   ): Promise<Response> {
     const url = input instanceof URL ? input.toString() : typeof input === "string" ? input : input.url
     const internalHeaders = OpenAIWebSocket.normalizeHeaders(init?.headers)
+    const account = internalHeaders["chatgpt-account-id"]
     const httpInit = withoutInternalHeaders(init)
     const immutableBody = init?.body
     const sendHttp = async () => {
@@ -58,7 +61,9 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         httpInit?.signal?.throwIfAborted()
         boundary.validateHttp(immutableBody)
       }
-      return leaf(input, boundary ? { ...httpInit, body: immutableBody } : httpInit)
+      const response = await leaf(input, boundary ? { ...httpInit, body: immutableBody } : httpInit)
+      CodexRemaining.ingest(account, response.headers)
+      return response
     }
 
     if (init?.method !== "POST" || !new URL(url).pathname.endsWith("/responses")) {
@@ -89,9 +94,15 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
       await boundary.prepared()
       init?.signal?.throwIfAborted()
     }
-    const key = `${sessionID}:conversation`
+    const key = JSON.stringify([sessionID, account])
 
-    const entry = pool.get(key) ?? { lastUsedAt: Date.now(), busy: false, fallback: false, streamFailures: 0 }
+    const entry = pool.get(key) ?? {
+      sessionID,
+      lastUsedAt: Date.now(),
+      busy: false,
+      fallback: false,
+      streamFailures: 0,
+    }
     pool.set(key, entry)
 
     if (entry.fallback) {
@@ -119,6 +130,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         rejectFirstEvent = reject
       })
       const response = OpenAIWebSocket.streamResponsesWebSocket({
+        account,
         socket: entry.socket,
         body,
         frame,
@@ -214,11 +226,11 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
   }
 
   function remove(sessionID: string) {
-    const key = `${sessionID}:conversation`
-    const entry = pool.get(key)
-    if (!entry) return
-    invalidate(entry)
-    pool.delete(key)
+    for (const [key, entry] of pool) {
+      if (entry.sessionID !== sessionID) continue
+      invalidate(entry)
+      pool.delete(key)
+    }
   }
 
   return Object.assign(websocketFetch, {

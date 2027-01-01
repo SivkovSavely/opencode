@@ -234,6 +234,94 @@ afterEach(async () => {
   await resetDatabase()
 })
 
+describe("session limits", () => {
+  const rule = {
+    id: "budget",
+    field: "cost",
+    op: "inside",
+    value: 10.5,
+    upper: 20,
+    mode: "graceful",
+    queue: true,
+    scheduled: true,
+    manual: false,
+    paused: true,
+    rearm: false,
+  }
+  const calendar = {
+    ...rule,
+    id: "day",
+    field: "calendar",
+    op: "gte",
+    value: 0,
+    upper: undefined,
+    time: "09:30",
+    zone: "Europe/Paris",
+    days: [0, 6],
+    dates: ["2028-02-29"],
+  }
+
+  function put(directory: string, rules: unknown[]) {
+    return {
+      method: "PUT",
+      headers: { "x-opencode-directory": directory, "content-type": "application/json" },
+      body: JSON.stringify({ rules }),
+    }
+  }
+
+  it.instance("replaces and clears rules without trusting client measurements", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const session = yield* createSession()
+      const url = `/session/${session.id}/limits`
+      const read = requestJson(url, { headers: { "x-opencode-directory": directory } })
+      expect(yield* read).toEqual({ rules: [] })
+      const saved = yield* requestJson(url, put(directory, [{ ...rule, triggered: 1, current: 999 }, calendar]))
+      expect(saved).toMatchObject({ rules: [rule, { id: "day", zone: "Europe/Paris", dates: ["2028-02-29"] }] })
+      expect(saved).not.toHaveProperty("rules.0.triggered", 1)
+      expect(yield* read).toMatchObject({ rules: [rule, { id: "day", days: [0, 6] }] })
+      expect(yield* requestJson(url, put(directory, []))).toEqual({ rules: [] })
+      expect(yield* read).toEqual({ rules: [] })
+    }),
+  )
+
+  it.instance("rejects invalid ranges, calendars and duplicate rule IDs", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const session = yield* createSession()
+      for (const rules of [
+        [rule, rule],
+        [{ ...rule, id: "" }],
+        [{ ...rule, upper: undefined }],
+        [{ ...rule, upper: 1 }],
+        [{ ...calendar, time: "24:00" }],
+        [{ ...calendar, zone: "Mars/Olympus" }],
+        [{ ...calendar, days: [7] }],
+        [{ ...calendar, dates: ["2027-02-29"] }],
+      ]) {
+        const response = yield* request(`/session/${session.id}/limits`, put(directory, rules))
+        expect(response.status).toBe(400)
+      }
+    }),
+  )
+
+  it.instance("denies both reads and writes for missing or out-of-scope sessions", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const session = yield* createSession()
+      const other = yield* tmpdirScoped()
+      for (const [id, dir, status] of [
+        [session.id, other, 403],
+        [SessionID.descending(), directory, 404],
+      ] as const) {
+        const url = `/session/${id}/limits`
+        expect((yield* request(url, { headers: { "x-opencode-directory": dir } })).status).toBe(status)
+        expect((yield* request(url, put(dir, [rule]))).status).toBe(status)
+      }
+    }),
+  )
+})
+
 describe("session HttpApi", () => {
   it.instance(
     "decodes manual retry requests and safely rejects non-waiting sessions",

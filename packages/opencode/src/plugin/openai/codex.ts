@@ -7,6 +7,7 @@ import { createServer } from "http"
 import { OpenAIWebSocketPool } from "./ws-pool"
 import { OauthCallbackPage } from "@opencode-ai/core/oauth/page"
 import { CodexOAuth } from "./oauth"
+import { CodexRemaining } from "./remaining"
 import { extractAccountId, extractResidency } from "./oauth"
 import { DispatchTransport } from "../../provider/dispatch-transport"
 export {
@@ -380,7 +381,9 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
             finalInit?.signal?.throwIfAborted()
             boundary.validateHttp(finalInit?.body)
           }
-          return httpFetch(url, finalInit)
+          const response = await httpFetch(url, finalInit)
+          CodexRemaining.ingest(currentAuth.accountId, response.headers)
+          return response
         }
         const oauthFetch: DispatchTransport.Fetch = (input, init) => request(input, init)
         controlledTransports.set(oauthFetch, {

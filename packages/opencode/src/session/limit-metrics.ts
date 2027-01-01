@@ -1,0 +1,48 @@
+import { Database } from "@opencode-ai/core/database/database"
+import { sql } from "drizzle-orm"
+import { Effect, Exit } from "effect"
+
+type Metrics = Partial<Record<"cost" | "tokens" | "context" | "contextTokens" | "messages" | "turns" | "tools", number>>
+
+const sessions = new Map<string, { database: WeakRef<Database.Interface>; context: number }>()
+
+export function bindMetrics(database: Database.Interface, sessionID: string, context: number) {
+  sessions.delete(sessionID)
+  sessions.set(sessionID, { database: new WeakRef(database), context })
+  const oldest = sessions.keys().next()
+  if (sessions.size > 1024 && !oldest.done) sessions.delete(oldest.value)
+}
+
+const tokens = sql`coalesce(nullif(json_extract(data,'$.tokens.total'),0),
+  coalesce(json_extract(data,'$.tokens.input'),0) + coalesce(json_extract(data,'$.tokens.output'),0) +
+  coalesce(json_extract(data,'$.tokens.reasoning'),0) + coalesce(json_extract(data,'$.tokens.cache.read'),0) +
+  coalesce(json_extract(data,'$.tokens.cache.write'),0))`
+
+export function metrics(sessionID: string): Metrics {
+  const active = sessions.get(sessionID)
+  const db = active?.database.deref()?.db
+  if (!db && Database.path() === ":memory:") return {}
+  // An assistant stores cumulative cost but only its last step's tokens.
+  const query = sql`with parts as (
+    select message_id, count(*) filter (where json_extract(data,'$.type') = 'tool'
+      and json_extract(data,'$.state.status') is not 'pending') as tools,
+      sum(case when json_extract(data,'$.type') = 'step-finish' then ${tokens} end) as usage
+    from part where session_id = ${sessionID} group by message_id
+  ), history as materialized (
+    select id, time_created, json_extract(data,'$.role') as role, json_extract(data,'$.cost') as cost,
+      ${tokens} as latest, parts.usage, parts.tools
+    from message left join parts on parts.message_id = message.id where session_id = ${sessionID}
+  )
+  select count(*) filter (where role = 'user') as messages, count(*) filter (where role = 'assistant') as turns,
+    coalesce(sum(tools),0) as tools, coalesce(sum(cost),0) as cost, coalesce(sum(coalesce(usage,latest)),0) as tokens,
+    coalesce((select latest from history where role = 'assistant' and latest > 0 order by time_created desc,id desc limit 1),0) as contextTokens
+  from history`
+  const read = (connection: Database.Interface["db"]) => connection.get<Metrics>(query)
+  const result = Effect.runSyncExit(
+    db ? read(db) : Effect.scoped(Effect.flatMap(Database.openExisting(Database.path(), true), read)),
+  )
+  if (Exit.isFailure(result) || !result.value) return {}
+  const row = result.value
+  if (!active || active.context <= 0 || row.contextTokens === undefined) return row
+  return { ...row, context: (row.contextTokens * 100) / active.context }
+}

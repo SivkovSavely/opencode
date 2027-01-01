@@ -2,6 +2,7 @@
 // fallback, and continuation state intentionally live above this file.
 
 import WebSocket from "ws"
+import { CodexRemaining } from "./remaining"
 import { APICallError } from "ai"
 import { ProviderError } from "@/provider/error"
 import { errorMessage } from "@/util/error"
@@ -20,6 +21,7 @@ export interface ConnectResponsesWebSocketOptions {
 }
 
 export interface StreamResponsesWebSocketOptions {
+  account?: string
   socket: WebSocket
   body: Record<string, unknown>
   frame?: string
@@ -199,6 +201,7 @@ export function streamResponsesWebSocket(options: StreamResponsesWebSocketOption
       }
     })()
 
+    if (event?.headers || event?.type === "codex.rate_limits") CodexRemaining.ingest(options.account, undefined, event)
     if (event?.type === "error" && options.onRetryableTerminal) {
       cleanupSocket()
       if (idleTimer) clearTimeout(idleTimer)

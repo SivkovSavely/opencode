@@ -12,6 +12,8 @@ import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Snapshot } from "@/snapshot"
 import { Session } from "./session"
+import { bindMetrics } from "./limit-metrics"
+import { SessionLimits } from "./limits"
 import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
 import { isOverflow } from "./overflow"
@@ -109,6 +111,7 @@ const layer = Layer.effect(
     )
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
+      bindMetrics(database, input.sessionID, input.model.limit.context)
       const unattended = input.unattended
       // Pre-capture snapshot before the LLM stream starts. The AI SDK
       // may execute tools internally before emitting start-step events,
@@ -423,6 +426,7 @@ const layer = Layer.effect(
               const output = earlyCompletions.get(toolCallID)
               if (output) yield* completeToolCall(toolCallID, output)
             }).pipe(toolLock.withPermits(1))
+            SessionLimits.refresh(ctx.sessionID)
 
             const parts = yield* MessageV2.parts(ctx.assistantMessage.id).pipe(
               Effect.provideService(Database.Service, database),
@@ -546,6 +550,7 @@ const layer = Layer.effect(
               cost: usage.cost,
             })
             yield* session.updateMessage(ctx.assistantMessage)
+            SessionLimits.refresh(ctx.sessionID)
             yield* runtime.progress(ctx.sessionID)
             if (ctx.snapshot) {
               const patch = yield* snapshot.patch(ctx.snapshot)
