@@ -492,11 +492,10 @@ export const SessionControlTool = Tool.define(
                               sql`SELECT owner_lineage, owner_instance, fence FROM runtime_execution WHERE session_id = ${session.id} AND desired_active = 1`,
                             )
                           : undefined
-                      if (
-                        active &&
-                        (active.owner_lineage !== runtime.identity.lineage ||
-                          active.owner_instance !== runtime.identity.instance)
-                      )
+                      const cancellation = active
+                        ? { ownerLineage: active.owner_lineage, ownerInstance: active.owner_instance, fence: active.fence }
+                        : null
+                      if (cancellation && !runtime.canCancel(session.id, cancellation))
                         throw new Error("Target execution belongs to another runtime; cancellation was not admitted")
                       return yield* db
                         .insert(SessionControlRequestTable)
@@ -527,13 +526,7 @@ export const SessionControlTool = Tool.define(
                                 ? "done"
                                 : "created",
                           queue_id: `msg_control_${id}`,
-                          cancellation: active
-                            ? {
-                                ownerLineage: active.owner_lineage,
-                                ownerInstance: active.owner_instance,
-                                fence: active.fence,
-                              }
-                            : null,
+                          cancellation,
                           time_created: Date.now(),
                         })
                         .returning()

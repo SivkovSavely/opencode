@@ -2608,6 +2608,41 @@ describe("runtime lifecycle", () => {
     }),
   )
 
+  it.live("control cancellation of a parked parent releases its recovered retry without waiting for quota", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const lineage = randomUUID()
+      const instance = randomUUID()
+      const parent = yield* seedSession(database)
+      const child = yield* seedSession(database)
+      const retryAt = Date.now() + 525_817_000
+      yield* seedExecution(database, parent, { lineage, instance, state: "parked" })
+      yield* seedExecution(database, child, { lineage, instance, state: "parked", retryAt })
+      yield* database.db.run(sql`UPDATE runtime_execution SET parent_session_id = ${parent}, parent_mode = 'foreground'
+        WHERE session_id = ${child}`)
+      const runtime = RuntimeLifecycle.make({ lineage, startupRecovery: true }, yield* Effect.scope, database)
+      const target = { ownerLineage: lineage, ownerInstance: instance, fence: 0 }
+      expect(yield* runtime.cancel(parent, target)).toBe(false)
+      const runs = yield* Ref.make(0)
+      yield* runtime.recover(() => Ref.update(runs, (n) => n + 1))
+      yield* runtime.finishStartupRecovery()
+      yield* pollWithTimeout(
+        runtime.status().pipe(Effect.map((status) => (status.active === 1 ? true : undefined))),
+        "retry was not claimed",
+      )
+      expect(yield* execution(database, child)).toEqual({ state: "retry_wait", retry_at: retryAt })
+      expect(yield* runtime.cancel(parent, { ...target, fence: 1 })).toBe(false)
+      expect(yield* runtime.cancel(parent, target)).toBe(true)
+      yield* runtime.finishCancel(parent)
+      yield* awaitWithTimeout(runtime.waitForIdle(child), "cancelled retry retained its recovery slot")
+      for (const id of [parent, child]) {
+        expect(yield* execution(database, id)).toEqual({ state: "cancelled", retry_at: null })
+      }
+      expect(yield* Ref.get(runs)).toBe(0)
+      expect(yield* runtime.status()).toMatchObject({ active: 0, parked: 0 })
+    }),
+  )
+
   it.effect("recovery waits only for the remaining retry deadline", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

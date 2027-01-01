@@ -153,6 +153,7 @@ export type Interface = {
     options?: { preparation: "process-free" },
   ) => Effect.Effect<T, ManagedCommand.AdmissionError>
   readonly commandStatus: (rootSessionID: string) => Effect.Effect<ManagedCommand.Status>
+  readonly canCancel: (sessionID: string, target: CancellationTarget) => boolean
   /** Acquire in a caller-side mask/acquireUseRelease so success installs finishCancel before interruption. */
   readonly cancel: (
     sessionID: string,
@@ -267,6 +268,7 @@ type LocalExecution = {
   fence: number
   leases: number
   recoveryOwner?: boolean
+  retryRevoked?: Deferred.Deferred<void>
   mode: "active" | "retry_wait" | "parked"
   retryAt?: number
 }
@@ -1596,6 +1598,15 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     return { ...state, leases }
   })
 
+  // Parked parents keep their old owner until all foreground children have recovered.
+  const waitingParents = new Map<string, Row>()
+  const canCancel = (sessionID: string, target: CancellationTarget) => {
+    if (target.ownerLineage !== identity.lineage) return false
+    if (target.ownerInstance === identity.instance) return true
+    const parent = waitingParents.get(sessionID)
+    return parent?.owner_instance === target.ownerInstance && parent.fence === target.fence
+  }
+
   const acquireCancellation = Effect.fnUntraced(function* (
     sessionID: string,
     expected?: CancellationTarget,
@@ -1608,7 +1619,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
       Effect.fnUntraced(
         function* (state) {
           if (expected) {
-            if (expected.ownerLineage !== identity.lineage || expected.ownerInstance !== identity.instance)
+            if (!canCancel(sessionID, expected))
               return [
                 { owner: false as boolean, cancelled: [] as string[], recoveryRevocations: none, skipped: true },
                 state,
@@ -1618,6 +1629,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
               !row ||
               row.owner_lineage !== expected.ownerLineage ||
               row.owner_instance !== expected.ownerInstance ||
+              (row.owner_instance !== identity.instance && row.state !== "parked") ||
               row.fence !== expected.fence ||
               row.desired_active !== 1
             )
@@ -1746,6 +1758,10 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         (effect) => database.db.transaction(() => effect, { behavior: "immediate" }),
       ),
     )
+    for (const item of decision.recoveryRevocations) {
+      const local = SynchronizedRef.getUnsafe(ref).active.get(item.session_id)
+      if (local?.retryRevoked && local.fence === item.fence - 1) yield* Deferred.succeed(local.retryRevoked, undefined)
+    }
     return decision
   })
 
@@ -1888,6 +1904,8 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
         const startupPending = new Map(state.startupPending)
         const parentModeOverrides = new Map(state.parentModeOverrides)
         for (const id of result.sessionIDs) {
+          const revoked = state.active.get(id)?.retryRevoked
+          if (revoked) yield* Deferred.succeed(revoked, undefined)
           parentModeOverrides.delete(id)
           retryWakes.delete(id)
           recoveryPreparedSessions.delete(id)
@@ -2816,6 +2834,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           fence: record.fence,
           leases: 0,
           recoveryOwner: true,
+          retryRevoked: record.state === "retry_wait" ? Deferred.makeUnsafe<void>() : undefined,
           mode: record.state === "retry_wait" ? "retry_wait" : "active",
           retryAt: record.retryAt,
         })
@@ -3142,14 +3161,17 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
           })
         }
         if (record.retryAt !== undefined && remainingMs > 0) {
-          const wake = yield* Effect.raceFirst(
+          const local = SynchronizedRef.getUnsafe(ref).active.get(record.sessionID)
+          if (!local?.retryRevoked || local.fence !== record.fence) return false
+          const wake = yield* Effect.raceAllFirst([
             Effect.sleep(Duration.millis(remainingMs)).pipe(Effect.as("retry_deadline" as const)),
             awaitDraining.pipe(Effect.as("runtime_drain" as const)),
-          ).pipe(
+            Deferred.await(local.retryRevoked).pipe(Effect.as("revoked" as const)),
+          ]).pipe(
             RecoveryTrace.phase("retry-deadline", {
               kind: "scheduled",
               retryAt: record.retryAt,
-              waiter: "retry-deadline-or-draining",
+              waiter: "retry-deadline-or-draining-or-revoked",
             }),
           )
           yield* Effect.logInfo("restart diagnostic recovery retry wait ended", {
@@ -3159,6 +3181,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
             lineage: identity.lineage,
             instance: identity.instance,
           })
+          if (wake === "revoked") return false
         }
         if (record.state === "retry_wait") {
           const resumed = yield* resumeRetry(record.sessionID).pipe(RecoveryTrace.phase("resume-retry"))
@@ -3358,6 +3381,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
                 })
               return false
             }
+            if (linked.length && row.state === "parked") waitingParents.set(row.session_id, row)
             const childResults = yield* Effect.forEach(linked, (child) =>
               Deferred.await(results.get(child.session_id)!),
             ).pipe(
@@ -3368,6 +3392,11 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
                 childIDs: linked.slice(0, 8).map((child) => child.session_id),
                 childCount: linked.length,
               }),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (waitingParents.get(row.session_id) === row) waitingParents.delete(row.session_id)
+                }),
+              ),
             )
             if (childResults.some((success) => !success)) {
               const failedChildren = linked.filter((_, index) => childResults[index] === false)
@@ -3713,6 +3742,7 @@ export function make(input: MakeInput, scope: Scope.Scope, database?: Database.I
     awaitStop,
     request,
     status,
+    canCancel,
     isParked,
     recover,
     runHandoffRecovery,
@@ -3778,6 +3808,7 @@ export function unavailable(): Interface {
     awaitStop: Effect.never,
     request: () => Effect.succeed(status),
     status: () => Effect.succeed(status),
+    canCancel: () => false,
     isParked: () => Effect.succeed(false),
     recover: () => Effect.void,
     runHandoffRecovery: () =>

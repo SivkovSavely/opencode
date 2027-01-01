@@ -510,10 +510,7 @@ const layer = Layer.effect(
           ),
       )
       yield* Effect.gen(function* () {
-        if (
-          expected.ownerLineage !== runtime.identity.lineage ||
-          expected.ownerInstance !== runtime.identity.instance
-        ) {
+        if (!runtime.canCancel(sessionID, expected)) {
           // A different runtime may reconcile a settled generation, but may not consume
           // a live cancellation owned by another instance.
           if (
