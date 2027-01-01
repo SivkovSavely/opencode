@@ -28,10 +28,12 @@ const it = testEffect(
   ).pipe(Layer.provideMerge(TestLLMServer.layer)),
 )
 
-for (const [mode, name] of [
-  ["immediate", "immediate limit cancels a held provider request"],
-  ["graceful", "graceful limit finishes the tool without another provider turn"],
-  ["unlimited", "without a limit the tool causes a second provider turn"],
+for (const [mode, tool, name] of [
+  ["immediate", "read", "immediate limit cancels a held provider request"],
+  ["graceful", "read", "graceful limit finishes the tool without another provider turn"],
+  ["unlimited", "read", "without a limit the tool causes a second provider turn"],
+  ["immediate", "task", "immediate limit cancels a running task subagent"],
+  ["graceful", "task", "graceful limit waits for a running task subagent without another parent turn"],
 ] as const) {
   it.live(name, () =>
     provideTmpdirServer(
@@ -48,7 +50,17 @@ for (const [mode, name] of [
               SessionLimits.set(chat.id, [])
             }),
           )
-          yield* llm.push(reply().wait(gate.promise).tool("read", { filePath: "opencode.json" }))
+          if (tool === "task") {
+            yield* llm.tool("task", {
+              description: "Inspect",
+              prompt: "Inspect config",
+              subagent_type: "general",
+              background: false,
+            })
+            yield* llm.push(reply().wait(gate.promise).text("child finished").stop())
+          } else {
+            yield* llm.push(reply().wait(gate.promise).tool("read", { filePath: "opencode.json" }))
+          }
           yield* llm.text("continued")
           const run = yield* prompt
             .prompt({
@@ -57,7 +69,12 @@ for (const [mode, name] of [
               parts: [{ type: "text", text: "Read the config" }],
             })
             .pipe(Effect.forkScoped)
-          yield* awaitWithTimeout(llm.wait(1), "prompt never reached the provider", "5 seconds")
+          yield* awaitWithTimeout(llm.wait(tool === "task" ? 2 : 1), `${tool} never reached the provider`, "5 seconds")
+          const child = tool === "task" ? (yield* sessions.children(chat.id))[0] : undefined
+          if (tool === "task") {
+            if (!child) throw new Error("Missing task session")
+            expect((yield* status.get(child.id)).type).toBe("busy")
+          }
           expect((yield* status.get(chat.id)).type).toBe("busy")
           if (mode !== "unlimited") {
             const result = SessionLimits.set(chat.id, [
@@ -76,14 +93,39 @@ for (const [mode, name] of [
             ])
             expect(result.rules[0].triggered).toBeNumber()
           }
+          if (child && mode === "graceful") {
+            expect((yield* status.get(chat.id)).type).toBe("busy")
+            expect((yield* status.get(child.id)).type).toBe("busy")
+          }
           if (mode !== "immediate") gate.resolve()
           const result = yield* awaitWithTimeout(Fiber.join(run), `${mode} prompt did not settle`, "5 seconds")
           yield* pollWithTimeout(
             status.get(chat.id).pipe(Effect.map((state) => (state.type === "idle" ? true : undefined))),
             `${mode} session did not return to idle`,
           )
-          expect(yield* llm.calls).toBe(mode === "unlimited" ? 2 : 1)
+          expect(yield* llm.calls).toBe(mode === "unlimited" || tool === "task" ? 2 : 1)
           if (result.info.role !== "assistant") throw new Error("Expected assistant response")
+          if (child) {
+            yield* pollWithTimeout(
+              status.get(child.id).pipe(Effect.map((state) => (state.type === "idle" ? true : undefined))),
+              `${mode} subagent did not return to idle`,
+            )
+            const history = yield* sessions.messages({ sessionID: child.id })
+            const answer = history.findLast((message) => message.info.role === "assistant")
+            if (answer?.info.role !== "assistant") throw new Error("Missing subagent response")
+            const task = result.parts.find((part) => part.type === "tool" && part.tool === "task")
+            if (mode === "immediate") {
+              expect(answer.info.error?.name).toBe("MessageAbortedError")
+              expect(task).toMatchObject({
+                state: { status: "error", error: expect.stringContaining(`Task cancelled (task_id: ${child.id})`) },
+              })
+              return
+            }
+            expect(answer.info.error).toBeUndefined()
+            expect(task).toMatchObject({
+              state: { status: "completed", output: expect.stringContaining("child finished") },
+            })
+          }
           if (mode === "immediate") {
             expect(result.info.error?.name).toBe("MessageAbortedError")
             return

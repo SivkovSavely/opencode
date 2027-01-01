@@ -1,5 +1,5 @@
 export * as SessionLimits from "./limits"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import fs, { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { Global } from "@opencode-ai/core/global"
@@ -10,8 +10,11 @@ import type { SessionID } from "./schema"
 
 type Source = "queue" | "manual" | "scheduled"
 type State = { rule: Rule; elapsed: number; triggered?: number; reset?: number }
-type Watch = { stop: boolean; interrupt: () => void }
-const active = new Map<SessionID, { since: number; watches: Set<Watch> }>()
+type Watch = { stop: boolean; interrupted: boolean; interrupt: () => void; previous: Map<string, number> }
+type Running = { since: number; watches: Set<Watch>; saved?: string }
+const active = new Map<SessionID, Running>()
+const waiting = new Set<SessionID>()
+let observer: fs.FSWatcher | undefined
 const timers = new Map<SessionID, ReturnType<typeof setTimeout>>()
 const listeners = new Set<(id: SessionID) => void>()
 const dir = path.join(Global.Path.state, "session-limits")
@@ -25,8 +28,11 @@ function save(id: SessionID, states: State[]) {
   if (!states.length) return rmSync(name, { force: true })
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const temp = name + "." + crypto.randomUUID()
-  writeFileSync(temp, JSON.stringify(states), { mode: 0o600 })
+  const data = JSON.stringify(states)
+  writeFileSync(temp, data, { mode: 0o600 })
   renameSync(temp, name)
+  const running = active.get(id)
+  if (running) running.saved = data
 }
 export function matches(rule: Rule, n: number | undefined) {
   if (n === undefined) return false
@@ -81,7 +87,6 @@ function evaluate(id: SessionID, states: State[], changed = false) {
   if (running) running.since = now
   let wake = Infinity
   let release = false
-  const hits: Rule[] = []
   let usage: ReturnType<typeof metrics> | undefined
   const rules = states.map((state) => {
     const rule = state.rule
@@ -105,7 +110,9 @@ function evaluate(id: SessionID, states: State[], changed = false) {
     if (
       state.triggered &&
       rule.rearm &&
-      ((state.reset && now >= state.reset) || (day && calendar(rule, state.triggered).date !== day.date))
+      ((state.reset && now >= state.reset) ||
+        (!state.reset && quota?.current === 100 && !matches(rule, 100)) ||
+        (day && calendar(rule, state.triggered).date !== day.date))
     ) {
       state.triggered = undefined
       state.reset = undefined
@@ -115,7 +122,9 @@ function evaluate(id: SessionID, states: State[], changed = false) {
       state.triggered = now
       state.reset = quota?.reset
       changed = true
-      hits.push(rule)
+    } else if (state.triggered && rule.rearm && !state.reset && quota?.reset) {
+      state.reset = quota.reset
+      changed = true
     }
     if (!rule.paused) {
       if (state.triggered && rule.rearm && state.reset) wake = Math.min(wake, state.reset - now)
@@ -138,11 +147,17 @@ function evaluate(id: SessionID, states: State[], changed = false) {
     timer.unref()
     timers.set(id, timer)
   }
-  if (hits.length && running)
-    for (const watch of running.watches) {
-      watch.stop = true
-      if (hits.some((rule) => rule.mode === "immediate")) watch.interrupt()
+  if (states.some((s) => s.triggered && s.rule.rearm && (s.rule.field === "weekly" || s.rule.field === "fiveHour")))
+    waiting.add(id)
+  else waiting.delete(id)
+  for (const watch of running?.watches ?? []) {
+    const hits = rules.filter((r) => r.triggered && watch.previous.get(r.id) !== r.triggered)
+    watch.stop = watch.interrupted || hits.length > 0
+    if (!watch.interrupted && hits.some((r) => r.mode === "immediate")) {
+      watch.interrupted = true
+      watch.interrupt()
     }
+  }
   if (release) notify(id)
   return { rules }
 }
@@ -167,6 +182,9 @@ export function set(id: SessionID, rules: readonly Rule[]) {
 export function blocked(id: SessionID, source: Source) {
   return get(id).rules.some((r) => r.triggered && r[source])
 }
+export function awaitingRelease(id: SessionID) {
+  return load(id).some((s) => s.triggered && s.rule.queue && s.rule.rearm)
+}
 function notify(id: SessionID) {
   queueMicrotask(() => listeners.forEach((listener) => listener(id)))
 }
@@ -177,8 +195,22 @@ export function onRelease(listener: (id: SessionID) => void) {
   }
 }
 export function watch(id: SessionID, interrupt: () => void) {
-  const running = active.get(id) ?? { since: Date.now(), watches: new Set<Watch>() }
-  const watch = { stop: false, interrupt }
+  if (!observer) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    observer = fs.watch(dir, { persistent: false }, (_, name) => {
+      if (name && !name.endsWith(".json")) return
+      for (const [key, run] of active) {
+        if (name && name !== path.basename(file(key))) continue
+        const states = load(key)
+        if (JSON.stringify(states) !== run.saved) evaluate(key, states)
+      }
+    })
+  }
+  const running: Running = active.get(id) ?? { since: Date.now(), watches: new Set<Watch>() }
+  // Previously fired rules gate admission, but must not stop an allowed follow-up message.
+  const previous = new Map<string, number>()
+  for (const state of load(id)) if (state.triggered) previous.set(state.rule.id, state.triggered)
+  const watch = { stop: false, interrupted: false, interrupt, previous }
   running.watches.add(watch)
   active.set(id, running)
   refresh(id)
@@ -192,11 +224,15 @@ export function watch(id: SessionID, interrupt: () => void) {
       running.watches.delete(watch)
       if (!running.watches.size) {
         active.delete(id)
+        if (!active.size) {
+          observer?.close()
+          observer = undefined
+        }
         refresh(id)
       }
     },
   }
 }
 CodexRemaining.subscribe(() => {
-  for (const id of active.keys()) refresh(id)
+  for (const id of new Set([...active.keys(), ...waiting])) refresh(id)
 })

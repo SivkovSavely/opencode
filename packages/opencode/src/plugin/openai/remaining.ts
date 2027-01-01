@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs"
 import path from "node:path"
 import { Global } from "@opencode-ai/core/global"
 import { isRecord } from "../../util/record"
@@ -9,6 +9,7 @@ type Field = "weekly" | "fiveHour"
 type Reading = { current?: number; updated?: number; unavailable?: boolean; reset?: number }
 const listeners = new Set<() => void>()
 const directory = path.join(Global.Path.state, "codex-remaining")
+let watcher: FSWatcher | undefined
 
 function file(account: string, field: Field) {
   return path.join(directory, `${createHash("sha256").update(account).digest("hex")}.${field}.json`)
@@ -22,6 +23,17 @@ export function reading(field: Field): Reading {
     if (auth?.type !== "oauth") return { unavailable: true }
     const account = (auth.accountId || extractAccountId({ access_token: auth.access }))?.trim()
     if (!account) return {}
+    const value = stored(account, field)
+    if (value) return value
+    if (field === "fiveHour" && stored(account, "weekly")?.current !== undefined) return { unavailable: true }
+    return {}
+  } catch {
+    return {}
+  }
+}
+
+function stored(account: string, field: Field): Reading | undefined {
+  try {
     const value: Reading = JSON.parse(readFileSync(file(account, field), "utf8"))
     if (value.unavailable === true) return { unavailable: true }
     if (
@@ -32,15 +44,33 @@ export function reading(field: Field): Reading {
       return {}
     if (value.reset !== undefined && (!Number.isFinite(value.reset) || value.reset <= Date.now())) return {}
     return value
-  } catch {
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return undefined
     return {}
   }
 }
 
 export function subscribe(callback: () => void): () => void {
   listeners.add(callback)
+  if (!watcher) {
+    try {
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      watcher = watch(directory, { persistent: false }, (_, name) => {
+        if (!name || name.endsWith(".json")) notify()
+      })
+      watcher.on("error", () => {
+        watcher?.close()
+        watcher = undefined
+      })
+    } catch {
+      // Local notifications still work when filesystem watching is unavailable.
+    }
+  }
   return () => {
     listeners.delete(callback)
+    if (listeners.size) return
+    watcher?.close()
+    watcher = undefined
   }
 }
 
@@ -81,7 +111,11 @@ export function ingest(account: string | undefined, headers?: Headers, event?: R
       changes.set(field, {})
       continue
     }
-    changes.set(field, { current: Math.max(0, Math.min(100, 100 - used)), updated, reset })
+    changes.set(field, {
+      current: Math.max(0, Math.min(100, 100 - used)),
+      updated,
+      reset: reset ?? stored(account.trim(), field)?.reset,
+    })
   }
   if (unsupported) {
     for (const field of ["weekly", "fiveHour"] as const) {
@@ -106,6 +140,10 @@ export function ingest(account: string | undefined, headers?: Headers, event?: R
     // Usage tracking must not fail the provider request.
     return
   }
+  notify()
+}
+
+function notify() {
   for (const listener of listeners) {
     try {
       listener()

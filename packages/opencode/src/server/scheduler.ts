@@ -15,6 +15,7 @@ import { withInstanceActivity } from "@/effect/instance-registry"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionQueue } from "@/session/queue"
 import { SessionSchedule } from "@/session/schedule"
+import { SessionLimits } from "@/session/limits"
 import { SessionStatus } from "@/session/status"
 import { Session } from "@/session/session"
 import { Agent } from "@/agent/agent"
@@ -728,6 +729,21 @@ export const layer = Layer.effect(
     const start = yield* Effect.cached(
       Effect.gen(function* () {
         startup.time = Date.now()
+        // Restore timers and release listeners only for queues held by a rearming limit.
+        const restore = Effect.gen(function* () {
+          const pending = yield* database.db.all<{id: SessionID; directory:string; workspace_id: typeof SessionTable.$inferSelect.workspace_id}>(sql`
+            SELECT DISTINCT s.id, s.directory, s.workspace_id FROM session s
+            JOIN session_queue q ON q.session_id = s.id
+            WHERE q.state = 'pending' AND q.origin IS NULL AND s.time_archived IS NULL
+            AND NOT EXISTS (SELECT 1 FROM runtime_retirement WHERE session_id = s.id)`)
+          for (const row of pending) {
+            if (!SessionLimits.awaitingRelease(row.id)) continue
+            yield* store.provide({directory: row.directory}, prompt.queueWake(row.id).pipe(
+              Effect.provideService(WorkspaceRef, row.workspace_id ?? undefined),
+            )).pipe(Effect.catchCause(cause => Effect.logWarning("Limit queue recovery failed", cause)))
+          }
+        })
+        yield* restore.pipe(Effect.catchCause(cause => Effect.logWarning("Limit recovery failed", cause)), Effect.forkIn(scope))
         const onEvent = (event: GlobalEvent) => {
           if (
             event.payload?.type === "session.idle" ||

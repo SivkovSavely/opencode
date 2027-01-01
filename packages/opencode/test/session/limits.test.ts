@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { SessionID } from "@/session/schema"
 import { SessionLimits } from "@/session/limits"
+import { CodexRemaining } from "@/plugin/openai/remaining"
 
 const rule = {
   id: "time",
@@ -44,8 +45,52 @@ test("graceful stop does not interrupt work", () => {
   try {
     SessionLimits.set(id, [{ ...rule, mode: "graceful" }])
     expect(watch.stop()).toBe(true)
+    SessionLimits.set(id, [{ ...rule, mode: "graceful", paused: true }])
+    expect(watch.stop()).toBe(false)
   } finally {
     watch.close()
+    SessionLimits.set(id, [])
+  }
+})
+test("another process can interrupt a running session without a turn boundary", async () => {
+  const id = SessionID.descending()
+  const hit = Promise.withResolvers<void>()
+  const watch = SessionLimits.watch(id, () => hit.resolve())
+  try {
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `import {SessionLimits} from './src/session/limits'; SessionLimits.set('${id}', [${JSON.stringify(rule)}])`,
+      ],
+      { env: { ...process.env } },
+    )
+    expect(child.exitCode).toBe(0)
+    await hit.promise
+    expect(watch.stop()).toBe(true)
+  } finally {
+    watch.close()
+    SessionLimits.set(id, [])
+  }
+})
+test("a restored full allowance releases a quota gate without a reset timestamp", () => {
+  const id = SessionID.descending()
+  const auth = process.env.OPENCODE_AUTH_CONTENT
+  process.env.OPENCODE_AUTH_CONTENT = JSON.stringify({ openai: { type: "oauth", accountId: id } })
+  const report = (used: string) =>
+    CodexRemaining.ingest(
+      id,
+      new Headers({ "x-codex-primary-window-minutes": "10080", "x-codex-primary-used-percent": used }),
+    )
+  try {
+    report("11")
+    SessionLimits.set(id, [{ ...rule, field: "weekly", op: "lt", value: 90, rearm: true }])
+    expect(SessionLimits.blocked(id, "queue")).toBe(true)
+    report("0")
+    expect(SessionLimits.blocked(id, "queue")).toBe(false)
+  } finally {
+    if (auth === undefined) delete process.env.OPENCODE_AUTH_CONTENT
+    else process.env.OPENCODE_AUTH_CONTENT = auth
     SessionLimits.set(id, [])
   }
 })

@@ -33,6 +33,59 @@ async function setup() {
   }
 }
 
+test("weekly-only reports indicate an absent five-hour window without replacing a known one", async () => {
+  const send = await setup()
+  const weekly = { "x-codex-primary-window-minutes": "10080", "x-codex-primary-used-percent": "20" }
+  await send(weekly)
+  expect(reading("fiveHour")).toEqual({ unavailable: true })
+  await send({ "x-codex-secondary-window-minutes": "300", "x-codex-secondary-used-percent": "30" })
+  const short = reading("fiveHour")
+  expect(short.current).toBe(70)
+  await send(weekly, 429)
+  expect(reading("fiveHour")).toEqual(short)
+})
+
+test("partial readings retain the reporting account's reset even after switching accounts", async () => {
+  const send = await setup()
+  const original = process.env.OPENCODE_AUTH_CONTENT!
+  await send({
+    "x-codex-primary-window-minutes": "300",
+    "x-codex-primary-used-percent": "10",
+    "x-codex-primary-reset-at": "2000000000",
+  })
+  await setup()
+  await send({ "x-codex-secondary-window-minutes": "300", "x-codex-secondary-used-percent": "40" })
+  process.env.OPENCODE_AUTH_CONTENT = original
+  expect(reading("fiveHour")).toMatchObject({ current: 60, reset: 2000000000000 })
+})
+
+test("subscribers observe readings written by another process", async () => {
+  await setup()
+  const update = Promise.withResolvers<number>()
+  const stop = subscribe(() => {
+    const current = reading("weekly").current
+    if (current !== undefined) update.resolve(current)
+  })
+  try {
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `import { ingest } from "./src/plugin/openai/remaining"
+       ingest(JSON.parse(process.env.OPENCODE_AUTH_CONTENT).openai.accountId, new Headers({
+         "x-codex-primary-window-minutes": "10080", "x-codex-primary-used-percent": "30"
+       }))`,
+      ],
+      { env: { ...process.env } },
+    )
+    expect(child.exitCode, child.stderr.toString()).toBe(0)
+    expect(reading("weekly").current).toBe(70)
+    expect(await Promise.race([update.promise, Bun.sleep(1500)])).toBe(70)
+  } finally {
+    stop()
+  }
+})
+
 test("passive HTTP readings persist by account, merge partial errors and notify immediately", async () => {
   const send = await setup()
   const original = process.env.OPENCODE_AUTH_CONTENT!

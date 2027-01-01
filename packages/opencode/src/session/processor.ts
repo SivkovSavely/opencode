@@ -111,7 +111,7 @@ const layer = Layer.effect(
     )
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
-      bindMetrics(database, input.sessionID, input.model.limit.context)
+      yield* bindMetrics(database, input.sessionID, input.model.limit.context)
       const unattended = input.unattended
       // Pre-capture snapshot before the LLM stream starts. The AI SDK
       // may execute tools internally before emitting start-step events,
