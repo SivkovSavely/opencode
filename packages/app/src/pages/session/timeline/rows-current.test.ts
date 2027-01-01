@@ -15,6 +15,46 @@ mock.module("@opencode-ai/session-ui/message-part", () => ({
 const { Timeline, TimelineRow } = await import("./rows")
 
 describe("current session timeline rows", () => {
+  test("steps over all work between the prompt and the trailing answer in either direction", () => {
+    const source = [
+      { id: "msg_1", type: "user", text: "first", time: { created: 1 } },
+      {
+        id: "msg_2",
+        type: "assistant",
+        agent: "build",
+        model: { id: "model", providerID: "provider" },
+        content: [
+          { type: "reasoning", text: "planning" },
+          { type: "text", text: "update" },
+          { type: "reasoning", text: "checking" },
+          { type: "text", text: "answer" },
+          { type: "text", text: "more answer" },
+        ],
+        time: { created: 2, completed: 3 },
+      },
+      { id: "msg_3", type: "user", text: "second", time: { created: 4 } },
+    ] satisfies SessionMessageInfo[]
+    const normalized = normalizeSessionMessages("ses_1", source)
+    const { rows } = Timeline.constructSessionMessageRows(
+      source,
+      (id) => normalized.messages.find((message) => message.id === id),
+      (id) => normalized.parts.get(id) ?? [],
+      true,
+      "idle",
+      true,
+      [],
+    )
+    const jump = (top: number, direction: -1 | 1) => Timeline.boundary(rows, (index) => index * 100, top, direction)
+    expect(jump(520, -1)).toBe(4)
+    expect(jump(400, -1)).toBe(1)
+    expect(jump(100, -1)).toBe(0)
+    expect(jump(0, -1)).toBeUndefined()
+    expect(jump(0, 1)).toBe(1)
+    expect(jump(100, 1)).toBe(4)
+    expect(jump(400, 1)).toBe(7)
+    expect(jump(700, 1)).toBeUndefined()
+  })
+
   test("derives turns and tagged rows from chronological current messages", () => {
     const source = [
       { id: "msg_1", type: "user", text: "first", time: { created: 1 } },

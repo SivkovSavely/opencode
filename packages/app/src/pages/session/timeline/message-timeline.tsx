@@ -80,7 +80,7 @@ import { scheduleConnectedMeasure } from "./measure"
 import { observeElementOffsetReconnectAware } from "./observe-element-offset"
 import { timelineConnection, type TimelineRegistration } from "./registration"
 import { createTimelineProjection } from "./projection"
-import { MessageComment, SummaryDiff, TimelineRow, TimelineRowMap } from "./rows"
+import { MessageComment, SummaryDiff, Timeline, TimelineRow, TimelineRowMap } from "./rows"
 import { filterVirtualIndexes } from "./virtual-items"
 import { metrics } from "@/diagnostics/metrics"
 import { DialogJumpToMessage } from "./dialog-jump-to-message"
@@ -588,6 +588,9 @@ export function MessageTimeline(props: {
     get scrollMargin() {
       return showHeader() ? 64 : 0
     },
+    get scrollPaddingStart() {
+      return showHeader() ? 64 : 0
+    },
     overscan: 50,
     paddingEnd: 64,
     get rangeExtractor() {
@@ -618,13 +621,45 @@ export function MessageTimeline(props: {
     scrollRequest = { purpose: "bottom", version: props.userIntentVersion(), root, started: false }
     scrollToEnd(options)
   }
-  const navigateToIndex = (index: number) => {
+  const navigateToIndex = (index: number, align: "center" | "start" = "center") => {
     const root = listRoot()
     if (!root || !registration.owns(root) || virtualizer.scrollElement !== root || sessionKey() !== ownerSessionKey)
       return
     clearPrependAnchor()
     scrollRequest = { purpose: "navigation", version: props.userIntentVersion(), root, started: false }
-    virtualizer.scrollToIndex(index, { align: "center" })
+    virtualizer.scrollToIndex(index, { align })
+  }
+  const step = (direction: -1 | 1) => {
+    const root = listRoot()
+    if (!root) return
+    const offset = (index: number) =>
+      virtualizer.measurementsCache[index].start - virtualizer.options.scrollPaddingStart
+    const index = Timeline.boundary(timelineRows(), offset, root.scrollTop, direction)
+    if (direction === 1 && (index === undefined || offset(index) >= root.scrollHeight - root.clientHeight - 1)) {
+      props.onResumeScroll()
+      return
+    }
+    if (index !== undefined) navigateToIndex(index, "start")
+  }
+  const first = async () => {
+    const id = sessionID()
+    if (!id) return
+    props.onPauseAutoScroll()
+    const version = props.userIntentVersion()
+    const seen = new Set<string>()
+    while (props.historyMore(id)) {
+      const cursor = sync().session.history.cursor(id)
+      if (!cursor || seen.has(cursor)) return
+      seen.add(cursor)
+      const loaded = await props.loadOlder(id, ownerSessionKey).catch((err) => {
+        if (sessionKey() === ownerSessionKey)
+          showToast({ title: language.t("common.requestFailed"), description: errorMessage(err) })
+        return false
+      })
+      if (!loaded) return
+      if (version !== props.userIntentVersion() || sessionKey() !== ownerSessionKey || !listRoot()) return
+    }
+    navigateToIndex(0, "start")
   }
   const resizeItem = virtualizer.resizeItem
   let resizeAnchorScheduled = false
@@ -883,8 +918,10 @@ export function MessageTimeline(props: {
     markScrollGesture(event.currentTarget)
   }
 
+  const [atStart, setAtStart] = createSignal(true)
   const handleListScroll = (event: Event & { currentTarget: HTMLDivElement }) => {
     if (!registration.owns(event.currentTarget)) return
+    setAtStart(event.currentTarget.scrollTop <= 1)
     props.onAutoScrollHandleScroll()
     if (prependLoading) updatePrependAnchor()
     props.onScheduleScrollState(event.currentTarget)
@@ -1601,60 +1638,78 @@ export function MessageTimeline(props: {
     )
   }
 
-  return (
-    <div class="relative w-full h-full min-w-0">
-      <div
-        class="absolute left-1/2 -translate-x-1/2 z-[60] pointer-events-none transition-all duration-200 ease-out"
-        classList={{
-          "bottom-8": settings.general.newLayoutDesigns(),
-          "bottom-6": !settings.general.newLayoutDesigns(),
-          "opacity-100 translate-y-0 scale-100": props.scroll.overflow && props.scroll.jump,
-          "opacity-0 translate-y-2 pointer-events-none": !props.scroll.overflow || !props.scroll.jump,
-          "scale-[0.8]": (!props.scroll.overflow || !props.scroll.jump) && settings.general.newLayoutDesigns(),
-          "scale-95": (!props.scroll.overflow || !props.scroll.jump) && !settings.general.newLayoutDesigns(),
-        }}
-      >
-        <Show
-          when={settings.general.newLayoutDesigns()}
-          fallback={
+  const JumpButtons = (input: { up?: boolean }) => (
+    <div
+      class="absolute left-1/2 -translate-x-1/2 z-[60] flex gap-1"
+      classList={{
+        "top-16": input.up && showHeader(),
+        "top-4": input.up && !showHeader(),
+        "bottom-8": !input.up && settings.general.newLayoutDesigns(),
+        "bottom-6": !input.up && !settings.general.newLayoutDesigns(),
+      }}
+    >
+      <For each={[false, true]}>
+        {(endpoint) => {
+          const label = () =>
+            endpoint
+              ? language.t(input.up ? "settings.appearance.tabPosition.option.top" : "session.messages.jumpToLatest")
+              : language.t(input.up ? "command.message.previous" : "command.message.next")
+          return (
             <button
               type="button"
-              aria-label={language.t("session.messages.jumpToLatest")}
-              class="pointer-events-auto flex items-center justify-center w-10 h-8 bg-transparent border-none cursor-pointer p-0 group"
-              onClick={props.onResumeScroll}
+              aria-label={label()}
+              title={label()}
+              disabled={input.up && endpoint && props.historyLoading(sessionID()!)}
+              class="flex items-center justify-center w-8 h-7 cursor-pointer p-0 hover:text-icon-hover disabled:opacity-50"
+              classList={{
+                "rounded-lg border-none text-v2-text-text-base backdrop-blur-[2px]":
+                  settings.general.newLayoutDesigns(),
+                "rounded-[6px] border border-border-weaker-base bg-surface-raised-stronger-non-alpha text-icon-base shadow-md":
+                  !settings.general.newLayoutDesigns(),
+              }}
+              style={
+                settings.general.newLayoutDesigns()
+                  ? {
+                      background: "color-mix(in srgb, var(--v2-background-bg-base) 92%, transparent)",
+                      "box-shadow": "var(--v2-elevation-raised), 0px 2px 8px var(--v2-background-bg-base)",
+                    }
+                  : undefined
+              }
+              onClick={() => {
+                if (!endpoint) return step(input.up ? -1 : 1)
+                if (input.up) return first()
+                props.onResumeScroll()
+              }}
             >
-              <div
-                class="flex items-center justify-center w-8 h-6 rounded-[6px] border border-border-weaker-base bg-[color-mix(in_srgb,var(--surface-raised-stronger-non-alpha)_80%,transparent)] backdrop-blur-[0.75px] transition-colors group-hover:border-[var(--border-weak-base)] group-hover:[--icon-base:var(--icon-hover)]"
-                style={{
-                  "box-shadow":
-                    "0 51px 60px 0 rgba(0,0,0,0.10), 0 15px 18px 0 rgba(0,0,0,0.12), 0 6.386px 7.513px 0 rgba(0,0,0,0.12), 0 2.31px 2.717px 0 rgba(0,0,0,0.20)",
-                }}
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+                classList={{ "rotate-180": input.up }}
               >
-                <Icon name="arrow-down-to-line" size="small" />
-              </div>
+                <path
+                  d={endpoint ? "M3 3L8 8L13 3M3 8L8 13L13 8" : "M3 8L8 13L13 8M8 13V3"}
+                  stroke="currentColor"
+                  stroke-linecap="square"
+                />
+              </svg>
             </button>
-          }
-        >
-          <button
-            type="button"
-            aria-label={language.t("session.messages.jumpToLatest")}
-            class="pointer-events-auto flex items-center justify-center w-8 h-7 px-2 py-1.5 rounded-lg border-none cursor-pointer text-v2-text-text-base backdrop-blur-[2px]"
-            style={{
-              background: "color-mix(in srgb, var(--v2-background-bg-base) 92%, transparent)",
-              "box-shadow": "var(--v2-elevation-raised), 0px 2px 8px var(--v2-background-bg-base)",
-            }}
-            onClick={props.onResumeScroll}
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                d="M12.3333 8.66665L8 13L3.66667 8.66665M8 12.6667V2.83332"
-                stroke="currentColor"
-                stroke-linecap="square"
-              />
-            </svg>
-          </button>
+          )
+        }}
+      </For>
+    </div>
+  )
+
+  return (
+    <div class="relative w-full h-full min-w-0">
+      <Show when={props.scroll.overflow && props.scroll.jump}>
+        <Show when={!props.scroll.bottom && !atStart()}>
+          <JumpButtons up />
         </Show>
-      </div>
+        <JumpButtons />
+      </Show>
       <ScrollView
         viewportRef={bindListRoot}
         onWheel={handleListWheel}
@@ -1880,7 +1935,9 @@ export function MessageTimeline(props: {
                                 <DropdownMenu.Separator />
                                 <Show when={canCloseWorkspace()}>
                                   <DropdownMenu.Item onSelect={() => command.trigger("workspace.close")}>
-                                    <DropdownMenu.ItemLabel>{language.t("workspace.close.title")}</DropdownMenu.ItemLabel>
+                                    <DropdownMenu.ItemLabel>
+                                      {language.t("workspace.close.title")}
+                                    </DropdownMenu.ItemLabel>
                                   </DropdownMenu.Item>
                                 </Show>
                                 <DropdownMenu.Item

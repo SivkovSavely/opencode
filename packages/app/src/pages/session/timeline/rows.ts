@@ -33,6 +33,24 @@ export type TimelineRowMap = {
 }
 
 export namespace Timeline {
+  export function boundary(
+    rows: TimelineRow.TimelineRow[],
+    offset: (index: number) => number,
+    top: number,
+    direction: -1 | 1,
+  ) {
+    let previous: number | undefined
+    for (const [index, row] of rows.entries()) {
+      const start = row._tag === "CommentStrip" || (row._tag === "UserMessage" && row.anchor)
+      const work = rows[index - 1]?._tag === "UserMessage" && row._tag !== "TurnGap"
+      if (!start && !work && !(row._tag === "AssistantPart" && row.answerStart)) continue
+      const delta = offset(index) - top
+      if (delta > 1) return direction === 1 ? index : previous
+      if (delta < -1) previous = index
+    }
+    return direction === -1 ? previous : undefined
+  }
+
   export function constructSessionMessageRows(
     messages: SessionMessageInfo[],
     getMessage: (messageID: string) => UserMessage | AssistantMessage | undefined,
@@ -169,6 +187,21 @@ export namespace Timeline {
       )
     }
 
+    // Only the trailing text of the last response is separate from the work block.
+    const last = assistantMessages.at(-1)
+    let answer: string | undefined
+    if (
+      last &&
+      !last.error &&
+      last.finish !== "tool-calls" &&
+      (!isActive || status === "idle" || last.time.completed)
+    ) {
+      for (let i = assistantPartRefs.length - 1; i >= 0; i--) {
+        const ref = assistantPartRefs[i]
+        if (ref.messageID !== last.id || ref.part.type !== "text") break
+        answer = ref.part.id
+      }
+    }
     let assistantGroupIndex = 0
     assistantItems.forEach((item) => {
       if (item.type === "interrupted") {
@@ -186,6 +219,7 @@ export namespace Timeline {
         new TimelineRow.AssistantPart({
           userMessageID: userMessage.id,
           group: item.group,
+          answerStart: item.group.type === "part" && item.group.ref.partID === answer,
           previousAssistantPart: assistantGroupIndex > 0,
         }),
       )
