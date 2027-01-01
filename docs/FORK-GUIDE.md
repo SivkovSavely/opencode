@@ -28,7 +28,7 @@ not load a Rune panel or enable the corresponding server plugin.
 | Estimate image tokens | `/image-tokens` | No panel | Enter pixel dimensions such as `1920x1080`. Estimates depend on the selected model and may be unavailable. |
 | Save a root session | `/bookmark`, `/unbookmark`, `/bookmarks` | Bookmarks | Marks stay local to each client. Rune reopens roots across projects on the same server. Use a distinct TUI namespace per server. |
 | Find a conversation | `/transcript-search` | Transcript Search | Rune searches literal user and assistant text in up to 20 recent unarchived roots on this server, 30 messages each. It skips reverted sessions and opens the session, not the matching line. |
-| Find a child | `/subagent-search` | Subagent Search | Rune searches by title or ID across up to 200 recent unarchived sessions on this server. It rechecks ancestry before opening a child. Results can be partial. |
+| Find a child | `/subagent-search` | Subagent Search | Both clients scan up to 200 recent unarchived sessions on this server. They verify up to 32 nodes per path, including the child, and recheck the selected path before opening it. |
 | Inspect pending input | `/queue` | Pending Inbox | Read-only. Rune shows shortened previews oldest first. Previews may expose prompt text. |
 | Manage pending user prompts | `/queues` | No panel | Switch between queue and steer or request cancellation before delivery. Steering may wake the session. |
 | Inspect a tool call | Command palette, **Inspect loaded tool call** | Tool Inspector | Rune loads the latest 20 messages. **Reveal both** can expose secrets in inputs, results and errors. Use **Clear snapshot** before switching panels. |
@@ -68,6 +68,18 @@ opencode provider openai reset redeem --dry-run
 Removing `--dry-run` enters the redemption flow and can spend a credit.
 If the outcome is uncertain, keep the original account and redemption history
 intact. Do not select another credit to retry the same operation.
+
+## Why a subagent may be missing
+
+The 200-session limit includes parents, not just children. Both clients allow
+64 extra lookups for missing ancestors and another 64 to verify paths before
+display. Siblings share ancestor lookups. For example, 200 children of one
+root can yield only 63 verified results because the root also uses one lookup.
+
+The TUI filters the verified list. In Rune, enter the child title or ID before
+searching to narrow the candidates **before** verification. Neither client
+searches beyond the four recent pages or opens a child through a missing,
+archived or cyclic parent chain.
 
 ## Migration inventory at V1 `0a90ee9921`
 
