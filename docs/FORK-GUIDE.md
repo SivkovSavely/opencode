@@ -76,8 +76,9 @@ The 200-session limit includes parents, not just children. Both clients allow
 display. Siblings share ancestor lookups. For example, 200 children of one
 root can yield only 63 verified results because the root also uses one lookup.
 
-The TUI filters the verified list. In Rune, enter the child title or ID before
-searching to narrow the candidates **before** verification. Neither client
+Use `/subagent-search last task` in the TUI or enter a child title or ID in
+Rune to narrow candidates **before** verification. The bare TUI command
+opens a picker that filters only the already verified list. Neither client
 searches beyond the four recent pages or opens a child through a missing,
 archived or cyclic parent chain.
 

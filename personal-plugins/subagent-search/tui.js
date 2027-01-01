@@ -6,8 +6,10 @@ export default {
     const session = ctx.client.session
     const alert = (message) => ctx.ui.dialog.alert({ title: "Subagent search", message })
 
-    async function run() {
+    async function run(input) {
       if (!active) return
+      const query = input?.trim().toLowerCase()
+      const accepts = child => !query || child.title?.toLowerCase().includes(query) || child.id.toLowerCase().includes(query)
       const request = ++generation
       const current = () => active && generation === request
       const rows = new Map()
@@ -29,7 +31,7 @@ export default {
       const paths = new Map()
       const resolve = resolver(session, current, rows, 64)
       for (const child of [...rows.values()]) {
-        if (!child.parentID || child.time.archived !== undefined) continue
+        if (!child.parentID || child.time.archived !== undefined || !accepts(child)) continue
         const path = await resolve(child.id)
         if (!current()) return
         if (!path) {
@@ -44,7 +46,7 @@ export default {
       for (const [id, expected] of paths) {
         const path = await verify(id)
         if (!current()) return
-        if (!matches(path, expected)) {
+        if (!matches(path, expected) || !accepts(path[0])) {
           paths.delete(id)
           partial = true
           continue
@@ -57,7 +59,7 @@ export default {
           value: child.id,
         })
       }
-      if (!options.length) return alert(partial ? "Partial search: no verified subagents." : "No recent subagents.")
+      if (!options.length) return alert(partial ? "Partial search: no verified subagents." : query ? "No matching recent subagents." : "No recent subagents.")
       const sessionID = await ctx.ui.dialog.select({
         title: partial ? "Recent subagents (partial results)" : "Recent subagents",
         placeholder: "Search by title or session ID",
@@ -74,6 +76,7 @@ export default {
       if (!matches(fresh, expected)) {
         return alert("Subagent path changed or is no longer available.")
       }
+      if (!accepts(fresh[0])) return alert("Subagent no longer matches the query.")
       ctx.ui.router.navigate({ type: "session", sessionID })
     }
 
@@ -83,7 +86,7 @@ export default {
         title: "Search recent subagents",
         group: "Session",
         palette: true,
-        slash: { name: "subagent-search" },
+        slash: { name: "subagent-search", arguments: true },
         run,
       }],
     }))

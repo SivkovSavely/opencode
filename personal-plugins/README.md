@@ -75,7 +75,7 @@ not as standalone Node scripts.
 - `/retry-now` shortens the current session's active model retry delay without resubmitting a prompt. It requires the server's built-in `retry-now` RPC, not a separate server plugin.
 - `/attachment-context` requires the server's built-in `experimental.attachmentContext` RPC. Select a numbered attachment to exclude it from future model context or restore it. Numbers count only loaded user messages and the attachments within each, starting at 1. The dialog shows no file contents. This does not delete the original attachment, undo prior transmissions, change existing summaries, or automatically retry a prompt.
 - Transcript and subagent searches cover recent sessions; shellgrep scans bounded shell output in the current session. Results can be partial.
-- `/subagent-search` rechecks ancestry before listing results and again before opening a child. The display check shares a 64-lookup budget across paths. Changed or unverifiable paths are omitted, so a partial list may not include every recent child.
+- `/subagent-search` opens the recent child picker. Use `/subagent-search <title or ID>` to narrow candidates before the shared 64-lookup display check. The query matches a case-insensitive substring. Each result's ancestry is rechecked before display and again before opening. Changed or unverifiable paths are omitted.
 - `/transcript-search` rechecks matching sessions before displaying excerpts and again before opening a selection. Archived, reverted or unavailable sessions are omitted. Results are not continuously refreshed.
 - Image tokens estimates usage from pixel dimensions for supported models, not actual billed usage.
 

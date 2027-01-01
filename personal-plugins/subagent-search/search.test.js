@@ -11,7 +11,7 @@ async function fixture() {
   const state = { rows, routes: [], dialogs: [], alerts: [], calls: [], gets: [] }
   state.list = () => page([leaf])
   state.dispose = plugin.setup({
-    keymap: { layer(fn) { state.run = fn().commands.find(c => c.slash.name === 'subagent-search').run } },
+    keymap: { layer(fn) { Object.assign(state, fn().commands.find(c => c.slash.name === 'subagent-search')) } },
     client: { session: {
       async list(input) { state.calls.push(input); return state.list(input) },
       async get({ sessionID }) { state.gets.push(sessionID); return rows.find(r => r.id === sessionID) },
@@ -71,6 +71,45 @@ for (const change of ['archived', 'reparented']) test(`hides paths ${change} dur
   await s.run()
   assert.equal(s.dialogs.length, 0)
   assert.match(s.alerts[0].message, /partial/i)
+})
+
+test('accepts slash arguments and keeps the picker for blank input', async () => {
+  const s = await fixture()
+  assert.equal(s.slash.arguments, true)
+  await s.run('  ')
+  assert.equal(s.dialogs[0].options[0].value, 'child')
+})
+
+for (const query of ['  LAST task ', 'C199']) test(`finds sibling 200 by ${query}`, async () => {
+  const s = await fixture()
+  const children = Array.from({ length: 200 }, (_, i) => row(`c${i}`, 'root'))
+  children[199].title = 'The last task'
+  s.rows.push(...children)
+  s.list = ({ cursor = 0 }) => page(children.slice(cursor, cursor + 50), cursor < 150 ? cursor + 50 : undefined)
+  s.choose = () => 'c199'
+  await s.run(query)
+  assert.equal(s.calls.length, 4)
+  assert.deepEqual(s.routes, [{ type: 'session', sessionID: 'c199' }])
+  assert.deepEqual(s.dialogs[0].options.map(o => o.value), ['c199'])
+  assert.deepEqual(s.gets, ['root', 'c199', 'root', 'c199', 'root'])
+})
+
+test('skips ancestry reads for nonmatching children', async () => {
+  const s = await fixture()
+  await s.run('middle')
+  assert.deepEqual(s.gets, [])
+  assert.equal(s.dialogs.length, 0)
+})
+
+for (const stage of ['display', 'open']) test(`rejects stale title before ${stage}`, async () => {
+  const s = await fixture()
+  const rename = () => { s.rows[0] = { ...leaf, title: 'Other' } }
+  if (stage === 'display') rename()
+  s.choose = () => { rename(); return 'child' }
+  await s.run('research')
+  assert.equal(s.dialogs.length, stage === 'display' ? 0 : 1)
+  assert.deepEqual(s.routes, [])
+  assert.equal(s.alerts.length, 1)
 })
 
 test('shares a bounded display check across siblings', async () => {
